@@ -887,6 +887,74 @@ test("a legacy upgrade reads a blob-backed attachment through a reader it closes
     f.replay.cancelLegacyUpgrade("s");
 });
 
+// Each path of the fold replay that renders a row from the host's store passes the store
+// reader on, so a blob-backed attachment arrives with its bytes, never as the note.
+const BLOB_HASH = "e3".repeat(32);
+const RESTORED_TEXT = "Attached file: notes.txt\\n\\nhello";
+function withBlobAttachment(f: ReturnType<typeof fixture>, row: StoreRow): string[] {
+    row.data = {
+        text: "message with notes",
+        files: [
+            {
+                mime: "text/plain",
+                source: { type: "inline" },
+                name: "notes.txt",
+                uri: `media:${BLOB_HASH}`,
+            },
+        ],
+    } as StoreRow["data"];
+    const reads: string[] = [];
+    (f.reader as unknown as { mediaBlob(hash: string): string }).mediaBlob = (hash) => {
+        reads.push(hash);
+        return Buffer.from("hello").toString("base64");
+    };
+    return reads;
+}
+
+test("the replay rebuilt from the store carries a blob-backed attachment's bytes", () => {
+    const f = fixture(4);
+    const reads = withBlobAttachment(f, f.rows[1]!);
+    f.begin();
+    const cut = f.finish();
+    const messages = f.make(2).replayInput({
+        sessionID: "s",
+        cut,
+        model: { providerID: "p", id: "m" },
+        reader: f.reader,
+        bounded: false,
+    });
+    expect(JSON.stringify(messages)).toContain(RESTORED_TEXT);
+    expect(reads).toEqual([BLOB_HASH]);
+});
+
+test("restoring host rows after a failed cache restore carries a blob-backed attachment's bytes", async () => {
+    const f = fixture(4);
+    const reads = withBlobAttachment(f, f.rows[1]!);
+    f.begin();
+    const cut = f.finish();
+    const messages = await f.make(2).restoreRead("s", cut, { providerID: "p", id: "m" });
+    expect(JSON.stringify(messages)).toContain(RESTORED_TEXT);
+    expect(reads).toEqual([BLOB_HASH]);
+});
+
+test("a protocol-2 fold records a row newer than its capture with the attachment's bytes", async () => {
+    const f = fixture(2);
+    const replay = f.make(2);
+    const raw = f.rows.map((row) => message(row.id, row.data.text as string));
+    await replay.capture(context([message(HEAD_IDS[0], "head"), ...raw]), raw);
+    const added: StoreRow = { id: "u3", seq: 3, session_id: "s", type: "user", data: {} };
+    f.rows.push(added);
+    const reads = withBlobAttachment(f, added);
+    f.begin();
+    expect(await replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
+        true,
+    );
+    expect(reads).toEqual([BLOB_HASH]);
+    const recorded = replay.storage.rows("s", 2, 3);
+    expect(recorded.map((row) => row.id)).toEqual(["u3"]);
+    expect(JSON.stringify(recorded)).toContain(RESTORED_TEXT.replaceAll("\\", "\\\\"));
+});
+
 test("a legacy-only full repair retries after interruption and persists only its successful source floor", async () => {
     const f = fixture(8);
     const { cut } = await oldReceipt(f);

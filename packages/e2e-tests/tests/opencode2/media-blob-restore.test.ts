@@ -71,11 +71,12 @@ const toolImage = (body: Body) => {
 // - missing-blob: the blob row is gone before the fold; the host renders its own
 //   "[media unavailable: ...]" text, and so must the restore.
 // - deleted-after-read: the blob is deleted after the first restore. A restored row keeps
-//   its rendering for the life of the process: every later pass serves the rendering of
-//   the first restore, so a pass that changes nothing sends the same bytes as the one
-//   before it (the host itself never deletes a blob a live row refers to). After a
-//   restart the first restore reads the store as it is then and sends the host's own
-//   stand-in, byte for byte.
+//   its rendering while its replay record is retained: later passes serve the rendering
+//   of the first restore, so a pass that changes nothing sends the same bytes as the one
+//   before it (the host itself never deletes a blob a live row refers to). A record that
+//   is rebuilt (after a restart, or after eviction from the replay's memory budget) reads
+//   the store as it is then and sends the host's own stand-in, byte for byte; this test
+//   rebuilds it by restarting.
 // - empty-image, empty-text-file, empty-directory: an empty payload (inline `data: ""`
 //   on 2.0 and 2.1, a zero-byte blob on 2.3+) is a real attachment the host renders (an
 //   empty image as `data:image/png;base64,`, a folder as its "Attached directory" line),
@@ -107,7 +108,7 @@ const MISSING_PIXEL =
 for (const scenario of scenarios) {
 	const name =
 		scenario === "deleted-after-read"
-			? "a restored row keeps its rendering for the life of the process, and a restart after its blob was deleted sends the host's stand-in"
+			? "a restored row keeps its rendering while its replay record is retained, and a rebuild after its blob was deleted sends the host's stand-in"
 			: `a blob-backed ${scenario} restored after a host fold reaches the provider as the host renders it`;
 	test(`${name} (OpenCode ${version})`, async () => {
 		const fixture = isolation();
@@ -300,7 +301,8 @@ for (const scenario of scenarios) {
 			mock.setDefault({ text: "ok", usage: { input_tokens: 100, output_tokens: 20 } });
 			const after = [await turn("AFTER-FOLD-1")];
 			// The first restore above read the blob. Deleted now, it is still served in this
-			// process (the row keeps its rendering), and the host's stand-in after a restart.
+			// process (the replay record is retained), and the host's stand-in once the
+			// record is rebuilt after a restart.
 			if (scenario === "deleted-after-read") deleteBlob();
 			after.push(await turn("AFTER-FOLD-2"));
 

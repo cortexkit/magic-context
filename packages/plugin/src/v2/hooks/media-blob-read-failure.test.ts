@@ -94,10 +94,11 @@ test("a busy blob read fails the pass like a busy store, and never serves the no
 // Where blob reads happen. After a native host fold (OpenCode 2.3.1+ stores a running
 // checkpoint that Magic Context's compaction hook answers), the fold replay serves the
 // rows it recorded from the host's own drafts, so no blob is read until a new process
-// has to rebuild them from the store, once; later passes serve that rendering for the
-// life of the process. After a checkpoint restored through the shared path (no native
-// record), every pass renders the restored rows from the store again and reads each
-// blob-backed attachment once, as it re-encodes every inline attachment once per pass.
+// has to rebuild them from the store, once; later passes serve that rendering while the
+// replay record is retained (a record evicted from the replay's memory budget is rebuilt
+// from the store the same way). After a checkpoint restored through the shared path (no
+// native record), every pass renders the restored rows from the store again and reads
+// each blob-backed attachment once, as it re-encodes every inline attachment once per pass.
 test.each([
     [
         "native",
