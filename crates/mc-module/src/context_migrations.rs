@@ -10,8 +10,13 @@
 //! itself in `schema_migrations`, the table the plugin's migrations use, so
 //! the version check in [`crate::context_db`] reads one history.
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::path::Path;
 
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
+
+use crate::context_db::{live_schema_version, CONTEXT_BUSY_TIMEOUT};
 use crate::memory_writes::normalized_hash;
 
 #[path = "context_catch_up.rs"]
@@ -26,7 +31,9 @@ mod catch_up_tests;
 pub const PLUGIN_SCHEMA_VERSION: u32 = crate::context_db::PLUGIN_SCHEMA_VERSION;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 112;
+pub const SCHEMA_VERSION: u32 = 113;
+
+const HISTORY_STRETCHES_VERSION: i64 = 113;
 
 struct Migration {
     version: u32,
@@ -82,7 +89,79 @@ const MIGRATIONS: &[Migration] = &[
         rebuilds_referenced_table: false,
         up: shared_memories_112,
     },
+    Migration {
+        version: HISTORY_STRETCHES_VERSION as u32,
+        description: "stretch texts for older session history",
+        rebuilds_referenced_table: false,
+        up: history_stretches_113,
+    },
 ];
+
+/// Check whether the offline rollback from schema 113 to 112 can run.
+pub fn check_rollback_context_113(path: &Path) -> Result<(), String> {
+    let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    check_rollback_113(&tx)
+}
+
+/// Downgrade an existing store from schema 113 to 112, returning the number
+/// of stretch rows dropped. Every program using the store must be stopped.
+pub fn rollback_context_113(path: &Path) -> Result<i64, String> {
+    let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    check_rollback_113(&tx)?;
+    let rows = tx
+        .query_row("SELECT count(*) FROM history_stretches", [], |row| {
+            row.get(0)
+        })
+        .map_err(|error| error.to_string())?;
+    tx.execute("DROP TABLE history_stretches", [])
+        .map_err(|error| error.to_string())?;
+    let removed = tx
+        .execute(
+            "DELETE FROM schema_migrations WHERE version = ?1",
+            [HISTORY_STRETCHES_VERSION],
+        )
+        .map_err(|error| error.to_string())?;
+    if removed != 1 {
+        return Err("could not remove schema migration 113".into());
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+fn open_rollback_store(path: &Path, mode: OpenFlags) -> Result<Connection, String> {
+    let path = path.canonicalize().map_err(|error| error.to_string())?;
+    if !path.is_file() {
+        return Err("expected an existing database file".into());
+    }
+    let conn = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|error| error.to_string())?;
+    conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
+        .map_err(|error| error.to_string())?;
+    Ok(conn)
+}
+
+fn check_rollback_113(conn: &Connection) -> Result<(), String> {
+    let found = live_schema_version(conn).map_err(|error| error.to_string())?;
+    if found != HISTORY_STRETCHES_VERSION {
+        return Err(format!("expected schema version 113, found {found}"));
+    }
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+                            WHERE type = 'table' AND name = 'history_stretches')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !has_table {
+        return Err("history_stretches is missing".into());
+    }
+    Ok(())
+}
 
 /// Apply every pending migration to a store at `found`. Returns the version
 /// the store is at afterwards. A store below [`RELEASED_PLUGIN_VERSION`] or
@@ -978,4 +1057,277 @@ fn shared_memories_112(tx: &Transaction) -> rusqlite::Result<()> {
              ON message_fts_rowid_map(fts_rowid);
          ALTER TABLE dream_task_runs ADD COLUMN leases_json TEXT;",
     )
+}
+
+fn history_stretches_113(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE history_stretches (
+             session_id TEXT NOT NULL,
+             harness TEXT NOT NULL,
+             stretch_index INTEGER NOT NULL,
+             first_sequence INTEGER NOT NULL,
+             last_sequence INTEGER NOT NULL,
+             first_message INTEGER NOT NULL,
+             last_message INTEGER NOT NULL,
+             members INTEGER NOT NULL,
+             input_tokens INTEGER NOT NULL,
+             input_fingerprint TEXT NOT NULL,
+             created_at INTEGER NOT NULL,
+             attempts INTEGER NOT NULL DEFAULT 0,
+             p1 TEXT,
+             p2 TEXT,
+             p3 TEXT,
+             p4 TEXT,
+             p1_tokens INTEGER,
+             p2_tokens INTEGER,
+             p3_tokens INTEGER,
+             p4_tokens INTEGER,
+             model TEXT,
+             written_at INTEGER,
+             next_attempt_at INTEGER,
+             PRIMARY KEY (session_id, harness, stretch_index)
+         );
+         CREATE INDEX idx_history_stretches_last_sequence
+             ON history_stretches (session_id, harness, last_sequence);",
+    )
+}
+
+#[cfg(test)]
+mod tests_113 {
+    use super::*;
+    use crate::context_db::{live_schema_version, ContextDb, FRESH_SCHEMA};
+
+    fn store_at_112(path: &std::path::Path) -> Connection {
+        let mut conn = Connection::open(path).unwrap();
+        conn.execute_batch(&FRESH_SCHEMA.replace(":applied_at", "0"))
+            .unwrap();
+        let found = live_schema_version(&conn).unwrap();
+        assert_eq!(upgrade_through(&mut conn, found, 112).unwrap(), 112);
+        conn
+    }
+
+    fn has_table(conn: &Connection) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'history_stretches')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn add_summaries(conn: &Connection, count: i64) {
+        conn.execute(
+            "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < ?1)
+             INSERT INTO compartments (session_id, harness, sequence, start_message, end_message,
+                                       title, content, created_at)
+             SELECT 's1', 'pi', n, n * 10, n * 10 + 9, 'Work ' || n, 'Summary ' || n, n * 1000
+               FROM seq",
+            [count],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_113_payload_only_creates_the_table_and_index() {
+        static SQL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let migration = MIGRATIONS.iter().find(|m| m.version == 113).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.trace(Some(|sql| SQL.lock().unwrap().push(sql.trim().to_owned())));
+        let tx = conn.transaction().unwrap();
+        (migration.up)(&tx).unwrap();
+        tx.commit().unwrap();
+
+        let sql = SQL.lock().unwrap();
+        assert_eq!(sql.len(), 4, "{sql:#?}");
+        assert!(
+            sql[1].starts_with("CREATE TABLE history_stretches"),
+            "{sql:#?}"
+        );
+        assert!(sql[2].starts_with("CREATE INDEX "), "{sql:#?}");
+    }
+
+    #[test]
+    fn migration_113_upgrades_a_populated_112_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let conn = store_at_112(&path);
+        assert!(!has_table(&conn));
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        add_summaries(&conn, 4_000);
+
+        let start = std::time::Instant::now();
+        let db = ContextDb::open(&path).unwrap();
+        eprintln!(
+            "Migration 113 on 4,000 summaries (ContextDb::open): {:?}",
+            start.elapsed()
+        );
+        db.with_connection(|conn| {
+            assert_eq!(live_schema_version(conn).unwrap(), 113);
+            assert!(has_table(conn));
+            assert_eq!(
+                conn.query_row("SELECT count(*) FROM compartments", [], |row| row
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                4_000
+            );
+        });
+    }
+
+    #[test]
+    fn migration_113_fresh_store_has_the_stretch_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create(&dir.path().join("context.db")).unwrap();
+        db.with_connection(|conn| {
+            assert_eq!(live_schema_version(conn).unwrap(), 113);
+            let columns = conn
+                .prepare(
+                    "SELECT name, type, \"notnull\", COALESCE(dflt_value, ''), pk
+                   FROM pragma_table_info('history_stretches') ORDER BY cid",
+                )
+                .unwrap()
+                .query_map([], |row| {
+                    Ok(format!(
+                        "{} {} {} {} {}",
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                columns,
+                [
+                    "session_id TEXT 1  1",
+                    "harness TEXT 1  2",
+                    "stretch_index INTEGER 1  3",
+                    "first_sequence INTEGER 1  0",
+                    "last_sequence INTEGER 1  0",
+                    "first_message INTEGER 1  0",
+                    "last_message INTEGER 1  0",
+                    "members INTEGER 1  0",
+                    "input_tokens INTEGER 1  0",
+                    "input_fingerprint TEXT 1  0",
+                    "created_at INTEGER 1  0",
+                    "attempts INTEGER 1 0 0",
+                    "p1 TEXT 0  0",
+                    "p2 TEXT 0  0",
+                    "p3 TEXT 0  0",
+                    "p4 TEXT 0  0",
+                    "p1_tokens INTEGER 0  0",
+                    "p2_tokens INTEGER 0  0",
+                    "p3_tokens INTEGER 0  0",
+                    "p4_tokens INTEGER 0  0",
+                    "model TEXT 0  0",
+                    "written_at INTEGER 0  0",
+                    "next_attempt_at INTEGER 0  0",
+                ]
+            );
+            let index = conn
+                .prepare(
+                    "SELECT i.name FROM pragma_index_list('history_stretches') AS l,
+                          pragma_index_info(l.name) AS i WHERE l.origin = 'c' ORDER BY i.seqno",
+                )
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(index, ["session_id", "harness", "last_sequence"]);
+        });
+    }
+
+    #[test]
+    fn rollback_113_preserves_the_112_store_and_ignores_a_fork_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let mut conn = store_at_112(&path);
+        add_summaries(&conn, 2);
+        conn.execute("INSERT INTO schema_migrations (version, applied_at, description) VALUES (10001, 17, 'fork')", [])
+            .unwrap();
+        let snapshot = |conn: &Connection| {
+            conn.prepare(
+                "SELECT json_array(id, session_id, harness, sequence, start_message, end_message, title, content, created_at)
+                   FROM compartments UNION ALL
+                 SELECT json_array(version, applied_at, description) FROM schema_migrations ORDER BY 1",
+            ).unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let before = snapshot(&conn);
+        assert_eq!(upgrade(&mut conn, 112).unwrap(), 113);
+        conn.execute(
+            "INSERT INTO history_stretches (session_id, harness, stretch_index, first_sequence,
+                last_sequence, first_message, last_message, members, input_tokens, input_fingerprint,
+                created_at, p1, p4) VALUES ('s1', 'pi', 1, 1, 2, 10, 29, 2, 100, 'abc', 0, 'long', 'short')",
+            [],
+        ).unwrap();
+        drop(conn);
+
+        assert_eq!(rollback_context_113(&path).unwrap(), 1);
+        let mut conn = Connection::open(&path).unwrap();
+        // A 112 build reads the same effective version and has no pending migrations.
+        let found = live_schema_version(&conn).unwrap();
+        assert_eq!(found, 112);
+        assert_eq!(upgrade_through(&mut conn, found, 112).unwrap(), 112);
+        assert!(!has_table(&conn));
+        assert_eq!(snapshot(&conn), before);
+    }
+
+    #[test]
+    fn rollback_113_failure_after_drop_leaves_a_usable_113_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let db = ContextDb::create(&path).unwrap();
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_113_delete BEFORE DELETE ON schema_migrations
+             WHEN OLD.version = 113 AND NOT EXISTS (
+                 SELECT 1 FROM sqlite_schema WHERE name = 'history_stretches'
+             ) BEGIN SELECT RAISE(ABORT, 'injected after DROP'); END;",
+            )
+        })
+        .unwrap();
+        drop(db);
+
+        let error = rollback_context_113(&path).unwrap_err();
+        assert!(error.contains("injected after DROP"), "{error}");
+        let db = ContextDb::open_background(&path).unwrap();
+        db.with_connection(|conn| {
+            assert_eq!(live_schema_version(conn).unwrap(), 113);
+            assert!(has_table(conn));
+        });
+    }
+
+    #[test]
+    fn rollback_113_check_sees_a_migration_committed_only_to_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let mut writer = store_at_112(&path);
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        let main_file = std::fs::read(&path).unwrap();
+
+        // Keep the writer open so closing its connection cannot checkpoint 113.
+        assert_eq!(upgrade(&mut writer, 112).unwrap(), 113);
+        assert_eq!(std::fs::read(&path).unwrap(), main_file);
+        check_rollback_context_113(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), main_file);
+    }
+
+    #[test]
+    fn rollback_113_refuses_the_wrong_version_or_a_missing_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let mut conn = store_at_112(&path);
+        let error = rollback_context_113(&path).unwrap_err();
+        assert!(error.contains("found 112"), "{error}");
+        assert_eq!(upgrade(&mut conn, 112).unwrap(), 113);
+        conn.execute_batch("DROP TABLE history_stretches").unwrap();
+        let error = rollback_context_113(&path).unwrap_err();
+        assert!(error.contains("history_stretches is missing"), "{error}");
+        assert_eq!(live_schema_version(&conn).unwrap(), 113);
+    }
 }

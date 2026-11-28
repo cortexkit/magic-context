@@ -20,6 +20,7 @@ pub mod render;
 #[cfg(test)]
 pub(crate) mod render_before_line;
 pub mod run;
+pub(crate) mod stretch;
 pub(crate) mod telemetry;
 pub mod trigger;
 pub mod two_pass;

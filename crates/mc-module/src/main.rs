@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -24,10 +25,27 @@ use mc_module::store::Store;
 use mc_module::transport::{manifest_for, Handler, SubcRunnerClient};
 
 const DEFAULT_MODULE_ID: &str = mc_module::MODULE_ID;
+const ROLLBACK_USAGE: &str = "Usage: ck-mc rollback-context-113 --db PATH [--check]\n\
+                              Downgrade context.db from schema 113 to 112, dropping stretch texts that a 113 build will write again.\n\
+                              --check verifies the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it.\n\
+                              Stop every program using the store before running this command.";
 
 fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("doctor")) {
+    let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("rollback-context-113")) {
+        return Ok(match rollback_context_113(args) {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("ck-mc rollback-context-113: {message}");
+                ExitCode::FAILURE
+            }
+        });
+    }
+    if command.as_deref() == Some(std::ffi::OsStr::new("doctor")) {
         #[cfg(unix)]
         return Ok(mc_module::doctor::run(&args.collect::<Vec<_>>()));
         #[cfg(not(unix))]
@@ -37,6 +55,46 @@ fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
         }
     }
     run_module_cli().map(|()| ExitCode::SUCCESS)
+}
+
+fn rollback_context_113(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
+    use mc_module::context_db;
+
+    let mut args = args.into_iter();
+    let mut path = None;
+    let mut check = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(ROLLBACK_USAGE.into()),
+            Some("--db") if path.is_none() => {
+                let value = args
+                    .next()
+                    .filter(|value| {
+                        !value.is_empty() && !value.as_encoded_bytes().starts_with(b"-")
+                    })
+                    .ok_or(ROLLBACK_USAGE)?;
+                path = Some(PathBuf::from(value));
+            }
+            Some("--check") if !check => check = true,
+            _ => return Err(ROLLBACK_USAGE.into()),
+        }
+    }
+    let path = path.ok_or(ROLLBACK_USAGE)?;
+    if check {
+        context_db::check_rollback_context_113(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(format!(
+            "{}: would downgrade schema 113 to 112 and drop history_stretches",
+            path.display()
+        ))
+    } else {
+        let dropped = context_db::rollback_context_113(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(format!(
+            "{}: downgraded schema 113 to 112; dropped {dropped} history_stretches rows",
+            path.display()
+        ))
+    }
 }
 
 fn run_module_cli() -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -423,4 +481,56 @@ fn subc_arg() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn rollback_check_on_113_does_not_change_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        drop(ContextDb::create(&path).unwrap());
+        let before = std::fs::read(&path).unwrap();
+        let db = || ["--db".into(), path.clone().into_os_string()];
+
+        let output = rollback_context_113(db().into_iter().chain(["--check".into()])).unwrap();
+        assert!(
+            output.contains("would downgrade schema 113 to 112"),
+            "{output}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        let output = rollback_context_113(db()).unwrap();
+        assert!(
+            output.contains("downgraded schema 113 to 112; dropped 0 history_stretches rows"),
+            "{output}"
+        );
+        let error = rollback_context_113(db().into_iter().chain(["--check".into()])).unwrap_err();
+        assert!(error.contains("found 112"), "{error}");
+    }
+
+    #[test]
+    fn rollback_check_refuses_a_missing_file_without_creating_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.db");
+        let error = rollback_context_113([
+            "--db".into(),
+            path.clone().into_os_string(),
+            "--check".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("missing.db"), "{error}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn rollback_without_db_refuses_with_usage() {
+        let error = rollback_context_113([]).unwrap_err();
+        assert!(
+            error.contains("Usage: ck-mc rollback-context-113 --db PATH"),
+            "{error}"
+        );
+    }
 }

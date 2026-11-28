@@ -270,6 +270,17 @@ fn check(conn: &Connection, moved: &[Table], not_moved: &[NotMoved]) -> BTreeSet
                     entry.name
                 ));
             }
+            Install::DeletedForSession => {
+                let columns = columns(conn, entry.name);
+                for key in ["session_id", "harness"] {
+                    if !columns.iter().any(|column| column.name == key) {
+                        problems.insert(format!(
+                            "{} is deleted by session but has no {key}",
+                            entry.name
+                        ));
+                    }
+                }
+            }
             _ => {}
         }
     }
