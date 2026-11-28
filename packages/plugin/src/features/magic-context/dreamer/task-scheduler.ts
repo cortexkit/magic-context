@@ -428,7 +428,7 @@ async function runDomainGroup(
     deps: RunDueTasksDeps,
     group: DueTask[],
     cb?: DomainGroupCallbacks,
-): Promise<void> {
+): Promise<number> {
     const { db, projectIdentity, executor } = deps;
     // All tasks in a group share a lease domain → one key for the group.
     const leaseKey = leaseKeyFor(group[0].config.task, projectIdentity);
@@ -453,9 +453,10 @@ async function runDomainGroup(
         // lease frees. No state write.
         log(`[dreamer] domain lease busy (${leaseKey}) — deferring ${group.length} task(s)`);
         for (const due of group) cb?.onBusy?.(due.config.task);
-        return;
+        return 0;
     }
 
+    let staleSlots = 0;
     try {
         for (const due of [...group].sort((a, b) =>
             compareTaskOrder(a.config.task, b.config.task),
@@ -471,18 +472,18 @@ async function runDomainGroup(
 
             // Re-read the slot now that we hold the lease. Another runtime sharing
             // this store (another host process, or ck-mc's Rust dreamer, which may
-            // own the task without this host knowing) can run the planned slot
-            // between planning and taking the lease; it moves next_due_at past the
-            // slot before it releases the lease, so a later next_due_at means the
-            // slot is already done. Leave the row as that runtime wrote it.
-            if (!cb?.ignoreSchedule) {
-                const current = getTaskScheduleState(db, projectIdentity, due.config.task);
-                if (current?.nextDueAt != null && current.nextDueAt > due.scheduledAt) {
-                    log(
-                        `[dreamer] ${due.config.task} slot already run by another dreamer — skipping`,
-                    );
-                    continue;
-                }
+            // own the task without this host knowing) can run, move or disable the
+            // planned slot between planning and taking the lease. Any change means
+            // this slot is no longer ours to run: leave the row as that runtime
+            // wrote it, and do not count the task as run.
+            if (
+                !cb?.ignoreSchedule &&
+                getTaskScheduleState(db, projectIdentity, due.config.task)?.nextDueAt !==
+                    due.scheduledAt
+            ) {
+                log(`[dreamer] ${due.config.task} slot changed (${leaseKey}) — not running`);
+                staleSlots += 1;
+                continue;
             }
 
             // Re-evaluate the gate now that we hold the lease: a sibling/other
@@ -589,6 +590,7 @@ async function runDomainGroup(
     } finally {
         releaseLease(db, holderId, leaseKey);
     }
+    return staleSlots;
 }
 
 export interface ManualRunResult {
@@ -743,8 +745,8 @@ export async function runManualDream(
 /**
  * One scheduler pass for a project: seed missing rows, collect due tasks,
  * pre-gate them, group by conflict-domain, and run domains CONCURRENTLY (tasks
- * within a domain sequentially in canonical order under one lease). Returns the
- * number of tasks actually executed (for logging/tests).
+ * within a domain sequentially in canonical order under one lease). The timer
+ * counts tasks that pass the pre-lease gate, excluding slots another scheduler consumed.
  */
 export async function runDueTasksForProject(deps: RunDueTasksDeps): Promise<number> {
     // A blank identity is an unresolved directory, not a project; running tasks
@@ -823,6 +825,8 @@ export async function runDueTasksForProject(deps: RunDueTasksDeps): Promise<numb
         groups.set(kind, arr);
     }
 
-    await Promise.all([...groups.values()].map((group) => runDomainGroup(deps, group)));
-    return gated.length;
+    const staleSlots = await Promise.all(
+        [...groups.values()].map((group) => runDomainGroup(deps, group)),
+    );
+    return gated.length - staleSlots.reduce((total, count) => total + count, 0);
 }

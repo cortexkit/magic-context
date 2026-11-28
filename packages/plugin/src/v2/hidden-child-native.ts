@@ -7,6 +7,7 @@ import {
     type HiddenChildLifecycle,
     type HiddenChildModel,
     type HiddenChildRole,
+    type HiddenChildSetupBudget,
     keptUnderRetention,
     type PersistedHiddenChild,
     roleTitle,
@@ -15,13 +16,14 @@ import {
     extendHiddenChildDeadline,
     forgetHiddenChild,
     recordHiddenChild,
+    recordRetiringHiddenChild,
 } from "./hidden-child-sweep";
 import {
     hiddenRunPlacement,
     matchesHiddenRunLocation,
     supportsQuietHiddenChildren,
 } from "./hidden-run-holder";
-import type { HiddenChildHook } from "./hooks/hidden-child";
+import { type HiddenChildHook, noteTimedOutHiddenChild } from "./hooks/hidden-child";
 
 /**
  * The hidden-child lifecycle for OpenCode 2 hosts whose plugin session API has `session.remove`.
@@ -79,6 +81,22 @@ export function createNativeHiddenChildren(
     const quiet = supportsQuietHiddenChildren(options.hostVersion);
     // Removals in flight, so a finished run can wait for the removal its own failure started.
     const removing = new Map<string, Promise<void>>();
+    const removeBounded = async (id: string, timeoutMs = options.removalTimeoutMs ?? 5000) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            await Promise.race([
+                removeSession({ sessionID: id }),
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(
+                        () => reject(new Error("session.remove timed out")),
+                        timeoutMs,
+                    );
+                }),
+            ]);
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
+    };
 
     const remove = (child: PersistedHiddenChild): Promise<void> => {
         const inFlight = removing.get(child.id);
@@ -86,20 +104,7 @@ export function createNativeHiddenChildren(
         options.log(`[magic-context] hidden child ${child.id} removing`);
         const done = (async () => {
             try {
-                let timer: ReturnType<typeof setTimeout> | undefined;
-                try {
-                    await Promise.race([
-                        removeSession({ sessionID: child.id }),
-                        new Promise<never>((_, reject) => {
-                            timer = setTimeout(
-                                () => reject(new Error("session.remove timed out")),
-                                options.removalTimeoutMs ?? 5000,
-                            );
-                        }),
-                    ]);
-                } finally {
-                    if (timer) clearTimeout(timer);
-                }
+                await removeBounded(child.id);
                 forgetHiddenChild(options.db, child.id);
                 options.log(`[magic-context] hidden child ${child.id} removed`);
             } catch (error) {
@@ -126,22 +131,66 @@ export function createNativeHiddenChildren(
         return done;
     };
 
+    const retireLate = async (
+        id: string,
+        directory: string,
+        createdAt: number,
+        cleanupMs: number,
+    ): Promise<void> => {
+        noteTimedOutHiddenChild(id);
+        liveChildren.delete(id);
+        try {
+            recordRetiringHiddenChild(options.db, { id, directory, created_at: createdAt });
+        } catch (error) {
+            const kind = error instanceof Error ? error.constructor.name : typeof error;
+            options.log(`[magic-context] late hidden child ${id} record failed (${kind})`);
+            // Still try to remove the child when durable cleanup cannot be recorded.
+        }
+        try {
+            await removeBounded(id, cleanupMs);
+        } catch (error) {
+            if (!isSessionNotFound(error)) {
+                options.log(`[magic-context] late hidden child ${id} could not be removed`);
+                return;
+            }
+        }
+        try {
+            forgetHiddenChild(options.db, id);
+        } catch {
+            // A remaining record is harmless: the sweep treats not-found as confirmation.
+        }
+    };
+
     const create = async (
         identity: HiddenRunIdentity,
         role: HiddenChildRole,
         model: HiddenChildModel,
+        budget?: HiddenChildSetupBudget,
     ): Promise<PersistedHiddenChild> => {
         const input = childCreateInput(identity, role, model);
         const directory = identity.directory;
         if (quiet) {
             if (!host.createHolder)
                 throw new Error("OpenCode 2 background holder API is not wired");
-            const placement = await hiddenRunPlacement(host.createHolder, directory);
+            const placement = await hiddenRunPlacement(host.createHolder, directory, budget);
             input.id = placement.id;
             input.parentID = placement.parentID;
             delete input.location;
         }
-        const created = await host.create(input);
+        budget?.setStage("creating the child session");
+        const start = () => host.create(input);
+        const removeLate = ({ id }: Awaited<ReturnType<typeof start>>) => {
+            if (!id || !budget) return;
+            // The child was created before it was recorded as live, but the sweep needs its ID if removal fails.
+            void retireLate(id, directory, Date.now(), budget.cleanupMs);
+        };
+        const created = await (budget?.work(start, removeLate) ?? start());
+        try {
+            budget?.check();
+        } catch (error) {
+            removeLate(created);
+            throw error;
+        }
         if (!created.id) throw new Error("OpenCode 2 did not return a child session id");
         const createdAt = Date.now();
         liveChildren.add(created.id);
@@ -155,22 +204,12 @@ export function createNativeHiddenChildren(
                 });
             } catch (storeError) {
                 let removed = false;
-                let timer: ReturnType<typeof setTimeout> | undefined;
                 try {
-                    await Promise.race([
-                        removeSession({ sessionID: created.id }),
-                        new Promise<never>((_, reject) => {
-                            timer = setTimeout(
-                                () => reject(new Error("session.remove timed out")),
-                                options.removalTimeoutMs ?? 5000,
-                            );
-                        }),
-                    ]);
+                    await removeBounded(created.id);
                     removed = true;
                 } catch (error) {
                     removed = isSessionNotFound(error);
                 } finally {
-                    if (timer) clearTimeout(timer);
                     liveChildren.delete(created.id);
                 }
                 options.log(
@@ -212,6 +251,9 @@ export function createNativeHiddenChildren(
     return {
         open: create,
         create,
+        retireLate(child, cleanupMs) {
+            void retireLate(child.id, child.directory ?? "", child.created_at, cleanupMs);
+        },
         retire(child) {
             if (kept(child)) {
                 liveChildren.delete(child.id);

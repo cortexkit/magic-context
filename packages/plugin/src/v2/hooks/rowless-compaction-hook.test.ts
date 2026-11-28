@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { sessionMetaFixtureRow } from "../../features/magic-context/__tests__/session-meta-fixture";
 import { queuePendingOp } from "../../features/magic-context/storage-ops";
 import { NativeFoldReplay } from "../fold/native-replay";
 import type { FoldIdentity } from "../fold/owner";
@@ -46,16 +47,29 @@ function storedRow(f: Fixture) {
 }
 
 /** The stored baseline columns only: the history head pair, its markers and the memory manifest. */
+// The baseline columns live partly in session_meta and partly in the session
+// render cache, so read them through the fixture row that joins both. Values
+// are compared as text: a stored payload is bytes, and two reads of the same
+// bytes are different objects.
 function baselineColumns(f: Fixture) {
-    const row = storedRow(f) ?? {};
+    const row = sessionMetaFixtureRow(f.db, f.session) ?? {};
     return Object.fromEntries(
-        Object.entries(row).filter(
-            ([key]) =>
-                key.startsWith("cached_m0_") ||
-                key.startsWith("cached_m1_") ||
-                key === "memory_block_count" ||
-                key === "memory_block_ids",
-        ),
+        Object.entries(row)
+            .filter(
+                ([key]) =>
+                    key.startsWith("cached_m0_") ||
+                    key.startsWith("cached_m1_") ||
+                    key === "memory_block_count" ||
+                    key === "memory_block_ids",
+            )
+            .map(([key, value]) => [
+                key,
+                value === null || value === undefined
+                    ? value
+                    : value instanceof Uint8Array
+                      ? Buffer.from(value).toString("hex")
+                      : String(value),
+            ]),
     );
 }
 
