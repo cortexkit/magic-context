@@ -95,12 +95,6 @@ const REFERENCES_OPEN: &str = "<session_references>\n";
 const REFERENCES_CLOSE: &str = "</session_references>";
 const NEW_MESSAGES_OPEN: &str = "<new_messages>\n\n";
 const NEW_MESSAGES_CLOSE: &str = "\n\n</new_messages>\n\n";
-/// Stands in for the memory block that was cut out of each recorded
-/// prompt. The cut removed the block's text and left its place between the
-/// session references and `<new_messages>`, so a rebuild with this marker
-/// in the block's place, then removed, gives the recorded bytes back.
-const MEMORY_SLOT: &str = "\u{0}memory block\u{0}";
-
 /// The texts one arm runs with.
 fn arm_prompts(arm: &str) -> Arc<SummaryPrompts> {
     match arm {
@@ -429,28 +423,35 @@ fn split_recorded(prompt: &str) -> Result<(String, String, String), String> {
         .filter(|end| *end >= start)
         .ok_or("the prompt's <new_messages> block is not closed")?;
     let transcript = &rest[start..end];
-    for memory in [MEMORY_SLOT, ""] {
-        let rebuilt = build_compartment_agent_prompt(&CompartmentPromptInputs {
-            seed_examples: seeds,
-            session_references: references,
-            project_memory: memory,
-            input_source: transcript,
-            memory_enabled: true,
-            // As the 0.49 plugin sent it: observations asked for, and no
-            // first-turn instruction.
-            user_observations_requested: true,
-            extraction_free: false,
-            anchored_facts: false,
-            turn_one_instruction: "",
-        })
-        .replacen(MEMORY_SLOT, "", 1);
-        if rebuilt == prompt {
-            return Ok((
-                seeds.to_owned(),
-                references.to_owned(),
-                transcript.to_owned(),
-            ));
-        }
+    let rebuilt = build_compartment_agent_prompt(&CompartmentPromptInputs {
+        seed_examples: seeds,
+        session_references: references,
+        project_memory: "",
+        input_source: transcript,
+        memory_enabled: true,
+        // As the 0.49 plugin sent it: observations asked for, and no
+        // first-turn instruction.
+        user_observations_requested: true,
+        extraction_free: false,
+        anchored_facts: false,
+        turn_one_instruction: "",
+    });
+    // The 0.49 plugin put the memory block after the session references (or
+    // after the calibration examples when there were none). A recording with
+    // that block cut out keeps its separator there.
+    let slot = seeds.len()
+        + if references.is_empty() {
+            0
+        } else {
+            2 + references.len()
+        };
+    let with_empty_slot = format!("{}\n\n{}", &rebuilt[..slot], &rebuilt[slot..]);
+    if rebuilt == prompt || with_empty_slot == prompt {
+        return Ok((
+            seeds.to_owned(),
+            references.to_owned(),
+            transcript.to_owned(),
+        ));
     }
     Err("the module's prompt builder does not rebuild the recorded prompt from its calibration examples, session references and <new_messages> block, so it carries something else as well".into())
 }
@@ -1011,13 +1012,17 @@ mod harness_checks {
     const TRANSCRIPT: &str =
         "Messages 10-12:\n\n[10] U: Ship it.\n[11-12] A: commits: 1a2b3c4, 5d6e7f8 Shipped.";
 
-    /// A 0.49 plugin prompt: built with a memory block, observations asked
-    /// for and no first-turn instruction, then the memory block cut out.
+    /// A 0.49 plugin prompt as the corpus records it: calibration examples,
+    /// session references and then the memory block, observations asked for
+    /// and no first-turn instruction, with the memory block cut out. The cut
+    /// leaves the block's separator behind after the references. The
+    /// builder now puts memory first, so the recorded order is rebuilt here
+    /// from a prompt without a memory block.
     fn recorded(instruction: &str) -> String {
         build_compartment_agent_prompt(&CompartmentPromptInputs {
             seed_examples: SEEDS,
             session_references: REFERENCES,
-            project_memory: "<project-memory>\n<CONSTRAINTS>\n- Releases need two reviewers.\n</CONSTRAINTS>\n</project-memory>",
+            project_memory: "",
             input_source: TRANSCRIPT,
             memory_enabled: true,
             user_observations_requested: true,
@@ -1025,11 +1030,7 @@ mod harness_checks {
             anchored_facts: !instruction.is_empty(),
             turn_one_instruction: instruction,
         })
-        .replacen(
-            "<project-memory>\n<CONSTRAINTS>\n- Releases need two reviewers.\n</CONSTRAINTS>\n</project-memory>",
-            "",
-            1,
-        )
+        .replacen(REFERENCES, &format!("{REFERENCES}\n\n"), 1)
     }
 
     #[test]
