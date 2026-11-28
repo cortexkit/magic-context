@@ -7,6 +7,7 @@ import { Database } from "../../../plugin/src/shared/sqlite";
 import { V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import type { MockProvider } from "../../src/mock-provider/server";
 import { stageNoiseTailFixture } from "../../src/recomp-noise-fixture";
+import { sessionMetaFieldSelect } from "../../src/session-meta-fields";
 import {
     isolation,
     inspectOpenFiles,
@@ -293,8 +294,9 @@ test("a stopped recomp preserves the next request after a manual checkpoint, the
         ),
         cache: readRows<Record<string, unknown>>(
             store,
-            `SELECT cached_m0_bytes, cached_m1_bytes, cached_m0_last_baseline_end_message_id,
-			pending_compaction_marker_state FROM session_meta WHERE session_id = ?`,
+            `SELECT ${sessionMetaFieldSelect("cached_m0_bytes")}, ${sessionMetaFieldSelect("cached_m1_bytes")},
+			cached_m0_last_baseline_end_message_id, pending_compaction_marker_state
+			FROM session_meta WHERE session_id = ?`,
             sessionId,
         ),
         checkpoint: readRows<Record<string, unknown>>(
@@ -546,8 +548,9 @@ test.each([
             ),
             cache: readRows(
                 context,
-                `SELECT cached_m0_bytes, cached_m1_bytes, cached_m0_last_baseline_end_message_id,
-                pending_compaction_marker_state FROM session_meta WHERE session_id = ?`,
+                `SELECT ${sessionMetaFieldSelect("cached_m0_bytes")}, ${sessionMetaFieldSelect("cached_m1_bytes")},
+                cached_m0_last_baseline_end_message_id, pending_compaction_marker_state
+                FROM session_meta WHERE session_id = ?`,
                 session.id,
             ),
             mutations: readRows(

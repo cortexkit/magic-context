@@ -12,6 +12,7 @@ import { PiTestHarness } from "../src/pi-harness";
 import { childEnv, resolvePiHostInvocation } from "../src/pi-runner/spawn";
 import { stageNoiseTailFixture } from "../src/recomp-noise-fixture";
 import { forEachHost } from "../src/scenario-hosts";
+import { sessionMetaFieldSelect } from "../src/session-meta-fields";
 import { cleanupE2ETempDir, createE2ETempDir } from "../src/temp-dir";
 import { openTestDb } from "../src/test-db";
 
@@ -29,7 +30,8 @@ function snapshot(h: TestHarness | PiTestHarness, session: string) {
             .prepare("SELECT * FROM compartments WHERE session_id = ? ORDER BY sequence")
             .all(session),
         cache: db
-            .prepare(`SELECT cached_m0_bytes, cached_m1_bytes, cached_m0_last_baseline_end_message_id,
+            .prepare(`SELECT ${sessionMetaFieldSelect("cached_m0_bytes")},
+            ${sessionMetaFieldSelect("cached_m1_bytes")}, cached_m0_last_baseline_end_message_id,
             pending_compaction_marker_state FROM session_meta WHERE session_id = ?`)
             .get(session),
         mutationCount: db

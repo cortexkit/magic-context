@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { estimateTokens } from "../../../plugin/src/hooks/magic-context/read-session-formatting";
 import { MockProvider } from "../../src/mock-provider/server";
 import { isolation, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { sessionMetaFieldValueSql } from "../../src/session-meta-fields";
 import {
     assertStoreIsolation, clientFor, expectRestoredHistory, expectUnchangedPrefix, probe,
     log, readRows, recomp, requestTokens, revert, seedLegacyPartialRebuild, seedUnprovedRevert,
@@ -181,7 +182,7 @@ test("a complete rebuild recovers a session refused before the update", async ()
         expect(seeded.summaries).toEqual(before.summaries);
         expect(seeded.summaries.every(summary => !seeded.seq.has(summary.endId))).toBe(true);
         const cached = readRows(join(s.host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), `
-            SELECT cached_m0_bytes IS NOT NULL AS present, cached_m0_last_baseline_end_message_id AS endId
+            SELECT ${sessionMetaFieldValueSql("cached_m0_bytes")} IS NOT NULL AS present, cached_m0_last_baseline_end_message_id AS endId
             FROM session_meta WHERE session_id = ?
         `, s.sessionId);
         expect(cached).toEqual([{ present: 1, endId: before.summaries.at(-1)!.endId }]);

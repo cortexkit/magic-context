@@ -12,6 +12,7 @@ import { Database } from "../../../plugin/src/shared/sqlite";
 import { V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import { type spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
 import { providerSystemText } from "../../src/provider-system-text";
+import { sessionMetaFieldSelect } from "../../src/session-meta-fields";
 
 export type Host = Awaited<ReturnType<typeof spawnOpencode2>>;
 export const HISTORIAN_SYSTEM = "the hippocampus of a long-running coding agent";
@@ -225,7 +226,7 @@ export async function seedLegacyPartialRebuild(
 
         expect(summaries(path, s.sessionId)).toEqual(staged);
         expect(db.prepare(`
-            SELECT cached_m0_bytes AS m0, cached_m1_bytes AS m1,
+            SELECT ${sessionMetaFieldSelect("cached_m0_bytes", "m0")}, ${sessionMetaFieldSelect("cached_m1_bytes", "m1")},
                 cached_m0_last_baseline_end_message_id AS boundary,
                 (SELECT count(*) FROM recomp_compartments WHERE session_id = ?) AS stagedSummaries,
                 (SELECT count(*) FROM recomp_facts WHERE session_id = ?) AS stagedFacts
