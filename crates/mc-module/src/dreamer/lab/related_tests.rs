@@ -65,12 +65,37 @@ fn add_related_rows(fixture: &Fixture) {
 async fn related_render_in_spec_order_with_one_full_text_and_a_pointer() {
     let fixture = Fixture::new();
     add_related_rows(&fixture);
+    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    for id in 10..=67 {
+        conn.execute(
+            "INSERT INTO memories (id, level, owner_id, category, origin_category, content,
+                normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+             VALUES (?1, 'project', 'p', 'swe:architecture', 'ARCHITECTURE', ?2, ?2, 1, ?3, ?3, ?3)",
+            params![id, format!("Judged memory {id}"), id * 86_400_000_i64],
+        ).unwrap();
+    }
+    drop(conn);
+    let ids: Vec<_> = [7].into_iter().chain((10..=67).rev()).chain([2]).collect();
     let mut spec = scoped_spec(&fixture);
+    spec["memory_ids"] = json!(ids);
     spec["related"] = json!({"7":[4,3],"2":[3]});
     fixture.run(spec, Ends::LabTools(vec![])).await;
     let request = fixture.output("request.json");
     let prompt = request["first_message"].as_str().unwrap();
-    assert!(prompt.contains(&format!("{MEMORY_7}Related memories outside your set:\n#4 swe:constraints (1970-01-03): The workspace's full note.\n#3 swe:constraints (1970-01-02): The project's full note.\nThe second line stays.\n\n{MEMORY_2}Related memories outside your set:\n#3 (shown under memory 7)\n")), "{prompt}");
+    let printed_ids: Vec<_> = prompt
+        .lines()
+        .filter_map(|line| line.strip_prefix("### Memory "))
+        .map(|id| id.parse::<i64>().unwrap())
+        .collect();
+    assert_eq!(printed_ids, ids);
+    let first_block = prompt.split_once("### Memory 67\n").unwrap().0;
+    assert!(first_block.ends_with(&format!("{MEMORY_7}Related memories outside your set:\n#4 swe:constraints (1970-01-03): The workspace's full note.\n#3 swe:constraints (1970-01-02): The project's full note.\nThe second line stays.\n\n")), "{first_block}");
+    assert!(
+        prompt.contains(&format!(
+            "{MEMORY_2}Related memories outside your set:\n#3 (shown under memory 7)\n"
+        )),
+        "{prompt}"
+    );
     assert_eq!(prompt.matches("The project's full note.").count(), 1);
 }
 

@@ -422,21 +422,46 @@ fn every_lab_tool_property_has_a_description() {
     }
 }
 
-#[test]
-fn lab_search_descriptions_warn_against_keyword_stacks() {
-    let tools = all_lab_tool_definitions();
-    for (name, example) in [
-        ("history_search", r#"- Not: "nightly build publish stop""#),
-        ("memory_search", r#"- Not: "release tag re-cut retry""#),
+#[tokio::test]
+async fn lab_serves_search_descriptions_as_full_sentence_questions() {
+    let fixture = Fixture::new();
+    let lab = fixture.search_lab(None).await;
+    for (name, description, query_description) in [
+        (
+            "history_search",
+            r#"Search the project's history: summaries of past work, the person's own messages, and commits, each in its own group with dates.
+
+Retrieval matches by meaning as well as by words, so write `query` as the question you want answered, in a full sentence; a bare keyword stack finds less.
+- "why did we stop publishing nightly builds?"  (a decision and its reasons)
+- "when was the `retry_limit` setting renamed, and what is it called now?"  (a later change to something a memory names)
+- "what did the person decide about squash merges?"  (a ruling)
+- Not: "nightly build publish stop"
+
+`from` and `to` bound the dates. `order: newest` returns the most recent matches first; use it to learn what was done last about a subject. Each summary hit has a `ref`; `history_read` shows that summary in full."#,
+            "The question you want answered, as a full sentence.",
+        ),
+        (
+            "memory_search",
+            r##"Find other project memories about the same subject, or look memories up by id.
+
+Retrieval matches by meaning as well as by words, so write `query` as the question you want answered, in a full sentence; a bare keyword stack finds less.
+- "which memories say how a release tag is cut again after a failed publish?"
+- Not: "release tag re-cut retry"
+A query that is only memory ids ("#123" or "12, 34") returns those memories.
+
+Returns active matches first, then archived matches marked as archived, with each memory's category, creation date, importance and text. Does not return messages, summaries or commits."##,
+            "The question you want answered, as a full sentence; or memory ids.",
+        ),
     ] {
-        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
-        assert!(
-            tool["description"]
-                .as_str()
-                .unwrap()
-                .lines()
-                .any(|line| line == example),
-            "{name} needs its keyword-stack counter-example"
+        let tool = lab
+            .tools()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        assert_eq!(tool["description"], description, "{name}");
+        assert_eq!(
+            tool["input_schema"]["properties"]["query"]["description"], query_description,
+            "{name}.query"
         );
     }
 }
@@ -496,7 +521,7 @@ async fn lab_without_sidekick_keeps_its_send_and_request_bytes() {
         pins,
         [
             "d783f1e07f770e8c2cadcffddb512a7e81650db0dd661083b80121152caccbce",
-            "d11f7d9b9f9f961da5b65eac78275f5ddbfab14a164ccb94bcb6aa418d1f46cd",
+            "2e0df5d51d68391b954795578ba5aa324f7cabd1af50eb7a8e4f8eacbf2e8ff9",
         ]
     );
 }

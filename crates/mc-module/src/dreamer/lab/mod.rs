@@ -1047,14 +1047,14 @@ fn tool_definitions(spec: &Spec, scope: &HistoryScope) -> Result<Vec<Value>, Str
             "memory_search",
             r##"Find other project memories about the same subject, or look memories up by id.
 
-Retrieval matches meaning and exact words and fuses them, so phrase `query` as a natural-language question that still carries the exact terms you expect (a name, a number, a setting); a bare keyword stack finds less.
+Retrieval matches by meaning as well as by words, so write `query` as the question you want answered, in a full sentence; a bare keyword stack finds less.
 - "which memories say how a release tag is cut again after a failed publish?"
 - Not: "release tag re-cut retry"
 A query that is only memory ids ("#123" or "12, 34") returns those memories.
 
 Returns active matches first, then archived matches marked as archived, with each memory's category, creation date, importance and text. Does not return messages, summaries or commits."##,
             json!({"type":"object","additionalProperties":false,"required":["query"],"properties":{
-                "query":{"type":"string","description":"A natural-language question about the subject, carrying the exact terms you expect; or memory ids."},
+                "query":{"type":"string","description":"The question you want answered, as a full sentence; or memory ids."},
                 "limit":{"type":"integer","minimum":1,"maximum":20,"default":10,"description":"How many memories to return, 1 to 20."}
             }}),
             true,
@@ -1065,7 +1065,7 @@ Returns active matches first, then archived matches marked as archived, with eac
             "history_search",
             r#"Search the project's history: summaries of past work, the person's own messages, and commits, each in its own group with dates.
 
-Retrieval matches meaning and exact words and fuses them, so phrase `query` as a natural-language question that still carries the exact terms you expect in the answer (a file, a setting, a command); a bare keyword stack finds less.
+Retrieval matches by meaning as well as by words, so write `query` as the question you want answered, in a full sentence; a bare keyword stack finds less.
 - "why did we stop publishing nightly builds?"  (a decision and its reasons)
 - "when was the `retry_limit` setting renamed, and what is it called now?"  (a later change to something a memory names)
 - "what did the person decide about squash merges?"  (a ruling)
@@ -1073,7 +1073,7 @@ Retrieval matches meaning and exact words and fuses them, so phrase `query` as a
 
 `from` and `to` bound the dates. `order: newest` returns the most recent matches first; use it to learn what was done last about a subject. Each summary hit has a `ref`; `history_read` shows that summary in full."#,
             json!({"type":"object","additionalProperties":false,"required":["query"],"properties":{
-                "query":{"type":"string","description":"A natural-language question carrying the exact terms you expect in the answer."},
+                "query":{"type":"string","description":"The question you want answered, as a full sentence."},
                 "from":{"type":"string","description":"Inclusive start date (YYYY-MM-DD in UTC, or a full ISO datetime)."},
                 "to":{"type":"string","description":"Inclusive end date (YYYY-MM-DD in UTC, or a full ISO datetime)."},
                 "limit":{"type":"integer","minimum":1,"maximum":3,"default":1,"description":"1 to 3. Each step adds 4 summaries, 4 of the person's messages and 3 commits."},
