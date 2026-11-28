@@ -690,7 +690,7 @@ async fn submit_record_challenges_include_bounded_origins_and_newest_summaries_a
         "Newer decision",
         ("sharedterm from the frozen fixture", ""),
     );
-    for id in [10, 11] {
+    for id in [10, 11, 12] {
         conn.execute("INSERT INTO memories (id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at)
                       VALUES (?1,'project','p','swe:architecture','ARCHITECTURE','sharedterm',?1,1,1,1,1)", [id]).unwrap();
     }
@@ -700,7 +700,7 @@ async fn submit_record_challenges_include_bounded_origins_and_newest_summaries_a
     spec["confirm_record_removals"] = json!(true);
     let mut retire = removal(7, "retire");
     let mut merge = removal(2, "merge");
-    merge["into"] = json!(7);
+    merge["into"] = json!(12);
     merge["new_text"] = json!("First merge wording");
     let mut repeated = removal(10, "end");
     let mut pending = removal(11, "retire");
@@ -781,4 +781,41 @@ async fn submit_record_challenges_include_bounded_origins_and_newest_summaries_a
     assert_eq!(states, ["confirmed", "changed", "repeated", "unconfirmed"]);
     assert_eq!(saved[1]["new_text"], "Different merge wording");
     assert_eq!(fixture.output("run.json")["missing_ids"], json!([11]));
+}
+
+#[tokio::test]
+async fn submit_record_merge_resent_without_text_is_unchanged() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec_value();
+    spec["confirm_record_removals"] = json!(true);
+    let mut merge = removal(7, "merge");
+    merge["into"] = json!(2);
+    reasoning(&mut merge);
+    let mut confirmed = merge.clone();
+    confirmed["confirmed"] = json!(true);
+    let client = fixture
+        .run(
+            spec,
+            Ends::LabTools(vec![
+                submit(&[merge.clone()]),
+                submit(&[merge]),
+                submit(&[confirmed]),
+            ]),
+        )
+        .await;
+
+    let replies = client.lab_tool_results.lock().unwrap();
+    assert!(
+        answer(&replies, 0).contains("### Memory 7: confirmation evidence"),
+        "{}",
+        answer(&replies, 0)
+    );
+    assert_eq!(answer(&replies, 1), "recorded 1; 2 of 2 still open; missing ids: 7, 2\nMemory 7 is unconfirmed. Send the same verdict with `confirmed: true`, or send a different verdict.");
+    assert_eq!(
+        answer(&replies, 2),
+        "recorded 1; 1 of 2 still open; missing ids: 2"
+    );
+    let saved = fixture.output("verdicts.json");
+    assert_eq!(saved[0]["confirmation"], "confirmed");
+    assert!(saved[0].get("new_text").is_none());
 }

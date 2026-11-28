@@ -2084,6 +2084,83 @@ async fn lab_review_merge_requires_an_active_project_destination_outside_or_insi
 }
 
 #[tokio::test]
+async fn lab_review_merge_into_the_set_requires_omitting_new_text() {
+    let fixture = Fixture::new();
+    let lab =
+        Arc::new(Lab::load(fixture.start(&fixture.spec_value()).await.unwrap(), None).unwrap());
+    let merge = json!({"id":7,"verdict":"merge","confidence":80,"into":2,"life":"long","proof":"none","evidence":[],"note":"duplicate","reasoning":"The survivor already says the same thing."});
+    for text in [json!("updated"), Value::Null] {
+        let mut with_text = merge.clone();
+        with_text["new_text"] = text;
+        let error = lab
+            .clone()
+            .tool("submit", json!({"verdicts":[with_text]}))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "verdicts[0] (id 7): the surviving memory is in your set; leave new_text out of the merge and change the survivor's text with its own verdict");
+        assert_eq!(fixture.output("verdicts.json"), json!([]));
+    }
+    lab.clone()
+        .tool("submit", json!({"verdicts":[merge]}))
+        .await
+        .unwrap();
+    assert_eq!(fixture.output("verdicts.json"), json!([merge]));
+
+    let schema = &lab
+        .tools()
+        .iter()
+        .find(|tool| tool["name"] == "submit")
+        .unwrap()["input_schema"];
+    let properties = &schema["properties"]["verdicts"]["items"]["properties"];
+    assert_eq!(
+        properties["into"]["description"],
+        "Surviving memory ID, for merge only. The survivor keeps its own text."
+    );
+    assert_eq!(properties["new_text"]["description"], "Revised text, for shorten and rewrite. For merge, only when the surviving memory is outside your set and its text must change; otherwise leave it out and the survivor keeps its text.");
+}
+
+#[tokio::test]
+async fn lab_review_merge_into_an_outside_memory_accepts_optional_nonblank_text() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec_value();
+    spec["memory_ids"] = json!([7]);
+    let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+    let merge = json!({"id":7,"verdict":"merge","confidence":80,"into":2,"life":"long","proof":"none","evidence":[],"note":"duplicate","reasoning":"The survivor already says the same thing."});
+    lab.clone()
+        .tool("submit", json!({"verdicts":[merge]}))
+        .await
+        .unwrap();
+    assert_eq!(fixture.output("verdicts.json"), json!([merge]));
+
+    let mut revised = merge;
+    revised["new_text"] = json!("Updated survivor text");
+    lab.clone()
+        .tool("submit", json!({"verdicts":[revised]}))
+        .await
+        .unwrap();
+    assert_eq!(fixture.output("verdicts.json"), json!([revised]));
+
+    let mut blank = revised.clone();
+    blank["new_text"] = json!(" \t");
+    let error = lab
+        .clone()
+        .tool("submit", json!({"verdicts":[blank]}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "verdicts[0] (id 7): new_text must not be blank when given"
+    );
+    let mut null = revised.clone();
+    null["new_text"] = Value::Null;
+    assert!(lab
+        .tool("submit", json!({"verdicts":[null]}))
+        .await
+        .is_err());
+    assert_eq!(fixture.output("verdicts.json"), json!([revised]));
+}
+
+#[tokio::test]
 async fn lab_review_submit_saves_valid_verdicts_and_accepts_only_the_retry() {
     let fixture = Fixture::new();
     let clean = Fixture::new();
