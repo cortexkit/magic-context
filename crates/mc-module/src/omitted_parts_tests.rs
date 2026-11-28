@@ -1491,7 +1491,7 @@ async fn settlement_clears_older_offers_coverage_and_waiting_drops_before_refusa
         .unconfirmed
         .first()
         .expect("the older offer is unsettled");
-    assert_eq!(pending.covered, [later.clone()]);
+    assert_eq!(pending.covered.as_slice(), std::slice::from_ref(&later));
     assert_eq!(pending.before.queued, BTreeSet::from([later.clone()]));
     // Check the refusal path itself, before a subsequent notice can prune the queue again.
     session.settle_unconfirmed(
