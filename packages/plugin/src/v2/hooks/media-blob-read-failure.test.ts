@@ -4,7 +4,7 @@ import { V2StoreReader } from "../store-reader";
 import { oc2ContextFixture, prose } from "./__tests__/oc2-context.fixture";
 
 // OpenCode 2.3+ with `experimental.media_blob` keeps an attachment's bytes in its `blob`
-// table and only `uri: "media:<sha256>"` in the row (issue 1011). After a host fold
+// table and only `uri: "media:<sha256>"` in the row. After a host fold (OpenCode compacting its own history)
 // Magic Context reads those bytes back to restore the row. When that read fails (the
 // store is busy, say), the pass must fail the way any other failed read of the host's
 // store fails it: a busy store replays the last good request or refuses the turn. It must

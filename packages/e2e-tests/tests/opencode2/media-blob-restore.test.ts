@@ -19,11 +19,12 @@ import { openTestDb } from "../../src/test-db";
 // text/plain attachment saying `[media unavailable: ...]`. A tool result's image file is
 // stored the same way and becomes a `data:` URI again.
 //
-// After a host fold the rows before the checkpoint reach the request only through Magic
+// After a host fold (OpenCode compacting its own history into a checkpoint) the rows
+// before the checkpoint reach the request only through Magic
 // Context's restore, which reads the raw rows. Restoring a reference without its bytes
 // gave the host an asset with no payload, and the host failed every later prompt of the
-// session with "undefined is not an object (evaluating 'e.source.data.length')" (issue
-// 1011). Each restored attachment must reach the provider exactly as the host itself
+// session with "undefined is not an object (evaluating 'e.source.data.length')".
+// Each restored attachment must reach the provider exactly as the host itself
 // rendered the same row before the fold, on every turn after it, in the same process
 // and after a restart. OpenCode 2.0 and 2.1 have no such setting and keep attachments
 // inline; the same steps must keep working there.
