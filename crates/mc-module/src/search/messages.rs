@@ -18,9 +18,12 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use crate::spoken::{self, Format};
 
 use super::text::{
-    contains_probe_verbatim, indexable_content, matched_snippet, preview, relaxed_fts_query,
-    sanitize_fts_query,
+    contains_probe_verbatim, indexable_content, indexable_fragments, matched_snippet, preview,
+    relaxed_fts_query, sanitize_fts_query,
 };
+
+#[path = "message_excerpt.rs"]
+mod excerpt;
 
 /// Messages indexed in one transaction, so a long first catch-up never holds
 /// the write lock long.
@@ -58,19 +61,19 @@ fn content_of(entry: &Entry) -> String {
         // every frame's words go into that one row.
         return crate::neutral::all_parts(entry)
             .filter_map(|part| {
-                if frames.peek().is_some_and(|(id, _)| *id == part.id) {
+                let text = if frames.peek().is_some_and(|(id, _)| *id == part.id) {
                     let (_, words) = frames.next().expect("peeked frame");
-                    Some(super::text::collapse_whitespace(words))
+                    super::text::collapse_whitespace(words)
                 } else if ordinary_user && crate::neutral::host_part(entry, part).is_none() {
                     let PartBody::Text { text } = &part.body else {
                         return None;
                     };
-                    Some(indexable_content(true, &[text.as_str()]))
+                    indexable_content(true, &[text.as_str()])
                 } else {
-                    None
-                }
+                    return None;
+                };
+                (!text.is_empty()).then(|| excerpt::indexed_fragment(text, part.omitted))
             })
-            .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
     }
@@ -78,16 +81,22 @@ fn content_of(entry: &Entry) -> String {
         return String::new();
     }
     let texts: Vec<_> = crate::neutral::authored_parts(entry)
-        .filter_map(|part| match &part.body {
-            PartBody::Text { text } => Some(Cow::Borrowed(text.as_str())),
-            PartBody::Tool(tool) if entry.role == Role::Assistant => {
-                spoken::spoken_text(tool, Format::Words).map(Cow::Owned)
-            }
-            _ => None,
+        .filter_map(|part| {
+            let text = match &part.body {
+                PartBody::Text { text } => Cow::Borrowed(text.as_str()),
+                PartBody::Tool(tool) if entry.role == Role::Assistant => {
+                    Cow::Owned(spoken::spoken_text(tool, Format::Words)?)
+                }
+                _ => return None,
+            };
+            Some((text, part.omitted))
         })
         .collect();
-    let borrowed: Vec<_> = texts.iter().map(|text| text.as_ref()).collect();
-    indexable_content(entry.role == Role::User, &borrowed)
+    let borrowed: Vec<_> = texts.iter().map(|(text, _)| text.as_ref()).collect();
+    indexable_fragments(entry.role == Role::User, &borrowed)
+        .map(|(i, text)| excerpt::indexed_fragment(text, texts[i].1))
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 #[cfg(test)]
@@ -96,6 +105,144 @@ mod reach_tests;
 
 #[cfg(test)]
 mod attribution_tests {
+    use super::*;
+    use cortexkit_role_compaction::part::{Part, ToolPart, ToolStatus};
+
+    fn fragment(id: &str, text: &str, omitted: bool) -> Part {
+        let mut part = Part::new(id, PartBody::Text { text: text.into() });
+        part.omitted = omitted;
+        part
+    }
+
+    fn fragment_hits(conn: &Connection, words: &str) -> Vec<MessageHit> {
+        search(
+            conn,
+            "s",
+            &Query {
+                text: words,
+                limit: 5,
+                probes: &[],
+                dates: None,
+                visible: None,
+            },
+            i64::MAX,
+            false,
+            &Reach::Mapped,
+        )
+    }
+
+    #[test]
+    fn omitted_message_search_labels_only_the_words_a_model_never_saw() {
+        let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+        let entry = Entry::new(
+            1,
+            "answer",
+            Role::Assistant,
+            0,
+            vec![
+                fragment("full", "I verified the checksum", false),
+                fragment("cut", "the zirconium migration finished cleanly", true),
+            ],
+        );
+        index(&mut conn, "mock", "s", &[entry]).unwrap();
+        for term in ["zirconium", "checksum"] {
+            let hits = fragment_hits(&conn, term);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].content, "I verified the checksum /\n(not sent to the model)\nthe zirconium migration finished cleanly");
+        }
+    }
+
+    #[test]
+    fn omitted_message_search_labels_an_entire_cut_reply_without_indexing_the_label() {
+        let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+        let entry = Entry::new(
+            1,
+            "cut",
+            Role::Assistant,
+            0,
+            vec![fragment(
+                "cut",
+                "the zirconium migration finished cleanly",
+                true,
+            )],
+        );
+        index(&mut conn, "mock", "s", &[entry]).unwrap();
+        let hits = fragment_hits(&conn, "zirconium migration");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].content,
+            "(not sent to the model)\nthe zirconium migration finished cleanly"
+        );
+        for term in ["model", "sent"] {
+            assert!(fragment_hits(&conn, term).is_empty());
+        }
+    }
+
+    #[test]
+    fn omitted_message_search_keeps_the_label_when_the_excerpt_starts_inside_a_part() {
+        let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+        let long = format!("{}zirconium resolution", "Earlier words. ".repeat(200));
+        let entry = Entry::new(
+            1,
+            "cut",
+            Role::Assistant,
+            0,
+            vec![fragment("cut", &long, true)],
+        );
+        index(&mut conn, "mock", "s", &[entry]).unwrap();
+        let hits = fragment_hits(&conn, "zirconium");
+        let content = &hits[0].content;
+        assert!(
+            content.starts_with("(not sent to the model)\n…"),
+            "{content}"
+        );
+        assert!(content.contains("zirconium resolution"), "{content}");
+        assert!(super::super::text::utf16_len(content) <= super::super::text::PREVIEW_LIMIT);
+    }
+
+    #[test]
+    fn omitted_message_search_reconciles_settled_words_without_a_new_digest() {
+        let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+        let running = Part::new(
+            "call",
+            PartBody::Tool(ToolPart::new(
+                "call",
+                "say",
+                serde_json::json!({"text": "the zirconium check passed"}),
+                ToolStatus::Running,
+            )),
+        );
+        let before = Entry::new(1, "reply", Role::Assistant, 0, vec![running]);
+        index(&mut conn, "mock", "s", std::slice::from_ref(&before)).unwrap();
+        assert_eq!(
+            fragment_hits(&conn, "zirconium")[0].content,
+            "the zirconium check passed"
+        );
+        let mut settled = before;
+        let part = &mut settled.parts[0];
+        let PartBody::Tool(tool) = &mut part.body else {
+            unreachable!()
+        };
+        tool.status = ToolStatus::Error;
+        part.omitted = true;
+        // Keep the old digest here to isolate content-based reconciliation.
+        // The runner's ordinary transcript-change notice also invalidates the suffix.
+        reconcile(
+            &mut conn,
+            &IndexGeneration::default(),
+            "mock",
+            "s",
+            &[settled],
+        )
+        .unwrap();
+        let hits = fragment_hits(&conn, "zirconium");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0].content,
+            "(not sent to the model)\nthe zirconium check passed"
+        );
+    }
+
     #[test]
     fn omission_does_not_hide_stored_text_from_the_message_index() {
         let vector: serde_json::Value = serde_json::from_str(include_str!(
@@ -103,7 +250,10 @@ mod attribution_tests {
         ))
         .unwrap();
         let entry = serde_json::from_value(vector["entries"][1].clone()).unwrap();
-        assert_eq!(super::content_of(&entry), "I will read the file.");
+        assert_eq!(
+            excerpt::labeled_excerpt(&content_of(&entry), "file").as_deref(),
+            Some("(not sent to the model)\nI will read the file.")
+        );
     }
 
     #[test]
@@ -1121,16 +1271,18 @@ fn linear_decay(rank: usize, total: usize) -> f64 {
 }
 
 fn hit(row: &Row, query: &str, score: f64) -> MessageHit {
-    let snippet = matched_snippet(&row.content, query, super::text::PREVIEW_LIMIT);
     MessageHit {
         number: row.number,
         message_id: row.message_id.clone(),
         role: row.role.clone(),
-        content: if snippet.is_empty() {
-            preview(&row.content)
-        } else {
-            snippet
-        },
+        content: excerpt::labeled_excerpt(&row.content, query).unwrap_or_else(|| {
+            let snippet = matched_snippet(&row.content, query, super::text::PREVIEW_LIMIT);
+            if snippet.is_empty() {
+                preview(&row.content)
+            } else {
+                snippet
+            }
+        }),
         score,
     }
 }

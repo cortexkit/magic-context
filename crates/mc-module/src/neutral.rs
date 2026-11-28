@@ -15,6 +15,8 @@ pub(crate) fn carries_part(part: &Part) -> bool {
     !part.omitted
 }
 
+pub(crate) const OMITTED_PART_LABEL: &str = "(not sent to the model)";
+
 pub(crate) fn all_parts(entry: &Entry) -> std::slice::Iter<'_, Part> {
     entry.parts.iter()
 }
