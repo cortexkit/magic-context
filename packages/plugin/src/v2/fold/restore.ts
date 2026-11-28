@@ -67,26 +67,34 @@ type Payload = Attachment & { data: string };
 const BLOB_HASH = /^[0-9a-f]{64}$/;
 
 /**
- * The bytes behind a `media:<sha256>` reference: base64 `data`, `missing` when the host
- * has no blob for the hash (the host then renders its own stand-in), or the reason they
- * cannot be had without reading anything (no reader, no blob table, a malformed hash).
- * Errors from the read itself propagate; see `RestoreMedia.blob`.
+ * What reading a `media:<sha256>` reference gave. Tagged, so no stored field can be
+ * mistaken for the outcome: `found` with the base64 bytes, `missing` when the host has no
+ * blob for the hash (the host then renders its own stand-in), or `unavailable` with the
+ * reason they cannot be had without reading anything (no reader, no blob table, a
+ * malformed hash). Errors from the read itself propagate; see `RestoreMedia.blob`.
  */
-function readBlob(
-    uri: string,
-    media: RestoreMedia,
-): { data: string } | "missing" | { reason: string } {
+type BlobRead =
+    | { kind: "found"; data: string }
+    | { kind: "missing" }
+    | { kind: "unavailable"; reason: string };
+
+function readBlob(uri: string, media: RestoreMedia): BlobRead {
     const hash = uri.slice("media:".length);
-    if (!BLOB_HASH.test(hash)) return { reason: "malformed media blob reference" };
-    if (!media.blob) return { reason: "payload is stored in the host's media blob table" };
+    if (!BLOB_HASH.test(hash))
+        return { kind: "unavailable", reason: "malformed media blob reference" };
+    if (!media.blob)
+        return { kind: "unavailable", reason: "payload is stored in the host's media blob table" };
     const data = media.blob(hash);
-    if (data === undefined) return { reason: "the host's store has no media blob table" };
-    return data === null ? "missing" : { data };
+    if (data === undefined)
+        return { kind: "unavailable", reason: "the host's store has no media blob table" };
+    return data === null ? { kind: "missing" } : { kind: "found", data };
 }
 
 /**
  * The attachment with its payload, as the host has it when it renders the row, or why
- * the payload cannot be had.
+ * the payload cannot be had. The attachment is wrapped rather than returned as is: a
+ * stored attachment may carry any extra field, and none of them may be read as the
+ * outcome.
  *
  * With `experimental.media_blob` (OpenCode 2.3 and later) a row keeps only
  * `uri: "media:<sha256>"`. Before rendering its own history the host reads each such
@@ -95,17 +103,24 @@ function readBlob(
  * substitutes a text/plain attachment holding `[media unavailable: ...]`. Doing the
  * same here gives a restored row the same request bytes as the host's own rendering.
  */
-function withPayload(file: Attachment, media: RestoreMedia): Payload | { reason: string } {
-    if (typeof file.data === "string") return file as Payload;
-    if (!file.uri?.startsWith("media:")) return { reason: "attachment has no payload" };
+function withPayload(
+    file: Attachment,
+    media: RestoreMedia,
+): { kind: "payload"; file: Payload } | { kind: "unavailable"; reason: string } {
+    if (typeof file.data === "string") return { kind: "payload", file: file as Payload };
+    if (!file.uri?.startsWith("media:"))
+        return { kind: "unavailable", reason: "attachment has no payload" };
     const read = readBlob(file.uri, media);
-    if (read !== "missing" && "reason" in read) return read;
+    if (read.kind === "unavailable") return read;
     const { uri: _uri, ...inline } = file;
-    if (read !== "missing") return { ...inline, data: read.data };
+    if (read.kind === "found") return { kind: "payload", file: { ...inline, data: read.data } };
     return {
-        ...inline,
-        data: Buffer.from(hostMissingMediaText(file.mime, file.name)).toString("base64"),
-        mime: "text/plain",
+        kind: "payload",
+        file: {
+            ...inline,
+            data: Buffer.from(hostMissingMediaText(file.mime, file.name)).toString("base64"),
+            mime: "text/plain",
+        },
     };
 }
 
@@ -132,8 +147,9 @@ function toolContentWithPayloads(content: Part[], rowID: string, media: RestoreM
         const mime = String(entry.mime);
         const name = typeof entry.name === "string" ? entry.name : undefined;
         const read = readBlob(entry.uri, media);
-        if (read === "missing") return { type: "text", text: hostMissingMediaText(mime, name) };
-        if ("data" in read) return { ...entry, uri: `data:${mime};base64,${read.data}` };
+        if (read.kind === "missing")
+            return { type: "text", text: hostMissingMediaText(mime, name) };
+        if (read.kind === "found") return { ...entry, uri: `data:${mime};base64,${read.data}` };
         media.unavailable({ rowID, name, mediaType: mime, reason: read.reason });
         return { type: "text", text: unavailableAttachmentNote(name, mime) };
     });
@@ -142,8 +158,8 @@ const imageMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"
 function attachmentParts(files: Attachment[], rowID: string, media: RestoreMedia): Part[] {
     const seen = new Map<string, Set<string>>();
     return files.flatMap((stored): Part[] => {
-        const file = withPayload(stored, media);
-        if ("reason" in file) {
+        const result = withPayload(stored, media);
+        if (result.kind === "unavailable") {
             // Without its bytes the attachment cannot be rendered at all: handing the host
             // an asset with no payload fails every later request of the session while the
             // host prepares it. The note keeps the rest of the row usable.
@@ -151,10 +167,11 @@ function attachmentParts(files: Attachment[], rowID: string, media: RestoreMedia
                 rowID,
                 name: stored.name,
                 mediaType: stored.mime,
-                reason: file.reason,
+                reason: result.reason,
             });
             return [{ type: "text", text: unavailableAttachmentNote(stored.name, stored.mime) }];
         }
+        const file = result.file;
         if (imageMimes.has(file.mime) && file.source.type === "inline" && file.mention?.text) {
             const key = JSON.stringify([
                 file.mime,

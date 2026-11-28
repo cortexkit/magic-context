@@ -356,6 +356,111 @@ describe("restoreRow attachments", () => {
             '"value":[null,{"type":"file","uri":"data:image/png;base64,iVBORw0KGgo="',
         );
     });
+
+    // A stored attachment can carry fields Magic Context does not know. None of them may be
+    // read as the outcome of the payload lookup: an image with its own `reason` field
+    // rendered as an image before blob-backed attachments were read back, and still must.
+    it("renders a stored attachment that has its own reason field like any other", () => {
+        rememberHostMedia([
+            Message.make({ role: "user", content: [{ type: "text", text: "hi" }] }),
+        ]);
+        const reports: unknown[] = [];
+        const media: RestoreMedia = {
+            asset: hostMediaAsset,
+            unavailable: (detail) => reports.push(detail),
+            blob: () => "iVBORw0KGgo=",
+        };
+        const inline = imageRow();
+        (inline.data as { files: Array<Record<string, unknown>> }).files[0]!.reason = "external";
+        expect(restoreRow(inline, MODEL, media)[0]?.content[1]?.media).toEqual(
+            Media.base64("iVBORw0KGgo=", "image/png"),
+        );
+        const blob = blobRow("image/png", "pixel.png");
+        (blob.data as { files: Array<Record<string, unknown>> }).files[0]!.reason = "external";
+        expect(restoreRow(blob, MODEL, media)[0]?.content[1]?.media).toEqual(
+            Media.base64("iVBORw0KGgo=", "image/png"),
+        );
+        expect(reports).toEqual([]);
+    });
+
+    // Which images in one row collapse into one: the host keeps one of two identical
+    // images with the same name, description and mention. Blob-backed images are keyed by
+    // their reference, which names their bytes.
+    it.each([
+        ["two different blobs", ["a", "b"], 2],
+        ["the same blob twice", ["a", "a"], 1],
+        // The host's own result for an inline image and a blob-backed image with the same
+        // bytes is not known; this pins what the restore sends today (both).
+        ["an inline image and a blob with the same bytes", ["inline", "a"], 2],
+    ])("keeps the right images of a row: %s", (_name, kinds, expected) => {
+        rememberHostMedia([
+            Message.make({ role: "user", content: [{ type: "text", text: "hi" }] }),
+        ]);
+        const bytes = { a: "iVBORw0KGgo=", b: "R0lGODlhAQA=" };
+        const hashes = { a: "aa".repeat(32), b: "bb".repeat(32) };
+        const row = blobRow("image/png", "pixel.png");
+        const files = (row.data as { files: Array<Record<string, unknown>> }).files;
+        const template = files[0]!;
+        files.splice(
+            0,
+            1,
+            ...kinds.map((kind) =>
+                kind === "inline"
+                    ? { ...template, uri: undefined, data: bytes.a }
+                    : { ...template, uri: `media:${hashes[kind as "a" | "b"]}` },
+            ),
+        );
+        const media: RestoreMedia = {
+            asset: hostMediaAsset,
+            unavailable: () => {},
+            blob: (hash) => (hash === hashes.a ? bytes.a : bytes.b),
+        };
+        const parts = restoreRow(row, MODEL, media)[0]?.content ?? [];
+        expect(parts.filter((part) => part.type === "media")).toHaveLength(expected);
+    });
+
+    it("treats an upper-case hash as a malformed reference: the note, and nothing read", () => {
+        const row = blobRow("image/png", "pixel.png");
+        const files = (row.data as { files: Array<{ uri: string }> }).files;
+        files[0]!.uri = `media:${"E3".repeat(32)}`;
+        const reads: string[] = [];
+        const reports: Array<{ reason: string }> = [];
+        const media: RestoreMedia = {
+            asset: hostMediaAsset,
+            unavailable: (detail) => reports.push(detail),
+            blob: (hash) => {
+                reads.push(hash);
+                return "iVBORw0KGgo=";
+            },
+        };
+        expect(restoreRow(row, MODEL, media)[0]?.content.at(-1)).toEqual({
+            type: "text",
+            text: unavailableAttachmentNote("pixel.png", "image/png"),
+        });
+        expect(reads).toEqual([]);
+        expect(reports.map((report) => report.reason)).toEqual(["malformed media blob reference"]);
+    });
+
+    it("uses inline data when a stored attachment has both data and a reference, reading nothing", () => {
+        rememberHostMedia([
+            Message.make({ role: "user", content: [{ type: "text", text: "hi" }] }),
+        ]);
+        const row = blobRow("image/png", "pixel.png");
+        (row.data as { files: Array<Record<string, unknown>> }).files[0]!.data = "R0lGODlhAQA=";
+        const reads: string[] = [];
+        const media: RestoreMedia = {
+            asset: hostMediaAsset,
+            unavailable: () => {},
+            blob: (hash) => {
+                reads.push(hash);
+                return "iVBORw0KGgo=";
+            },
+        };
+        expect(restoreRow(row, MODEL, media)[0]?.content.at(-1)?.media).toEqual(
+            Media.base64("R0lGODlhAQA=", "image/png"),
+        );
+        expect(reads).toEqual([]);
+    });
 });
 
 describe("host media classes", () => {
