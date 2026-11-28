@@ -60,21 +60,21 @@ Acorn Suite made JWT tenant_id the single tenant authority across REST, GraphQL,
 </compartment>
 <facts>
 <PROJECT_RULES>
-* All tenant-scoped Acorn Suite handlers must call requireTenantContext(req) and fail closed; do not recover missing tenant_id from orgSlug or X-Org-Slug.
-* Acorn Suite auth changes must include both REST and GraphQL tenant-boundary tests before merge.
+* [at_compartment=1] All tenant-scoped Acorn Suite handlers must call requireTenantContext(req) and fail closed; do not recover missing tenant_id from orgSlug or X-Org-Slug.
+* [at_compartment=1] Acorn Suite auth changes must include both REST and GraphQL tenant-boundary tests before merge.
 </PROJECT_RULES>
 <ARCHITECTURE>
-* Acorn Suite uses JWT tenant_id as the single tenant authority so REST, GraphQL, and Prisma filters share one isolation model.
-* Platform support bypass is modeled as a service actor, not as a tenant wildcard.
+* [at_compartment=1] Acorn Suite uses JWT tenant_id as the single tenant authority so REST, GraphQL, and Prisma filters share one isolation model.
+* [at_compartment=1] Platform support bypass is modeled as a service actor, not as a tenant wildcard.
 </ARCHITECTURE>
 <CONSTRAINTS>
-* X-Org-Slug and route orgSlug are presentation hints only; using them as tenant authority can produce cross-tenant reads when cached dashboard URLs are stale.
+* [at_compartment=1] X-Org-Slug and route orgSlug are presentation hints only; using them as tenant authority can produce cross-tenant reads when cached dashboard URLs are stale.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* Acorn Suite tenant-boundary fixtures live under apps/api/test/tenant-boundary/ and use seed tenants acme_lab and beta_works.
+* [at_compartment=1] Acorn Suite tenant-boundary fixtures live under apps/api/test/tenant-boundary/ and use seed tenants acme_lab and beta_works.
 </CONFIG_VALUES>
 <NAMING>
-* The shared auth helper is named requireTenantContext; "resolveTenantMaybe" was rejected because it implied fallback behavior.
+* [at_compartment=1] The shared auth helper is named requireTenantContext; "resolveTenantMaybe" was rejected because it implied fallback behavior.
 </NAMING>
 </facts>
 <events>
@@ -120,19 +120,19 @@ OpLog; SnapshotCache; vector_clock; max_ops_before_compact=10000; crates/chorus-
 </compartment>
 <facts>
 <ARCHITECTURE>
-* Chorus document state is defined by the op log in causal order (vector clocks); materialized snapshots are derived-on-read cache entries, not the source of truth.
+* [at_compartment=7] Chorus document state is defined by the op log in causal order (vector clocks); materialized snapshots are derived-on-read cache entries, not the source of truth.
 </ARCHITECTURE>
 <CONSTRAINTS>
-* Chorus SnapshotCache invalidation must be synchronous on new op arrival; async invalidation causes stale reads visible to concurrent editing clients (observed: up to 200 ms staleness in async prototype).
+* [at_compartment=7] Chorus SnapshotCache invalidation must be synchronous on new op arrival; async invalidation causes stale reads visible to concurrent editing clients (observed: up to 200 ms staleness in async prototype).
 </CONSTRAINTS>
 <PROJECT_RULES>
-* Never mutate a Chorus materialized snapshot directly; always append an op to the log and re-derive the snapshot.
+* [at_compartment=7] Never mutate a Chorus materialized snapshot directly; always append an op to the log and re-derive the snapshot.
 </PROJECT_RULES>
 <NAMING>
-* Chorus core types: OpLog (crates/chorus-core/src/log.rs), SnapshotCache (crates/chorus-core/src/snapshot.rs).
+* [at_compartment=7] Chorus core types: OpLog (crates/chorus-core/src/log.rs), SnapshotCache (crates/chorus-core/src/snapshot.rs).
 </NAMING>
 <CONFIG_VALUES>
-* Chorus compaction threshold: max_ops_before_compact=10000 per document.
+* [at_compartment=7] Chorus compaction threshold: max_ops_before_compact=10000 per document.
 </CONFIG_VALUES>
 </facts>
 <events>
@@ -174,22 +174,22 @@ The durable decision was to allow standby replicas to do read-heavy reconcile wo
 </compartment>
 <facts>
 <PROJECT_RULES>
-* Reconciler code may compute desired state before lease acquisition, but every status or finalizer write must pass through LeaseGuard.
-* Any new cleanup step must be idempotent across repeated reconcile loops before it is attached to finalizer removal.
+* [at_compartment=1] Reconciler code may compute desired state before lease acquisition, but every status or finalizer write must pass through LeaseGuard.
+* [at_compartment=1] Any new cleanup step must be idempotent across repeated reconcile loops before it is attached to finalizer removal.
 </PROJECT_RULES>
 <ARCHITECTURE>
-* The controller is split into observe, plan, and commit so standby replicas can do expensive reads without risking conflicting writes.
-* Status carries an observedPlan hash so downstream tools can detect desired-versus-applied drift without diffing child resources.
+* [at_compartment=1] The controller is split into observe, plan, and commit so standby replicas can do expensive reads without risking conflicting writes.
+* [at_compartment=1] Status carries an observedPlan hash so downstream tools can detect desired-versus-applied drift without diffing child resources.
 </ARCHITECTURE>
 <CONSTRAINTS>
-* In a multi-control-plane cluster, standby reconciles can race with the active leader; unrestricted status writes make object health lie even when spec is unchanged.
+* [at_compartment=1] In a multi-control-plane cluster, standby reconciles can race with the active leader; unrestricted status writes make object health lie even when spec is unchanged.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* Leader election lease name: workspacemesh-controller-lock.
-* Drift hash status field: status.observedPlan.
+* [at_compartment=1] Leader election lease name: workspacemesh-controller-lock.
+* [at_compartment=1] Drift hash status field: status.observedPlan.
 </CONFIG_VALUES>
 <NAMING>
-* The controller write gate wrapper is named LeaseGuard.
+* [at_compartment=1] The controller write gate wrapper is named LeaseGuard.
 </NAMING>
 </facts>
 
@@ -224,20 +224,20 @@ RLS on tenant_id; SET LOCAL app.current_tenant; BYPASSRLS = analytics_admin only
 </compartment>
 <facts>
 <ARCHITECTURE>
-* Tenant isolation is enforced at the database layer via Postgres RLS keyed on `tenant_id`, not via schema separation. Chosen because `SET LOCAL` is transaction-scoped and survives pgbouncer transaction-mode pooling, where session-scoped `search_path` switching does not.
+* [at_compartment=3] Tenant isolation is enforced at the database layer via Postgres RLS keyed on `tenant_id`, not via schema separation. Chosen because `SET LOCAL` is transaction-scoped and survives pgbouncer transaction-mode pooling, where session-scoped `search_path` switching does not.
 </ARCHITECTURE>
 <PROJECT_RULES>
-* Every tenant-scoped table must declare `tenant_id uuid not null` and `ENABLE ROW LEVEL SECURITY` with a policy referencing `current_setting('app.current_tenant')`.
-* Application code must never call `SET ROLE` or use `BYPASSRLS` roles. `tools/sqllint/` enforces this in CI.
+* [at_compartment=3] Every tenant-scoped table must declare `tenant_id uuid not null` and `ENABLE ROW LEVEL SECURITY` with a policy referencing `current_setting('app.current_tenant')`.
+* [at_compartment=3] Application code must never call `SET ROLE` or use `BYPASSRLS` roles. `tools/sqllint/` enforces this in CI.
 </PROJECT_RULES>
 <CONSTRAINTS>
-* `SET search_path` is session-scoped and is silently lost between transactions when running behind pgbouncer in transaction pooling mode — making schema-per-tenant impractical for our deployment.
+* [at_compartment=3] `SET search_path` is session-scoped and is silently lost between transactions when running behind pgbouncer in transaction pooling mode — making schema-per-tenant impractical for our deployment.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* Per-request tenant context is set via `SET LOCAL app.current_tenant = '<uuid>'` inside the request transaction opened by `internal/db/tenant.go`.
+* [at_compartment=3] Per-request tenant context is set via `SET LOCAL app.current_tenant = '<uuid>'` inside the request transaction opened by `internal/db/tenant.go`.
 </CONFIG_VALUES>
 <NAMING>
-* The privileged analytics role is `analytics_admin` (the only role with `BYPASSRLS`); used exclusively by the scheduled aggregation job.
+* [at_compartment=3] The privileged analytics role is `analytics_admin` (the only role with `BYPASSRLS`); used exclusively by the scheduled aggregation job.
 </NAMING>
 </facts>
 <events>
@@ -280,22 +280,22 @@ Tenant authorization now flows from membership state rather than browser-selecte
 </compartment>
 <facts>
 <PROJECT_RULES>
-* New authenticated handlers must derive tenant access from server-resolved membership state, never from request body, query, or cookie tenant IDs.
-* Any endpoint bypassing TenantGuard needs an explicit integration test covering membership revocation.
+* [at_compartment=1] New authenticated handlers must derive tenant access from server-resolved membership state, never from request body, query, or cookie tenant IDs.
+* [at_compartment=1] Any endpoint bypassing TenantGuard needs an explicit integration test covering membership revocation.
 </PROJECT_RULES>
 <ARCHITECTURE>
-* Session tokens carry user_id and active_membership_id; tenant and role are rehydrated server-side so revocation and membership changes apply without waiting for session expiry.
-* Billing, files, and audit services consume a middleware-built TenantContext instead of parsing auth material independently.
+* [at_compartment=1] Session tokens carry user_id and active_membership_id; tenant and role are rehydrated server-side so revocation and membership changes apply without waiting for session expiry.
+* [at_compartment=1] Billing, files, and audit services consume a middleware-built TenantContext instead of parsing auth material independently.
 </ARCHITECTURE>
 <CONSTRAINTS>
-* Browser-supplied orgId values are unsafe for tenant authorization because users can belong to multiple tenants and stale tabs can replay old selections.
+* [at_compartment=1] Browser-supplied orgId values are unsafe for tenant authorization because users can belong to multiple tenants and stale tabs can replay old selections.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* Internal tenant hop header: x-ledgerleaf-tenant-id.
-* Auth claim name: active_membership_id.
+* [at_compartment=1] Internal tenant hop header: x-ledgerleaf-tenant-id.
+* [at_compartment=1] Auth claim name: active_membership_id.
 </CONFIG_VALUES>
 <NAMING>
-* The auth boundary middleware is named TenantGuard and the resolver behind it is TenantContextResolver.
+* [at_compartment=1] The auth boundary middleware is named TenantGuard and the resolver behind it is TenantContextResolver.
 </NAMING>
 </facts>
 <user_observations>
@@ -329,16 +329,16 @@ internal/leaderelection/release.go shim removed; PreStop hook; lease 30s / retry
 </compartment>
 <facts>
 <PROJECT_RULES>
-* Do not wrap or shim controller-runtime leader-election internals — extend via its config surface only. Package `internal/leaderelection/` is CODEOWNERS-locked for this reason.
+* [at_compartment=1] Do not wrap or shim controller-runtime leader-election internals — extend via its config surface only. Package `internal/leaderelection/` is CODEOWNERS-locked for this reason.
 </PROJECT_RULES>
 <ARCHITECTURE>
-* Leader-election release path must run unobstructed during SIGTERM so the kube-apiserver can transfer the lease before the pod's Node disappears.
+* [at_compartment=1] Leader-election release path must run unobstructed during SIGTERM so the kube-apiserver can transfer the lease before the pod's Node disappears.
 </ARCHITECTURE>
 <CONSTRAINTS>
-* Suppressing errors during graceful shutdown can mask actual API calls in flight; the suppression boundary must be drawn around logging, not around the network call itself.
+* [at_compartment=1] Suppressing errors during graceful shutdown can mask actual API calls in flight; the suppression boundary must be drawn around logging, not around the network call itself.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* Operator leader-election: lease duration 30s, retry period 5s, PreStop hook 5s.
+* [at_compartment=1] Operator leader-election: lease duration 30s, retry period 5s, PreStop hook 5s.
 </CONFIG_VALUES>
 </facts>
 <events>
@@ -379,19 +379,19 @@ run_id; pipeline_run; IntegrityError; idempotent retry; {pipeline_name}_{YYYYMMD
 </compartment>
 <facts>
 <ARCHITECTURE>
-* All Luminary ETL pipeline loads are idempotent via run_id deduplication; any run can be safely retried without risk of double-counting or partial loads.
+* [at_compartment=1] All Luminary ETL pipeline loads are idempotent via run_id deduplication; any run can be safely retried without risk of double-counting or partial loads.
 </ARCHITECTURE>
 <PROJECT_RULES>
-* Every Luminary pipeline run must generate and log a run_id to the pipeline_run table before any target writes begin.
+* [at_compartment=1] Every Luminary pipeline run must generate and log a run_id to the pipeline_run table before any target writes begin.
 </PROJECT_RULES>
 <CONSTRAINTS>
-* Luminary run_id uniqueness is enforced by a DB unique constraint on (target_table, run_id); a duplicate run_id raises IntegrityError, not a silent skip — retry logic must catch IntegrityError explicitly.
+* [at_compartment=1] Luminary run_id uniqueness is enforced by a DB unique constraint on (target_table, run_id); a duplicate run_id raises IntegrityError, not a silent skip — retry logic must catch IntegrityError explicitly.
 </CONSTRAINTS>
 <NAMING>
-* Luminary idempotency primitives: run_id (string dedup key), pipeline_run (dedup table), orchestrator/runner.py (retry logic with IntegrityError handling).
+* [at_compartment=1] Luminary idempotency primitives: run_id (string dedup key), pipeline_run (dedup table), orchestrator/runner.py (retry logic with IntegrityError handling).
 </NAMING>
 <CONFIG_VALUES>
-* Luminary run_id format: {pipeline_name}_{YYYYMMDD}_{uuid4_prefix8} (e.g., orders_daily_20250523_a3f92c11).
+* [at_compartment=1] Luminary run_id format: {pipeline_name}_{YYYYMMDD}_{uuid4_prefix8} (e.g., orders_daily_20250523_a3f92c11).
 </CONFIG_VALUES>
 </facts>
 
@@ -414,20 +414,20 @@ Harborlight sharding is namespace-scoped: one operator binary can run cluster-wi
 </compartment>
 <facts>
 <PROJECT_RULES>
-* Harborlight CRD changes must regenerate manifests, deepcopy code, RBAC, and envtest fixtures before merge.
+* [at_compartment=5] Harborlight CRD changes must regenerate manifests, deepcopy code, RBAC, and envtest fixtures before merge.
 </PROJECT_RULES>
 <ARCHITECTURE>
-* Harborlight uses one controller process with per-namespace Lease objects so failover does not move unrelated tenants.
-* QueueShard.status.observedLeaseUID records reconciler-observed lease identity; QueueShard.spec remains user intent only.
+* [at_compartment=5] Harborlight uses one controller process with per-namespace Lease objects so failover does not move unrelated tenants.
+* [at_compartment=5] QueueShard.status.observedLeaseUID records reconciler-observed lease identity; QueueShard.spec remains user intent only.
 </ARCHITECTURE>
 <CONSTRAINTS>
-* Kubernetes Lease renewTime is unreliable for Harborlight ownership decisions under node clock skew.
+* [at_compartment=5] Kubernetes Lease renewTime is unreliable for Harborlight ownership decisions under node clock skew.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* Harborlight QueueShard lease timing is duration 18s, renew deadline 12s, retry period 3s.
+* [at_compartment=5] Harborlight QueueShard lease timing is duration 18s, renew deadline 12s, retry period 3s.
 </CONFIG_VALUES>
 <NAMING>
-* The Harborlight CRD kind is QueueShard; "WorkPartition" was rejected as too generic.
+* [at_compartment=5] The Harborlight CRD kind is QueueShard; "WorkPartition" was rejected as too generic.
 </NAMING>
 </facts>
 <events>
@@ -461,13 +461,13 @@ CAN RX no longer allocates or sends BLE notifications inside the ISR; frames are
 </compartment>
 <facts>
 <PROJECT_RULES>
-* Pawprint firmware ISR paths must not allocate; enqueue to can_rx_ring and wake deferred work instead.
+* [at_compartment=3] Pawprint firmware ISR paths must not allocate; enqueue to can_rx_ring and wake deferred work instead.
 </PROJECT_RULES>
 <CONSTRAINTS>
-* nRF52840 BLE notification from IRQ context can trigger supervisor reset when SoftDevice holds the radio lock.
+* [at_compartment=3] nRF52840 BLE notification from IRQ context can trigger supervisor reset when SoftDevice holds the radio lock.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* Pawprint can_rx_ring depth is 32 frames, with overflow counted by can_rx_ring_overrun.
+* [at_compartment=3] Pawprint can_rx_ring depth is 32 frames, with overflow counted by can_rx_ring_overrun.
 </CONFIG_VALUES>
 </facts>
 <events>
@@ -503,10 +503,10 @@ unscale_ → clip_grad_norm_ → step
 </compartment>
 <facts>
 <CONSTRAINTS>
-* `torch.nn.utils.clip_grad_norm_` called on still-scaled fp16 gradients overflows silently, returns inf, drives the clip ratio to 0, and zeros parameters on the next optimizer step.
+* [at_compartment=2] `torch.nn.utils.clip_grad_norm_` called on still-scaled fp16 gradients overflows silently, returns inf, drives the clip ratio to 0, and zeros parameters on the next optimizer step.
 </CONSTRAINTS>
 <ARCHITECTURE>
-* In mixed-precision training, gradient clipping is computed against TRUE gradient magnitudes — `scaler.unscale_(optimizer)` must run before any norm-based clipping.
+* [at_compartment=2] In mixed-precision training, gradient clipping is computed against TRUE gradient magnitudes — `scaler.unscale_(optimizer)` must run before any norm-based clipping.
 </ARCHITECTURE>
 </facts>
 <events>
@@ -544,13 +544,13 @@ LoomDoc wraps Y.Doc; HLC (physical_ms, logical, node_id); skew cap 300s
 </compartment>
 <facts>
 <ARCHITECTURE>
-* Document conflict resolution uses a two-layer model: Yjs handles concurrent per-character positioning, while a hybrid logical clock on top orders structural operations across regions. The split exists because Yjs's intrinsic ordering doesn't carry cross-region semantics for whole-node operations.
+* [at_compartment=1] Document conflict resolution uses a two-layer model: Yjs handles concurrent per-character positioning, while a hybrid logical clock on top orders structural operations across regions. The split exists because Yjs's intrinsic ordering doesn't carry cross-region semantics for whole-node operations.
 </ARCHITECTURE>
 <CONSTRAINTS>
-* Incoming HLC values whose physical component is more than 300 seconds ahead of local are rejected — clients with worse skew can't participate in collaboration until they correct.
+* [at_compartment=1] Incoming HLC values whose physical component is more than 300 seconds ahead of local are rejected — clients with worse skew can't participate in collaboration until they correct.
 </CONSTRAINTS>
 <NAMING>
-* CRDT library: Yjs (rejected Automerge for merge-cost scaling on ~50k-char documents). Our wrapper type is `LoomDoc`.
+* [at_compartment=1] CRDT library: Yjs (rejected Automerge for merge-cost scaling on ~50k-char documents). Our wrapper type is `LoomDoc`.
 </NAMING>
 </facts>
 
@@ -573,21 +573,21 @@ Billetto made proration credits auditable by storing them in its own ledger tabl
 </compartment>
 <facts>
 <PROJECT_RULES>
-* Billetto billing migrations must include a rollback dry-run against test/fixtures/billing-ledger/.
+* [at_compartment=1] Billetto billing migrations must include a rollback dry-run against test/fixtures/billing-ledger/.
 </PROJECT_RULES>
 <ARCHITECTURE>
-* Billetto represents credits as account_credit_entries tied to invoice_line_id, not as Stripe metadata.
-* Billetto proration calculation is idempotent around subscription_version and reuses existing ledger entries on retry.
+* [at_compartment=1] Billetto represents credits as account_credit_entries tied to invoice_line_id, not as Stripe metadata.
+* [at_compartment=1] Billetto proration calculation is idempotent around subscription_version and reuses existing ledger entries on retry.
 </ARCHITECTURE>
 <CONSTRAINTS>
-* Stripe invoice metadata is not a durable Billetto credit ledger because dashboard edits can mutate it outside the app.
+* [at_compartment=1] Stripe invoice metadata is not a durable Billetto credit ledger because dashboard edits can mutate it outside the app.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* Billetto credit_kind enum values are unused_time, plan_downgrade, and manual_adjustment.
-* Billetto Stripe idempotency key format for proration is proration:{account_id}:{subscription_version}:{invoice_id}.
+* [at_compartment=1] Billetto credit_kind enum values are unused_time, plan_downgrade, and manual_adjustment.
+* [at_compartment=1] Billetto Stripe idempotency key format for proration is proration:{account_id}:{subscription_version}:{invoice_id}.
 </CONFIG_VALUES>
 <NAMING>
-* The Billetto credit ledger table is named account_credit_entries; "negative_invoice_lines" was rejected.
+* [at_compartment=1] The Billetto credit ledger table is named account_credit_entries; "negative_invoice_lines" was rejected.
 </NAMING>
 </facts>
 
@@ -608,10 +608,10 @@ Nereid contrastive training stabilized after restoring per-worker augmentation s
 </compartment>
 <facts>
 <CONSTRAINTS>
-* Nereid's contrastive trainer can diverge if augmentation_seed is shared across dataloader workers.
+* [at_compartment=2] Nereid's contrastive trainer can diverge if augmentation_seed is shared across dataloader workers.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* Nereid worker augmentation seed formula is base_seed + worker_id + epoch * 1009.
+* [at_compartment=2] Nereid worker augmentation seed formula is base_seed + worker_id + epoch * 1009.
 </CONFIG_VALUES>
 </facts>
 <events>
@@ -649,19 +649,19 @@ billing.stripe_event_idempotency; key = event.id; TTL 90d
 </compartment>
 <facts>
 <PROJECT_RULES>
-* Idempotency for any external webhook source must key on the provider's event identifier (e.g. Stripe `event.id`), never on delivery-level signatures or timestamps. Stored response body+status is returned on duplicate.
+* [at_compartment=8] Idempotency for any external webhook source must key on the provider's event identifier (e.g. Stripe `event.id`), never on delivery-level signatures or timestamps. Stored response body+status is returned on duplicate.
 </PROJECT_RULES>
 <CONSTRAINTS>
-* Stripe webhook signatures and timestamps are regenerated per delivery attempt — they CANNOT be used as idempotency keys because retries of the same event produce different signatures.
+* [at_compartment=8] Stripe webhook signatures and timestamps are regenerated per delivery attempt — they CANNOT be used as idempotency keys because retries of the same event produce different signatures.
 </CONSTRAINTS>
 <ARCHITECTURE>
-* Webhook idempotency uses a write-through pattern: the handler's full response is captured inside the same transaction that records the event_id, so replays return byte-identical responses without re-executing side effects.
+* [at_compartment=8] Webhook idempotency uses a write-through pattern: the handler's full response is captured inside the same transaction that records the event_id, so replays return byte-identical responses without re-executing side effects.
 </ARCHITECTURE>
 <CONFIG_VALUES>
-* `billing.stripe_event_idempotency` table; primary key on `event_id`; row TTL 90 days; wrapper in `internal/billing/webhooks/idempotent.go`.
+* [at_compartment=8] `billing.stripe_event_idempotency` table; primary key on `event_id`; row TTL 90 days; wrapper in `internal/billing/webhooks/idempotent.go`.
 </CONFIG_VALUES>
 <NAMING>
-* Webhook idempotency table is `billing.stripe_event_idempotency`. Future provider-specific tables follow the pattern `<provider>_event_idempotency`.
+* [at_compartment=8] Webhook idempotency table is `billing.stripe_event_idempotency`. Future provider-specific tables follow the pattern `<provider>_event_idempotency`.
 </NAMING>
 </facts>
 <events>
@@ -703,13 +703,13 @@ JWT refresh; tenant_roles; access_token_ttl=900s; refresh_token_ttl=86400s; auth
 </compartment>
 <facts>
 <CONSTRAINTS>
-* Tethys JWT access tokens carry tenant_roles at issue time; role changes do not invalidate existing tokens — a revoked role remains usable until token expiry (up to access_token_ttl=900 s for clients that don't refresh).
+* [at_compartment=15] Tethys JWT access tokens carry tenant_roles at issue time; role changes do not invalidate existing tokens — a revoked role remains usable until token expiry (up to access_token_ttl=900 s for clients that don't refresh).
 </CONSTRAINTS>
 <PROJECT_RULES>
-* Tethys token refresh must always re-fetch tenant_roles from the DB; never carry role claims forward from the incoming token.
+* [at_compartment=15] Tethys token refresh must always re-fetch tenant_roles from the DB; never carry role claims forward from the incoming token.
 </PROJECT_RULES>
 <CONFIG_VALUES>
-* Tethys token TTLs: access_token_ttl=900 s, refresh_token_ttl=86400 s.
+* [at_compartment=15] Tethys token TTLs: access_token_ttl=900 s, refresh_token_ttl=86400 s.
 </CONFIG_VALUES>
 </facts>
 <events>
@@ -748,10 +748,10 @@ segment_%09d.ts; transcoder/hls/
 </compartment>
 <facts>
 <CONFIG_VALUES>
-* HLS segment filename format: `segment_%09d.ts` (writer in `transcoder/hls/segmenter.go`, manifest builder in `transcoder/hls/playlist.go`).
+* [at_compartment=5] HLS segment filename format: `segment_%09d.ts` (writer in `transcoder/hls/segmenter.go`, manifest builder in `transcoder/hls/playlist.go`).
 </CONFIG_VALUES>
 <PROJECT_RULES>
-* HLS segment indices must be zero-padded to a width sufficient for at least one year of continuous output at the minimum supported segment duration. Lexicographic sortability is required for CDN purge globbing.
+* [at_compartment=5] HLS segment indices must be zero-padded to a width sufficient for at least one year of continuous output at the minimum supported segment duration. Lexicographic sortability is required for CDN purge globbing.
 </PROJECT_RULES>
 </facts>
 <events>
@@ -783,16 +783,16 @@ Partition membership changes now fence planner statistics through partition_epoc
 </compartment>
 <facts>
 <PROJECT_RULES>
-* Any catalog change affecting partition membership needs a planner regression under tests/sql/partition_pruning_regress.slt.
+* [at_compartment=13] Any catalog change affecting partition membership needs a planner regression under tests/sql/partition_pruning_regress.slt.
 </PROJECT_RULES>
 <ARCHITECTURE>
-* Planner stats cache keys include partition_epoch so partition topology changes invalidate selectivity estimates without clearing the whole cache.
+* [at_compartment=13] Planner stats cache keys include partition_epoch so partition topology changes invalidate selectivity estimates without clearing the whole cache.
 </ARCHITECTURE>
 <CONSTRAINTS>
-* Child partition attach and detach can make NDV and selectivity data unsafe even when the parent table schema is unchanged.
+* [at_compartment=13] Child partition attach and detach can make NDV and selectivity data unsafe even when the parent table schema is unchanged.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* New planner cache key field: partition_epoch.
+* [at_compartment=13] New planner cache key field: partition_epoch.
 </CONFIG_VALUES>
 </facts>
 <events>
@@ -826,13 +826,13 @@ CollabPad CRDT ordering now follows document clocks rather than server receive t
 </compartment>
 <facts>
 <ARCHITECTURE>
-* CollabPad orders CRDT operations by (lamport, site_id); server receivedAt is telemetry only.
+* [at_compartment=10] CollabPad orders CRDT operations by (lamport, site_id); server receivedAt is telemetry only.
 </ARCHITECTURE>
 <CONSTRAINTS>
-* WebRTC reconnect can deliver buffered CollabPad ops older than a websocket ack, so receivedAt cannot be used as causal order.
+* [at_compartment=10] WebRTC reconnect can deliver buffered CollabPad ops older than a websocket ack, so receivedAt cannot be used as causal order.
 </CONSTRAINTS>
 <NAMING>
-* CollabPad's editing-site field is named site_id rather than clientId because multiple browser contexts can share one account.
+* [at_compartment=10] CollabPad's editing-site field is named site_id rather than clientId because multiple browser contexts can share one account.
 </NAMING>
 </facts>
 <events>
@@ -868,10 +868,10 @@ bond_table partition 0x7E000–0x7FFFF; pm_static.yml
 </compartment>
 <facts>
 <CONSTRAINTS>
-* nRF SDK 2.6.0 bond manager (with `NRF_FSTORAGE_API_FDS`) writes its bond table to the top 8KB of flash regardless of the partition manifest — the SDK does not consult `pm_static.yml`.
+* [at_compartment=6] nRF SDK 2.6.0 bond manager (with `NRF_FSTORAGE_API_FDS`) writes its bond table to the top 8KB of flash regardless of the partition manifest — the SDK does not consult `pm_static.yml`.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* `bond_table` partition reserved at 0x7E000–0x7FFFF in `pm_static.yml`. OTA pre-swap erase range narrowed to 0x70000–0x7DFFF.
+* [at_compartment=6] `bond_table` partition reserved at 0x7E000–0x7FFFF in `pm_static.yml`. OTA pre-swap erase range narrowed to 0x70000–0x7DFFF.
 </CONFIG_VALUES>
 </facts>
 <events>
@@ -907,10 +907,10 @@ leader election; Lease resource; VESPER_LEASE_DURATION_S; VESPER_RENEW_INTERVAL_
 </compartment>
 <facts>
 <ARCHITECTURE>
-* Vesper controller uses Kubernetes Lease-based leader election; non-holder replicas skip the reconcile loop entirely and only run health probes.
+* [at_compartment=1] Vesper controller uses Kubernetes Lease-based leader election; non-holder replicas skip the reconcile loop entirely and only run health probes.
 </ARCHITECTURE>
 <CONFIG_VALUES>
-* Vesper leader election defaults: VESPER_LEASE_DURATION_S=30, VESPER_RENEW_INTERVAL_S=10, VESPER_ACQUIRE_DEADLINE_S=8 (all overridable via env).
+* [at_compartment=1] Vesper leader election defaults: VESPER_LEASE_DURATION_S=30, VESPER_RENEW_INTERVAL_S=10, VESPER_ACQUIRE_DEADLINE_S=8 (all overridable via env).
 </CONFIG_VALUES>
 </facts>
 
@@ -941,13 +941,13 @@ onPreInstall; onPostInstall; onRemove; schema_version; dependency-declaration or
 </compartment>
 <facts>
 <ARCHITECTURE>
-* boltpkg plugin hooks execute in plugin dependency-declaration order, not registration order; deterministic and matches user expectations about dependency sequencing.
+* [at_compartment=17] boltpkg plugin hooks execute in plugin dependency-declaration order, not registration order; deterministic and matches user expectations about dependency sequencing.
 </ARCHITECTURE>
 <NAMING>
-* boltpkg plugin lifecycle hooks: onPreInstall, onPostInstall, onRemove (src/plugin/types.ts).
+* [at_compartment=17] boltpkg plugin lifecycle hooks: onPreInstall, onPostInstall, onRemove (src/plugin/types.ts).
 </NAMING>
 <PROJECT_RULES>
-* boltpkg plugin manifests must include schema_version; the loader rejects manifests with unrecognized schema versions to prevent silently running mismatched plugins.
+* [at_compartment=17] boltpkg plugin manifests must include schema_version; the loader rejects manifests with unrecognized schema versions to prevent silently running mismatched plugins.
 </PROJECT_RULES>
 </facts>
 <events>
@@ -978,16 +978,16 @@ Subscription MRR history moved into a daily fact table instead of being reconstr
 </compartment>
 <facts>
 <PROJECT_RULES>
-* Northstar DW subscription backfills should use the backfill_subscription_day dbt macro instead of ad hoc DELETE and INSERT queries.
+* [at_compartment=1] Northstar DW subscription backfills should use the backfill_subscription_day dbt macro instead of ad hoc DELETE and INSERT queries.
 </PROJECT_RULES>
 <ARCHITECTURE>
-* Northstar DW answers historical MRR from fct_subscription_day daily snapshots rather than replaying raw billing events at query time.
+* [at_compartment=1] Northstar DW answers historical MRR from fct_subscription_day daily snapshots rather than replaying raw billing events at query time.
 </ARCHITECTURE>
 <CONFIG_VALUES>
-* fct_subscription_day is materialized incrementally with unique key account_id, subscription_id, and date_day.
+* [at_compartment=1] fct_subscription_day is materialized incrementally with unique key account_id, subscription_id, and date_day.
 </CONFIG_VALUES>
 <NAMING>
-* The subscription daily snapshot model is named fct_subscription_day.
+* [at_compartment=1] The subscription daily snapshot model is named fct_subscription_day.
 </NAMING>
 </facts>
 
@@ -1014,10 +1014,10 @@ bucket width 50; K=24; asymmetric expansion down-only first 60s
 </compartment>
 <facts>
 <CONFIG_VALUES>
-* Matchmaking: bucket width 50 MMR, K-factor 24, native-bucket wait 60s, down-only expansion phase 60s, symmetric expansion after 120s.
+* [at_compartment=1] Matchmaking: bucket width 50 MMR, K-factor 24, native-bucket wait 60s, down-only expansion phase 60s, symmetric expansion after 120s.
 </CONFIG_VALUES>
 <ARCHITECTURE>
-* Matchmaking expands the candidate bucket asymmetrically (down-only first) for high-rank players because the skill distribution is right-truncated — there are no buckets above them to expand into, and expanding symmetrically produces visible mismatches.
+* [at_compartment=1] Matchmaking expands the candidate bucket asymmetrically (down-only first) for high-rank players because the skill distribution is right-truncated — there are no buckets above them to expand into, and expanding symmetrically produces visible mismatches.
 </ARCHITECTURE>
 </facts>
 <user_observations>
@@ -1039,7 +1039,7 @@ PDF page rotation is captured before OCR rasterization so Tesseract sees the cor
 </compartment>
 <facts>
 <CONSTRAINTS>
-* QuillOCR cannot rely on pdfimages output for page rotation when Poppler emits JBIG2 masks; rotation must be read from pdfinfo before rasterization.
+* [at_compartment=8] QuillOCR cannot rely on pdfimages output for page rotation when Poppler emits JBIG2 masks; rotation must be read from pdfinfo before rasterization.
 </CONSTRAINTS>
 </facts>
 <events>
@@ -1069,13 +1069,13 @@ Synonym edits are now shipped by building and promoting a shadow index, not by r
 </compartment>
 <facts>
 <PROJECT_RULES>
-* Search schema changes and synonym changes ship through the same shadow-index promotion workflow.
+* [at_compartment=1] Search schema changes and synonym changes ship through the same shadow-index promotion workflow.
 </PROJECT_RULES>
 <ARCHITECTURE>
-* Synonym changes are applied by building a shadow index and swapping aliases, not by reloading the hot index in place.
+* [at_compartment=1] Synonym changes are applied by building a shadow index and swapping aliases, not by reloading the hot index in place.
 </ARCHITECTURE>
 <NAMING>
-* The paired search aliases are products_live and products_next.
+* [at_compartment=1] The paired search aliases are products_live and products_next.
 </NAMING>
 </facts>
 
@@ -1096,10 +1096,10 @@ Ranked duo matchmaking now preserves parties even when it increases queue time.
 </compartment>
 <facts>
 <PROJECT_RULES>
-* Arcade Relay matchmaker must not split a party_id across ranked lobbies; widen match criteria before breaking party constraints.
+* [at_compartment=1] Arcade Relay matchmaker must not split a party_id across ranked lobbies; widen match criteria before breaking party constraints.
 </PROJECT_RULES>
 <CONFIG_VALUES>
-* Arcade Relay ranked_duo MMR window widens by 75 every 15s up to 450.
+* [at_compartment=1] Arcade Relay ranked_duo MMR window widens by 75 every 15s up to 450.
 </CONFIG_VALUES>
 </facts>
 
@@ -1122,7 +1122,7 @@ snapshots/dim_customer.sql; strategy=timestamp on updated_at
 </compartment>
 <facts>
 <PROJECT_RULES>
-* Type-2 SCD modeling uses dbt snapshots with the `timestamp` strategy. Hand-rolled SCD via triggers/UDFs is not permitted because it has no race-free coordination across concurrent upstream loads.
+* [at_compartment=1] Type-2 SCD modeling uses dbt snapshots with the `timestamp` strategy. Hand-rolled SCD via triggers/UDFs is not permitted because it has no race-free coordination across concurrent upstream loads.
 </PROJECT_RULES>
 </facts>
 
@@ -1161,10 +1161,10 @@ tesseract=5.3.3; docker/ocr/Dockerfile; upstream #4117
 </compartment>
 <facts>
 <CONFIG_VALUES>
-* `docker/ocr/Dockerfile` pins `tesseract-ocr=5.3.3` with apt version + SHA pin. Unpin only after upstream #4117 resolves.
+* [at_compartment=10] `docker/ocr/Dockerfile` pins `tesseract-ocr=5.3.3` with apt version + SHA pin. Unpin only after upstream #4117 resolves.
 </CONFIG_VALUES>
 <CONSTRAINTS>
-* Tesseract 5.3.4 regresses multi-column layout detection (column-detection heuristic in LSTM postprocessing changed). Single-column accuracy is unaffected.
+* [at_compartment=10] Tesseract 5.3.4 regresses multi-column layout detection (column-detection heuristic in LSTM postprocessing changed). Single-column accuracy is unaffected.
 </CONSTRAINTS>
 </facts>
 <events>
@@ -1196,10 +1196,10 @@ Snapbench recording examples became runnable instead of descriptive only.
 </compartment>
 <facts>
 <CONFIG_VALUES>
-* Snapbench's default snapshot directory is .snapbench/.
+* [at_compartment=1] Snapbench's default snapshot directory is .snapbench/.
 </CONFIG_VALUES>
 <NAMING>
-* The Snapbench capture subcommand is named snapbench record.
+* [at_compartment=1] The Snapbench capture subcommand is named snapbench record.
 </NAMING>
 </facts>
 <user_observations>
@@ -1241,7 +1241,7 @@ HLS; pts discontinuity; last_pts; -copyts; hls.go
 </compartment>
 <facts>
 <CONSTRAINTS>
-* Meridian's ffmpeg HLS mux requires the -copyts flag when chaining segments; without it pts is rescaled per-segment and playback gaps appear at boundaries under some codec configurations.
+* [at_compartment=8] Meridian's ffmpeg HLS mux requires the -copyts flag when chaining segments; without it pts is rescaled per-segment and playback gaps appear at boundaries under some codec configurations.
 </CONSTRAINTS>
 </facts>
 <events>
@@ -1275,7 +1275,7 @@ post_bulk_load hook; internal/storage/loader.go
 </compartment>
 <facts>
 <ARCHITECTURE>
-* Bulk-load paths are responsible for refreshing planner statistics on the tables they touch — the planner does not auto-trigger ANALYZE on bulk-loaded tables, and stale stats cause it to choose sequential scans over covering indexes.
+* [at_compartment=1] Bulk-load paths are responsible for refreshing planner statistics on the tables they touch — the planner does not auto-trigger ANALYZE on bulk-loaded tables, and stale stats cause it to choose sequential scans over covering indexes.
 </ARCHITECTURE>
 </facts>
 
@@ -1310,7 +1310,7 @@ Polaris; data/preprocessed/; preprocessor.py; polaris.preprocess; preprocess.yam
 </compartment>
 <facts>
 <CONFIG_VALUES>
-* Polaris preprocessed dataset cache dir: data/preprocessed/; triggered via python -m polaris.preprocess --config configs/preprocess.yaml; cache key: dataset name + SHA256 of preprocessing config.
+* [at_compartment=1] Polaris preprocessed dataset cache dir: data/preprocessed/; triggered via python -m polaris.preprocess --config configs/preprocess.yaml; cache key: dataset name + SHA256 of preprocessing config.
 </CONFIG_VALUES>
 </facts>
 
@@ -1332,10 +1332,10 @@ The SKU importer now defaults to a safe preview workflow instead of assuming liv
 </compartment>
 <facts>
 <PROJECT_RULES>
-* New operational import commands should default to preview mode unless an explicit apply flag is present.
+* [at_compartment=15] New operational import commands should default to preview mode unless an explicit apply flag is present.
 </PROJECT_RULES>
 <CONFIG_VALUES>
-* Destructive execution flag: --apply; preview mode is the default when it is absent.
+* [at_compartment=15] Destructive execution flag: --apply; preview mode is the default when it is absent.
 </CONFIG_VALUES>
 </facts>
 <events>
@@ -1367,7 +1367,7 @@ Invalid IoT telemetry is retained in a DLQ instead of silently disappearing.
 </compartment>
 <facts>
 <CONFIG_VALUES>
-* BeaconMesh malformed raw telemetry is routed to Kafka topic telemetry.raw.dlq.v2.
+* [at_compartment=1] BeaconMesh malformed raw telemetry is routed to Kafka topic telemetry.raw.dlq.v2.
 </CONFIG_VALUES>
 </facts>
 
@@ -1388,7 +1388,7 @@ Mobile offline sync shipped with a narrow notes-only scope.
 </compartment>
 <facts>
 <CONFIG_VALUES>
-* Harbor Notes offline sync MVP includes note title and body only; attachments and comment threads remain online-only.
+* [at_compartment=1] Harbor Notes offline sync MVP includes note title and body only; attachments and comment threads remain online-only.
 </CONFIG_VALUES>
 </facts>
 
@@ -1413,10 +1413,10 @@ Low-confidence scan rotation is now handled through a manual override path, with
 </compartment>
 <facts>
 <CONSTRAINTS>
-* OCR angle predictions below a high confidence threshold are not reliable enough for unattended page rotation on messy multi-scan uploads.
+* [at_compartment=19] OCR angle predictions below a high confidence threshold are not reliable enough for unattended page rotation on messy multi-scan uploads.
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* Automatic rotation threshold: angle_confidence 0.98 or higher.
+* [at_compartment=19] Automatic rotation threshold: angle_confidence 0.98 or higher.
 </CONFIG_VALUES>
 </facts>
 <events>
@@ -1487,7 +1487,7 @@ This was a scoped replay, not a lasting data-model change: the useful outcome wa
 </compartment>
 <facts>
 <CONFIG_VALUES>
-* The orders repair workflow is keyed off landed_at partitions rather than invoice_date.
+* [at_compartment=5] The orders repair workflow is keyed off landed_at partitions rather than invoice_date.
 </CONFIG_VALUES>
 </facts>
 <events>
@@ -1530,7 +1530,7 @@ README install path fixed for Apple Silicon.
 </compartment>
 <facts>
 <NAMING>
-* On darwin-arm64 (Apple Silicon), the installed binary path is `/opt/homebrew/bin/loomctl`. On darwin-x86_64 and Linux, it remains `/usr/local/bin/loomctl`.
+* [at_compartment=1] On darwin-arm64 (Apple Silicon), the installed binary path is `/opt/homebrew/bin/loomctl`. On darwin-x86_64 and Linux, it remains `/usr/local/bin/loomctl`.
 </NAMING>
 </facts>
 
@@ -1549,7 +1549,7 @@ Naming cleanup in the billing service.
 </compartment>
 <facts>
 <NAMING>
-* Billing math helpers live in package `invoiceMath` (rounding, proration, tax-base computation). The prior name `bilUtil` is deprecated.
+* [at_compartment=1] Billing math helpers live in package `invoiceMath` (rounding, proration, tax-base computation). The prior name `bilUtil` is deprecated.
 </NAMING>
 </facts>
 
@@ -1591,7 +1591,7 @@ kind; ci/kind-config.yaml; kindest/node:v1.29.2; integration.yml
 </compartment>
 <facts>
 <CONFIG_VALUES>
-* Vesper CI kind cluster: config ci/kind-config.yaml, node image kindest/node:v1.29.2.
+* [at_compartment=1] Vesper CI kind cluster: config ci/kind-config.yaml, node image kindest/node:v1.29.2.
 </CONFIG_VALUES>
 </facts>
 
@@ -1645,7 +1645,7 @@ False start: attempted-and-reverted controller-runtime cache bypass.
 </compartment>
 <facts>
 <CONSTRAINTS>
-* controller-runtime's cache is itself informer-backed; "going direct to informers" doesn't remove any indirection and gives no latency benefit.
+* [at_compartment=18] controller-runtime's cache is itself informer-backed; "going direct to informers" doesn't remove any indirection and gives no latency benefit.
 </CONSTRAINTS>
 </facts>
 <events>
@@ -1763,7 +1763,7 @@ Captured high-load CAN bus limitation in firmware docs.
 </compartment>
 <facts>
 <CONSTRAINTS>
-* CAN bus arbitration on the current MCU fails under >80% bus load; requires priority inversion mitigation in the driver.
+* [at_compartment=1] CAN bus arbitration on the current MCU fails under >80% bus load; requires priority inversion mitigation in the driver.
 </CONSTRAINTS>
 </facts>
 
@@ -1810,6 +1810,6 @@ Docs examples section was renamed.
 </compartment>
 <facts>
 <NAMING>
-* AstraKit's docs navigation label for examples is "Cookbook", not "Recipes".
+* [at_compartment=1] AstraKit's docs navigation label for examples is "Cookbook", not "Recipes".
 </NAMING>
 </facts>
