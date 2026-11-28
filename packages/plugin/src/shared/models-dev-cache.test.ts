@@ -703,14 +703,18 @@ describe("getSdkContextLimit prompt_only pre-carve arm", () => {
         ).toBe(167000);
     });
 
-    test("status attributes a learned prompt cap to the provider refusal", async () => {
+    test("a learned prompt cap preserves the catalog source label", async () => {
         await seed();
         const geometry = getSdkWindowGeometry("anthropic", "prov-model", 150_000, {
             detectedLimitProvenance: "prompt_only",
         });
         expect(geometry?.usableSoft).toBe(150_000);
         expect(geometry?.usableHard).toBe(150_000);
-        expect(formatWindowSource(geometry)).toBe("provider refusal");
+        expect(formatWindowSource(geometry)).toBe("catalog");
+        const combined = getSdkWindowGeometry("anthropic", "prov-model", 150_000, {
+            detectedLimitProvenance: "combined",
+        });
+        expect(formatWindowSource(combined)).toBe("detected");
     });
 
     test("combined detection narrows raw context before reservation", async () => {

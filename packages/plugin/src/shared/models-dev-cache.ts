@@ -670,7 +670,6 @@ export function getSdkWindowGeometry(
         ...result,
         usableSoft,
         usableHard: Math.max(usableSoft, Math.min(result.usableHard, promptOnlyDetected)),
-        derivation: { ...result.derivation, windowSource: "detected" },
     };
 }
 
