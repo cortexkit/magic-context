@@ -39,6 +39,13 @@ import { buildMockHistorianPayload } from "../src/mock-historian";
 const HISTORIAN_MARKER = "the hippocampus of a long-running coding agent";
 const WALL_TOKENS = 40_000;
 const TURNS = 18;
+// Case E's user ballast per turn, and the room its recovery request must keep
+// under the wall. With a 1,500-token ballast the recovery request landed within
+// a few dozen tokens of the wall, so a small change in the fixed prompt (system
+// text, tool descriptions) decided the result. At 1,300 it lands about 1,900
+// tokens under the wall.
+const E_USER_BALLAST_TOKENS = 1_300;
+const E_RECOVERY_MARGIN_TOKENS = 500;
 
 function isHistorian(body: Record<string, unknown>): boolean {
     const sys = body.system;
@@ -346,6 +353,7 @@ describe("issue 538: engine rejects oversized prompts before any model call", ()
             const { turns } = await runCase({
                 label: "E",
                 modelContextLimit: 200_000,
+                userBallastTokens: E_USER_BALLAST_TOKENS,
                 wallErrorMessage: () =>
                     "AI_APICallError: prepared prompt exceeds Engine max_context 262144",
             });
@@ -355,6 +363,16 @@ describe("issue 538: engine rejects oversized prompts before any model call", ()
             expect(turns.some((turn) => turn.overflowDetected > 0)).toBe(true);
             const next = turns.find((turn) => turn.turn === (wallTurn ?? 0) + 1);
             expect(next?.bumpedTo95).toBe(1);
+            // The reported limit (262144) is far above the mock wall, so recovery
+            // only removes what the new history summary covers. Check the room that
+            // leaves before checking the request was served, so a fixture that has
+            // outgrown its margin says so instead of looking like a broken recovery.
+            const room = WALL_TOKENS - (next?.mainRequestTokens ?? Number.POSITIVE_INFINITY);
+            if (room < E_RECOVERY_MARGIN_TOKENS) {
+                throw new Error(
+                    `case E's recovery request has ${room} tokens of room under the ${WALL_TOKENS}-token wall (want at least ${E_RECOVERY_MARGIN_TOKENS}): the fixture's margin is used up; lower E_USER_BALLAST_TOKENS`,
+                );
+            }
             expect(next?.rejected).toBe(false);
         },
         900_000,
