@@ -1,9 +1,9 @@
 import { expect, spyOn, test } from "bun:test";
-import { getCompartments } from "../../features/magic-context/compartment-storage";
 import {
     patchSessionMeta,
     sessionMetaFixtureRow,
 } from "../../features/magic-context/__tests__/session-meta-fixture";
+import { getCompartments } from "../../features/magic-context/compartment-storage";
 import { clearCachedM0M1 } from "../../features/magic-context/storage-meta-shared";
 import { getSlot } from "../../hooks/magic-context/lkg-slot";
 import * as renderOptions from "../../hooks/magic-context/render-options";

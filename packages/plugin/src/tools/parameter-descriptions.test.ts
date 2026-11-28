@@ -36,7 +36,8 @@ describe("parameter descriptions match runtime behavior", () => {
             ids: "Send on every call — one id for update, one or more for archive, two or more distinct ids of memories in the same category for merge, 1–20 for get; write takes an empty list.",
         });
         expect(LIGHT_PARAMETER_DESCRIPTIONS.ctx_memory).toMatchObject({
-            content: "Send on every call: the fact (write, update, merge); empty string for archive/get.",
+            content:
+                "Send on every call: the fact (write, update, merge); empty string for archive/get.",
             category:
                 "Send on every call: kind for write; current category for update/merge; any category for archive/get (ignored).",
             ids: "Send on every call: one id for update, 1+ for archive, 2+ distinct same-category ids for merge, 1–20 for get; write: empty list.",

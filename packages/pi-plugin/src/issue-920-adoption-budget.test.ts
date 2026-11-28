@@ -14,12 +14,12 @@ import {
 	guardSqliteTransformPass,
 	withSqliteTransformPass,
 } from "@magic-context/core/shared/sqlite";
+import { patchSessionMeta } from "../../plugin/src/features/magic-context/__tests__/session-meta-fixture";
 import {
 	__test,
 	clearContextHandlerSession,
 	registerPiContextHandler,
 } from "./context-handler";
-import { patchSessionMeta } from "../../plugin/src/features/magic-context/__tests__/session-meta-fixture";
 import { PiContextDeadlineError } from "./pi-context-budget";
 import { piMessageEntryFingerprint } from "./pi-message-identity";
 import {

@@ -1,8 +1,8 @@
 /// <reference types="bun-types" />
 
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
-import { releaseCompartmentLease } from "../../features/magic-context/compartment-lease";
 import { sessionMetaFixtureRow } from "../../features/magic-context/__tests__/session-meta-fixture";
+import { releaseCompartmentLease } from "../../features/magic-context/compartment-lease";
 import {
     appendCompartments,
     clearRecompStaging,
