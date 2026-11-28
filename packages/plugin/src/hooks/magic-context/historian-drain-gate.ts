@@ -5,6 +5,16 @@ import { deriveProtectedTailTokenTarget, selectPerRunCap } from "./protected-tai
 
 const loggedWindows = new WeakMap<Database, Map<string, number>>();
 
+/** Keep the quota's cap independent of how much raw history the boundary protects. */
+export function resolveHistorianDrainBudgetGeometry(args: {
+    contextLimit: number;
+    executeThresholdPercentage: number;
+    usagePercentage: number;
+}): { usable: number; perRunCap: number } {
+    const target = deriveProtectedTailTokenTarget(args);
+    return { usable: target.usable, perRunCap: selectPerRunCap({ ...args, N: target.N }) };
+}
+
 /** Avoid raw-history reads and prompt fitting when the persisted limiter cannot admit a run. */
 export function isHistorianDrainBudgetSpent(args: {
     db: Database;
@@ -14,11 +24,9 @@ export function isHistorianDrainBudgetSpent(args: {
     usagePercentage: number;
     now?: number;
 }): boolean {
-    const target = deriveProtectedTailTokenTarget(args);
     const state = getProtectedTailDrainBudgetSkip({
         ...args,
-        usable: target.usable,
-        perRunCap: selectPerRunCap({ ...args, N: target.N }),
+        ...resolveHistorianDrainBudgetGeometry(args),
     });
     if (!state) return false;
     let windows = loggedWindows.get(args.db);

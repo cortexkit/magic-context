@@ -76,6 +76,7 @@ import {
     validateStoredCompartments,
 } from "./compartment-runner-validation";
 import { producerSourceLocalBudget } from "./derive-budgets";
+import { resolveHistorianDrainBudgetGeometry } from "./historian-drain-gate";
 import {
     clearRepeatedHistorianFailureWarning,
     takeRepeatedHistorianFailureWarning,
@@ -791,7 +792,6 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             );
         }
 
-        const perRunCap = selectPerRunCap(boundarySnapshot);
         if (
             !deps.forceDrainQuota &&
             shouldWaitForNewHistorianHistory(boundarySnapshot, {
@@ -806,12 +806,21 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             );
             return;
         }
-        const usable = Math.max(
-            1,
-            Math.round(
-                (boundarySnapshot.contextLimit * boundarySnapshot.executeThresholdPercentage) / 100,
-            ),
-        );
+        const usagePercentage = deps.drainBudgetUsagePercentage ?? boundarySnapshot.usagePercentage;
+        const { usable, perRunCap } =
+            deps.drainBudgetUsagePercentage === undefined
+                ? {
+                      usable: Math.max(
+                          1,
+                          Math.round(
+                              (boundarySnapshot.contextLimit *
+                                  boundarySnapshot.executeThresholdPercentage) /
+                                  100,
+                          ),
+                      ),
+                      perRunCap: selectPerRunCap(boundarySnapshot),
+                  }
+                : resolveHistorianDrainBudgetGeometry({ ...boundarySnapshot, usagePercentage });
         const reserve = deps.forceDrainQuota
             ? { ok: true as const, reservation: null }
             : reserveProtectedTailDrainTokens({
@@ -819,7 +828,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                   sessionId,
                   runId: crypto.randomUUID(),
                   trueRawTokens: boundarySnapshot.summaryRemovedEligibleTokens,
-                  usagePercentage: boundarySnapshot.usagePercentage,
+                  usagePercentage,
                   usable,
                   perRunCap,
                   executeThresholdPercentage: boundarySnapshot.executeThresholdPercentage,

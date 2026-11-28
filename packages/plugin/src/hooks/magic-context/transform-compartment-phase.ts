@@ -111,6 +111,7 @@ interface RunCompartmentPhaseArgs {
     boundaryContextLimit: number;
     boundaryExecuteThresholdPercentage: number;
     boundaryUsage: ContextUsage;
+    drainBudgetUsagePercentage?: number;
     boundaryUsageSource: "live" | "persisted" | "provisional-zero" | "manual-none";
     client?: PluginContext["client"];
     db: ContextDatabase;
@@ -204,7 +205,7 @@ export function runCompartmentPhase(
             sessionId: args.sessionId,
             contextLimit: args.boundaryContextLimit,
             executeThresholdPercentage: args.boundaryExecuteThresholdPercentage,
-            usagePercentage: args.boundaryUsage.percentage,
+            usagePercentage: args.drainBudgetUsagePercentage ?? args.boundaryUsage.percentage,
         })
     ) {
         if (args.sessionMeta.compartmentInProgress) {
@@ -459,6 +460,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             sessionId: args.sessionId,
             historianChunkTokens: args.historianChunkTokens,
             boundarySnapshot,
+            drainBudgetUsagePercentage: args.drainBudgetUsagePercentage,
             recoveryTriggerReason,
             currentContextLimit: args.boundaryContextLimit,
             historyBudgetTokens: args.historyBudgetTokens,
@@ -579,7 +581,8 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                     sessionId: args.sessionId,
                     contextLimit: args.boundaryContextLimit,
                     executeThresholdPercentage: args.boundaryExecuteThresholdPercentage,
-                    usagePercentage: args.boundaryUsage.percentage,
+                    usagePercentage:
+                        args.drainBudgetUsagePercentage ?? args.boundaryUsage.percentage,
                 })
             ) {
                 sessionLog(
@@ -635,7 +638,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             sessionId: args.sessionId,
             contextLimit: args.boundaryContextLimit,
             executeThresholdPercentage: args.boundaryExecuteThresholdPercentage,
-            usagePercentage: args.boundaryUsage.percentage,
+            usagePercentage: args.drainBudgetUsagePercentage ?? args.boundaryUsage.percentage,
         });
     }
 
@@ -684,6 +687,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                     sessionId: args.sessionId,
                     historianChunkTokens: args.historianChunkTokens,
                     boundarySnapshot: args.preResolvedBoundarySnapshot,
+                    drainBudgetUsagePercentage: args.drainBudgetUsagePercentage,
                     currentContextLimit: args.boundaryContextLimit,
                     historyBudgetTokens: args.historyBudgetTokens,
                     historianTimeoutMs: args.historianTimeoutMs,

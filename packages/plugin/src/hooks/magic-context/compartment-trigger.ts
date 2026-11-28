@@ -500,6 +500,7 @@ export function checkCompartmentTrigger(
     reclaimRide?: ReclaimRideSignals & { permission?: ReclaimRidePermissionGate },
     eligiblePendingDropTagIds?: ReadonlySet<number>,
     primaryExecute = false,
+    drainBudgetUsagePercentage?: number,
 ): CompartmentTriggerResult {
     if (usage.percentage < executeThresholdPercentage) {
         writeExecuteReclaimState(db, sessionId, { floorOrdinal: null, floorPromptId: null });
@@ -516,7 +517,7 @@ export function checkCompartmentTrigger(
         isHistorianDrainBudgetSpent({
             db,
             sessionId,
-            usagePercentage: usage.percentage,
+            usagePercentage: drainBudgetUsagePercentage ?? usage.percentage,
             contextLimit: resolveBoundaryContextLimit(usage, contextLimit),
             executeThresholdPercentage,
         })

@@ -19,6 +19,14 @@
             "hosts": ["opencode2"]
         },
         {
+            "path": "tests/provider-overflow-drain-budget.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 1 provider size rejection with an exhausted historian budget and no bypass; the next turn summarizes, removes the oversized tool result, and fits the mock window. A second arm starts below the bypass exit line. PID lsof proves throwaway stores.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["opencode"]
+        },
+        {
             "path": "tests/dreamer-budget-finalize-oc1.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

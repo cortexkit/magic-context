@@ -84,6 +84,7 @@ import { replayCavemanCompression } from "./caveman-cleanup";
 import { commitCompactionModeRecord, reconcileCompactionMode } from "./compaction-off-transition";
 import { getActiveCompartmentRun, startCompartmentAgent } from "./compartment-runner";
 import {
+    BLOCK_UNTIL_DONE_PERCENTAGE,
     buildTriggerInMemoryTail,
     checkCompartmentTrigger,
     getProactiveCompartmentTriggerPercentage,
@@ -2227,6 +2228,13 @@ export function createTransform(deps: TransformDeps) {
                 : null;
         const boundaryUsageForProtectedTail = persistedUsageFreshForBoundary ?? contextUsageEarly;
         const boundaryUsageSource = persistedUsageFreshForBoundary ? "persisted" : "live";
+        // A provider rejection proves emergency pressure even when the last
+        // measured request was small. Only quota admission uses that proof;
+        // the boundary still protects history according to the stored usage.
+        const drainBudgetUsagePercentage =
+            emergencyRecoveryArmed && emergencyRecoveryOrigin === "provider_overflow"
+                ? Math.max(BLOCK_UNTIL_DONE_PERCENTAGE, contextUsageEarly.percentage)
+                : undefined;
 
         // A cold-pass usage reset must not hide the last matched usable window.
         // For catalog-absent models, rendering against the 60K default here would
@@ -2480,7 +2488,8 @@ export function createTransform(deps: TransformDeps) {
                     sessionId,
                     contextLimit: boundaryContextLimit,
                     executeThresholdPercentage: boundaryExecuteThreshold,
-                    usagePercentage: boundaryUsageForProtectedTail.percentage,
+                    usagePercentage:
+                        drainBudgetUsagePercentage ?? boundaryUsageForProtectedTail.percentage,
                 })
             )
                 return false;
@@ -2538,6 +2547,7 @@ export function createTransform(deps: TransformDeps) {
                     historianChunkTokens:
                         historianRun?.chunkTokens ?? deps.getHistorianChunkTokens?.() ?? 20_000,
                     boundarySnapshot: boundarySnapshot ?? undefined,
+                    drainBudgetUsagePercentage,
                     recoveryTriggerReason: emergencyRecoveryArmed
                         ? "overflow_recovery"
                         : urgent
@@ -2862,6 +2872,7 @@ export function createTransform(deps: TransformDeps) {
                     },
                     pendingDropEligibility.read(sessionId, dropProjectionKey()),
                     schedulerDecision === "execute",
+                    drainBudgetUsagePercentage,
                 );
                 if (triggerResult.shouldFire) {
                     sessionLog(
@@ -3382,6 +3393,7 @@ export function createTransform(deps: TransformDeps) {
             boundaryContextLimit,
             boundaryExecuteThresholdPercentage: boundaryExecuteThreshold,
             boundaryUsage: boundaryUsageForProtectedTail,
+            drainBudgetUsagePercentage,
             boundaryUsageSource,
             preResolvedBoundarySnapshot: triggerBoundarySnapshot,
             projectRecoveryRequest,
