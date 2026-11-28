@@ -197,6 +197,11 @@ export interface ProtectedTailDrainBudgetState {
     limitTokens: number;
 }
 
+export interface ProtectedTailDrainSkip {
+    reason: "budget-spent" | "failure-backoff";
+    nextEligibleAt: number;
+}
+
 export interface ProtectedTailDrainReserveResult {
     ok: boolean;
     reservedTokens: number;
@@ -204,6 +209,7 @@ export interface ProtectedTailDrainReserveResult {
     reservation: ProtectedTailDrainReservation | null;
     budgetState: ProtectedTailDrainBudgetState | null;
     skippedReason?: string;
+    drainSkip?: ProtectedTailDrainSkip;
 }
 
 /** Describe the internal limiter without implying that the model provider rejected a request. */
@@ -857,6 +863,22 @@ function drainFailureBackoffActive(meta: ProtectedTailMeta, now: number): boolea
     );
 }
 
+function describeDrainSkip(
+    meta: ProtectedTailMeta,
+    bypassSuspended: boolean,
+): ProtectedTailDrainSkip {
+    const resetAt = meta.protectedTailDrainWindowStartedAt + DRAIN_WINDOW_MS;
+    return bypassSuspended
+        ? {
+              reason: "failure-backoff",
+              nextEligibleAt: Math.min(
+                  resetAt,
+                  meta.historianDrainFailureAt + EMERGENCY_DRAIN_FAILURE_BACKOFF_MS,
+              ),
+          }
+        : { reason: "budget-spent", nextEligibleAt: resetAt };
+}
+
 /** Cheap admission check; the runner still reserves atomically before invoking a model. */
 export function getProtectedTailDrainBudgetSkip(args: {
     db: Database;
@@ -866,7 +888,7 @@ export function getProtectedTailDrainBudgetSkip(args: {
     perRunCap: number;
     executeThresholdPercentage: number;
     now?: number;
-}): (ProtectedTailDrainBudgetState & { nextEligibleAt: number }) | null {
+}): (ProtectedTailDrainBudgetState & ProtectedTailDrainSkip) | null {
     const now = args.now ?? Date.now();
     const meta = loadProtectedTailMeta(args.db, args.sessionId);
     const latch = resolvedEmergencyDrainLatch(
@@ -894,15 +916,9 @@ export function getProtectedTailDrainBudgetSkip(args: {
     if (meta.protectedTailDrainTokens < limitTokens) return null;
     if (latch > 0 && !drainFailureBackoffActive(meta, now)) return null;
     return {
+        ...describeDrainSkip(meta, latch > 0),
         windowStartedAt: startedAt,
         resetsAt: startedAt + DRAIN_WINDOW_MS,
-        nextEligibleAt:
-            latch > 0
-                ? Math.min(
-                      startedAt + DRAIN_WINDOW_MS,
-                      meta.historianDrainFailureAt + EMERGENCY_DRAIN_FAILURE_BACKOFF_MS,
-                  )
-                : startedAt + DRAIN_WINDOW_MS,
         resetInMs: startedAt + DRAIN_WINDOW_MS - now,
         spentTokens: meta.protectedTailDrainTokens,
         limitTokens,
@@ -1012,6 +1028,7 @@ export function reserveProtectedTailDrainTokens(args: {
                 result = {
                     ...result,
                     budgetState: budgetState(meta.protectedTailDrainTokens),
+                    drainSkip: describeDrainSkip(meta, latchActive && inFailureBackoff),
                 };
                 return;
             }

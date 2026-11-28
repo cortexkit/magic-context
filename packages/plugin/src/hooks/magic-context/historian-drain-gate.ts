@@ -1,9 +1,27 @@
-import { getProtectedTailDrainBudgetSkip } from "../../features/magic-context/storage-meta-persisted";
+import {
+    getProtectedTailDrainBudgetSkip,
+    type ProtectedTailDrainSkip,
+} from "../../features/magic-context/storage-meta-persisted";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
 import { deriveProtectedTailTokenTarget, selectPerRunCap } from "./protected-tail-boundary";
 
 const loggedWindows = new WeakMap<Database, Map<string, number>>();
+
+export type HistorianDrainSkipReporter = (skip: ProtectedTailDrainSkip) => void;
+
+/** A pass may try several admission paths; the first quota refusal explains them all. */
+export function reportProviderRecoveryDrainSkip(sessionId: string): HistorianDrainSkipReporter {
+    let logged = false;
+    return (skip) => {
+        if (logged) return;
+        logged = true;
+        sessionLog(
+            sessionId,
+            `historian skip during provider recovery: ${skip.reason}; next eligible at ${new Date(skip.nextEligibleAt).toISOString()}`,
+        );
+    };
+}
 
 /** Keep the quota's cap independent of how much raw history the boundary protects. */
 export function resolveHistorianDrainBudgetGeometry(args: {
@@ -23,12 +41,17 @@ export function isHistorianDrainBudgetSpent(args: {
     executeThresholdPercentage: number;
     usagePercentage: number;
     now?: number;
+    reportSkip?: HistorianDrainSkipReporter;
 }): boolean {
     const state = getProtectedTailDrainBudgetSkip({
         ...args,
         ...resolveHistorianDrainBudgetGeometry(args),
     });
     if (!state) return false;
+    if (args.reportSkip) {
+        args.reportSkip(state);
+        return true;
+    }
     let windows = loggedWindows.get(args.db);
     if (!windows) {
         windows = new Map();

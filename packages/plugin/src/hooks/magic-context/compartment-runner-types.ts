@@ -161,6 +161,7 @@ export interface CompartmentRunnerDeps<
     boundarySnapshot?: ProtectedTailBoundarySnapshot;
     /** Provider-overflow pressure for quota decisions, not for sizing the protected tail. */
     drainBudgetUsagePercentage?: number;
+    reportDrainSkip?: import("./historian-drain-gate").HistorianDrainSkipReporter;
     /** Optional stale-snapshot refresh hook. Manual wrapup uses this so stale
      *  snapshots re-resolve with the keep-watermark override instead of falling
      *  back to normal pressure math. */

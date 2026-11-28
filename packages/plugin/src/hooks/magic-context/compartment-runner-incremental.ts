@@ -834,7 +834,8 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                   executeThresholdPercentage: boundarySnapshot.executeThresholdPercentage,
               });
         if (!reserve.ok) {
-            sessionLog(sessionId, describeProtectedTailDrainBudgetSkip(reserve));
+            if (deps.reportDrainSkip && reserve.drainSkip) deps.reportDrainSkip(reserve.drainSkip);
+            else sessionLog(sessionId, describeProtectedTailDrainBudgetSkip(reserve));
             telemetry.status = "noop";
             telemetry.failureReason = "internal protected-tail drain budget spent";
             return;

@@ -208,7 +208,11 @@ import {
 	readExecuteReclaimState,
 } from "@magic-context/core/hooks/magic-context/execute-reclaim";
 import { foldExecutesThisPass } from "@magic-context/core/hooks/magic-context/fold-execution-gate";
-import { isHistorianDrainBudgetSpent } from "@magic-context/core/hooks/magic-context/historian-drain-gate";
+import {
+	type HistorianDrainSkipReporter,
+	isHistorianDrainBudgetSpent,
+	reportProviderRecoveryDrainSkip,
+} from "@magic-context/core/hooks/magic-context/historian-drain-gate";
 import {
 	describeHistorianJoinRefusal,
 	type HistorianRunProgress,
@@ -6294,6 +6298,9 @@ export function registerPiContextHandler(
 			if (!options.compactionOff)
 				assertPiTagSnapshotReady(options.db, sessionId);
 			let historianEvaluatedThisPass = false;
+			const reportDrainSkip = pipelineArgs.providerOverflowRecovery
+				? reportProviderRecoveryDrainSkip(sessionId)
+				: undefined;
 			// A subagent has no summarizer (ARCHITECTURE.md, Session modes).
 			const historian = sessionMeta.isSubagent ? undefined : options.historian;
 			const scheduleHistorian = (
@@ -6339,6 +6346,7 @@ export function registerPiContextHandler(
 								inputTokens: usageInputTokens,
 							},
 							minimumPercentage: usagePercentage,
+							reportDrainSkip,
 							liveIsRawBranchEstimate: piLiveUsageIsRawBranchEstimate,
 							historianStateSnapshot: historianStateForPass,
 							publishedHistoryRide: isCacheBusting,
@@ -7300,6 +7308,7 @@ export function registerPiContextHandler(
 											inputTokens: usageInputTokens,
 										},
 										minimumPercentage: 95,
+										reportDrainSkip,
 										publishedHistoryRide: false,
 										signedThinkingHeld: result.strictThinkingKept,
 										historianStateSnapshot: loadPiHistorianStateSnapshot(
@@ -8378,6 +8387,7 @@ function spawnPiHistorianRun(args: {
 	currentContextLimit: number;
 	fallbackModelId?: string;
 	recoveryTriggerReason?: PiHistorianDeps["recoveryTriggerReason"];
+	reportDrainSkip?: HistorianDrainSkipReporter;
 }): void {
 	const {
 		pi,
@@ -8462,6 +8472,7 @@ function spawnPiHistorianRun(args: {
 						return isSaneLimit(window) ? window : undefined;
 					},
 					boundarySnapshot: runBoundary,
+					reportDrainSkip: args.reportDrainSkip,
 					refreshBoundarySnapshot,
 					currentContextLimit,
 					historianTimeoutMs: historian.timeoutMs,
@@ -8647,6 +8658,7 @@ function maybeFireHistorian(args: {
 		| ReturnType<NonNullable<ExtensionContext["getContextUsage"]>>
 		| undefined;
 	minimumPercentage: number;
+	reportDrainSkip?: HistorianDrainSkipReporter;
 	historianStateSnapshot: PiHistorianStateSnapshot;
 	publishedHistoryRide: boolean;
 	primaryExecute?: boolean;
@@ -8859,6 +8871,7 @@ function maybeFireHistorian(args: {
 			contextLimit: boundaryContextLimit,
 			executeThresholdPercentage: triggerInputs.executeThresholdPercentage,
 			usagePercentage: usage.percentage,
+			reportSkip: args.reportDrainSkip,
 		})
 	) {
 		if (sessionMeta.compartmentInProgress) {
@@ -8958,6 +8971,7 @@ function maybeFireHistorian(args: {
 				provider,
 				unregister,
 				boundarySnapshot: snapshot,
+				reportDrainSkip: args.reportDrainSkip,
 				recoveryTriggerReason: "history_retirement",
 				refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
 				currentContextLimit: boundaryContextLimit,
@@ -8995,6 +9009,7 @@ function maybeFireHistorian(args: {
 					provider,
 					unregister,
 					boundarySnapshot: prepareRecoveryBoundary,
+					reportDrainSkip: args.reportDrainSkip,
 					recoveryTriggerReason: "startup_recovery",
 					refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
 					currentContextLimit: boundaryContextLimit,
@@ -9045,6 +9060,8 @@ function maybeFireHistorian(args: {
 			},
 			args.eligiblePendingDropTagIds,
 			args.primaryExecute === true,
+			undefined,
+			args.reportDrainSkip,
 		);
 
 		if (!trigger.shouldFire) {
@@ -9129,6 +9146,7 @@ function maybeFireHistorian(args: {
 					resolveRunnablePiBoundarySnapshot(),
 				triggerBoundarySnapshot: trigger.boundarySnapshot,
 			}),
+			reportDrainSkip: args.reportDrainSkip,
 			refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
 			currentContextLimit: boundaryContextLimit,
 			fallbackModelId: modelKey,

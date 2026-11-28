@@ -45,7 +45,7 @@ async function until<T>(label: string, check: () => T | undefined): Promise<T> {
     throw new Error(`Timed out waiting for ${label}`);
 }
 
-async function recover(belowExit: boolean): Promise<void> {
+async function recover(belowExit: boolean, failHistorian = false): Promise<void> {
     const env = isolatedEnv();
     const root = dirname(env.dataDir);
     execFileSync("git", ["init", "-q", env.workdir], { windowsHide: true });
@@ -74,9 +74,12 @@ async function recover(belowExit: boolean): Promise<void> {
         const record = (kind: (typeof decisions)[number]["kind"]) => decisions.push({ stage, kind, input, hasBlob });
         const usage = { input_tokens: input, output_tokens: 14 };
         if (body.model === historyModel) {
+            record("summary");
+            if (failHistorian && stage === "resend") {
+                return { error: { status: 400, type: "invalid_request_error", message: "Historian unavailable in this fixture." } };
+            }
             const range = historianRangeInRequest(body);
             if (!range) throw new Error("Historian did not include a raw-history range");
-            record("summary");
             return { usage, text: buildMockHistorianPayload({ ...range, title: "Ledger summary", body: "The preceding ledger diagnostics completed successfully." }) };
         }
         if (input > limit) {
@@ -139,9 +142,9 @@ async function recover(belowExit: boolean): Promise<void> {
         const meta = () => db!.query<{
             compartment_in_progress: number; protected_tail_drain_tokens: number;
             emergency_drain_active: number; needs_emergency_recovery: number;
-            last_input_tokens: number;
+            last_input_tokens: number; historian_drain_failure_at: number;
         }, [string]>(`SELECT compartment_in_progress, protected_tail_drain_tokens, emergency_drain_active,
-            needs_emergency_recovery, last_input_tokens FROM session_meta WHERE session_id = ?`).get(id);
+            needs_emergency_recovery, last_input_tokens, historian_drain_failure_at FROM session_meta WHERE session_id = ?`).get(id);
         const compartments = () => db!.query<{ count: number }, [string]>(
             "SELECT COUNT(*) AS count FROM compartments WHERE session_id = ?",
         ).get(id)!.count;
@@ -190,10 +193,30 @@ async function recover(belowExit: boolean): Promise<void> {
         await until("provider recovery armed", () => meta()?.needs_emergency_recovery === 1 ? true : undefined);
         expect(meta()?.protected_tail_drain_tokens).toBe(belowExit ? 30_000 : spent);
         expect(meta()?.emergency_drain_active).toBe(0);
+        if (failHistorian) {
+            // Spend even the emergency tier so a run needs the over-quota emergency bypass.
+            db.query("UPDATE session_meta SET protected_tail_drain_tokens = ? WHERE session_id = ?").run(1_000_000, id);
+        }
         const resumed = await prompt("resend", "Please continue after the size error.");
         const recovery = decisions.filter((row) => row.stage === "resend");
         console.log(`[recovery] prior usage ${belowExit ? "below exit line" : "around 61.5%"}; ${JSON.stringify(recovery)}; error=${resumed?.info.error?.name ?? "none"}`);
         expect(recovery[0]?.kind).toBe("summary");
+        if (failHistorian) {
+            const failedAt = meta()!.historian_drain_failure_at;
+            expect(failedAt).toBeGreaterThan(0);
+            expect(meta()?.needs_emergency_recovery).toBe(1);
+            expect(resumed.info.error?.name).toBe("MessageAbortedError");
+            const before = decisions.length;
+            const logOffset = log().length;
+            for (const label of ["backoff-first", "backoff-second"]) {
+                expect((await prompt(label, "Please continue after the failed summary.")).info.error?.name).toBe("MessageAbortedError");
+            }
+            expect(decisions.slice(before)).toEqual([]);
+            const line = `historian skip during provider recovery: failure-backoff; next eligible at ${new Date(failedAt + 60_000).toISOString()}`;
+            await until("both backoff passes finished", () => log().slice(logOffset).match(/EMERGENCY: fail-closed/g)?.length === 2 ? true : undefined);
+            expect(log().slice(logOffset).split(line)).toHaveLength(3);
+            return;
+        }
         expect(recovery.at(-1)).toMatchObject({ kind: "accepted", hasBlob: false });
         expect(recovery.at(-1)!.input).toBeLessThan(limit);
         expect(resumed.info.error).toBeUndefined();
@@ -208,3 +231,4 @@ async function recover(belowExit: boolean): Promise<void> {
 
 test("provider overflow recovers on resend with a spent drain budget and bypass off", () => recover(false), 120_000);
 test("provider overflow recovers from below the drain bypass exit line", () => recover(true), 120_000);
+test("provider recovery logs each skipped pass during the historian failure backoff", () => recover(false, true), 120_000);

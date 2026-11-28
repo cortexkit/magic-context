@@ -127,7 +127,10 @@ import {
     type FinalWireTokenEstimate,
 } from "./final-wire-token-estimate";
 import type { ForeignTextParts } from "./foreign-text-parts";
-import { isHistorianDrainBudgetSpent } from "./historian-drain-gate";
+import {
+    isHistorianDrainBudgetSpent,
+    reportProviderRecoveryDrainSkip,
+} from "./historian-drain-gate";
 import { readHistorianFailureStreak } from "./historian-failure-report";
 import {
     forgetHistoryBoundaryRecovery,
@@ -2235,6 +2238,10 @@ export function createTransform(deps: TransformDeps) {
             emergencyRecoveryArmed && emergencyRecoveryOrigin === "provider_overflow"
                 ? Math.max(BLOCK_UNTIL_DONE_PERCENTAGE, contextUsageEarly.percentage)
                 : undefined;
+        const reportDrainSkip =
+            drainBudgetUsagePercentage === undefined
+                ? undefined
+                : reportProviderRecoveryDrainSkip(sessionId);
 
         // A cold-pass usage reset must not hide the last matched usable window.
         // For catalog-absent models, rendering against the 60K default here would
@@ -2490,6 +2497,7 @@ export function createTransform(deps: TransformDeps) {
                     executeThresholdPercentage: boundaryExecuteThreshold,
                     usagePercentage:
                         drainBudgetUsagePercentage ?? boundaryUsageForProtectedTail.percentage,
+                    reportSkip: reportDrainSkip,
                 })
             )
                 return false;
@@ -2548,6 +2556,7 @@ export function createTransform(deps: TransformDeps) {
                         historianRun?.chunkTokens ?? deps.getHistorianChunkTokens?.() ?? 20_000,
                     boundarySnapshot: boundarySnapshot ?? undefined,
                     drainBudgetUsagePercentage,
+                    reportDrainSkip,
                     recoveryTriggerReason: emergencyRecoveryArmed
                         ? "overflow_recovery"
                         : urgent
@@ -2873,6 +2882,7 @@ export function createTransform(deps: TransformDeps) {
                     pendingDropEligibility.read(sessionId, dropProjectionKey()),
                     schedulerDecision === "execute",
                     drainBudgetUsagePercentage,
+                    reportDrainSkip,
                 );
                 if (triggerResult.shouldFire) {
                     sessionLog(
@@ -3394,6 +3404,7 @@ export function createTransform(deps: TransformDeps) {
             boundaryExecuteThresholdPercentage: boundaryExecuteThreshold,
             boundaryUsage: boundaryUsageForProtectedTail,
             drainBudgetUsagePercentage,
+            reportDrainSkip,
             boundaryUsageSource,
             preResolvedBoundarySnapshot: triggerBoundarySnapshot,
             projectRecoveryRequest,

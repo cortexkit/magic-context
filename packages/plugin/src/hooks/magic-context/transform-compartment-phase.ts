@@ -18,7 +18,10 @@ import type {
     HiddenCompletionExecutor,
 } from "./compartment-runner-types";
 import { BLOCK_UNTIL_DONE_PERCENTAGE } from "./compartment-trigger";
-import { isHistorianDrainBudgetSpent } from "./historian-drain-gate";
+import {
+    type HistorianDrainSkipReporter,
+    isHistorianDrainBudgetSpent,
+} from "./historian-drain-gate";
 import {
     describeHistorianJoinRefusal,
     type HistorianFailureStreak,
@@ -112,6 +115,7 @@ interface RunCompartmentPhaseArgs {
     boundaryExecuteThresholdPercentage: number;
     boundaryUsage: ContextUsage;
     drainBudgetUsagePercentage?: number;
+    reportDrainSkip?: HistorianDrainSkipReporter;
     boundaryUsageSource: "live" | "persisted" | "provisional-zero" | "manual-none";
     client?: PluginContext["client"];
     db: ContextDatabase;
@@ -206,6 +210,7 @@ export function runCompartmentPhase(
             contextLimit: args.boundaryContextLimit,
             executeThresholdPercentage: args.boundaryExecuteThresholdPercentage,
             usagePercentage: args.drainBudgetUsagePercentage ?? args.boundaryUsage.percentage,
+            reportSkip: args.reportDrainSkip,
         })
     ) {
         if (args.sessionMeta.compartmentInProgress) {
@@ -461,6 +466,8 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             historianChunkTokens: args.historianChunkTokens,
             boundarySnapshot,
             drainBudgetUsagePercentage: args.drainBudgetUsagePercentage,
+            reportDrainSkip:
+                recoveryTriggerReason === "emergency_95" ? args.reportDrainSkip : undefined,
             recoveryTriggerReason,
             currentContextLimit: args.boundaryContextLimit,
             historyBudgetTokens: args.historyBudgetTokens,
@@ -688,6 +695,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                     historianChunkTokens: args.historianChunkTokens,
                     boundarySnapshot: args.preResolvedBoundarySnapshot,
                     drainBudgetUsagePercentage: args.drainBudgetUsagePercentage,
+                    reportDrainSkip: args.reportDrainSkip,
                     currentContextLimit: args.boundaryContextLimit,
                     historyBudgetTokens: args.historyBudgetTokens,
                     historianTimeoutMs: args.historianTimeoutMs,

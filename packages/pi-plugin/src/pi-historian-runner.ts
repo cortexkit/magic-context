@@ -516,6 +516,7 @@ export interface PiHistorianDeps {
 	) => void | Promise<void>;
 	/** Manual wrapup bypasses the pressure-window quota but keeps no-progress protection. */
 	forceDrainQuota?: boolean;
+	reportDrainSkip?: import("@magic-context/core/hooks/magic-context/historian-drain-gate").HistorianDrainSkipReporter;
 	/** Persist the final weak-lookahead compartment for coverage while skipping promotion. */
 	forceKeepLastCompartment?: boolean;
 }
@@ -949,7 +950,10 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 							boundarySnapshot.executeThresholdPercentage,
 					});
 			if (!reserve.ok) {
-				sessionLog(sessionId, describeProtectedTailDrainBudgetSkip(reserve));
+				if (deps.reportDrainSkip && reserve.drainSkip)
+					deps.reportDrainSkip(reserve.drainSkip);
+				else
+					sessionLog(sessionId, describeProtectedTailDrainBudgetSkip(reserve));
 				telemetry.status = "noop";
 				telemetry.failureReason = "internal protected-tail drain budget spent";
 				return;

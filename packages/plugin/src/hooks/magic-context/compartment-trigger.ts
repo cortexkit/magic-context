@@ -25,7 +25,10 @@ import {
     reclaimRidePermitted,
 } from "./cache-busting-signals";
 import { readExecuteReclaimState, writeExecuteReclaimState } from "./execute-reclaim";
-import { isHistorianDrainBudgetSpent } from "./historian-drain-gate";
+import {
+    type HistorianDrainSkipReporter,
+    isHistorianDrainBudgetSpent,
+} from "./historian-drain-gate";
 import { shouldWaitForNewHistorianHistory } from "./historian-history-wait";
 import {
     createDefaultBoundarySnapshotForTests,
@@ -501,6 +504,7 @@ export function checkCompartmentTrigger(
     eligiblePendingDropTagIds?: ReadonlySet<number>,
     primaryExecute = false,
     drainBudgetUsagePercentage?: number,
+    reportDrainSkip?: HistorianDrainSkipReporter,
 ): CompartmentTriggerResult {
     if (usage.percentage < executeThresholdPercentage) {
         writeExecuteReclaimState(db, sessionId, { floorOrdinal: null, floorPromptId: null });
@@ -518,6 +522,7 @@ export function checkCompartmentTrigger(
             db,
             sessionId,
             usagePercentage: drainBudgetUsagePercentage ?? usage.percentage,
+            reportSkip: reportDrainSkip,
             contextLimit: resolveBoundaryContextLimit(usage, contextLimit),
             executeThresholdPercentage,
         })
