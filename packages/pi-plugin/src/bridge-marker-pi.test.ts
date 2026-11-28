@@ -31,7 +31,13 @@ const message = (id: string): MessageLike =>
 		parts: [{ id: `${id}-part`, type: "text", text: id }],
 	}) as MessageLike;
 
-function fixture(complete = true) {
+/**
+ * A Pi session with one summary and its deferred compaction marker. By default
+ * the summary ends at the user prompt `first`, inside the turn that `second`
+ * answers. With `endAfterTurn` a third message, a new prompt, follows, and the
+ * summary covers the whole first turn.
+ */
+function fixture(complete = true, endAfterTurn = false) {
 	const scratch = createTestTempDir("pi-bridge-marker-");
 	cleanups.push(scratch.cleanup);
 	const db = new Database(join(scratch.dir, "context.db"));
@@ -64,7 +70,17 @@ function fixture(complete = true) {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 	});
-	const raw = [message(first), message(second)];
+	const third = endAfterTurn
+		? session.appendMessage({ role: "user", content: "third", timestamp: 3 })
+		: undefined;
+	const raw = [
+		message(first),
+		message(second),
+		...(third ? [message(third)] : []),
+	];
+	// The last message the summary covers, and the first one it keeps.
+	const end = third ? second : first;
+	const kept = third ?? second;
 	const record = createRecord({
 		lineage_id: "pi-lineage",
 		plan: {},
@@ -78,35 +94,36 @@ function fixture(complete = true) {
 	record.view = {
 		compaction_id: "compacted",
 		version: 1,
-		range: { from: 1, to: 2 },
+		range: { from: 1, to: third ? 3 : 2 },
 		replacement: [message("summary")],
 		state: "applied",
-		coverage: { end_mid: first, ordinal: 1 },
+		coverage: { end_mid: end, ordinal: third ? 2 : 1 },
 	};
 	record.ids = new Map([
 		[first, 1],
 		[second, 2],
+		...(third ? [[third, 3] as [string, number]] : []),
 	]);
 	record.source_digests = new Map(
 		raw.map((m) => [m.info.id!, sourceDigest(JSON.stringify(m))]),
 	);
-	record.next_ordinal = 3;
-	const view = [record.view.replacement[0], raw[1]];
+	record.next_ordinal = third ? 4 : 3;
+	const view = [record.view.replacement[0], raw.at(-1)!];
 	appendCompartments(db, session.getSessionId(), [
 		{
 			sequence: 0,
 			startMessage: 1,
-			endMessage: 1,
+			endMessage: third ? 2 : 1,
 			startMessageId: first,
-			endMessageId: first,
+			endMessageId: end,
 			title: "summary",
 			content: "summary",
 		},
 	]);
 	setPendingPiCompactionMarkerState(db, session.getSessionId(), {
-		firstKeptEntryId: second,
-		endMessageId: first,
-		ordinal: 1,
+		firstKeptEntryId: kept,
+		endMessageId: end,
+		ordinal: third ? 2 : 1,
 		tokensBefore: 100,
 		summary: "Magic Context compacted prior history.",
 		publishedAt: 1,
@@ -122,7 +139,7 @@ function fixture(complete = true) {
 		},
 	};
 	const owner = createPiBridgeMarkerOwner(deps, session.getSessionId());
-	const pending = owner.publish(bridgeReceipt(record), view, 2);
+	const pending = owner.publish(bridgeReceipt(record), view, raw.length);
 	const receipt = complete
 		? owner.complete(pending.request_id, {
 				status: 200,
@@ -162,7 +179,7 @@ test("Pi bridge native owner appends only after a covering applied receipt and f
 });
 
 test("Pi durable applied receipt advances with delivery pending and survives restart for fallback", () => {
-	const f = fixture(false);
+	const f = fixture(false, true);
 	expect(f.receipt.delivery).toBe("pending");
 	expect(f.owner.advance(f.receipt, f.record, f.inputs).kind).toBe("applied");
 	expect(f.owner.current()).toMatchObject({
@@ -171,15 +188,41 @@ test("Pi durable applied receipt advances with delivery pending and survives res
 	});
 	const restarted = createPiBridgeMarkerOwner(f.deps, f.session.getSessionId());
 	const append = message("new-tail");
+	const keptMessage = f.inputs.messages.at(-1)!;
 	expect(
 		restarted.isFallbackAdmissible(f.record, {
 			...f.inputs,
-			messages: [f.inputs.messages[1], append],
+			messages: [keptMessage, append],
 		}),
 	).toEqual({
 		admissible: true,
-		view: [f.record.view.replacement[0], f.inputs.messages[1], append],
+		view: [f.record.view.replacement[0], keptMessage, append],
 	});
+});
+
+// When a summary ends at a user prompt, inside the turn that answers it, the
+// compaction marker keeps that prompt so later requests still show it (the
+// history cut keeps the prompt of the turn a summary ends inside). The stored
+// runner view still covers the prompt with the summary and does not show it,
+// so the placed cut and the view disagree and the fallback is refused. This
+// owner has no caller in the plugin on this line; the refusal is pinned so the
+// case stays visible until the runner view can show the kept prompt.
+test("Pi fallback is refused when the summary ends at a prompt the marker keeps", () => {
+	const f = fixture(false);
+	expect(f.owner.advance(f.receipt, f.record, f.inputs).kind).toBe("applied");
+	const placed = f.deps
+		.reloadSession()
+		.readBranchEntries()
+		.filter((e) => (e as any).type === "compaction")
+		.at(-1) as { firstKeptEntryId?: string } | undefined;
+	expect(placed?.firstKeptEntryId).toBe(f.inputs.messages[0].info.id);
+	const restarted = createPiBridgeMarkerOwner(f.deps, f.session.getSessionId());
+	expect(
+		restarted.isFallbackAdmissible(f.record, {
+			...f.inputs,
+			messages: [f.inputs.messages[1], message("new-tail")],
+		}),
+	).toMatchObject({ admissible: false, reason: "covered_range_changed" });
 });
 
 for (const state of ["pending-apply", "not-applied"] as const)
@@ -256,15 +299,27 @@ test("Pi effective cut rejects a dangling or edited first-kept entry", () => {
 	const f = fixture(false);
 	expect(f.owner.advance(f.receipt, f.record, f.inputs).kind).toBe("applied");
 	const branch = f.deps.reloadSession().readBranchEntries();
+	// The entry the marker actually keeps, chosen when it was applied.
+	const placed = (
+		branch.filter((e) => (e as any).type === "compaction").at(-1) as
+			| { firstKeptEntryId?: string }
+			| undefined
+	)?.firstKeptEntryId;
 	for (const [entries, detail] of [
 		[
-			branch.filter((e) => (e as any).id !== f.inputs.messages[1].info.id),
+			branch.filter((e) => (e as any).id !== placed),
 			"native-cut-first-kept-dangling",
 		],
 		[
 			branch.map((e) =>
 				(e as any).type === "compaction"
-					? { ...(e as object), firstKeptEntryId: f.inputs.messages[0].info.id }
+					? {
+							...(e as object),
+							// Any entry other than the one the marker keeps.
+							firstKeptEntryId: f.inputs.messages.find(
+								(m) => m.info.id !== placed,
+							)!.info.id,
+						}
 					: e,
 			),
 			"native-cut-journal-boundary-changed",
