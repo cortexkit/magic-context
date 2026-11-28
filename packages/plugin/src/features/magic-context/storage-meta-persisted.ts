@@ -887,7 +887,11 @@ export function getProtectedTailDrainBudgetSkip(args: {
     usable: number;
     perRunCap: number;
     executeThresholdPercentage: number;
-    /** Synthetic pressure can bypass a spent budget on this pass, not change measured state. */
+    /**
+     * True on the pass that recovers from a provider's size rejection. That pass
+     * may run a summary although the budget is spent, and it leaves the stored
+     * catch-up latch, which follows measured usage, as it found it.
+     */
     providerRecovery?: boolean;
     now?: number;
 }): (ProtectedTailDrainBudgetState & ProtectedTailDrainSkip) | null {
@@ -985,10 +989,12 @@ export function reserveProtectedTailDrainTokens(args: {
                 meta = loadProtectedTailMeta(args.db, args.sessionId);
             }
 
-            // Drain catch-up latch lifecycle (usage-driven). Enter when the session
-            // reaches the derived force band; exit once usage falls back below
-            // the safe zone, or after a self-expiry backstop. A provider rejection
-            // grants a pass-local bypass without changing the measured latch.
+            // The catch-up latch follows measured usage. It is set when usage reaches
+            // the force band, and cleared when usage falls 10 points below the
+            // execute threshold or the latch is older than
+            // EMERGENCY_DRAIN_MAX_LATCH_MS. A pass that recovers from a provider's
+            // size rejection gets the same bypass for that pass only: it reads the
+            // stored latch and never writes it.
             const latchActiveSince = args.providerRecovery
                 ? meta.emergencyDrainActive
                 : resolvedEmergencyDrainLatch(
