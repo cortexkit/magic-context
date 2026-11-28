@@ -448,10 +448,11 @@ export function overflowLimitToStore(
 export function isProviderRateLimit(error: unknown): boolean {
     const pending = [error];
     const seen = new Set<unknown>();
-    for (let i = 0; pending.length && i < 16; i++) {
+    for (let visited = 0; pending.length && visited < 16; ) {
         const value = pending.shift();
-        if (seen.has(value)) continue;
+        if (value === undefined || value === null || value === "" || seen.has(value)) continue;
         seen.add(value);
+        visited++;
         if (typeof value === "string") {
             try {
                 pending.push(JSON.parse(value));
