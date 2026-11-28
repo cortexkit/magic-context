@@ -1,0 +1,95 @@
+{
+  "entries": [
+    {
+      "digest": "99368ee9d689441382fc6f41c82f1d91341ca6051e30ab91f726cb1de95943d0",
+      "mid": "msg_223188aa0001ATHTyOfOXRuMXs",
+      "ordinal": 1,
+      "parts": [
+        {
+          "digest": "fdef46d8235fb3d79d285d7af398fb9a75a81a6891a1517a62cfd7def3ea1cd4",
+          "id": "text",
+          "kind": "text",
+          "tag": 1,
+          "text": "CUT_DURING_TOOL_STREAM Check the example.",
+          "tokens": {
+            "count": 13
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1795885140690
+    },
+    {
+      "digest": "85b1472a47eca4ae46b87985a6f0de65f040cd6059f34e4e1d71e85157a9bc69",
+      "mid": "msg_223188add001A4uJEU0LOVlzS0",
+      "ordinal": 2,
+      "parts": [
+        {
+          "call_id": "call_unrun",
+          "digest": "d04667a27a755290ea0467bb9932c84ea08fad591fa7563d8c336ec3d9bab340",
+          "id": "1",
+          "input": {},
+          "kind": "tool",
+          "name": "bash",
+          "omitted": true,
+          "output": "Tool execution interrupted: bash",
+          "output_bytes": 32,
+          "status": "error"
+        }
+      ],
+      "role": "assistant",
+      "written_at": 1795885140789
+    },
+    {
+      "digest": "f9d628a2cf70d4b8cd0cdd33a0ef4db20697abe3623a1abe6163eb2c57c972b9",
+      "mid": "msg_22318963c001j4T3S1n56KoKd4",
+      "ordinal": 3,
+      "parts": [
+        {
+          "digest": "18a16e0e2df9903c776eee0eb18c2b7753af4560ea06038296ebb2793a9067d3",
+          "id": "text",
+          "kind": "text",
+          "tag": 2,
+          "text": "Continue with the example.",
+          "tokens": {
+            "count": 8
+          }
+        }
+      ],
+      "role": "user",
+      "written_at": 1795885143778
+    },
+    {
+      "digest": "509fea6d53c6cb98a3b8b0672c7bc148f8211211aae6a987c08f977dfd572fd5",
+      "mid": "msg_2231896ed0018f5b9E4bXZE6QV",
+      "ordinal": 4,
+      "parts": [
+        {
+          "digest": "357b7874619cd3b6913d5effdbe1ad4d1100d02edd4844d33bc027a6c69f449b",
+          "id": "0",
+          "kind": "text",
+          "tag": 3,
+          "text": "PROBE_DONE",
+          "tokens": {
+            "count": 6
+          }
+        }
+      ],
+      "role": "assistant",
+      "usage": {
+        "output_tokens": 1,
+        "prompt_tokens": 1
+      },
+      "written_at": 1795885143836
+    }
+  ],
+  "head": {
+    "newest": {
+      "digest": "509fea6d53c6cb98a3b8b0672c7bc148f8211211aae6a987c08f977dfd572fd5",
+      "mid": "msg_2231896ed0018f5b9E4bXZE6QV",
+      "ordinal": 4
+    }
+  },
+  "token_family": "o200k/1",
+  "token_family_exact": false
+}

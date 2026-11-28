@@ -149,6 +149,8 @@ mod omitted_parts_tests;
 mod omitted_twin_cases;
 #[path = "omitted_twin_checks.rs"]
 mod omitted_twin_checks;
+#[path = "thalamus_omitted_parts_tests.rs"]
+mod thalamus_omitted_parts_tests;
 
 #[path = "fork_call_tests.rs"]
 mod fork_call_tests;
