@@ -677,8 +677,10 @@ pub fn validate_historian_output(
             })
         })
         .collect();
-    // The other side channels still suppress a discarded reply; a forced
-    // final keep retains only events anchored before the final compartment.
+    // Unlike facts, events, primer candidates and user observations of a run
+    // that discarded its last compartment are all dropped. A forced final keep
+    // retains only the events anchored before the final compartment, and no
+    // primer candidates or user observations.
     let events = parsed
         .events
         .into_iter()
