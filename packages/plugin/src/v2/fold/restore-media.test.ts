@@ -112,6 +112,79 @@ describe("restoreRow attachments", () => {
             },
         ]);
     });
+
+    // OpenCode 2.3+ with `experimental.media_blob: true` stores an attachment once in its
+    // blob table and keeps only `uri: "media:<sha256>"` in the row, with no `data`
+    // (issue 1011). Without the bytes nothing may throw, and no media part may reach the
+    // host: an asset without a payload fails every later request of the session.
+    const blobRow = (mime: string, name: string): StoreRow =>
+        ({
+            id: "msg-blob",
+            session_id: "ses-1",
+            type: "user",
+            seq: 4,
+            data: {
+                text: "see attached",
+                files: [
+                    {
+                        mime,
+                        source: { type: "inline" },
+                        name,
+                        uri: `media:${"e3".repeat(32)}`,
+                        mention: { text: `@${name}` },
+                    },
+                ],
+            },
+        }) as unknown as StoreRow;
+
+    it.each([
+        ["image/jpeg", "contact-sheet.png"],
+        ["application/pdf", "report.pdf"],
+        ["text/plain", "notes.txt"],
+        ["application/x-directory", "src"],
+    ])("replaces a %s attachment that has no payload with the note and reports it", (mime, name) => {
+        // A host asset class is known, so an asset would be built if a payload existed.
+        rememberHostMedia([
+            new HostMessage([
+                { type: "media", media: new HostAsset({ source: { mediaType: "image/jpeg" } }) },
+            ]),
+        ]);
+        const reports: unknown[] = [];
+        const built: unknown[] = [];
+        const media: RestoreMedia = {
+            asset: (data, mediaType) => {
+                built.push(data);
+                return hostMediaAsset(data, mediaType);
+            },
+            unavailable: (detail) => reports.push(detail),
+        };
+        const [message] = restoreRow(blobRow(mime, name), MODEL, media);
+        expect(message?.content).toEqual([
+            { type: "text", text: "see attached" },
+            { type: "text", text: unavailableAttachmentNote(name, mime) },
+        ]);
+        expect(built).toEqual([]);
+        expect(reports).toEqual([
+            {
+                rowID: "msg-blob",
+                name,
+                mediaType: mime,
+                reason: "payload is stored in the host's media blob table",
+            },
+        ]);
+    });
+
+    it("replaces a blob-backed attachment with the note on the default path too", () => {
+        rememberHostMedia([
+            Message.make({ role: "user", content: [{ type: "text", text: "hi" }] }),
+        ]);
+        const parts = restoreRow(blobRow("image/png", "pixel.png"), MODEL)[0]?.content;
+        expect(parts?.some((part) => part.type === "media")).toBe(false);
+        expect(parts?.at(-1)).toEqual({
+            type: "text",
+            text: unavailableAttachmentNote("pixel.png", "image/png"),
+        });
+    });
 });
 
 describe("host media classes", () => {

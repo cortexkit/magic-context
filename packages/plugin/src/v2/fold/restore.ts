@@ -7,7 +7,13 @@ import { hostMediaAsset } from "./host-media";
 type Part = Record<string, unknown>;
 interface Attachment {
     mime: string;
-    data: string;
+    /**
+     * Base64 payload. Absent on a row OpenCode 2.3+ wrote with `experimental.media_blob`:
+     * such a row keeps only `uri: "media:<sha256>"` and the bytes live in the host's blob
+     * table, which the host reads back before it renders its own history.
+     */
+    data?: unknown;
+    uri?: string;
     name?: string;
     description?: string;
     source: { type: string; uri?: string };
@@ -39,6 +45,20 @@ const imageMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"
 function attachmentParts(files: Attachment[], rowID: string, media: RestoreMedia): Part[] {
     const seen = new Map<string, Set<string>>();
     return files.flatMap((file): Part[] => {
+        if (typeof file.data !== "string") {
+            // Without its bytes the attachment cannot be rendered at all: handing the host
+            // an asset with no payload fails every later request of the session while the
+            // host prepares it. The note keeps the rest of the row usable.
+            media.unavailable({
+                rowID,
+                name: file.name,
+                mediaType: file.mime,
+                reason: file.uri?.startsWith("media:")
+                    ? "payload is stored in the host's media blob table"
+                    : "attachment has no payload",
+            });
+            return [{ type: "text", text: unavailableAttachmentNote(file.name, file.mime) }];
+        }
         if (imageMimes.has(file.mime) && file.source.type === "inline" && file.mention?.text) {
             const key = JSON.stringify([
                 file.mime,
