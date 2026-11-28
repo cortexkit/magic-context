@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Media } from "@opencode/ai/media";
 import { Message } from "@opencode/ai/schema/messages";
-import { Database } from "../shared/sqlite";
+import { Database, isTransientSqliteError } from "../shared/sqlite";
 import { cleanupTestTempDir, createTestTempDirFromPath } from "../shared/test-temp-dir";
 import { rememberHostMedia, resetHostMediaForTests } from "./fold/host-media";
 import { readerRestoreMedia, restoreRow } from "./fold/restore";
-import { MediaBlobCache, resetMediaBlobCacheForTests, V2StoreReader } from "./store-reader";
+import { V2StoreReader } from "./store-reader";
 
 // OpenCode 2.3+ with `experimental.media_blob: true` stores an attachment's bytes once in
 // its `blob` table and keeps only `uri: "media:<sha256>"` in the message row (issue
@@ -21,7 +21,6 @@ const roots: string[] = [];
 afterEach(() => {
     for (const root of roots.splice(0)) cleanupTestTempDir(root);
     resetHostMediaForTests();
-    resetMediaBlobCacheForTests();
 });
 
 const PNG = Buffer.from(
@@ -210,36 +209,196 @@ test("rows stored inline never query the blob table", () => {
     }
 });
 
-test("a payload once read is served again without reading the store", () => {
+/** A store holding one blob row whose stored value is exactly `value`. */
+function blobStore(
+    name: string,
+    value: Uint8Array | string | undefined,
+    table = true,
+    hash = HASH,
+) {
+    const base = join(tmpdir(), "magic-context", "oc2-media-blob");
+    mkdirSync(base, { recursive: true });
+    const root = createTestTempDirFromPath(join(base, `${name}-`));
+    roots.push(root);
+    const path = join(root, "opencode.db");
+    const db = new Database(path);
+    db.exec(`CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+        seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT)`);
+    if (table) db.exec("CREATE TABLE blob (hash TEXT PRIMARY KEY, data BLOB NOT NULL)");
+    if (table && value !== undefined)
+        db.prepare("INSERT INTO blob(hash, data) VALUES (?, ?)").run(hash, value);
+    db.close();
+    return path;
+}
+
+// Each read asks the store it is for, now. A payload remembered across reads or stores
+// would answer for a store that has no such blob (or no blob table at all), where the
+// host itself renders its "[media unavailable]" text.
+test("every read answers from this store as it is now, never from another read", () => {
+    const healthy = new V2StoreReader(blobStore("healthy", new Uint8Array(PNG)));
+    const without = new V2StoreReader(blobStore("without", undefined));
+    const noTable = new V2StoreReader(blobStore("no-table", undefined, false));
+    const damaged = new V2StoreReader(blobStore("damaged", new Uint8Array(Buffer.from("other"))));
+    try {
+        expect(healthy.mediaBlob(HASH)).toBe(PNG.toString("base64"));
+        expect(without.mediaBlob(HASH)).toBeNull();
+        expect(noTable.mediaBlob(HASH)).toBeUndefined();
+        // Bytes stored under a hash they do not have answer only for their own store.
+        expect(damaged.mediaBlob(HASH)).toBe(Buffer.from("other").toString("base64"));
+        expect(healthy.mediaBlob(HASH)).toBe(PNG.toString("base64"));
+    } finally {
+        for (const reader of [healthy, without, noTable, damaged]) reader.close();
+    }
+});
+
+test("a blob deleted after it was read reads as missing and restores as the host's stand-in", () => {
+    rememberHostMedia([Message.make({ role: "user", content: [{ type: "text", text: "hi" }] })]);
     const path = store({ blobBacked: true, blobTable: true, blobRow: true });
     const reader = new V2StoreReader(path);
     try {
         expect(reader.mediaBlob(HASH)).toBe(PNG.toString("base64"));
-        // A blob is named by the hash of its bytes, so the cached payload stays correct.
         const writer = new Database(path);
         writer.prepare("DELETE FROM blob WHERE hash = ?").run(HASH);
         writer.close();
-        expect(reader.mediaBlob(HASH)).toBe(PNG.toString("base64"));
-        // A hash with no blob is not cached: it is looked up again every time.
-        expect(reader.mediaBlob("0".repeat(64))).toBeNull();
+        expect(reader.mediaBlob(HASH)).toBeNull();
+        const [user] = reader
+            .range("s", -1, 1)
+            .flatMap((row) => restoreRow(row, model, readerRestoreMedia(reader)));
+        expect(user?.content.at(-1)?.text).toBe(
+            "\n\nAttached file: pixel.png\n\n[media unavailable: pixel.png (image/png)]",
+        );
     } finally {
         reader.close();
     }
 });
 
-test("the payload cache is bounded by the total length of its text and drops the least recently used first", () => {
-    const cache = new MediaBlobCache(10);
-    cache.set("a", "1234");
-    cache.set("b", "1234");
-    expect(cache.get("a")).toBe("1234");
-    cache.set("c", "1234");
-    // Over the limit: "b" was used least recently.
-    expect(cache.get("b")).toBeUndefined();
-    expect(cache.get("a")).toBe("1234");
-    expect(cache.get("c")).toBe("1234");
-    expect(cache.bytes()).toBe(8);
-    // A payload larger than the whole cache is never kept.
-    cache.set("d", "12345678901");
-    expect(cache.get("d")).toBeUndefined();
-    expect(cache.bytes()).toBe(8);
+// A read that fails is not an answer about the attachment: it propagates out of the
+// restore, so the pass fails the way any other failed read of the host's store does (a
+// busy store retries, replays the last good request or refuses the turn), and the next
+// pass never swaps a note for the image.
+test("a store locked by another connection fails the restore with a transient error, not a note", () => {
+    rememberHostMedia([Message.make({ role: "user", content: [{ type: "text", text: "hi" }] })]);
+    const path = store({ blobBacked: true, blobTable: true, blobRow: true });
+    // sqlite-busy-timeout: no-wait -- the lock holder never waits; it only holds the lock.
+    const holder = new Database(path);
+    // A rollback journal, so an exclusive lock also keeps readers out.
+    holder.exec("PRAGMA journal_mode = DELETE");
+    const reader = new V2StoreReader(path);
+    const reports: unknown[] = [];
+    const restore = () =>
+        reader.range("s", -1, 1).flatMap((row) =>
+            restoreRow(
+                row,
+                model,
+                readerRestoreMedia(reader, (detail) => reports.push(detail)),
+            ),
+        );
+    try {
+        // Rows are read before the lock; only the blob read meets it.
+        const rows = reader.range("s", -1, 1);
+        holder.exec("BEGIN EXCLUSIVE");
+        let thrown: unknown;
+        try {
+            rows.flatMap((row) =>
+                restoreRow(
+                    row,
+                    model,
+                    readerRestoreMedia(reader, (detail) => reports.push(detail)),
+                ),
+            );
+        } catch (error) {
+            thrown = error;
+        }
+        holder.exec("ROLLBACK");
+        expect(isTransientSqliteError(thrown)).toBe(true);
+        expect(reports).toEqual([]);
+        const media = restore()[0]?.content.find((part) => part.type === "media");
+        expect(media?.media).toEqual(Media.base64(PNG.toString("base64"), "image/png"));
+    } finally {
+        holder.close();
+        reader.close();
+    }
+});
+
+test.each([
+    "a blob stored as text",
+    "a closed reader",
+])("%s fails the restore instead of becoming a note", (kind) => {
+    rememberHostMedia([Message.make({ role: "user", content: [{ type: "text", text: "hi" }] })]);
+    const path = store({
+        blobBacked: true,
+        blobTable: true,
+        blobRow: kind !== "a blob stored as text",
+    });
+    if (kind === "a blob stored as text") {
+        const writer = new Database(path);
+        writer
+            .prepare(
+                "INSERT INTO blob(hash,mime,bytes,width,height,data,time_created) VALUES (?,?,?,?,?,CAST(? AS TEXT),?)",
+            )
+            .run(HASH, "image/png", 3, 1, 1, "abc", 1000);
+        writer.close();
+    }
+    const reader = new V2StoreReader(path);
+    const rows = reader.range("s", -1, 1);
+    if (kind === "a closed reader") reader.close();
+    const reports: unknown[] = [];
+    try {
+        expect(() =>
+            rows.flatMap((row) =>
+                restoreRow(
+                    row,
+                    model,
+                    readerRestoreMedia(reader, (detail) => reports.push(detail)),
+                ),
+            ),
+        ).toThrow(kind === "a closed reader" ? "Store reader is closed" : "is not stored as bytes");
+        expect(reports).toEqual([]);
+    } finally {
+        reader.close();
+    }
+});
+
+// An empty payload is a real attachment (an empty file or folder, or an image with no
+// bytes) and the host renders it: an empty image becomes `data:image/png;base64,` on
+// OpenCode 2.4.2, a folder becomes its "Attached directory" line. A zero-byte blob
+// restores exactly as the same row stored inline with `data: ""`.
+test.each([
+    ["image/png", "pixel.png", { type: "inline" }],
+    ["text/plain", "notes.txt", { type: "inline" }],
+    ["application/x-directory", "empty-dir", { type: "uri", uri: "file:///work/empty-dir" }],
+])("an empty %s payload restores as the host renders it, inline or from a zero-byte blob", (mime, name, source) => {
+    rememberHostMedia([Message.make({ role: "user", content: [{ type: "text", text: "hi" }] })]);
+    const emptyHash = createHash("sha256").update(Buffer.alloc(0)).digest("hex");
+    const row = (file: object) =>
+        ({
+            id: "m-user",
+            session_id: "s",
+            type: "user",
+            seq: 1,
+            data: { text: "look", files: [{ mime, source, name, ...file }] },
+        }) as unknown as Parameters<typeof restoreRow>[0];
+    const reports: unknown[] = [];
+    const inline = restoreRow(row({ data: "" }), model, {
+        ...readerRestoreMedia({ mediaBlob: () => undefined }),
+        unavailable: (detail) => reports.push(detail),
+    });
+    const reader = new V2StoreReader(blobStore("empty", new Uint8Array(0), true, emptyHash));
+    let blob: ReturnType<typeof restoreRow>;
+    try {
+        expect(reader.mediaBlob(emptyHash)).toBe("");
+        blob = restoreRow(
+            row({ uri: `media:${emptyHash}` }),
+            model,
+            readerRestoreMedia(reader, (detail) => reports.push(detail)),
+        );
+    } finally {
+        reader.close();
+    }
+    expect(JSON.stringify(blob)).toBe(JSON.stringify(inline));
+    expect(reports).toEqual([]);
+    const last = inline[0]?.content.at(-1);
+    if (mime === "image/png") expect(last?.media).toEqual(Media.base64("", "image/png"));
+    else if (mime === "text/plain") expect(last?.text).toBe("\n\nAttached file: notes.txt\n\n");
+    else expect(last?.text).toBe("\n\nAttached directory: /work/empty-dir");
 });

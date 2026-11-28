@@ -142,6 +142,37 @@ describe("restoreRow attachments", () => {
             },
         }) as unknown as StoreRow;
 
+    /** An assistant row whose read tool returned a blob-backed image. */
+    const toolRow = (): StoreRow =>
+        ({
+            id: "msg-tool",
+            session_id: "ses-1",
+            type: "assistant",
+            seq: 5,
+            data: {
+                model: MODEL,
+                content: [
+                    {
+                        type: "tool",
+                        id: "call-1",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: {},
+                            content: [
+                                { type: "text", text: "Image read successfully" },
+                                {
+                                    type: "file",
+                                    uri: `media:${"e3".repeat(32)}`,
+                                    mime: "image/png",
+                                    name: "/work/pixel.png",
+                                },
+                            ],
+                        },
+                    },
+                ],
+            },
+        }) as unknown as StoreRow;
     it.each([
         ["image/jpeg", "contact-sheet.png"],
         ["application/pdf", "report.pdf"],
@@ -191,8 +222,8 @@ describe("restoreRow attachments", () => {
         });
     });
 
-    // Failures the host has no answer to: the reference itself is unusable, the store has
-    // no blob table, or the read fails. Each becomes the note, reported, and never throws.
+    // Cases the host has no answer to: the reference itself is unusable, or the store has
+    // no blob table. Each becomes the note, reported, and never throws.
     it.each([
         ["a malformed hash", "media:not-a-hash", () => "unused", "malformed media blob reference"],
         [
@@ -200,14 +231,6 @@ describe("restoreRow attachments", () => {
             undefined,
             () => undefined,
             "the host's store has no media blob table",
-        ],
-        [
-            "a failing read",
-            undefined,
-            () => {
-                throw new Error("no such column: data");
-            },
-            "media blob read failed: Error: no such column: data",
         ],
     ])("replaces the attachment with the note for %s", (_name, uri, blob, reason) => {
         rememberHostMedia([
@@ -230,6 +253,36 @@ describe("restoreRow attachments", () => {
         expect(reports).toEqual([
             { rowID: "msg-blob", name: "pixel.png", mediaType: "image/png", reason },
         ]);
+    });
+
+    // A read that fails says nothing about whether the host has the attachment. Turned into
+    // the note, it would send the note on this pass and the image on the next, changing the
+    // request twice; the error instead fails the restore like any failed read of the store.
+    it.each([
+        "user attachment",
+        "tool-result file",
+    ])("lets a failing blob read of a %s propagate, with no note and no report", (kind) => {
+        rememberHostMedia([
+            Message.make({ role: "user", content: [{ type: "text", text: "hi" }] }),
+        ]);
+        const busy = Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+        const reports: unknown[] = [];
+        const media: RestoreMedia = {
+            asset: hostMediaAsset,
+            unavailable: (detail) => reports.push(detail),
+            blob: () => {
+                throw busy;
+            },
+        };
+        const row = kind === "user attachment" ? blobRow("image/png", "pixel.png") : toolRow();
+        let thrown: unknown;
+        try {
+            restoreRow(row, MODEL, media);
+        } catch (error) {
+            thrown = error;
+        }
+        expect(thrown).toBe(busy);
+        expect(reports).toEqual([]);
     });
 
     it("keeps one of two references to the same blob, as for two identical inline images", () => {
@@ -259,35 +312,7 @@ describe("restoreRow attachments", () => {
     });
 
     it("replaces an unreadable blob-backed tool-result file with the note and reports it", () => {
-        const row = {
-            id: "msg-tool",
-            session_id: "ses-1",
-            type: "assistant",
-            seq: 5,
-            data: {
-                model: MODEL,
-                content: [
-                    {
-                        type: "tool",
-                        id: "call-1",
-                        name: "read",
-                        state: {
-                            status: "completed",
-                            input: {},
-                            content: [
-                                { type: "text", text: "Image read successfully" },
-                                {
-                                    type: "file",
-                                    uri: `media:${"e3".repeat(32)}`,
-                                    mime: "image/png",
-                                    name: "/work/pixel.png",
-                                },
-                            ],
-                        },
-                    },
-                ],
-            },
-        } as unknown as StoreRow;
+        const row = toolRow();
         const reports: unknown[] = [];
         const restored = restoreRow(row, MODEL, {
             asset: hostMediaAsset,
@@ -308,6 +333,28 @@ describe("restoreRow attachments", () => {
                 reason: "payload is stored in the host's media blob table",
             },
         ]);
+    });
+
+    // Tool content the host would not write (not an array, or holding a null entry) was
+    // passed through before blob-backed files were read back; it must not start throwing.
+    it("passes tool content of any other shape through without throwing", () => {
+        const media: RestoreMedia = {
+            asset: hostMediaAsset,
+            unavailable: () => {},
+            blob: () => "iVBORw0KGgo=",
+        };
+        const withContent = (content: unknown) => {
+            const row = toolRow();
+            const parts = (row.data as { content: Array<{ state: { content: unknown } }> }).content;
+            parts[0]!.state.content = content;
+            return row;
+        };
+        const file = { type: "file", uri: `media:${"e3".repeat(32)}`, mime: "image/png" };
+        expect(() => restoreRow(withContent({ file }), MODEL, media)).not.toThrow();
+        const restored = JSON.stringify(restoreRow(withContent([null, file]), MODEL, media));
+        expect(restored).toContain(
+            '"value":[null,{"type":"file","uri":"data:image/png;base64,iVBORw0KGgo="',
+        );
     });
 });
 

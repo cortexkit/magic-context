@@ -292,59 +292,6 @@ function decode(row: RawRow): StoreRow {
     return { ...row, data: data as MessageData };
 }
 
-/**
- * Payloads read from OpenCode's media `blob` table, keyed by hash, least recently used
- * first, bounded by the total length of the cached base64 text rather than by entry count.
- *
- * A restore around a host checkpoint reads every blob-backed attachment of the restored
- * rows again on every pass; for ten 1 MB images that read and its base64 encoding cost
- * about 9 ms a pass. A blob is named by the SHA-256 of its bytes, so a hash always means
- * the same bytes in any store and a cached payload can never be stale. A hash with no
- * blob is not cached, so a blob the host writes later is still found.
- */
-export class MediaBlobCache {
-    private readonly entries = new Map<string, string>();
-    private size = 0;
-    constructor(private readonly limit: number) {}
-
-    get(hash: string): string | undefined {
-        const data = this.entries.get(hash);
-        if (data === undefined) return undefined;
-        this.entries.delete(hash);
-        this.entries.set(hash, data);
-        return data;
-    }
-
-    set(hash: string, data: string): void {
-        if (data.length > this.limit || this.entries.has(hash)) return;
-        this.entries.set(hash, data);
-        this.size += data.length;
-        for (const [oldest, value] of this.entries) {
-            if (this.size <= this.limit) break;
-            this.entries.delete(oldest);
-            this.size -= value.length;
-        }
-    }
-
-    /** Total length of the cached base64 text. */
-    bytes(): number {
-        return this.size;
-    }
-
-    clear(): void {
-        this.entries.clear();
-        this.size = 0;
-    }
-}
-
-/** 16 MiB of base64 text: about a dozen 1 MB images. */
-const mediaBlobCache = new MediaBlobCache(16 * 1024 * 1024);
-
-/** Test hook: forget every cached media blob payload. */
-export function resetMediaBlobCacheForTests(): void {
-    mediaBlobCache.clear();
-}
-
 interface ReaderConnection {
     db: Database;
     statements: Map<string, Statement>;
@@ -652,12 +599,12 @@ export class V2StoreReader {
      *
      * Returns null when the table has no row for the hash, and undefined when this
      * database has no blob table at all (OpenCode 2.0 and 2.1, which never write such a
-     * reference). Whether the table exists is checked once per connection, and payloads
-     * already read are served from `MediaBlobCache`. Read errors propagate.
+     * reference). Whether the table exists is checked once per connection; the row itself
+     * is read from this store on every call, so the answer is always what the host would
+     * read now. Read errors propagate: a store that cannot be read fails the pass like any
+     * other read of it.
      */
     mediaBlob(hash: string): string | null | undefined {
-        const cached = mediaBlobCache.get(hash);
-        if (cached !== undefined) return cached;
         this.connection.blobTable ??= Boolean(
             this.prepare(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blob'",
@@ -671,13 +618,9 @@ export class V2StoreReader {
         if (!row) return null;
         if (!(row.data instanceof Uint8Array))
             throw new Error(`media blob ${hash} is not stored as bytes`);
-        const data = Buffer.from(
-            row.data.buffer,
-            row.data.byteOffset,
-            row.data.byteLength,
-        ).toString("base64");
-        mediaBlobCache.set(hash, data);
-        return data;
+        return Buffer.from(row.data.buffer, row.data.byteOffset, row.data.byteLength).toString(
+            "base64",
+        );
     }
 
     close(): void {

@@ -35,7 +35,9 @@ export interface RestoreMedia {
      * The payload behind a blob-backed attachment (`uri: "media:<hash>"`), read from the
      * host's own store (`V2StoreReader.mediaBlob`): base64, null when the host has no blob
      * for the hash, undefined when the store has no blob table. Without it a blob-backed
-     * attachment becomes the note.
+     * attachment becomes the note. A read that throws is not caught here: the store could
+     * not be read, which is not the same as the host having no such attachment, so the
+     * error fails the restore like any other failed read of the host's store.
      */
     blob?(hash: string): string | null | undefined;
 }
@@ -67,7 +69,8 @@ const BLOB_HASH = /^[0-9a-f]{64}$/;
 /**
  * The bytes behind a `media:<sha256>` reference: base64 `data`, `missing` when the host
  * has no blob for the hash (the host then renders its own stand-in), or the reason they
- * cannot be read at all.
+ * cannot be had without reading anything (no reader, no blob table, a malformed hash).
+ * Errors from the read itself propagate; see `RestoreMedia.blob`.
  */
 function readBlob(
     uri: string,
@@ -76,12 +79,7 @@ function readBlob(
     const hash = uri.slice("media:".length);
     if (!BLOB_HASH.test(hash)) return { reason: "malformed media blob reference" };
     if (!media.blob) return { reason: "payload is stored in the host's media blob table" };
-    let data: string | null | undefined;
-    try {
-        data = media.blob(hash);
-    } catch (error) {
-        return { reason: `media blob read failed: ${String(error)}` };
-    }
+    const data = media.blob(hash);
     if (data === undefined) return { reason: "the host's store has no media blob table" };
     return data === null ? "missing" : { data };
 }
@@ -111,8 +109,12 @@ function withPayload(file: Attachment, media: RestoreMedia): Payload | { reason:
     };
 }
 
-const isBlobFile = (entry: Part): entry is Part & { uri: string } =>
-    entry.type === "file" && typeof entry.uri === "string" && entry.uri.startsWith("media:");
+const isBlobFile = (entry: unknown): entry is Part & { uri: string } =>
+    typeof entry === "object" &&
+    entry !== null &&
+    (entry as Part).type === "file" &&
+    typeof (entry as Part).uri === "string" &&
+    ((entry as Part).uri as string).startsWith("media:");
 
 /**
  * A tool result's content as the host has it when it renders the row. With
@@ -120,10 +122,11 @@ const isBlobFile = (entry: Part): entry is Part & { uri: string } =>
  * stored as `uri: "media:<sha256>"`; before rendering, the host turns it back into a
  * `data:` URI of the stored bytes, or into a text entry `[media unavailable: ...]` when no
  * blob has that hash. Passed through unchanged, the reference reached the provider as an
- * image whose base64 payload was the reference itself.
+ * image whose base64 payload was the reference itself. Content of any other shape is
+ * passed through as it always was.
  */
 function toolContentWithPayloads(content: Part[], rowID: string, media: RestoreMedia): Part[] {
-    if (!content.some(isBlobFile)) return content;
+    if (!Array.isArray(content) || !content.some(isBlobFile)) return content;
     return content.map((entry): Part => {
         if (!isBlobFile(entry)) return entry;
         const mime = String(entry.mime);

@@ -834,6 +834,59 @@ test("an unsupported effort control blocks a new fold but not a V2 upgrade turn"
     expect(f.logs.filter((line) => line.includes("upgrade-state HARD"))).toHaveLength(0);
 });
 
+// The rows of a legacy upgrade were read before the pass, so the upgrade opens a reader
+// only when one of them holds a blob-backed attachment (OpenCode 2.3+ with
+// `experimental.media_blob`), and closes it whether the read succeeds or fails. A failed
+// read fails the upgrade's input instead of becoming a note.
+test("a legacy upgrade reads a blob-backed attachment through a reader it closes, even when the read throws", async () => {
+    const f = fixture(4);
+    const hash = "e3".repeat(32);
+    f.rows[1] = {
+        ...f.rows[1]!,
+        data: {
+            text: "message 2",
+            files: [
+                {
+                    mime: "text/plain",
+                    source: { type: "inline" },
+                    name: "notes.txt",
+                    uri: `media:${hash}`,
+                },
+            ],
+        },
+    };
+    const reader = f.reader as unknown as {
+        mediaBlob(hash: string): string | null | undefined;
+        close(): void;
+    };
+    const read: string[] = [];
+    let closes = 0;
+    reader.mediaBlob = (requested) => {
+        read.push(requested);
+        return Buffer.from("hello").toString("base64");
+    };
+    reader.close = () => {
+        closes++;
+    };
+    const { cut } = await oldReceipt(f);
+    const draft = context([message(cut.id, "host checkpoint")]);
+    expect(await f.replay.prepareLegacyUpgrade({ draft, cut, reader: f.reader })).toBe(true);
+    read.length = 0;
+    closes = 0;
+    const input = f.replay.legacyUpgradeInput("s", draft.model);
+    expect(JSON.stringify(input)).toContain("Attached file: notes.txt\\n\\nhello");
+    expect(read).toEqual([hash]);
+    expect(closes).toBe(1);
+
+    reader.mediaBlob = () => {
+        throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    };
+    closes = 0;
+    expect(() => f.replay.legacyUpgradeInput("s", draft.model)).toThrow("database is locked");
+    expect(closes).toBe(1);
+    f.replay.cancelLegacyUpgrade("s");
+});
+
 test("a legacy-only full repair retries after interruption and persists only its successful source floor", async () => {
     const f = fixture(8);
     const { cut } = await oldReceipt(f);
