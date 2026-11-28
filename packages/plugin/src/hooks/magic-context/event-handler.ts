@@ -90,7 +90,11 @@ import {
     recordOpenCodeProvenInputFloor,
     resolveOpenCodeProvenInputFloor,
 } from "./opencode-proven-floor";
-import { PROVIDER_OVERFLOW_NOTICE } from "./provider-overflow-notice";
+import {
+    holdOverflowResendHint,
+    noteServedRecoveryForOverflowHint,
+    PROVIDER_OVERFLOW_NOTICE,
+} from "./provider-overflow-notice";
 import { readRawSessionMessages } from "./read-session-chunk";
 import {
     clearTrackedOpenCodeSession,
@@ -327,6 +331,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
         const previous = notifiedStepBySession.get(sessionId);
         if (previous !== undefined && stepId <= previous) return;
         notifiedStepBySession.set(sessionId, stepId);
+        if (holdOverflowResendHint(sessionId)) return;
         await sendStatusNotification(deps.client, sessionId, PROVIDER_OVERFLOW_NOTICE, {
             toastDurationMs: 15_000,
             toastTitle: "Magic Context",
@@ -1336,6 +1341,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
             dropServedRecord(sessionId, "session_deleted");
             clearLkgMeasuredRequest(sessionId);
             notifiedStepBySession.delete(sessionId);
+            noteServedRecoveryForOverflowHint(sessionId);
             clearTrackedOpenCodeSession(sessionId);
             try {
                 // Commit the retry marker before any deletion work. clearSession removes

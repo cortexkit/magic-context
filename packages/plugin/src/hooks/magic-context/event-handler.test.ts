@@ -2105,6 +2105,76 @@ describe("createEventHandler — compaction-off overflow gating (issue #266 S3)"
         expect(state.detectedContextLimit).toBe(120000);
     });
 
+    it.each([
+        "message.updated",
+        "session.error",
+    ])("shows a resend hint from %s when that is the only rejection event", async (eventType) => {
+        useTempDataHome("context-event-overflow-single-carrier-");
+        const handler = createEventHandler(createDeps(new Map()));
+        const sessionID = `ses-notice-only-${eventType}`;
+        const toasts: unknown[] = [];
+        const detach = registerNotificationSink({
+            sessionId: sessionID,
+            protocol: 2,
+            send: (notice) => toasts.push(notice.payload.message),
+        });
+        const assistant = (error?: string) =>
+            handler({
+                event: {
+                    type: "message.updated",
+                    properties: { info: { id: "msg-001", role: "assistant", sessionID, error } },
+                },
+            });
+        try {
+            if (eventType === "message.updated") await assistant(OVERFLOW_ERROR);
+            else {
+                await assistant();
+                await handler({
+                    event: {
+                        type: "session.error",
+                        properties: { sessionID, error: OVERFLOW_ERROR },
+                    },
+                });
+            }
+            expect(toasts).toEqual([
+                "The provider rejected this request as too large. Send your message again; Magic Context makes room first.",
+            ]);
+        } finally {
+            detach();
+        }
+    });
+
+    it("skips the resend hint when a registered internal child has no parent metadata yet", async () => {
+        useTempDataHome("context-event-overflow-hidden-carrier-");
+        const sessionID = "ses-notice-hidden-no-meta";
+        const deps = createDeps(new Map());
+        const handler = createEventHandler({
+            ...deps,
+            internalChildSessions: new Set([sessionID]),
+        });
+        const send = mock(() => {});
+        const detach = registerNotificationSink({ sessionId: sessionID, protocol: 2, send });
+        try {
+            await handler({
+                event: {
+                    type: "message.updated",
+                    properties: {
+                        info: {
+                            id: "msg-001",
+                            role: "assistant",
+                            sessionID,
+                            error: OVERFLOW_ERROR,
+                        },
+                    },
+                },
+            });
+            expect(getOrCreateSessionMeta(deps.db, sessionID).isSubagent).toBe(false);
+            expect(send).not.toHaveBeenCalled();
+        } finally {
+            detach();
+        }
+    });
+
     it("shows a live resend hint once per provider rejection, to its primary terminal only", async () => {
         useTempDataHome("context-event-overflow-hint-");
         const handler = createEventHandler({

@@ -3570,6 +3570,100 @@ describe("registerActiveCompartmentRun", () => {
     });
 });
 
+it.each([
+    false,
+    true,
+])("the recovery reservation uses emergency geometry and reports atomic backoff=%s", async (backoff) => {
+    const sessionId = `ses-recovery-reserve-${backoff}`;
+    useTempDataHome("compartment-runner-recovery-quota-");
+    createOpenCodeDb(sessionId, [
+        { id: "m-1", role: "user", text: "first head" },
+        { id: "m-2", role: "assistant", text: "second" },
+        { id: "m-3", role: "user", text: "tail ".repeat(3_000) },
+    ]);
+    const db = openDatabase();
+    getOrCreateSessionMeta(db, sessionId);
+    const now = Date.now();
+    db.prepare(`UPDATE session_meta SET protected_tail_drain_window_started_at = ?,
+        protected_tail_drain_tokens = ?, historian_drain_failure_at = ? WHERE session_id = ?`).run(
+        now,
+        100_000,
+        backoff ? now : 0,
+        sessionId,
+    );
+    const reportDrainSkip = mock(() => {});
+    let reservedAtDispatch: number | undefined;
+    const prompt = mock(async () => {
+        reservedAtDispatch = loadProtectedTailMeta(db, sessionId).protectedTailDrainTokens;
+        return {};
+    });
+    const client = {
+        session: {
+            get: mock(async () => ({ data: { directory: "/tmp/parent" } })),
+            create: mock(async () => ({ data: { id: "ses-agent" } })),
+            prompt,
+            messages: mock(async () => ({
+                data: [
+                    {
+                        info: { role: "assistant", time: { created: 1 } },
+                        parts: [
+                            {
+                                type: "text",
+                                text: '<compartment start="1" end="2" title="Done"><p1>Summary</p1></compartment>',
+                            },
+                        ],
+                    },
+                ],
+            })),
+            delete: mock(async () => ({})),
+        },
+    } as unknown as PluginContext["client"];
+    await runCompartmentAgentWithLease({
+        client,
+        db,
+        sessionId,
+        reportDrainSkip,
+        historianChunkTokens: 10_000,
+        directory: "/tmp",
+        currentContextLimit: 60_000,
+        drainBudgetUsagePercentage: 95,
+        boundarySnapshot: {
+            sessionId,
+            mode: "trigger",
+            offset: 1,
+            rawMessageCountAtTrigger: 3,
+            rawLastMessageIdAtTrigger: "m-3",
+            protectedTailStart: 3,
+            eligibleEndOrdinal: 3,
+            N: 1_000,
+            usagePercentage: 40,
+            usageInputTokens: 24_000,
+            usageSource: "persisted",
+            contextLimit: 60_000,
+            executeThresholdPercentage: 65,
+            triggerBudget: 5_200,
+            providerShapeVersion: "opencode-v1",
+            cacheNamespace: `test:${sessionId}`,
+            createdAt: now,
+            rawRangeFingerprint: "",
+            trueRawEligibleTokens: 50_000,
+            summaryRemovedEligibleTokens: 50_000,
+            oversizeAtomicUnit: false,
+            boundaryReason: "size-walk",
+        },
+    });
+    if (backoff) {
+        expect(prompt).not.toHaveBeenCalled();
+        expect(reportDrainSkip.mock.calls).toEqual([
+            [{ reason: "failure-backoff", nextEligibleAt: now + 60_000 }],
+        ]);
+    } else {
+        expect(reservedAtDispatch).toBe(119_500);
+        expect(reportDrainSkip).not.toHaveBeenCalled();
+    }
+    expect(loadProtectedTailMeta(db, sessionId).emergencyDrainActive).toBe(0);
+});
+
 it("rolls back protected-tail drain reservation when publish throws after historian success", async () => {
     useTempDataHome("compartment-runner-drain-rollback-");
     createOpenCodeDb("ses-drain-rollback", [

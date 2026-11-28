@@ -30,6 +30,7 @@ import {
 import * as storageMeta from "../../features/magic-context/storage-meta-persisted";
 import {
     getOverflowState,
+    incrementHistorianFailure,
     recordOverflowDetected,
     resetEmergencyRecoveryRegistryForTest,
 } from "../../features/magic-context/storage-meta-persisted";
@@ -166,8 +167,10 @@ function hostMessages(sessionId: string, model: typeof LARGE) {
 function stubHistorian(db: ReturnType<typeof openDatabase>, publishing: number) {
     const ids = rawIds();
     let runs = 0;
+    const reasons: unknown[] = [];
     const spy = spyOn(incremental, "runCompartmentAgent").mockImplementation(async (deps) => {
         runs += 1;
+        reasons.push(deps.recoveryTriggerReason);
         updateSessionMeta(db, deps.sessionId, { compartmentInProgress: false });
         const snapshot = deps.boundarySnapshot;
         if (runs > publishing || !snapshot) return;
@@ -187,7 +190,7 @@ function stubHistorian(db: ReturnType<typeof openDatabase>, publishing: number) 
         ]);
         deps.onCompartmentStatePublished?.(deps.sessionId);
     });
-    return { spy, runs: () => runs };
+    return { spy, runs: () => runs, reasons };
 }
 
 function newTransform(args: {
@@ -246,6 +249,44 @@ async function passLogs(sessionId: string, run: () => Promise<unknown>): Promise
     }
     return lines;
 }
+
+it("the early failure-recovery start uses the provider override before the compartment phase", async () => {
+    const sessionId = "early-recovery-quota";
+    writeOpenCodeDb(sessionId);
+    const db = openDatabase();
+    appendCompartments(db, sessionId, [
+        {
+            sequence: 0,
+            startMessage: 1,
+            endMessage: 2,
+            startMessageId: "u0",
+            endMessageId: "a0",
+            title: "Reviewed records",
+            content: "The first ledger was reviewed.",
+        },
+    ]);
+    const live = new Map([[sessionId, SMALL]]);
+    const transform = newTransform({ db, live, onRefuse: () => {} });
+    await transform({}, { messages: hostMessages(sessionId, SMALL) } as never);
+    updateSessionMeta(db, sessionId, {
+        lastContextPercentage: 61.5,
+        lastInputTokens: 13_530,
+        lastUsageContextLimit: 22_000,
+        lastObservedModelKey: SMALL_KEY,
+    });
+    recordOverflowDetected(db, sessionId, undefined, SMALL_KEY, "provider_overflow");
+    incrementHistorianFailure(db, sessionId, "Previous historian failure");
+    db.prepare(
+        "UPDATE session_meta SET protected_tail_drain_window_started_at = ?, protected_tail_drain_tokens = ? WHERE session_id = ?",
+    ).run(Date.now(), 500_000, sessionId);
+    const historian = stubHistorian(db, 0);
+    try {
+        await transform({}, { messages: hostMessages(sessionId, SMALL) } as never);
+        expect(historian.reasons).toEqual(["overflow_recovery"]);
+    } finally {
+        historian.spy.mockRestore();
+    }
+});
 
 /** A session last measured on the large model at well over the small model's window. */
 async function switchedSession(

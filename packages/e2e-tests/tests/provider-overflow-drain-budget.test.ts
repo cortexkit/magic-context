@@ -198,6 +198,7 @@ async function recover(belowExit: boolean, failHistorian = false): Promise<void>
             db.query("UPDATE session_meta SET protected_tail_drain_tokens = ? WHERE session_id = ?").run(1_000_000, id);
         }
         const resumed = await prompt("resend", "Please continue after the size error.");
+        expect(meta()?.emergency_drain_active).toBe(0);
         const recovery = decisions.filter((row) => row.stage === "resend");
         console.log(`[recovery] prior usage ${belowExit ? "below exit line" : "around 61.5%"}; ${JSON.stringify(recovery)}; error=${resumed?.info.error?.name ?? "none"}`);
         expect(recovery[0]?.kind).toBe("summary");

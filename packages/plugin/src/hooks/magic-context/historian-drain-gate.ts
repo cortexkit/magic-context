@@ -42,10 +42,14 @@ export function isHistorianDrainBudgetSpent(args: {
     usagePercentage: number;
     now?: number;
     reportSkip?: HistorianDrainSkipReporter;
+    recoveryUsagePercentage?: number;
 }): boolean {
+    const usagePercentage = args.recoveryUsagePercentage ?? args.usagePercentage;
     const state = getProtectedTailDrainBudgetSkip({
         ...args,
-        ...resolveHistorianDrainBudgetGeometry(args),
+        usagePercentage,
+        providerRecovery: args.recoveryUsagePercentage !== undefined,
+        ...resolveHistorianDrainBudgetGeometry({ ...args, usagePercentage }),
     });
     if (!state) return false;
     if (args.reportSkip) {

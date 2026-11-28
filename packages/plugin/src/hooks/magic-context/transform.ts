@@ -219,6 +219,7 @@ import {
     recordHighPressureNoEligibleHead,
     resolveOpenCodeProtectedTailBoundary,
 } from "./protected-tail-boundary";
+import { noteServedRecoveryForOverflowHint } from "./provider-overflow-notice";
 import { noteTransformPassForExactOrdinalReads } from "./raw-exact-ordinal-read";
 import { prepareRawSessionOrdinals, readRawSessionMessages } from "./read-session-chunk";
 import { findLastAssistantModelFromOpenCodeDb } from "./read-session-db";
@@ -2495,8 +2496,8 @@ export function createTransform(deps: TransformDeps) {
                     sessionId,
                     contextLimit: boundaryContextLimit,
                     executeThresholdPercentage: boundaryExecuteThreshold,
-                    usagePercentage:
-                        drainBudgetUsagePercentage ?? boundaryUsageForProtectedTail.percentage,
+                    usagePercentage: boundaryUsageForProtectedTail.percentage,
+                    recoveryUsagePercentage: drainBudgetUsagePercentage,
                     reportSkip: reportDrainSkip,
                 })
             )
@@ -5203,6 +5204,17 @@ export function createTransform(deps: TransformDeps) {
             );
         afterCapture(sessionId, "pass permission report", () =>
             deps.onPassPermission?.(sessionId, postTransformResult.prefixMutationPermitted),
+        );
+        const exhaustedOnRecovery =
+            drainBudgetUsagePercentage !== undefined &&
+            (compartmentPhase.recoveryChainExhausted ||
+                (compartmentPhase.recoveryHistoryExhausted &&
+                    !compartmentPhase.awaitedCompartmentRun &&
+                    !compartmentPhase.compartmentInProgress &&
+                    postTransformResult.emergencyReclaimedTokens <= 0));
+        noteServedRecoveryForOverflowHint(
+            sessionId,
+            exhaustedOnRecovery ? "history-exhausted" : undefined,
         );
     };
 

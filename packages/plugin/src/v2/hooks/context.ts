@@ -108,7 +108,6 @@ import { lkgReplayLimit, measureLkgReplay } from "../../hooks/magic-context/lkg-
 import { dropSlot, getSlot } from "../../hooks/magic-context/lkg-slot";
 import { createModuleToolBackends } from "../../hooks/magic-context/module-tool-backends";
 import { resolveOpenCodeProtectedTailBoundary } from "../../hooks/magic-context/protected-tail-boundary";
-import { PROVIDER_OVERFLOW_NOTICE } from "../../hooks/magic-context/provider-overflow-notice";
 import { setBoundedRawMessageProvider } from "../../hooks/magic-context/read-session-chunk";
 import {
     estimateTokens,
@@ -266,7 +265,7 @@ import {
     modelLimitCacheWarm,
     warmModelLimitCacheFromCatalog,
 } from "./model-limit-cache";
-import { V2OverflowRecovery } from "./overflow-recovery";
+import { notifyV2ProviderOverflow, V2OverflowRecovery } from "./overflow-recovery";
 import { adaptPayload, HEAD_IDS } from "./payload";
 import { interruptBeforeProvider, V2ContextRefusal } from "./refusal";
 import { RestoredRowCache } from "./restore-rows";
@@ -1403,25 +1402,7 @@ async function setupContext(
         database: () => db ?? null,
         compactionOff,
         isHidden: (sessionID) => hiddenChildHook.owns(sessionID),
-        onOverflow: (sessionID) => {
-            try {
-                const reader = openStoreReader();
-                try {
-                    if (reader.isSubagent(sessionID) !== false) return;
-                } finally {
-                    reader.close();
-                }
-            } catch {
-                // A terminal error need not have passed through the context hook.
-                // If the host row cannot prove the session is primary, skip the toast.
-                return;
-            }
-            pushLiveNotification(
-                "toast",
-                { message: PROVIDER_OVERFLOW_NOTICE, variant: "error" },
-                sessionID,
-            );
-        },
+        onOverflow: (sessionID) => notifyV2ProviderOverflow(sessionID, openStoreReader),
         onInputTokens: (sessionID, inputTokens, limit) =>
             usage.set(sessionID, {
                 usage: { inputTokens, percentage: limit > 0 ? (inputTokens / limit) * 100 : 100 },

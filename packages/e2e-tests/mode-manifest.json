@@ -19,6 +19,14 @@
             "hosts": ["opencode2"]
         },
         {
+            "path": "tests/repeat-rejection.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 1 provider rejects the oversized tool step, then rejects smaller recovery requests at a lower gateway limit. The scoped live RPC hint is shown only for the first rejection; PID lsof proves throwaway stores.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["opencode"]
+        },
+        {
             "path": "tests/provider-overflow-drain-budget.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

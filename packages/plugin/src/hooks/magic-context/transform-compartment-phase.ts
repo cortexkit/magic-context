@@ -209,7 +209,8 @@ export function runCompartmentPhase(
             sessionId: args.sessionId,
             contextLimit: args.boundaryContextLimit,
             executeThresholdPercentage: args.boundaryExecuteThresholdPercentage,
-            usagePercentage: args.drainBudgetUsagePercentage ?? args.boundaryUsage.percentage,
+            usagePercentage: args.boundaryUsage.percentage,
+            recoveryUsagePercentage: args.drainBudgetUsagePercentage,
             reportSkip: args.reportDrainSkip,
         })
     ) {
@@ -278,6 +279,8 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
      * False on any other pass.
      */
     recoveryHistoryRemains: boolean;
+    recoveryChainExhausted: boolean;
+    recoveryHistoryExhausted: boolean;
 }> {
     let pendingCompartmentInjection = args.pendingCompartmentInjection;
     let compartmentInProgress = args.sessionMeta.compartmentInProgress;
@@ -288,6 +291,8 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
     let historianJoinBudgetMs: number | null = null;
     let historianJoinedRun: ActiveCompartmentRun | undefined;
     let chainedRecoveryRuns = 0;
+    let recoveryChainExhausted = false;
+    let recoveryHistoryExhausted = false;
     const historianRunnable = args.historianRunnable !== false;
 
     // Compaction-off mode (issue #266): the historian/compartment phase is
@@ -315,6 +320,8 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             historianJoinedRun,
             chainedRecoveryRuns,
             recoveryHistoryRemains: false,
+            recoveryChainExhausted,
+            recoveryHistoryExhausted,
         };
     }
     let rawEligibility: ReturnType<typeof getRawHistoryEligibility> | null =
@@ -576,6 +583,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             }
             const boundary = resolveNextRecoveryBoundary();
             if (!boundary) {
+                recoveryChainExhausted = true;
                 sessionLog(
                     args.sessionId,
                     `transform: recovery chain stops: no eligible history before the protected tail; the request is still about ${fit.tokens} tokens, over the 95% line ${fit.lineTokens}`,
@@ -588,8 +596,8 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
                     sessionId: args.sessionId,
                     contextLimit: args.boundaryContextLimit,
                     executeThresholdPercentage: args.boundaryExecuteThresholdPercentage,
-                    usagePercentage:
-                        args.drainBudgetUsagePercentage ?? args.boundaryUsage.percentage,
+                    usagePercentage: args.boundaryUsage.percentage,
+                    recoveryUsagePercentage: args.drainBudgetUsagePercentage,
                 })
             ) {
                 sessionLog(
@@ -630,7 +638,10 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
         if (getActiveCompartmentRun(args.sessionId)) return true;
         if (!args.client && !args.hiddenCompletionExecutor) return false;
         try {
-            if (resolveNextRecoveryBoundary() === null) return false;
+            if (resolveNextRecoveryBoundary() === null) {
+                recoveryHistoryExhausted = true;
+                return false;
+            }
         } catch (error) {
             // Unknown: keep the 95% line, which the next turn checks again.
             sessionLog(
@@ -645,7 +656,8 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             sessionId: args.sessionId,
             contextLimit: args.boundaryContextLimit,
             executeThresholdPercentage: args.boundaryExecuteThresholdPercentage,
-            usagePercentage: args.drainBudgetUsagePercentage ?? args.boundaryUsage.percentage,
+            usagePercentage: args.boundaryUsage.percentage,
+            recoveryUsagePercentage: args.drainBudgetUsagePercentage,
         });
     }
 
@@ -844,5 +856,7 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
         historianJoinedRun,
         chainedRecoveryRuns,
         recoveryHistoryRemains,
+        recoveryChainExhausted,
+        recoveryHistoryExhausted,
     };
 }

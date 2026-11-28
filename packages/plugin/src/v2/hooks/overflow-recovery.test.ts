@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, mock } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,8 +13,43 @@ import {
     resolveTrustedContextLimit,
 } from "../../hooks/magic-context/event-resolvers";
 import { clearModelsDevCache, refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
+import { registerNotificationSink } from "../../shared/rpc-notifications";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
-import { V2OverflowRecovery } from "./overflow-recovery";
+import { notifyV2ProviderOverflow, V2OverflowRecovery } from "./overflow-recovery";
+
+it("the overflow hint requires a primary host row and closes the reader even when lookup fails", () => {
+    const sessionID = "ses-v2-provider-overflow-notice";
+    const toasts: unknown[] = [];
+    const detach = registerNotificationSink({
+        sessionId: sessionID,
+        protocol: 2,
+        send: (notice) => toasts.push(notice.payload.message),
+    });
+    const close = mock(() => {});
+    try {
+        for (const isSubagent of [
+            () => true,
+            () => null,
+            () => {
+                throw new Error("unreadable row");
+            },
+        ]) {
+            notifyV2ProviderOverflow(sessionID, () => ({ isSubagent, close }));
+        }
+        notifyV2ProviderOverflow(sessionID, () => {
+            throw new Error("unreadable store");
+        });
+        expect(toasts).toEqual([]);
+        expect(close).toHaveBeenCalledTimes(3);
+        notifyV2ProviderOverflow(sessionID, () => ({ isSubagent: () => false, close }));
+        expect(close).toHaveBeenCalledTimes(4);
+        expect(toasts).toEqual([
+            "The provider rejected this request as too large. Send your message again; Magic Context makes room first.",
+        ]);
+    } finally {
+        detach();
+    }
+});
 
 const originalHome = process.env.XDG_DATA_HOME;
 const roots: string[] = [];

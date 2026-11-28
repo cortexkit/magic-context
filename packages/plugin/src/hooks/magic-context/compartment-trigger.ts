@@ -521,7 +521,8 @@ export function checkCompartmentTrigger(
         isHistorianDrainBudgetSpent({
             db,
             sessionId,
-            usagePercentage: drainBudgetUsagePercentage ?? usage.percentage,
+            usagePercentage: usage.percentage,
+            recoveryUsagePercentage: drainBudgetUsagePercentage,
             reportSkip: reportDrainSkip,
             contextLimit: resolveBoundaryContextLimit(usage, contextLimit),
             executeThresholdPercentage,

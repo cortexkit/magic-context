@@ -9,7 +9,13 @@ import {
     recordOverflowDetected,
 } from "../../features/magic-context/storage";
 import { resolveOpenCodeOverflowLimit } from "../../hooks/magic-context/event-resolvers";
+import {
+    holdOverflowResendHint,
+    noteServedRecoveryForOverflowHint,
+    PROVIDER_OVERFLOW_NOTICE,
+} from "../../hooks/magic-context/provider-overflow-notice";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
+import { pushLiveNotification } from "../../shared/rpc-notifications";
 import { hiddenTerminalError } from "./hidden-terminal-error";
 
 type Model = { providerID: string; id: string };
@@ -17,6 +23,29 @@ interface PrimaryRequest {
     model: Model;
     assistantMessageID?: string;
     observed: boolean;
+}
+
+/** Terminal events may arrive without a context pass; check the host's parent link before notifying. */
+export function notifyV2ProviderOverflow(
+    sessionID: string,
+    openReader: () => { isSubagent(id: string): boolean | null; close(): void },
+): void {
+    try {
+        const reader = openReader();
+        try {
+            if (reader.isSubagent(sessionID) !== false) return;
+        } finally {
+            reader.close();
+        }
+    } catch {
+        return;
+    }
+    if (holdOverflowResendHint(sessionID)) return;
+    pushLiveNotification(
+        "toast",
+        { message: PROVIDER_OVERFLOW_NOTICE, variant: "error" },
+        sessionID,
+    );
 }
 
 /** Match each error report to the request that failed, not a later model selection. */
@@ -58,6 +87,7 @@ export class V2OverflowRecovery {
 
     forget(sessionID: string): void {
         this.requests.delete(sessionID);
+        noteServedRecoveryForOverflowHint(sessionID);
     }
 
     observeTerminal(

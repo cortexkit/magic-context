@@ -516,6 +516,7 @@ export interface PiHistorianDeps {
 	) => void | Promise<void>;
 	/** Manual wrapup bypasses the pressure-window quota but keeps no-progress protection. */
 	forceDrainQuota?: boolean;
+	providerRecovery?: boolean;
 	reportDrainSkip?: import("@magic-context/core/hooks/magic-context/historian-drain-gate").HistorianDrainSkipReporter;
 	/** Persist the final weak-lookahead compartment for coverage while skipping promotion. */
 	forceKeepLastCompartment?: boolean;
@@ -944,6 +945,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						runId: crypto.randomUUID(),
 						trueRawTokens: boundarySnapshot.summaryRemovedEligibleTokens,
 						usagePercentage: boundarySnapshot.usagePercentage,
+						providerRecovery: deps.providerRecovery,
 						usable,
 						perRunCap,
 						executeThresholdPercentage:

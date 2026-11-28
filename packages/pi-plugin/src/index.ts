@@ -58,10 +58,7 @@ import {
 	resolveProjectIdentityForSession,
 	setHomeProjectPermission,
 } from "@magic-context/core/features/magic-context/memory/project-identity";
-import {
-	detectOverflow,
-	isProviderRateLimit,
-} from "@magic-context/core/features/magic-context/overflow-detection";
+import { detectOverflow } from "@magic-context/core/features/magic-context/overflow-detection";
 import { resolveSessionCacheTtl } from "@magic-context/core/features/magic-context/session-cache-ttl";
 import { runSessionProjectBackfill } from "@magic-context/core/features/magic-context/session-project-backfill";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
@@ -95,7 +92,6 @@ import {
 	clearNoteNudgeTriggerAndCooldown,
 	onNoteTrigger,
 } from "@magic-context/core/hooks/magic-context/note-nudger";
-import { PROVIDER_OVERFLOW_NOTICE } from "@magic-context/core/hooks/magic-context/provider-overflow-notice";
 import { preloadTokenizer } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { normalizeTodoStateJson } from "@magic-context/core/hooks/magic-context/todo-view";
 import {
@@ -3237,16 +3233,11 @@ async function startPiMagicContextRuntime(
 						piContextWindowSource: "catalog",
 					});
 				},
+				notifyOverflow: ctx.hasUI
+					? (text) => sendPiIgnoredNotification(ctx, text)
+					: undefined,
 			});
 			if (recovery.kind === "overflow") {
-				if (
-					ctx.hasUI &&
-					recovery.source === "magic-context" &&
-					!isProviderRateLimit(failed?.errorMessage) &&
-					!getOrCreateSessionMeta(db, sessionId).isSubagent
-				) {
-					sendPiIgnoredNotification(ctx, PROVIDER_OVERFLOW_NOTICE);
-				}
 				log(
 					`[magic-context][${sessionId}] overflow detected: source=${recovery.source} reportedLimit=${
 						recovery.reportedLimit ?? "?"

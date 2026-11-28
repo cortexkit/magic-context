@@ -3,9 +3,13 @@ import {
 	detectOverflow,
 	detectThinkingBindingMismatch,
 	isPrefixBoundThinkingModel,
+	isProviderRateLimit,
 	overflowLimitToStore,
 } from "@magic-context/core/features/magic-context/overflow-detection";
-import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
+import {
+	type ContextDatabase,
+	getOrCreateSessionMeta,
+} from "@magic-context/core/features/magic-context/storage";
 import {
 	addMergedReasoningStrippedIds,
 	getMergedReasoningStrippedIds,
@@ -25,6 +29,10 @@ import {
 	latestThinkingRestoringTurnMessages,
 } from "@magic-context/core/hooks/magic-context/latest-thinking-recovery";
 import { dropSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
+import {
+	holdOverflowResendHint,
+	PROVIDER_OVERFLOW_NOTICE,
+} from "@magic-context/core/hooks/magic-context/provider-overflow-notice";
 import { isAnthropicFamilyRoute } from "@magic-context/core/hooks/magic-context/sentinel";
 import { getHarness } from "@magic-context/core/shared/harness";
 import { log } from "@magic-context/core/shared/logger";
@@ -128,6 +136,7 @@ export function handlePiProviderFailure(args: {
 	 * patterns do not match it.
 	 */
 	hostOverflowCheck?: PiHostOverflowCheck;
+	notifyOverflow?: (message: string) => void;
 	report?: (message: string) => void;
 }): PiProviderFailureResult {
 	if (!args.message || typeof args.message !== "object")
@@ -200,6 +209,15 @@ export function handlePiProviderFailure(args: {
 		reportedInputTokens: overflow.reportedInputTokens,
 		report: args.report,
 	});
+	// Pi exposes errorMessage as a string, not the provider's error object.
+	// The guard recognizes a JSON error envelope, but not a plain rate-limit sentence.
+	if (
+		!isProviderRateLimit(message.errorMessage) &&
+		!getOrCreateSessionMeta(args.db, args.sessionId).isSubagent &&
+		!holdOverflowResendHint(args.sessionId)
+	) {
+		args.notifyOverflow?.(PROVIDER_OVERFLOW_NOTICE);
+	}
 	return {
 		kind: "overflow",
 		source: hostOnly ? "host" : "magic-context",

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
+import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import {
 	clearThinkingBindingRecoveryIf,
 	getMergedReasoningStrippedIds,
@@ -148,6 +149,55 @@ describe("Pi provider failure recovery", () => {
 				)
 				.get(sessionId),
 		).toMatchObject({ last_input_tokens: 0 });
+	});
+
+	it("shows the overflow hint only for recovery armed on a primary session", () => {
+		const database = db();
+		const notices: string[] = [];
+		const overflow = "This model's maximum context length is 60000 tokens.";
+		const attempt = (
+			sessionId: string,
+			errorMessage: string,
+			hostOverflow = false,
+			hasUI = true,
+			compactionOff = false,
+		) => {
+			const notification = hasUI
+				? { notifyOverflow: (text: string) => notices.push(text) }
+				: {};
+			return handlePiProviderFailure({
+				db: database,
+				sessionId,
+				message: { role: "assistant", errorMessage },
+				hostOverflowCheck: () => hostOverflow,
+				compactionOff,
+				...notification,
+			});
+		};
+		expect(attempt("pi-hint-provider", overflow)).toMatchObject({
+			kind: "overflow",
+			source: "magic-context",
+		});
+		expect(
+			attempt("pi-hint-host", "Host-specific overflow", true),
+		).toMatchObject({ kind: "overflow", source: "host" });
+		expect(
+			getOverflowState(database, "pi-hint-host").needsEmergencyRecovery,
+		).toBe(true);
+		updateSessionMeta(database, "pi-hint-child", { isSubagent: true });
+		attempt("pi-hint-child", overflow);
+		attempt("pi-hint-headless", overflow, false, false);
+		attempt("pi-hint-off", overflow, false, true, true);
+		attempt("pi-hint-other", "Provider unavailable");
+		attempt(
+			"pi-hint-rate",
+			JSON.stringify({ statusCode: 429, message: overflow }),
+		);
+		expect(notices).toEqual(
+			Array(2).fill(
+				"The provider rejected this request as too large. Send your message again; Magic Context makes room first.",
+			),
+		);
 	});
 
 	it("refuses an incomplete strip identity set before leaving a signed middle gap", () => {

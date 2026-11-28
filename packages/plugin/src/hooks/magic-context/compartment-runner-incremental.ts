@@ -829,6 +829,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                   runId: crypto.randomUUID(),
                   trueRawTokens: boundarySnapshot.summaryRemovedEligibleTokens,
                   usagePercentage,
+                  providerRecovery: deps.drainBudgetUsagePercentage !== undefined,
                   usable,
                   perRunCap,
                   executeThresholdPercentage: boundarySnapshot.executeThresholdPercentage,

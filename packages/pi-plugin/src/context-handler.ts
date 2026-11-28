@@ -247,6 +247,7 @@ import {
 	resolveBoundaryContext,
 	resolveProtectedTailBoundary,
 } from "@magic-context/core/hooks/magic-context/protected-tail-boundary";
+import { noteServedRecoveryForOverflowHint } from "@magic-context/core/hooks/magic-context/provider-overflow-notice";
 import {
 	readRawSessionMessages,
 	setRawMessageProvider,
@@ -6346,6 +6347,7 @@ export function registerPiContextHandler(
 								inputTokens: usageInputTokens,
 							},
 							minimumPercentage: usagePercentage,
+							providerRecovery: pipelineArgs.providerOverflowRecovery,
 							reportDrainSkip,
 							liveIsRawBranchEstimate: piLiveUsageIsRawBranchEstimate,
 							historianStateSnapshot: historianStateForPass,
@@ -7308,6 +7310,7 @@ export function registerPiContextHandler(
 											inputTokens: usageInputTokens,
 										},
 										minimumPercentage: 95,
+										providerRecovery: pipelineArgs.providerOverflowRecovery,
 										reportDrainSkip,
 										publishedHistoryRide: false,
 										signedThinkingHeld: result.strictThinkingKept,
@@ -7749,6 +7752,13 @@ export function registerPiContextHandler(
 						sessionId,
 						ctxReduceCallable,
 					),
+				);
+			// Pi can send while its background summarizer is still running. The
+			// request cannot say whether enough older history remains for a retry.
+			if (!budget.sideTurn)
+				noteServedRecoveryForOverflowHint(
+					sessionId,
+					pipelineArgs.providerOverflowRecovery ? "after-recovery" : undefined,
 				);
 			return { messages: outputMessages } as {
 				messages: typeof event.messages;
@@ -8387,6 +8397,7 @@ function spawnPiHistorianRun(args: {
 	currentContextLimit: number;
 	fallbackModelId?: string;
 	recoveryTriggerReason?: PiHistorianDeps["recoveryTriggerReason"];
+	providerRecovery?: boolean;
 	reportDrainSkip?: HistorianDrainSkipReporter;
 }): void {
 	const {
@@ -8472,6 +8483,7 @@ function spawnPiHistorianRun(args: {
 						return isSaneLimit(window) ? window : undefined;
 					},
 					boundarySnapshot: runBoundary,
+					providerRecovery: args.providerRecovery,
 					reportDrainSkip: args.reportDrainSkip,
 					refreshBoundarySnapshot,
 					currentContextLimit,
@@ -8658,6 +8670,7 @@ function maybeFireHistorian(args: {
 		| ReturnType<NonNullable<ExtensionContext["getContextUsage"]>>
 		| undefined;
 	minimumPercentage: number;
+	providerRecovery?: boolean;
 	reportDrainSkip?: HistorianDrainSkipReporter;
 	historianStateSnapshot: PiHistorianStateSnapshot;
 	publishedHistoryRide: boolean;
@@ -8871,6 +8884,9 @@ function maybeFireHistorian(args: {
 			contextLimit: boundaryContextLimit,
 			executeThresholdPercentage: triggerInputs.executeThresholdPercentage,
 			usagePercentage: usage.percentage,
+			recoveryUsagePercentage: args.providerRecovery
+				? usage.percentage
+				: undefined,
 			reportSkip: args.reportDrainSkip,
 		})
 	) {
@@ -8971,6 +8987,7 @@ function maybeFireHistorian(args: {
 				provider,
 				unregister,
 				boundarySnapshot: snapshot,
+				providerRecovery: args.providerRecovery,
 				reportDrainSkip: args.reportDrainSkip,
 				recoveryTriggerReason: "history_retirement",
 				refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
@@ -9009,6 +9026,7 @@ function maybeFireHistorian(args: {
 					provider,
 					unregister,
 					boundarySnapshot: prepareRecoveryBoundary,
+					providerRecovery: args.providerRecovery,
 					reportDrainSkip: args.reportDrainSkip,
 					recoveryTriggerReason: "startup_recovery",
 					refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
@@ -9060,7 +9078,7 @@ function maybeFireHistorian(args: {
 			},
 			args.eligiblePendingDropTagIds,
 			args.primaryExecute === true,
-			undefined,
+			args.providerRecovery ? usage.percentage : undefined,
 			args.reportDrainSkip,
 		);
 
@@ -9146,6 +9164,7 @@ function maybeFireHistorian(args: {
 					resolveRunnablePiBoundarySnapshot(),
 				triggerBoundarySnapshot: trigger.boundarySnapshot,
 			}),
+			providerRecovery: args.providerRecovery,
 			reportDrainSkip: args.reportDrainSkip,
 			refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
 			currentContextLimit: boundaryContextLimit,
@@ -13683,6 +13702,7 @@ function clearPiCompactionOffInMemoryState(sessionId: string): void {
 // orphan-row cost for sessions that are genuinely abandoned and never resumed.
 // Do not add DB clearSession here.
 export function clearContextHandlerSession(sessionId: string): void {
+	noteServedRecoveryForOverflowHint(sessionId);
 	// Pi left the session (shutdown, switch, or the tracked-session cap).
 	dropServedRecord(sessionId, "session_cleared");
 	cancelPiTagSnapshotSession(sessionId);
