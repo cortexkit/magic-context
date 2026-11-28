@@ -610,6 +610,37 @@ async fn submit_requires_bounded_reasoning_for_removals_but_not_keep_and_refuses
 }
 
 #[tokio::test]
+async fn submit_accepts_not_found_evidence_with_a_free_text_ref() {
+    let fixture = Fixture::new();
+    let lab =
+        Arc::new(Lab::load(fixture.start(&fixture.spec_value()).await.unwrap(), None).unwrap());
+    let schema = &lab
+        .tools()
+        .iter()
+        .find(|tool| tool["name"] == "submit")
+        .unwrap()["input_schema"];
+    let properties =
+        &schema["properties"]["verdicts"]["items"]["properties"]["evidence"]["items"]["properties"];
+    let mut entry = removal(7, "retire");
+    reasoning(&mut entry);
+    entry["evidence"] = json!([{
+        "kind":"not_found", "ref":"Searched the 0.50 checkout for write_snapshot.",
+        "shows":"There is no remaining call to write_snapshot."
+    }]);
+    lab.clone()
+        .tool("submit", json!({"verdicts":[entry]}))
+        .await
+        .unwrap();
+    assert_eq!(fixture.output("verdicts.json"), json!([entry]));
+    assert_eq!(
+        properties["kind"]["enum"],
+        json!(["file", "commit", "memory", "history", "doc", "not_found"])
+    );
+    assert_eq!(properties["kind"]["description"], "Type of source being cited. Use not_found when the proof is that something does not exist.");
+    assert_eq!(properties["ref"]["description"], "Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as history:s2:165002-165159, using the ref you were shown after `history:`. For not_found, the search you ran and where you ran it.");
+}
+
+#[tokio::test]
 async fn submit_confirmation_off_preserves_the_reply_and_file_shape() {
     let fixture = Fixture::new();
     let mut retire = removal(7, "retire");
