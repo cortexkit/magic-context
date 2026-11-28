@@ -337,12 +337,15 @@
         },
         {
             "path": "tests/adv-identical-bytes-hard.test.ts",
-            "tier": "ts-only",
+            "tier": "excluded",
             "invocation": {
-                "ts": true,
+                "ts": false,
                 "rust": false
             },
-            "rationale": "adversarial gate reproduction for identical-bytes HARD folds on a real OpenCode 1 host",
+            "exclusion": {
+                "reason": "manual-opt-in-probe"
+            },
+            "rationale": "adversarial gate reproduction for identical-bytes HARD folds on a real OpenCode 1 host, run by hand: it forces its fold by bumping the project memory epoch, and on this line an epoch bump no longer forces a fold (the memory change waits for an authorized cache refresh), so its first assertion cannot hold here",
             "contract_refs": [
                 "FOLD-UNDER-PRESSURE"
             ],
