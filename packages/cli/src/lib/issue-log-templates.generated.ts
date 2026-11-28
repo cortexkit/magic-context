@@ -533,6 +533,7 @@ const TEMPLATE_DATA = [
 "served check: content changed with the same shape first_index=\x01 seen_by=\x01 kind=input permitted=unknown host=\x01",
 "⚠️ Magic Context: The \"protected_tags\" setting is deprecated and ignored. Use \"protected_tokens\" instead.",
 "outgoing fit: upper-estimate-pressure; reclaim held by signed prefix, deferred pass or used session latch",
+"The provider rejected this request as too large. Send your message again; Magic Context makes room first.",
 "prefix trim: boundary \x01; pass=defer; no in-pass trim applied (boundary absent from immutable source order)",
 "[magic-context] storage not ready: \x01 is still being opened or migrated; refusing a second synchronous open\x020p",
 "[magic-context] WARNING: \x01 configured \x01, but Pi does not know that model; provider gave no model suggestion\x021m",

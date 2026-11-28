@@ -8344,7 +8344,7 @@ function findPiHistorianJoinDeadline(
 	return undefined;
 }
 
-function sendPiIgnoredNotification(
+export function sendPiIgnoredNotification(
 	ctx: ExtensionContext,
 	message: string,
 ): void {

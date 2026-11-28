@@ -6,6 +6,7 @@ import {
     detectOverflow,
     detectThinkingBindingMismatch,
     isPrefixBoundThinkingModel,
+    isProviderRateLimit,
 } from "../../features/magic-context/overflow-detection";
 import { observeSessionActivity } from "../../features/magic-context/session-activity";
 import { resolveSessionCacheTtl } from "../../features/magic-context/session-cache-ttl";
@@ -46,6 +47,7 @@ import {
 import type { ContextUsage, SessionMeta } from "../../features/magic-context/types";
 import { captureWindowReport } from "../../features/magic-context/window-report-ledger";
 import { forgetUnpublishedAutoSearchNoHint } from "../../shared/auto-search-lifecycle";
+import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { log, sessionLog } from "../../shared/logger";
 import {
     getSdkContextLimit,
@@ -88,10 +90,12 @@ import {
     recordOpenCodeProvenInputFloor,
     resolveOpenCodeProvenInputFloor,
 } from "./opencode-proven-floor";
+import { PROVIDER_OVERFLOW_NOTICE } from "./provider-overflow-notice";
 import { readRawSessionMessages } from "./read-session-chunk";
 import {
     clearTrackedOpenCodeSession,
     findLastAssistantModelFromOpenCodeDb,
+    latestTrackedOpenCodeAssistantId,
     observeOpenCodeTurnEvent,
 } from "./read-session-db";
 import { forgetRawSessionOrdinalWatermark } from "./read-session-raw";
@@ -310,6 +314,26 @@ export function createEventHandler(deps: EventHandlerDeps) {
     // ascend, so an older id arriving late must not overwrite the newer step's
     // prompt size.
     const newestUsageMessageIdBySession = new Map<string, string>();
+    const notifiedStepBySession = new BoundedSessionMap<string>(1000);
+    async function notifyProviderOverflow(
+        sessionId: string,
+        stepId: string | undefined,
+        error: unknown,
+    ) {
+        if (!stepId || deps.internalChildSessions?.has(sessionId) || isProviderRateLimit(error))
+            return;
+        // The host can report one failed assistant step on two event types.
+        // Count by step so the next rejection can still show a hint before recovery finishes.
+        const previous = notifiedStepBySession.get(sessionId);
+        if (previous !== undefined && stepId <= previous) return;
+        notifiedStepBySession.set(sessionId, stepId);
+        await sendStatusNotification(deps.client, sessionId, PROVIDER_OVERFLOW_NOTICE, {
+            toastDurationMs: 15_000,
+            toastTitle: "Magic Context",
+            toastVariant: "error",
+            liveOnly: true,
+        });
+    }
     return async (input: { event: { type: string; properties?: unknown } }): Promise<void> => {
         evictExpiredUsageEntries(deps.contextUsageMap);
         observeOpenCodeTurnEvent(input.event.type, input.event.properties);
@@ -526,6 +550,11 @@ export function createEventHandler(deps: EventHandlerDeps) {
                     `overflow detected via session.error: reportedLimit=${detection.reportedLimit ?? "unknown"} provenance=${detection.reportedLimitProvenance ?? "n/a"} pattern=${detection.matchedPattern ?? "n/a"} (previousRecovery=${existing.needsEmergencyRecovery})`,
                 );
                 deps.onSessionCacheInvalidated?.(errInfo.sessionID);
+                await notifyProviderOverflow(
+                    errInfo.sessionID,
+                    latestTrackedOpenCodeAssistantId(errInfo.sessionID),
+                    errInfo.error,
+                );
             } catch (error) {
                 sessionLog(errInfo.sessionID, "event session.error handling failed:", error);
             }
@@ -744,6 +773,11 @@ export function createEventHandler(deps: EventHandlerDeps) {
                                 `overflow detected via message.updated: reportedLimit=${detection.reportedLimit ?? "unknown"} provenance=${detection.reportedLimitProvenance ?? "n/a"} pattern=${detection.matchedPattern ?? "n/a"}`,
                             );
                             deps.onSessionCacheInvalidated?.(info.sessionID);
+                            await notifyProviderOverflow(
+                                info.sessionID,
+                                info.messageID,
+                                info.error,
+                            );
                         }
                     } catch (error) {
                         sessionLog(
@@ -1301,6 +1335,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
             dropSlot(sessionId, "session.deleted");
             dropServedRecord(sessionId, "session_deleted");
             clearLkgMeasuredRequest(sessionId);
+            notifiedStepBySession.delete(sessionId);
             clearTrackedOpenCodeSession(sessionId);
             try {
                 // Commit the retry marker before any deletion work. clearSession removes

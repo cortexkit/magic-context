@@ -444,6 +444,36 @@ export function overflowLimitToStore(
     return current !== undefined && Number.isFinite(current) && limit < current ? limit : undefined;
 }
 
+/** Provider retries may mention context in their error text without rejecting its size. */
+export function isProviderRateLimit(error: unknown): boolean {
+    const pending = [error];
+    const seen = new Set<unknown>();
+    for (let i = 0; pending.length && i < 16; i++) {
+        const value = pending.shift();
+        if (seen.has(value)) continue;
+        seen.add(value);
+        if (typeof value === "string") {
+            try {
+                pending.push(JSON.parse(value));
+            } catch {
+                /* Plain messages have no structured status. */
+            }
+        } else if (value && typeof value === "object") {
+            const p = value as Record<string, unknown>;
+            if (
+                p.status === 429 ||
+                p.statusCode === 429 ||
+                [p.type, p.name, p.code, p._tag].some(
+                    (tag) => typeof tag === "string" && /rate[_ .-]?limit|throttl/i.test(tag),
+                )
+            )
+                return true;
+            pending.push(p.data, p.error, p.cause, p.responseBody);
+        }
+    }
+    return false;
+}
+
 const INPUT_EXTRACTION_PATTERNS = [
     overflowPattern`prompt is too long:\s*(${TOKEN_COUNT})`,
     overflowPattern`input token count\s*\(?\s*(${TOKEN_COUNT})`,

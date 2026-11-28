@@ -20,7 +20,7 @@ function manifestWith(entries: ModeManifest["entries"]): ModeManifest {
 
 describe("mode manifest validator", () => {
     it("covers every live e2e test exactly once", () => {
-        expect(validation.files.length).toBe(267);
+        expect(validation.files.length).toBe(268);
         expect(validation.manifest.entries).toHaveLength(validation.files.length);
         expect(new Set(validation.manifest.entries.map((entry) => entry.path)).size).toBe(
             validation.files.length,
@@ -31,7 +31,7 @@ describe("mode manifest validator", () => {
     it("derives separate TS and Rust invocation lists", () => {
         const ts = filesForMode(validation, "ts");
         const rust = filesForMode(validation, "rust");
-        expect(ts).toHaveLength(150);
+        expect(ts).toHaveLength(151);
         expect(rust).toHaveLength(60);
         expect(rust).toContain("tests/rust-compaction-marker-catchup.test.ts");
         expect(rust).toContain("tests/rust-tool-attachments.test.ts");
@@ -39,12 +39,14 @@ describe("mode manifest validator", () => {
         expect(rust).toContain("tests/idle-ttl-restart.test.ts");
         expect(rust).toContain("tests/subagent-behavior.test.ts");
         expect(ts.filter((path) => path.startsWith("tests/pi-")).length).toBe(9);
-        expect(filesForMode(validation, "ts", "opencode")).toHaveLength(53);
+        expect(filesForMode(validation, "ts", "opencode")).toHaveLength(54);
         expect(filesForMode(validation, "ts", "opencode")).toContain("tests/cold-request-overflow.test.ts");
         expect(rust).not.toContain("tests/cold-request-overflow.test.ts");
         expect(filesForMode(validation, "ts", "opencode")).toContain("tests/historian-kept-facts.test.ts");
         expect(filesForMode(validation, "ts", "opencode2")).toContain("tests/historian-kept-facts.test.ts");
         expect(rust).not.toContain("tests/historian-kept-facts.test.ts");
+        expect(filesForMode(validation, "ts", "opencode")).toContain("tests/provider-overflow-drain-budget.test.ts");
+        expect(rust).not.toContain("tests/provider-overflow-drain-budget.test.ts");
         expect(filesForMode(validation, "ts", "opencode")).toContain("tests/wrapup-next-message.test.ts");
         expect(rust).not.toContain("tests/wrapup-next-message.test.ts");
         expect(filesForMode(validation, "ts", "opencode")).toContain("tests/processed-images.test.ts");

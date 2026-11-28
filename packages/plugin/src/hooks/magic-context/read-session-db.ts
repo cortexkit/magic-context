@@ -272,6 +272,15 @@ function trackedMessages(session: TrackedSession): TurnStateMessage[] {
         }));
 }
 
+/** OpenCode's session.error omits its assistant ID; the turn events carry it. */
+export function latestTrackedOpenCodeAssistantId(sessionId: string): string | undefined {
+    let latest: string | undefined;
+    for (const message of trackedSessions.get(sessionId)?.messages.values() ?? []) {
+        if (message.role === "assistant" && (!latest || message.id > latest)) latest = message.id;
+    }
+    return latest;
+}
+
 function turnStatePart(part: Record<string, unknown>): unknown {
     const marker = asRecord(asRecord(part.metadata)?.marker);
     return {

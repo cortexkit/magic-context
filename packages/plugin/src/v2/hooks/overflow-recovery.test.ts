@@ -43,11 +43,13 @@ function setup(compactionOff = false) {
     if (!db) throw new Error("test database unavailable");
     const hidden = new Set<string>();
     const usage: number[] = [];
+    const notified: string[] = [];
     const recovery = new V2OverflowRecovery({
         database: () => db,
         compactionOff,
         isHidden: (id) => hidden.has(id),
         onInputTokens: (_id, tokens) => usage.push(tokens),
+        onOverflow: (id) => notified.push(id),
     });
     getOrCreateSessionMeta(db, "ses");
     db.exec("CREATE TEMP TABLE arm_count (value INTEGER); INSERT INTO arm_count VALUES (0)");
@@ -63,7 +65,7 @@ function setup(compactionOff = false) {
     const arms = () => (db.prepare("SELECT value FROM arm_count").get() as { value: number }).value;
     const begin = (assistantMessageID = "step", selected = model) =>
         recovery.begin({ sessionID: "ses", kind: "primary", model: selected, assistantMessageID });
-    return { db, recovery, hidden, usage, state, arms, begin };
+    return { db, recovery, hidden, usage, notified, state, arms, begin };
 }
 
 it("arms once across HTTP, step, execution and compatible session error observations", () => {
@@ -85,10 +87,12 @@ it("arms once across HTTP, step, execution and compatible session error observat
     );
     f.recovery.observeTerminal({ type: "session.error", data: { sessionID: "ses", error } }, read);
     expect(f.arms()).toBe(1);
+    expect(f.notified).toEqual(["ses"]);
     expect(f.state()).toMatchObject({ needs_emergency_recovery: 1, detected_context_limit: 0 });
     f.begin("next-step");
     f.recovery.observe({ sessionID: "ses", model, error });
     expect(f.arms()).toBe(2);
+    expect(f.notified).toEqual(["ses", "ses"]);
 });
 
 it.each([
