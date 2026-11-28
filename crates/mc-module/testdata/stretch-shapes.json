@@ -1,0 +1,487 @@
+{
+ "note": "Shapes only: sizes and borders of the 27 stretches of one real session, no text. Costs are tokens of each form plus its heading, oldest stretch first.",
+ "heading_tokens": 22,
+ "stretches": [
+  {
+   "first_message": 1,
+   "last_message": 33151,
+   "from": "2026-03-08",
+   "to": "2026-04-10",
+   "members": 257,
+   "form_tokens": [
+    772,
+    325,
+    113,
+    46
+   ]
+  },
+  {
+   "first_message": 33152,
+   "last_message": 72413,
+   "from": "2026-04-11",
+   "to": "2026-05-15",
+   "members": 233,
+   "form_tokens": [
+    720,
+    323,
+    112,
+    43
+   ]
+  },
+  {
+   "first_message": 72414,
+   "last_message": 97591,
+   "from": "2026-05-15",
+   "to": "2026-06-02",
+   "members": 189,
+   "form_tokens": [
+    821,
+    365,
+    138,
+    62
+   ]
+  },
+  {
+   "first_message": 97592,
+   "last_message": 122467,
+   "from": "2026-06-02",
+   "to": "2026-06-15",
+   "members": 174,
+   "form_tokens": [
+    889,
+    399,
+    123,
+    64
+   ]
+  },
+  {
+   "first_message": 122468,
+   "last_message": 142555,
+   "from": "2026-06-15",
+   "to": "2026-06-24",
+   "members": 159,
+   "form_tokens": [
+    756,
+    344,
+    130,
+    49
+   ]
+  },
+  {
+   "first_message": 142556,
+   "last_message": 159641,
+   "from": "2026-06-24",
+   "to": "2026-07-03",
+   "members": 202,
+   "form_tokens": [
+    783,
+    347,
+    140,
+    54
+   ]
+  },
+  {
+   "first_message": 159642,
+   "last_message": 175140,
+   "from": "2026-07-03",
+   "to": "2026-07-16",
+   "members": 216,
+   "form_tokens": [
+    883,
+    371,
+    130,
+    60
+   ]
+  },
+  {
+   "first_message": 175141,
+   "last_message": 202040,
+   "from": "2026-07-16",
+   "to": "2026-08-14",
+   "members": 175,
+   "form_tokens": [
+    946,
+    371,
+    133,
+    62
+   ]
+  },
+  {
+   "first_message": 202041,
+   "last_message": 219941,
+   "from": "2026-08-14",
+   "to": "2026-09-08",
+   "members": 115,
+   "form_tokens": [
+    855,
+    356,
+    121,
+    65
+   ]
+  },
+  {
+   "first_message": 219942,
+   "last_message": 241019,
+   "from": "2026-09-08",
+   "to": "2026-09-21",
+   "members": 184,
+   "form_tokens": [
+    938,
+    421,
+    150,
+    64
+   ]
+  },
+  {
+   "first_message": 241020,
+   "last_message": 249834,
+   "from": "2026-09-21",
+   "to": "2026-09-25",
+   "members": 104,
+   "form_tokens": [
+    817,
+    374,
+    128,
+    58
+   ]
+  },
+  {
+   "first_message": 249835,
+   "last_message": 257820,
+   "from": "2026-09-25",
+   "to": "2026-09-29",
+   "members": 66,
+   "form_tokens": [
+    763,
+    350,
+    126,
+    54
+   ]
+  },
+  {
+   "first_message": 257821,
+   "last_message": 267486,
+   "from": "2026-09-29",
+   "to": "2026-10-03",
+   "members": 79,
+   "form_tokens": [
+    849,
+    346,
+    139,
+    70
+   ]
+  },
+  {
+   "first_message": 267487,
+   "last_message": 276987,
+   "from": "2026-10-03",
+   "to": "2026-10-08",
+   "members": 76,
+   "form_tokens": [
+    906,
+    404,
+    141,
+    54
+   ]
+  },
+  {
+   "first_message": 276988,
+   "last_message": 288622,
+   "from": "2026-10-08",
+   "to": "2026-10-12",
+   "members": 106,
+   "form_tokens": [
+    901,
+    376,
+    145,
+    55
+   ]
+  },
+  {
+   "first_message": 288623,
+   "last_message": 299250,
+   "from": "2026-10-12",
+   "to": "2026-10-16",
+   "members": 81,
+   "form_tokens": [
+    825,
+    352,
+    132,
+    60
+   ]
+  },
+  {
+   "first_message": 299251,
+   "last_message": 304887,
+   "from": "2026-10-16",
+   "to": "2026-10-17",
+   "members": 169,
+   "form_tokens": [
+    823,
+    389,
+    129,
+    61
+   ]
+  },
+  {
+   "first_message": 304888,
+   "last_message": 313129,
+   "from": "2026-10-17",
+   "to": "2026-10-20",
+   "members": 131,
+   "form_tokens": [
+    886,
+    382,
+    145,
+    57
+   ]
+  },
+  {
+   "first_message": 313130,
+   "last_message": 323591,
+   "from": "2026-10-20",
+   "to": "2026-10-25",
+   "members": 119,
+   "form_tokens": [
+    928,
+    429,
+    160,
+    59
+   ]
+  },
+  {
+   "first_message": 323592,
+   "last_message": 334699,
+   "from": "2026-10-25",
+   "to": "2026-10-28",
+   "members": 89,
+   "form_tokens": [
+    898,
+    385,
+    156,
+    51
+   ]
+  },
+  {
+   "first_message": 334700,
+   "last_message": 344480,
+   "from": "2026-10-29",
+   "to": "2026-10-31",
+   "members": 79,
+   "form_tokens": [
+    866,
+    400,
+    129,
+    60
+   ]
+  },
+  {
+   "first_message": 344481,
+   "last_message": 361111,
+   "from": "2026-10-31",
+   "to": "2026-11-04",
+   "members": 106,
+   "form_tokens": [
+    852,
+    368,
+    143,
+    44
+   ]
+  },
+  {
+   "first_message": 361112,
+   "last_message": 377478,
+   "from": "2026-11-04",
+   "to": "2026-11-10",
+   "members": 108,
+   "form_tokens": [
+    891,
+    388,
+    147,
+    56
+   ]
+  },
+  {
+   "first_message": 377479,
+   "last_message": 386864,
+   "from": "2026-11-10",
+   "to": "2026-11-12",
+   "members": 116,
+   "form_tokens": [
+    844,
+    354,
+    135,
+    56
+   ]
+  },
+  {
+   "first_message": 386865,
+   "last_message": 401149,
+   "from": "2026-11-12",
+   "to": "2026-11-16",
+   "members": 132,
+   "form_tokens": [
+    832,
+    379,
+    134,
+    49
+   ]
+  },
+  {
+   "first_message": 401150,
+   "last_message": 410126,
+   "from": "2026-11-16",
+   "to": "2026-11-20",
+   "members": 165,
+   "form_tokens": [
+    886,
+    418,
+    134,
+    59
+   ]
+  },
+  {
+   "first_message": 410127,
+   "last_message": 418690,
+   "from": "2026-11-20",
+   "to": "2026-11-26",
+   "members": 128,
+   "form_tokens": [
+    827,
+    381,
+    136,
+    60
+   ]
+  }
+ ],
+ "expected": {
+  "900": {
+   "levels": [
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4
+   ],
+   "used": 2126
+  },
+  "3000": {
+   "levels": [
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3
+   ],
+   "used": 2994
+  },
+  "4905": {
+   "levels": [
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    2,
+    2
+   ],
+   "used": 4772
+  },
+  "9810": {
+   "levels": [
+    3,
+    3,
+    3,
+    3,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2
+   ],
+   "used": 9765
+  }
+ }
+}
