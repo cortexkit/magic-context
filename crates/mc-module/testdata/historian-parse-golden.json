@@ -365,7 +365,7 @@
   },
   {
     "label": "anchors follow their compartment when compartments are emitted out of order",
-    "text": "<output><compartments>\n<compartment start=\"5\" end=\"6\" title=\"Third\">\n<p1>third</p1>\n<p2>third short</p2>\n<p3>third shorter</p3>\n<p4/>\n</compartment>\n<compartment start=\"1\" end=\"2\" title=\"First\">\n<p1>first</p1>\n<p2>first short</p2>\n<p3>first shorter</p3>\n<p4/>\n</compartment>\n<compartment start=\"3\" end=\"4\" title=\"Second\">\n<p1>second</p1>\n<p2>second short</p2>\n<p3>second shorter</p3>\n<p4/>\n</compartment>\n</compartments>\n<facts><PROJECT_RULES>\n* [at_compartment=1 messages=5-6] About third.\n* [at_compartment=2 messages=1,2] About first.\n* [at_compartment=3] About second.\n* [at_compartment=0] Zero stays.\n* [at_compartment=9] Out of range stays.\n* [at_compartment=unknown] Unknown anchor is not part of the fact.\n* [at_compartment=2 messages=1,2,3,4] Too many ranges leave the anchor unknown.\n* [at_compartment=9007199254740992] An unsafe index leaves the anchor unknown.\n* [at_compartment=2 messages=9007199254740992] An unsafe range leaves the anchor unknown.\n* An old reply has no fact anchor.\n</PROJECT_RULES></facts>\n<events><causal_incident at_compartment=\"1\"><summary>About third.</summary></causal_incident>\n<trajectory_correction at_compartment=\"3\"><summary>About second.</summary></trajectory_correction>\n<causal_incident at_compartment=\"0\"><summary>Zero stays.</summary></causal_incident>\n<causal_incident at_compartment=\"9\"><summary>Out of range stays.</summary></causal_incident></events>\n<primer_candidates><primer at_compartment=\"2\">How did the first part go?</primer></primer_candidates>\n<meta><unprocessed_from>7</unprocessed_from></meta>\n</output>",
+    "text": "<output><compartments>\n<compartment start=\"5\" end=\"6\" title=\"Third\">\n<p1>third</p1>\n<p2>third short</p2>\n<p3>third shorter</p3>\n<p4/>\n</compartment>\n<compartment start=\"1\" end=\"2\" title=\"First\">\n<p1>first</p1>\n<p2>first short</p2>\n<p3>first shorter</p3>\n<p4/>\n</compartment>\n<compartment start=\"3\" end=\"4\" title=\"Second\">\n<p1>second</p1>\n<p2>second short</p2>\n<p3>second shorter</p3>\n<p4/>\n</compartment>\n</compartments>\n<facts><PROJECT_RULES>\n* [at_compartment=1 messages=5-6] About third.\n* [at_compartment=2 messages=1,2] About first.\n* [at_compartment=3] About second.\n * [at_compartment=0] Zero is not an anchor.\n* [at_compartment=9] Out of range stays.\n* [at_compartment=unknown] Unknown anchor is not part of the fact.\n* [at_compartment=2 messages=1,2,3,4] Too many ranges leave the anchor unknown.\n* [at_compartment=9007199254740992] An unsafe index leaves the anchor unknown.\n* [at_compartment=2 messages=9007199254740992] An unsafe range leaves the anchor unknown.\n* An old reply has no fact anchor.\n</PROJECT_RULES></facts>\n<events><causal_incident at_compartment=\"1\"><summary>About third.</summary></causal_incident>\n<trajectory_correction at_compartment=\"3\"><summary>About second.</summary></trajectory_correction>\n<causal_incident at_compartment=\"0\"><summary>Zero stays.</summary></causal_incident>\n<causal_incident at_compartment=\"9\"><summary>Out of range stays.</summary></causal_incident></events>\n<primer_candidates><primer at_compartment=\"2\">How did the first part go?</primer></primer_candidates>\n<meta><unprocessed_from>7</unprocessed_from></meta>\n</output>",
     "parsed": {
       "compartments": [
         {
@@ -423,8 +423,8 @@
         },
         {
           "category": "PROJECT_RULES",
-          "content": "Zero stays.",
-          "origin_compartment_index": 0
+          "content": "Zero is not an anchor.",
+          "origin_compartment_index": null
         },
         {
           "category": "PROJECT_RULES",
@@ -497,6 +497,94 @@
           "origin_compartment_index": 1
         }
       ]
+    }
+  },
+  {
+    "label": "leading fact anchor groups are stripped even when malformed",
+    "text": "<output>\n<compartments><compartment start=\"1\" end=\"2\" title=\"Only\"><p1>done</p1>\n<p2>done short</p2>\n<p3>done shorter</p3>\n<p4/></compartment></compartments>\n<facts><PROJECT_RULES>\n* [at_compartment=1]\n* `[at_compartment=1]`\n* **[at_compartment=1]**\n* `[at_compartment=1]` Backticks.\n* **[at_compartment=1]** Bold.\n* [AT_COMPARTMENT=1] Upper case.\n* [at_compartment=-1] Negative.\n* [at_compartment=1, messages=1] Comma.\n* [at_compartment=1 source=1] Unknown field.\n* [at_compartment=1 messages=1--2] Malformed range.\n* [at_compartment=2] `[at_compartment=1]` **[at_compartment=3]** First index wins.\n* [at_compartment=unknown] [at_compartment=1] First unknown wins.\n* at_compartment=1: Bare key.\n* [WIP] Unrelated brackets.\n* [at_compartment] No assignment.\n</PROJECT_RULES></facts>\n<meta><unprocessed_from>3</unprocessed_from></meta>\n</output>",
+    "parsed": {
+      "compartments": [
+        {
+          "start_message": 1,
+          "end_message": 2,
+          "title": "Only",
+          "content": "done",
+          "p1": "done",
+          "p2": "done short",
+          "p3": "done shorter",
+          "p4": "",
+          "importance": null,
+          "episode_type": null
+        }
+      ],
+      "facts": [
+        {
+          "category": "PROJECT_RULES",
+          "content": "Backticks.",
+          "origin_compartment_index": 1
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Bold.",
+          "origin_compartment_index": 1
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Upper case.",
+          "origin_compartment_index": 1
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Negative.",
+          "origin_compartment_index": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Comma.",
+          "origin_compartment_index": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Unknown field.",
+          "origin_compartment_index": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Malformed range.",
+          "origin_compartment_index": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "First index wins.",
+          "origin_compartment_index": 2
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "First unknown wins.",
+          "origin_compartment_index": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "at_compartment=1: Bare key.",
+          "origin_compartment_index": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "[WIP] Unrelated brackets.",
+          "origin_compartment_index": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "[at_compartment] No assignment.",
+          "origin_compartment_index": null
+        }
+      ],
+      "dropped_fact_blocks": 0,
+      "dropped_facts": 0,
+      "events": [],
+      "unprocessed_from": 3,
+      "user_observations": [],
+      "primer_candidates": []
     }
   }
 ]
