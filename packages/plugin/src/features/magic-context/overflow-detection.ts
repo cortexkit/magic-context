@@ -404,14 +404,12 @@ export function isFable51ThinkingBindingModel(
  * Detect whether an error represents a provider-side context-overflow
  * rejection, and optionally extract the reported limit.
  */
-export function detectOverflow(error: unknown, status?: number): OverflowDetection {
+export function detectOverflow(error: unknown): OverflowDetection {
     const message = extractErrorMessage(error);
 
-    // A structured 413 needs no message. For text-only carriers, require a
-    // request-size signal so that an unrelated mention of 413 does not match.
+    // A 413 alone also covers non-context limits, such as image upload sizes.
     const hasStatus413 =
-        (status ?? extractExplicitHttpStatus(error)) === 413 ||
-        (/\b413\b/.test(message) && /(entity|payload|context|prompt)/i.test(message));
+        /\b413\b/.test(message) && /(entity|payload|context|prompt)/i.test(message);
 
     const matched = OVERFLOW_PATTERNS.find((pattern) => pattern.test(message));
 

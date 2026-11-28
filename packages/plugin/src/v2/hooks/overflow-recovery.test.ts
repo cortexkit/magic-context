@@ -87,12 +87,19 @@ it("arms once across HTTP, step, execution and compatible session error observat
     expect(f.arms()).toBe(2);
 });
 
-it("arms from the HTTP hook's 413 status even with an empty body", () => {
+it.each([
+    ["an empty body", ""],
+    ["a file upload", "File exceeds the 10 MB upload limit"],
+    [
+        "an Anthropic byte-size refusal",
+        '{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}',
+    ],
+])("does not arm from the HTTP hook's 413 with %s", (_name, body) => {
     const f = setup();
     f.begin();
-    f.recovery.observe({ sessionID: "ses", model, status: 413, error: "" });
-    expect(f.arms()).toBe(1);
-    expect(f.state()).toMatchObject({ needs_emergency_recovery: 1, detected_context_limit: 0 });
+    f.recovery.observe({ sessionID: "ses", model, status: 413, error: body });
+    expect(f.arms()).toBe(0);
+    expect(f.state()).toMatchObject({ needs_emergency_recovery: 0, detected_context_limit: 0 });
 });
 
 it.each([

@@ -159,7 +159,7 @@ export class V2OverflowRecovery {
         )
             return;
         if (input.status === 429 || isRateLimit(input.error)) return;
-        const detection = detectOverflow(input.error, input.status);
+        const detection = detectOverflow(input.error);
         if (!detection.isOverflow) return;
         const db = this.deps.database();
         if (!db) return;

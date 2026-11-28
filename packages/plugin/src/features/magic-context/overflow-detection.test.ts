@@ -263,14 +263,68 @@ describe("overflow-detection / detectOverflow", () => {
             },
         },
         "cold_request_too_large: Refused",
-        { status: 413, message: "" },
-        { data: { statusCode: 413, message: "Refused" } },
-    ])("recognises a provider code or structured 413 independently of wording: %j", (error) => {
+    ])("recognises a provider code independently of wording: %j", (error) => {
         expect(detectOverflow(error).isOverflow).toBe(true);
+    });
+
+    const groqTpm =
+        "Request too large for model `llama-3.3-70b-versatile` on tokens per minute (TPM): Limit 12000, Requested 23000, please reduce your message size and try again.";
+    const groqBody = JSON.stringify({
+        error: { message: groqTpm, type: "tokens", code: "rate_limit_exceeded" },
+    });
+
+    test.each([
+        ["upload", { status: 413, message: "File exceeds the 10 MB upload limit" }],
+        ["image", { status: 413, message: "Image exceeds 5 MB maximum" }],
+        ["empty message with status", { status: 413, message: "" }],
+        ["empty HTTP body", ""],
+        [
+            "Anthropic request bytes",
+            '{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}',
+        ],
+        [
+            "OpenCode 1 Groq rate limit",
+            {
+                name: "APIError",
+                data: {
+                    message: groqTpm,
+                    statusCode: 413,
+                    isRetryable: false,
+                    responseBody: groqBody,
+                },
+            },
+        ],
+        ["Groq HTTP body", groqBody],
+        ["error cause", new Error("upload failed", { cause: { status: 413 } })],
+        [
+            "tool argument",
+            {
+                message: "fetch failed",
+                requestBodyValues: {
+                    messages: [
+                        {
+                            role: "assistant",
+                            content: [{ type: "tool_use", input: { url: "x", status: 413 } }],
+                        },
+                    ],
+                },
+            },
+        ],
+        ["inner status", { status: 500, message: "upstream error", cause: { status: 413 } }],
+        ["bodyless Pi status text", "413 status code (no body)"],
+    ])("does not classify %s as context overflow", (_name, error) => {
+        expect(detectOverflow(error).isOverflow).toBe(false);
     });
 
     test("keeps message-only 413 recognition narrow", () => {
         expect(detectOverflow("HTTP 413: prompt rejected").isOverflow).toBe(true);
+        expect(detectOverflow("<title>413 Request Entity Too Large</title>").isOverflow).toBe(true);
+        expect(
+            detectOverflow({
+                name: "APIError",
+                data: { statusCode: 413, message: "Payload Too Large" },
+            }).isOverflow,
+        ).toBe(true);
         expect(detectOverflow("HTTP 413: forbidden").isOverflow).toBe(false);
         expect(detectOverflow("Attachment too large to display").isOverflow).toBe(false);
         expect(detectOverflow("not_cold_request_too_large: refused").isOverflow).toBe(false);
