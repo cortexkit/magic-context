@@ -331,8 +331,8 @@ struct Evidence {
     _kind: Kind,
     #[serde(rename = "ref")]
     _reference: String,
-    #[serde(rename = "quote")]
-    _quote: String,
+    #[serde(rename = "shows")]
+    _shows: String,
 }
 
 #[derive(Deserialize)]
@@ -365,11 +365,11 @@ pub(super) fn schema(confirm_record_removals: bool, labelled_history: bool) -> V
                 "life":{"type":"string","enum":["short","long"],"description":"Expected useful life of the memory, either short or long."},
                 "proof":{"type":"string","enum":["code","record","outside","none"],"description":"Type of proof for the decision, from the listed choices."},
                 "evidence":{"type":"array","description":"List of evidence objects citing what supports the decision.","items":{
-                    "type":"object","additionalProperties":false,"required":["kind","ref","quote"],
+                    "type":"object","additionalProperties":false,"required":["kind","ref","shows"],
                     "properties":{
                         "kind":{"type":"string","enum":["file","commit","memory","history","doc"],"description":"Type of source being cited, from the listed choices."},
                         "ref":{"type":"string","description":format!("Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as {history}, using the ref you were shown after `history:`.")},
-                        "quote":{"type":"string","description":"Excerpt from the cited source that supports the decision."}
+                        "shows":{"type":"string","description":"One sentence saying what the cited source shows."}
                     }
                 }},
                 "note":{"type":"string","description":"One-line note summarizing the decision."},

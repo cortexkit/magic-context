@@ -256,7 +256,7 @@ async fn history_references_stay_short_from_prompt_to_saved_verdict() {
         }
         let mut verdict = verdict(7, "Spring cleaning");
         verdict["evidence"] =
-            json!([{"kind":"history","ref":citation,"quote":"sharedterm early summary"}]);
+            json!([{"kind":"history","ref":citation,"shows":"sharedterm early summary"}]);
         let client = fixture.run(spec, Ends::LabTools(vec![
             json!({"name":"history_search", "arguments":{"query":"sharedterm","include_agent":true}}),
             json!({"name":"history_read", "arguments":{"ref":format!("  {reference}\n")}}),
@@ -482,6 +482,51 @@ fn reasoning(value: &mut Value) {
 
 fn answer(results: &[Value], index: usize) -> &str {
     results[index]["content"][0]["text"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn submit_accepts_shows_as_evidence_and_serves_it_in_the_schema() {
+    let fixture = Fixture::new();
+    let lab =
+        Arc::new(Lab::load(fixture.start(&fixture.spec_value()).await.unwrap(), None).unwrap());
+    let mut entry = verdict(7, "Still current");
+    entry["evidence"] = json!([{
+        "kind":"file", "ref":"src/example.rs:12", "shows":"The pass reads the saved boundary."
+    }]);
+    lab.clone()
+        .tool("submit", json!({"verdicts":[entry]}))
+        .await
+        .unwrap();
+    assert_eq!(fixture.output("verdicts.json"), json!([entry]));
+
+    let schema = &lab
+        .tools()
+        .iter()
+        .find(|tool| tool["name"] == "submit")
+        .unwrap()["input_schema"];
+    let evidence = &schema["properties"]["verdicts"]["items"]["properties"]["evidence"]["items"];
+    assert_eq!(evidence["required"], json!(["kind", "ref", "shows"]));
+    assert_eq!(evidence["additionalProperties"], false);
+    assert!(evidence["properties"].get("quote").is_none());
+    assert_eq!(
+        evidence["properties"]["shows"]["description"],
+        "One sentence saying what the cited source shows."
+    );
+}
+
+#[tokio::test]
+async fn submit_refuses_quote_as_an_unknown_evidence_field() {
+    let fixture = Fixture::new();
+    let lab =
+        Arc::new(Lab::load(fixture.start(&fixture.spec_value()).await.unwrap(), None).unwrap());
+    let mut entry = verdict(7, "Old evidence format");
+    entry["evidence"] = json!([{"kind":"file", "ref":"src/example.rs:12", "quote":"Old format"}]);
+    let error = lab
+        .tool("submit", json!({"verdicts":[entry]}))
+        .await
+        .unwrap_err();
+    assert!(error.contains("unknown field `quote`"), "{error}");
+    assert_eq!(fixture.output("verdicts.json"), json!([]));
 }
 
 #[tokio::test]
