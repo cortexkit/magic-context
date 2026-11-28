@@ -84,11 +84,13 @@ test("OpenCode 2 lists and runs the /ctx-* commands without a terminal UI", asyn
 			);
 			return ours.length >= 6 ? ours : undefined;
 		}, "the /ctx-* commands to appear in the host command registry");
+		// This line registers /ctx-rescore in addition to the six commands of the 0.49 line.
 		expect(listed.map((command) => command.name).sort()).toEqual([
 			"ctx-dream",
 			"ctx-embed",
 			"ctx-flush",
 			"ctx-recomp",
+			"ctx-rescore",
 			"ctx-status",
 			"ctx-wrapup",
 		]);
