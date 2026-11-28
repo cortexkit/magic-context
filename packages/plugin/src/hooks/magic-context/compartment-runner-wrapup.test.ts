@@ -1,7 +1,7 @@
 /// <reference types="bun-types" />
 
 import { describe, expect, it, mock, spyOn } from "bun:test";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -36,6 +36,7 @@ import {
     V2StoreReader,
 } from "../../v2/store-reader";
 import { runCompartmentAgent } from "./compartment-runner";
+import { markHostUnservedRow } from "./host-served-rows";
 import {
     clearProducerModelObservations,
     prepareProducerFixture,
@@ -226,6 +227,26 @@ const weakTailSideChannels = `<user_observations>
 <primer at_compartment="1">How are generated schemas checked?</primer>
 </primer_candidates>`;
 
+const factSelectionFixture = JSON.parse(
+    readFileSync(
+        new URL(
+            "../../../../../crates/mc-module/testdata/historian-fact-selection-cases.json",
+            import.meta.url,
+        ),
+        "utf8",
+    ),
+) as {
+    facts: string[];
+    cases: Array<{
+        name: string;
+        compartments: Array<[number, number]>;
+        chunkEnd: number;
+        forceKeep: boolean;
+        storedEnds: number[];
+        storedFacts: string[];
+    }>;
+};
+
 function client(
     output = historianXml(),
     beforeHistorianCollect?: () => void,
@@ -326,6 +347,38 @@ async function runWithLease(args: {
 }
 
 describe("runCompartmentAgent wrapup controls", () => {
+    for (const fixture of factSelectionFixture.cases) {
+        it(`matches the Rust fact publication contract: ${fixture.name}`, async () => {
+            const db = createDb();
+            const sessionId = `ses-fact-selection-${fixture.name}`;
+            try {
+                await withProvider(sessionId, fixture.chunkEnd + 1, () =>
+                    runWithLease({
+                        db,
+                        sessionId,
+                        snapshot: eligibleWrapupSnapshot(db, sessionId, fixture.chunkEnd),
+                        output: attributedHistorianXml(
+                            fixture.compartments,
+                            factSelectionFixture.facts,
+                        ),
+                        forceKeepLastCompartment: fixture.forceKeep,
+                        forceDrainQuota: true,
+                    }),
+                );
+                expect(getCompartments(db, sessionId).map(({ endMessage }) => endMessage)).toEqual(
+                    fixture.storedEnds,
+                );
+                expect(
+                    getMemoriesByProject(db, resolveProjectIdentity("/tmp/wrapup-runner"))
+                        .map(({ content }) => content)
+                        .sort(),
+                ).toEqual([...fixture.storedFacts].sort());
+            } finally {
+                closeQuietly(db);
+            }
+        });
+    }
+
     for (const forceKeepLastCompartment of [false, true]) {
         it(
             forceKeepLastCompartment
@@ -599,26 +652,78 @@ describe("runCompartmentAgent wrapup controls", () => {
         }
     });
 
-    it("logs why the final weak-lookahead window skips unanchored promotion", async () => {
+    for (const variant of ["snap-only", "discard-then-snap", "forced-keep-then-snap"] as const) {
+        it(`unserved final summary: ${variant} saves the facts of the summaries that were stored`, async () => {
+            const db = createDb();
+            const sessionId = `ses-unserved-final-${variant}`;
+            const eligibleEnd = variant === "snap-only" ? 11 : 8;
+            const messages = rawMessages(eligibleEnd + 1);
+            markHostUnservedRow(messages[4]);
+            markHostUnservedRow(messages[5]);
+            if (variant === "forced-keep-then-snap") {
+                markHostUnservedRow(messages[6]);
+                markHostUnservedRow(messages[7]);
+            }
+            const ranges: Array<[number, number]> = [
+                [1, 2],
+                [3, 4],
+                [5, 6],
+            ];
+            if (variant !== "snap-only") ranges.push([7, 8]);
+            const facts = ranges.map(
+                ([start, end], i) => `[at_compartment=${i + 1}] Summary ${start}-${end} fact.`,
+            );
+            try {
+                await withProviderMessages(sessionId, messages, () =>
+                    runWithLease({
+                        db,
+                        sessionId,
+                        snapshot: eligibleWrapupSnapshot(db, sessionId, eligibleEnd),
+                        output: attributedHistorianXml(ranges, [...facts, "Unattributed."]),
+                        forceKeepLastCompartment: variant === "forced-keep-then-snap",
+                        forceDrainQuota: true,
+                    }),
+                );
+                expect(getCompartments(db, sessionId).map(({ endMessage }) => endMessage)).toEqual([
+                    2, 4,
+                ]);
+                expect(
+                    getMemoriesByProject(db, resolveProjectIdentity("/tmp/wrapup-runner"))
+                        .map(({ content }) => content)
+                        .sort(),
+                ).toEqual(["Summary 1-2 fact.", "Summary 3-4 fact."]);
+            } finally {
+                closeQuietly(db);
+            }
+        });
+    }
+
+    it("logs the facts both stored and not stored on a weak final wrapup", async () => {
         const db = createDb();
         const sessionId = "ses-force-final-log";
         const logSpy = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
         try {
-            await withProvider(sessionId, 3, () =>
+            await withProvider(sessionId, 7, () =>
                 runWithLease({
                     db,
                     sessionId,
-                    snapshot: wrapupSnapshot(db, sessionId),
+                    snapshot: eligibleWrapupSnapshot(db, sessionId, 6),
                     forceKeepLastCompartment: true,
                     forceDrainQuota: true,
+                    output: attributedHistorianXml(
+                        [
+                            [5, 6],
+                            [1, 2],
+                            [3, 4],
+                        ],
+                        weakTailFacts,
+                    ),
                 }),
             );
 
             expect(logSpy).toHaveBeenCalledWith(
                 sessionId,
-                expect.stringContaining(
-                    "historian unanchored promotion skipped: reason=weak_lookahead_final_compartment",
-                ),
+                "historian weak-tail fact promotion: reason=weak_lookahead_final_compartment facts_stored=2 facts_not_stored=5",
             );
         } finally {
             logSpy.mockRestore();

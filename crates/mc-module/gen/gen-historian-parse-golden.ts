@@ -14,8 +14,9 @@ import "./quiet-live-log";
  * only parsed with an anchor in Rust, so observation bullets here are bare.
  *
  * Run: bun crates/mc-module/gen/gen-historian-parse-golden.ts
+ * Check: bun crates/mc-module/gen/gen-historian-parse-golden.ts --check
  */
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const pluginDir = join(import.meta.dir, "..", "..", "..", "packages", "plugin");
@@ -241,7 +242,7 @@ ${tiers("second")}
 * [at_compartment=1 messages=5-6] About third.
 * [at_compartment=2 messages=1,2] About first.
 * [at_compartment=3] About second.
-* [at_compartment=0] Zero stays.
+ * [at_compartment=0] Zero is not an anchor.
 * [at_compartment=9] Out of range stays.
 * [at_compartment=unknown] Unknown anchor is not part of the fact.
 * [at_compartment=2 messages=1,2,3,4] Too many ranges leave the anchor unknown.
@@ -257,6 +258,30 @@ ${tiers("second")}
 <meta><unprocessed_from>7</unprocessed_from></meta>
 </output>`,
     },
+    {
+        label: "leading fact anchor groups are stripped even when malformed",
+        text: `<output>
+<compartments><compartment start="1" end="2" title="Only">${tiers("done")}</compartment></compartments>
+<facts><PROJECT_RULES>
+* [at_compartment=1]
+* \`[at_compartment=1]\`
+* **[at_compartment=1]**
+* \`[at_compartment=1]\` Backticks.
+* **[at_compartment=1]** Bold.
+* [AT_COMPARTMENT=1] Upper case.
+* [at_compartment=-1] Negative.
+* [at_compartment=1, messages=1] Comma.
+* [at_compartment=1 source=1] Unknown field.
+* [at_compartment=1 messages=1--2] Malformed range.
+* [at_compartment=2] \`[at_compartment=1]\` **[at_compartment=3]** First index wins.
+* [at_compartment=unknown] [at_compartment=1] First unknown wins.
+* at_compartment=1: Bare key.
+* [WIP] Unrelated brackets.
+* [at_compartment] No assignment.
+</PROJECT_RULES></facts>
+<meta><unprocessed_from>3</unprocessed_from></meta>
+</output>`,
+    },
 ];
 
 const golden = cases.map((spec) => ({
@@ -266,6 +291,13 @@ const golden = cases.map((spec) => ({
 }));
 
 const outPath = join(import.meta.dir, "..", "testdata", "historian-parse-golden.json");
-writeFileSync(outPath, `${JSON.stringify(golden, null, 2)}\n`);
-// eslint-disable-next-line no-console
-console.log(`wrote ${golden.length} historian parse cases → ${outPath}`);
+const output = `${JSON.stringify(golden, null, 2)}\n`;
+if (process.argv.includes("--check")) {
+    if (!existsSync(outPath) || readFileSync(outPath, "utf8") !== output) {
+        throw new Error("historian parse golden drift; run bun crates/mc-module/gen/gen-historian-parse-golden.ts");
+    }
+    console.log(`historian parse golden up to date: ${golden.length} cases`);
+} else {
+    writeFileSync(outPath, output);
+    console.log(`wrote ${golden.length} historian parse cases → ${outPath}`);
+}

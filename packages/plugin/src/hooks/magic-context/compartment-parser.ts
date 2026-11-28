@@ -101,8 +101,9 @@ const TIER_OPEN_ANY_REGEX = /<p\d/;
 const CATEGORY_BLOCK_REGEX = /<([A-Za-z_][A-Za-z0-9_-]*)>(.*?)<\/\1>/gs;
 const HISTORIAN_CATEGORIES: ReadonlySet<string> = new Set(V2_MEMORY_CATEGORIES);
 const FACT_ITEM_REGEX = /^\s*\*\s*(.+)$/gm;
-const FACT_ANCHOR_PREFIX_REGEX =
-    /^[ \t]*[[(][ \t]*(?:at_compartment|origin_compartment)[ \t]*=[ \t]*"?([0-9]+|unknown)"?(?:[ \t]+messages[ \t]*=[ \t]*"?([0-9]+(?:[ \t]*-[ \t]*[0-9]+)?(?:[ \t]*,[ \t]*[0-9]+(?:[ \t]*-[ \t]*[0-9]+)?)*)"?)?[ \t]*[\])][ \t]*([\s\S]+)$/;
+const FACT_ANCHOR_GROUP_REGEX = /^\[[ \t]*at_compartment[ \t]*=[^\]\r\n]*\]/i;
+const FACT_ANCHOR_VALUE_REGEX =
+    /^\[[ \t]*at_compartment[ \t]*=[ \t]*([0-9]+)(?:[ \t]+messages[ \t]*=[ \t]*([0-9]+(?:[ \t]*-[ \t]*[0-9]+)?(?:[ \t]*,[ \t]*[0-9]+(?:[ \t]*-[ \t]*[0-9]+)?)*))?[ \t]*\]$/i;
 const UNPROCESSED_REGEX = /<unprocessed_from>(\d+)<\/unprocessed_from>/;
 const USER_OBSERVATIONS_REGEX = /<user_observations>(.*?)<\/user_observations>/s;
 const USER_OBS_ITEM_REGEX = /^\s*\*\s*(.+)$/gm;
@@ -123,6 +124,35 @@ const FACTS_BLOCK_REGEX = /<facts>(.*?)<\/facts>/s;
 const EVENTS_BLOCK_REGEX = /<events>(.*?)<\/events>/s;
 const EVENT_ELEMENT_REGEX = /<([a-z_]+)\s+at_compartment="(\d+)"\s*>(.*?)<\/\1>/gs;
 const EVENT_FIELD_REGEX = /<([a-z_]+)\s*>(.*?)<\/\1>/gs;
+
+// A fact anchor is [at_compartment=N] or [at_compartment=N messages=A-B,C],
+// where N is a positive safe integer and messages has at most three safe-integer
+// ordinals or ranges. Strip leading anchor groups (plain, backticked, or bold);
+// only the first decides the index, even if it is invalid.
+function splitFactAnchorPrefix(
+    item: string,
+): Pick<ParsedFact, "content" | "originCompartmentIndex"> {
+    let content = item;
+    let firstGroup: string | undefined;
+    while (content) {
+        const wrapper = content.startsWith("`") ? "`" : content.startsWith("**") ? "**" : "";
+        const group = content.slice(wrapper.length).match(FACT_ANCHOR_GROUP_REGEX)?.[0];
+        if (group === undefined || !content.startsWith(wrapper, wrapper.length + group.length))
+            break;
+        firstGroup ??= group;
+        content = content.slice(2 * wrapper.length + group.length).trim();
+    }
+    const anchor = firstGroup?.match(FACT_ANCHOR_VALUE_REGEX);
+    if (!anchor) return { content };
+    const index = Number(anchor[1]);
+    const ranges = anchor[2]?.split(",") ?? [];
+    const validRanges =
+        ranges.length <= 3 &&
+        ranges.every((range) => range.split("-").every((end) => Number.isSafeInteger(Number(end))));
+    return Number.isSafeInteger(index) && index > 0 && validRanges
+        ? { content, originCompartmentIndex: index }
+        : { content };
+}
 
 /** Index of the first match of `regex` in `s` at or after `from`, or -1. */
 function searchFrom(s: string, regex: RegExp, from: number): number {
@@ -407,29 +437,8 @@ export function parseCompartmentOutput(text: string): ParsedCompartmentOutput {
             continue;
         }
         for (const item of items) {
-            const anchor = item.match(FACT_ANCHOR_PREFIX_REGEX);
-            if (!anchor) {
-                facts.push({ category, content: item });
-                continue;
-            }
-            const content = anchor[3].trim();
-            if (!content) continue;
-            const index = Number(anchor[1]);
-            // Only the compartment index is used for publication, but invalid
-            // source ranges make the anchor unknown, as in the module parser.
-            const ranges = anchor[2]?.split(",") ?? [];
-            const validRanges =
-                ranges.length <= 3 &&
-                ranges.every((range) =>
-                    range.split("-").every((end) => Number.isSafeInteger(Number(end))),
-                );
-            facts.push({
-                category,
-                content,
-                ...(Number.isSafeInteger(index) && validRanges
-                    ? { originCompartmentIndex: index }
-                    : {}),
-            });
+            const fact = splitFactAnchorPrefix(item);
+            if (fact.content) facts.push({ category, ...fact });
         }
     }
 

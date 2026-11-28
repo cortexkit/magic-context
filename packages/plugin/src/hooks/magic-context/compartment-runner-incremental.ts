@@ -92,6 +92,7 @@ import {
 } from "./historian-prompt-fit";
 import {
     finishHistorianPublishStage,
+    logWeakTailFactPromotion,
     startHistorianPublishStage,
 } from "./historian-publish-stage-logger";
 import { snapTerminalCompartmentToServedRow } from "./host-served-rows";
@@ -1169,9 +1170,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                   facts,
                   weakLookaheadFinalCompartment
                       ? Math.min(persistedCompartments.length, emittedCompartments.length - 1)
-                      : telemetry.discardedLast
-                        ? persistedCompartments.length
-                        : 0, // Removing a compartment made of unserved rows still skips promotion.
+                      : persistedCompartments.length,
               );
 
         // Issue #44: gate promotion behind both `memory.enabled` and
@@ -1206,17 +1205,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             }
             return true;
         });
-        const unanchoredPromotionSkipReason = discardedLast
+        const weakTailReason = telemetry.discardedLast
             ? "discarded_last"
-            : weakLookaheadFinalCompartment
-              ? "weak_lookahead_final_compartment"
-              : null;
-        if (unanchoredPromotionSkipReason) {
-            sessionLog(
-                sessionId,
-                `historian unanchored promotion skipped: reason=${unanchoredPromotionSkipReason} facts=${validatedPass.facts?.length ?? 0} user_observations=${validatedPass.userObservations?.length ?? 0} primers=${validatedPass.primerCandidates?.length ?? 0} events_publishable=${publishableEvents.length}/${validatedPass.events?.length ?? 0}`,
-            );
-        }
+            : discardedLast
+              ? "unserved_final_compartment"
+              : weakLookaheadFinalCompartment
+                ? "weak_lookahead_final_compartment"
+                : null;
         let promotedFactRefs: Array<{ memoryId: number; content: string }> = [];
         let promotedFactCount = 0;
         let publishedEventCount = 0;
@@ -1466,6 +1461,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // render time with no LLM pass.
         updateSessionMeta(db, sessionId, { compartmentInProgress: false });
         completedSuccessfully = true;
+        if (weakTailReason) {
+            logWeakTailFactPromotion(sessionId, {
+                reason: weakTailReason,
+                emitted: facts.length,
+                stored: promotedFactCount,
+            });
+        }
 
         // historian_runs telemetry — full success metrics (recorded in finally).
         {

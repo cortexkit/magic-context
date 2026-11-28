@@ -1675,9 +1675,7 @@ describe("runPiHistorian", () => {
 			);
 			expect(logSpy).toHaveBeenCalledWith(
 				"ses-historian",
-				expect.stringContaining(
-					"historian unanchored promotion skipped: reason=weak_lookahead_final_compartment",
-				),
+				"historian weak-tail fact promotion: reason=weak_lookahead_final_compartment facts_stored=0 facts_not_stored=1",
 			);
 		} finally {
 			logSpy.mockRestore();

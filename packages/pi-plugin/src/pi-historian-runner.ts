@@ -123,6 +123,7 @@ import {
 	fitHistorianPrompt,
 	PRODUCER_PROMPT_FIT_FAILURE_PATTERN,
 } from "@magic-context/core/hooks/magic-context/historian-prompt-fit";
+import { logWeakTailFactPromotion } from "@magic-context/core/hooks/magic-context/historian-publish-stage-logger";
 import { onNoteTrigger } from "@magic-context/core/hooks/magic-context/note-nudger";
 import { persistFilteredNoise } from "@magic-context/core/hooks/magic-context/persist-filtered-noise";
 import {
@@ -1540,14 +1541,15 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			// anchored to earlier kept compartments can be promoted on a weak tail.
 			const skipUnanchoredPromotion =
 				discardedLast || weakLookaheadFinalCompartment;
+			const facts = validatedPass.facts;
 			const publishableFacts = skipUnanchoredPromotion
 				? retainAnchoredHistorianFacts(
-						validatedPass.facts,
+						facts,
 						weakLookaheadFinalCompartment
 							? emittedCompartments.length - 1
 							: newCompartments.length,
 					)
-				: validatedPass.facts;
+				: facts;
 
 			// Writing facts as memories requires the memory feature AND auto_promote
 			// (parity with OpenCode). History embedding below is NOT gated here: it
@@ -1567,17 +1569,11 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					return false;
 				return true;
 			});
-			const unanchoredPromotionSkipReason = discardedLast
+			const weakTailReason = discardedLast
 				? "discarded_last"
 				: weakLookaheadFinalCompartment
 					? "weak_lookahead_final_compartment"
 					: null;
-			if (unanchoredPromotionSkipReason) {
-				sessionLog(
-					sessionId,
-					`historian unanchored promotion skipped: reason=${unanchoredPromotionSkipReason} facts=${validatedPass.facts?.length ?? 0} user_observations=${validatedPass.userObservations?.length ?? 0} primers=${validatedPass.primerCandidates?.length ?? 0} events_publishable=${publishableEvents.length}/${validatedPass.events?.length ?? 0}`,
-				);
-			}
 			let promotedFactRefs: Array<{ memoryId: number; content: string }> = [];
 			let promotedFactCount = 0;
 			let publishedEventCount = 0;
@@ -1721,6 +1717,13 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			// and must never leave a committed publish marked failed or unsignaled.
 			onPublished?.();
 			completedSuccessfully = true;
+			if (weakTailReason) {
+				logWeakTailFactPromotion(sessionId, {
+					reason: weakTailReason,
+					emitted: facts.length,
+					stored: promotedFactCount,
+				});
+			}
 
 			sessionLog(
 				sessionId,

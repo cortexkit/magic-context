@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run every checked-in golden generator that implements the read-only --check contract."""
+"""Run every checked-in golden generator with a read-only --check, including historian parser parity."""
 import os
 import hashlib
 from pathlib import Path

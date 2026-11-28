@@ -4,10 +4,23 @@ import {
     buildHistorianFailureNotice,
     buildHistorianRepairPrompt,
     HISTORIAN_PERSISTENT_FAILURE_THRESHOLD,
+    retainAnchoredHistorianFacts,
     shouldDiscardLastHistorianCompartment,
     validateHistorianOutput,
 } from "./compartment-runner-validation";
 import { readSessionChunk, setRawMessageProvider } from "./read-session-chunk";
+
+test("weak-tail selection rejects indices outside the retained positive prefix", () => {
+    const facts = [undefined, 0, 1, 2, 3].map((originCompartmentIndex) => ({
+        category: "PROJECT_RULES",
+        content: `Fact ${originCompartmentIndex}`,
+        originCompartmentIndex,
+    }));
+    expect(retainAnchoredHistorianFacts(facts, 2).map(({ content }) => content)).toEqual([
+        "Fact 1",
+        "Fact 2",
+    ]);
+});
 
 test("issue 774: split compartments retain only their own raw commit hashes at every tier", () => {
     const sessionId = "ses-hash-provenance";

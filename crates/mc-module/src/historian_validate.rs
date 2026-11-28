@@ -144,10 +144,8 @@ pub struct ParsedCompartment {
 pub struct FactCandidate {
     pub category: String,
     pub content: String,
-    /// Optional forward-compatible anchor. Current TypeScript facts are
-    /// unanchored; when absent and the last compartment is discarded during
-    /// boundary healing, the fact is skipped because its source compartment
-    /// cannot be proven.
+    /// One-based position after sorting. If the last compartment lacked
+    /// lookahead, only an anchor to an earlier kept compartment can publish.
     #[serde(default)]
     pub origin_compartment_index: Option<u64>,
 }
@@ -665,22 +663,22 @@ pub fn validate_historian_output(
     }
 
     let persisted_count = compartments.len() as u64;
+    let trusted_fact_count = if options.force_keep_last_compartment {
+        Some(persisted_count.saturating_sub(1))
+    } else {
+        discarded_last.then_some(persisted_count)
+    };
     let facts = parsed
         .facts
         .into_iter()
         .filter(|fact| {
-            !options.force_keep_last_compartment
-                && keep_side_channel(
-                    fact.origin_compartment_index,
-                    persisted_count,
-                    discarded_last,
-                )
+            trusted_fact_count.is_none_or(|count| {
+                matches!(fact.origin_compartment_index, Some(index) if (1..=count).contains(&index))
+            })
         })
         .collect();
-    // A discarded lookahead compartment invalidates the whole producer output's anchors.
-    // Keeping any side channel here would make a later re-read double-store it. A forced final
-    // wrapup chunk has the same weak lookahead for promotions, while retaining earlier anchored
-    // events that do not point at the final compartment.
+    // The other side channels still suppress a discarded reply; a forced
+    // final keep retains only events anchored before the final compartment.
     let events = parsed
         .events
         .into_iter()
@@ -1381,9 +1379,19 @@ fn split_anchor_prefix(text: &str) -> (Option<u64>, String) {
     (None, text.trim().to_string())
 }
 
+// A fact anchor is [at_compartment=N] or [at_compartment=N messages=A-B,C],
+// where N is a positive safe integer and messages has at most three safe-integer
+// ordinals or ranges. Strip leading anchor groups (plain, backticked, or bold);
+// only the first decides the index, even if it is invalid.
 fn split_fact_anchor_prefix(text: &str) -> (Option<u64>, String) {
-    let Some(caps) = fact_anchor_regex().captures(text) else {
-        return (None, text.trim().to_string());
+    let mut first_group = None;
+    let mut content = text.trim();
+    while let Some((group, tail)) = leading_fact_anchor_group(content) {
+        first_group.get_or_insert(group);
+        content = tail;
+    }
+    let Some(caps) = first_group.and_then(|group| fact_anchor_value_regex().captures(group)) else {
+        return (None, content.to_string());
     };
     let safe_ordinal = |value: &str| {
         value
@@ -1392,7 +1400,6 @@ fn split_fact_anchor_prefix(text: &str) -> (Option<u64>, String) {
             .ok()
             .filter(|&index| index < (1_u64 << 53))
     };
-    let content = caps[3].trim().to_string();
     let ranges_valid = caps.get(2).is_none_or(|ranges| {
         ranges.as_str().split(',').count() <= 3
             && ranges
@@ -1400,8 +1407,24 @@ fn split_fact_anchor_prefix(text: &str) -> (Option<u64>, String) {
                 .split([',', '-'])
                 .all(|end| safe_ordinal(end).is_some())
     });
-    let anchor = ranges_valid.then(|| safe_ordinal(&caps[1])).flatten();
-    (anchor, content)
+    let anchor = ranges_valid
+        .then(|| safe_ordinal(&caps[1]).filter(|&index| index > 0))
+        .flatten();
+    (anchor, content.to_string())
+}
+
+fn leading_fact_anchor_group(text: &str) -> Option<(&str, &str)> {
+    let wrapper = if text.starts_with('`') {
+        "`"
+    } else if text.starts_with("**") {
+        "**"
+    } else {
+        ""
+    };
+    let inner = text.strip_prefix(wrapper)?;
+    let group = fact_anchor_group_regex().find(inner)?;
+    let tail = inner[group.end()..].strip_prefix(wrapper)?.trim();
+    Some((group.as_str(), tail))
 }
 
 /// Decode the five predefined XML entities in a single left-to-right pass, so
@@ -1645,11 +1668,16 @@ fn side_channel_anchor_regex() -> &'static Regex {
     })
 }
 
-fn fact_anchor_regex() -> &'static Regex {
+fn fact_anchor_group_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^\[[ \t]*at_compartment[ \t]*=[^\]\r\n]*\]").unwrap())
+}
+
+fn fact_anchor_value_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"^[ \t]*[\[(][ \t]*(?:at_compartment|origin_compartment)[ \t]*=[ \t]*"?([0-9]+|unknown)"?(?:[ \t]+messages[ \t]*=[ \t]*"?([0-9]+(?:[ \t]*-[ \t]*[0-9]+)?(?:[ \t]*,[ \t]*[0-9]+(?:[ \t]*-[ \t]*[0-9]+)?)*)"?)?[ \t]*[\])][ \t]*(?s:(.+))$"#,
+            r"(?i)^\[[ \t]*at_compartment[ \t]*=[ \t]*([0-9]+)(?:[ \t]+messages[ \t]*=[ \t]*([0-9]+(?:[ \t]*-[ \t]*[0-9]+)?(?:[ \t]*,[ \t]*[0-9]+(?:[ \t]*-[ \t]*[0-9]+)?)*))?[ \t]*\]$",
         )
         .unwrap()
     })
@@ -2309,10 +2337,10 @@ full narrative
     }
 
     #[test]
-    fn zero_side_channel_anchor_is_suppressed() {
+    fn ordinary_publication_keeps_zero_anchor_facts_but_not_other_zero_anchors() {
         let extra = r#"
 <facts><PROJECT_RULES>
-* [at_compartment=0] Drop the zero rule.
+* [at_compartment=0] Keep the zero rule.
 * [at_compartment=1] Keep the first rule.
 </PROJECT_RULES></facts>
 <events>
@@ -2333,8 +2361,9 @@ full narrative
             validate_historian_output(&text, &chunk(1, 2), &[], ValidateOptions::default())
                 .expect("valid compartment publishes");
 
-        assert_eq!(validated.facts.len(), 1);
-        assert_eq!(validated.facts[0].content, "Keep the first rule.");
+        assert_eq!(validated.facts.len(), 2);
+        assert_eq!(validated.facts[0].content, "Keep the zero rule.");
+        assert_eq!(validated.facts[1].content, "Keep the first rule.");
         assert_eq!(validated.events.len(), 1);
         assert_eq!(validated.events[0].kind, "trajectory_correction");
         assert_eq!(validated.user_observations.len(), 1);
@@ -2350,7 +2379,7 @@ full narrative
     }
 
     #[test]
-    fn discarded_last_suppresses_every_side_channel_for_the_whole_run() {
+    fn discarded_last_keeps_retained_facts_and_suppresses_other_side_channels() {
         let extra = r#"
 <facts>
 <PROJECT_RULES>
@@ -2377,10 +2406,67 @@ full narrative
                 .expect("discard-last should still make forward progress");
 
         assert!(result.discarded_last);
-        assert!(result.facts.is_empty());
+        assert_eq!(result.facts.len(), 1);
+        assert_eq!(result.facts[0].content, "Keep the earlier rule.");
         assert!(result.events.is_empty());
         assert!(result.user_observations.is_empty());
         assert!(result.primer_candidates.is_empty());
+    }
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FactSelectionCase {
+        name: String,
+        compartments: Vec<(u64, u64)>,
+        chunk_end: u64,
+        force_keep: bool,
+        stored_ends: Vec<u64>,
+        stored_facts: Vec<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct FactSelectionCases {
+        facts: Vec<String>,
+        cases: Vec<FactSelectionCase>,
+    }
+
+    #[test]
+    fn fact_publication_matches_typescript_for_complete_discard_and_forced_replies() {
+        let cases: FactSelectionCases = serde_json::from_str(include_str!(
+            "../testdata/historian-fact-selection-cases.json"
+        ))
+        .expect("read shared fact publication cases");
+        let bullets: Vec<_> = cases.facts.iter().map(|fact| format!("* {fact}")).collect();
+        let extra = format!(
+            "<facts><PROJECT_RULES>\n{}\n</PROJECT_RULES></facts>",
+            bullets.join("\n")
+        );
+        for case in cases.cases {
+            let ranges: Vec<_> = case
+                .compartments
+                .iter()
+                .map(|&(start, end)| (start, end, "summary"))
+                .collect();
+            let output = xml(&ranges, ranges.last().unwrap().1 + 1, &extra);
+            let result = validate_historian_output(
+                &output,
+                &chunk(1, case.chunk_end),
+                &[],
+                ValidateOptions {
+                    force_keep_last_compartment: case.force_keep,
+                    ..ValidateOptions::default()
+                },
+            )
+            .unwrap_or_else(|error| panic!("{}: {error:?}", case.name));
+            let ends: Vec<_> = result
+                .compartments
+                .iter()
+                .map(|summary| summary.end_message)
+                .collect();
+            let facts: Vec<_> = result.facts.into_iter().map(|fact| fact.content).collect();
+            assert_eq!(ends, case.stored_ends, "{}", case.name);
+            assert_eq!(facts, case.stored_facts, "{}", case.name);
+        }
     }
 
     #[test]
