@@ -1,8 +1,8 @@
-# mc-agent-data-samples-v2
+# mc-agent-data-samples-v3
 
-Same messages as v1, from a ck-mc whose `context.db` is at schema version
-112. Only the source and receiver bodies that name the schema version or
-digest the snapshot changed; the wire format is the same.
+Same wire format as v2, from a ck-mc whose `context.db` is at schema version
+113. The new `history_stretches` table is not part of a moved session; the
+receiver cuts its installed summaries into stretches and writes its own texts.
 
 These are JSON bodies accepted or produced by ck-mc's `agent-data/v1`
 participant, using `cortexkit-role-agent-data` 0.3.0. Each JSON file is one
