@@ -4,7 +4,12 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { Media } from "@opencode/ai/media";
 import { Message } from "@opencode/ai/schema/messages";
 import type { StoreRow } from "../store-reader";
-import { hostMediaAsset, rememberHostMedia, resetHostMediaForTests } from "./host-media";
+import {
+    hostMediaAsset,
+    hostMediaFromEncoded,
+    rememberHostMedia,
+    resetHostMediaForTests,
+} from "./host-media";
 import { type RestoreMedia, restoreRow, unavailableAttachmentNote } from "./restore";
 
 const MODEL = { providerID: "openai", id: "mock-model" };
@@ -185,9 +190,145 @@ describe("restoreRow attachments", () => {
             text: unavailableAttachmentNote("pixel.png", "image/png"),
         });
     });
+
+    // Failures the host has no answer to: the reference itself is unusable, the store has
+    // no blob table, or the read fails. Each becomes the note, reported, and never throws.
+    it.each([
+        ["a malformed hash", "media:not-a-hash", () => "unused", "malformed media blob reference"],
+        [
+            "a store without a blob table",
+            undefined,
+            () => undefined,
+            "the host's store has no media blob table",
+        ],
+        [
+            "a failing read",
+            undefined,
+            () => {
+                throw new Error("no such column: data");
+            },
+            "media blob read failed: Error: no such column: data",
+        ],
+    ])("replaces the attachment with the note for %s", (_name, uri, blob, reason) => {
+        rememberHostMedia([
+            Message.make({ role: "user", content: [{ type: "text", text: "hi" }] }),
+        ]);
+        const row = blobRow("image/png", "pixel.png");
+        const files = (row.data as { files: Array<{ uri: string }> }).files;
+        if (uri) files[0]!.uri = uri;
+        const reports: unknown[] = [];
+        const media: RestoreMedia = {
+            asset: hostMediaAsset,
+            unavailable: (detail) => reports.push(detail),
+            blob,
+        };
+        const [message] = restoreRow(row, MODEL, media);
+        expect(message?.content.at(-1)).toEqual({
+            type: "text",
+            text: unavailableAttachmentNote("pixel.png", "image/png"),
+        });
+        expect(reports).toEqual([
+            { rowID: "msg-blob", name: "pixel.png", mediaType: "image/png", reason },
+        ]);
+    });
+
+    it("keeps one of two references to the same blob, as for two identical inline images", () => {
+        rememberHostMedia([
+            Message.make({ role: "user", content: [{ type: "text", text: "hi" }] }),
+        ]);
+        const row = blobRow("image/png", "pixel.png");
+        const files = (row.data as { files: unknown[] }).files;
+        files.push(structuredClone(files[0]));
+        const reads: string[] = [];
+        const media: RestoreMedia = {
+            asset: hostMediaAsset,
+            unavailable: () => {
+                throw new Error("must not fall back");
+            },
+            blob: (hash) => {
+                reads.push(hash);
+                return "iVBORw0KGgo=";
+            },
+        };
+        const parts = restoreRow(row, MODEL, media)[0]?.content ?? [];
+        expect(parts.filter((part) => part.type === "media")).toHaveLength(1);
+        expect(parts.find((part) => part.type === "media")?.media).toEqual(
+            Media.base64("iVBORw0KGgo=", "image/png"),
+        );
+        expect(reads).toEqual(["e3".repeat(32), "e3".repeat(32)]);
+    });
+
+    it("replaces an unreadable blob-backed tool-result file with the note and reports it", () => {
+        const row = {
+            id: "msg-tool",
+            session_id: "ses-1",
+            type: "assistant",
+            seq: 5,
+            data: {
+                model: MODEL,
+                content: [
+                    {
+                        type: "tool",
+                        id: "call-1",
+                        name: "read",
+                        state: {
+                            status: "completed",
+                            input: {},
+                            content: [
+                                { type: "text", text: "Image read successfully" },
+                                {
+                                    type: "file",
+                                    uri: `media:${"e3".repeat(32)}`,
+                                    mime: "image/png",
+                                    name: "/work/pixel.png",
+                                },
+                            ],
+                        },
+                    },
+                ],
+            },
+        } as unknown as StoreRow;
+        const reports: unknown[] = [];
+        const restored = restoreRow(row, MODEL, {
+            asset: hostMediaAsset,
+            unavailable: (detail) => reports.push(detail),
+        });
+        expect(JSON.stringify(restored)).not.toContain("media:");
+        expect(JSON.stringify(restored)).toContain(
+            JSON.stringify({
+                type: "text",
+                text: unavailableAttachmentNote("/work/pixel.png", "image/png"),
+            }),
+        );
+        expect(reports).toEqual([
+            {
+                rowID: "msg-tool",
+                name: "/work/pixel.png",
+                mediaType: "image/png",
+                reason: "payload is stored in the host's media blob table",
+            },
+        ]);
+    });
 });
 
 describe("host media classes", () => {
+    // A saved request or replay record from an earlier build can hold an asset whose bytes
+    // were never read (issue 1011); rebuilt, it would fail every later request.
+    it("refuses to rebuild a base64 asset that has no payload, even with the host's class known", () => {
+        rememberHostMedia([
+            new HostMessage([
+                { type: "media", media: new HostAsset({ source: { mediaType: "image/jpeg" } }) },
+            ]),
+        ]);
+        expect(hostMediaFromEncoded({ source: { type: "base64", mediaType: "image/jpeg" } })).toBe(
+            "base64 media has no payload",
+        );
+        expect(hostMediaAsset(undefined as unknown as string, "image/jpeg")).toBe(
+            "base64 media has no payload",
+        );
+        expect(hostMediaAsset("AAAA", "image/jpeg")).toBeInstanceOf(HostAsset);
+    });
+
     it("rebuilds an asset with the class of one the host put in a draft", () => {
         rememberHostMedia([
             new HostMessage([

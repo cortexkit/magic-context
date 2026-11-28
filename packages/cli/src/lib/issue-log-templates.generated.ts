@@ -3584,7 +3584,6 @@ const SOURCE_FILE_DATA = [
 "1n:.ts",
 "16:ntext-limit-resolution.ts",
 "15:tx-reduce-availability.ts",
-"1f:nudge.ts",
 "14:default-protection-pressure.test-support.ts",
 "16:graded-pass-refusal.ts",
 "16:rive-budgets.ts",

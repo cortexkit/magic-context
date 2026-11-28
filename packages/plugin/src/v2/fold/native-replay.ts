@@ -36,7 +36,7 @@ import {
 } from "./native-replay-v3";
 import { foldDigest, stripCheckpointRecentContext } from "./owner";
 import { restoreAfter } from "./partial-boundary";
-import { HOST_RESTORE_MEDIA, restoreRow } from "./restore";
+import { readerRestoreMedia, restoreRow } from "./restore";
 import { isCheckpointNote } from "./summary";
 
 interface NativeTail {
@@ -731,13 +731,23 @@ export class NativeFoldReplay {
     legacyUpgradeInput(sessionID: string, model: SessionContext["model"]): V2Message[] | undefined {
         const pending = this.legacyUpgrades.get(sessionID);
         if (!pending) return undefined;
-        return pending.rows
-            .filter((row) => row.seq > pending.value.replay.floor.after)
-            .flatMap((row) => {
-                const messages = this.rendered(structuredClone(row), model);
-                for (const message of messages) bindNativeRowID(message, row.id, row.seq);
-                return messages;
-            });
+        // These rows were read earlier; a reader is opened only if one of them holds a
+        // blob-backed attachment whose payload must be read from the host's store.
+        let reader: V2StoreReader | undefined;
+        const blobs = {
+            mediaBlob: (hash: string) => (reader ??= this.openReader(sessionID)).mediaBlob(hash),
+        };
+        try {
+            return pending.rows
+                .filter((row) => row.seq > pending.value.replay.floor.after)
+                .flatMap((row) => {
+                    const messages = this.rendered(structuredClone(row), model, blobs);
+                    for (const message of messages) bindNativeRowID(message, row.id, row.seq);
+                    return messages;
+                });
+        } finally {
+            reader?.close();
+        }
     }
 
     async commitLegacyUpgrade(
@@ -1132,7 +1142,7 @@ export class NativeFoldReplay {
             records = reader
                 .range(sessionID, after, through)
                 .filter(conversational)
-                .map((row) => this.record(row, this.rendered(row, model)));
+                .map((row) => this.record(row, this.rendered(row, model, reader)));
             const restored = new Set(records.map((row) => row.id));
             if (required.some((row) => !restored.has(row.id))) return undefined;
         }
@@ -1165,8 +1175,13 @@ export class NativeFoldReplay {
                 : undefined;
         return this.replayInput(args, replay);
     }
-    private rendered(row: StoreRow, model: SessionContext["model"]): V2Message[] {
-        return restoreRow(row, model, HOST_RESTORE_MEDIA);
+    /** `blobs` supplies the payloads of blob-backed attachments from the host's store. */
+    private rendered(
+        row: StoreRow,
+        model: SessionContext["model"],
+        blobs: Pick<V2StoreReader, "mediaBlob">,
+    ): V2Message[] {
+        return restoreRow(row, model, readerRestoreMedia(blobs));
     }
     private record(
         row: Pick<StoreRow, "id" | "seq" | "type">,
@@ -1657,7 +1672,9 @@ export class NativeFoldReplay {
         const fresh = tail
             ? reader.range(draft.sessionID, after, through).filter(conversational)
             : [];
-        const records = fresh.map((row) => this.record(row, this.rendered(row, draft.model)));
+        const records = fresh.map((row) =>
+            this.record(row, this.rendered(row, draft.model, reader)),
+        );
         if (this.dirty.has(draft.sessionID))
             this.storage.replaceRows(draft.sessionID, through, records);
         await this.storage.saveTail(
@@ -1830,10 +1847,10 @@ export class NativeFoldReplay {
                     required.map((row) => row.id),
                 )
             ) {
-                reader ??= this.openReader(sessionID);
-                const fresh = reader.range(sessionID, after, through).filter(conversational);
+                const source = (reader ??= this.openReader(sessionID));
+                const fresh = source.range(sessionID, after, through).filter(conversational);
                 const records = fresh.map((row) =>
-                    this.record(row, this.rendered(row, resolvedModel)),
+                    this.record(row, this.rendered(row, resolvedModel, source)),
                 );
                 const restored = new Set(records.map((row) => row.id));
                 if (required.some((row) => !restored.has(row.id)))
@@ -1896,7 +1913,7 @@ export class NativeFoldReplay {
                 .filter(conversational)
                 .filter((row) => !retired(row))
                 .flatMap((row) => {
-                    const messages = this.rendered(row, model);
+                    const messages = this.rendered(row, model, reader);
                     for (const message of messages) bindNativeRowID(message, row.id, row.seq);
                     return messages;
                 });
