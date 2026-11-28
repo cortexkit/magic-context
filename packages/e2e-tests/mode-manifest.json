@@ -3,6 +3,22 @@
     "header": "CI push workflows run the manifest-derived TypeScript suites and Rust hermetic suite through scripts/run-rust-hermetic-e2e.sh; tag releases run the same Rust invocation. Direct CI commands are recorded by runs_in; files that do not run in CI carry an exclusion reason. Cargo.lock pins the Rust dependency versions and git revisions. CI mc-module daemon tests and push/release builders use the locked subconscious source to build ck-subc; the scheduled CI builder intentionally probes default-branch HEAD as drift, while test shards consume its prebuilt artifact.",
     "entries": [
         {
+            "path": "tests/cold-request-overflow.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 1 learns the input cap from two OpenAI-compatible HTTP 413 bodies and rewrites the next request under it. PID lsof verifies private stores.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["opencode"]
+        },
+        {
+            "path": "tests/opencode2/cold-request-overflow.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 2 learns the input cap from two OpenAI-compatible HTTP 413 bodies and rewrites the next request under it. The cap applies only to the affected session and model. PID lsof verifies private stores.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE", "OC2-S1"],
+            "hosts": ["opencode2"]
+        },
+        {
             "path": "tests/dreamer-budget-finalize-oc1.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

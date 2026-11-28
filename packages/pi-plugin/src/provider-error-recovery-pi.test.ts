@@ -97,6 +97,30 @@ function multiAssistantCompletedMessages(): unknown[] {
 }
 
 describe("Pi provider failure recovery", () => {
+	it("learns a prompt limit from the cold-request message without counting new input as usage", () => {
+		const database = db();
+		const sessionId = "pi-cold-request";
+		const result = handlePiProviderFailure({
+			db: database,
+			sessionId,
+			message: {
+				role: "assistant",
+				provider: "openai",
+				model: "mock-model",
+				errorMessage:
+					"This request adds about 383,000 new tokens to the session at once (limit 350,000 per request). Please shorten the new context or split it across several requests.",
+			},
+		});
+		expect(result).toMatchObject({ kind: "overflow", source: "magic-context" });
+		expect(
+			getOverflowState(database, sessionId, "openai/mock-model"),
+		).toMatchObject({
+			needsEmergencyRecovery: true,
+			detectedContextLimit: 350_000,
+			detectedContextLimitProvenance: "prompt_only",
+		});
+	});
+
 	it("refuses an incomplete strip identity set before leaving a signed middle gap", () => {
 		const database = db();
 		const sessionId = "pi-binding-unmapped-strip";

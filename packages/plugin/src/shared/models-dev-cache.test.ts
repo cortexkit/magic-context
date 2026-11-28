@@ -25,6 +25,7 @@ import {
     useV2DraftModelLimits,
 } from "./models-dev-cache";
 import { createTestTempDirFromPath } from "./test-temp-dir";
+import { formatWindowSource } from "./window-geometry";
 
 /**
  * Model context limits resolve from OpenCode's SDK only (`config.providers()`),
@@ -700,6 +701,16 @@ describe("getSdkContextLimit prompt_only pre-carve arm", () => {
                 detectedLimitProvenance: "prompt_only",
             }),
         ).toBe(167000);
+    });
+
+    test("status attributes a learned prompt cap to the provider refusal", async () => {
+        await seed();
+        const geometry = getSdkWindowGeometry("anthropic", "prov-model", 150_000, {
+            detectedLimitProvenance: "prompt_only",
+        });
+        expect(geometry?.usableSoft).toBe(150_000);
+        expect(geometry?.usableHard).toBe(150_000);
+        expect(formatWindowSource(geometry)).toBe("provider refusal");
     });
 
     test("combined detection narrows raw context before reservation", async () => {

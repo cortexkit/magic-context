@@ -87,6 +87,14 @@ it("arms once across HTTP, step, execution and compatible session error observat
     expect(f.arms()).toBe(2);
 });
 
+it("arms from the HTTP hook's 413 status even with an empty body", () => {
+    const f = setup();
+    f.begin();
+    f.recovery.observe({ sessionID: "ses", model, status: 413, error: "" });
+    expect(f.arms()).toBe(1);
+    expect(f.state()).toMatchObject({ needs_emergency_recovery: 1, detected_context_limit: 0 });
+});
+
 it.each([
     "session.step.failed",
     "session.execution.failed",

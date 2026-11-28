@@ -225,6 +225,57 @@ describe("overflow-detection / detectOverflow", () => {
         });
     });
 
+    test.each([
+        [
+            "At about 356,000 tokens, this request is too large to start a new session (limit 350,000). Please shorten the context or split it across several requests.",
+            356_000,
+        ],
+        [
+            "This request adds about 383,000 new tokens to the session at once (limit 350,000 per request). Please shorten the new context or split it across several requests.",
+            undefined,
+        ],
+    ])("detects the cold-request wording and reads its input-only limit: %s", (message, input) => {
+        expect(detectOverflow({ status: 400, message })).toMatchObject({
+            isOverflow: true,
+            reportedLimit: 350_000,
+            reportedLimitProvenance: "prompt_only",
+            reportedInputTokens: input,
+        });
+        expect(parseReportedLimit(message)).toEqual({ value: 350_000, provenance: "prompt_only" });
+        expect(parseReportedInputTokens(message)).toBe(input);
+    });
+
+    test("does not accept malformed or unrelated cold-request limits", () => {
+        expect(
+            parseReportedLimit("too large to start a new session (limit 350,00)"),
+        ).toBeUndefined();
+        expect(parseReportedLimit("attachment too large (limit 350,000)")).toBeUndefined();
+    });
+
+    test.each([
+        { code: "cold_request_too_large", message: "Refused" },
+        { error: { code: "cold_request_too_large", message: "Refused" } },
+        {
+            name: "ContextOverflowError",
+            data: {
+                message: "Refused",
+                responseBody: '{"error":{"code":"cold_request_too_large"}}',
+            },
+        },
+        "cold_request_too_large: Refused",
+        { status: 413, message: "" },
+        { data: { statusCode: 413, message: "Refused" } },
+    ])("recognises a provider code or structured 413 independently of wording: %j", (error) => {
+        expect(detectOverflow(error).isOverflow).toBe(true);
+    });
+
+    test("keeps message-only 413 recognition narrow", () => {
+        expect(detectOverflow("HTTP 413: prompt rejected").isOverflow).toBe(true);
+        expect(detectOverflow("HTTP 413: forbidden").isOverflow).toBe(false);
+        expect(detectOverflow("Attachment too large to display").isOverflow).toBe(false);
+        expect(detectOverflow("not_cold_request_too_large: refused").isOverflow).toBe(false);
+    });
+
     test("detects LiteLLM overflow class and input-length wording independently", () => {
         expect(
             detectOverflow("litellm.ContextWindowExceededError: request rejected"),

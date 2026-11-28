@@ -358,11 +358,11 @@ export function formatWindowDerivationLine(
     return `${formatCompactTokens(inputTokens)} / ${formatCompactTokens(result.usableSoft)} usable · window ${formatCompactTokens(result.derivation.window)} · ${formatCompactTokens(result.derivation.reserve)} ${reserveLabel}`;
 }
 
-/** Distinguish metadata from a denominator raised by an accepted input measurement. */
+/** Distinguish provider refusals and successful input measurements from metadata. */
 export function formatWindowSource(result: WindowGeometryResult | undefined): string {
-    return result?.derivation.provenInputTokens
-        ? `provider-measured floor (${result.derivation.windowSource})`
-        : (result?.derivation.windowSource ?? "unknown");
+    const source = result?.derivation.windowSource;
+    if (result?.derivation.provenInputTokens) return `provider-measured floor (${source})`;
+    return source === "detected" ? "provider refusal" : (source ?? "unknown");
 }
 
 export function formatCompactTokens(value: number): string {

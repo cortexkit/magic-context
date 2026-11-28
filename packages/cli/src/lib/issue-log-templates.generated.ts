@@ -2011,6 +2011,7 @@ const TEMPLATE_DATA = [
 "merged_reasoning_stripped_ids CAS: \x01 retries exhausted",
 "module pending drop seed skipped tag \x01: tag is missing",
 "system prompt date frozen: real=\x01, using=\x01 (defer pass)\x021s",
+"Window source: provider refusal; denominator: \x01 tokens",
 "[magic-context] slow write transaction: site=\x01 held=\x01ms",
 "[magic-context] compaction-marker: injection failed: \x01",
 "[magic-context] host stall profiler: enable options: \x01",
