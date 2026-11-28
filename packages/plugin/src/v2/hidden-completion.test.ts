@@ -37,6 +37,7 @@ import {
 } from "../shared/model-suggestion-retry";
 import { Database } from "../shared/sqlite";
 import { createTestTempDir } from "../shared/test-temp-dir";
+import * as nativeChildren from "./hidden-child-native";
 import {
     HIDDEN_CHILD_DEADLINE_GRACE_MS,
     HIDDEN_CHILD_MAX_AGE_MS,
@@ -51,6 +52,7 @@ import {
 } from "./hidden-completion";
 import { HiddenModelActivity } from "./hidden-model-activity";
 import {
+    __resetDisposedChildrenForTests,
     HIDDEN_CURATE_AGENT,
     HIDDEN_DREAMER_AGENT,
     HIDDEN_HISTORIAN_AGENT,
@@ -358,6 +360,8 @@ async function setup(
         keepSubagents?: boolean;
         skipContextHook?: boolean;
         writeRows?: (rows: Rows, sessionID: string) => void;
+        holdStore?: () => () => void;
+        hostVersion?: string;
     } = {},
 ) {
     const db = new Database(":memory:");
@@ -386,6 +390,7 @@ async function setup(
     let readableSessionError: unknown;
     let eventSessionError: unknown;
     let removeError: Error | undefined;
+    let removeHook: HiddenChildHost["removeSession"];
     let delayRowMs = 0;
     let omitUsage = false;
     let omitCache = false;
@@ -482,6 +487,7 @@ async function setup(
             updates.push(structuredClone(input));
         },
         async removeSession(input) {
+            if (removeHook) await removeHook(input);
             if (removeError) throw removeError;
             removed.push(input.sessionID);
         },
@@ -493,6 +499,8 @@ async function setup(
             directory: "/project",
             hook,
             openReader: () => rows,
+            holdStore: capabilities.holdStore,
+            hostVersion: capabilities.hostVersion,
             generation: hostGeneration,
             ...(capabilities.keepSubagents ? { keepSubagents: true } : {}),
             log: (message) => capabilities.logs?.push(message),
@@ -544,6 +552,9 @@ async function setup(
         setRemoveError(value: Error | undefined) {
             removeError = value;
         },
+        setRemoveHook(hook: HiddenChildHost["removeSession"]) {
+            removeHook = hook;
+        },
         setDelayRow(value: number) {
             delayRowMs = value;
         },
@@ -578,8 +589,1039 @@ async function close(
     });
 }
 
+afterEach(() => {
+    jest.useRealTimers();
+    // The stub hands out the same child IDs in independent fixtures.
+    __resetDisposedChildrenForTests();
+});
+
 describe("OpenCode 2 hidden child completion", () => {
-    afterEach(() => jest.useRealTimers());
+    const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+    for (const clock of ["work", "shared"] as const) {
+        for (const remaining of [59, 60]) {
+            test(`${clock} clock sliver: ${remaining} ms of 1200 ${remaining === 60 ? "dispatches" : "refuses"}`, async () => {
+                const f = await setup();
+                jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+                const handle = await f.executor.open({
+                    ...run,
+                    timeoutMs: clock === "work" ? 1_200 : 4_000,
+                });
+                const switching = Promise.withResolvers<void>();
+                const switched = Promise.withResolvers<void>();
+                f.host.switchModel = () => {
+                    switching.resolve();
+                    return switched.promise;
+                };
+                const outcome = promptSyncWithValidatedOutputRetry(undefined, request("fallback"), {
+                    transport: (args) => f.executor.attempt(handle, args),
+                    timeoutMs: clock === "work" ? 4_000 : 1_200,
+                    fetchOutput: () => f.executor.collect(handle),
+                    validateOutput: (completion) => completion.text,
+                }).catch((error: unknown) => error);
+                try {
+                    await switching.promise;
+                    jest.advanceTimersByTime(1_200 - remaining);
+                    switched.resolve();
+                    const result = await outcome;
+                    if (remaining === 60) {
+                        expect(result).toMatchObject({ validated: "editor completion" });
+                        expect(f.requests).toHaveLength(1);
+                    } else {
+                        expect(result).toMatchObject({
+                            code: "hidden_setup_timeout",
+                            message: expect.stringContaining("preparing to send the prompt"),
+                        });
+                        expect(f.requests).toHaveLength(0);
+                    }
+                } finally {
+                    switched.resolve();
+                    await close(f.executor, handle, remaining === 60);
+                    await flush();
+                    f.db.close();
+                }
+            });
+        }
+    }
+
+    for (const stage of ["setup", "post-dispatch", "unshaped"] as const) {
+        test(`historian retry loop: ${stage === "unshaped" ? "an unshaped child with a transient directory name retains the legacy retry" : `a ${stage} timeout is attempted once`}`, async () => {
+            const { dir: dataHome, cleanup } = createTestTempDir("v2-historian-timeout-");
+            const previous = process.env.XDG_DATA_HOME;
+            process.env.XDG_DATA_HOME = dataHome;
+            let catalogCalls = 0;
+            const f = await setup(undefined, {
+                historianTemperature: () => 0.3,
+                skipContextHook: stage === "unshaped",
+                modelCatalog: () => {
+                    catalogCalls++;
+                    return stage === "setup" ? new Promise(() => {}) : Promise.resolve([]);
+                },
+            });
+            if (stage === "post-dispatch") f.host.wait = () => new Promise(() => {});
+            try {
+                if (!openDatabase()) throw new Error("invocation test database did not open");
+                jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+                const timeoutMs = 150;
+                let result: Awaited<ReturnType<typeof runValidatedHistorianPass>> | undefined;
+                const outcome = runValidatedHistorianPass({
+                    client: undefined,
+                    hiddenCompletionExecutor: f.executor,
+                    db: f.db,
+                    parentSessionId: `historian-timeout-${stage}`,
+                    sessionDirectory: stage === "unshaped" ? "/project/timeout" : "/project",
+                    prompt: "Summarize history",
+                    chunk: { startIndex: 1, endIndex: 1, lines: [{ ordinal: 1, messageId: "m1" }] },
+                    priorCompartments: [],
+                    sequenceOffset: 0,
+                    dumpLabelBase: `historian-timeout-${stage}`,
+                    model: { model: "mock/cheap", sourceConfigKey: "historian.opencode.model" },
+                    timeoutMs,
+                });
+                void outcome.then((value) => {
+                    result = value;
+                });
+                await flush();
+                expect(catalogCalls).toBe(1);
+                // Advance through any retries and their backoffs, without waiting in real time.
+                for (let attempt = 0; attempt < 3 && !result; attempt++) {
+                    jest.advanceTimersByTime(timeoutMs);
+                    await flush();
+                    if (!result) {
+                        jest.advanceTimersByTime(10_000);
+                        await flush();
+                    }
+                }
+                expect(result).toMatchObject({
+                    ok: false,
+                    error: expect.stringContaining(
+                        stage === "setup"
+                            ? "hidden_setup_timeout"
+                            : stage === "post-dispatch"
+                              ? "prompt timed out after 150ms"
+                              : "directory=/project/timeout",
+                    ),
+                });
+                expect(catalogCalls).toBe(stage === "unshaped" ? 3 : 1);
+                expect(f.requests).toHaveLength(
+                    stage === "unshaped" ? 3 : stage === "setup" ? 0 : 1,
+                );
+            } finally {
+                f.db.close();
+                closeDatabase();
+                if (previous === undefined) delete process.env.XDG_DATA_HOME;
+                else process.env.XDG_DATA_HOME = previous;
+                cleanup();
+            }
+        });
+    }
+
+    test("time spent queued for a role leaves the first attempt its full work budget", async () => {
+        const f = await setup();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const first = await f.executor.open(run);
+        const queued = f.executor.open(run);
+        await flush();
+        jest.advanceTimersByTime(run.timeoutMs - 5);
+        expect(f.creates).toHaveLength(1);
+        await close(f.executor, first, true);
+        const next = await queued;
+        f.host.wait = () => new Promise(() => {});
+        let failure: unknown;
+        const result = f.executor.attempt(next, request());
+        void result.catch((error) => {
+            failure = error;
+        });
+        try {
+            await flush();
+            expect(f.requests.map(({ sessionID }) => sessionID)).toEqual([next.id]);
+            jest.advanceTimersByTime(run.timeoutMs - 1);
+            await flush();
+            expect(failure).toBeUndefined();
+            jest.advanceTimersByTime(1);
+            await expect(result).rejects.toThrow(`prompt timed out after ${run.timeoutMs}ms`);
+            expect(f.interrupts).toEqual([next.id]);
+        } finally {
+            await close(f.executor, next, false);
+            await flush();
+            f.db.close();
+        }
+    });
+
+    test("bounds waiting for the role without starting a child", async () => {
+        const f = await setup();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const first = await f.executor.open(run);
+        const other = f.executor.open(run);
+        let failure: unknown;
+        void other.catch((error) => {
+            failure = error;
+        });
+        try {
+            jest.advanceTimersByTime(run.timeoutMs - 1);
+            await flush();
+            expect(failure).toBeUndefined();
+            jest.advanceTimersByTime(1);
+            await flush();
+            expect(failure).toMatchObject({ code: "hidden_setup_timeout", terminal: true });
+            expect(String(failure)).toContain("waiting for its role");
+            expect(f.creates).toHaveLength(1);
+        } finally {
+            await close(f.executor, first, true);
+            const handle = await other.catch(() => undefined);
+            if (handle) await close(f.executor, handle, false);
+            f.db.close();
+        }
+    });
+
+    test("retires without dispatching if setup leaves less than five percent of the budget", async () => {
+        const f = await setup();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const handle = await f.executor.open(run);
+        f.host.switchModel = async () => {
+            jest.advanceTimersByTime(run.timeoutMs - 5);
+        };
+        try {
+            const outcome = await promptSyncWithValidatedOutputRetry(
+                undefined,
+                request("fallback"),
+                {
+                    transport: (args) => f.executor.attempt(handle, args),
+                    timeoutMs: run.timeoutMs,
+                    fallbackModels: ["mock/cheap"],
+                    fetchOutput: () => f.executor.collect(handle),
+                    validateOutput: (completion) => completion.text,
+                },
+            ).catch((error: unknown) => error);
+            expect(outcome).toMatchObject({ code: "hidden_setup_timeout", terminal: true });
+            expect(getPromptFailureDetail(outcome)?.failureClass).toBe("local_refusal");
+            expect(f.requests).toEqual([]);
+            expect(f.interrupts).toEqual([]);
+            expect(f.removed).toEqual([handle.id]);
+        } finally {
+            await close(f.executor, handle, false);
+            f.db.close();
+        }
+    });
+
+    test("rechecks the deadline before committing a model switch that just answered", async () => {
+        const make = nativeChildren.createNativeHiddenChildren;
+        const updateModel = spyOn(nativeChildren, "createNativeHiddenChildren");
+        let updates = 0;
+        updateModel.mockImplementation((...args) => {
+            const owned = make(...args);
+            const update = owned.updateModel;
+            owned.updateModel = (...input) => {
+                updates++;
+                return update(...input);
+            };
+            return owned;
+        });
+        const f = await setup();
+        updateModel.mockRestore();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const startedAt = Date.now();
+        const handle = await f.executor.open(run);
+        let switchAnswered = false;
+        let reads = 0;
+        const now = spyOn(Date, "now").mockImplementation(() =>
+            // First the timer is armed, then the returned promise passes its guard.
+            // The next read belongs to the continuation that would publish the model.
+            switchAnswered && ++reads >= 3 ? startedAt + run.timeoutMs : startedAt,
+        );
+        f.host.switchModel = async () => {
+            switchAnswered = true;
+        };
+        try {
+            await expect(f.executor.attempt(handle, request("fallback"))).rejects.toThrow(
+                "switching the child model",
+            );
+            expect(updates).toBe(0);
+            expect(f.requests).toEqual([]);
+            expect(f.removed).toEqual([handle.id]);
+        } finally {
+            now.mockRestore();
+            await close(f.executor, handle, false);
+            f.db.close();
+        }
+    });
+
+    for (const order of [
+        "executor first",
+        "shared timer first on equal retry budgets",
+        "shorter shared budget after a silent primary",
+        "shorter shared budget leaves a sliver after a silent primary",
+    ]) {
+        test(`reports a stalled model switch as a local setup timeout (${order})`, async () => {
+            const silentPrimary = order.startsWith("shorter shared budget");
+            const sharedSliver = order.includes("leaves a sliver");
+            const equalRetry = order === "shared timer first on equal retry budgets";
+            const make = nativeChildren.createNativeHiddenChildren;
+            const lifecycle = spyOn(
+                nativeChildren,
+                "createNativeHiddenChildren",
+            ).mockImplementation((...args) => {
+                const owned = make(...args);
+                const create = owned.create;
+                // Exercise a replacement whose host model still needs the switch.
+                if (silentPrimary)
+                    owned.create = async (...args) => ({
+                        ...(await create(...args)),
+                        model: { providerID: "mock", modelID: "cheap" },
+                    });
+                return owned;
+            });
+            const f = await setup();
+            lifecycle.mockRestore();
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            const handle = await f.executor.open(run);
+            const spentInOpen = 100;
+            if (equalRetry) await f.executor.attempt(handle, request());
+            else if (!silentPrimary) jest.advanceTimersByTime(spentInOpen);
+            const firstWait = Promise.withResolvers<void>();
+            const switching = Promise.withResolvers<void>();
+            const switchedAnswer = Promise.withResolvers<void>();
+            const switched: string[] = [];
+            f.host.wait = () => {
+                firstWait.resolve();
+                return new Promise(() => {});
+            };
+            f.host.switchModel = (input) => {
+                switched.push(input.model.id);
+                switching.resolve();
+                return switchedAnswer.promise;
+            };
+            const silentMs = 60;
+            const outcome = promptSyncWithValidatedOutputRetry(
+                undefined,
+                request(silentPrimary ? "cheap" : "fallback"),
+                {
+                    transport: (args) => f.executor.attempt(handle, args),
+                    timeoutMs: run.timeoutMs,
+                    ...(silentPrimary
+                        ? { firstOutputTimeoutMs: silentMs, fallbackModels: ["mock/fallback"] }
+                        : { fallbackModels: ["mock/cheap"] }),
+                    fetchOutput: () => f.executor.collect(handle),
+                    validateOutput: (completion) => completion.text,
+                },
+            ).catch((error: unknown) => error);
+            try {
+                if (silentPrimary) {
+                    await firstWait.promise;
+                    jest.advanceTimersByTime(silentMs);
+                }
+                await switching.promise;
+                let result: unknown;
+                void outcome.then((settled) => {
+                    result = settled;
+                });
+                const remaining =
+                    run.timeoutMs - (silentPrimary ? silentMs : equalRetry ? 0 : spentInOpen);
+                jest.advanceTimersByTime(remaining - 1);
+                await flush();
+                expect(result).toBeUndefined();
+                if (sharedSliver) {
+                    // 1 ms remains on the shared retry timer, but 61 ms remain on
+                    // the executor's 1,200 ms budget: only the shared limit refuses dispatch.
+                    switchedAnswer.resolve();
+                    await flush();
+                    expect(f.requests).toHaveLength(1);
+                    expect(result).toMatchObject({ code: "hidden_setup_timeout" });
+                } else {
+                    jest.advanceTimersByTime(1);
+                }
+                const error = await outcome;
+                expect(error).toMatchObject({ code: "hidden_setup_timeout", terminal: true });
+                expect((error as Error).message).toBe(
+                    `hidden_setup_timeout: Hidden completion setup timed out while ${sharedSliver ? "preparing to send the prompt" : "switching the child model"}`,
+                );
+                expect(getPromptFailureDetail(error)?.failureClass).toBe("local_refusal");
+                expect(switched).toEqual(["fallback"]);
+                expect(f.requests).toHaveLength(equalRetry || silentPrimary ? 1 : 0);
+            } finally {
+                await flush();
+                await close(f.executor, handle, false);
+                await flush();
+                f.db.close();
+            }
+        });
+    }
+
+    test("refuses a timed-out curate child's memory writes before the interrupt answers", async () => {
+        const f = await setup();
+        const identity = { ...dreamerRun, agent: HIDDEN_CURATE_AGENT };
+        const interrupt = Promise.withResolvers<{ interrupted: boolean }>();
+        f.host.wait = () => new Promise(() => {});
+        f.host.interrupt = () => interrupt.promise;
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const first = await f.executor.open(identity);
+        const result = f.executor.attempt(first, request());
+        void result.catch(() => {});
+        const gate = (sessionID: string) =>
+            hiddenToolCallRefusal(
+                { tool: "ctx_memory", sessionID, agent: HIDDEN_CURATE_AGENT },
+                f.hook,
+            );
+        await flush();
+        expect(gate(first.id)).toBeUndefined();
+        jest.advanceTimersByTime(identity.timeoutMs);
+        await expect(result).rejects.toThrow("timed out");
+        await close(f.executor, first, false);
+        expect(gate(first.id)).toContain("timed out");
+        const opening = f.executor.open({ ...identity, timeoutMs: 4_000 });
+        jest.advanceTimersByTime(2_000);
+        const next = await opening;
+        try {
+            expect(gate(first.id)).toContain("ctx_memory refused");
+            expect(gate(next.id)).toBeUndefined();
+        } finally {
+            interrupt.resolve({ interrupted: true });
+            await close(f.executor, next, true);
+            f.db.close();
+        }
+    });
+
+    for (const source of ["shared timer", "caller abort"] as const) {
+        test(`${source} after dispatch refuses tools, further steps and compaction before interrupt answers`, async () => {
+            const f = await setup();
+            const identity = { ...dreamerRun, agent: HIDDEN_CURATE_AGENT, timeoutMs: 4_000 };
+            const interrupt = Promise.withResolvers<{ interrupted: boolean }>();
+            const waiting = Promise.withResolvers<void>();
+            f.host.interrupt = () => interrupt.promise;
+            f.host.wait = () => {
+                waiting.resolve();
+                return new Promise(() => {});
+            };
+            let marker = "";
+            const prompt = f.host.prompt;
+            f.host.prompt = (input) => {
+                marker = input.text;
+                return prompt(input);
+            };
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            const handle = await f.executor.open(identity);
+            const gate = () =>
+                hiddenToolCallRefusal(
+                    { tool: "ctx_memory", sessionID: handle.id, agent: HIDDEN_CURATE_AGENT },
+                    f.hook,
+                );
+            const caller = new AbortController();
+            const outcome = promptSyncWithValidatedOutputRetry(undefined, request(), {
+                transport: (args) => f.executor.attempt(handle, args),
+                timeoutMs: 1_200,
+                signal: caller.signal,
+                fetchOutput: () => f.executor.collect(handle),
+                validateOutput: (completion) => completion.text,
+            }).catch((error: unknown) => error);
+            try {
+                await waiting.promise;
+                expect(f.requests).toHaveLength(1);
+                expect(gate()).toBeUndefined();
+                if (source === "shared timer") jest.advanceTimersByTime(1_200);
+                else caller.abort();
+                await flush();
+                expect(gate()).toContain("ctx_memory refused");
+                expect(() =>
+                    f.hook.apply({
+                        sessionID: handle.id,
+                        model: { providerID: "mock", id: "cheap" },
+                        agent: HIDDEN_CURATE_AGENT,
+                        system: [],
+                        tools: {},
+                        options: {},
+                        messages: [{ role: "user", content: [{ type: "text", text: marker }] }],
+                    }),
+                ).toThrow("cancelled or timed out");
+                expect(() => f.hook.compactionSummary(handle.id, HIDDEN_CURATE_AGENT)).toThrow(
+                    "cancelled or timed out",
+                );
+                expect(String(await outcome)).toContain(
+                    source === "shared timer"
+                        ? "prompt timed out after 1200ms"
+                        : "prompt aborted by external signal",
+                );
+            } finally {
+                interrupt.resolve({ interrupted: true });
+                await outcome;
+                await close(f.executor, handle, false);
+                await flush();
+                f.db.close();
+            }
+        });
+    }
+
+    for (const hostTimer of [true, false]) {
+        test(`${hostTimer ? "a host request timer" : "a non-timeout error mentioning timed out"} after dispatch ${hostTimer ? "marks" : "does not mark"} the child`, async () => {
+            const f = await setup();
+            const identity = { ...dreamerRun, agent: HIDDEN_CURATE_AGENT };
+            const interrupt = Promise.withResolvers<{ interrupted: boolean }>();
+            const interrupting = Promise.withResolvers<string>();
+            f.host.interrupt = ({ sessionID }) => {
+                interrupting.resolve(sessionID);
+                return interrupt.promise;
+            };
+            f.host.wait = async () => {
+                throw hostTimer
+                    ? Object.assign(new Error("The operation timed out."), { name: "TimeoutError" })
+                    : new Error("Provider unavailable: its last health check timed out.");
+            };
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            const handle = await f.executor.open(identity);
+            const outcome = promptSyncWithValidatedOutputRetry(undefined, request(), {
+                transport: (args) => f.executor.attempt(handle, args),
+                timeoutMs: identity.timeoutMs,
+                fetchOutput: () => f.executor.collect(handle),
+                validateOutput: (completion) => completion.text,
+            }).catch((error: unknown) => error);
+            try {
+                await flush();
+                expect(f.requests).toHaveLength(1);
+                expect(await interrupting.promise).toBe(handle.id);
+                const gate = hiddenToolCallRefusal(
+                    { tool: "ctx_memory", sessionID: handle.id, agent: HIDDEN_CURATE_AGENT },
+                    f.hook,
+                );
+                interrupt.resolve({ interrupted: true });
+                expect(getPromptFailureDetail(await outcome)?.failureClass).toBe(
+                    hostTimer ? "provider_timeout" : "provider_error",
+                );
+                if (hostTimer) expect(gate).toContain("ctx_memory refused");
+                else expect(gate).toBeUndefined();
+            } finally {
+                interrupt.resolve({ interrupted: true });
+                await outcome;
+                await close(f.executor, handle, false);
+                await flush();
+                f.db.close();
+            }
+        });
+    }
+
+    test("a retry on the same handle waits for the prior child to retire before sending", async () => {
+        const f = await setup();
+        const interrupt = Promise.withResolvers<{ interrupted: boolean }>();
+        const wait = f.host.wait;
+        f.host.wait = () => new Promise(() => {});
+        f.host.interrupt = () => interrupt.promise;
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const handle = await f.executor.open(run);
+        const first = f.executor.attempt(handle, request());
+        void first.catch(() => {});
+        await flush();
+        jest.advanceTimersByTime(run.timeoutMs);
+        await expect(first).rejects.toThrow("timed out");
+        f.host.wait = wait;
+        const retry = f.executor.attempt(handle, request("fallback"));
+        void retry.catch(() => {});
+        try {
+            await flush();
+            expect(f.requests.map((draft) => draft.sessionID)).toEqual(["child-1"]);
+            expect(f.creates).toHaveLength(1);
+            interrupt.resolve({ interrupted: true });
+            await retry;
+            expect(f.requests.map((draft) => draft.sessionID)).toEqual(["child-1", "child-2"]);
+        } finally {
+            interrupt.resolve({ interrupted: true });
+            await retry.catch(() => {});
+            await close(f.executor, handle, true);
+            f.db.close();
+        }
+    });
+
+    test("an assistant poll that wakes after the deadline does not read the store again", async () => {
+        const f = await setup();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const startedAt = Date.now();
+        const handle = await f.executor.open(run);
+        // The host accepted the marker but has not persisted any assistant output.
+        f.setDelayRow(run.timeoutMs + 100);
+        const latest = f.rows.latestAssistant.bind(f.rows);
+        let lateReads = 0;
+        f.rows.latestAssistant = (id) => {
+            if (Date.now() >= startedAt + run.timeoutMs) {
+                lateReads++;
+                throw new Error("late store read");
+            }
+            return latest(id);
+        };
+        const result = f.executor.attempt(handle, request());
+        void result.catch(() => {});
+        try {
+            await flush();
+            expect(f.rows.latestAssistantCalls).toBeGreaterThan(0);
+            jest.advanceTimersByTime(run.timeoutMs);
+            await expect(result).rejects.toThrow("timed out");
+            await flush();
+            expect(lateReads).toBe(0);
+        } finally {
+            await close(f.executor, handle, false);
+            f.db.close();
+        }
+    });
+
+    test("releases a role acquired after its timer fired even when the wall clock stepped back", async () => {
+        const f = await setup();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const first = await f.executor.open(run);
+        const startedAt = Date.now();
+        const expiring = f.executor.open(run);
+        void expiring.catch(() => {});
+        await flush();
+        jest.advanceTimersByTime(run.timeoutMs);
+        await expect(expiring).rejects.toThrow("timed out");
+        const now = spyOn(Date, "now").mockReturnValue(startedAt + run.timeoutMs - 1);
+        try {
+            await close(f.executor, first, true);
+            await flush();
+        } finally {
+            now.mockRestore();
+        }
+        const next = f.executor.open({ ...run, timeoutMs: 50 });
+        let outcome: unknown;
+        void next.then(
+            (handle) => {
+                outcome = handle;
+            },
+            (error) => {
+                outcome = error;
+            },
+        );
+        try {
+            await flush();
+            jest.advanceTimersByTime(50);
+            await flush();
+            expect(outcome).toMatchObject({ id: "child-2" });
+            expect(f.creates).toHaveLength(2);
+        } finally {
+            const handle = await next.catch(() => undefined);
+            if (handle) await close(f.executor, handle, true);
+            f.db.close();
+        }
+    });
+
+    test("removes a child returned after its timer fired even when the wall clock stepped back", async () => {
+        const f = await setup();
+        const answer = Promise.withResolvers<void>();
+        const creating = Promise.withResolvers<void>();
+        const create = f.host.create;
+        f.host.create = async (input) => {
+            creating.resolve();
+            await answer.promise;
+            return create(input);
+        };
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const startedAt = Date.now();
+        const opening = f.executor.open(run);
+        void opening.catch(() => {});
+        await creating.promise;
+        jest.advanceTimersByTime(run.timeoutMs);
+        await expect(opening).rejects.toThrow("timed out");
+        const now = spyOn(Date, "now").mockReturnValue(startedAt + run.timeoutMs - 1);
+        try {
+            answer.resolve();
+            await flush();
+            expect(f.removed).toEqual(["child-1"]);
+            expect(f.hook.owns("child-1")).toBe(false);
+        } finally {
+            now.mockRestore();
+            f.db.close();
+        }
+    });
+
+    for (const [method, label] of [
+        ["open", "initial"],
+        ["create", "replacement"],
+    ] as const) {
+        test(`retires an admitted ${label} child whose lifecycle answer reaches the executor late`, async () => {
+            const logs: string[] = [];
+            const childReady = Promise.withResolvers<string>();
+            const deliver = Promise.withResolvers<void>();
+            const make = nativeChildren.createNativeHiddenChildren;
+            const lifecycle = spyOn(
+                nativeChildren,
+                "createNativeHiddenChildren",
+            ).mockImplementation((...args) => {
+                const owned = make(...args);
+                const create = owned[method];
+                owned[method] = async (...args) => {
+                    const child = await create(...args);
+                    childReady.resolve(child.id);
+                    await deliver.promise;
+                    return child;
+                };
+                return owned;
+            });
+            const f = await setup(undefined, { logs });
+            lifecycle.mockRestore();
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            const prior = method === "create" ? await f.executor.open(run) : undefined;
+            if (prior) {
+                f.setProviderError({ type: "provider.error", message: "primary refused" });
+                await expect(f.executor.attempt(prior, request())).rejects.toBeInstanceOf(
+                    HiddenProviderError,
+                );
+            }
+            const stalled = prior
+                ? f.executor.attempt(prior, request("fallback"))
+                : f.executor.open(run);
+            void stalled.catch(() => {});
+            const id = await childReady.promise;
+            const removing = Promise.withResolvers<{ sessionID: string }>();
+            f.setRemoveHook(async (input) => {
+                if (input.sessionID === id) {
+                    removing.resolve(input);
+                    await new Promise(() => {});
+                }
+            });
+            try {
+                jest.advanceTimersByTime(run.timeoutMs);
+                await expect(stalled).rejects.toThrow("creating the child session");
+                expect(nativeChildren.isLiveHiddenChild(id)).toBe(true);
+                let removalID: string | undefined;
+                void removing.promise.then(({ sessionID }) => {
+                    removalID = sessionID;
+                });
+                deliver.resolve();
+                await flush();
+                expect(removalID).toBe(id);
+                expect(nativeChildren.isLiveHiddenChild(id)).toBe(false);
+                expect(f.requests.some((draft) => draft.sessionID === id)).toBe(false);
+                const note = `[magic-context] late hidden child ${id} could not be removed`;
+                jest.advanceTimersByTime(1_999);
+                await flush();
+                expect(logs).not.toContain(note);
+                jest.advanceTimersByTime(1);
+                await flush();
+                expect(logs.filter((line) => line === note)).toEqual([note]);
+            } finally {
+                deliver.resolve();
+                if (prior) await close(f.executor, prior, false);
+                f.db.close();
+            }
+        });
+    }
+
+    test("retains a retiring late child in the store until the sweep confirms removal", async () => {
+        const logs: string[] = [];
+        const f = await setup(undefined, { logs });
+        const creating = Promise.withResolvers<void>();
+        const answer = Promise.withResolvers<void>();
+        const create = f.host.create;
+        f.host.create = async (input) => {
+            creating.resolve();
+            await answer.promise;
+            return create(input);
+        };
+        const record = () => {
+            const row = f.db
+                .prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
+                .get("hidden_child:child-1") as { value: string } | undefined;
+            return row ? JSON.parse(row.value) : null;
+        };
+        let recordAtRemove: unknown;
+        f.setRemoveHook(async () => {
+            recordAtRemove = record();
+            throw new Error("host refused a private path and error body");
+        });
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const opening = f.executor.open(run);
+        void opening.catch(() => {});
+        try {
+            await creating.promise;
+            jest.advanceTimersByTime(run.timeoutMs);
+            await expect(opening).rejects.toThrow("creating the child session");
+            answer.resolve();
+            await flush();
+            expect(recordAtRemove).toMatchObject({ id: "child-1", retiring: true });
+            expect(record()).toEqual(recordAtRemove);
+            expect(nativeChildren.isLiveHiddenChild("child-1")).toBe(false);
+            expect(f.hook.owns("child-1")).toBe(false);
+            expect(logs.filter((line) => line.includes("late hidden child"))).toEqual([
+                "[magic-context] late hidden child child-1 could not be removed",
+            ]);
+            const removed: string[] = [];
+            await sweepHiddenChildren(
+                f.db,
+                async ({ sessionID }) => {
+                    removed.push(sessionID);
+                },
+                () => {},
+                {
+                    now: Date.now() + HIDDEN_CHILD_MAX_AGE_MS + 1,
+                    isLive: nativeChildren.isLiveHiddenChild,
+                },
+            );
+            expect(removed).toEqual(["child-1"]);
+            expect(record()).toBeNull();
+        } finally {
+            answer.resolve();
+            f.db.close();
+        }
+    });
+
+    for (const removal of ["removed", "not found", "record write failed"] as const) {
+        test(`late child retirement: ${removal}`, async () => {
+            const logs: string[] = [];
+            const f = await setup(undefined, { logs });
+            const creating = Promise.withResolvers<void>();
+            const answer = Promise.withResolvers<void>();
+            const create = f.host.create;
+            f.host.create = async (input) => {
+                creating.resolve();
+                await answer.promise;
+                return create(input);
+            };
+            const records = () => f.db.prepare("SELECT key FROM schema_migrations_meta").all();
+            const reported: unknown[][] = [];
+            f.setRemoveHook(async () => {
+                reported.push(records());
+                if (removal === "not found") {
+                    throw Object.assign(new Error("session not found"), { status: 404 });
+                }
+                if (removal === "record write failed") throw new Error("private host error");
+            });
+            if (removal === "record write failed") {
+                f.db.exec(
+                    "CREATE TRIGGER reject_record BEFORE INSERT ON schema_migrations_meta BEGIN SELECT RAISE(FAIL, 'private store error'); END",
+                );
+            }
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            const opening = f.executor.open(run);
+            void opening.catch(() => {});
+            try {
+                await creating.promise;
+                jest.advanceTimersByTime(run.timeoutMs);
+                await expect(opening).rejects.toThrow("creating the child session");
+                answer.resolve();
+                await flush();
+                expect(reported).toEqual([
+                    removal === "record write failed" ? [] : [{ key: "hidden_child:child-1" }],
+                ]);
+                expect(records()).toEqual([]);
+                expect(logs.filter((line) => line.includes("late hidden child"))).toEqual(
+                    removal === "record write failed"
+                        ? [
+                              "[magic-context] late hidden child child-1 record failed (Error)",
+                              "[magic-context] late hidden child child-1 could not be removed",
+                          ]
+                        : [],
+                );
+                expect(logs.join("\n")).not.toContain("private");
+            } finally {
+                answer.resolve();
+                f.db.close();
+            }
+        });
+    }
+
+    test("times out a stalled child creation, releases its leases, and retires the late child", async () => {
+        let holds = 0;
+        const f = await setup(undefined, {
+            holdStore: () => {
+                holds++;
+                return () => {
+                    holds--;
+                };
+            },
+        });
+        const creating = Promise.withResolvers<void>();
+        const answer = Promise.withResolvers<void>();
+        const create = f.host.create;
+        f.host.create = async (input) => {
+            creating.resolve();
+            await answer.promise;
+            return create(input);
+        };
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+        const opening = f.executor.open(dreamerRun);
+        let outcome: unknown;
+        void opening.then(
+            (handle) => {
+                outcome = handle;
+            },
+            (error) => {
+                outcome = error;
+            },
+        );
+        try {
+            await creating.promise;
+            expect(holds).toBe(1);
+            jest.advanceTimersByTime(dreamerRun.timeoutMs - 1);
+            await flush();
+            expect(outcome).toBeUndefined();
+            jest.advanceTimersByTime(1);
+            await flush();
+            expect(outcome).toBeInstanceOf(Error);
+            await expect(opening).rejects.toThrow("timed out");
+            expect(holds).toBe(0);
+
+            f.host.create = create;
+            const next = await f.executor.open(dreamerRun);
+            try {
+                answer.resolve();
+                await flush();
+                expect(f.removed).toEqual(["child-2"]);
+                expect(f.requests).toEqual([]);
+                await f.executor.attempt(next, request());
+                expect(f.requests.map((draft) => draft.sessionID)).toEqual([next.id]);
+            } finally {
+                await close(f.executor, next, true);
+            }
+        } finally {
+            answer.resolve();
+            const handle = await opening.catch(() => undefined);
+            if (handle) await close(f.executor, handle, false);
+            f.db.close();
+        }
+    });
+
+    test("a stalled interrupt does not delay rejection at the run deadline", async () => {
+        let holds = 0;
+        const f = await setup(undefined, {
+            holdStore: () => {
+                holds++;
+                return () => {
+                    holds--;
+                };
+            },
+        });
+        const reloading = Promise.withResolvers<void>();
+        const reloaded = Promise.withResolvers<void>();
+        const create = f.host.create;
+        f.host.create = async (input) => {
+            reloading.resolve();
+            await reloaded.promise;
+            return create(input);
+        };
+        const waiting = Promise.withResolvers<void>();
+        const interrupt = Promise.withResolvers<{ interrupted: boolean }>();
+        const interruptCalls: string[] = [];
+        const wait = f.host.wait;
+        f.host.wait = async () => {
+            waiting.resolve();
+            await new Promise(() => {});
+        };
+        f.host.interrupt = ({ sessionID }) => {
+            interruptCalls.push(sessionID);
+            return interrupt.promise;
+        };
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+        const opening = f.executor.open(run);
+        await reloading.promise;
+        const setupMs = 300;
+        jest.advanceTimersByTime(setupMs);
+        reloaded.resolve();
+        const handle = await opening;
+        const result = f.executor.attempt(handle, request());
+        let failure: unknown;
+        void result.catch((error) => {
+            failure = error;
+        });
+        try {
+            await waiting.promise;
+            jest.advanceTimersByTime(run.timeoutMs - setupMs - 1);
+            await flush();
+            expect(failure).toBeUndefined();
+            jest.advanceTimersByTime(1);
+            await flush();
+            expect(interruptCalls).toEqual([handle.id]);
+            expect(failure).toBeInstanceOf(Error);
+            await expect(result).rejects.toThrow("timed out");
+            await close(f.executor, handle, false);
+            expect(holds).toBe(1);
+            let replacementId: string | undefined;
+            const replacing = f.executor.open({ ...run, timeoutMs: 4_000 });
+            void replacing.then(
+                (next) => {
+                    replacementId = next.id;
+                },
+                () => {},
+            );
+            jest.advanceTimersByTime(1999);
+            await flush();
+            expect(replacementId).toBeUndefined();
+            expect(holds).toBe(2);
+            expect(f.removed).toEqual([]);
+            jest.advanceTimersByTime(1);
+            await flush();
+            expect(replacementId).toBe("child-2");
+            const next = await replacing;
+            try {
+                expect(holds).toBe(1);
+                expect(f.removed).toEqual([handle.id]);
+                interrupt.resolve({ interrupted: true });
+                await flush();
+                f.host.wait = wait;
+                await f.executor.attempt(next, request());
+                expect(f.requests.map((draft) => draft.sessionID)).toEqual([handle.id, next.id]);
+                expect(f.removed).toEqual([handle.id]);
+            } finally {
+                await close(f.executor, next, true);
+            }
+            expect(holds).toBe(0);
+        } finally {
+            interrupt.resolve({ interrupted: true });
+            if (failure === undefined) jest.advanceTimersByTime(run.timeoutMs);
+            await result.catch(() => {});
+            await close(f.executor, handle, false);
+            f.db.close();
+        }
+    });
+
+    test("keeps a late permanent holder without dispatching its child and reuses it", async () => {
+        const { dir, cleanup } = createTestTempDir("v2-late-background-holder-");
+        const f = await setup(undefined, { hostVersion: "2.4.2" });
+        const creatingHolder = Promise.withResolvers<void>();
+        const holderAnswer = Promise.withResolvers<void>();
+        const holders = new Map<
+            string,
+            Awaited<ReturnType<NonNullable<HiddenChildHost["createHolder"]>>>
+        >();
+        const children: Parameters<HiddenChildHost["create"]>[0][] = [];
+        f.host.createHolder = async (input) => {
+            const prior = holders.get(input.id!);
+            if (prior) return prior;
+            const holder = { id: input.id!, location: input.location, metadata: input.metadata };
+            holders.set(holder.id, holder);
+            creatingHolder.resolve();
+            await holderAnswer.promise;
+            return holder;
+        };
+        f.host.create = async (input) => {
+            children.push(input);
+            return { id: input.id!, parentID: input.parentID, location: { directory: dir } };
+        };
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+        const identity = { ...run, directory: dir };
+        const opening = f.executor.open(identity);
+        void opening.catch(() => {});
+        try {
+            await creatingHolder.promise;
+            jest.advanceTimersByTime(run.timeoutMs);
+            await expect(opening).rejects.toThrow("timed out");
+            holderAnswer.resolve();
+            await flush();
+            expect(holders.size).toBe(1);
+            expect(children).toEqual([]);
+            const next = await f.executor.open(identity);
+            try {
+                expect(holders.size).toBe(1);
+                expect(children).toHaveLength(1);
+                expect(children[0]?.parentID).toBe(holders.keys().next().value);
+            } finally {
+                await close(f.executor, next, true);
+            }
+            expect(f.removed).toEqual([next.id]);
+        } finally {
+            holderAnswer.resolve();
+            f.db.close();
+            cleanup();
+        }
+    });
+
     for (const retryAfterMs of [undefined, 190_000_000]) {
         test(`retains structured quota delay when the host exposes it (${retryAfterMs ?? "unavailable"})`, async () => {
             const f = await setup();
@@ -675,6 +1717,8 @@ describe("OpenCode 2 hidden child completion", () => {
             const f = await setup();
             initializeDatabase(f.db);
             runMigrations(f.db);
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));
             const handle = await f.executor.open({
                 ...dreamerRun,
                 title: "magic-context-dream-classify-memories",
@@ -707,8 +1751,6 @@ describe("OpenCode 2 hidden child completion", () => {
             f.host.wait = async ({ sessionID }) => {
                 if (sessionID === "child-1") await new Promise(() => {});
             };
-            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
-            jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));
             const flushAttempt = () => new Promise<void>((resolve) => setImmediate(resolve));
             const startedAt = Date.now();
             try {

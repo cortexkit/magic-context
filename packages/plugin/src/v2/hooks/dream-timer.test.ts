@@ -1,10 +1,10 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import * as configLoader from "../../config";
 import { MagicContextConfigSchema } from "../../config/schema/magic-context";
 import { closeDatabase, openDatabase } from "../../features/magic-context/storage";
 import { resetCtxReduceRegisteredGloballyForTest } from "../../hooks/magic-context/ctx-reduce-availability";
-import { setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
+import { BOOT_QUIET_MS, setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
 import {
     _getDreamTimerStateForTests,
     _resetDreamTimerForTests,
@@ -12,13 +12,18 @@ import {
 } from "../../plugin/dream-timer";
 import { _resetHarnessForTesting } from "../../shared/harness";
 import * as logger from "../../shared/logger";
+import { MagicContextRpcServer } from "../../shared/rpc-server";
 import { Database } from "../../shared/sqlite";
 import { isolatedTestGitEnv } from "../../shared/test-git-env";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
+import * as hiddenCompletion from "../hidden-completion";
 import { setup } from "../server";
-import { V2StoreReader } from "../store-reader";
+import { V2StoreReader, V2StoreReaderPool } from "../store-reader";
+import * as commands from "./commands";
 import { registerContext } from "./context";
 import { findV2DreamParentSession } from "./dream-timer";
+import * as embeddings from "./embedding-lifecycle";
+import * as backfill from "./session-project-backfill";
 import * as storageGate from "./storage-gate";
 import type { V2Context } from "./types";
 
@@ -91,6 +96,399 @@ function mockConfig(dreamer: { disable: boolean }, gitIndexing = false) {
 }
 
 describe("OpenCode 2 dream schedule timer registration", () => {
+    test.each([
+        "hung",
+        "rejected",
+    ] as const)("a %s agent reload does not poison the next hidden run", async (failure) => {
+        mockConfig({ disable: false });
+        const directory = projectDirectory();
+        const host = fakeHost(directory);
+        const ready = Promise.withResolvers<hiddenCompletion.V2HiddenCompletionExecutor>();
+        const createExecutor = hiddenCompletion.createV2HiddenCompletionExecutor;
+        const capture = spyOn(
+            hiddenCompletion,
+            "createV2HiddenCompletionExecutor",
+        ).mockImplementation(async (...args) => {
+            const executor = await createExecutor(...args);
+            ready.resolve(executor);
+            return executor;
+        });
+        const entered = Promise.withResolvers<void>();
+        const reloadError = new Error("agent reload rejected");
+        const reload = spyOn(host.agent, "reload")
+            .mockImplementationOnce(() => {
+                entered.resolve();
+                return failure === "hung" ? new Promise(() => {}) : Promise.reject(reloadError);
+            })
+            .mockResolvedValue(undefined);
+        let children = 0;
+        host.session.create = (async () => ({
+            id: `reload-test-child-${++children}`,
+        })) as typeof host.session.create;
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const duties = await registerContext(host);
+        const executor = await ready.promise;
+        const identity = {
+            agent: "historian",
+            kind: "historian",
+            system: "test",
+            model: "mock/cheap",
+            timeoutMs: 100,
+            title: "reload test",
+            directory,
+        } as const;
+        const opening = executor.open(identity);
+        void opening.catch(() => {});
+        try {
+            await entered.promise;
+            if (failure === "hung") {
+                jest.advanceTimersByTime(identity.timeoutMs);
+                await expect(opening).rejects.toThrow("reloading the hidden agent");
+            } else {
+                await expect(opening).rejects.toBe(reloadError);
+            }
+            expect(children).toBe(0);
+            const next = await executor.open(identity);
+            expect(reload).toHaveBeenCalledTimes(2);
+            expect(next.id).toBe("reload-test-child-1");
+            await executor.close(next, {
+                promptSettled: false,
+                privacySensitive: true,
+                context: "test",
+                log() {},
+            });
+        } finally {
+            await duties?.dispose();
+            reload.mockRestore();
+            capture.mockRestore();
+            jest.useRealTimers();
+        }
+    });
+    test("normal disposal logs only the class of a failing step and still closes the pool", async () => {
+        mockConfig({ disable: false });
+        const lines = spyOn(logger, "log");
+        const create = hiddenCompletion.createV2HiddenCompletionExecutor;
+        const hidden = spyOn(
+            hiddenCompletion,
+            "createV2HiddenCompletionExecutor",
+        ).mockImplementation(async (...args) => {
+            const executor = await create(...args);
+            executor.dispose = async () => {
+                throw new TypeError("private host detail");
+            };
+            return executor;
+        });
+        const pool = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle");
+        try {
+            const duties = await registerContext(fakeHost(projectDirectory()));
+            await expect(duties?.dispose()).resolves.toBeUndefined();
+            expect(pool).toHaveBeenCalledTimes(1);
+            expect(
+                lines.mock.calls.filter(([line]) => String(line).includes("cleanup failed")),
+            ).toEqual([["[magic-context] v2 hidden cleanup failed (TypeError)"]]);
+        } finally {
+            pool.mockRestore();
+            hidden.mockRestore();
+            lines.mockRestore();
+        }
+    });
+
+    test("normal disposal leaves the scheduled backfill in place", async () => {
+        mockConfig({ disable: false });
+        jest.useFakeTimers();
+        setBootQuietPeriodForTests(Date.now());
+        const run = spyOn(backfill, "runV2SessionProjectBackfill").mockImplementation(
+            () => new Promise(() => {}),
+        );
+        try {
+            const duties = await registerContext(fakeHost(projectDirectory()));
+            await duties?.dispose();
+            expect(run).not.toHaveBeenCalled();
+            jest.advanceTimersByTime(BOOT_QUIET_MS);
+            expect(run).toHaveBeenCalledTimes(1);
+        } finally {
+            run.mockRestore();
+            setBootQuietPeriodForTests(null);
+            jest.useRealTimers();
+        }
+    });
+
+    test("failed setup waits for usage to join before stopping RPC, releasing embeddings and rejecting", async () => {
+        mockConfig({ disable: false });
+        const host = fakeHost(projectDirectory());
+        const usageAborted = Promise.withResolvers<void>();
+        const finishUsage = Promise.withResolvers<void>();
+        let workers = 0;
+        host.event.subscribe = async function* ({ signal }) {
+            const usage = ++workers === 2;
+            const ended = Promise.withResolvers<void>();
+            signal.addEventListener("abort", () => ended.resolve(), { once: true });
+            await ended.promise;
+            if (usage) {
+                usageAborted.resolve();
+                await finishUsage.promise;
+            }
+        };
+        const stop = spyOn(MagicContextRpcServer.prototype, "stop");
+        const createScope = embeddings.createV2EmbeddingScope;
+        let releaseCount = 0;
+        const scope = spyOn(embeddings, "createV2EmbeddingScope").mockImplementation((...args) => {
+            const owned = createScope(...args);
+            const dispose = owned.dispose;
+            owned.dispose = () => {
+                releaseCount++;
+                return dispose();
+            };
+            return owned;
+        });
+        const failure = new Error("command registration rejected");
+        const register = spyOn(commands, "registerV2Commands").mockRejectedValue(failure);
+        const opening = registerContext(host);
+        let rejected = false;
+        void opening.catch(() => {
+            rejected = true;
+        });
+        try {
+            await usageAborted.promise;
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(rejected).toBe(false);
+            expect(stop).not.toHaveBeenCalled();
+            expect(releaseCount).toBe(0);
+            finishUsage.resolve();
+            await expect(opening).rejects.toBe(failure);
+            expect(stop).toHaveBeenCalledTimes(1);
+            expect(releaseCount).toBe(1);
+        } finally {
+            finishUsage.resolve();
+            await opening.catch(() => {});
+            register.mockRestore();
+            scope.mockRestore();
+            stop.mockRestore();
+        }
+    });
+
+    test("failed setup waits at most two seconds for a running backfill", async () => {
+        mockConfig({ disable: false });
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        setBootQuietPeriodForTests(0);
+        const ready = Promise.withResolvers<void>();
+        const registration = Promise.withResolvers<boolean>();
+        const register = spyOn(commands, "registerV2Commands").mockImplementation(() => {
+            ready.resolve();
+            return registration.promise;
+        });
+        const run = spyOn(backfill, "runV2SessionProjectBackfill").mockImplementation(
+            () => new Promise(() => {}),
+        );
+        const pool = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle");
+        const lines = spyOn(logger, "log");
+        const opening = registerContext(fakeHost(projectDirectory()));
+        let failure: unknown;
+        void opening.catch((error) => {
+            failure = error;
+        });
+        try {
+            await ready.promise;
+            jest.advanceTimersByTime(1);
+            expect(run).toHaveBeenCalledTimes(1);
+            const original = new Error("command registration rejected");
+            registration.reject(original);
+            const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+            await flush();
+            jest.advanceTimersByTime(1_999);
+            await flush();
+            expect(failure).toBeUndefined();
+            expect(pool).not.toHaveBeenCalled();
+            jest.advanceTimersByTime(1);
+            await flush();
+            expect(failure).toBe(original);
+            expect(pool).toHaveBeenCalledTimes(1);
+            expect(
+                lines.mock.calls.filter(([line]) =>
+                    String(line).includes("backfill still running"),
+                ),
+            ).toEqual([["[magic-context] v2 backfill still running after setup cleanup"]]);
+        } finally {
+            lines.mockRestore();
+            pool.mockRestore();
+            run.mockRestore();
+            register.mockRestore();
+            setBootQuietPeriodForTests(null);
+            jest.useRealTimers();
+        }
+    });
+
+    test("normal disposal interrupts hidden runs before joining subscription workers", async () => {
+        mockConfig({ disable: false });
+        const host = fakeHost(projectDirectory());
+        const effects: string[] = [];
+        let subscribed = 0;
+        host.event.subscribe = async function* ({ signal }) {
+            const name = subscribed++ === 0 ? "dream" : "usage";
+            const done = Promise.withResolvers<void>();
+            signal.addEventListener(
+                "abort",
+                () => {
+                    effects.push(`${name} abort`);
+                    done.resolve();
+                },
+                { once: true },
+            );
+            await done.promise;
+            effects.push(`${name} join`);
+        };
+        const create = hiddenCompletion.createV2HiddenCompletionExecutor;
+        const hidden = spyOn(
+            hiddenCompletion,
+            "createV2HiddenCompletionExecutor",
+        ).mockImplementation(async (...args) => {
+            const executor = await create(...args);
+            const dispose = executor.dispose;
+            executor.dispose = async () => {
+                effects.push("hidden interrupt and drain");
+                await dispose();
+            };
+            return executor;
+        });
+        const clear = globalThis.clearInterval;
+        const timer = spyOn(globalThis, "clearInterval").mockImplementation((id) => {
+            effects.push("interval clear");
+            clear(id);
+        });
+        const close = V2StoreReaderPool.prototype.closeWhenIdle;
+        const pool = spyOn(V2StoreReaderPool.prototype, "closeWhenIdle").mockImplementation(
+            function (this: V2StoreReaderPool, ms) {
+                effects.push("pool close");
+                return close.call(this, ms);
+            },
+        );
+        try {
+            const duties = await registerContext(host);
+            await duties?.dispose();
+            expect(effects).toEqual([
+                "interval clear",
+                "usage abort",
+                "hidden interrupt and drain",
+                "usage join",
+                "dream abort",
+                "dream join",
+                "interval clear",
+                "pool close",
+            ]);
+        } finally {
+            pool.mockRestore();
+            timer.mockRestore();
+            hidden.mockRestore();
+        }
+    });
+
+    for (const early of [false, true]) {
+        test(
+            early
+                ? "early hook rejection disposes only resources setup reached"
+                : "command registration rejection releases startup timers and subscription workers",
+            async () => {
+                mockConfig({ disable: false });
+                setBootQuietPeriodForTests(Date.now());
+                disposers.push(async () => setBootQuietPeriodForTests(null));
+                const host = fakeHost(projectDirectory());
+                const subscriptions = new Set<AbortSignal>();
+                const endStreams = Promise.withResolvers<void>();
+                host.event.subscribe = async function* ({ signal }) {
+                    const ended = Promise.withResolvers<void>();
+                    const abort = () => ended.resolve();
+                    subscriptions.add(signal);
+                    signal.addEventListener("abort", abort, { once: true });
+                    try {
+                        await Promise.race([ended.promise, endStreams.promise]);
+                    } finally {
+                        signal.removeEventListener("abort", abort);
+                        subscriptions.delete(signal);
+                    }
+                };
+                const intervals = new Set<ReturnType<typeof setInterval>>();
+                const start = globalThis.setInterval;
+                const clear = globalThis.clearInterval;
+                const startSpy = spyOn(globalThis, "setInterval").mockImplementation((...args) => {
+                    const id = start(...args);
+                    intervals.add(id);
+                    return id;
+                });
+                const clearSpy = spyOn(globalThis, "clearInterval").mockImplementation((id) => {
+                    if (id !== undefined) intervals.delete(id as ReturnType<typeof setInterval>);
+                    clear(id);
+                });
+                const bootQuietTimers = new Set<ReturnType<typeof setTimeout>>();
+                const schedule = globalThis.setTimeout;
+                const cancel = globalThis.clearTimeout;
+                const scheduleSpy = spyOn(globalThis, "setTimeout").mockImplementation(
+                    (...args) => {
+                        const id = schedule(...args);
+                        if ((args[1] ?? 0) >= BOOT_QUIET_MS / 2 && (args[1] ?? 0) <= BOOT_QUIET_MS)
+                            bootQuietTimers.add(id);
+                        return id;
+                    },
+                );
+                const cancelSpy = spyOn(globalThis, "clearTimeout").mockImplementation((id) => {
+                    if (id !== undefined)
+                        bootQuietTimers.delete(id as ReturnType<typeof setTimeout>);
+                    cancel(id);
+                });
+                const handles = () => ({
+                    intervals: intervals.size,
+                    bootQuietTimers: bootQuietTimers.size,
+                    subscriptions: subscriptions.size,
+                    scheduledProjects: _getDreamTimerStateForTests().directories.length,
+                });
+                const before = handles();
+                let atFailure: ReturnType<typeof handles> | undefined;
+                const failure = new Error("injected command registration failure");
+                if (early) {
+                    host.session.hook = async (stage) => {
+                        if (stage !== "http.response") return;
+                        atFailure = handles();
+                        throw failure;
+                    };
+                }
+                const register = spyOn(commands, "registerV2Commands").mockImplementation(
+                    async () => {
+                        atFailure = handles();
+                        throw failure;
+                    },
+                );
+                try {
+                    await expect(registerContext(host)).rejects.toBe(failure);
+                    expect(atFailure).toEqual(
+                        early
+                            ? {
+                                  intervals: 1,
+                                  bootQuietTimers: 0,
+                                  subscriptions: 0,
+                                  scheduledProjects: 0,
+                              }
+                            : {
+                                  intervals: 2,
+                                  bootQuietTimers: 2,
+                                  subscriptions: 2,
+                                  scheduledProjects: 1,
+                              },
+                    );
+                    if (early) expect(register).not.toHaveBeenCalled();
+                    expect(handles()).toEqual(before);
+                } finally {
+                    endStreams.resolve();
+                    for (const id of intervals) clear(id);
+                    for (const id of bootQuietTimers) cancel(id);
+                    cancelSpy.mockRestore();
+                    scheduleSpy.mockRestore();
+                    register.mockRestore();
+                    clearSpy.mockRestore();
+                    startSpy.mockRestore();
+                }
+            },
+        );
+    }
+
     test("setup registers the project with the schedule timer and its cleanup unregisters it", async () => {
         mockConfig({ disable: false });
         const directory = projectDirectory();

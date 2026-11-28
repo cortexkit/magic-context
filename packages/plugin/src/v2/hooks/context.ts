@@ -235,6 +235,8 @@ import { createHiddenChildSweeper, HIDDEN_CHILD_SWEEP_INTERVAL_MS } from "../hid
 import {
     createLateHiddenExecutor,
     createV2HiddenCompletionExecutor,
+    DEFAULT_DISPOSE_DRAIN_MS,
+    settleWithin,
     type V2HiddenCompletionExecutor,
 } from "../hidden-completion";
 import { HiddenModelActivity } from "../hidden-model-activity";
@@ -357,10 +359,18 @@ function servableCarrier(stored: string, head: string | undefined): boolean {
 export function bindKeptInstructionCoordinates(
     messages: readonly V2Message[],
     incoming: V2Message | undefined,
-    reader: Pick<V2StoreReader, "instructionRowsThrough" | "latestSequence" | "sequenceForId">,
+    reader: Pick<V2StoreReader, "instructionRowsThrough" | "latestSequence" | "sequencesForIds">,
     sessionID: string,
 ): ReturnType<V2StoreReader["instructionRowsThrough"]> {
     const rows = reader.instructionRowsThrough(sessionID, reader.latestSequence(sessionID));
+    const visible = (message: V2Message) => message !== incoming && !effortPart(message);
+    const ids = new Set<string>();
+    for (const message of messages) {
+        if (!visible(message)) continue;
+        const id = nativeRowID(message);
+        if (id) ids.add(id);
+    }
+    const sequences = reader.sequencesForIds(sessionID, [...ids]);
     let previous: number | undefined;
     let pending: V2Message[] = [];
     const matches = (message: V2Message | undefined, row: (typeof rows)[number] | undefined) =>
@@ -368,6 +378,11 @@ export function bindKeptInstructionCoordinates(
         message.content.length === 1 &&
         message.content[0]?.type === "text" &&
         message.content[0].text === row?.data.text;
+    const bindRow = (message: V2Message, row: (typeof rows)[number]) => {
+        bindNativeRowID(message, row.id, row.seq);
+        // The same message object can appear again later in the walk, now with an id.
+        sequences.set(row.id, row.seq);
+    };
     const bind = (next?: number) => {
         if (!pending.length) return;
         const candidates = rows.filter(
@@ -390,7 +405,7 @@ export function bindKeptInstructionCoordinates(
         ) {
             selected.forEach((row, index) => {
                 const message = pending[index];
-                if (message) bindNativeRowID(message, row.id, row.seq);
+                if (message) bindRow(message, row);
             });
         } else {
             // A hole (rows a native fold retired) breaks that window. Then bind
@@ -412,16 +427,15 @@ export function bindKeptInstructionCoordinates(
             if (earliest.every((position) => position < candidates.length))
                 pending.forEach((message, index) => {
                     const row = candidates[earliest[index]];
-                    if (row && earliest[index] === latest[index])
-                        bindNativeRowID(message, row.id, row.seq);
+                    if (row && earliest[index] === latest[index]) bindRow(message, row);
                 });
         }
         pending = [];
     };
     for (const message of messages) {
-        if (message === incoming || effortPart(message)) continue;
+        if (!visible(message)) continue;
         const id = nativeRowID(message);
-        const seq = id ? reader.sequenceForId(sessionID, id) : undefined;
+        const seq = id ? sequences.get(id) : undefined;
         if (seq !== undefined) {
             bind(seq);
             previous = seq;
@@ -1127,9 +1141,37 @@ function coveredInstructionRows(
         .map((message) => markCoveredInstructionRow(message));
 }
 
+// Shutdown order matters: interrupt hidden runs before joining the event workers,
+// and keep the reader pool available until those workers have finished.
+const contextDisposalOrder = [
+    "sweep",
+    "backfill",
+    "idle",
+    "abortUsage",
+    "hidden",
+    "joinUsage",
+    "rpc",
+    "tools",
+    "deletedSessions",
+    "dream",
+    "maintenance",
+    "embeddings",
+    "rawProviders",
+    "restoredRows",
+    "readerPool",
+    "synthetic",
+] as const;
+
+type ContextCleanup = Partial<
+    Record<(typeof contextDisposalOrder)[number], (failedSetup: boolean) => void | Promise<void>>
+>;
+
 export async function registerContext(context: V2Context) {
     const directory = context.location.directory;
     const config = loadPluginConfigDetailed(directory).config;
+    for (const warning of new Set(config.configWarnings)) {
+        log(`[magic-context] config warning: ${warning}`);
+    }
     log(`[magic-context] OpenCode 2 keep_subagents=${config.keep_subagents === true}`);
     setHomeProjectPermission(config.allow_home_project);
     if (!config.enabled) return;
@@ -1164,7 +1206,6 @@ export async function registerContext(context: V2Context) {
         });
         return;
     }
-    const liveConfigReader = pluginConfigReader(directory, config);
     const compactionOff = !isCompactionEnabled(config);
     const conflicts = detectConflicts(directory, {
         compactionEnabled: !compactionOff,
@@ -1176,9 +1217,40 @@ export async function registerContext(context: V2Context) {
         );
         return;
     }
+    const cleanup: ContextCleanup = {};
+    const dispose = async (failedSetup = false) => {
+        for (const resource of contextDisposalOrder) {
+            try {
+                const drain = cleanup[resource]?.(failedSetup);
+                if (drain) await drain;
+            } catch (error) {
+                const kind = error instanceof Error ? error.constructor.name : typeof error;
+                log(`[magic-context] v2 ${resource} cleanup failed (${kind})`);
+            }
+        }
+    };
+    try {
+        await setupContext(context, config, nativeRemove, compactionOff, cleanup);
+    } catch (error) {
+        await dispose(true);
+        throw error;
+    }
+    return { dispose: () => dispose() };
+}
+
+async function setupContext(
+    context: V2Context,
+    config: ReturnType<typeof loadPluginConfigDetailed>["config"],
+    nativeRemove: NonNullable<ReturnType<typeof nativeSessionRemove>>,
+    compactionOff: boolean,
+    cleanup: ContextCleanup,
+) {
+    const directory = context.location.directory;
+    const liveConfigReader = pluginConfigReader(directory, config);
     const embeddings = createV2EmbeddingScope(
         resolveProjectIdentityForSession(directory, config.allow_home_project),
     );
+    cleanup.embeddings = () => embeddings.dispose();
     const folds = new FoldOwner(context.storage);
     // The host store owns history; this bounded cache only accelerates replay.
     // Idle folding waits out the served response's frozen cache lifetime, and
@@ -1278,6 +1350,10 @@ export async function registerContext(context: V2Context) {
         isLive: isLiveHiddenChild,
     });
     let hiddenChildSweepTimer: ReturnType<typeof setInterval> | undefined;
+    cleanup.sweep = () => {
+        if (hiddenChildSweepTimer) clearInterval(hiddenChildSweepTimer);
+        return hiddenChildSweep.dispose();
+    };
     const sweepChildren = (database: NonNullable<typeof db>) => {
         hiddenChildSweep.start(database);
     };
@@ -1381,6 +1457,7 @@ export async function registerContext(context: V2Context) {
                   },
               )
             : undefined;
+    if (tools) cleanup.tools = () => tools.dispose();
     const generateReplay = new V2GenerateReplay();
     await context.session.hook("http.response", async (draft) => {
         if (!db || draft.kind !== "primary" || draft.response.ok) return;
@@ -1406,6 +1483,15 @@ export async function registerContext(context: V2Context) {
     });
     let hiddenAgentsReady: Promise<void> | undefined;
     const readerPool = new V2StoreReaderPool();
+    cleanup.readerPool = async () => {
+        // A cancelled run still holds the pool until its caller closes it. Wait
+        // briefly, then let the last holder close it without delaying reload.
+        if (!(await readerPool.closeWhenIdle(STORE_POOL_DISPOSE_WAIT_MS)))
+            log(
+                `[magic-context] v2 store reader pool still held by ${readerPool.holdCount()} hidden run(s) at dispose; it closes when they finish`,
+            );
+    };
+    cleanup.synthetic = () => clearSyntheticCandidates(context);
     const messageTimesCache = new V2MessageTimesCache();
     const openStoreReader = () =>
         readerPool.open(gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest"));
@@ -1493,6 +1579,9 @@ export async function registerContext(context: V2Context) {
                 hostVersion: context.app?.version,
                 keepSubagents: config.keep_subagents === true,
                 ensureAgent: () => (hiddenAgentsReady ??= context.agent.reload()),
+                forgetAgent: (pending) => {
+                    if (hiddenAgentsReady === pending) hiddenAgentsReady = undefined;
+                },
                 modelCatalog: () => Promise.resolve(context.model.list()),
                 historianTemperature: () => config.historian?.temperature,
                 openReader: openStoreReader,
@@ -1542,9 +1631,13 @@ export async function registerContext(context: V2Context) {
         db && isDatabasePersisted(db) && launchProjectIdentity
             ? await createHiddenExecutor(db)
             : undefined;
+    // The host still has this instance's hooks when it calls dispose. Interrupt
+    // the children before joining workers so no old run reaches the replacement.
+    cleanup.hidden = () => hiddenCompletionExecutor?.dispose();
     let dreamTrigger = hiddenCompletionExecutor
         ? startDreamer(hiddenCompletionExecutor)
         : undefined;
+    cleanup.dream = () => dreamTrigger?.dispose();
     // RPC handlers and commands are registered once at setup; after a refused
     // start they hold this stand-in, which reaches the executor recoverHiddenWork
     // wires later.
@@ -1552,6 +1645,7 @@ export async function registerContext(context: V2Context) {
     // Maintenance owns one process-wide timer, regardless of dreamer.disable.
     // The shared timer samples the git indexing switch separately from dream tasks.
     let maintenanceTimer: ReturnType<typeof registerV2DreamScheduleTimer> | undefined;
+    cleanup.maintenance = () => maintenanceTimer?.dispose();
     const startMaintenance = () => {
         if (!launchProjectIdentity || maintenanceTimer) return;
         maintenanceTimer = registerV2DreamScheduleTimer({
@@ -1662,6 +1756,11 @@ export async function registerContext(context: V2Context) {
     const commitSeenLastPass = new Map<string, boolean>();
     const restoredRows = new RestoredRowCache();
     const rawProviders = new Map<string, () => void>();
+    cleanup.restoredRows = () => restoredRows.clear();
+    cleanup.rawProviders = () => {
+        for (const release of rawProviders.values()) release();
+        rawProviders.clear();
+    };
     let passDuties: ReturnType<typeof createChatMessageHook> | undefined;
     let toolDuties: ReturnType<typeof createToolExecuteAfterHook> | undefined;
     const droppedInputGuard = createDroppedInputGuard();
@@ -1710,8 +1809,13 @@ export async function registerContext(context: V2Context) {
     };
     if (db && isDatabasePersisted(db)) {
         const backfillDb = db;
-        scheduleAfterBootQuiet(() => {
-            runV2SessionProjectBackfill(backfillDb, openStoreReader, config.allow_home_project)
+        let running: Promise<void> | undefined;
+        const timer = scheduleAfterBootQuiet(() => {
+            running = runV2SessionProjectBackfill(
+                backfillDb,
+                openStoreReader,
+                config.allow_home_project,
+            )
                 .then(() =>
                     backfillSessionActivity(backfillDb, "opencode", (sessionId) => {
                         const reader = openStoreReader();
@@ -1726,6 +1830,14 @@ export async function registerContext(context: V2Context) {
                     log("[session-project-backfill] OpenCode 2 backfill failed:", error),
                 );
         });
+        cleanup.backfill = (failedSetup) => {
+            if (!failedSetup) return;
+            clearTimeout(timer);
+            if (!running) return;
+            return settleWithin(running, DEFAULT_DISPOSE_DRAIN_MS).then((joined) => {
+                if (!joined) log("[magic-context] v2 backfill still running after setup cleanup");
+            });
+        };
     }
     const readAllForConversion = (sessionID: string) =>
         readAllV2RawMessagesForConversion(openStoreReader, sessionID);
@@ -1735,6 +1847,7 @@ export async function registerContext(context: V2Context) {
     const systemPromptRefreshSessions = new Set<string>();
     const tagger = createTagger();
     const deletedSessions = new DeletedSessionTombstones();
+    cleanup.deletedSessions = () => deletedSessions.clear();
     // Sessions whose fork inheritance has been settled in this process (seeded,
     // declined, or not a fork), so the store is asked once per session.
     const forkSeedSettled = new Set<string>();
@@ -1985,6 +2098,12 @@ export async function registerContext(context: V2Context) {
     const hostFoldIdle = hostFolds
         ? new HostFoldIdle((sessionID, eligible) => hostFolds.idle(sessionID, eligible))
         : undefined;
+    cleanup.idle = () => {
+        messageTimesCache.clear();
+        recoveredInstructions.clear();
+        loggedUncoveredCheckpoints.clear();
+        hostFoldIdle?.dispose();
+    };
     /**
      * Arm thinking-binding recovery when a host failure event carries the
      * binding 400, so the next pass strips the rejected thinking instead of
@@ -2034,6 +2153,7 @@ export async function registerContext(context: V2Context) {
         }
     };
     const usageController = new AbortController();
+    cleanup.abortUsage = () => usageController.abort();
     const usageDone = (async () => {
         let retry = 0;
         while (!usageController.signal.aborted) {
@@ -2283,6 +2403,7 @@ export async function registerContext(context: V2Context) {
             }
         }
     })();
+    cleanup.joinUsage = () => usageDone;
     /** The render options a fold of this compaction request's session uses. */
     const m0RenderOptions = (draft: SessionContext, store: Database, state: SessionMeta) => {
         const modelKey = `${draft.model.providerID}/${draft.model.id}`;
@@ -4121,6 +4242,10 @@ export async function registerContext(context: V2Context) {
     const storageDir = getMagicContextStorageDir();
     const rpcServer = new MagicContextRpcServer(storageDir, directory);
     let rpcStopped = false;
+    cleanup.rpc = () => {
+        rpcStopped = true;
+        rpcServer.stop();
+    };
     registerRpcHandlers(rpcServer, {
         directory,
         config,
@@ -4282,45 +4407,6 @@ export async function registerContext(context: V2Context) {
                 .catch((error) => log("[magic-context] v2 RPC server failed to start", error));
         }, 0),
     );
-    return {
-        async dispose() {
-            if (hiddenChildSweepTimer) clearInterval(hiddenChildSweepTimer);
-            await hiddenChildSweep.dispose();
-            messageTimesCache.clear();
-            recoveredInstructions.clear();
-            loggedUncoveredCheckpoints.clear();
-            hostFoldIdle?.dispose();
-            usageController.abort();
-            // OpenCode 2 runs this disposer before it removes this instance's hooks
-            // (scope finalizers run in reverse registration order, and the disposer
-            // is added after setup has registered them), and loads the replacing
-            // instance only afterwards. Cancelling hidden runs first interrupts their
-            // children while this instance still shapes their turns, so no step of
-            // them reaches the new instance, which has no record of their prompts.
-            // The disposer cannot wait for those runs to finish instead: the host
-            // holds every new session drain until the reload completes.
-            await hiddenCompletionExecutor?.dispose();
-            await usageDone;
-            rpcStopped = true;
-            rpcServer.stop();
-            tools?.dispose();
-            deletedSessions.clear();
-            await dreamTrigger?.dispose();
-            await maintenanceTimer?.dispose();
-            await embeddings.dispose();
-            for (const release of rawProviders.values()) release();
-            rawProviders.clear();
-            restoredRows.clear();
-            // A cancelled run still holds the pool until its caller closes it. Wait
-            // briefly so that usually completes here; otherwise the pool closes when
-            // the last hold is released, and the reload is not kept waiting for it.
-            if (!(await readerPool.closeWhenIdle(STORE_POOL_DISPOSE_WAIT_MS)))
-                log(
-                    `[magic-context] v2 store reader pool still held by ${readerPool.holdCount()} hidden run(s) at dispose; it closes when they finish`,
-                );
-            clearSyntheticCandidates(context);
-        },
-    };
 }
 
 import {
