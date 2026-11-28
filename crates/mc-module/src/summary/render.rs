@@ -15,12 +15,18 @@
 //! the day headings over runs of titles are this renderer's own. Same
 //! summaries and budget always give the same bytes.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::line::{
     self, Costs, CountedCosts, Heading, Options, Piece, PieceCounts, Summary, NOT_SHOWN, TITLE,
 };
 use crate::context_db::StoredCompartment;
+
+#[path = "stretch/counts.rs"]
+mod undated;
+pub(crate) use undated::UndatedHistoryCounts;
+pub(super) use undated::UndatedSummary;
 
 /// Default history budget when a caller doesn't supply one.
 pub const DEFAULT_HISTORY_BUDGET_TOKENS: u32 = 60_000;
@@ -48,11 +54,20 @@ pub struct DecayRenderCompartment {
 impl DecayRenderCompartment {
     /// Empty payload rows advance coverage but are not summaries or decay inputs.
     pub fn is_no_content(&self) -> bool {
-        self.title.is_empty()
-            && self.content.is_empty()
-            && [&self.p1, &self.p2, &self.p3, &self.p4]
-                .iter()
-                .all(|p| p.as_deref().unwrap_or("").is_empty())
+        self.body().is_no_content(&self.title)
+    }
+
+    fn body(&self) -> SummaryBody<'_> {
+        SummaryBody {
+            content: &self.content,
+            tiers: [
+                self.p1.as_deref(),
+                self.p2.as_deref(),
+                self.p3.as_deref(),
+                self.p4.as_deref(),
+            ],
+            legacy: self.legacy == Some(1),
+        }
     }
 }
 
@@ -142,11 +157,13 @@ pub(super) fn compartment_heading(c: &DecayRenderCompartment) -> String {
     } else {
         format!(" · {date_range}")
     };
+    format_heading(c.start_message, c.end_message, &c.title, &date_segment)
+}
+
+fn format_heading(start: i64, end: i64, title: &str, date_segment: &str) -> String {
     format!(
-        "## {}-{}{date_segment} · {}",
-        c.start_message,
-        c.end_message,
-        sanitize_compartment_title(&c.title)
+        "## {start}-{end}{date_segment} · {}",
+        sanitize_compartment_title(title)
     )
 }
 
@@ -161,37 +178,96 @@ fn guard_compartment_body(body: &str) -> String {
     }
 }
 
-/// A row is v2-tiered ONLY when `p1` is a non-empty string. Rows with empty/null `p1`
-/// (legacy rows, or the malformed pseudo-v2 state left by an interrupted upgrade —
-/// `legacy=0` but tiers never populated) render via flat `content`, never as an empty
-/// tier body. A VALID v2 row can still have an empty `p4` (a legitimate title-only
-/// heading); that is handled by the tier-body path, since such a row has a non-empty `p1`.
-fn is_tiered_row(c: &DecayRenderCompartment) -> bool {
-    c.p1.as_deref().is_some_and(|p| !p.is_empty())
+/// Borrow the stored or renderer-owned text under the same body rules.
+#[derive(Clone, Copy)]
+pub(super) struct SummaryBody<'a> {
+    content: &'a str,
+    tiers: [Option<&'a str>; 4],
+    legacy: bool,
 }
 
-/// The v2 paraphrase tier body, with denser-tier and content fallbacks: the requested
-/// tier if present, else the densest populated denser tier, else flat content.
-fn tier_body(c: &DecayRenderCompartment, tier: u8) -> String {
-    let tiers = [
-        c.p1.as_deref(),
-        c.p2.as_deref(),
-        c.p3.as_deref(),
-        c.p4.as_deref(),
-    ];
-    let idx = (tier as usize).saturating_sub(1);
-    if let Some(requested) = tiers.get(idx).copied().flatten() {
-        return requested.trim().to_string();
-    }
-    // walk denser (lower-index) tiers for a non-empty body
-    for i in (0..idx).rev() {
-        if let Some(t) = tiers[i] {
-            if !t.is_empty() {
-                return t.trim().to_string();
-            }
+impl<'a> From<&'a StoredCompartment> for SummaryBody<'a> {
+    fn from(row: &'a StoredCompartment) -> Self {
+        Self {
+            content: &row.content,
+            tiers: [
+                row.p1.as_deref(),
+                row.p2.as_deref(),
+                row.p3.as_deref(),
+                row.p4.as_deref(),
+            ],
+            legacy: row.legacy == 1,
         }
     }
-    c.content.trim().to_string()
+}
+
+impl<'a> SummaryBody<'a> {
+    pub(super) fn is_no_content(self, title: &str) -> bool {
+        title.is_empty()
+            && self.content.is_empty()
+            && self.tiers.iter().all(|p| p.unwrap_or("").is_empty())
+    }
+
+    // A row is tiered only when P1, its full form, is nonempty. An explicit
+    // empty P4 (the one-line form) prints a title, not a fallback body.
+    fn uses_flat_content(self) -> bool {
+        self.legacy || self.tiers[0].is_none_or(str::is_empty)
+    }
+
+    /// Requested tier if present, else the closest nonempty denser tier, else flat content.
+    fn tier_body(self, tier: u8) -> &'a str {
+        let tiers = self.tiers;
+        let idx = (tier as usize).saturating_sub(1);
+        if let Some(requested) = tiers.get(idx).copied().flatten() {
+            return requested.trim();
+        }
+        // walk denser (lower-index) tiers for a non-empty body
+        for i in (0..idx).rev() {
+            if let Some(t) = tiers[i] {
+                if !t.is_empty() {
+                    return t.trim();
+                }
+            }
+        }
+        self.content.trim()
+    }
+
+    pub(super) fn at(self, tier: u8) -> Cow<'a, str> {
+        if !self.uses_flat_content() {
+            Cow::Borrowed(self.tier_body(tier))
+        } else if tier >= 4 || self.content.trim().is_empty() {
+            Cow::Borrowed("")
+        } else {
+            Cow::Owned(legacy_body_for_tier(self.content.trim(), tier))
+        }
+    }
+
+    fn rendered_tier(self, form: u8) -> u8 {
+        if self.legacy && form < TITLE {
+            form.max(legacy_tier_in(self.content))
+        } else {
+            form
+        }
+    }
+
+    pub(super) fn visibility(self, title: &str, form: u8) -> Visibility {
+        if form >= NOT_SHOWN || self.is_no_content(title) {
+            return Visibility::Hidden;
+        }
+        let tier = self.rendered_tier(form);
+        let body = if tier == TITLE {
+            false
+        } else if self.uses_flat_content() {
+            tier < 4 && !self.content.trim().is_empty()
+        } else {
+            !self.tier_body(tier).is_empty()
+        };
+        if body {
+            Visibility::Body
+        } else {
+            Visibility::Heading
+        }
+    }
 }
 
 /// Truncate to at most `max` UTF-16 code units, exactly matching JavaScript's
@@ -220,8 +296,13 @@ fn legacy_body_for_tier(content: &str, tier: u8) -> String {
 }
 
 /// Legacy compartments start at P3 if the body has a `U:` line, else P4.
+#[cfg(test)]
 pub(super) fn legacy_tier(c: &DecayRenderCompartment) -> u8 {
-    if c.content.lines().any(|l| l.starts_with("U:")) {
+    legacy_tier_in(&c.content)
+}
+
+fn legacy_tier_in(content: &str) -> u8 {
+    if content.lines().any(|l| l.starts_with("U:")) {
         3
     } else {
         4
@@ -242,24 +323,15 @@ pub(super) fn render_one_compartment(c: &DecayRenderCompartment, tier: u8) -> St
     if c.is_no_content() || tier >= NOT_SHOWN {
         return String::new();
     }
-    let heading = compartment_heading(c);
+    render_with_body(compartment_heading(c), c.body(), tier)
+}
+
+fn render_with_body(heading: String, body: SummaryBody<'_>, tier: u8) -> String {
     if tier == TITLE {
         return heading;
     }
 
-    // Legacy rows AND malformed pseudo-v2 rows (legacy=0 but no usable p1) render via
-    // flat `content`, never as an empty title-only heading — otherwise a
-    // `legacy=0, p1=''` row would silently drop the compartment body from m0/m1.
-    if c.legacy == Some(1) || !is_tiered_row(c) {
-        let flat = c.content.trim();
-        if tier >= 4 || flat.is_empty() {
-            return heading;
-        }
-        let body = guard_compartment_body(&escape_xml_content(&legacy_body_for_tier(flat, tier)));
-        return format!("{heading}\n{body}");
-    }
-
-    let body = tier_body(c, tier);
+    let body = body.at(tier);
     if body.is_empty() {
         return heading;
     }
@@ -269,17 +341,20 @@ pub(super) fn render_one_compartment(c: &DecayRenderCompartment, tier: u8) -> St
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Visibility {
+    Hidden,
+    Heading,
+    Body,
+}
+
 /// The tier a summary renders at for the form the line chose. Rows written
 /// before summaries had stored forms (legacy rows) never render longer than
 /// they always have: the 420-character cut when the row has a user line, the
 /// heading alone otherwise. Their title and leaving them out work as for any
 /// other row.
 pub(super) fn rendered_tier(c: &DecayRenderCompartment, form: u8) -> u8 {
-    if c.legacy == Some(1) && form < TITLE {
-        form.max(legacy_tier(c))
-    } else {
-        form
-    }
+    c.body().rendered_tier(form)
 }
 
 /// The day a summary's first message was written, which titles are grouped by.
@@ -304,11 +379,11 @@ pub(super) fn group_header(rows: &[&DecayRenderCompartment], heading: Heading) -
 /// One title under a day heading, with the message it starts at. Its stretch
 /// ends before the next line's start, or at the heading's end.
 pub(super) fn group_line(c: &DecayRenderCompartment) -> String {
-    format!(
-        "- {}: {}",
-        c.start_message,
-        sanitize_compartment_title(&c.title)
-    )
+    format_group_line(c.start_message, &c.title)
+}
+
+fn format_group_line(start: i64, title: &str) -> String {
+    format!("- {start}: {}", sanitize_compartment_title(title))
 }
 
 /// How a summary's pieces looked when they were counted: their heading
@@ -321,16 +396,18 @@ struct CountedAs {
     created_at: i64,
     start_date: Option<String>,
     end_date: Option<String>,
+    undated_text: Option<u64>,
 }
 
-impl From<&StoredCompartment> for CountedAs {
-    fn from(summary: &StoredCompartment) -> Self {
+impl CountedAs {
+    fn dated(summary: &StoredCompartment) -> Self {
         Self {
             start_message: summary.start_message,
             end_message: summary.end_message,
             created_at: summary.created_at,
             start_date: summary.start_date.clone(),
             end_date: summary.end_date.clone(),
+            undated_text: None,
         }
     }
 }
@@ -374,7 +451,7 @@ impl HistoryCounts {
         summaries
             .iter()
             .map(|summary| match counts.entries.get(&summary.sequence) {
-                Some((counted_as, known)) if *counted_as == CountedAs::from(summary) => *known,
+                Some((counted_as, known)) if *counted_as == CountedAs::dated(summary) => *known,
                 _ => PieceCounts::default(),
             })
             .collect()
@@ -395,7 +472,7 @@ impl HistoryCounts {
             if known != PieceCounts::default() {
                 counts
                     .entries
-                    .insert(summary.sequence, (CountedAs::from(summary), known));
+                    .insert(summary.sequence, (CountedAs::dated(summary), known));
             }
         }
     }
@@ -525,41 +602,10 @@ fn render_rows(
     known: &mut [PieceCounts],
     options: Options,
 ) -> RenderedHistory {
-    let summaries: Vec<Summary> = rows
-        .iter()
-        .map(|c| Summary {
-            score: f64::from(c.importance.unwrap_or(50).clamp(1, 100)),
-            scored: c.importance.is_some(),
-            day: summary_day(c),
-        })
-        .collect();
+    let summaries = line_summaries(rows);
     let count = |text: &str| estimate_tokens(text) as u64;
-    let mut costs = CountedCosts::new(
-        known,
-        |piece: Piece| match piece {
-            Piece::Form(i, form) => render_one_compartment(rows[i], rendered_tier(rows[i], form)),
-            Piece::Line(i) => group_line(rows[i]),
-            Piece::Header(heading) => group_header(rows, heading),
-        },
-        count,
-    );
-
+    let mut costs = line_costs(rows, known, count);
     let budget = line::effective_budget(history_budget_tokens);
-    // What a blank line between two pieces adds, measured on the newest
-    // summaries' headings, so the first plan already leaves room for it.
-    let pairs = rows.len().saturating_sub(1).min(16);
-    if pairs > 0 {
-        let added: i64 = (rows.len() - 1 - pairs..rows.len() - 1)
-            .map(|i| {
-                let (a, b) = (
-                    compartment_heading(rows[i]),
-                    compartment_heading(rows[i + 1]),
-                );
-                count(&format!("{a}\n\n{b}")) as i64 - count(&a) as i64 - count(&b) as i64
-            })
-            .sum();
-        costs.set_joint((added as f64 / pairs as f64).max(0.0));
-    }
     let mut target = budget;
     let mut body_tokens = Vec::new();
     let mut plan = line::plan(&summaries, target, &mut costs, options);
@@ -592,6 +638,59 @@ fn render_rows(
             line::step_oldest(&mut plan, &summaries, &mut costs, options);
         }
     }
+}
+
+pub(super) fn line_summary(score: Option<i32>, day: Option<&str>) -> Summary<'_> {
+    Summary {
+        score: f64::from(score.unwrap_or(50).clamp(1, 100)),
+        scored: score.is_some(),
+        day,
+    }
+}
+
+pub(super) fn line_summaries<'a>(rows: &[&'a DecayRenderCompartment]) -> Vec<Summary<'a>> {
+    rows.iter()
+        .map(|c| line_summary(c.importance, summary_day(c)))
+        .collect()
+}
+
+pub(super) fn line_costs<'a, 'k, C: Fn(&str) -> u64>(
+    rows: &'a [&'a DecayRenderCompartment],
+    known: &'k mut [PieceCounts],
+    count: C,
+) -> impl Costs + use<'a, 'k, C> {
+    let joint = line_joint(rows.len(), |i| compartment_heading(rows[i]), &count);
+    let mut costs = CountedCosts::new(
+        known,
+        |piece| match piece {
+            Piece::Form(i, form) => render_one_compartment(rows[i], rendered_tier(rows[i], form)),
+            Piece::Line(i) => group_line(rows[i]),
+            Piece::Header(heading) => group_header(rows, heading),
+        },
+        count,
+    );
+    costs.set_joint(joint);
+    costs
+}
+
+/// Estimate the cost of blank lines between rendered pieces from the newest
+/// headings so `line::plan` leaves room for them, even without day groups.
+pub(super) fn line_joint(
+    len: usize,
+    heading: impl Fn(usize) -> String,
+    count: impl Fn(&str) -> u64,
+) -> f64 {
+    let pairs = len.saturating_sub(1).min(16);
+    if pairs == 0 {
+        return 0.0;
+    }
+    let added: i64 = (len - 1 - pairs..len - 1)
+        .map(|i| {
+            let (a, b) = (heading(i), heading(i + 1));
+            count(&format!("{a}\n\n{b}")) as i64 - count(&a) as i64 - count(&b) as i64
+        })
+        .sum();
+    (added as f64 / pairs as f64).max(0.0)
 }
 
 /// The body for `plan`, and its items ([`RenderedHistory::items`]).

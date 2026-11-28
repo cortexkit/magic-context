@@ -173,12 +173,12 @@ fn shared_body(content: String, p1: Option<String>) -> (Arc<str>, Option<Arc<str
 }
 
 /// The columns [`compartment_row`] reads, in its order.
-const COMPARTMENT_COLUMNS: &str =
+pub(crate) const COMPARTMENT_COLUMNS: &str =
     "sequence, start_message, end_message, COALESCE(start_message_id, ''),
         COALESCE(end_message_id, ''), title, content, p1, p2, p3, p4,
         importance, episode_type, legacy, created_at";
 
-fn compartment_row(row: &rusqlite::Row) -> rusqlite::Result<StoredCompartment> {
+pub(crate) fn compartment_row(row: &rusqlite::Row) -> rusqlite::Result<StoredCompartment> {
     let (content, p1) = shared_body(row.get(6)?, row.get(7)?);
     Ok(StoredCompartment {
         sequence: row.get(0)?,
