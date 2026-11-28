@@ -19,6 +19,12 @@ export type EmbeddingWorkerReply = {
     stats?: LocalEmbeddingNativeMemoryStats;
 };
 
+export class EmbeddingRequestAbortedError extends Error {
+    constructor() {
+        super("embedding request aborted");
+    }
+}
+
 // JSON IPC works in both Node and Bun; base64 preserves all float32 bits, including NaN and -0.
 export type EmbeddingWorkerWireReply = Omit<EmbeddingWorkerReply, "vectors"> & {
     vectors?: (string | null)[];
@@ -275,7 +281,7 @@ export class EmbeddingWorkerClient {
     }
 
     async request(texts?: string[], signal?: AbortSignal): Promise<EmbeddingWorkerReply> {
-        if (signal?.aborted) return Promise.reject(new Error("embedding request aborted"));
+        if (signal?.aborted) throw new EmbeddingRequestAbortedError();
         // Count the request and cancel idle shutdown before awaiting worker startup.
         this.activeRequests++;
         this.clearIdleTimer();
@@ -311,7 +317,7 @@ export class EmbeddingWorkerClient {
     ): Promise<EmbeddingWorkerReply> {
         const worker = await this.start();
         if (this.disposed) throw new Error("embedding worker disposed");
-        if (signal?.aborted) throw new Error("embedding request aborted");
+        if (signal?.aborted) throw new EmbeddingRequestAbortedError();
         return new Promise((resolve, reject) => {
             const id = this.nextId++;
             // Loading may download a model; inference must still have a finite deadline.
@@ -322,7 +328,7 @@ export class EmbeddingWorkerClient {
                 clearTimeout(timer);
                 this.pending.delete(id);
                 signal?.removeEventListener("abort", abort);
-                reject(new Error("embedding request aborted"));
+                reject(new EmbeddingRequestAbortedError());
                 if (this.pending.size === 0) {
                     worker.unref();
                     if (!(worker instanceof Worker)) worker.channel?.unref?.();

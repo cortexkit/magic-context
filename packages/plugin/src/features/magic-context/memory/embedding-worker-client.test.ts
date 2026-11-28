@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 import { getHarness } from "../../../shared/harness";
 import {
     __resetStoragePrivatePermissionEnforcementForTests,
@@ -12,10 +13,11 @@ import { cleanupTestTempDir, createTestTempDirFromPath } from "../../../shared/t
 import {
     __resetLocalEmbeddingForTests,
     __setLocalEmbeddingTestHooks,
+    getLocalEmbeddingNativeMemoryStats,
     LocalEmbeddingProvider,
     resolveLocalEmbeddingWorkerRuntime,
 } from "./embedding-local";
-import { EmbeddingWorkerClient } from "./embedding-worker-client";
+import { EmbeddingWorkerClient, type EmbeddingWorkerReply } from "./embedding-worker-client";
 
 afterEach(() => {
     __resetLocalEmbeddingForTests();
@@ -23,6 +25,54 @@ afterEach(() => {
 });
 
 const entry = new URL("./embedding-worker.fixture.ts", import.meta.url);
+
+function providerWithScriptedWorker(onEmbed: (reject: (reason: string) => void) => void) {
+    const lines: string[] = [];
+    __setLocalEmbeddingTestHooks({
+        workerFactory: (data) =>
+            new EmbeddingWorkerClient(data, entry, undefined, async () => true),
+        log: (line) => lines.push(line),
+        modelCacheDir: () => join(import.meta.dir, "nonexistent-fixture-models"),
+    });
+    const postMessage = Worker.prototype.postMessage;
+    // Script the replies at dispatch so both outcomes use the real client's
+    // pending requests and abort listener without waiting for inference.
+    const send = spyOn(Worker.prototype, "postMessage").mockImplementation(function (
+        this: Worker,
+        message: { stop?: true; id: number; texts?: string[] },
+        transferList,
+    ) {
+        if (message.stop) return postMessage.call(this, message, transferList);
+        const reply = (fields: Omit<EmbeddingWorkerReply, "id">) =>
+            this.emit("message", { id: message.id, ...fields });
+        if (message.texts) {
+            onEmbed((error) => reply({ loaded: false, error }));
+        } else {
+            reply({
+                loaded: true,
+                stats: {
+                    loaded: true,
+                    providerCount: 1,
+                    models: [],
+                    runtimes: ["wasm"],
+                    modelCacheBytes: 0,
+                    rssDeltaAtLoad: 100,
+                    externalDeltaAtLoad: 50,
+                    arrayBuffersDeltaAtLoad: 20,
+                },
+            });
+        }
+    });
+    const provider = new LocalEmbeddingProvider();
+    return {
+        provider,
+        failureLogs: () => lines.filter((line) => line.includes("embedding worker failed")),
+        async cleanup() {
+            send.mockRestore();
+            await provider.dispose();
+        },
+    };
+}
 
 async function waitForIdle(client: EmbeddingWorkerClient): Promise<void> {
     const deadline = Date.now() + 3000;
@@ -169,6 +219,53 @@ describe("embedding worker transport", () => {
             expect(provider.getLastFailureReason()).toBeNull();
         } finally {
             await provider.dispose();
+        }
+    });
+
+    test("in-flight caller abort preserves the loaded embedding worker without recording a failure", async () => {
+        const controller = new AbortController();
+        const dispatched = Promise.withResolvers<void>();
+        const { provider, failureLogs, cleanup } = providerWithScriptedWorker(dispatched.resolve);
+        try {
+            expect(await provider.initialize()).toBe(true);
+            const stats = getLocalEmbeddingNativeMemoryStats();
+            expect(stats.providerCount).toBe(1);
+            const result = provider.embedBatch(["first query", "second query"], controller.signal);
+            await dispatched.promise;
+            controller.abort();
+
+            expect(await result).toEqual([null, null]);
+            expect({
+                loaded: provider.isLoaded(),
+                failure: provider.getLastFailureReason(),
+                stats: getLocalEmbeddingNativeMemoryStats(),
+                logs: failureLogs(),
+            }).toEqual({ loaded: true, failure: null, stats, logs: [] });
+        } finally {
+            await cleanup();
+        }
+    });
+
+    test("a worker rejection still records a failure if the caller aborts before the catch runs", async () => {
+        const controller = new AbortController();
+        const { provider, failureLogs, cleanup } = providerWithScriptedWorker((reject) => {
+            reject("fixture inference failed");
+            controller.abort();
+        });
+        try {
+            expect(await provider.initialize()).toBe(true);
+            expect(getLocalEmbeddingNativeMemoryStats().providerCount).toBe(1);
+
+            expect(await provider.embed("query", controller.signal)).toBeNull();
+            expect(controller.signal.aborted).toBe(true);
+            expect(provider.isLoaded()).toBe(false);
+            expect(provider.getLastFailureReason()?.reason).toBe(
+                "the local embedding runtime failed: fixture inference failed",
+            );
+            expect(getLocalEmbeddingNativeMemoryStats().providerCount).toBe(0);
+            expect(failureLogs()).toEqual(["[magic-context] embedding worker failed:"]);
+        } finally {
+            await cleanup();
         }
     });
 
