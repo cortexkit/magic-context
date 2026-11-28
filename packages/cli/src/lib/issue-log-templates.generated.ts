@@ -611,6 +611,7 @@ const TEMPLATE_DATA = [
 "OMP structural comparison skipped: \x01; stale prepared requests are not detected on this pass; session=\x01",
 "served check: content changed with the same shape first_index=\x01 seen_by=\x01 kind=replay permitted=\x01 host=\x01",
 "WARNING unwritten served-ledger tail session=\x01 file=\x01 ignored_zero_bytes=\x01 retained_bytes=\x01 total_bytes=\x01\x020s,1p",
+"[magic-context] OpenCode 2 background holder API is unavailable; background runs will be unparented",
 "historian deferred: exact ordinals not ready (chunk start unreadable); a later pass starts it again",
 "Pi note-nudge: latest user message has no resolved SessionEntry id; deferring delivery to next pass",
 "[dreamer] pruned schedule rows of \x01 idle identities (no memories, no recent sessions, no task input)",

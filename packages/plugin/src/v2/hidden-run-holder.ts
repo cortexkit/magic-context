@@ -11,13 +11,13 @@ export function isHiddenRunHolder(id: string): boolean {
 }
 
 /**
- * OpenCode 2.3.1 and later recognize `ses_aut_` as an automation session ID and
- * skip the child completion report to its parent. Earlier releases do not send
- * reports at all, except 2.3.0, which wakes the parent for every child. On 2.3.0
- * or an unknown version, keep the run unparented to avoid a billed holder turn.
+ * Parent OpenCode 2 background runs under a holder to keep them out of the sidebar.
+ * The only version exception is 2.3.0: leave runs unparented there because it
+ * wakes the holder after each child finishes, costing an extra model turn.
+ * Treat any other version like the current release, even if missing or unparseable.
  */
 export function supportsQuietHiddenChildren(version: unknown): boolean {
-    return typeof version === "string" && /^\d+\.\d+\.\d+$/.test(version) && version !== "2.3.0";
+    return version !== "2.3.0";
 }
 
 /** Compare host path syntax without resolving symlinks into a different plugin location. */

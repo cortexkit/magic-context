@@ -103,6 +103,7 @@ describe("OpenCode 2 dream schedule timer registration", () => {
         mockConfig({ disable: false });
         const directory = projectDirectory();
         const host = fakeHost(directory);
+        host.app = { version: "2.3.0" };
         const ready = Promise.withResolvers<hiddenCompletion.V2HiddenCompletionExecutor>();
         const createExecutor = hiddenCompletion.createV2HiddenCompletionExecutor;
         const capture = spyOn(

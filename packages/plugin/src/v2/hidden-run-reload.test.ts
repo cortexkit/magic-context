@@ -299,6 +299,7 @@ async function instance(
         projectIdentity: "/project",
         directory: "/project",
         hook,
+        hostVersion: "2.3.0",
         openReader,
         log: () => {},
         ...(options.holdStore ? { holdStore: () => pool.hold() } : {}),

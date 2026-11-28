@@ -497,7 +497,7 @@ async function setup(
             hook,
             openReader: () => rows,
             holdStore: capabilities.holdStore,
-            hostVersion: capabilities.hostVersion,
+            hostVersion: capabilities.hostVersion ?? "2.3.0",
             generation: hostGeneration,
             ...(capabilities.keepSubagents ? { keepSubagents: true } : {}),
             log: (message) => capabilities.logs?.push(message),

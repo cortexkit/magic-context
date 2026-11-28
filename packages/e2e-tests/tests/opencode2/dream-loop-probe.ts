@@ -86,6 +86,7 @@ export default {
 		const executor = await createV2HiddenCompletionExecutor(
 			{
 				...context.session,
+				createHolder: (input) => context.session.create(input),
 				removeSession: nativeSessionRemove(context.session),
 			},
 			{
@@ -93,6 +94,7 @@ export default {
 				projectIdentity: root,
                 directory: root,
 				hook,
+				hostVersion: context.app?.version,
 				ensureAgent: () => (ready ??= context.agent.reload()),
 				openReader: () =>
 					new V2StoreReader(

@@ -98,6 +98,7 @@ async function withCarrier(
         projectIdentity: dir,
         directory: dir,
         hook,
+        hostVersion: "2.3.0",
         openReader: () => new V2StoreReader(path),
         log() {},
     });

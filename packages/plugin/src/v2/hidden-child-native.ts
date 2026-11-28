@@ -39,6 +39,7 @@ type RemoveSession = NonNullable<HiddenChildHost["removeSession"]>;
 
 // Plugin instances share a process. A sweep from one instance must not remove another's run.
 const liveChildren = new Set<string>();
+let loggedMissingHolderAPI = false;
 export function isLiveHiddenChild(id: string): boolean {
     return liveChildren.has(id);
 }
@@ -169,13 +170,16 @@ export function createNativeHiddenChildren(
     ): Promise<PersistedHiddenChild> => {
         const input = childCreateInput(identity, role, model);
         const directory = identity.directory;
-        if (quiet) {
-            if (!host.createHolder)
-                throw new Error("OpenCode 2 background holder API is not wired");
+        if (quiet && host.createHolder) {
             const placement = await hiddenRunPlacement(host.createHolder, directory, budget);
             input.id = placement.id;
             input.parentID = placement.parentID;
             delete input.location;
+        } else if (quiet && !loggedMissingHolderAPI) {
+            loggedMissingHolderAPI = true;
+            options.log(
+                "[magic-context] OpenCode 2 background holder API is unavailable; background runs will be unparented",
+            );
         }
         budget?.setStage("creating the child session");
         const start = () => host.create(input);
