@@ -113,7 +113,8 @@ export default (pi) => pi.on("tool_call", async (event) => {
             if (finalize) {
                 finalizes++;
                 expect(batch).toHaveLength(5);
-                return { text: `<verify>${batch.slice(0, 2).map((id) => `<verified id="${id}"/>`).join("")}</verify>`, usage: { input_tokens: 10, output_tokens: 30 } };
+                // A verdict names the file it checked: on this line a verdict without files is not banked.
+                return { text: `<verify>${batch.slice(0, 2).map((id) => `<verified id="${id}" files="fact.txt"/>`).join("")}</verify>`, usage: { input_tokens: 10, output_tokens: 30 } };
             }
             // Reach the step reserve without approaching the token cap. The
             // trigger reply issues two reads before Pi delivers the wrap-up
@@ -127,7 +128,7 @@ export default (pi) => pi.on("tool_call", async (event) => {
             // The next batch must contain exactly the omitted claims.
             expect([...batch].sort((a, b) => a - b)).toEqual(ids.slice(2).sort((a, b) => a - b));
             expect(getMemoryVerifications(db, ids).get(ids[0]!)?.verifiedAt).toBeGreaterThan(1000);
-            return { text: `<verify>${batch.map((id) => `<verified id="${id}"/>`).join("")}</verify>`, usage: { input_tokens: 10, output_tokens: 30 } };
+            return { text: `<verify>${batch.map((id) => `<verified id="${id}" files="fact.txt"/>`).join("")}</verify>`, usage: { input_tokens: 10, output_tokens: 30 } };
         });
         const config = DreamerConfigSchema.parse({
             tasks: Object.fromEntries(CANONICAL_DREAM_TASKS.map((task) => [task, { schedule: task === "verify-broad" ? "0 3 * * *" : "" }])),

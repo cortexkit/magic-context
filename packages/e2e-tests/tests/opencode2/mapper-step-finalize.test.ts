@@ -41,7 +41,8 @@ test.skipIf(process.env.MC_E2E_MAPPER_STEP_PROBE !== "1")("real OpenCode 2 verif
             if (JSON.stringify(body).includes("You're out of token budget")) {
                 finalizes++;
                 expect(body.tools ?? []).toEqual([]);
-                return { text: `<verify>${batch.slice(0, 2).map((id) => `<verified id="${id}"/>`).join("")}</verify>`, usage: { input_tokens: 10, output_tokens: 30 } };
+                // A verdict names the file it checked: on this line a verdict without files is not banked.
+                return { text: `<verify>${batch.slice(0, 2).map((id) => `<verified id="${id}" files="fact.txt"/>`).join("")}</verify>`, usage: { input_tokens: 10, output_tokens: 30 } };
             }
             calls++;
             return { openaiOutput: [{ type: "function_call", id: `fc_lookup_${calls}`, call_id: `lookup_${calls}`, name: "read", arguments: JSON.stringify({ filePath: "fact.txt" }) }], usage: { input_tokens: 10, output_tokens: 10 } };

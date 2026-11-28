@@ -64,8 +64,9 @@ function read(path: string, id: string, usage = MOCK_USAGE): MockResponse {
     };
 }
 
+// A verdict names the file it checked: on this line a verdict without files is not banked.
 const manifest = (ids: readonly number[]) =>
-    `<verify>${ids.map((id) => `<verified id="${id}"/>`).join("")}</verify>`;
+    `<verify>${ids.map((id) => `<verified id="${id}" files="src/fact.ts"/>`).join("")}</verify>`;
 
 async function witness(bank: boolean): Promise<void> {
     const h = await TestHarness.create({

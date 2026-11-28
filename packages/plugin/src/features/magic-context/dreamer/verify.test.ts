@@ -713,6 +713,42 @@ describe("runVerify disposition", () => {
         }
     });
 
+    test("a verified verdict that names no files is unmapped and does not bank a confirmation", async () => {
+        const db = freshDb();
+        try {
+            const projectIdentity = "git:verify-files-less-confirmation";
+            const dir = gitProject();
+            const memory = insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "ARCHITECTURE",
+                content: "The exported counter in src/old.ts starts at zero.",
+                sourceSessionId: "ses",
+            });
+            recordMemoryVerifications(db, memory.id, ["src/old.ts"], 1_000);
+            const args = verifyArgs(db, dir, projectIdentity);
+            args.client = scriptedVerifyClient(() => ({
+                kind: "text",
+                text: `<verify><verified id="${memory.id}"/></verify>`,
+            })).client as never;
+
+            const result = await runVerify(args);
+
+            // A confirmation must name the backing files it was checked against. An
+            // empty set is recorded as unmapped and counted as refused, and the
+            // earlier mapping and its timestamp stay as they were.
+            expect(result).toMatchObject({ verified: 0, refused: 1 });
+            expect(
+                db.prepare("SELECT verify_result FROM memories WHERE id = ?").get(memory.id),
+            ).toEqual({ verify_result: "unmapped" });
+            expect(getMemoryVerifications(db, [memory.id]).get(memory.id)).toMatchObject({
+                files: ["src/old.ts"],
+                verifiedAt: 1_000,
+            });
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
     test("commits a closed subset and re-selects only its silent id in verify-broad", async () => {
         const db = freshDb();
         try {
