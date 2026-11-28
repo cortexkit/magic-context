@@ -5,13 +5,17 @@ mkdir -p "${TMPDIR:-/tmp}/magic-context"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/magic-context/oc1-degraded-XXXXXXXX")
 dist="$PWD/packages/plugin/dist/index.js"
 saved="$dist.degraded-$$"
-finished=false
+finished=0
 child=
 cleanup() {
     local status=$?
     trap - EXIT
-    if [[ "$finished" != true ]]; then
+    if [[ "${finished:-0}" != 1 ]]; then
         printf 'Pinned degraded-pass step did not finish (exit %s); restoring the plugin entry\n' "$status" >&2
+    fi
+    if [ "$status" -eq 0 ] && [ "${finished:-0}" != 1 ]; then
+        printf "%s\n" "$0: exited before successful completion" >&2
+        status=1
     fi
     if [[ -n "$child" ]]; then
         kill -TERM "$child" 2>/dev/null || true
@@ -47,5 +51,5 @@ child=$!
 status=0
 wait "$child" || status=$?
 child=
-finished=true
+finished=1
 exit "$status"
