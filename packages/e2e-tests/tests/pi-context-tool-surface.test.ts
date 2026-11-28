@@ -30,7 +30,7 @@ function hash(value: string): string {
  */
 const TOOL_BYTES_SHA256 = {
 	omp: "76a6eb5bf46e2fc43a9ab84640ed7257bc5d1c63b2242f3f464cf3cec8a8280b",
-	pi: "c23f77b95fb2e52ab4d30d645b79a800ee2a87862ed4813584d6a07edf149a1b",
+	pi: "df0fc7a9dbefc7757037414a1aa4914136765d0708a71804d363934e85c1319f",
 } as const;
 
 const CONTEXT_TOOL_NAMES = [

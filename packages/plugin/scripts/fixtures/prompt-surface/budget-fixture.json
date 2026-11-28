@@ -118,9 +118,9 @@
       },
       "totalTokens": 867
     },
-    "builtInProviderVisibleTotal": 4129
+    "builtInProviderVisibleTotal": 4208
   },
-  "mutableProseBaseline": 3276,
+  "mutableProseBaseline": 3341,
   "integerLightCeiling": 2100,
   "includedSurfaces": [
     "The primary built-in full guidance section for the exact feature variant above.",
