@@ -2148,7 +2148,7 @@ async fn lab_review_invalid_submit_changes_no_entries_on_disk() {
     blank_text["verdict"] = json!("rewrite");
     blank_text["new_text"] = json!(" ");
     let mut missing_ref = verdict(7, "bad citation");
-    missing_ref["evidence"] = json!([{"kind":"file", "quote":"without reference"}]);
+    missing_ref["evidence"] = json!([{"kind":"file", "shows":"without reference"}]);
     let client = fixture
         .run(
             fixture.spec_value(),
