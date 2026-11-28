@@ -1,4 +1,8 @@
 import {
+    type OverflowDetection,
+    overflowLimitToStore,
+} from "../../features/magic-context/overflow-detection";
+import {
     type ContextDatabase,
     getOrCreateSessionMeta,
     updateSessionMeta,
@@ -243,6 +247,21 @@ export function resolveTrustedContextLimit(
     return isSaneLimit(persisted?.lastUsageContextLimit)
         ? persisted.lastUsageContextLimit
         : undefined;
+}
+
+export function resolveOpenCodeOverflowLimit(
+    detection: OverflowDetection,
+    providerID: string | undefined,
+    modelID: string | undefined,
+    ctx: { db: ContextDatabase; sessionID: string },
+): number | undefined {
+    return overflowLimitToStore(detection, () => {
+        if (!providerID || !modelID) return undefined;
+        return (
+            resolveContextWindowGeometry(providerID, modelID, ctx)?.usableSoft ??
+            resolveTrustedContextLimit(providerID, modelID, ctx)
+        );
+    });
 }
 
 export const WRAPUP_WINDOW_UNAVAILABLE =

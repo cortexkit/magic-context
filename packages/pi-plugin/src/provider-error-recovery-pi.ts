@@ -3,6 +3,7 @@ import {
 	detectOverflow,
 	detectThinkingBindingMismatch,
 	isPrefixBoundThinkingModel,
+	overflowLimitToStore,
 } from "@magic-context/core/features/magic-context/overflow-detection";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
@@ -117,6 +118,10 @@ export function handlePiProviderFailure(args: {
 	message: unknown;
 	compactionOff?: boolean;
 	thinkingBindingRecoveryEnabled?: boolean;
+	resolveCurrentUsableWindow?: (
+		provider: string,
+		model: string,
+	) => number | undefined;
 	/**
 	 * The host's own overflow classifier (see host-overflow-check-pi.ts). An
 	 * error it calls an overflow arms recovery even when Magic Context's
@@ -181,11 +186,16 @@ export function handlePiProviderFailure(args: {
 	const hostOnly =
 		!overflow.isOverflow && args.hostOverflowCheck?.(args.message) === true;
 	if (!overflow.isOverflow && !hostOnly) return { kind: "none" };
+	const reportedLimit = overflowLimitToStore(overflow, () =>
+		provider && model
+			? args.resolveCurrentUsableWindow?.(provider, model)
+			: undefined,
+	);
 	armPiProviderOverflowRecovery({
 		db: args.db,
 		sessionId: args.sessionId,
 		modelKey: provider && model ? `${provider}/${model}` : undefined,
-		reportedLimit: overflow.reportedLimit,
+		reportedLimit,
 		reportedLimitProvenance: overflow.reportedLimitProvenance,
 		reportedInputTokens: overflow.reportedInputTokens,
 		report: args.report,

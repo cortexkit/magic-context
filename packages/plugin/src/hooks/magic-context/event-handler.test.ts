@@ -2000,6 +2000,77 @@ describe("createEventHandler — compaction-off overflow gating (issue #266 S3)"
     const OVERFLOW_ERROR =
         "This model's maximum context length is 120000 tokens. Please reduce the length of the messages.";
 
+    it.each([
+        ["small", { context: 200_000, output: 32_000 }, 0],
+        ["large", { context: 1_000_000, output: 32_000 }, 350_000],
+        ["declared input", { context: 400_000, input: 272_000, output: 32_000 }, 0],
+    ])("only learns a smaller cold cap from either OpenCode 1 event: %s", async (_name, limit, stored) => {
+        useTempDataHome("cold-cap-event-");
+        await refreshModelLimitsFromApi({
+            config: {
+                providers: async () => ({
+                    data: {
+                        providers: [
+                            {
+                                id: "gw",
+                                models: { current: { limit } },
+                            },
+                        ],
+                    },
+                }),
+            },
+        } as Parameters<typeof refreshModelLimitsFromApi>[0]);
+        const deps = createDeps(new Map());
+        const error = {
+            name: "ContextOverflowError",
+            data: {
+                message:
+                    "At about 356,000 tokens, this request is too large to start a new session (limit 350,000).",
+            },
+        };
+        const handler = createEventHandler({
+            ...deps,
+            getLiveModel: (id) =>
+                id === "ses-error" ? { providerID: "gw", modelID: "current" } : undefined,
+        });
+        try {
+            await handler({
+                event: { type: "session.error", properties: { sessionID: "ses-error", error } },
+            });
+            await handler({
+                event: { type: "session.error", properties: { sessionID: "unrouted", error } },
+            });
+            expect(getOverflowState(deps.db, "unrouted")).toMatchObject({
+                needsEmergencyRecovery: true,
+                detectedContextLimit: 0,
+            });
+            await handler({
+                event: {
+                    type: "message.updated",
+                    properties: {
+                        info: {
+                            id: "msg-error",
+                            sessionID: "ses-message",
+                            role: "assistant",
+                            providerID: "gw",
+                            modelID: "current",
+                            error,
+                        },
+                    },
+                },
+            });
+            for (const id of ["ses-error", "ses-message"]) {
+                expect(getOverflowState(deps.db, id)).toMatchObject({
+                    needsEmergencyRecovery: true,
+                    detectedContextLimit: stored,
+                    detectedContextLimitProvenance: stored ? "prompt_only" : "unknown",
+                });
+            }
+        } finally {
+            clearModelsDevCache();
+        }
+    });
+
     function readOverflowState(sessionId: string): {
         needsEmergencyRecovery: number;
         detectedContextLimit: number;

@@ -5,6 +5,7 @@ import {
     recordDetectedContextLimit,
     recordOverflowDetected,
 } from "../../features/magic-context/storage";
+import { resolveOpenCodeOverflowLimit } from "../../hooks/magic-context/event-resolvers";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { hiddenTerminalError } from "./hidden-terminal-error";
 
@@ -164,12 +165,18 @@ export class V2OverflowRecovery {
         const db = this.deps.database();
         if (!db) return;
         const modelKey = `${input.model.providerID}/${input.model.id}`;
+        const reportedLimit = resolveOpenCodeOverflowLimit(
+            detection,
+            input.model.providerID,
+            input.model.id,
+            { db, sessionID: input.sessionID },
+        );
         if (this.deps.compactionOff) {
-            if (detection.reportedLimit)
+            if (reportedLimit)
                 recordDetectedContextLimit(
                     db,
                     input.sessionID,
-                    detection.reportedLimit,
+                    reportedLimit,
                     modelKey,
                     detection.reportedLimitProvenance,
                 );
@@ -177,7 +184,7 @@ export class V2OverflowRecovery {
             recordOverflowDetected(
                 db,
                 input.sessionID,
-                detection.reportedLimit,
+                reportedLimit,
                 modelKey,
                 "provider_overflow",
                 detection.reportedLimitProvenance,

@@ -8,7 +8,11 @@ import {
     openDatabase,
 } from "../../features/magic-context/storage";
 import { clearEmergencyRecovery } from "../../features/magic-context/storage-meta-persisted";
-import { resolveTrustedContextLimit } from "../../hooks/magic-context/event-resolvers";
+import {
+    resolveContextWindowGeometry,
+    resolveTrustedContextLimit,
+} from "../../hooks/magic-context/event-resolvers";
+import { clearModelsDevCache, refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { V2OverflowRecovery } from "./overflow-recovery";
 
@@ -100,6 +104,65 @@ it.each([
     f.recovery.observe({ sessionID: "ses", model, status: 413, error: body });
     expect(f.arms()).toBe(0);
     expect(f.state()).toMatchObject({ needs_emergency_recovery: 0, detected_context_limit: 0 });
+});
+
+it.each([
+    ["small", { context: 200_000, output: 32_000 }, 168_000, 0],
+    ["large", { context: 1_000_000, output: 32_000 }, 968_000, 350_000],
+    ["declared input", { context: 400_000, input: 272_000, output: 32_000 }, 272_000, 0],
+    ["equal", { context: 382_000, output: 32_000 }, 350_000, 0],
+])("learns a cold cap only below the current OpenCode 2 input window: %s", async (_name, limit, before, stored) => {
+    clearModelsDevCache();
+    try {
+        await refreshModelLimitsFromApi({
+            config: {
+                providers: async () => ({
+                    data: {
+                        providers: [
+                            {
+                                id: model.providerID,
+                                models: { [model.id]: { limit } },
+                            },
+                        ],
+                    },
+                }),
+            },
+        } as Parameters<typeof refreshModelLimitsFromApi>[0]);
+        const f = setup();
+        const context = { db: f.db, sessionID: "ses" };
+        expect(resolveContextWindowGeometry(model.providerID, model.id, context)?.usableSoft).toBe(
+            before,
+        );
+        f.begin();
+        f.recovery.observe({
+            sessionID: "ses",
+            model,
+            status: 413,
+            error: "At about 356,000 tokens, this request is too large to start a new session (limit 350,000).",
+        });
+        expect(f.state()).toMatchObject({
+            needs_emergency_recovery: 1,
+            detected_context_limit: stored,
+        });
+        expect(resolveContextWindowGeometry(model.providerID, model.id, context)?.usableSoft).toBe(
+            stored || before,
+        );
+        if (stored) {
+            f.begin("second-refusal");
+            f.recovery.observe({
+                sessionID: "ses",
+                model,
+                status: 413,
+                error: "At about 406,000 tokens, this request is too large to start a new session (limit 400,000).",
+            });
+            expect(f.state()).toMatchObject({
+                needs_emergency_recovery: 1,
+                detected_context_limit: stored,
+            });
+        }
+    } finally {
+        clearModelsDevCache();
+    }
 });
 
 it.each([

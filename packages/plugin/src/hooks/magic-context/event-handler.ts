@@ -73,6 +73,7 @@ import {
     resolveContextLimit,
     resolveContextWindowGeometry,
     resolveModelKey,
+    resolveOpenCodeOverflowLimit,
     resolveSessionId,
 } from "./event-resolvers";
 import { armBindingRecoverySafely, armLatestThinkingRecovery } from "./latest-thinking-recovery";
@@ -149,6 +150,7 @@ export interface EventHandlerDeps {
     // deps after it has already null-checked and disabled MC on storage failure,
     // so by this point db is always a live handle.
     db: import("../../shared/sqlite").Database;
+    getLiveModel?: (sessionId: string) => { providerID: string; modelID: string } | undefined;
     /** The in-process client OpenCode hands the plugin; Channel 2 delivers through it. */
     client?: unknown;
     /** Channel 1 per-session metric baseline; read for the Channel 2 ceiling-nudge wording. */
@@ -426,23 +428,38 @@ export function createEventHandler(deps: EventHandlerDeps) {
                 // still propagates to OpenCode / the parent agent through the
                 // normal event pipeline; that's the right recovery surface.
                 const sessionMeta = getOrCreateSessionMeta(deps.db, errInfo.sessionID);
+                // Legacy session.error may omit the model. getLiveModel can
+                // identify the outgoing model even on its first turn.
+                const liveModel =
+                    detection.coldRequestCap && (!errInfo.providerID || !errInfo.modelID)
+                        ? deps.getLiveModel?.(errInfo.sessionID)
+                        : undefined;
+                const liveModelMatches =
+                    liveModel &&
+                    (!errInfo.providerID || liveModel.providerID === errInfo.providerID) &&
+                    (!errInfo.modelID || liveModel.modelID === errInfo.modelID);
+                const providerID =
+                    errInfo.providerID ?? (liveModelMatches ? liveModel.providerID : undefined);
+                const modelID =
+                    errInfo.modelID ?? (liveModelMatches ? liveModel.modelID : undefined);
                 const overflowModelKey =
-                    resolveModelKey(errInfo.providerID, errInfo.modelID) ??
+                    resolveModelKey(providerID, modelID) ??
                     sessionMeta.lastObservedModelKey ??
                     undefined;
+                const reportedLimit = resolveOpenCodeOverflowLimit(detection, providerID, modelID, {
+                    db: deps.db,
+                    sessionID: errInfo.sessionID,
+                });
                 if (sessionMeta.isSubagent) {
                     // Subagents can't run historian, so we skip the recovery
                     // flag — but the reported limit is still useful data for
                     // pressure math (consumed by resolveContextLimit via
                     // getOverflowState). Record it without arming recovery.
-                    if (
-                        typeof detection.reportedLimit === "number" &&
-                        detection.reportedLimit > 0
-                    ) {
+                    if (reportedLimit) {
                         recordDetectedContextLimit(
                             deps.db,
                             errInfo.sessionID,
-                            detection.reportedLimit,
+                            reportedLimit,
                             overflowModelKey,
                             detection.reportedLimitProvenance,
                         );
@@ -461,14 +478,11 @@ export function createEventHandler(deps: EventHandlerDeps) {
                     // is still useful for raw-usage math (the sidebar's only
                     // numeric source in this mode), so record it without
                     // arming, exactly like the subagent path above.
-                    if (
-                        typeof detection.reportedLimit === "number" &&
-                        detection.reportedLimit > 0
-                    ) {
+                    if (reportedLimit) {
                         recordDetectedContextLimit(
                             deps.db,
                             errInfo.sessionID,
-                            detection.reportedLimit,
+                            reportedLimit,
                             overflowModelKey,
                             detection.reportedLimitProvenance,
                         );
@@ -483,7 +497,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                 recordOverflowDetected(
                     deps.db,
                     errInfo.sessionID,
-                    detection.reportedLimit,
+                    reportedLimit,
                     overflowModelKey,
                     "provider_overflow",
                     detection.reportedLimitProvenance,
@@ -655,19 +669,22 @@ export function createEventHandler(deps: EventHandlerDeps) {
                             error: info.error,
                         });
                         const overflowModelKey = resolveModelKey(info.providerID, info.modelID);
+                        const reportedLimit = resolveOpenCodeOverflowLimit(
+                            detection,
+                            info.providerID,
+                            info.modelID,
+                            { db: deps.db, sessionID: info.sessionID },
+                        );
                         const metaForOverflow = getOrCreateSessionMeta(deps.db, info.sessionID);
                         if (metaForOverflow.isSubagent) {
                             // Still record the detected limit (useful for
                             // pressure math), but don't arm recovery — see
                             // session.error path above.
-                            if (
-                                typeof detection.reportedLimit === "number" &&
-                                detection.reportedLimit > 0
-                            ) {
+                            if (reportedLimit) {
                                 recordDetectedContextLimit(
                                     deps.db,
                                     info.sessionID,
-                                    detection.reportedLimit,
+                                    reportedLimit,
                                     overflowModelKey,
                                     detection.reportedLimitProvenance,
                                 );
@@ -679,14 +696,11 @@ export function createEventHandler(deps: EventHandlerDeps) {
                         } else if (deps.compactionOff) {
                             // Compaction-off: record the limit only, never arm
                             // recovery (mirrors the session.error path above).
-                            if (
-                                typeof detection.reportedLimit === "number" &&
-                                detection.reportedLimit > 0
-                            ) {
+                            if (reportedLimit) {
                                 recordDetectedContextLimit(
                                     deps.db,
                                     info.sessionID,
-                                    detection.reportedLimit,
+                                    reportedLimit,
                                     overflowModelKey,
                                     detection.reportedLimitProvenance,
                                 );
@@ -700,7 +714,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
                             recordOverflowDetected(
                                 deps.db,
                                 info.sessionID,
-                                detection.reportedLimit,
+                                reportedLimit,
                                 overflowModelKey,
                                 "provider_overflow",
                                 detection.reportedLimitProvenance,

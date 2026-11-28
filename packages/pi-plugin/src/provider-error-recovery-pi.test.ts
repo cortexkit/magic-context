@@ -97,9 +97,29 @@ function multiAssistantCompletedMessages(): unknown[] {
 }
 
 describe("Pi provider failure recovery", () => {
-	it("learns a prompt limit from the cold-request message without counting new input as usage", () => {
+	it.each([
+		["200k window", 200_000, 168_000, 0, 168_000],
+		["1M window", 1_000_000, 968_000, 350_000, 318_000],
+		["400k window", 400_000, 368_000, 350_000, 318_000],
+	])("only lowers the Pi window from a cold-request message: %s", (_name, contextWindow, before, stored, after) => {
 		const database = db();
 		const sessionId = "pi-cold-request";
+		const model = {
+			provider: "openai",
+			id: "mock-model",
+			contextWindow,
+			maxTokens: 32_000,
+		};
+		const currentUsableWindow = () =>
+			resolvePiUsableContextLimit({
+				model,
+				detectedContextLimit: getOverflowState(
+					database,
+					sessionId,
+					"openai/mock-model",
+				).detectedContextLimit,
+			});
+		expect(currentUsableWindow()).toBe(before);
 		const result = handlePiProviderFailure({
 			db: database,
 			sessionId,
@@ -110,15 +130,24 @@ describe("Pi provider failure recovery", () => {
 				errorMessage:
 					"This request adds about 383,000 new tokens to the session at once (limit 350,000 per request). Please shorten the new context or split it across several requests.",
 			},
+			resolveCurrentUsableWindow: currentUsableWindow,
 		});
 		expect(result).toMatchObject({ kind: "overflow", source: "magic-context" });
 		expect(
 			getOverflowState(database, sessionId, "openai/mock-model"),
 		).toMatchObject({
 			needsEmergencyRecovery: true,
-			detectedContextLimit: 350_000,
-			detectedContextLimitProvenance: "prompt_only",
+			detectedContextLimit: stored,
+			detectedContextLimitProvenance: stored ? "prompt_only" : "unknown",
 		});
+		expect(currentUsableWindow()).toBe(after);
+		expect(
+			database
+				.prepare(
+					"SELECT last_input_tokens FROM session_meta WHERE session_id = ?",
+				)
+				.get(sessionId),
+		).toMatchObject({ last_input_tokens: 0 });
 	});
 
 	it("refuses an incomplete strip identity set before leaving a signed middle gap", () => {

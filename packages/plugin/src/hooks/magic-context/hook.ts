@@ -797,6 +797,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         onRustEngineReconnectRefusal: (args) => rustRefusalRecovery?.arm(args),
     });
     const eventHandler = createEventHandler({
+        getLiveModel: (sessionId) => liveModelBySession.get(sessionId),
         sampleCacheTtlConfig: () => deps.sampleHistorianConfig?.() ?? deps.config,
         contextUsageMap,
         compactionHandler: deps.compactionHandler,

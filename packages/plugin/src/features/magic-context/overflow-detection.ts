@@ -33,6 +33,8 @@ function overflowPattern(strings: TemplateStringsArray, ...fragments: string[]):
     return new RegExp(String.raw(strings, ...fragments), "i");
 }
 
+const COLD_REQUEST_LIMIT = overflowPattern`(?:${COLD_START}|${COLD_BATCH})\s*\(limit\s+(${TOKEN_COUNT})(?:\s+per request)?\s*\)`;
+
 /**
  * Regexes that match provider-reported context-overflow errors. Keep in sync
  * with upstream OpenCode patterns — new providers can be added here as they
@@ -141,7 +143,7 @@ const LIMIT_EXTRACTION_PATTERNS: ReadonlyArray<LimitExtractionPattern> = [
     },
     // Hosted OpenAI-compatible gateways report the cap on request input, not input plus output.
     {
-        pattern: overflowPattern`(?:${COLD_START}|${COLD_BATCH})\s*\(limit\s+(${TOKEN_COUNT})(?:\s+per request)?\s*\)`,
+        pattern: COLD_REQUEST_LIMIT,
         provenance: "prompt_only",
     },
     {
@@ -208,6 +210,8 @@ export interface OverflowDetection {
     reportedLimit?: number;
     /** Whether the number is a prompt-only ceiling or a combined context window. */
     reportedLimitProvenance?: ContextLimitProvenance;
+    /** A gateway's per-request cap cannot establish the model's capacity. */
+    coldRequestCap?: true;
     /** The pattern that matched, useful for logging/diagnostics. */
     matchedPattern?: string;
 }
@@ -416,7 +420,7 @@ export function detectOverflow(error: unknown): OverflowDetection {
         return { isOverflow: false };
     }
 
-    const reportedLimit = parseReportedLimit(message);
+    const reportedLimit = matchReportedLimit(message);
     const reportedInputTokens = parseReportedInputTokens(message);
 
     return {
@@ -424,8 +428,20 @@ export function detectOverflow(error: unknown): OverflowDetection {
         reportedInputTokens,
         reportedLimit: reportedLimit?.value,
         reportedLimitProvenance: reportedLimit?.provenance,
+        ...(reportedLimit?.pattern === COLD_REQUEST_LIMIT ? { coldRequestCap: true } : {}),
         matchedPattern: matched?.source,
     };
+}
+
+/** A gateway cap can narrow a known input window but cannot prove a larger one. */
+export function overflowLimitToStore(
+    detection: OverflowDetection,
+    resolveCurrentUsableWindow: () => number | undefined,
+): number | undefined {
+    const limit = detection.reportedLimit;
+    if (limit === undefined || !detection.coldRequestCap) return limit;
+    const current = resolveCurrentUsableWindow();
+    return current !== undefined && Number.isFinite(current) && limit < current ? limit : undefined;
 }
 
 const INPUT_EXTRACTION_PATTERNS = [
@@ -455,12 +471,19 @@ export function parseReportedInputTokens(message: string): number | undefined {
     return undefined;
 }
 
-export function parseReportedLimit(message: string): ReportedContextLimit | undefined {
+function matchReportedLimit(
+    message: string,
+): (ReportedContextLimit & { pattern: RegExp }) | undefined {
     if (!message) return undefined;
     for (const { pattern, provenance } of LIMIT_EXTRACTION_PATTERNS) {
         const value = parseTokenCount(message.match(pattern)?.[1]);
         if (value === null || value < MIN_PLAUSIBLE_LIMIT || value > MAX_PLAUSIBLE_LIMIT) continue;
-        return { value, provenance };
+        return { value, provenance, pattern };
     }
     return undefined;
+}
+
+export function parseReportedLimit(message: string): ReportedContextLimit | undefined {
+    const match = matchReportedLimit(message);
+    return match && { value: match.value, provenance: match.provenance };
 }
