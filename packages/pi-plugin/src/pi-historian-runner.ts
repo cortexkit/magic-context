@@ -97,6 +97,7 @@ import {
 	buildHistorianRepairPrompt,
 	buildHistorianWindowTooSmallNotice,
 	HISTORIAN_BOUNDARY_HEALING_SLACK,
+	retainAnchoredHistorianFacts,
 	shouldDiscardLastHistorianCompartment,
 	validateChunkCoverage,
 	validateHistorianOutput,
@@ -1535,11 +1536,18 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			// skips unanchored promotion.
 			const discardedLast = newCompartments.length < emittedCompartments.length;
 			const weakLookaheadFinalCompartment = forceKeepLastCompartmentForChunk;
-			// discard-last runs must also skip unanchored promotion: facts cannot be
-			// attributed to the persisted range, and a reworded re-emission next run
-			// would double-store.
+			// Unanchored facts might come from the provisional tail; only facts
+			// anchored to earlier kept compartments can be promoted on a weak tail.
 			const skipUnanchoredPromotion =
 				discardedLast || weakLookaheadFinalCompartment;
+			const publishableFacts = skipUnanchoredPromotion
+				? retainAnchoredHistorianFacts(
+						validatedPass.facts,
+						weakLookaheadFinalCompartment
+							? emittedCompartments.length - 1
+							: newCompartments.length,
+					)
+				: validatedPass.facts;
 
 			// Writing facts as memories requires the memory feature AND auto_promote
 			// (parity with OpenCode). History embedding below is NOT gated here: it
@@ -1630,12 +1638,12 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				// No replaceSessionFacts — promoted facts reach the agent through the
 				// renderer's m[1] new-memories watermark. Promotion is in the SAME
 				// transaction as the boundary floor below, so both commit or both roll back.
-				if (promotionActive && !skipUnanchoredPromotion) {
+				if (promotionActive && publishableFacts.length > 0) {
 					const promotion = promoteSessionFactsDurable(
 						db,
 						sessionId,
 						projectPath,
-						validatedPass.facts ?? [],
+						publishableFacts,
 					);
 					promotedFactRefs = promotion.newMemoryRefs;
 					promotedFactCount = promotion.factsPromoted;

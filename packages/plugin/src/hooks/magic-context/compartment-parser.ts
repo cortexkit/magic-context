@@ -22,6 +22,8 @@ export interface ParsedCompartment {
 export interface ParsedFact {
     category: string;
     content: string;
+    /** 1-based compartment position after sorting; absent when the origin is unknown. */
+    originCompartmentIndex?: number;
 }
 
 /**
@@ -99,6 +101,8 @@ const TIER_OPEN_ANY_REGEX = /<p\d/;
 const CATEGORY_BLOCK_REGEX = /<([A-Za-z_][A-Za-z0-9_-]*)>(.*?)<\/\1>/gs;
 const HISTORIAN_CATEGORIES: ReadonlySet<string> = new Set(V2_MEMORY_CATEGORIES);
 const FACT_ITEM_REGEX = /^\s*\*\s*(.+)$/gm;
+const FACT_ANCHOR_PREFIX_REGEX =
+    /^[ \t]*[[(][ \t]*(?:at_compartment|origin_compartment)[ \t]*=[ \t]*"?([0-9]+|unknown)"?(?:[ \t]+messages[ \t]*=[ \t]*"?([0-9]+(?:[ \t]*-[ \t]*[0-9]+)?(?:[ \t]*,[ \t]*[0-9]+(?:[ \t]*-[ \t]*[0-9]+)?)*)"?)?[ \t]*[\])][ \t]*([\s\S]+)$/;
 const UNPROCESSED_REGEX = /<unprocessed_from>(\d+)<\/unprocessed_from>/;
 const USER_OBSERVATIONS_REGEX = /<user_observations>(.*?)<\/user_observations>/s;
 const USER_OBS_ITEM_REGEX = /^\s*\*\s*(.+)$/gm;
@@ -402,7 +406,31 @@ export function parseCompartmentOutput(text: string): ParsedCompartmentOutput {
             log(`[historian] Dropped <facts> category ${category} (${items.length} facts)`);
             continue;
         }
-        for (const content of items) facts.push({ category, content });
+        for (const item of items) {
+            const anchor = item.match(FACT_ANCHOR_PREFIX_REGEX);
+            if (!anchor) {
+                facts.push({ category, content: item });
+                continue;
+            }
+            const content = anchor[3].trim();
+            if (!content) continue;
+            const index = Number(anchor[1]);
+            // Only the compartment index is used for publication, but invalid
+            // source ranges make the anchor unknown, as in the module parser.
+            const ranges = anchor[2]?.split(",") ?? [];
+            const validRanges =
+                ranges.length <= 3 &&
+                ranges.every((range) =>
+                    range.split("-").every((end) => Number.isSafeInteger(Number(end))),
+                );
+            facts.push({
+                category,
+                content,
+                ...(Number.isSafeInteger(index) && validRanges
+                    ? { originCompartmentIndex: index }
+                    : {}),
+            });
+        }
     }
 
     const unprocessedMatch = outside.match(UNPROCESSED_REGEX);
@@ -463,7 +491,11 @@ export function parseCompartmentOutput(text: string): ParsedCompartmentOutput {
 
     return {
         compartments: sortedByStart.map(({ compartment }) => compartment),
-        facts,
+        facts: facts.map((fact) =>
+            fact.originCompartmentIndex === undefined
+                ? fact
+                : { ...fact, originCompartmentIndex: remapAnchor(fact.originCompartmentIndex) },
+        ),
         droppedFactBlocks,
         droppedFacts,
         events: events.map((event) =>

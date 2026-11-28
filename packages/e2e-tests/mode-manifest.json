@@ -889,6 +889,35 @@
             "behavior": true
         },
         {
+            "path": "tests/historian-kept-facts.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "Real OpenCode 1 and OpenCode 2 publish only the first two facts from a three-compartment mock reply when the final compartment is discarded; host PID lsof proves throwaway store containment.",
+            "contract_refs": [
+                "S2-MIGRATION"
+            ],
+            "hosts": [
+                "opencode",
+                "opencode2"
+            ],
+            "divergences": [
+                {
+                    "host": "pi",
+                    "reason": "Pi shares the parser and fact selection and exercises its own historian publication at unit level.",
+                    "contract_ref": "packages/pi-plugin/src/pi-historian-runner.test.ts"
+                },
+                {
+                    "host": "omp",
+                    "reason": "OMP uses the same historian runner as Pi, whose unit test exercises publication after discarding the last summary.",
+                    "contract_ref": "packages/pi-plugin/src/pi-historian-runner.test.ts"
+                }
+            ],
+            "behavior": true
+        },
+        {
             "path": "tests/subagent-temperature-hosts.test.ts",
             "tier": "ts-only",
             "invocation": {

@@ -10,8 +10,8 @@ import "./quiet-live-log";
  *
  * Every case is a single complete `<output>` document: the Rust parser additionally
  * rejects outputs without one root, which the TypeScript parser does not check.
- * Side-channel anchor prefixes (`[at_compartment=N] fact`) are Rust-only and are kept
- * out of these cases.
+ * A user observation such as `* [at_compartment=1] Prefers short answers` is
+ * only parsed with an anchor in Rust, so observation bullets here are bare.
  *
  * Run: bun crates/mc-module/gen/gen-historian-parse-golden.ts
  */
@@ -28,7 +28,7 @@ const { parseCompartmentOutput } = parserMod as {
 
 interface ParsedTs {
     compartments: Array<Record<string, unknown>>;
-    facts: Array<{ category: string; content: string }>;
+    facts: Array<{ category: string; content: string; originCompartmentIndex?: number }>;
     droppedFactBlocks: number;
     droppedFacts: number;
     events: Array<{ kind: string; atCompartment: number | null; fields: Record<string, string> }>;
@@ -62,7 +62,7 @@ function normalize(parsed: ParsedTs) {
         facts: parsed.facts.map((f) => ({
             category: f.category,
             content: f.content,
-            origin_compartment_index: null,
+            origin_compartment_index: asNumber(f.originCompartmentIndex),
         })),
         dropped_fact_blocks: parsed.droppedFactBlocks,
         dropped_facts: parsed.droppedFacts,
@@ -237,6 +237,18 @@ ${tiers("first")}
 ${tiers("second")}
 </compartment>
 </compartments>
+<facts><PROJECT_RULES>
+* [at_compartment=1 messages=5-6] About third.
+* [at_compartment=2 messages=1,2] About first.
+* [at_compartment=3] About second.
+* [at_compartment=0] Zero stays.
+* [at_compartment=9] Out of range stays.
+* [at_compartment=unknown] Unknown anchor is not part of the fact.
+* [at_compartment=2 messages=1,2,3,4] Too many ranges leave the anchor unknown.
+* [at_compartment=9007199254740992] An unsafe index leaves the anchor unknown.
+* [at_compartment=2 messages=9007199254740992] An unsafe range leaves the anchor unknown.
+* An old reply has no fact anchor.
+</PROJECT_RULES></facts>
 <events><causal_incident at_compartment="1"><summary>About third.</summary></causal_incident>
 <trajectory_correction at_compartment="3"><summary>About second.</summary></trajectory_correction>
 <causal_incident at_compartment="0"><summary>Zero stays.</summary></causal_incident>

@@ -399,7 +399,7 @@ pub fn parse_compartment_output(
         for item_caps in fact_item_regex().captures_iter(block) {
             let raw = item_caps.get(1).map(|m| m.as_str()).unwrap_or_default();
             let unescaped = unescape_xml(raw.trim());
-            let (origin_compartment_index, content) = split_anchor_prefix(&unescaped);
+            let (origin_compartment_index, content) = split_fact_anchor_prefix(&unescaped);
             if !content.is_empty() {
                 facts.push(FactCandidate {
                     category: category.to_string(),
@@ -470,8 +470,7 @@ pub fn parse_compartment_output(
     // emits them out of order, re-point each in-range anchor at the same
     // compartment's sorted position, since every consumer indexes the sorted
     // list. Out-of-range anchors are left for validation to discard. Mirrors the
-    // TypeScript parser; the Rust-only fact and observation anchors use the same
-    // convention and are remapped too.
+    // TypeScript parser. Rust-only observation anchors use the same convention.
     let mut emitted_order: Vec<usize> = (0..compartments.len()).collect();
     emitted_order.sort_by_key(|&emitted| compartments[emitted].start_message);
     let mut sorted_position = vec![0_u64; compartments.len()];
@@ -1382,6 +1381,29 @@ fn split_anchor_prefix(text: &str) -> (Option<u64>, String) {
     (None, text.trim().to_string())
 }
 
+fn split_fact_anchor_prefix(text: &str) -> (Option<u64>, String) {
+    let Some(caps) = fact_anchor_regex().captures(text) else {
+        return (None, text.trim().to_string());
+    };
+    let safe_ordinal = |value: &str| {
+        value
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&index| index < (1_u64 << 53))
+    };
+    let content = caps[3].trim().to_string();
+    let ranges_valid = caps.get(2).is_none_or(|ranges| {
+        ranges.as_str().split(',').count() <= 3
+            && ranges
+                .as_str()
+                .split([',', '-'])
+                .all(|end| safe_ordinal(end).is_some())
+    });
+    let anchor = ranges_valid.then(|| safe_ordinal(&caps[1])).flatten();
+    (anchor, content)
+}
+
 /// Decode the five predefined XML entities in a single left-to-right pass, so
 /// every entity is decoded exactly once. Chained replacements that decode
 /// `&amp;` first would turn the escaped literal `&amp;lt;` into `<` instead of
@@ -1618,6 +1640,16 @@ fn side_channel_anchor_regex() -> &'static Regex {
     RE.get_or_init(|| {
         Regex::new(
             r#"^\s*[\[(]\s*(?:at_compartment|origin_compartment)\s*=\s*"?(\d+)"?\s*[\])]\s*(.+)$"#,
+        )
+        .unwrap()
+    })
+}
+
+fn fact_anchor_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"^[ \t]*[\[(][ \t]*(?:at_compartment|origin_compartment)[ \t]*=[ \t]*"?([0-9]+|unknown)"?(?:[ \t]+messages[ \t]*=[ \t]*"?([0-9]+(?:[ \t]*-[ \t]*[0-9]+)?(?:[ \t]*,[ \t]*[0-9]+(?:[ \t]*-[ \t]*[0-9]+)?)*)"?)?[ \t]*[\])][ \t]*(?s:(.+))$"#,
         )
         .unwrap()
     })

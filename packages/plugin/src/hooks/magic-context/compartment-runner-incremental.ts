@@ -70,6 +70,7 @@ import {
     buildHistorianWindowTooSmallNotice,
     buildStoredCompartmentsInvalidNotice,
     HISTORIAN_BOUNDARY_HEALING_SLACK,
+    retainAnchoredHistorianFacts,
     shouldDiscardLastHistorianCompartment,
     validateChunkCoverage,
     validateStoredCompartments,
@@ -1155,21 +1156,23 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // above); using it directly made promotion + embedding silently no-op.
         const promotionDirectory = sessionDirectory || deps.directory;
 
-        // Unanchored promotion (facts/observations/primers) is skipped in two
-        // distinct weak-boundary cases:
-        //  - discard-last: the provisional tail compartment was dropped, and facts
-        //    are unanchored so persisted-range facts cannot be separated from
-        //    discarded-tail facts; a reworded re-emission next run would double up.
-        //  - forced final keep: a wrapup's actual final chunk persists its
-        //    weak-lookahead tail for coverage, but nothing durable is extracted
-        //    from a boundary the discard-last heuristic would have distrusted.
-        // A wrapup caller may request final weak-lookahead preservation, but the
-        // runner is authoritative: a token-capped chunk (`chunk.hasMore`) still has
-        // more raw history after it, so it must use normal discard-last healing and
-        // promotion.
+        // An unanchored fact could come from the provisional tail, so only facts
+        // anchored to earlier kept compartments are safe to promote on a weak tail.
+        // Observations and primers still skip the entire weak-tail reply.
         const discardedLast = persistedCompartments.length < emittedCompartments.length;
         const weakLookaheadFinalCompartment = forceKeepLastCompartmentForChunk;
         const skipUnanchoredPromotion = discardedLast || weakLookaheadFinalCompartment;
+        const facts = validatedPass.facts;
+        const publishableFacts = !skipUnanchoredPromotion
+            ? facts
+            : retainAnchoredHistorianFacts(
+                  facts,
+                  weakLookaheadFinalCompartment
+                      ? Math.min(persistedCompartments.length, emittedCompartments.length - 1)
+                      : telemetry.discardedLast
+                        ? persistedCompartments.length
+                        : 0, // Removing a compartment made of unserved rows still skips promotion.
+              );
 
         // Issue #44: gate promotion behind both `memory.enabled` and
         // `memory.auto_promote`. Without this, historian unconditionally
@@ -1312,13 +1315,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             // written/bumped. Promotion is in the SAME transaction as the boundary
             // floor below so a crash cannot advance past facts that never became
             // project memories.
-            if (promotionActive && !skipUnanchoredPromotion) {
+            if (promotionActive && publishableFacts.length > 0) {
                 try {
                     const promotion = promoteSessionFactsDurable(
                         db,
                         sessionId,
                         promotionProjectIdentity,
-                        validatedPass.facts ?? [],
+                        publishableFacts,
                     );
                     promotedFactRefs = promotion.newMemoryRefs;
                     promotedFactCount = promotion.factsPromoted;

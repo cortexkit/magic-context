@@ -4,7 +4,7 @@ import type { HarnessId } from "../../shared/harness";
 import type { ModelInput } from "../../shared/model-resolution";
 import type { PromptArgs } from "../../shared/model-suggestion-retry";
 import type { Database } from "../../shared/sqlite";
-import type { ParsedEvent } from "./compartment-parser";
+import type { ParsedEvent, ParsedFact } from "./compartment-parser";
 import type {
     BoundarySnapshotValidationResult,
     ProtectedTailBoundarySnapshot,
@@ -302,7 +302,7 @@ export type ValidatedHistorianPassResult =
     | {
           ok: true;
           compartments: CandidateCompartment[];
-          facts: Array<{ category: string; content: string }>;
+          facts: ParsedFact[];
           droppedFactBlocks?: number;
           droppedFacts?: number;
           userObservations?: string[];

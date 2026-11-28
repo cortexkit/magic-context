@@ -1,7 +1,7 @@
 import { withContentLanguageDirective } from "../../agents/language-directive";
 import { renderUserFacingFailure } from "../../shared/user-facing-codes";
 import { removeUnsupportedCommitHashes } from "./compartment-commit-hashes";
-import { parseCompartmentOutput } from "./compartment-parser";
+import { type ParsedFact, parseCompartmentOutput } from "./compartment-parser";
 import { mapParsedCompartmentsToChunk } from "./compartment-runner-mapping";
 import type {
     StoredCompartmentRange,
@@ -119,6 +119,19 @@ export function shouldDiscardLastHistorianCompartment(
     return (
         lookaheadMargin <= HISTORIAN_BOUNDARY_HEALING_SLACK &&
         !boundarySplitsCompletedToolArc(previous.endMessage + 1, chunk.completedToolArcs)
+    );
+}
+
+/** A weak tail may only publish facts that name a retained, non-provisional compartment. */
+export function retainAnchoredHistorianFacts(
+    facts: ParsedFact[],
+    trustedCount: number,
+): ParsedFact[] {
+    return facts.filter(
+        ({ originCompartmentIndex }) =>
+            originCompartmentIndex !== undefined &&
+            originCompartmentIndex >= 1 &&
+            originCompartmentIndex <= trustedCount,
     );
 }
 

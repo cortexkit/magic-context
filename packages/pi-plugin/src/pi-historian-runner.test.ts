@@ -1515,6 +1515,43 @@ describe("runPiHistorian", () => {
 		}
 	});
 
+	for (const forceKeepLastCompartment of [false, true]) {
+		it(`stores only earlier facts when Pi ${forceKeepLastCompartment ? "keeps a forced final summary" : "discards the last summary"}`, async () => {
+			const { db } = await runHistorianWith({
+				outputs: [
+					twoCompartmentSuccessXml().replace(
+						"* Pi mid-loop wrapup facts must promote.",
+						"* [at_compartment=1 messages=1] Release tags must be signed.\n* [at_compartment=2 messages=3] Generated schemas must be reviewed.\n* Unattributed facts do not identify an origin.",
+					),
+				],
+				providerMessages: rawMessages(5),
+				boundarySnapshot: makeBoundarySnapshot({
+					protectedTailStart: 5,
+					protectedTailStartMessageId: "m5",
+					eligibleEndOrdinal: 5,
+					eligibleEndMessageId: "m4",
+					rawMessageCountAtTrigger: 5,
+					rawLastMessageIdAtTrigger: "m5",
+				}),
+				forceKeepLastCompartment,
+			});
+			try {
+				expect(
+					getCompartments(db, "ses-historian").map(
+						({ endMessage }) => endMessage,
+					),
+				).toEqual(forceKeepLastCompartment ? [2, 4] : [2]);
+				expect(
+					getMemoriesByProject(db, resolveProjectIdentity(process.cwd())).map(
+						({ content }) => content,
+					),
+				).toEqual(["Release tags must be signed."]);
+			} finally {
+				closeQuietly(db);
+			}
+		});
+	}
+
 	it("keeps the provisional final compartment during emergency recovery", async () => {
 		const { db } = await runHistorianWith({
 			outputs: [twoCompartmentSuccessXml()],
