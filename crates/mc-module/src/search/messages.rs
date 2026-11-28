@@ -226,7 +226,8 @@ mod attribution_tests {
         tool.status = ToolStatus::Error;
         part.omitted = true;
         // Keep the old digest here to isolate content-based reconciliation.
-        // The runner's ordinary transcript-change notice also invalidates the suffix.
+        // In a live session the runner's transcript-change notice also
+        // invalidates the search index from the changed message on.
         reconcile(
             &mut conn,
             &IndexGeneration::default(),
