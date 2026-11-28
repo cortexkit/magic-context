@@ -6,6 +6,8 @@ function harnessReturning(data: unknown): TestHarness {
     clientInstance: { session: { prompt: async () => ({ data }) } },
     opencodeInstance: { stdout: () => "", stderr: () => "" },
     spawnOptions: {},
+    // Each prompt starts a new user turn on the mock provider's prefix validator.
+    mock: { newUserTurn: () => {} },
     expectMagicContext: false,
   });
 }

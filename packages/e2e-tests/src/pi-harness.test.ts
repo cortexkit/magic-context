@@ -2,6 +2,11 @@ import { describe, expect, it } from "bun:test";
 import { PiTestHarness } from "./pi-harness";
 import { PiRpcProtocol } from "./pi-runner/rpc-client";
 
+// Each prompt starts a new user turn on the mock provider's prefix validator;
+// these tests drive the RPC protocol only and need no provider behind it, so
+// the stand-in has no recorded request either.
+const noTurnMock = { newUserTurn: () => {}, lastRequest: () => null };
+
 describe("Pi prompt completion", () => {
   it("waits for the submitted user turn and its ceiling-nudge continuation to settle", async () => {
     const protocol = new PiRpcProtocol();
@@ -34,7 +39,7 @@ describe("Pi prompt completion", () => {
       },
     };
     const h: PiTestHarness = Object.assign(Object.create(PiTestHarness.prototype), {
-      rpc, expectMagicContext: false, turns: [],
+      rpc, mock: noTurnMock, expectMagicContext: false, turns: [],
     });
     const result = await h.sendPrompt("submitted", { timeoutMs: 200 });
     expect(result.sessionId).toBe("s1");
@@ -87,7 +92,7 @@ describe("Pi prompt completion", () => {
       },
     };
     const h: PiTestHarness = Object.assign(Object.create(PiTestHarness.prototype), {
-      host: "omp", rpc, expectMagicContext: false, turns: [],
+      host: "omp", rpc, mock: noTurnMock, expectMagicContext: false, turns: [],
     });
 
     const result = await h.sendPrompt("submitted", { timeoutMs: 200 });
@@ -157,7 +162,7 @@ describe("Pi prompt completion", () => {
       },
     };
     const h: PiTestHarness = Object.assign(Object.create(PiTestHarness.prototype), {
-      host: "omp", rpc, expectMagicContext: false, turns: [],
+      host: "omp", rpc, mock: noTurnMock, expectMagicContext: false, turns: [],
     });
 
     const result = await h.sendPrompt("user turn 22: continue.", { timeoutMs: 2_000 });
@@ -229,7 +234,7 @@ describe("Pi prompt completion", () => {
       },
     };
     const h: PiTestHarness = Object.assign(Object.create(PiTestHarness.prototype), {
-      host: "omp", rpc, expectMagicContext: false, turns: [],
+      host: "omp", rpc, mock: noTurnMock, expectMagicContext: false, turns: [],
     });
 
     const result = await h.sendPrompt("user turn 22: continue.", { timeoutMs: 2_000 });
@@ -266,7 +271,7 @@ describe("Pi prompt completion", () => {
       },
     };
     const h: PiTestHarness = Object.assign(Object.create(PiTestHarness.prototype), {
-      host: "omp", rpc, expectMagicContext: false, turns: [],
+      host: "omp", rpc, mock: noTurnMock, expectMagicContext: false, turns: [],
     });
 
     let failure = "";
@@ -303,6 +308,7 @@ describe("Pi prompt completion", () => {
       },
     };
     const mock = {
+      newUserTurn: () => {},
       lastRequest: () => ({
         receivedAt: 1,
         method: "POST",
