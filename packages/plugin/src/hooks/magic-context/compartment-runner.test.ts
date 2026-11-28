@@ -3571,9 +3571,12 @@ describe("registerActiveCompartmentRun", () => {
 });
 
 it.each([
-    false,
-    true,
-])("the recovery reservation uses emergency geometry and reports atomic backoff=%s", async (backoff) => {
+    [
+        "the recovery reservation uses the emergency cap rather than the stored boundary geometry",
+        false,
+    ],
+    ["the recovery reservation reports the atomic backoff and next eligible time", true],
+] as const)("%s", async (_name, backoff) => {
     const sessionId = `ses-recovery-reserve-${backoff}`;
     useTempDataHome("compartment-runner-recovery-quota-");
     createOpenCodeDb(sessionId, [
