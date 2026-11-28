@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { gaDatabasePath, V2StoreReader } from "../../../plugin/src/v2/store-reader";
@@ -66,13 +66,50 @@ const toolImage = (body: Body) => {
 	);
 };
 
-type Scenario = "attachment" | "missing-blob" | "tool-result";
+// Scenarios:
+// - attachment, tool-result: the image itself.
+// - missing-blob: the blob row is gone before the fold; the host renders its own
+//   "[media unavailable: ...]" text, and so must the restore.
+// - deleted-after-read: the blob is deleted after the first restore. A restored row keeps
+//   its rendering for the life of the process: every later pass serves the rendering of
+//   the first restore, so a pass that changes nothing sends the same bytes as the one
+//   before it (the host itself never deletes a blob a live row refers to). After a
+//   restart the first restore reads the store as it is then and sends the host's own
+//   stand-in, byte for byte.
+// - empty-image, empty-text-file, empty-directory: an empty payload (inline `data: ""`
+//   on 2.0 and 2.1, a zero-byte blob on 2.3+) is a real attachment the host renders (an
+//   empty image as `data:image/png;base64,`, a folder as its "Attached directory" line),
+//   and the restore must send exactly that, not a note.
+type Scenario =
+	| "attachment"
+	| "missing-blob"
+	| "deleted-after-read"
+	| "tool-result"
+	| "empty-image"
+	| "empty-text-file"
+	| "empty-directory";
 const scenarios: Scenario[] = hasMediaBlob
-	? ["attachment", "missing-blob", "tool-result"]
-	: ["attachment", "tool-result"];
+	? [
+			"attachment",
+			"missing-blob",
+			"deleted-after-read",
+			"tool-result",
+			"empty-image",
+			"empty-text-file",
+			"empty-directory",
+		]
+	: ["attachment", "tool-result", "empty-image", "empty-text-file", "empty-directory"];
+
+/** The host's own stand-in for pixel.png once its blob is gone, as OpenCode 2.3.2 and 2.4.2 send it. */
+const MISSING_PIXEL =
+	'[{"type":"input_text","text":"\\n\\nAttached file: pixel.png\\n\\n[media unavailable: pixel.png (image/png)]"}]';
 
 for (const scenario of scenarios) {
-	test(`a blob-backed ${scenario} restored after a host fold reaches the provider as the host renders it (OpenCode ${version})`, async () => {
+	const name =
+		scenario === "deleted-after-read"
+			? "a restored row keeps its rendering for the life of the process, and a restart after its blob was deleted sends the host's stand-in"
+			: `a blob-backed ${scenario} restored after a host fold reaches the provider as the host renders it`;
+	test(`${name} (OpenCode ${version})`, async () => {
 		const fixture = isolation();
 		const logPath = join(fixture.root, "magic-context.log");
 		fixture.env.MAGIC_CONTEXT_LOG_PATH = logPath;
@@ -153,6 +190,16 @@ for (const scenario of scenarios) {
 			if (scenario === "tool-result") {
 				await turn("IMAGE-TURN read pixel.png");
 				expect(issued).toBe(true);
+			} else if (scenario === "empty-text-file") {
+				await turn("IMAGE-TURN what is in these notes?", [
+					{ uri: "data:text/plain;base64,", name: "notes.txt" },
+				]);
+			} else if (scenario === "empty-directory") {
+				const directory = join(host.cwd, "empty-dir");
+				mkdirSync(directory);
+				await turn("IMAGE-TURN what is in this folder?", [
+					{ uri: `file://${directory}`, name: "empty-dir" },
+				]);
 			} else {
 				await turn("IMAGE-TURN what is in this image?", [
 					{ uri: `data:image/png;base64,${PNG_BASE64}`, name: "pixel.png" },
@@ -163,6 +210,7 @@ for (const scenario of scenarios) {
 			const databasePath = gaDatabasePath(host.env.XDG_DATA_HOME!, "latest", host.env);
 			const reader = new V2StoreReader(databasePath);
 			let reference: string | undefined;
+			let rowID: string | undefined;
 			try {
 				const history = reader.history(session.id);
 				if (scenario === "tool-result") {
@@ -177,22 +225,22 @@ for (const scenario of scenarios) {
 					const row = history.find(
 						(entry) => entry.type === "user" && JSON.stringify(entry.data).includes("IMAGE-TURN"),
 					);
+					rowID = row?.id;
 					const [stored] = (row?.data.files ?? []) as StoredFile[];
 					evidence.storedFile = {
 						...stored,
 						data: stored?.data === undefined ? undefined : `<${stored.data.length} chars>`,
 					};
 					reference = stored?.uri;
-					if (!hasMediaBlob) expect(stored?.data).toBe(PNG_BASE64);
+					const empty = scenario === "empty-text-file" || scenario === "empty-directory";
+					if (!hasMediaBlob) expect(stored?.data).toBe(empty ? "" : PNG_BASE64);
 				}
 			} finally {
 				reader.close();
 			}
 			if (hasMediaBlob) expect(reference).toMatch(/^media:[0-9a-f]{64}$/);
 			else expect(reference === undefined || reference.startsWith("data:")).toBe(true);
-
-			if (scenario === "missing-blob") {
-				// The blob is gone, as after the host's own cleanup: the host renders its stand-in.
+			const deleteBlob = () => {
 				const db = openTestDb(databasePath);
 				try {
 					db.prepare("DELETE FROM blob_ref WHERE hash = ?").run(reference!.slice(6));
@@ -200,26 +248,70 @@ for (const scenario of scenarios) {
 				} finally {
 					db.close();
 				}
+			};
+			/** Stop the host, optionally edit its store while it is down, and start it again. */
+			const restart = async (whileStopped?: () => void) => {
+				await host.stopHost();
+				whileStopped?.();
+				host = await spawnOpencode2({
+					...options,
+					existingIsolation: { root: host.root, env: host.env, cwd: host.cwd },
+					existingMock: { mock, baseURL: host.mockBaseURL },
+				});
+				client = connect();
+				await waitForPluginActive(client, host.cwd);
+			};
+
+			// The blob is gone, as after the host's own cleanup: the host renders its stand-in.
+			if (scenario === "missing-blob") deleteBlob();
+			if (scenario === "empty-image") {
+				// An image with no bytes: a zero-byte blob, or `data: ""` where rows are inline.
+				// The host is stopped while its store is edited, then reads the row afresh.
+				await restart(() => {
+					const db = openTestDb(databasePath);
+					try {
+						if (hasMediaBlob)
+							db.prepare("UPDATE blob SET data = ?, bytes = 0 WHERE hash = ?").run(
+								new Uint8Array(0),
+								reference!.slice(6),
+							);
+						else
+							db.prepare(
+								"UPDATE session_message SET data = json_set(data, '$.files[0].data', '') WHERE id = ?",
+							).run(rowID!);
+					} finally {
+						db.close();
+					}
+				});
 			}
 
 			mock.setDefault({ text: "pressure answer", usage: { input_tokens: 15_000, output_tokens: 10 } });
 			// The host's own rendering of the row, before any checkpoint exists.
 			const hostRendered = element((await turn("PRESSURE-TURN")).at(-1)!);
 			evidence.hostRendered = hostRendered;
-			expect(hostRendered).toContain(scenario === "missing-blob" ? "media unavailable" : PNG_BASE64);
+			expect(hostRendered).toContain(
+				{
+					"missing-blob": "media unavailable",
+					"empty-image": '"image_url":"data:image/png;base64,"',
+					"empty-text-file": "Attached file: notes.txt",
+					"empty-directory": "Attached directory: ",
+				}[scenario as string] ?? PNG_BASE64,
+			);
 			mock.setDefault({ text: "ok", usage: { input_tokens: 100, output_tokens: 20 } });
-			const after = [await turn("AFTER-FOLD-1"), await turn("AFTER-FOLD-2")];
+			const after = [await turn("AFTER-FOLD-1")];
+			// The first restore above read the blob. Deleted now, it is still served in this
+			// process (the row keeps its rendering), and the host's stand-in after a restart.
+			if (scenario === "deleted-after-read") deleteBlob();
+			after.push(await turn("AFTER-FOLD-2"));
 
 			// A fresh process has seen no host media asset in any draft yet.
-			await host.stopHost();
-			host = await spawnOpencode2({
-				...options,
-				existingIsolation: { root: host.root, env: host.env, cwd: host.cwd },
-				existingMock: { mock, baseURL: host.mockBaseURL },
-			});
-			client = connect();
-			await waitForPluginActive(client, host.cwd);
+			await restart();
 			after.push(await turn("AFTER-RESTART-1"));
+			const expected = [
+				hostRendered,
+				hostRendered,
+				scenario === "deleted-after-read" ? MISSING_PIXEL : hostRendered,
+			];
 
 			// Precondition: the host checkpointed after the image row, so the image reaches
 			// the request only through Magic Context's restore.
@@ -235,7 +327,8 @@ for (const scenario of scenarios) {
 				check.close();
 			}
 			evidence.restored = after.map((bodies) => bodies.map(element));
-			for (const bodies of after) for (const body of bodies) expect(element(body)).toBe(hostRendered);
+			for (const [index, bodies] of after.entries())
+				for (const body of bodies) expect(element(body)).toBe(expected[index]!);
 			expect(log()).not.toContain("attachment replaced by a note");
 			// Every database the host holds open is inside this test's throwaway root.
 			const databases = inspectOpenFiles(host.pid!, host.root, host.env).filter((path) =>
