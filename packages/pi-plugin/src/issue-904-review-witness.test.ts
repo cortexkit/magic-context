@@ -226,13 +226,34 @@ describe("issue 904 review: the served ctx_reduce record", () => {
 		expect(prefixes(before.bytes).length).toBeGreaterThan(0);
 
 		// The database refuses only the write that would record the new answer.
-		db.exec(`CREATE TRIGGER issue_904_review_record_write
+		// The replay document lives in session_meta's trailing_blank_decisions
+		// column, or in session_meta_chunks rows for it once the collection is
+		// stored in chunks; refuse the write in whichever place holds it.
+		const chunked = !!db
+			.prepare(
+				"SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_meta_chunks'",
+			)
+			.get();
+		const refusal = "BEGIN SELECT RAISE(ABORT, 'database is locked'); END";
+		const triggers = chunked
+			? ["INSERT", "UPDATE"].map(
+					(event) => `CREATE TRIGGER issue_904_review_record_write_${event}
+			BEFORE ${event} ON session_meta_chunks
+			WHEN NEW.column_name = 'trailing_blank_decisions'
+				AND CAST(NEW.body AS TEXT) LIKE '%piCtxReduceCallable%'
+			${refusal}`,
+				)
+			: [
+					`CREATE TRIGGER issue_904_review_record_write_UPDATE
 			BEFORE UPDATE OF trailing_blank_decisions ON session_meta
 			WHEN NEW.trailing_blank_decisions LIKE '%piCtxReduceCallable%'
-			BEGIN SELECT RAISE(ABORT, 'database is locked'); END`);
+			${refusal}`,
+				];
+		for (const trigger of triggers) db.exec(trigger);
 		s.setActive(WITHOUT_REDUCE);
 		const removed = await s.serve();
-		db.exec("DROP TRIGGER issue_904_review_record_write");
+		db.exec("DROP TRIGGER IF EXISTS issue_904_review_record_write_INSERT");
+		db.exec("DROP TRIGGER IF EXISTS issue_904_review_record_write_UPDATE");
 		expect(removed.permitted).toBe(true);
 		expect(prefixes(removed.bytes)).toEqual([]);
 		// The record was not written.
