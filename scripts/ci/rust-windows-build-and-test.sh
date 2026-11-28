@@ -94,8 +94,9 @@ probe project-publication 3m context_db::tests::a_publish_records_the_sessions_p
 probe primer-publication 3m context_db::tests::a_runs_events_and_primer_candidate_land_with_its_summaries
 
 # Run the same test targets as cargo test, but let the next executable start
-# even if one times out. Collect results for both feature sets before moving
-# to the next target.
+# even if one times out. Each target runs twice, with the default features and
+# with the features the released module is built with (the `live` list above);
+# collect both results before moving to the next target.
 test_module_binary lib 45m --lib
 test_module_binary bin 3m --bin ck-mc
 for test_file in crates/mc-module/tests/*.rs; do
