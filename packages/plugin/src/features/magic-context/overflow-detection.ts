@@ -267,33 +267,32 @@ function extractExplicitHttpStatus(error: unknown): number | undefined {
     return undefined;
 }
 
-function hasColdRequestCode(error: unknown): boolean {
-    const seen = new Set<unknown>();
-    const pending = [error];
-    while (pending.length > 0) {
-        const value = pending.pop();
-        if (!value || seen.has(value)) continue;
-        seen.add(value);
-        if (typeof value === "string" && value.trimStart().startsWith("{")) {
-            try {
-                pending.push(JSON.parse(value));
-            } catch {
-                // A response body may be plain text rather than a JSON error envelope.
-            }
-        } else if (typeof value === "object") {
-            const record = value as Record<string, unknown>;
-            if (record.code === COLD_REQUEST_CODE) return true;
-            pending.push(
-                record.error,
-                record.data,
-                record.cause,
-                record.response,
-                record.responseBody,
-                record.body,
-            );
-        }
+function hasColdRequestEnvelopeCode(value: unknown): boolean {
+    if (!value || typeof value !== "object") return false;
+    const record = value as { code?: unknown; error?: { code?: unknown } };
+    return record.code === COLD_REQUEST_CODE || record.error?.code === COLD_REQUEST_CODE;
+}
+
+function hasColdRequestBodyCode(body: unknown): boolean {
+    if (typeof body !== "string" || !body.trimStart().startsWith("{")) return false;
+    try {
+        return hasColdRequestEnvelopeCode(JSON.parse(body));
+    } catch {
+        return false;
     }
-    return false;
+}
+
+function hasColdRequestCode(error: unknown): boolean {
+    if (typeof error === "string") return hasColdRequestBodyCode(error);
+    if (!error || typeof error !== "object") return false;
+    const record = error as { response?: { body?: unknown }; data?: { responseBody?: unknown } };
+    // OpenCode 2 terminal errors and OpenCode 1 events keep their HTTP bodies
+    // at different paths. Do not search request data attached to an error.
+    return (
+        hasColdRequestEnvelopeCode(error) ||
+        hasColdRequestBodyCode(record.response?.body) ||
+        hasColdRequestBodyCode(record.data?.responseBody)
+    );
 }
 
 /**

@@ -252,19 +252,37 @@ describe("overflow-detection / detectOverflow", () => {
         expect(parseReportedLimit("attachment too large (limit 350,000)")).toBeUndefined();
     });
 
+    // JSON escapes keep these cases independent of the plain-text code match.
+    const codeBody = String.raw`{"error":{"message":"Refused","code":"cold\u005frequest_too_large"}}`;
     test.each([
-        { code: "cold_request_too_large", message: "Refused" },
-        { error: { code: "cold_request_too_large", message: "Refused" } },
-        {
-            name: "ContextOverflowError",
-            data: {
-                message: "Refused",
-                responseBody: '{"error":{"code":"cold_request_too_large"}}',
-            },
-        },
-        "cold_request_too_large: Refused",
-    ])("recognises a provider code independently of wording: %j", (error) => {
+        ["top-level code", { code: "cold_request_too_large", message: "Refused" }],
+        ["nested error code", { error: { code: "cold_request_too_large", message: "Refused" } }],
+        ["OpenCode 2 HTTP body", codeBody],
+        ["OpenCode 2 terminal response body", { message: "Refused", response: { body: codeBody } }],
+        [
+            "OpenCode 1 event response body",
+            { name: "ContextOverflowError", data: { message: "Refused", responseBody: codeBody } },
+        ],
+        ["plain-text code", "cold_request_too_large: Refused"],
+    ])("recognises the %s without another overflow signal", (_name, error) => {
         expect(detectOverflow(error).isOverflow).toBe(true);
+    });
+
+    test.each([
+        ["cause", { message: "Refused", cause: { code: "cold_request_too_large" } }],
+        ["direct body", { message: "Refused", body: codeBody }],
+        ["direct responseBody", { message: "Refused", responseBody: codeBody }],
+        ["direct data code", { message: "Refused", data: { code: "cold_request_too_large" } }],
+        [
+            "nested response wrapper",
+            { message: "Refused", response: { body: JSON.stringify({ body: codeBody }) } },
+        ],
+        [
+            "request content",
+            { message: "Refused", requestBodyValues: { code: "cold_request_too_large" } },
+        ],
+    ])("does not look for structured refusal codes under %s", (_name, error) => {
+        expect(detectOverflow(error).isOverflow).toBe(false);
     });
 
     const groqTpm =
