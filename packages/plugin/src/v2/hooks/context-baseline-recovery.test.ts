@@ -1,5 +1,9 @@
 import { expect, spyOn, test } from "bun:test";
 import { getCompartments } from "../../features/magic-context/compartment-storage";
+import {
+    patchSessionMeta,
+    sessionMetaFixtureRow,
+} from "../../features/magic-context/__tests__/session-meta-fixture";
 import { clearCachedM0M1 } from "../../features/magic-context/storage-meta-shared";
 import { getSlot } from "../../hooks/magic-context/lkg-slot";
 import * as renderOptions from "../../hooks/magic-context/render-options";
@@ -45,11 +49,13 @@ function storeIDs(f: Oc2ContextFixture, after: number) {
 }
 
 function cached(f: Oc2ContextFixture) {
-    return f.db
-        .prepare(
-            "SELECT cached_m0_last_baseline_end_message_id AS id, cached_m0_bytes IS NOT NULL AS hasBytes FROM session_meta WHERE session_id = ?",
-        )
-        .get(f.session);
+    const row = sessionMetaFixtureRow(f.db, f.session);
+    return row
+        ? {
+              id: row.cached_m0_last_baseline_end_message_id,
+              hasBytes: row.cached_m0_bytes === null || row.cached_m0_bytes === undefined ? 0 : 1,
+          }
+        : null;
 }
 
 function deleteRow(f: Oc2ContextFixture, id: string) {
@@ -421,9 +427,7 @@ test("a recovered null cached boundary logs one removal of covered instructions"
         f.compartment(13);
         deleteRow(f, old.id);
         clearCachedM0M1(f.db, f.session);
-        f.db
-            .prepare("UPDATE session_meta SET cached_m0_bytes = ? WHERE session_id = ?")
-            .run(Buffer.from("frozen baseline"), f.session);
+        patchSessionMeta(f.db, f.session, { cached_m0_bytes: Buffer.from("frozen baseline") });
         await f.restart();
 
         const first = await f.pass();

@@ -19,6 +19,7 @@ import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
 } from "./context-handler";
+import { patchSessionMeta } from "../../plugin/src/features/magic-context/__tests__/session-meta-fixture";
 import { PiContextDeadlineError } from "./pi-context-budget";
 import { piMessageEntryFingerprint } from "./pi-message-identity";
 import {
@@ -257,14 +258,11 @@ test("issue 920: a once-guard an older build wrote to the shared ledger still pr
 		// declared repair, which the legacy guard says call-0 already had.
 		const seed = seedDuplicates(db, "legacy", { count: 2, servedBoth: true });
 		const spent = JSON.stringify(["tool", 1_000, "call-0"]);
-		db.prepare(
-			"UPDATE session_meta SET merged_reasoning_stripped_ids = ? WHERE session_id = ?",
-		).run(
-			JSON.stringify([
+		patchSessionMeta(db, seed.sessionId, {
+			merged_reasoning_stripped_ids: JSON.stringify([
 				encodePiContentDecision("tag-identity-repair-once", spent),
 			]),
-			seed.sessionId,
-		);
+		});
 		const outcome = adopt(db, seed);
 		expect(outcome.rebuilds.map((repair) => repair.kept)).toEqual([4]);
 		expect(unmerged(db, seed.sessionId)).toBe(1);

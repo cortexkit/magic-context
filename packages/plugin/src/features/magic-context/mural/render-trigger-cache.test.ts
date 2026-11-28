@@ -116,7 +116,7 @@ test("logs the nonvision skip once per session and model only when the mural is 
     const logs = spyOn(logger, "sessionLog").mockImplementation(() => {});
     try {
         const resolve = (model: string, session: string, enabled = true) =>
-            resolveMuralWire(db, "git:cache", model, enabled, 1, "persist", session);
+            resolveMuralWire(db, "git:cache", model, enabled, 1, "persist", undefined, session);
         resolve("unknown/text", "s1", false);
         expect(logs).not.toHaveBeenCalled();
 

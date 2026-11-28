@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runMigrations } from "../src/features/magic-context/migrations";
+import { initializeDatabase } from "../src/features/magic-context/storage-db";
 import { createTestTempDirFromPath } from "../src/shared/test-temp-dir";
 
 import { type CacheBustEvent, type SubcWakeClient, SubcWakeEventTransport } from "./cache-bust-sentinel";
@@ -72,7 +74,8 @@ describe("subagent failure sentinel wake module", () => {
         const root = temporaryDirectory("prefrontal-wake-failure-");
         const db = new Database(join(root, "context.db"));
         try {
-            db.exec(readFileSync(join(import.meta.dir, "../../../crates/mc-module/tests/fixtures/context-db-schema.sql"), "utf8"));
+            initializeDatabase(db as never);
+            runMigrations(db as never);
             db.query("INSERT INTO subagent_invocations (session_id, harness, subagent, task, started_at, ended_at, status, error) VALUES ('ses_a', 'opencode', 'historian', 'historian', ?, ?, 'failed', 'permission denied 17')")
                 .run(NOW - 1_100, NOW - 1_000);
         } finally { db.close(false); }

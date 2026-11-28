@@ -3,6 +3,7 @@ import {
     estimateImageTokensFromDataUrl,
     estimateNativeMediaImageTokens,
     estimateToolAttachmentImageTokens,
+    isInlineNativeMediaImage,
 } from "./image-token-estimate";
 import { opaqueThinkingCost } from "./opaque-thinking";
 import type { MessageLike } from "./transform-operations";
@@ -264,10 +265,14 @@ export function hasCountableParts(message: MessageLike): boolean {
                 return p.content !== undefined || p.result !== undefined || p.output !== undefined;
             case "step-start":
             case "step-finish":
+            // OpenCode 2 uses effort to select a reasoning setting, not prompt content.
+            case "effort":
                 return true;
             // Inline images use the shared dimension-based estimate; other attachments have no bound.
             case "file":
                 return typeof p.url === "string" && p.url.startsWith("data:image/");
+            case "media":
+                return isInlineNativeMediaImage(p);
             default:
                 return false;
         }

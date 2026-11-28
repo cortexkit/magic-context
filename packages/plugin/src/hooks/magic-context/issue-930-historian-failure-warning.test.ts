@@ -152,6 +152,9 @@ async function runHistorian(args: {
             boundarySnapshot: createDefaultBoundarySnapshotForTests(args.sessionId),
             compartmentLeaseHolderId: args.holder,
             memoryEnabled: false,
+            // The fixture answers in the plain compartment format, not the
+            // turn-one envelope a two-turn summary run expects.
+            historianTurnTwo: "off",
             model: HISTORIAN_MODEL,
             // Every run here reads the same chunk; the per-window drain quota
             // would otherwise turn later runs into no-ops.

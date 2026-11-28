@@ -21,7 +21,11 @@ export function rescoreCandidate(
 }
 
 export function buildRescorePrompt(candidates: RescoreCandidate[], key: string, batch: number) {
-    const seeds = selectSeeds(key, batch, 3);
+    // Summary prompts keep one set of examples per session so their prefix
+    // stays cacheable. Rescoring wants different examples for each batch, so
+    // the batch is part of the selection key; this picks the same examples as
+    // a session-and-chunk keyed selection would.
+    const seeds = selectSeeds(`${key}:${batch}`, batch, 3);
     return {
         seedIds: seeds.map((seed) => createHash("sha256").update(seed.block).digest("hex")),
         prompt: `${renderSeedExamplesBlock(seeds)}\n\n<candidates>\n${JSON.stringify(candidates)}\n</candidates>\n${RESCORE_FRAMING}`,

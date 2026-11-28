@@ -72,9 +72,12 @@ function parseStructuredDecision(at: number, message: string, fields: Map<string
     const withVersion = (kind: RunnerDecision["kind"], detail: string, view = version): RunnerDecision | null =>
         view === undefined ? null : { at, kind, version: view, detail, line };
     switch (message) {
-        case "setup":
-            if (!fields.get("harness") || !fields.get("preset")) return null;
-            return { at, kind: "setup", line, detail: `setup (${field("harness")}, preset ${field("preset")}, model ${field("provider")}/${field("model")}, child harness ${field("child_harness")}, window ${field("window_tokens")}, reserve ${field("reserve_tokens")}, applied view ${field("applied_view")}, statement epoch ${field("statement_epoch")}, stamp ${field("statement_stamp")})` };
+        case "setup": {
+            const harness = fields.get("harness");
+            const preset = fields.get("preset");
+            if (!harness || !preset) return null;
+            return { at, kind: "setup", line, setup: { harness, preset }, detail: `setup (${field("harness")}, preset ${field("preset")}, model ${field("provider")}/${field("model")}, child harness ${field("child_harness")}, window ${field("window_tokens")}, reserve ${field("reserve_tokens")}, applied view ${field("applied_view")}, statement epoch ${field("statement_epoch")}, stamp ${field("statement_stamp")})` };
+        }
         case "view accepted": {
             const cut = field("cut");
             const through = cut === "no cut" ? "none" : /^cut through (.+)$/.exec(cut)?.[1] ?? "unlogged";

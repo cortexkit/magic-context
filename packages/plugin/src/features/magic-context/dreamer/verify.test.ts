@@ -626,13 +626,15 @@ describe("runVerify disposition", () => {
                 status: "active",
                 metadataJson: memory.metadataJson,
             });
+            // A verdict on changed content is refused (a skip stays a skip) and
+            // writes nothing; the memory's verification timestamp is not
+            // advanced, so it stays due for the next verification run.
             expect(result).toMatchObject({
                 verified: 0,
                 updated: 0,
                 archived: 0,
-                skipped: 0,
-                remaining: 1,
-                complete: false,
+                skipped: verdict === "skip" ? 1 : 0,
+                refused: verdict === "skip" ? 0 : 1,
             });
         } finally {
             closeQuietly(db);

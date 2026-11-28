@@ -4,7 +4,10 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { patchSessionMeta } from "../features/magic-context/__tests__/session-meta-fixture";
+import {
+    patchSessionMeta,
+    sessionMetaFixtureRow,
+} from "../features/magic-context/__tests__/session-meta-fixture";
 import { runMigrations } from "../features/magic-context/migrations";
 import { copySessionStateForClone } from "../features/magic-context/storage-clone";
 import { initializeDatabase } from "../features/magic-context/storage-db";
@@ -718,16 +721,13 @@ describe("seedV2ForkFromParent", () => {
         insertCompartment(db, PARENT, 1, [3, parentId(4)], [8, parentId(9)]);
         insertTag(db, PARENT, "call_covered", 1, "active", "tool", parentId(5));
         insertTag(db, PARENT, "call_safe", 2, "active", "tool", parentId(2));
-        db.prepare(
-            "UPDATE session_meta SET processed_image_stripped_ids = ? WHERE session_id = ?",
-        ).run(JSON.stringify(["call_covered", "call_safe"]), PARENT);
+        patchSessionMeta(db, PARENT, {
+            processed_image_stripped_ids: JSON.stringify(["call_covered", "call_safe"]),
+        });
         expect(seedV2ForkFromParent({ db, store: reader, sessionId: FORK }).kind).toBe("seeded");
-        expect(
-            forkRows(
-                db,
-                "SELECT processed_image_stripped_ids FROM session_meta WHERE session_id = ?",
-            ),
-        ).toEqual([{ processed_image_stripped_ids: JSON.stringify(["call_safe"]) }]);
+        expect(sessionMetaFixtureRow(db, FORK)?.processed_image_stripped_ids).toBe(
+            JSON.stringify(["call_safe"]),
+        );
     });
 
     it.each([
@@ -856,10 +856,9 @@ describe("seedV2ForkFromParent", () => {
         db.prepare(
             "INSERT INTO pending_ops (session_id, tag_id, operation, queued_at, harness) VALUES (?, 3, 'drop', 1, 'opencode2')",
         ).run(PARENT);
-        db.prepare("UPDATE session_meta SET stripped_placeholder_ids = ? WHERE session_id = ?").run(
-            JSON.stringify([parentId(1), parentId(6)]),
-            PARENT,
-        );
+        patchSessionMeta(db, PARENT, {
+            stripped_placeholder_ids: JSON.stringify([parentId(1), parentId(6)]),
+        });
 
         expect(seedV2ForkFromParent({ db, store: reader, sessionId: FORK }).kind).toBe("seeded");
         expect(inherited(db)).toEqual([{ sequence: 0, start: forkId(1), end: forkId(2) }]);
@@ -870,11 +869,11 @@ describe("seedV2ForkFromParent", () => {
             ),
         ).toEqual([{ message_id: `${forkId(1)}:p0`, status: "dropped" }]);
         expect(forkRows(db, "SELECT tag_id FROM pending_ops WHERE session_id = ?")).toEqual([]);
-        const [meta] = forkRows<{ stripped_placeholder_ids: string }>(
-            db,
-            "SELECT stripped_placeholder_ids FROM session_meta WHERE session_id = ?",
-        );
-        expect(JSON.parse(meta?.stripped_placeholder_ids ?? "[]")).toEqual([forkId(1)]);
+        const placeholders = sessionMetaFixtureRow(db, FORK)?.stripped_placeholder_ids as
+            | string
+            | null
+            | undefined;
+        expect(JSON.parse(placeholders || "[]")).toEqual([forkId(1)]);
     });
 
     it.each([

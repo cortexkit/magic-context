@@ -582,11 +582,10 @@ test("a legacy start floor may follow a non-conversational row without skipping 
 });
 
 function cachedSummary(f: ReturnType<typeof fixture>, id: string) {
-    f.db
-        .prepare(
-            "UPDATE session_meta SET cached_m0_bytes = ?, cached_m0_last_baseline_end_message_id = ? WHERE session_id = 's'",
-        )
-        .run(Buffer.from("served summary"), id);
+    patchSessionMeta(f.db, "s", {
+        cached_m0_bytes: Buffer.from("served summary"),
+        cached_m0_last_baseline_end_message_id: id,
+    });
 }
 
 test("an unplaceable cached boundary is not evidence against a valid native floor", async () => {

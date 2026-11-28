@@ -146,6 +146,9 @@ async function fixture() {
                 },
                 compartmentLeaseHolderId: holder,
                 memoryEnabled: false,
+                // The fixture answers in the plain compartment format, not the
+                // turn-one envelope a two-turn summary run expects.
+                historianTurnTwo: "off",
             }),
         );
     const runs = () =>

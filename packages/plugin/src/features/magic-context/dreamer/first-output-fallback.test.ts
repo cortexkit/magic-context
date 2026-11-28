@@ -367,6 +367,8 @@ describe("map-memories batches", () => {
     );
 });
 
+// A verify run needs more polling time after the answer than the fixed virtual
+// schedule in driveHost steps through, so these runs use real time.
 describe("verify batches", () => {
     function verifyArgs(client: unknown) {
         const db = freshDb();
@@ -392,7 +394,7 @@ describe("verify batches", () => {
         async () => {
             const host = opencodeHost({ [PRIMARY]: "dead" }, verifyAnswer);
 
-            const result = await driveHost(host, () => runVerify(verifyArgs(host.client)), "dead");
+            const result = await runVerify(verifyArgs(host.client));
 
             expect(result).toMatchObject({ verified: 5, remaining: 0, complete: true });
             expect(host.sent).toEqual([PRIMARY, FALLBACK]);
@@ -405,7 +407,7 @@ describe("verify batches", () => {
         async () => {
             const host = opencodeHost({ [PRIMARY]: "slow" }, verifyAnswer);
 
-            const result = await driveHost(host, () => runVerify(verifyArgs(host.client)), "slow");
+            const result = await runVerify(verifyArgs(host.client));
 
             expect(result).toMatchObject({ verified: 5, remaining: 0, complete: true });
             expect(host.sent).toEqual([PRIMARY]);

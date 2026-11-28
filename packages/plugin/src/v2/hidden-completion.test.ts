@@ -2150,6 +2150,7 @@ describe("curate validation over the OpenCode 2 tool-loop transcript", () => {
         expect(inspectCurateMemoryOperations(messages)).toEqual({
             totalCalls: 1,
             completedActions: [],
+            refusals: [],
         });
     });
 

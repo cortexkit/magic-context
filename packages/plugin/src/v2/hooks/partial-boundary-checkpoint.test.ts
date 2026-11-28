@@ -164,19 +164,21 @@ test("a session cut by the released plugin restores the unsummarized blocks from
 // A boundary that covers its row whole, with no block index or with the index
 // of the row's last block (where a summary normally ends), restores exactly what it
 // restored before partly summarized rows were handled. Digests of the requests
-// were captured on commit ebf0bf06ea, the last commit before that change.
+// were captured on commit 0b3f0cdcfc, whose renderer did not yet handle partly
+// summarized rows. (On the 0.49 line the reference was ebf0bf06ea; this line
+// renders the same requests to different bytes.)
 const WHOLE_ROW: Record<string, Record<Checkpoint, string>> = {
     none: {
-        manual: "54fbc74d28b4865b",
-        automatic: "16ed9ca72b044e93",
-        legacy: "992053b43a85a8ce",
-        ordinary: "e6009635949306a5",
+        manual: "25d982be8f888726",
+        automatic: "57bfd4f505d2fba4",
+        legacy: "c599354a3f03ed0e",
+        ordinary: "46f8af2c96a36386",
     },
     lastBlock: {
-        manual: "54fbc74d28b4865b",
-        automatic: "16ed9ca72b044e93",
-        legacy: "992053b43a85a8ce",
-        ordinary: "e6009635949306a5",
+        manual: "25d982be8f888726",
+        automatic: "57bfd4f505d2fba4",
+        legacy: "c599354a3f03ed0e",
+        ordinary: "46f8af2c96a36386",
     },
 };
 

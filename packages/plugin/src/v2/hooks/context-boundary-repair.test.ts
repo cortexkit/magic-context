@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { sessionMetaFixtureRow } from "../../features/magic-context/__tests__/session-meta-fixture";
 import { clearCachedM0M1 } from "../../features/magic-context/storage-meta-shared";
 import { NativeFoldReplay } from "../fold/native-replay";
 import { type AdmissionV3, encodeAdmissionV3, IMPORTED_MC_SUMMARY } from "../fold/native-replay-v3";
@@ -66,11 +67,11 @@ function cachedEnd(f: Oc2ContextFixture): string | null {
 }
 
 function cachedBaseline(f: Oc2ContextFixture): { id: string | null; bytes: Buffer | null } {
-    return f.db
-        .prepare(
-            "SELECT cached_m0_last_baseline_end_message_id AS id, cached_m0_bytes AS bytes FROM session_meta WHERE session_id = ?",
-        )
-        .get(f.session) as { id: string | null; bytes: Buffer | null };
+    const row = sessionMetaFixtureRow(f.db, f.session);
+    return {
+        id: (row?.cached_m0_last_baseline_end_message_id as string | null | undefined) ?? null,
+        bytes: (row?.cached_m0_bytes as Buffer | null | undefined) ?? null,
+    };
 }
 
 function prefix(draft: SessionContext, before: string): string {

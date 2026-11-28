@@ -2,6 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { releaseCompartmentLease } from "../../features/magic-context/compartment-lease";
+import { sessionMetaFixtureRow } from "../../features/magic-context/__tests__/session-meta-fixture";
 import {
     appendCompartments,
     clearRecompStaging,
@@ -316,13 +317,16 @@ describe("full recomp staging", () => {
             `UPDATE session_meta SET needs_emergency_recovery = 1,
                 pending_compaction_marker_state = '{"ordinal":46}' WHERE session_id = ?`,
         ).run(sessionId);
-        const cache = () =>
-            db
-                .prepare(
-                    `SELECT cached_m0_bytes, cached_m1_bytes, cached_m0_last_baseline_end_message_id,
-                pending_compaction_marker_state, needs_emergency_recovery FROM session_meta WHERE session_id = ?`,
-                )
-                .get(sessionId);
+        const cache = () => {
+            const row = sessionMetaFixtureRow(db, sessionId);
+            return {
+                cached_m0_bytes: row?.cached_m0_bytes,
+                cached_m1_bytes: row?.cached_m1_bytes,
+                cached_m0_last_baseline_end_message_id: row?.cached_m0_last_baseline_end_message_id,
+                pending_compaction_marker_state: row?.pending_compaction_marker_state,
+                needs_emergency_recovery: row?.needs_emergency_recovery,
+            };
+        };
         const before = { rows: getCompartments(db, sessionId), cache: cache() };
         const beforeWire = rebuildRequest(db, sessionId, 60, true);
         expect(beforeWire.raw[0]).toBe(47);

@@ -281,10 +281,19 @@ describe("runCompartmentAgent wrapup controls", () => {
         const queueStates: boolean[] = [];
         const rawReadStates: boolean[] = [];
         const lockedCompartmentReads: string[] = [];
+        // Only the publish writer counts: reference rows are read earlier, in a
+        // read snapshot of their own, while the summary prompt is built.
+        let writerOpen = false;
+        const exec = db.exec.bind(db);
+        const execSpy = spyOn(db, "exec").mockImplementation((sql) => {
+            if (sql === "BEGIN IMMEDIATE") writerOpen = true;
+            if (sql === "COMMIT" || sql === "ROLLBACK") writerOpen = false;
+            return exec(sql);
+        });
         const prepare = db.prepare.bind(db);
         const prepareSpy = spyOn(db, "prepare").mockImplementation((sql) => {
             if (
-                db.inTransaction &&
+                writerOpen &&
                 /FROM compartments WHERE session_id = \? ORDER BY sequence/.test(sql)
             ) {
                 lockedCompartmentReads.push(sql);
@@ -334,10 +343,11 @@ describe("runCompartmentAgent wrapup controls", () => {
             expect(rawReadStates.every((inTransaction) => !inTransaction)).toBe(true);
             expect(queueStates).toEqual([true]);
             expect(lockedCompartmentReads).toEqual([
-                "SELECT id FROM compartments WHERE session_id = ? ORDER BY sequence DESC LIMIT ?",
+                "SELECT id, start_message AS startMessage, end_message AS endMessage FROM compartments WHERE session_id = ? ORDER BY sequence DESC LIMIT ?",
             ]);
         } finally {
             unregister();
+            execSpy.mockRestore();
             prepareSpy.mockRestore();
             closeQuietly(db);
         }

@@ -164,13 +164,26 @@ test.each([
         ).toBe(true);
         const exec = activeDb.exec.bind(activeDb);
         let attempts = 0;
+        // The replay itself records which saved inputs it served, in a write of its
+        // own; only the admission's writer attempts count here.
+        let inReplay = false;
         execSpy = spyOn(activeDb, "exec").mockImplementation((sql) => {
-            if (sql === "BEGIN IMMEDIATE" && ++attempts === 1)
+            if (sql === "BEGIN IMMEDIATE" && !inReplay && ++attempts === 1)
                 throw Object.assign(new Error("writer busy"), { code: "SQLITE_BUSY" });
             return exec(sql);
         });
         const replay = clonePreservingInstances(input);
-        replaySpy = spyOn(messagesTransform, "tryMessagesTransformLkgReplay");
+        const replayOriginal = messagesTransform.tryMessagesTransformLkgReplay;
+        replaySpy = spyOn(messagesTransform, "tryMessagesTransformLkgReplay").mockImplementation(
+            (...args: Parameters<typeof replayOriginal>) => {
+                inReplay = true;
+                try {
+                    return replayOriginal(...args);
+                } finally {
+                    inReplay = false;
+                }
+            },
+        );
         const tail = imageSource
             ? [
                   hostMessage({
