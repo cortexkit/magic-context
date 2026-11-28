@@ -3063,7 +3063,7 @@ A: Done; no hashes.</p1><p2>Keep 128.68 s.</p2><p3>Done.</p3><p4/></compartment>
         // Pin the entire prompt, including the raw ordinal range and the examples picked by session ID.
         assert_eq!(
             prompt_hash,
-            "276eb9a05a405c02ee189e3dc4e08461e428f07010a94404e858d3f4f46de7df"
+            "077f26c6ad53ceffa1e27f4d0dc95c58d4abf5cc193537e27ef82f69982a2c29"
         );
         let validated = crate::historian_validate::validate_historian_output(
             &historian_output(1, 3, 4),
