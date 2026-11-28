@@ -52,6 +52,7 @@ import {
 	type FailClosedReason,
 	formatFailClosedBlockingMessage,
 } from "@magic-context/core/features/magic-context/fail-closed-block";
+import { EMBEDDING_WORKER_STOP_MAX_MS } from "@magic-context/core/features/magic-context/memory/embedding-worker-client";
 import {
 	isUsableProjectIdentity,
 	resolveProjectIdentityForSession,
@@ -180,7 +181,9 @@ import {
 	signalPiSystemPromptRefreshForProject,
 	trackSessionForProject,
 } from "./context-handler";
+import { piCtxReduceCallable } from "./ctx-reduce-callable-pi";
 import {
+	clearPiChannel1State,
 	markPiChannel1Reduced,
 	maybeChannel1ReminderForToolResult,
 	maybeDeliverChannel2Pi,
@@ -201,9 +204,10 @@ import {
 import { registerPiDroppedInputGuard } from "./dropped-input-guard-pi";
 import {
 	ensureProjectRegisteredFromPiDirectory,
-	unregisterPiProjectEmbeddings,
+	shutdownPiProjectEmbeddings,
 } from "./embedding-bootstrap";
 import { registerPiFailClosedSurface } from "./fail-closed-pi";
+import { loadPiHostOverflowCheck } from "./host-overflow-check-pi";
 import { schedulePiAssistantIndexOnMessageEnd } from "./message-end-index-pi";
 import {
 	describeInertEmergencyDrainLatch,
@@ -214,6 +218,7 @@ import {
 	type PiModelRegistryLike,
 	waitForPiModelRegistryRefresh,
 } from "./model-chain-health";
+import { recordPiSpawnedSession } from "./pi-agent-identity";
 import { bootPiRuntimeWithDeadline } from "./pi-boot-deadline";
 import {
 	resolvePiUsableContextLimit,
@@ -246,7 +251,10 @@ import {
 	resolvePiProvenInputFloor,
 } from "./pi-proven-floor";
 import { abortInFlightRecomps, awaitInFlightRecomps } from "./pi-recomp-runner";
-import { handlePiProviderFailure } from "./provider-error-recovery-pi";
+import {
+	armPiRecoveryForHostOverflowCompaction,
+	handlePiProviderFailure,
+} from "./provider-error-recovery-pi";
 import { bindStaleBuildNotice } from "./stale-build-notice";
 import { registerStatusLine, updateStatusLine } from "./status-line";
 import { registerStreamTagPrefixStrip } from "./stream-tag-prefix-strip";
@@ -381,13 +389,52 @@ export function signalPiDeferredCompactionMarkerDrain(sessionId: string): void {
  * Only an allowed native compaction invalidates MC's cached m[0]/m[1].
  * A cancelled attempt changes no history; clearing its cache would manufacture
  * a first_render HARD fold on the next context pass.
+ *
+ * Pi (not Oh My Pi, whose event has no `reason`) says why it compacts. When
+ * a request failed for an overflow and Pi will retry it (`reason: "overflow"`,
+ * `willRetry: true`), cancelling alone would leave the session with no
+ * recovery at all, so Magic Context's own provider-overflow recovery is armed
+ * for the next pass. Pi also compacts with `reason: "overflow"` after a reply
+ * that completed but reported more input than Pi's configured window
+ * (`willRetry: false`). The provider accepted that request, and Magic Context
+ * may legitimately serve more than Pi's window (its proven input floor: the
+ * largest prompt the provider has accepted, see pi-proven-floor.ts), so
+ * that compaction arms nothing; neither does one for the context threshold or
+ * a manual `/compact`.
  */
 export async function handlePiSessionBeforeCompact(args: {
 	db: ContextDatabase;
 	compactionOff: boolean;
-	ctx: { sessionManager?: { getSessionId?: () => string | undefined } };
+	ctx: {
+		sessionManager?: { getSessionId?: () => string | undefined };
+		model?: { provider?: unknown; id?: unknown };
+	};
+	event?: { reason?: unknown; willRetry?: unknown };
 }): Promise<{ cancel: true } | undefined> {
 	if (!args.compactionOff) {
+		if (args.event?.reason === "overflow" && args.event.willRetry === true) {
+			try {
+				const sessionId = args.ctx.sessionManager?.getSessionId?.();
+				if (typeof sessionId === "string" && sessionId.length > 0) {
+					const provider = args.ctx.model?.provider;
+					const model = args.ctx.model?.id;
+					const outcome = armPiRecoveryForHostOverflowCompaction({
+						db: args.db,
+						sessionId,
+						modelKey:
+							typeof provider === "string" && typeof model === "string"
+								? `${provider}/${model}`
+								: undefined,
+					});
+					info(
+						`session_before_compact: host compacting for overflow; provider-overflow recovery ${outcome}`,
+					);
+				}
+			} catch (err) {
+				// Arming is best-effort; the host's compaction is still cancelled.
+				warn("session_before_compact: overflow recovery arm failed:", err);
+			}
+		}
 		info("session_before_compact: cancelling — magic-context owns compaction");
 		return { cancel: true };
 	}
@@ -727,6 +774,10 @@ export const __test = {
 	formatProtectedTagsDeprecationNotice,
 	claimProtectedTagsDeprecationNoticeOnce,
 	resetClaimedProtectedTagsDeprecationNoticeForTesting,
+	/** Forget runtimes that earlier tests in this process never shut down. */
+	forgetActivePiRuntimes(): void {
+		activePiRuntimes.clear();
+	},
 };
 
 function formatTokens(value: number): string {
@@ -820,6 +871,58 @@ export async function persistPiPressureFromMessageEnd(args: {
 			? piModelRefToCanonical(`${activeModel.provider}/${activeModel.id}`)
 			: undefined;
 	const usage = extractAssistantUsage(args.message);
+	const msg =
+		args.message && typeof args.message === "object"
+			? (args.message as { errorMessage?: unknown })
+			: undefined;
+	const messageHadOverflowError =
+		typeof msg?.errorMessage === "string" &&
+		detectOverflow(msg.errorMessage).isOverflow;
+	// A successful reply can carry turn-aggregate billing counters. Success
+	// alone does not prove that such a reading measures one request.
+	const requestAccepted =
+		!messageHadOverflowError &&
+		!providerResponseFailed({
+			finish: (args.message as { stopReason?: unknown } | undefined)
+				?.stopReason,
+			error: msg?.errorMessage,
+		});
+	// A limit learned from an earlier overflow error is stale once the provider
+	// accepts a larger request, whatever the configured window says. The reading
+	// is bounded here by Pi's wall without that limit: bounded by the limit
+	// itself, every reading large enough to disprove it would be set aside as
+	// possible turn-aggregate usage. A reading above the uncapped wall is still
+	// set aside. The limit is cleared before the geometry below is resolved, so
+	// this reading is then measured and recorded without the stale cap.
+	if (requestAccepted) {
+		const rawOverflow = getOverflowState(args.db, args.sessionId);
+		const detectedLimitMatchesModel =
+			rawOverflow.detectedContextLimitModelKey === null ||
+			(modelKey !== undefined &&
+				rawOverflow.detectedContextLimitModelKey === modelKey);
+		if (rawOverflow.detectedContextLimit > 0 && detectedLimitMatchesModel) {
+			const uncappedPressure = computePiPressure(
+				usage,
+				args.piContextWindow,
+				piPressureEvidenceLimit(
+					resolvePiWindowGeometry({
+						rawContextWindow: args.piContextWindow,
+						rawContextWindowSource: args.piContextWindowSource,
+						model: activeModel,
+					}),
+				),
+			);
+			if (
+				uncappedPressure &&
+				uncappedPressure.inputTokens > rawOverflow.detectedContextLimit
+			) {
+				clearDetectedContextLimit(args.db, args.sessionId);
+				info(
+					`message_end: detected limit ${rawOverflow.detectedContextLimit} invalidated by a successful ${uncappedPressure.inputTokens}-token request; using Pi contextWindow`,
+				);
+			}
+		}
+	}
 	const detectedContextLimit = getOverflowState(
 		args.db,
 		args.sessionId,
@@ -851,42 +954,7 @@ export async function persistPiPressureFromMessageEnd(args: {
 			"message_end",
 		);
 	}
-	const msg =
-		args.message && typeof args.message === "object"
-			? (args.message as { errorMessage?: unknown })
-			: undefined;
-	const messageHadOverflowError =
-		typeof msg?.errorMessage === "string" &&
-		detectOverflow(msg.errorMessage).isOverflow;
-	// A successful reply can carry turn-aggregate billing counters. Success
-	// alone does not prove that such a reading measures one request.
-	const requestAccepted =
-		!messageHadOverflowError &&
-		!providerResponseFailed({
-			finish: (args.message as { stopReason?: unknown } | undefined)
-				?.stopReason,
-			error: msg?.errorMessage,
-		});
 	const requestSucceeded = requestAccepted && !rejectedUsage;
-	// A limit learned from an earlier overflow error is stale once the provider
-	// accepts a larger request, whatever the configured window says.
-	if (requestAccepted && unboundedPressure) {
-		const rawOverflow = getOverflowState(args.db, args.sessionId);
-		const detectedLimitMatchesModel =
-			rawOverflow.detectedContextLimitModelKey === null ||
-			(modelKey !== undefined &&
-				rawOverflow.detectedContextLimitModelKey === modelKey);
-		if (
-			rawOverflow.detectedContextLimit > 0 &&
-			detectedLimitMatchesModel &&
-			unboundedPressure.inputTokens > rawOverflow.detectedContextLimit
-		) {
-			clearDetectedContextLimit(args.db, args.sessionId);
-			info(
-				`message_end: detected limit ${rawOverflow.detectedContextLimit} invalidated by a successful ${unboundedPressure.inputTokens}-token request; using Pi contextWindow`,
-			);
-		}
-	}
 
 	// The floor is proof about the model that served it; see pi-proven-floor.ts.
 	// Resolved before the row is read, because an unkeyed floor is cleared here.
@@ -1188,6 +1256,7 @@ export function resolveHistorianFromConfig(
 		keepReasoningTokens: config.keep_reasoning_tokens,
 		historyBudgetPercentage: config.history_budget_percentage,
 		memoryEnabled: config.memory.enabled,
+		memoryInjectionBudgetTokens: config.memory.injection_budget_tokens,
 		autoPromote: config.memory.auto_promote,
 		userMemoriesEnabled: userObservationCollectionEnabled(config.dreamer),
 		userObservationsRequested: userObservationsRequested(config.dreamer),
@@ -2113,6 +2182,10 @@ async function startPiMagicContextRuntime(
 			signalPendingMarker: signalPiDeferredCompactionMarkerDrain,
 			onInherited: (sessionId) => prewarmPiTagSnapshot(db, sessionId, "pass"),
 		});
+		// After clone inheritance, which may write the session's metadata row
+		// first: a spawned Oh My Pi session is recorded as a subagent before its
+		// first request.
+		if (sessionId) recordPiSpawnedSession(db, sessionId, ctx);
 		if (
 			!piMarkerRehydrationLogged &&
 			pendingPiMarkerSessions.length > 0 &&
@@ -2381,6 +2454,8 @@ async function startPiMagicContextRuntime(
 		),
 		language: bootProjectDeps.config.language,
 		memoryEnabled: bootProjectDeps.config.memory.enabled,
+		memoryInjectionBudgetTokens:
+			bootProjectDeps.config.memory.injection_budget_tokens,
 		autoPromote: bootProjectDeps.config.memory.auto_promote,
 		compactionOff,
 		userMemoriesEnabled: userObservationCollectionEnabled(
@@ -2409,6 +2484,8 @@ async function startPiMagicContextRuntime(
 				...buildPiHistorianCommandOptions(historian, current.config),
 				language: current.config.language,
 				memoryEnabled: current.config.memory.enabled,
+				memoryInjectionBudgetTokens:
+					current.config.memory.injection_budget_tokens,
 				autoPromote: fresh.memory.auto_promote,
 				compactionOff,
 				userMemoriesEnabled: userObservationCollectionEnabled(
@@ -2591,6 +2668,7 @@ async function startPiMagicContextRuntime(
 				}
 			}
 			if (sessionId) {
+				recordPiSpawnedSession(db, sessionId, ctx);
 				trackSessionForProject(currentProject.projectIdentity, sessionId);
 
 				// Re-arm a pending Pi compaction-marker drain on session ACTIVATION,
@@ -2637,7 +2715,14 @@ async function startPiMagicContextRuntime(
 				config: effectiveConfig,
 				model: ctx.model,
 				runtime: promptSurfaceRuntime,
-				ctxReduceCallable: !compactionOff,
+				// Read from the session's tool list every turn: another extension
+				// can remove ctx_reduce or put it back, and a spawned Oh My Pi
+				// session can start without it.
+				ctxReduceCallable: piCtxReduceCallable(
+					pi,
+					compactionOff,
+					sessionId ? { db, sessionId } : undefined,
+				),
 				dreamerEnabled: effectiveProjectDeps.dreamerEnabled,
 				smartNotesEnabled: config.smart_notes.enabled,
 				hasSystemPromptRefresh,
@@ -2722,8 +2807,11 @@ async function startPiMagicContextRuntime(
 				: undefined;
 			if (lastAssistant?.stopReason === "stop") {
 				const sessionId = ctx.sessionManager?.getSessionId?.();
-				if (sessionId && db && !compactionOff)
-					maybeDeliverChannel2Pi(pi, db, sessionId);
+				if (sessionId && db) {
+					if (piCtxReduceCallable(pi, compactionOff, { db, sessionId }))
+						maybeDeliverChannel2Pi(pi, db, sessionId);
+					else clearPiChannel1State(sessionId);
+				}
 			}
 		} catch (err) {
 			log(`agent_end: channel2 delivery skipped: ${String(err)}`);
@@ -2848,8 +2936,19 @@ async function startPiMagicContextRuntime(
 			// appending the nudge ahead of the next model call. Under oh-my-pi (OMP),
 			// an explicitly interruptible wait that is cancelled gets a paired
 			// synthetic result. No-ops unless pending and revalidated; agent_end stays
-			// as the fallback delivery site.
-			if (compactionOff) return;
+			// as the fallback delivery site. Neither reminder goes to a session
+			// that cannot call ctx_reduce, and its size baseline is dropped, so a
+			// reminder after the tool returns never measures from before it left.
+			if (
+				!piCtxReduceCallable(
+					pi,
+					compactionOff,
+					db ? { db, sessionId } : undefined,
+				)
+			) {
+				clearPiChannel1State(sessionId);
+				return;
+			}
 			const block = maybeChannel1ReminderForToolResult({
 				db,
 				sessionId,
@@ -2871,8 +2970,8 @@ async function startPiMagicContextRuntime(
 	// undefined, and short-circuits on the first truthy `cancel`; listener order
 	// therefore cannot undo this veto. In compaction-off mode the same hook must
 	// return nothing because native Pi compaction is the selected context manager.
-	pi.on("session_before_compact", async (_event, ctx) =>
-		handlePiSessionBeforeCompact({ db, compactionOff, ctx }),
+	pi.on("session_before_compact", async (event, ctx) =>
+		handlePiSessionBeforeCompact({ db, compactionOff, ctx, event }),
 	);
 
 	// Strip injected `§N§` tag prefix from assistant text BEFORE Pi
@@ -3065,15 +3164,28 @@ async function startPiMagicContextRuntime(
 				| undefined;
 			const sessionId = sm?.getSessionId?.();
 			if (typeof sessionId !== "string" || sessionId.length === 0) return;
+			// Load the host's overflow check only for a failed reply, the one
+			// case that consults it.
+			const failed = event.message as
+				| { role?: unknown; errorMessage?: unknown }
+				| undefined;
+			const hostOverflowCheck =
+				!compactionOff &&
+				failed?.role === "assistant" &&
+				typeof failed.errorMessage === "string" &&
+				failed.errorMessage.length > 0
+					? await loadPiHostOverflowCheck()
+					: undefined;
 			const recovery = handlePiProviderFailure({
 				db,
 				sessionId,
 				message: event.message,
 				compactionOff,
+				hostOverflowCheck,
 			});
 			if (recovery.kind === "overflow") {
 				log(
-					`[magic-context][${sessionId}] overflow detected: reportedLimit=${
+					`[magic-context][${sessionId}] overflow detected: source=${recovery.source} reportedLimit=${
 						recovery.reportedLimit ?? "?"
 					} provenance=${recovery.reportedLimitProvenance ?? "?"} pattern=${recovery.matchedPattern ?? "?"}`,
 				);
@@ -3183,7 +3295,18 @@ async function startPiMagicContextRuntime(
 			// best-effort cleanup
 		}
 		activePiRuntimes.delete(dreamerRegistrationOwner);
-		if (activePiRuntimes.size === 0) unregisterPiProjectEmbeddings(db);
+		// Wait for the embedding providers to be disposed before returning: Pi
+		// calls process.exit right after this handler, and under Node an exit
+		// while the local embedding worker is inside a native inference call
+		// aborts the process. That includes providers a configuration change or
+		// observation mode retired earlier in this process, whose workers may
+		// still be finishing. The worker client bounds each stop itself; the
+		// outer cap only guards against a provider whose disposal never settles.
+		if (activePiRuntimes.size === 0)
+			await withTimeout(
+				shutdownPiProjectEmbeddings(db),
+				EMBEDDING_WORKER_STOP_MAX_MS + 1_000,
+			);
 	});
 
 	// Pi has no `session_deleted` event; a switch to another session within

@@ -64,6 +64,7 @@ function hostDbPath(host: { env: NodeJS.ProcessEnv }): string {
 function readRows<T>(path: string, sql: string, ...params: unknown[]): T[] {
 	const db = openTestDb(path, { readonly: true, fileMustExist: true }, Database);
 	try {
+		db.exec("PRAGMA busy_timeout = 5000");
 		return db.prepare(sql).all(...params) as T[];
 	} finally {
 		db.close();
@@ -74,6 +75,7 @@ function writeRows(path: string, sql: string, ...params: unknown[]): number {
 	if (!existsSync(path)) throw new Error(`missing store ${path}`);
 	const db = openTestDb(path, undefined, Database);
 	try {
+		db.exec("PRAGMA busy_timeout = 5000");
 		db.prepare(sql).run(...params);
 		// Count the target rows, not the history-version trigger's additional writes.
 		return (db.prepare("SELECT changes() AS changed").get() as { changed: number }).changed;
@@ -347,7 +349,7 @@ test("a deleted history boundary re-anchors on one rebuild pass and the request 
 		expect(after.some((row) => row.endMessageId === deleted)).toBe(false);
 		expect(baselineBoundary(scenario.host, sessionId)).toBe(anchor.endMessageId);
 		const log = await waitForLog(scenario.logPath, "history boundary repair");
-		expect(log).toContain(`history boundary repair: newest compartment end ${deleted} is not in the host store`);
+		expect(log).toContain(`history boundary repair: compartment end ${deleted} is not in the host store`);
 
 		// The pass after the repair is ordinary replay: the same prefix, and no
 		// second repair.
@@ -454,12 +456,13 @@ test("a boundary with no surviving anchor is never served as the whole window", 
 		const served = servedFor(scenario, marker, start);
 		const sizes = served.map((request) => requestTokens(request.body));
 		console.log(`[missing-boundary] no-anchor served=${JSON.stringify(sizes)} oversized=${JSON.stringify(scenario.oversized)}`);
-		// Either the last good request is replayed (under the window) or the turn
-		// is refused before any provider request. Never the whole window.
+		// Without a surviving anchor the turn is refused before any provider request.
 		expect(scenario.oversized).toEqual([]);
 		for (const size of sizes) expect(size).toBeLessThan(WINDOW);
-		const log = await waitForLog(scenario.logPath, /lkg_replay_served|prefix trim refused and the untrimmed request/);
-		expect(log).toMatch(/lkg_replay_served|prefix trim refused and the untrimmed request/);
+		const refusal = /\[MC-S06\][^\n]*Host checkpoint replay boundary is unavailable/;
+		const log = await waitForLog(scenario.logPath, refusal);
+		expect(log).toContain("no older compartment end is in the host store; nothing to re-anchor on");
+		expect(log).toMatch(refusal);
 	} catch (error) {
 		console.error(
 			scenario.host.stderr(),

@@ -38,7 +38,8 @@ command -v "$GH_BIN" >/dev/null 2>&1 || die "gh binary '$GH_BIN' not found (set 
 # Resolve repo (owner/repo) from REPO env or the origin remote.
 if [[ -z "${REPO:-}" ]]; then
     origin_url="$(git remote get-url origin 2>/dev/null || true)"
-    REPO="$(printf '%s' "$origin_url" | sed -E 's#^.*github\.com[/:]([^/]+/[^/]+?)(\.git)?$#\1#')"
+    # Two plain substitutions: a lazy `+?` is not POSIX, and BSD sed refuses it.
+    REPO="$(printf '%s' "$origin_url" | sed -E 's#^.*github\.com[/:]##; s#\.git$##')"
 fi
 [[ -n "${REPO:-}" && "$REPO" == */* ]] || die "could not resolve owner/repo (set REPO=owner/repo)"
 
@@ -51,6 +52,9 @@ if [[ "${1:-}" == "--sha" ]]; then
     RUN_ID="$(gh_json run list --commit "$2" --workflow CI --limit 1 --json databaseId \
         | python3 -c 'import sys,json;r=json.load(sys.stdin);print(r[0]["databaseId"] if r else "")')"
 elif [[ -n "${1:-}" ]]; then
+    # A run id is all digits. Anything else is refused rather than polled
+    # forever as a run that never appears; a commit sha needs --sha.
+    [[ "$1" =~ ^[0-9]+$ ]] || die "'$1' is not a run id (a commit sha needs --sha)"
     RUN_ID="$1"
 else
     sha="$(git rev-parse HEAD)"

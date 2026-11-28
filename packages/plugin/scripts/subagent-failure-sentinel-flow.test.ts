@@ -614,7 +614,7 @@ function generatedCases(trials: number): GeneratedCase[] {
                 task: [null, "fallback", "historian", "classify"][pick(4)]!,
                 started_at: ended - pick(200_000), ended_at: ended,
                 status: statuses[pick(statuses.length)]!, error: GENERATED_ERRORS[pick(GENERATED_ERRORS.length)]!,
-                parent_invocation_id: linked,
+                parent_invocation_id: linked, provider_id: null, model_id: null,
             };
             rows.push(row);
             // Often follow a failure with a fallback attempt: linked or not, finished or
@@ -626,7 +626,7 @@ function generatedCases(trials: number): GeneratedCase[] {
                     id, session_id: pick(5) ? row.session_id : "s-other", harness: "opencode", subagent: row.subagent, task: "fallback",
                     started_at: started, ended_at: started + pick(60_000),
                     status: pick(3) ? "completed" : "failed", error: null,
-                    parent_invocation_id: pick(2) ? row.id : null,
+                    parent_invocation_id: pick(2) ? row.id : null, provider_id: null, model_id: null,
                 });
             }
         }

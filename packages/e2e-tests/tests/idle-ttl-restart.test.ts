@@ -16,6 +16,7 @@
 import { expect, it } from "bun:test";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { type AddressInfo, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { estimateTokens } from "../../plugin/src/hooks/magic-context/read-session-formatting";
 import type { CapturedRequest } from "../src/mock-provider/server";
@@ -506,24 +507,36 @@ export default async (ctx) => {
 			writeFileSync(systemEpochPath, "aborted");
 			const abortedStart = Date.now();
 			const count = h.requests().length;
+			let releaseReply!: () => void;
+			const untilAborted = new Promise<void>((resolve) => {
+				releaseReply = resolve;
+			});
 			h.mock.enqueue({
 				text: "never served",
 				usage: { input_tokens: 0, output_tokens: 0 },
-				delayMs: 5_000,
+				until: untilAborted,
 			});
-			const aborted = h
-				.sendPrompt(session, "aborted idle attempt", { timeoutMs: 30_000 })
-				.catch((error) => {
-					expect(String(error)).toContain("MessageAbortedError");
+			try {
+				const aborted = h
+					.sendPrompt(session, "aborted idle attempt", { timeoutMs: 30_000 })
+					.then(
+						() => undefined,
+						(error: unknown) => String(error),
+					);
+				await h.waitFor(() => h!.requests().length > count, {
+					label: "aborted request reaches provider",
 				});
-			await h.waitFor(() => h!.requests().length > count, {
-				label: "aborted request reaches provider",
-			});
-			const response = await fetch(`${h.serverUrl}/session/${session}/abort`, {
-				method: "POST",
-			});
-			expect(response.ok).toBe(true);
-			await aborted;
+				const response = await fetch(
+					`${h.serverUrl}/session/${session}/abort`,
+					{
+						method: "POST",
+					},
+				);
+				expect(response.ok).toBe(true);
+				expect(await aborted).toContain("MessageAbortedError");
+			} finally {
+				releaseReply();
+			}
 			turns.push({
 				label: "aborted idle attempt",
 				start: abortedStart,
@@ -777,7 +790,8 @@ export default async (ctx) => {
 		if (RUST_MODE && abortAndChange) {
 			const meta = afterIdleModuleMeta!;
 			expect(meta.expiry_cutoff_ms).toBe((preparedModuleMeta as typeof meta).expiry_cutoff_ms);
-			expect(meta.last_system_prompt_hash).toBe(afterIdleHostSystemHash);
+			expect(afterIdleHostSystemHash).toBeDefined();
+			expect(meta.last_system_prompt_hash).toBe(afterIdleHostSystemHash!);
 		}
 		// The real rebuild: the flush pass may rewrite the prefix, every queued
 		// drop lands on it, and the next warm turn replays what it served. The
@@ -920,7 +934,8 @@ forEachHost(import.meta.url, "idle TTL head replay", (host) => {
 			).toBeGreaterThanOrEqual(RUST_MODE ? 1 : 2);
 			const beforeAbort = clock();
 			const count = h.requests().length;
-			// Hold an active stream so the abort precedes any clean terminal reply.
+			// Keep the started stream from completing until the host reports the abort.
+			const releaseReply = Promise.withResolvers<void>();
 			h.mock.enqueue(
 				h instanceof PiTestHarness
 					? {
@@ -933,73 +948,87 @@ forEachHost(import.meta.url, "idle TTL head replay", (host) => {
 					: {
 							text: "not served",
 							usage: { input_tokens: 0, output_tokens: 0 },
-							streamHoldMs: 3_000,
+							streamHoldUntil: releaseReply.promise,
 						},
 			);
-			const aborted = send("abort a usage-less attempt").catch((error) =>
-				String(error),
-			);
-			await h.waitFor(() => h.requests().length > count, {
-				label: "usage-less abort reaches provider",
-			});
-			if (h instanceof TestHarness) {
-				expect(
-					(
-						await fetch(`${h.serverUrl}/session/${session}/abort`, {
-							method: "POST",
-						})
-					).ok,
-				).toBe(true);
-			} else if (h instanceof PiTestHarness) {
-				// Exercise the real failure record. The pinned Pi RPC abort
-				// waits indefinitely for idle in this held-stream drive; its
-				// distinct "aborted" stop reason is covered by the message_end
-				// unit fixture rather than claiming a real abort completed here.
-			} else {
-				const oc = (
-					h as unknown as { opencode: { url: string; password: string } }
-				).opencode;
-				await OpenCode.make({
-					baseUrl: oc.url,
-					headers: {
-						authorization: `Basic ${btoa(`opencode:${oc.password}`)}`,
-					},
-				}).session.interrupt({ sessionID: session });
-			}
-			await aborted;
-			await h.waitForMockQuiescence();
 			let assistantStates: unknown;
-			if (h instanceof TestHarness) {
-				const messages = (await (
-					await fetch(`${h.serverUrl}/session/${session}/message`)
-				).json()) as { info: Record<string, unknown> }[];
-				assistantStates = messages
-					.filter((message) => message.info.role === "assistant")
-					.map((message) => message.info);
-			} else if (h instanceof PiTestHarness) {
-				assistantStates = (await h.getMessages())
-					.filter((message) => message.role === "assistant")
-					.map(({ stopReason, errorMessage, timestamp, usage }) => ({
-						stopReason,
-						errorMessage,
-						timestamp,
-						usage,
-					}));
-			} else {
-				const env = (
-					h as unknown as { opencode: { env: { OPENCODE_DB: string } } }
-				).opencode.env;
-				const db = openTestDb(join(h.dataDir, "opencode", env.OPENCODE_DB));
-				try {
-					assistantStates = db
-						.prepare(
-							"SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY id",
-						)
-						.all(session);
-				} finally {
-					db.close();
+			try {
+				const aborted = send("abort a usage-less attempt").then(
+					() => undefined,
+					(error: unknown) => String(error),
+				);
+				await h.waitFor(() => h.requests().length > count, {
+					label: "usage-less abort reaches provider",
+				});
+				if (h instanceof TestHarness) {
+					const response = await fetch(
+						`${h.serverUrl}/session/${session}/abort`,
+						{ method: "POST" },
+					);
+					expect(response.ok).toBe(true);
+					expect(await aborted).toContain("MessageAbortedError");
+					const messages = (await (
+						await fetch(`${h.serverUrl}/session/${session}/message`)
+					).json()) as { info: Record<string, unknown> }[];
+					assistantStates = messages
+						.filter((message) => message.info.role === "assistant")
+						.map((message) => message.info);
+				} else if (h instanceof PiTestHarness) {
+					// Exercise the real failure record. The pinned Pi RPC abort
+					// waits indefinitely for idle in this held-stream drive; its
+					// distinct "aborted" stop reason is covered by the message_end
+					// unit fixture rather than claiming a real abort completed here.
+					await aborted;
+					assistantStates = (await h.getMessages())
+						.filter((message) => message.role === "assistant")
+						.map(({ stopReason, errorMessage, timestamp, usage }) => ({
+							stopReason,
+							errorMessage,
+							timestamp,
+							usage,
+						}));
+				} else {
+					const oc = (
+						h as unknown as {
+							opencode: {
+								url: string;
+								password: string;
+								env: { OPENCODE_DB: string };
+							};
+						}
+					).opencode;
+					await OpenCode.make({
+						baseUrl: oc.url,
+						headers: {
+							authorization: `Basic ${btoa(`opencode:${oc.password}`)}`,
+						},
+					}).session.interrupt({ sessionID: session });
+					await aborted;
+					// OpenCode 2's wait call returns on idle even when the assistant failed.
+					const db = openTestDb(
+						join(h.dataDir, "opencode", oc.env.OPENCODE_DB),
+						{ readonly: true },
+					);
+					try {
+						const rows = db
+							.prepare(
+								"SELECT data FROM session_message WHERE session_id = ? AND type = 'assistant' ORDER BY seq",
+							)
+							.all(session) as { data: string }[];
+						assistantStates = rows;
+						const latestAssistant = JSON.parse(rows.at(-1)?.data ?? "null");
+						expect(latestAssistant).toMatchObject({
+							finish: "error",
+							error: { type: "aborted" },
+						});
+					} finally {
+						db.close();
+					}
 				}
+			} finally {
+				releaseReply.resolve();
 			}
+			await h.waitForMockQuiescence();
 			const inventory = assertContained(h);
 			console.log(
 				"USAGE_LESS_CLOCK",
@@ -1041,6 +1070,60 @@ forEachHost(import.meta.url, "idle TTL head replay", (host) => {
 			else process.env.MAGIC_CONTEXT_LOG_PATH = oldLogPath;
 		}
 	}, 120_000);
+	// Each test here boots a fresh OpenCode host inside its own time budget, and
+	// the midnight cases below leave that budget the least room. On a fresh fixture
+	// OpenCode installs @opencode-ai/plugin from the npm registry before it loads
+	// plugins, and fetches the models.dev catalogue before its provider list is
+	// usable, so a slow or failing service once kept these hosts booting for over
+	// a minute on CI. The harness turns both off. This stand-in for both services
+	// answers every request with a 404 at once (npm does not retry one) and records
+	// it, so a host that still asks either one fails here on that record instead of
+	// timing out in a later test. Both settings belong to the shared OpenCode spawn,
+	// which Rust mode uses too, so running this check in TypeScript mode is enough.
+	it.skipIf(host !== "opencode" || RUST_MODE)(
+		"boots the OpenCode host and serves a turn without contacting the npm registry or the models catalogue",
+		async () => {
+			const requests: string[] = [];
+			const stub = createServer((socket) => {
+				const index = requests.push("connection without a request") - 1;
+				socket.on("error", () => {});
+				socket.once("data", (chunk) => {
+					requests[index] = chunk.toString().split("\r\n", 1)[0]!;
+					socket.end("HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+				});
+			});
+			await new Promise<void>((resolve) => stub.listen(0, "127.0.0.1", resolve));
+			const base = `http://127.0.0.1:${(stub.address() as AddressInfo).port}`;
+			const redirected = {
+				npm_config_registry: `${base}/npm-registry/`,
+				OPENCODE_MODELS_URL: `${base}/models-catalogue`,
+			};
+			const previous = Object.fromEntries(
+				Object.keys(redirected).map((key) => [key, process.env[key]]),
+			);
+			Object.assign(process.env, redirected);
+			let h: ScenarioHarness | undefined;
+			try {
+				h = await createScenarioHarness(host, {
+					modelContextLimit: 100_000,
+					magicContextConfig: { historian: { disable: true } },
+					mockDefault: { text: "answer", usage: LOW_USAGE },
+				});
+				const session = await createFreshSession(h);
+				await h.sendPrompt(session, "first turn on a fresh host");
+				await h.waitForMockQuiescence();
+				expect(requests).toEqual([]);
+			} finally {
+				for (const [key, value] of Object.entries(previous)) {
+					if (value === undefined) delete process.env[key];
+					else process.env[key] = value;
+				}
+				await h?.dispose();
+				stub.close();
+			}
+		},
+		120_000,
+	);
 	for (const expired of [false, true])
 		it.skipIf(host !== "opencode")(
 			`a ${expired ? "genuinely expired" : "normal warm"} turn across midnight keeps the frozen date until /ctx-flush rebuilds the prompt`,

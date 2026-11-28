@@ -7,6 +7,7 @@ import { join, resolve as pathResolve } from "node:path";
 import { computeNormalizedHash } from "../../plugin/src/features/magic-context/memory/normalize-hash";
 import { resolveProjectIdentity } from "../../plugin/src/features/magic-context/memory/project-identity";
 import { computeSyntheticCallId } from "../../plugin/src/hooks/magic-context/todo-view";
+import { gaDatabasePath, V2StoreReader } from "../../plugin/src/v2/store-reader";
 import { TestHarness } from "../src/harness";
 import { OpenCode2TestHarness } from "../src/opencode2-harness";
 import { PiTestHarness } from "../src/pi-harness";
@@ -662,6 +663,10 @@ forEachHost(import.meta.url, "long-running OpenCode Magic Context session", (hos
             const beforeFold = h.mock.requests().length;
             await h.compactSession(sessionId);
             expect(h.mock.requests().length).toBe(beforeFold);
+            const reader = new V2StoreReader(gaDatabasePath(h.dataDir, "latest", h.opencode.env));
+            try {
+                expect(reader.latestCompaction(sessionId)?.data.status).toBe("completed");
+            } finally { reader.close(); }
             const foldedMarker = await send(sessionId, "surface the native checkpoint", "phase 6 native fold");
             const body = JSON.stringify((await mainRequestForMarker(foldedMarker)).body);
             // Master 7a1f10ae10 made native replay the default; 9bb5d46b7f

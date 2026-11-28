@@ -219,100 +219,169 @@ it("Pi legacy whole-envelope digests wait for a permitted rebuild without a refu
 	expect(rebuilt.turn).toBe("next");
 });
 
-for (const subagent of [false, true])
-	describe(`Pi compaction-off ${subagent ? "subagent" : "primary"}`, () => {
-		it("holds the head through a HARD and degrades invalid records without raw fallthrough", async () => {
-			const db = createTestDb();
-			const id = `pi-prefix-off-${subagent}`;
-			cleanups.push(() => {
-				clearContextHandlerSession(id);
-				db.close();
-			});
-			getOrCreateSessionMeta(db, id);
-			updateSessionMeta(db, id, {
-				isSubagent: subagent,
-				cacheTtl: "59m",
-				lastResponseTime: Date.now(),
-			});
-			const fake = createFakePi();
-			registerPiContextHandler(fake.pi as never, {
-				db,
-				compactionOff: true,
-				signedThinkingHold: "on",
-				injection: {
-					injectionBudgetTokens: 4000,
-					memoryEnabled: false,
-					injectDocs: false,
-				},
-			});
-			const handler = fake.handlers.get("context");
-			if (!handler) throw new Error("Context handler was not registered");
-			const raw = [userMessage("Original task")];
-			const ids = ["turn"];
-			const pass = async () => {
-				const messages = structuredClone(raw);
-				const ctx = { ...fakeContext(id, process.cwd(), ids, messages), model };
-				const output = (await handler({ messages } as never, ctx as never)) as
-					| { messages: unknown[] }
-					| undefined;
-				expect(output).toBeDefined();
-				if (!output)
-					throw new Error("Compaction-off fell through to raw input");
-				return output.messages;
-			};
-			const initial = await pass();
-			const record = readServedPrefix(db, id);
-			if (!record)
-				throw new Error("First serve did not persist a prefix record");
-			expect(record.first_kept?.digest).toBe(
-				servedMessageDigest(initial[record.head.length], record.provenance),
-			);
-			const head = initial.slice(0, record.head.length);
-			raw.push(
-				assistantMessage("Use the tool", 2, {
-					...model,
-					model: model.id,
-					provider: model.provider,
-					api: model.api,
-					content: [thought("active"), { type: "text", text: "Use the tool" }],
-				}),
-			);
-			ids.push("active");
-			queueM0Mutation(db, {
-				sessionId: id,
-				mutationType: "compartment_delete",
-			});
-			expect((await pass()).slice(0, head.length)).toEqual(head);
-			for (const text of [
-				null,
-				"bad json",
-				JSON.stringify({ ...record, first_kept: null }),
-				JSON.stringify({ ...record, turn: "older-turn" }),
-			]) {
-				db.prepare(
-					"UPDATE session_meta SET served_prefix = ? WHERE session_id = ?",
-				).run(text, id);
-				expect((await pass()).slice(0, head.length)).toEqual(head);
-			}
-			raw.push(userMessage("Next task", 3));
-			ids.push("next");
-			db.exec(
-				"CREATE TRIGGER fail_prefix BEFORE UPDATE OF served_prefix ON session_meta BEGIN SELECT RAISE(ABORT, 'record unavailable'); END",
-			);
-			const next = await pass();
-			expect(next.length).toBeGreaterThan(raw.length);
-			const nextHead = next.slice(0, head.length);
-			raw.push(
-				assistantMessage("Current answer", 4, {
-					...model,
-					model: model.id,
-					content: [thought("next"), { type: "text", text: "Current answer" }],
-				}),
-			);
-			ids.push("next-a");
-			expect((await pass()).slice(0, head.length)).toEqual(nextHead);
-		});
+function compactionOffSession(subagent: boolean) {
+	const db = createTestDb();
+	const id = `pi-prefix-off-${subagent}`;
+	cleanups.push(() => {
+		clearContextHandlerSession(id);
+		db.close();
 	});
+	getOrCreateSessionMeta(db, id);
+	updateSessionMeta(db, id, {
+		isSubagent: subagent,
+		cacheTtl: "59m",
+		lastResponseTime: Date.now(),
+	});
+	const fake = createFakePi();
+	registerPiContextHandler(fake.pi as never, {
+		db,
+		compactionOff: true,
+		signedThinkingHold: "on",
+		injection: {
+			injectionBudgetTokens: 4000,
+			memoryEnabled: false,
+			injectDocs: false,
+		},
+	});
+	const handler = fake.handlers.get("context");
+	if (!handler) throw new Error("Context handler was not registered");
+	const raw = [userMessage("Original task")];
+	const ids = ["turn"];
+	const pass = async () => {
+		const messages = structuredClone(raw);
+		const ctx = { ...fakeContext(id, process.cwd(), ids, messages), model };
+		const output = (await handler({ messages } as never, ctx as never)) as
+			| { messages: unknown[] }
+			| undefined;
+		expect(output).toBeDefined();
+		if (!output) throw new Error("Compaction-off fell through to raw input");
+		return output.messages;
+	};
+	return { db, id, raw, ids, pass };
+}
+
+// A subagent has no history head (ARCHITECTURE.md, Session modes), so there is
+// no head to hold: through the same HARD trigger its request carries only its
+// own messages, the bytes already sent stay as they were, and no served-prefix
+// record is written.
+it("Pi compaction-off subagent sends no head, before or after a HARD", async () => {
+	const { db, id, raw, ids, pass } = compactionOffSession(true);
+	const initial = await pass();
+	expect(initial).toHaveLength(raw.length);
+	expect(JSON.stringify(initial)).not.toContain("session-history");
+	expect(readServedPrefix(db, id)).toBeNull();
+	raw.push(
+		assistantMessage("Use the tool", 2, {
+			...model,
+			model: model.id,
+			provider: model.provider,
+			api: model.api,
+			content: [thought("active"), { type: "text", text: "Use the tool" }],
+		}),
+	);
+	ids.push("active");
+	queueM0Mutation(db, {
+		sessionId: id,
+		mutationType: "compartment_delete",
+	});
+	const after = await pass();
+	expect(after).toHaveLength(raw.length);
+	expect(after.slice(0, initial.length)).toEqual(initial);
+	expect(readServedPrefix(db, id)).toBeNull();
+});
+
+describe("Pi compaction-off primary", () => {
+	const subagent = false;
+	it("holds the head through a HARD and degrades invalid records without raw fallthrough", async () => {
+		const db = createTestDb();
+		const id = `pi-prefix-off-${subagent}`;
+		cleanups.push(() => {
+			clearContextHandlerSession(id);
+			db.close();
+		});
+		getOrCreateSessionMeta(db, id);
+		updateSessionMeta(db, id, {
+			isSubagent: subagent,
+			cacheTtl: "59m",
+			lastResponseTime: Date.now(),
+		});
+		const fake = createFakePi();
+		registerPiContextHandler(fake.pi as never, {
+			db,
+			compactionOff: true,
+			signedThinkingHold: "on",
+			injection: {
+				injectionBudgetTokens: 4000,
+				memoryEnabled: false,
+				injectDocs: false,
+			},
+		});
+		const handler = fake.handlers.get("context");
+		if (!handler) throw new Error("Context handler was not registered");
+		const raw = [userMessage("Original task")];
+		const ids = ["turn"];
+		const pass = async () => {
+			const messages = structuredClone(raw);
+			const ctx = { ...fakeContext(id, process.cwd(), ids, messages), model };
+			const output = (await handler({ messages } as never, ctx as never)) as
+				| { messages: unknown[] }
+				| undefined;
+			expect(output).toBeDefined();
+			if (!output) throw new Error("Compaction-off fell through to raw input");
+			return output.messages;
+		};
+		const initial = await pass();
+		const record = readServedPrefix(db, id);
+		if (!record) throw new Error("First serve did not persist a prefix record");
+		expect(record.first_kept?.digest).toBe(
+			servedMessageDigest(initial[record.head.length], record.provenance),
+		);
+		const head = initial.slice(0, record.head.length);
+		raw.push(
+			assistantMessage("Use the tool", 2, {
+				...model,
+				model: model.id,
+				provider: model.provider,
+				api: model.api,
+				content: [thought("active"), { type: "text", text: "Use the tool" }],
+			}),
+		);
+		ids.push("active");
+		queueM0Mutation(db, {
+			sessionId: id,
+			mutationType: "compartment_delete",
+		});
+		expect((await pass()).slice(0, head.length)).toEqual(head);
+		for (const text of [
+			null,
+			"bad json",
+			JSON.stringify({ ...record, first_kept: null }),
+			JSON.stringify({ ...record, turn: "older-turn" }),
+		]) {
+			db.prepare(
+				"UPDATE session_meta SET served_prefix = ? WHERE session_id = ?",
+			).run(text, id);
+			expect((await pass()).slice(0, head.length)).toEqual(head);
+		}
+		raw.push(userMessage("Next task", 3));
+		ids.push("next");
+		db.exec(
+			"CREATE TRIGGER fail_prefix BEFORE UPDATE OF served_prefix ON session_meta BEGIN SELECT RAISE(ABORT, 'record unavailable'); END",
+		);
+		const next = await pass();
+		expect(next.length).toBeGreaterThan(raw.length);
+		const nextHead = next.slice(0, head.length);
+		raw.push(
+			assistantMessage("Current answer", 4, {
+				...model,
+				model: model.id,
+				content: [thought("next"), { type: "text", text: "Current answer" }],
+			}),
+		);
+		ids.push("next-a");
+		expect((await pass()).slice(0, head.length)).toEqual(nextHead);
+	});
+});
 
 it("Pi first-kept reasoning mutation refuses by digest instead of rewriting the record", () => {
 	const db = createTestDb();

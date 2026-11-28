@@ -16,6 +16,7 @@ const draft = (): SessionContext => ({
 test("generate reuses exact served bytes and pristine live tail without changing replay state", () => {
     const replay = new V2GenerateReplay();
     const served = draft();
+    const anchor = generateReplayAnchor(served.messages);
     served.system = [{ text: "managed system" }];
     served.tools = { ctx_reduce: { description: "managed description", input: {} } };
     served.messages.unshift({
@@ -24,7 +25,7 @@ test("generate reuses exact served bytes and pristine live tail without changing
         content: [{ type: "text", text: "<session-history>summary</session-history>" }],
     });
     served.messages[1]!.content.push({ type: "text", text: "[dropped]" });
-    replay.capture(served, generateReplayAnchor(served.messages));
+    replay.capture(served, anchor);
     const input = draft();
     input.messages.push(
         { id: "a", role: "assistant", content: [{ type: "text", text: "live" }] },
@@ -47,7 +48,7 @@ test("generate leaves host request unchanged without a compatible anchored prefi
     const input = draft();
     const bytes = JSON.stringify(input);
     expect(replay.apply(input)).toBe(false);
-    replay.capture(input, { id: "missing", tail: [] });
+    replay.capture(input, generateReplayAnchor([{ ...input.messages[0]!, id: "missing" }]));
     expect(replay.apply(input)).toBe(false);
     expect(JSON.stringify(input)).toBe(bytes);
     replay.capture(input, generateReplayAnchor(input.messages));
@@ -70,7 +71,7 @@ test("generate captures the final request with id-less tool tails without duplic
     );
     const anchor = generateReplayAnchor(raw.messages);
     expect(anchor?.id).toBe("a");
-    expect(anchor?.tail).toEqual(raw.messages.slice(2));
+    expect(anchor?.tailCount).toBe(2);
     const served = structuredClone(raw);
     served.system = [{ text: "final system" }];
     served.tools = { tool: { description: "final description", input: {} } };
@@ -94,7 +95,7 @@ test("generate captures the final request with id-less tool tails without duplic
     expect(input.system).toEqual(served.system);
     expect(input.tools).toEqual(served.tools);
     input.messages[2]!.content[0]!.result = "caller mutation";
-    anchor!.tail[0]!.content[0]!.result = "anchor mutation";
+    raw.messages[2]!.content[0]!.result = "raw mutation after capture";
     expect(replay.apply(next)).toBe(true);
     expect(next.messages).toEqual([...served.messages, ...live]);
 });
@@ -102,10 +103,11 @@ test("generate captures the final request with id-less tool tails without duplic
 test("generate rejects a changed or missing id-less anchor tail without consuming live messages", () => {
     const replay = new V2GenerateReplay();
     const served = draft();
-    replay.capture(served, {
-        id: "u",
-        tail: [{ role: "tool", content: [{ type: "tool-result", id: "call", result: "raw" }] }],
-    });
+    const anchor = generateReplayAnchor([
+        ...served.messages,
+        { role: "tool", content: [{ type: "tool-result", id: "call", result: "raw" }] },
+    ]);
+    replay.capture(served, anchor);
     for (const tail of [
         [],
         [{ role: "tool", content: [{ type: "tool-result", id: "call", result: "changed" }] }],
@@ -119,6 +121,62 @@ test("generate rejects a changed or missing id-less anchor tail without consumin
     }
 });
 
+test("generate leaves an earlier host edit intact even when the anchor and tail match", () => {
+    const replay = new V2GenerateReplay();
+    const raw = draft();
+    raw.messages.push(
+        { id: "a", role: "assistant", content: [{ type: "tool-call", id: "call" }] },
+        { role: "tool", content: [{ type: "tool-result", id: "call", result: "raw" }] },
+    );
+    const served = structuredClone(raw);
+    served.messages[0]!.content[0]!.text = "managed question";
+    replay.capture(served, generateReplayAnchor(raw.messages));
+
+    const input = structuredClone(raw);
+    input.messages[0]!.content[0]!.text = "redacted";
+    input.messages.push({ role: "user", content: [{ type: "text", text: "btw" }] });
+    const bytes = JSON.stringify(input);
+    const applied = replay.apply(input);
+    expect(JSON.stringify(input)).toBe(bytes);
+    expect(applied).toBe(false);
+});
+
+test("generate leaves an edited anchor intact even when its ID and surrounding history match", () => {
+    const replay = new V2GenerateReplay();
+    const raw = draft();
+    raw.messages.push(
+        { id: "a", role: "assistant", content: [{ type: "text", text: "original answer" }] },
+        { role: "tool", content: [{ type: "tool-result", id: "call", result: "raw" }] },
+    );
+    const served = structuredClone(raw);
+    served.messages[0]!.content[0]!.text = "managed question";
+    replay.capture(served, generateReplayAnchor(raw.messages));
+
+    const input = structuredClone(raw);
+    input.messages[1]!.content[0]!.text = "edited answer";
+    input.messages.push({ role: "user", content: [{ type: "text", text: "btw" }] });
+    const bytes = JSON.stringify(input);
+    const applied = replay.apply(input);
+    expect(JSON.stringify(input)).toBe(bytes);
+    expect(applied).toBe(false);
+});
+
+test("generate rejects changes to binary content in the id-less captured tail", () => {
+    const replay = new V2GenerateReplay();
+    const raw = draft();
+    raw.messages.push({
+        role: "user",
+        content: [{ type: "media", media: new Uint8Array([1]).buffer }],
+    });
+    replay.capture(raw, generateReplayAnchor(raw.messages));
+
+    const input = structuredClone(raw);
+    input.messages[1]!.content[0]!.media = new Uint8Array([2]).buffer;
+    input.messages.push({ role: "user", content: [{ type: "text", text: "btw" }] });
+    expect(replay.apply(input)).toBe(false);
+    expect(new Uint8Array(input.messages[1]!.content[0]!.media as ArrayBuffer)[0]).toBe(2);
+});
+
 test("generate logs each capture and apply skip once", () => {
     const logging = spyOn(logger, "sessionLog").mockImplementation(() => {});
     logging.mockClear();
@@ -126,16 +184,19 @@ test("generate logs each capture and apply skip once", () => {
         const replay = new V2GenerateReplay();
         const input = draft();
         expect(replay.apply(input)).toBe(false);
-        replay.capture(input, { id: "missing", tail: [] });
+        replay.capture(input, generateReplayAnchor([{ ...input.messages[0]!, id: "missing" }]));
         expect(replay.apply(input)).toBe(false);
-        replay.capture(input, { id: "u", tail: [] });
+        replay.capture(input, generateReplayAnchor(input.messages));
         input.model.id = "other";
         expect(replay.apply(input)).toBe(false);
         input.model.id = "m";
         input.agent = "other";
         expect(replay.apply(input)).toBe(false);
         input.agent = "a";
-        replay.capture(input, { id: "u", tail: [{ role: "tool", content: [] }] });
+        replay.capture(
+            input,
+            generateReplayAnchor([...input.messages, { role: "tool", content: [] }]),
+        );
         expect(replay.apply(input)).toBe(false);
         const idless = [{ role: "tool", content: [] }];
         expect(generateReplayAnchor(idless)).toBeUndefined();
@@ -170,14 +231,16 @@ const sized = (sessionID: string, chars: number, label = "served"): SessionConte
 });
 
 /** The host's request for a side question: its raw history plus the new question. */
-const sideQuestion = (sessionID: string): SessionContext => {
-    const input = sized(sessionID, 10, "raw");
+const sideQuestion = (sessionID: string, chars = 100): SessionContext => {
+    const input = sized(sessionID, chars, "raw");
     input.messages.push({ role: "user", content: [{ type: "text", text: "btw" }] });
     return input;
 };
 
 const capture = (replay: V2GenerateReplay, served: SessionContext) => {
-    const anchor = generateReplayAnchor(served.messages);
+    const anchor = generateReplayAnchor(
+        sized(served.sessionID, served.messages[0]!.content[0]!.text.length, "raw").messages,
+    );
     replay.capture(served, anchor);
 };
 
@@ -275,15 +338,47 @@ test("generate replay drops a session's older request when its new request is ov
 test("generate replay hands back host class instances by reference, as the host requires", () => {
     class Asset {
         constructor(readonly bytes: Uint8Array) {}
+
+        toJSON() {
+            return "asset metadata only";
+        }
     }
     const asset = new Asset(new Uint8Array(4096));
     const replay = new V2GenerateReplay();
     const served = sized("s", 10);
     served.messages[0]!.content.push({ type: "media", media: asset });
-    capture(replay, served);
+    replay.capture(served, generateReplayAnchor(served.messages));
     expect(replay.stats().totalBytes).toBeGreaterThan(4096);
-    const input = sideQuestion("s");
+    const input = structuredClone(served);
+    input.messages.push({ role: "user", content: [{ type: "text", text: "btw" }] });
+    expect(input.messages[0]!.content[1]!.media).not.toBeInstanceOf(Asset);
     expect(replay.apply(input)).toBe(true);
     expect(input.messages[0]!.content[1]!.media).toBe(asset);
     expect(input.messages[0]).not.toBe(served.messages[0]);
+});
+
+test("generate history digest distinguishes value shapes and hashes only the bytes of a view", () => {
+    const digest = (value: unknown) => {
+        const raw = sized("s", 10);
+        raw.messages[0]!.content.push({ type: "media", media: value });
+        return generateReplayAnchor(raw.messages)?.prefixDigest;
+    };
+    const sliced = new Uint8Array([1, 6, 8, 3]).subarray(1, 3);
+    expect(digest(sliced)).toBe(digest(new Uint8Array([6, 8])));
+    for (const [left, right] of [
+        [sliced, new Uint8Array([6, 9])],
+        [sliced, new Uint8Array([6, 8]).buffer],
+        [sliced, new Uint16Array(new Uint8Array([6, 8]).buffer)],
+        [new Uint8Array([6, 8]).buffer, new Uint8Array([6, 9]).buffer],
+        [
+            ["ab", "c"],
+            ["a", "bc"],
+        ],
+        [["a"], { 0: "a" }],
+        ["1", 1],
+        [null, false],
+        ["\ud800", "\ud801"],
+    ]) {
+        expect(digest(left)).not.toBe(digest(right));
+    }
 });

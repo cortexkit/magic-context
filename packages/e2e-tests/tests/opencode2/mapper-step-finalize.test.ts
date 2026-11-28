@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { writeJsonAtomically } from "../../src/write-json-atomically";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
@@ -17,7 +18,7 @@ test.skipIf(process.env.MC_E2E_MAPPER_STEP_PROBE !== "1")("real OpenCode 2 verif
         const build = await Bun.build({ entrypoints: [join(import.meta.dir, "dream-loop-probe.ts")], outdir: bundle, naming: "index.js", target: "node", format: "esm", define: { "process.env.NODE_ENV": '"production"' }, external: ["bun:sqlite", "node:sqlite"] });
         if (!build.success) throw new Error(build.logs.join("\n"));
         // Bun's bundled asynchronous initializers can reference an undefined
-        // helper. Repair the temporary probe only, as in fold-s3-owner.test.ts.
+        // helper. Repair only the temporary probe, not the built plugin.
         const probe = join(bundle, "index.js");
         writeFileSync(probe, readFileSync(probe, "utf8").replaceAll("__promiseAll(", "Promise.all("));
         host = await spawnOpencode2({ probePlugin: bundle, includeMagicContext: false, serviceMode: true });
@@ -34,7 +35,9 @@ test.skipIf(process.env.MC_E2E_MAPPER_STEP_PROBE !== "1")("real OpenCode 2 verif
         host.mock.addMatcher((body) => {
             const batch = verifyPromptIds({ messages: body.input });
             if (!batch.length) return null;
-            expect(batch).toHaveLength(20);
+            // The probe seeds a backlog of twenty memories; each hidden verify session is
+            // given five of them.
+            expect(batch).toHaveLength(5);
             if (JSON.stringify(body).includes("You're out of token budget")) {
                 finalizes++;
                 expect(body.tools ?? []).toEqual([]);
@@ -43,7 +46,7 @@ test.skipIf(process.env.MC_E2E_MAPPER_STEP_PROBE !== "1")("real OpenCode 2 verif
             calls++;
             return { openaiOutput: [{ type: "function_call", id: `fc_lookup_${calls}`, call_id: `lookup_${calls}`, name: "read", arguments: JSON.stringify({ filePath: "fact.txt" }) }], usage: { input_tokens: 10, output_tokens: 10 } };
         });
-        writeFileSync(join(host.cwd, "dream-loop-command.json"), JSON.stringify({ parent: parent.id, seq: 1, agent: "verify-step-runner" }));
+        writeJsonAtomically(join(host.cwd, "dream-loop-command.json"), { parent: parent.id, seq: 1, agent: "verify-step-runner" });
         const resultPath = join(host.cwd, "dream-loop-result-1.json");
         const deadline = Date.now() + 90000;
         while (!existsSync(resultPath)) {

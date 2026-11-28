@@ -6,6 +6,8 @@ import {
 } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import { piEncodeChainTail } from "./pi-dispatch-chain-tail";
 import type { PiChatHistoryModel } from "./pi-dispatch-chat-history";
+import { piDeduplicatedToolCallIds } from "./pi-dispatch-structure";
+import { piProviderInput } from "./pi-provider-input";
 
 /**
  * Oh My Pi's Responses providers can continue a conversation from the copy the
@@ -127,7 +129,7 @@ export function piPreparedHistory(
 						Object.entries(source ?? {}).filter(([key]) => key !== "timestamp"),
 					)
 				: message;
-		const fields = lkgContentFields(identity);
+		const fields = lkgContentFields(piProviderInput(identity));
 		if (!fields) return undefined;
 		// Position is the identity here: both arrays are prepared output of the
 		// same session, and a shifted message must not match its neighbour.
@@ -146,9 +148,12 @@ export function piPreparedHistory(
 	const assistant = object(messages[index]);
 	const response = piChainResponse(assistant);
 	if (model && assistant && response) {
+		// The tail's result ids, and the continued turn's calls, as Oh My Pi's
+		// transformMessages renames a reused call id before it encodes them.
+		const renamed = piDeduplicatedToolCallIds(messages, model);
 		const delta = piEncodeChainTail(
-			messages.slice(index + 1),
-			assistant,
+			renamed.slice(index + 1),
+			object(renamed[index]) ?? assistant,
 			response.responseItems,
 			model,
 		);

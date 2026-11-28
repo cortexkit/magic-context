@@ -3,12 +3,18 @@ import { deleteChunkEmbedBackoffForSession } from "../../features/magic-context/
 import { embedAndStoreCompartmentChunks } from "../../features/magic-context/compartment-embedding";
 import { isCompartmentLeaseHeld } from "../../features/magic-context/compartment-lease";
 import {
+    type Compartment,
     clearRecompStaging,
     getCompartments,
+    getRecompPartialRange,
     getRecompStaging,
+    type RecompStaging,
     saveRecompStagingPass,
 } from "../../features/magic-context/compartment-storage";
-import { clearCompressionDepth } from "../../features/magic-context/compression-depth-storage";
+import {
+    clearCompressionDepth,
+    clearCompressionDepthRange,
+} from "../../features/magic-context/compression-depth-storage";
 import { acknowledgeHistoryHealPublication } from "../../features/magic-context/history-heal-queue";
 import { resolveProjectIdentity } from "../../features/magic-context/memory/project-identity";
 import { appendM0Mutation } from "../../features/magic-context/storage";
@@ -27,13 +33,19 @@ import { normalizeSDKResponse } from "../../shared";
 import { getErrorMessage } from "../../shared/error-message";
 import { getHarness } from "../../shared/harness";
 import { sessionLog } from "../../shared/logger";
+import { RECOMP_PAUSED_HEADING } from "../../shared/recomp-outcome";
 import type { Database } from "../../shared/sqlite";
-import { renderUserFacingFailure, userFacingFailureCode } from "../../shared/user-facing-codes";
+import {
+    renderUserFacingFailure,
+    type UserFacingFailureKey,
+    userFacingFailureCode,
+} from "../../shared/user-facing-codes";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { updateCompactionMarkerAfterPublication } from "./compaction-marker-manager";
 import { buildCompartmentAgentPrompt } from "./compartment-prompt";
 import { queueDropsForCompartmentalizedMessages } from "./compartment-runner-drop-queue";
 import { runValidatedHistorianPass } from "./compartment-runner-historian";
+import { compartmentToInput } from "./compartment-runner-recomp-carry";
 import type { CandidateCompartment, CompartmentRunnerDeps } from "./compartment-runner-types";
 import {
     getReducedRecompTokenBudget,
@@ -51,24 +63,33 @@ import {
     getRawSessionMessageCount,
     getRawSessionTagKeysThrough,
     prepareRawSessionOrdinals,
+    readRawSessionMessageIdOrdinalsForRange,
+    readRawSessionMessageOrdinalById,
     readSessionChunk,
 } from "./read-session-chunk";
 import { sendStatusNotification } from "./send-session-notification";
+
+type CarriedRowsBySequence = ReadonlyMap<number, Pick<Compartment, "legacy" | "rebaseStatus">>;
 
 function insertRecompCompartmentRows(
     db: Database,
     sessionId: string,
     compartments: CandidateCompartment[],
     now: number,
+    carriedRows?: CarriedRowsBySequence,
 ): void {
-    // v2: carry paraphrase tiers + importance/episode_type through the recomp
-    // promote path. Must match compartment-storage.ts insertCompartmentRows column
-    // order. legacy=0 when P1 present, else 1 (flat).
+    // Carried rows keep their stored payload, boundaries, legacy and rebase status.
+    // The replacement gives them a new row id and sequence, and deliberately renews
+    // created_at just as range recomp always has. Fresh summaries derive legacy from P1.
     const stmt = db.prepare(
-        "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, p1, p2, p3, p4, importance, episode_type, legacy, created_at, harness, start_block_index, end_block_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        `INSERT INTO compartments (session_id, sequence, start_message, end_message,
+            start_message_id, end_message_id, title, content, p1, p2, p3, p4, importance,
+            episode_type, legacy, created_at, harness, start_block_index, end_block_index, rebase_status)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const c of compartments) {
         const hasTiers = typeof c.p1 === "string" && c.p1.length > 0;
+        const carried = carriedRows?.get(c.sequence);
         stmt.run(
             sessionId,
             c.sequence,
@@ -84,11 +105,12 @@ function insertRecompCompartmentRows(
             c.p4 ?? null,
             typeof c.importance === "number" ? c.importance : 50,
             c.episodeType ?? null,
-            hasTiers ? 0 : 1,
+            carried?.legacy ?? (hasTiers ? 0 : 1),
             now,
             getHarness(),
             c.startBlockIndex ?? null,
             c.endBlockIndex ?? null,
+            carried?.rebaseStatus ?? "ok",
         );
     }
 }
@@ -97,11 +119,37 @@ export function promoteRecompStagingWithM0Mutation(
     db: Database,
     sessionId: string,
     holderId: string,
-    options: { preserveCachedM0M1?: boolean } = {},
-): {
+    options: { preserveCachedM0M1?: boolean; carriedRows?: CarriedRowsBySequence } = {},
+): RecompPromotion | null {
+    const promoted = promoteRecompStaging(db, sessionId, holderId, undefined, options.carriedRows, {
+        preserveCachedM0M1: options.preserveCachedM0M1,
+    });
+    return typeof promoted === "string" ? null : promoted;
+}
+
+type RecompPromotion = {
     compartments: CandidateCompartment[];
     facts: Array<{ category: string; content: string }>;
-} | null {
+    carriedCount: number;
+    carriedThrough: number | null;
+};
+
+type StoppedRecomp = { allowCarry: boolean; discardIfShort: boolean };
+type PromotionResult =
+    | RecompPromotion
+    | "would-shrink"
+    | "discarded"
+    | "staging-removed"
+    | "lease-lost";
+
+function promoteRecompStaging(
+    db: Database,
+    sessionId: string,
+    holderId: string,
+    stopped?: StoppedRecomp,
+    carriedRows?: CarriedRowsBySequence,
+    options: { preserveCachedM0M1?: boolean } = {},
+): PromotionResult {
     const now = Date.now();
     db.exec("BEGIN IMMEDIATE");
     const transactionStartedAt = performance.now();
@@ -110,15 +158,40 @@ export function promoteRecompStagingWithM0Mutation(
         if (!isCompartmentLeaseHeld(db, sessionId, holderId)) {
             db.exec("ROLLBACK");
             finished = true;
-            return null;
+            return "lease-lost";
         }
 
         const staging = getRecompStaging(db, sessionId);
-        if (!staging || staging.compartments.length === 0) {
+        const staged = staging?.compartments.at(-1);
+        if (!staging || !staged) {
             db.exec("ROLLBACK");
             finished = true;
-            return null;
+            return "staging-removed";
         }
+
+        let carried: ReturnType<typeof readAlignedLiveTail> = null;
+        if (stopped) {
+            const live = readLiveRanges(db, sessionId);
+            const stagedEnd = resolvedOrdinal(sessionId, staged.endMessageId) ?? staged.endMessage;
+            if (live.some((row) => row.end > stagedEnd)) {
+                if (stopped.allowCarry)
+                    carried = readAlignedLiveTail(db, sessionId, live, staging, stagedEnd);
+                if (!carried) {
+                    if (stopped.discardIfShort) {
+                        clearRecompStaging(db, sessionId);
+                        db.exec("COMMIT");
+                        finished = true;
+                        return "discarded";
+                    }
+                    db.exec("ROLLBACK");
+                    finished = true;
+                    return "would-shrink";
+                }
+            }
+        }
+        const compartments = carried
+            ? [...staging.compartments, ...carried.compartments]
+            : staging.compartments;
 
         deleteChunkEmbedBackoffForSession(db, sessionId);
         db.prepare("DELETE FROM compartments WHERE session_id = ?").run(sessionId);
@@ -128,7 +201,7 @@ export function promoteRecompStagingWithM0Mutation(
         // The renderer no longer reads session_facts, so we clear any legacy
         // rows for hygiene and never re-insert.
         db.prepare("DELETE FROM session_facts WHERE session_id = ?").run(sessionId);
-        insertRecompCompartmentRows(db, sessionId, staging.compartments, now);
+        insertRecompCompartmentRows(db, sessionId, compartments, now, carried?.rows ?? carriedRows);
         appendM0Mutation(db, {
             sessionId,
             mutationType: "recomp_boundary_change",
@@ -144,7 +217,12 @@ export function promoteRecompStagingWithM0Mutation(
         finished = true;
         invalidateAutoEmbedSession(sessionId);
         logSlowWriteTransaction("historian-publish:recomp", transactionStartedAt);
-        return { compartments: staging.compartments, facts: staging.facts };
+        return {
+            compartments,
+            facts: staging.facts,
+            carriedCount: carried?.compartments.length ?? 0,
+            carriedThrough: carried?.end ?? null,
+        };
     } finally {
         if (!finished) {
             try {
@@ -155,6 +233,99 @@ export function promoteRecompStagingWithM0Mutation(
         }
     }
 }
+
+function resolvedOrdinal(sessionId: string, id: string | null): number | null {
+    return id ? readRawSessionMessageOrdinalById(sessionId, id) : null;
+}
+
+function readLiveRanges(db: Database, sessionId: string) {
+    const rows = db
+        .prepare(
+            `SELECT sequence, start_message, start_message_id, end_message, end_message_id FROM compartments
+         WHERE session_id = ? ORDER BY sequence`,
+        )
+        .all(sessionId) as Array<{
+        sequence: number;
+        start_message: number;
+        start_message_id: string | null;
+        end_message: number;
+        end_message_id: string | null;
+    }>;
+    return rows.map((row) => {
+        const resolvedEnd = resolvedOrdinal(sessionId, row.end_message_id);
+        return { ...row, end: resolvedEnd ?? row.end_message, resolvedEnd };
+    });
+}
+
+function readAlignedLiveTail(
+    db: Database,
+    sessionId: string,
+    live: ReturnType<typeof readLiveRanges>,
+    staging: RecompStaging,
+    stagedEnd: number,
+): { compartments: CandidateCompartment[]; rows: CarriedRowsBySequence; end: number } | null {
+    let next = 1;
+    let seam: number | undefined;
+    for (const row of live) {
+        const start = resolvedOrdinal(sessionId, row.start_message_id);
+        // The resulting union must be the same prefix, not a repaired or expanded one.
+        if ((start ?? row.start_message) !== next || row.end < next) return null;
+        if (seam !== undefined && (start === null || row.resolvedEnd === null)) return null;
+        if (row.end === stagedEnd) seam = row.sequence;
+        next = row.end + 1;
+    }
+    if (seam === undefined) return null;
+    const seamSequence = seam;
+    const tail = getCompartments(db, sessionId).filter((row) => row.sequence > seamSequence);
+    if (!tail.length || tail.length !== live.filter((row) => row.sequence > seamSequence).length)
+        return null;
+    return {
+        compartments: tail.map((row, index) =>
+            compartmentToInput(row, staging.compartments.length + index),
+        ),
+        rows: new Map(tail.map((row, index) => [staging.compartments.length + index, row])),
+        end: next - 1,
+    };
+}
+
+function getResumableFullStaging(
+    db: Database,
+    sessionId: string,
+    rawMessageCount: number,
+): RecompStaging | null {
+    const staging = getRecompStaging(db, sessionId);
+    let reason: string | null = null;
+    if (getRecompPartialRange(db, sessionId)) {
+        reason = "the staged passes were for a range rebuild";
+    } else if (staging) {
+        reason = validateStoredCompartments(staging.compartments);
+        if (!reason) {
+            const ordinals = readRawSessionMessageIdOrdinalsForRange(
+                sessionId,
+                1,
+                Math.min(rawMessageCount, staging.lastEndMessage),
+            );
+            if (
+                staging.compartments.some(
+                    ({ startMessage, endMessage, startMessageId, endMessageId }) =>
+                        ordinals.get(startMessageId) !== startMessage ||
+                        ordinals.get(endMessageId) !== endMessage,
+                )
+            ) {
+                reason = "staged endpoints no longer match the raw history";
+            }
+        }
+    }
+    if (!reason) return staging;
+    clearRecompStaging(db, sessionId);
+    sessionLog(sessionId, `recomp discarded staging: ${reason}`);
+    return null;
+}
+
+const PUBLISH_LEASE_LOST =
+    "## Magic Recomp — Skipped\n\nAnother process acquired the compartment-state lease before recomp could publish. No state was written.";
+const STAGING_REMOVED =
+    "## Magic Recomp — Failed\n\nThe unfinished rebuild was removed because the session's history changed. Nothing was published.\nRun /ctx-recomp again.";
 
 export async function executeContextRecompInternal(deps: CompartmentRunnerDeps): Promise<string> {
     const {
@@ -206,6 +377,10 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
 
     try {
         const rawMessageCount = getRawSessionMessageCount(sessionId);
+        const existingStaging = getResumableFullStaging(db, sessionId, rawMessageCount);
+        if (rawMessageCount <= 0) {
+            return "## Magic Recomp\n\nNo raw history exists, so nothing was rebuilt.";
+        }
         const boundarySnapshot =
             process.env.NODE_ENV === "test"
                 ? createDefaultBoundarySnapshotForTests(sessionId)
@@ -222,8 +397,8 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
             boundarySnapshot.protectedTailStart,
             rawMessageCount + 1,
         );
-        if (rawMessageCount <= 0) {
-            return "## Magic Recomp\n\nNo raw history exists, so nothing was rebuilt.";
+        if (!existingStaging && protectedTailStart === 1) {
+            return "## Magic Recomp — Skipped\n\nNothing to rebuild yet: every message is still in the recent part that is kept raw.";
         }
         // Intentional: session.get failure is non-fatal — we fall back to deps.directory.
         // OpenCode 2 hands the runner no SDK client, so the lookup is skipped there.
@@ -240,8 +415,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         // v2: no <project-memory> dedup block for recomp — it emits no facts to
         // memory (structural rebuild only), so there is nothing to dedup against.
 
-        // ── Resume from staging if a previous run was interrupted ────────────
-        const existingStaging = getRecompStaging(db, sessionId);
+        // ── Resume from staging if a previous run paused or was interrupted ──
         let candidateCompartments: CandidateCompartment[] = existingStaging?.compartments ?? [];
         let candidateFacts: Array<{ category: string; content: string }> =
             existingStaging?.facts ?? [];
@@ -249,6 +423,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         let passCount = existingStaging?.passCount ?? 0;
         let currentTokenBudget = historianChunkTokens;
         let passAttempt = 1;
+        let hadModelFailureOrBudgetReduction = false;
         const resumed = existingStaging !== null;
 
         if (resumed) {
@@ -287,16 +462,19 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         };
         emitProgress("Preparing…");
 
-        /** Promote staging → real tables and run post-processing.
-         *  Returns formatted status lines on success, or null if validation fails or there's nothing to promote. */
-        async function promoteAndFinalize(reason: string): Promise<string | null> {
+        /** Finish a run that stopped before the end, without moving live coverage backwards. */
+        async function promoteAndFinalize(
+            reason: string,
+            heading: "Complete" | "Partial" = "Partial",
+            failure: UserFacingFailureKey = "recomp_unavailable",
+            sentence?: string,
+            deterministicStop = false,
+        ): Promise<string | null> {
             if (passCount === 0 || candidateCompartments.length === 0) return null;
 
             const mergedError = validateStoredCompartments(candidateCompartments);
             if (mergedError) return null;
 
-            // Ensure latest candidates are saved to staging before promoting
-            saveRecompStagingPass(db, sessionId, passCount, candidateCompartments, candidateFacts);
             const lastCompartmentEnd =
                 candidateCompartments[candidateCompartments.length - 1]?.endMessage ?? 0;
             const compartmentTagKeys =
@@ -304,15 +482,59 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                     ? await getRawSessionTagKeysThrough(sessionId, lastCompartmentEnd, { db })
                     : null;
 
-            const promoted = promoteRecompStagingWithM0Mutation(db, sessionId, leaseHolderId);
-            if (!promoted) return null;
+            // Check the live boundary under the same transaction and lease as publication:
+            // the normal historian could have added summaries while this rebuild was paused.
+            // Staging does not record why the last run stopped, so a crash looks the
+            // same as a stop that a retry cannot change: a chunk with nothing to
+            // summarize, a chunk that fails `validateChunkCoverage`, or a result that
+            // did not advance. Even the first such stop after a crash can discard
+            // staged model work; it never discards the user's published history.
+            const promoted = promoteRecompStaging(db, sessionId, leaseHolderId, {
+                allowCarry: heading === "Complete",
+                discardIfShort:
+                    deterministicStop &&
+                    passAttempt === 1 &&
+                    !hadModelFailureOrBudgetReduction &&
+                    resumed &&
+                    passCount === existingStaging.passCount,
+            });
+            if (promoted === "would-shrink" || promoted === "discarded") {
+                const detail = renderUserFacingFailure(failure, "markdown", {
+                    sentence,
+                    ...(failure !== "historian_window_too_small" ? { action: "" } : {}),
+                });
+                if (promoted === "discarded") {
+                    return [
+                        "## Magic Recomp — Failed",
+                        "",
+                        `The rebuild could not get past message ${offset}. ${detail}`,
+                        "The unfinished rebuild was discarded.",
+                        "Your current history is unchanged.",
+                    ].join("\n");
+                }
+                const continueFrom = `Run /ctx-recomp again to continue from message ${lastCompartmentEnd + 1}.`;
+                return [
+                    RECOMP_PAUSED_HEADING,
+                    "",
+                    resumed
+                        ? `Messages 1-${lastCompartmentEnd} of ${totalMessages} are rebuilt and kept for the next run. ${detail}`
+                        : `Rebuilt messages 1-${lastCompartmentEnd} of ${totalMessages}, then stopped. ${detail}`,
+                    "Your current history is unchanged.",
+                    deterministicStop
+                        ? `${continueFrom} If it stops at the same place again, the unfinished rebuild is discarded and your history stays as it is.`
+                        : continueFrom,
+                ].join("\n");
+            }
+            if (promoted === "lease-lost") return PUBLISH_LEASE_LOST;
+            if (promoted === "staging-removed") return STAGING_REMOVED;
 
-            // Full recomp rebuilds every compartment from message 1 onward, so
-            // all pre-existing compression-depth rows are stale — the compressor
-            // would otherwise skip or wrongly tier the fresh compartments. Wipe
-            // per-session depth state so the rebuilt compartments start at depth
-            // 0, matching what partial recomp does for its rebuilt range.
-            afterPublish("compression-depth", () => clearCompressionDepth(db, sessionId));
+            // Rebuilt summaries start again at depth zero. Carried ordinals keep
+            // their depth, just as they do outside a range rebuild.
+            afterPublish("compression-depth", () => {
+                if (promoted.carriedCount > 0)
+                    clearCompressionDepthRange(db, sessionId, 1, lastCompartmentEnd);
+                else clearCompressionDepth(db, sessionId);
+            });
 
             if (deps.preserveInjectionCacheUntilConsumed !== true) {
                 clearInjectionCache(sessionId);
@@ -369,12 +591,13 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
             // applies directly here. Plan v6 §6: also CAS-clear any stale pending
             // marker that a prior in-flight incremental publish may have left
             // behind — recomp now owns the boundary.
-            if (lastCompartmentEnd > 0) {
+            const publishedEnd = promoted.carriedThrough ?? lastCompartmentEnd;
+            if (publishedEnd > 0) {
                 afterPublish("compaction-marker", () => {
                     const markerUpdated = (
                         deps.compactionMarkerStrategy?.publish ??
                         updateCompactionMarkerAfterPublication
-                    )(db, sessionId, lastCompartmentEnd, deps.directory);
+                    )(db, sessionId, publishedEnd, deps.directory);
                     // Only CAS-clear a stale pending marker blob when the direct
                     // update actually advanced the boundary. If the update failed
                     // (transient OpenCode DB write error on removal/injection), keep
@@ -389,11 +612,27 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 });
             }
 
+            const rebuilt = promoted.compartments.length - promoted.carriedCount;
+            const rebuiltThrough = `Rebuilt ${rebuilt} history block${rebuilt === 1 ? "" : "s"} through message ${lastCompartmentEnd}.`;
+            if (promoted.carriedCount > 0) {
+                return [
+                    "## Magic Recomp — Complete",
+                    "",
+                    rebuiltThrough,
+                    `Kept ${promoted.carriedCount} existing history block${promoted.carriedCount === 1 ? "" : "s"} through message ${publishedEnd}.`,
+                ].join("\n");
+            }
+            if (heading === "Complete") {
+                return `## Magic Recomp — Complete\n\n${rebuiltThrough} Messages ${offset} to ${protectedTailStart - 1} have nothing to summarize and stay as they are.`;
+            }
+
             sessionLog(
                 sessionId,
                 `recomp partial code=${userFacingFailureCode("recomp_unavailable")} reason="${reason}"`,
             );
             return [
+                `## Magic Recomp — ${heading}`,
+                "",
                 `Rebuilt ${promoted.compartments.length} history block${promoted.compartments.length === 1 ? "" : "s"} across ${passCount} successful pass${passCount === 1 ? "" : "es"}.`,
                 renderUserFacingFailure("recomp_unavailable"),
             ].join("\n");
@@ -430,10 +669,10 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 );
                 const partial = await promoteAndFinalize(
                     `the history model's window cannot hold a historian prompt: ${promptFit.reason}`,
+                    "Partial",
+                    "historian_window_too_small",
                 );
-                if (partial) {
-                    return `## Magic Recomp — Partial\n\n${partial}`;
-                }
+                if (partial) return partial;
                 return `## Magic Recomp — Failed\n\n${renderUserFacingFailure("historian_window_too_small")}`;
             }
             if (promptFit.trimmed || promptFit.chunkTokens < currentTokenBudget) {
@@ -442,6 +681,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                     `recomp prompt fit: ${describeHistorianPromptTrim(promptFit)} requestedChunkTokens=${currentTokenBudget}`,
                 );
             }
+            if (promptFit.chunkTokens < currentTokenBudget) hadModelFailureOrBudgetReduction = true;
             const chunk = readSessionChunk(
                 sessionId,
                 promptFit.chunkTokens,
@@ -451,13 +691,15 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
             );
             if (!chunk.text || chunk.messageCount === 0 || chunk.endIndex < offset) {
                 // Remaining messages before the protected tail are too few or all noise.
-                // If we already have valid candidates, this is a normal completion — not a partial failure.
+                // Keep the existing completion outcome if the prefix can be published safely.
                 const promoted = await promoteAndFinalize(
                     `remaining messages ${offset}-${protectedTailStart - 1} were too few or all noise to form a historian chunk`,
+                    "Complete",
+                    "recomp_unavailable",
+                    `Raw history ${offset}-${protectedTailStart - 1} could not be turned into a valid historian chunk.`,
+                    true,
                 );
-                if (promoted) {
-                    return `## Magic Recomp — Complete\n\n${promoted}`;
-                }
+                if (promoted) return promoted;
                 return `## Magic Recomp — Failed\n\nRecomp stopped because raw history ${offset}-${protectedTailStart - 1} could not be turned into a valid historian chunk. Nothing was written.`;
             }
 
@@ -465,10 +707,12 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
             if (chunkCoverageError) {
                 const partial = await promoteAndFinalize(
                     `chunk could not be represented safely: ${chunkCoverageError}`,
+                    "Partial",
+                    "recomp_unavailable",
+                    "The next chunk could not be represented safely.",
+                    true,
                 );
-                if (partial) {
-                    return `## Magic Recomp — Partial\n\n${partial}`;
-                }
+                if (partial) return partial;
                 sessionLog(
                     sessionId,
                     `recomp failed code=${userFacingFailureCode("recomp_unavailable")} reason="${chunkCoverageError}"`,
@@ -527,6 +771,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 language: deps.language,
                 callbacks: {
                     onRepairRetry: async (error) => {
+                        hadModelFailureOrBudgetReduction = true;
                         emitProgress(`Repair retry (pass ${passCount + 1})…`);
                         sessionLog(
                             sessionId,
@@ -540,6 +785,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                         );
                     },
                     onModelFallback: (modelId, index, total) => {
+                        hadModelFailureOrBudgetReduction = true;
                         // Short model label (drop provider prefix) for the sidebar.
                         const short = modelId.includes("/") ? modelId.split("/").pop() : modelId;
                         emitProgress(`Trying fallback ${short} (${index}/${total})…`);
@@ -547,6 +793,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 },
             });
             if (!validatedPass.ok) {
+                hadModelFailureOrBudgetReduction = true;
                 const reducedBudget = getReducedRecompTokenBudget(promptFit.chunkTokens);
                 if (reducedBudget !== null) {
                     const smallerChunk = readSessionChunk(
@@ -596,9 +843,7 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 const partial = await promoteAndFinalize(
                     `history model response did not validate for messages ${chunk.startIndex}-${chunk.endIndex}`,
                 );
-                if (partial) {
-                    return `## Magic Recomp — Partial\n\n${partial}`;
-                }
+                if (partial) return partial;
                 return `## Magic Recomp — Failed\n\n${renderUserFacingFailure("recomp_unavailable")}`;
             }
 
@@ -633,6 +878,24 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
                 });
             }
 
+            const nextOffset =
+                (validatedPass.compartments?.[validatedPass.compartments.length - 1]?.endMessage ??
+                    chunk.endIndex) + 1;
+            if (nextOffset <= offset) {
+                // Never replace the last valid staged pass with output that did not advance it.
+                const reason = `Recomp made no forward progress after messages ${chunk.startIndex}-${chunk.endIndex}.`;
+                const partial = await promoteAndFinalize(
+                    reason,
+                    "Partial",
+                    "recomp_unavailable",
+                    reason,
+                    true,
+                );
+                if (partial) return partial;
+                return `## Magic Recomp — Failed\n\n${reason} Nothing was written.`;
+            }
+
+            const hadStagedPrefix = candidateCompartments.length > 0;
             candidateCompartments = [
                 ...candidateCompartments,
                 ...(validatedPass.compartments ?? []),
@@ -644,20 +907,31 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
             passAttempt = 1;
 
             // ── Persist to staging after each successful pass ────────────────
-            saveRecompStagingPass(db, sessionId, passCount, candidateCompartments, candidateFacts);
+            const saved = db
+                .transaction(() => {
+                    // OpenCode 2 clears staging if it finds that the host removed its
+                    // history boundary. Don't restore the prefix when the model returns.
+                    if (
+                        hadStagedPrefix &&
+                        !db
+                            .prepare(
+                                "SELECT 1 FROM recomp_compartments WHERE session_id = ? LIMIT 1",
+                            )
+                            .get(sessionId)
+                    )
+                        return false;
+                    saveRecompStagingPass(
+                        db,
+                        sessionId,
+                        passCount,
+                        candidateCompartments,
+                        candidateFacts,
+                    );
+                    return true;
+                })
+                .immediate();
+            if (!saved) return STAGING_REMOVED;
 
-            const nextOffset =
-                (validatedPass.compartments?.[validatedPass.compartments.length - 1]?.endMessage ??
-                    chunk.endIndex) + 1;
-            if (nextOffset <= offset) {
-                const partial = await promoteAndFinalize(
-                    `historian made no forward progress after messages ${chunk.startIndex}-${chunk.endIndex}`,
-                );
-                if (partial) {
-                    return `## Magic Recomp — Partial\n\n${partial}`;
-                }
-                return `## Magic Recomp — Failed\n\nRecomp made no forward progress after messages ${chunk.startIndex}-${chunk.endIndex}. Nothing was written.`;
-            }
             offset = nextOffset;
             emitProgress();
         }
@@ -674,17 +948,19 @@ export async function executeContextRecompInternal(deps: CompartmentRunnerDeps):
         }
 
         // Final success: promote staging → real tables
-        saveRecompStagingPass(db, sessionId, passCount, candidateCompartments, candidateFacts);
         const lastCompartmentEnd =
             candidateCompartments[candidateCompartments.length - 1]?.endMessage ?? 0;
         const compartmentTagKeys =
             lastCompartmentEnd > 0
                 ? await getRawSessionTagKeysThrough(sessionId, lastCompartmentEnd, { db })
                 : null;
-        const promoted = promoteRecompStagingWithM0Mutation(db, sessionId, leaseHolderId);
-        if (!promoted) {
+        const promoted = promoteRecompStaging(db, sessionId, leaseHolderId);
+        if (promoted === "staging-removed") {
+            return candidateCompartments.length > 0 ? STAGING_REMOVED : PUBLISH_LEASE_LOST;
+        }
+        if (typeof promoted === "string") {
             sessionLog(sessionId, "recomp publish skipped: compartment lease no longer held");
-            return "## Magic Recomp — Skipped\n\nAnother process acquired the compartment-state lease before recomp could publish. No state was written.";
+            return PUBLISH_LEASE_LOST;
         }
         // Full recomp rebuilds every compartment, so all pre-existing depth
         // rows are stale. Matches partial recomp's behavior for rebuilt ranges.

@@ -3,7 +3,10 @@ import { createHash } from "node:crypto";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
+import {
+	appendCompartments,
+	replaceAllCompartmentState,
+} from "@magic-context/core/features/magic-context/compartment-storage";
 import {
 	applyAgentMemoryMutation,
 	applyMemoryAdmission,
@@ -4006,5 +4009,152 @@ it("Pi shrinking budget refolds an oversized baseline once with empty m1", () =>
 		);
 	} finally {
 		closeQuietly(db);
+	}
+});
+
+it("prepared Pi replay keeps an uncovered block after recomp", () => {
+	const dir = createTestTempDirFromPath(
+		join(tmpdir(), "mc-pi-prepared-partial-"),
+	);
+	const path = join(dir, "context.db");
+	const db = createTestDb(path);
+	const sibling = createTestDb(path);
+	const sessionId = "pi-prepared-partial";
+	const state = { sessionId, injectDocs: false };
+	try {
+		appendCompartments(db, sessionId, [
+			{
+				sequence: 0,
+				startMessage: 1,
+				endMessage: 2,
+				startMessageId: "old",
+				endMessageId: "cut",
+				endBlockIndex: 0,
+				title: "Partial",
+				content: "Only the first block was summarized.",
+			},
+		]);
+		materializeM0Pi(state, db);
+		const preparedPrefix = prepareCachedM0M1PiReplay(state, db);
+		expect(preparedPrefix?.trimBoundaryId).toBe("cut");
+		const replay = () => {
+			const messages = [
+				userMessage("old", 1),
+				assistant([], "UNCOVERED_SUFFIX"),
+				userMessage("tail", 3),
+			];
+			injectM0M1Pi({ ...state, preparedPrefix }, db, messages, [
+				"old",
+				"cut",
+				"tail",
+			]);
+			return JSON.stringify(messages);
+		};
+		const original = replay();
+		expect(original).toBe(
+			JSON.stringify([
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: "<session-history>\n## 1-2 · Partial\n</session-history>",
+						},
+					],
+					timestamp: -1,
+				},
+				{
+					role: "user",
+					content: [
+						{
+							type: "text",
+							text: "<session-history-since>(no new content since last materialization)</session-history-since>",
+						},
+					],
+					timestamp: 0,
+				},
+				userMessage("old", 1),
+				assistant([], "UNCOVERED_SUFFIX"),
+				userMessage("tail", 3),
+			]),
+		);
+		sibling
+			.prepare(
+				"UPDATE compartments SET end_block_index = NULL WHERE session_id = ?",
+			)
+			.run(sessionId);
+		expect(replay()).toBe(original);
+	} finally {
+		closeQuietly(sibling);
+		closeQuietly(db);
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+it("ordinary Pi head replay preserves a partial boundary after recomp", () => {
+	const dir = createTestTempDirFromPath(
+		join(tmpdir(), "mc-pi-ordinary-partial-"),
+	);
+	const path = join(dir, "context.db");
+	const db = createTestDb(path);
+	const sibling = createTestDb(path);
+	const sessionId = "pi-ordinary-partial";
+	const state = { sessionId, injectDocs: false };
+	const compartment = {
+		sequence: 0,
+		startMessage: 1,
+		endMessage: 2,
+		startMessageId: "old",
+		endMessageId: "cut",
+		title: "Partial",
+		content: "Only the first block was summarized.",
+	};
+	try {
+		appendCompartments(db, sessionId, [{ ...compartment, endBlockIndex: 0 }]);
+		materializeM0Pi(state, db);
+		const snapshot = createPiM0M1PassSnapshot({
+			db,
+			sessionId,
+			compactionOff: false,
+		});
+		const replay = () => {
+			const messages = [
+				userMessage("old", 1),
+				assistant([], "UNCOVERED_SUFFIX"),
+				userMessage("tail", 3),
+			];
+			const result = injectM0M1Pi(
+				{ ...state },
+				db,
+				messages,
+				["old", "cut", "tail"],
+				false,
+				snapshot,
+			);
+			expect(result.m0Materialized).toBe(false);
+			return JSON.stringify(messages);
+		};
+		const expected = replay();
+		expect(expected).toContain("UNCOVERED_SUFFIX");
+		const cached = snapshot.cachedRow;
+		if (!cached) throw new Error("the fixture must have a cached head");
+		const m1 = cached.cached_m1_bytes;
+		let replaced = false;
+		Object.defineProperty(cached, "cached_m1_bytes", {
+			get() {
+				// Reading the cached delta comes after the ordinary fold decision.
+				if (!replaced) {
+					replaceAllCompartmentState(sibling, sessionId, [compartment], []);
+					replaced = true;
+				}
+				return m1;
+			},
+		});
+		expect(replay()).toBe(expected);
+		expect(replaced).toBe(true);
+	} finally {
+		closeQuietly(sibling);
+		closeQuietly(db);
+		rmSync(dir, { recursive: true, force: true });
 	}
 });

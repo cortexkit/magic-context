@@ -6,13 +6,16 @@ import { createHash } from "node:crypto";
 import {
     chmodSync,
     closeSync,
+    existsSync,
     mkdirSync,
     openSync,
     readdirSync,
     readFileSync,
     readSync,
+    realpathSync,
     rmSync,
     statSync,
+    symlinkSync,
     writeFileSync,
     writeSync,
 } from "node:fs";
@@ -20,12 +23,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runMigrations } from "@magic-context/core/features/magic-context/migrations";
 import {
+    closeDatabase,
     initializeDatabase,
     inspectRpcServerDiscovery,
     LATEST_SUPPORTED_VERSION,
+    openDatabase,
 } from "@magic-context/core/features/magic-context/storage-db";
+import { markLkgRecoveryDirty } from "@magic-context/core/hooks/magic-context/lkg-recovery-fence";
 import { rpcPortFilePath } from "@magic-context/core/shared/rpc-utils";
 import { Database } from "@magic-context/core/shared/sqlite";
+import {
+    MAGIC_CONTEXT_STORAGE_ENTRIES,
+    tightenStorageTreeSync,
+    writeStorageFileSync,
+} from "@magic-context/core/shared/storage-permissions";
 import { writeTestExecutable } from "@magic-context/core/shared/test-fake-executable";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 
@@ -171,7 +182,7 @@ function seedCurrentDatabase(dbPath: string): void {
         for (let index = 1; index <= 3; index++) insertDreamRun.run(index, index);
     })();
     db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    db.exec("PRAGMA journal_mode=DELETE");
+    expect(db.prepare("PRAGMA journal_mode=DELETE").get()).toEqual({ journal_mode: "delete" });
     db.close();
 }
 
@@ -290,6 +301,9 @@ afterEach(() => {
 describe("doctor repair-db", () => {
     it("creates private database backup files", () => {
         if (process.platform === "win32") return;
+        // The test preload gives each run a fresh os.tmpdir(), so the shared
+        // magic-context parent may not exist yet.
+        mkdirSync(join(tmpdir(), "magic-context"), { recursive: true });
         const root = createTestTempDirFromPath(
             join(tmpdir(), "magic-context/doctor-backup-permissions-"),
         );
@@ -302,6 +316,91 @@ describe("doctor repair-db", () => {
         expect(copyDatabaseBundle(source, destination)).toEqual([destination]);
         expect(statSync(destination).mode & 0o777).toBe(0o600);
     });
+
+    it.skipIf(process.platform === "win32")(
+        "recognizes top-level entries from storage open, legacy import, fences and a CLI backup",
+        async () => {
+            const root = realpathSync(tempStorage());
+            const legacy = join(root, "opencode", "storage", "plugin", "magic-context");
+            const storage = join(root, "cortexkit", "magic-context");
+            const oldEnv = {
+                XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+                MAGIC_CONTEXT_TEST_DATA_DIR: process.env.MAGIC_CONTEXT_TEST_DATA_DIR,
+            };
+            process.env.XDG_DATA_HOME = root;
+            process.env.MAGIC_CONTEXT_TEST_DATA_DIR = root;
+            try {
+                mkdirSync(join(legacy, "models"), { recursive: true });
+                writeStorageFileSync(join(legacy, "models", "weights"), "fixture");
+                const seed = new Database(join(legacy, "context.db"));
+                try {
+                    seed.exec("CREATE TABLE inventory_witness (id INTEGER)");
+                } finally {
+                    seed.close();
+                }
+                const db = openDatabase();
+                expect(db?.prepare("SELECT * FROM inventory_witness").all()).toEqual([]);
+                expect(readFileSync(join(storage, "models", "weights"), "utf8")).toBe("fixture");
+                expect(
+                    markLkgRecoveryDirty({
+                        sessionId: "inventory",
+                        processLocalProof: false,
+                        slot: {
+                            jsonPrefix: "[]",
+                            inputIdSeq: [],
+                            inputContentDigests: [],
+                            lastInputMessageId: "last",
+                            modelKey: "test/model",
+                            providerKey: "test",
+                            capturedAt: 1,
+                        },
+                    }),
+                ).toBeDefined();
+                expect(readdirSync(join(storage, "lkg-recovery-fences"))).not.toEqual([]);
+                await closeDatabase();
+
+                // Model the module logger and dashboard's config-save output in this CLI fixture.
+                for (const [directory, file] of [
+                    ["logs", "module.log"],
+                    ["config-backups", "user.jsonc"],
+                ]) {
+                    mkdirSync(join(storage, directory), { mode: 0o700 });
+                    writeStorageFileSync(join(storage, directory, file), "fixture");
+                }
+                const result = await runRepairDb({
+                    storageDir: storage,
+                    prompts: new MockPrompts(),
+                    deps: {
+                        now: () => new Date("2026-08-11T12:36:56.789Z"),
+                        sqliteExecutable: join(root, "missing-sqlite3"),
+                    },
+                });
+                expect(result).toBe(REPAIR_DB_EXIT.failed);
+                const entries = readdirSync(storage);
+                expect(entries).toContain("context.db.corrupt-backup-20260811T123656789Z");
+                expect(
+                    entries.filter(
+                        (name) =>
+                            !MAGIC_CONTEXT_STORAGE_ENTRIES.some((entry) =>
+                                typeof entry === "string" ? entry === name : entry.test(name),
+                            ),
+                    ),
+                ).toEqual([]);
+
+                const alias = join(root, "alias");
+                symlinkSync(storage, alias);
+                chmodSync(storage, 0o755);
+                expect(tightenStorageTreeSync(alias)).toMatchObject({ failures: 0, tightened: 1 });
+                expect(statSync(storage).mode & 0o777).toBe(0o700);
+            } finally {
+                await closeDatabase();
+                for (const [name, value] of Object.entries(oldEnv)) {
+                    if (value === undefined) delete process.env[name];
+                    else process.env[name] = value;
+                }
+            }
+        },
+    );
 
     if (!salvageCapability.available) {
         // The salvage test below is registered as skipped; this test states why
@@ -354,13 +453,8 @@ describe("doctor repair-db", () => {
         recovered.close();
         expect(version.version).toBe(LATEST_SUPPORTED_VERSION);
 
-        const files = readdirSync(storageDir);
-        const backup = files.find((name) => name.startsWith("context.db.corrupt-backup-"));
-        const original = files.find((name) => name.startsWith("context.db.corrupt-original-"));
-        expect(backup).toBeDefined();
-        expect(original).toBeDefined();
-        expect(digest(join(storageDir, backup as string))).toBe(corruptDigest);
-        expect(digest(join(storageDir, original as string))).toBe(corruptDigest);
+        expect(digest(`${dbPath}.corrupt-backup-20260811T123456789Z`)).toBe(corruptDigest);
+        expect(digest(`${dbPath}.corrupt-original-20260811T123456789Z`)).toBe(corruptDigest);
         const output = prompts.messages.join("\n");
         expect(output).toContain(`Database: ${dbPath}`);
         expect(output).toContain("Attempting SQLite .recover");
@@ -469,10 +563,20 @@ describe("doctor repair-db", () => {
                 seq: 10000,
             });
             source.close();
+            // Apple SQLite can leave an SHM file after switching to DELETE mode. Keep that
+            // stopped-store layout on other platforms too; DELETE mode ignores the sidecar.
+            const shmPath = `${dbPath}-shm`;
+            if (!existsSync(shmPath)) writeFileSync(shmPath, "leftover SHM fixture");
             const originalDigest = digest(dbPath);
+            const originalShmDigest = digest(shmPath);
             const prompts = new MockPrompts();
 
-            const code = await runRepairDb({ dbPath, storageDir, prompts });
+            const code = await runRepairDb({
+                dbPath,
+                storageDir,
+                prompts,
+                deps: { now: () => new Date("2026-08-11T12:34:57.789Z") },
+            });
 
             expect({
                 code,
@@ -508,11 +612,10 @@ describe("doctor repair-db", () => {
                 count: 26,
             });
             recovered.close();
-            const backup = readdirSync(storageDir).find((name) =>
-                /^context\.db\.corrupt-backup-[^.]+$/.test(name),
-            );
-            expect(backup).toBeDefined();
-            expect(digest(join(storageDir, backup!))).toBe(originalDigest);
+            // Name the main backup exactly: directory order can put its -shm sidecar first.
+            const backup = `${dbPath}.corrupt-backup-20260811T123457789Z`;
+            expect(digest(backup)).toBe(originalDigest);
+            expect(digest(`${backup}-shm`)).toBe(originalShmDigest);
         },
     );
 

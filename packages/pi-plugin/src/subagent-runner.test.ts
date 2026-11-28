@@ -4,10 +4,11 @@ import {
 	describe,
 	expect,
 	it,
+	jest,
 	mock,
 	spyOn,
 } from "bun:test";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import {
 	existsSync,
 	mkdirSync,
@@ -74,6 +75,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	jest.useRealTimers();
 	__setPiHarnessKindForTesting(undefined);
 	__test.resetHostToolState();
 	closeDatabase();
@@ -2245,6 +2247,73 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		});
 	});
 
+	it("preserves Pi curate call IDs, text, errors and missing results without capturing other tools", async () => {
+		const child = createMockChild();
+		const { runner } = runnerWith(child);
+		const resultPromise = runner.run({
+			...baseOptions,
+			agent: "dreamer",
+			accountingTask: "curate",
+		});
+		const calls = ["refused", "error", "pending", "read-other"].map((id) => ({
+			type: "toolCall",
+			id,
+			name: id === "read-other" ? "read" : "ctx_memory",
+			arguments: { action: "archive", ids: [1] },
+		}));
+		const refusal =
+			"Skipped archive for memory [ID: 1]: curate safety refusal (missing-active-same-category-successor); refused=1.";
+		const messages = [
+			{ role: "assistant", content: calls, stopReason: "toolUse" },
+			...[
+				{ id: "refused", name: "ctx_memory", text: refusal, isError: false },
+				{ id: "error", name: "ctx_memory", text: "tool failed", isError: true },
+				{
+					id: "read-other",
+					name: "read",
+					text: "file contents",
+					isError: false,
+				},
+			].map(({ id, name, text, isError }) => ({
+				role: "toolResult",
+				toolCallId: id,
+				toolName: name,
+				content: [{ type: "text", text }],
+				isError,
+			})),
+		];
+		for (const message of messages)
+			child.writeStdoutLine({ type: "message_end", message });
+		child.emitClose(0);
+		expect(await resultPromise).toMatchObject({
+			ok: true,
+			assistantText: "",
+			toolCallCount: 4,
+			curateMemoryToolCalls: [
+				{
+					id: "refused",
+					name: "ctx_memory",
+					arguments: calls[0]?.arguments,
+					status: "completed",
+					output: refusal,
+				},
+				{
+					id: "error",
+					name: "ctx_memory",
+					arguments: calls[1]?.arguments,
+					status: "error",
+					output: "tool failed",
+				},
+				{
+					id: "pending",
+					name: "ctx_memory",
+					arguments: calls[2]?.arguments,
+					status: "pending",
+				},
+			],
+		});
+	});
+
 	it("rejects a tool-only dreamer run when ctx_memory returned an error", async () => {
 		const child = createMockChild();
 		const { runner } = runnerWith(child);
@@ -4342,21 +4411,27 @@ describe("PiSubagentRunner spawn lifecycle", () => {
 		expect(result.meta?.mappingMessages).toEqual([message]);
 	});
 
-	it("does not send SIGKILL when child exits after SIGTERM before escalation timeout", async () => {
+	it("does not send SIGKILL when child exits after SIGTERM before escalation timeout", () => {
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
 		const child = createMockChild();
 
 		__test.terminateChild(child as never);
+		jest.advanceTimersByTime(1_999);
+		expect(child.killSignals).toEqual(["SIGTERM"]);
 		child.emitExit(0, null);
-		await new Promise((resolve) => setTimeout(resolve, 2100));
+		jest.advanceTimersByTime(1);
 
 		expect(child.killSignals).toEqual(["SIGTERM"]);
 	});
 
-	it("sends SIGKILL when child remains alive past escalation timeout", async () => {
+	it("sends SIGKILL when child remains alive past escalation timeout", () => {
+		jest.useFakeTimers({ doNotFake: ["setImmediate"] });
 		const child = createMockChild();
 
 		__test.terminateChild(child as never);
-		await new Promise((resolve) => setTimeout(resolve, 2100));
+		jest.advanceTimersByTime(1_999);
+		expect(child.killSignals).toEqual(["SIGTERM"]);
+		jest.advanceTimersByTime(1);
 
 		expect(child.killSignals).toEqual(["SIGTERM", "SIGKILL"]);
 	});
@@ -4806,7 +4881,7 @@ describe("Pi dreamer prompt-token budget", () => {
 				role: "assistant",
 				usage: { input: 81 },
 				stopReason: "toolUse",
-				content: [{ type: "toolCall", name: "read" }],
+				content: [{ type: "toolCall", id: "pending", name: "read" }],
 			},
 		});
 		for (let i = 0; i < 2; i++)
@@ -4824,7 +4899,387 @@ describe("Pi dreamer prompt-token budget", () => {
 					],
 				},
 			});
-		expect(await run).toMatchObject({ ok: false, reason: "token_budget" });
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			reason: "token_budget",
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { refusedCalls: 2 } },
+		});
+	});
+
+	async function budgetScript(tokenBudget = 100) {
+		const child = createMockChild();
+		const { runner } = runnerWith(child, {
+			invocation,
+			subagentExtensions: ["subagent-entry.js"],
+		});
+		const prompt = once(child.stdin, "data");
+		const run = runner.run({
+			...baseOptions,
+			agent: "dreamer-memory-mapper",
+			tokenBudget,
+		});
+		await prompt;
+		const issueCalls = (input: number, ...ids: string[]) =>
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					usage: { input },
+					stopReason: "toolUse",
+					content: ids.map((id) => ({ type: "toolCall", id, name: "read" })),
+				},
+			});
+		const queueSteer = (disposition?: "handled") => {
+			expect(child.stdinText).toContain("dreamer-finalize");
+			child.writeStdoutLine({
+				type: "response",
+				command: "steer",
+				id: "dreamer-finalize",
+				success: true,
+				...(disposition && { data: { disposition } }),
+			});
+		};
+		const sendUserMessage = (text: string) => {
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "user",
+					content: [{ type: "text", text }],
+				},
+			});
+		};
+		const deliverSteer = (suffix = "") => {
+			const steer = JSON.parse(child.stdinText.trimEnd().split("\n").at(-1)!);
+			sendUserMessage(steer.message + suffix);
+		};
+		const refuse = (id?: string) =>
+			child.writeStdoutLine({
+				type: "tool_execution_end",
+				toolCallId: id,
+				toolName: "read",
+				isError: true,
+				result: {
+					content: [
+						{
+							type: "text",
+							text: "Out of token budget: no more tool calls. Output your result now.",
+						},
+					],
+				},
+			});
+		const answer = () => {
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					usage: { input: 1 },
+					stopReason: "stop",
+					content: [
+						{ type: "text", text: '<verify><verified id="1"/></verify>' },
+					],
+				},
+			});
+			child.emitClose();
+		};
+		return {
+			child,
+			run,
+			issueCalls,
+			queueSteer,
+			deliverSteer,
+			sendUserMessage,
+			refuse,
+			answer,
+		};
+	}
+
+	it.each([
+		2, 3,
+	])("accepts the finalize answer after %i pending reads are refused", async (count) => {
+		const { run, issueCalls, queueSteer, deliverSteer, refuse, answer } =
+			await budgetScript();
+		const ids = Array.from({ length: count }, (_, i) => `queued-${i}`);
+		issueCalls(81, ...ids);
+		refuse(ids[0]!);
+		queueSteer();
+		for (const id of ids.slice(1).reverse()) refuse(id);
+		deliverSteer();
+		answer();
+		expect(await run).toMatchObject({
+			ok: true,
+			assistantText: '<verify><verified id="1"/></verify>',
+			meta: { tokenBudget: { finalizeFired: true, refusedCalls: 0 } },
+		});
+	});
+
+	it("spares a refused pending read but stops after two reads issued in response to finalize", async () => {
+		const { child, run, issueCalls, queueSteer, deliverSteer, refuse } =
+			await budgetScript();
+		issueCalls(81, "pending");
+		queueSteer();
+		deliverSteer();
+		refuse("pending");
+		issueCalls(1, "post-1", "post-2");
+		refuse("post-1");
+		const killedAfterFirstPost = child.killed;
+		refuse("post-2");
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			reason: "token_budget",
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { finalizeFired: true, refusedCalls: 2 } },
+		});
+		expect(killedAfterFirstPost).toBe(false);
+	});
+
+	it("still stops on the second read after finalize with no pending calls", async () => {
+		const { child, run, issueCalls, queueSteer, deliverSteer, refuse } =
+			await budgetScript();
+		issueCalls(81);
+		queueSteer();
+		deliverSteer();
+		issueCalls(1, "post-1", "post-2");
+		refuse("post-1");
+		expect(child.killed).toBe(false);
+		refuse("post-2");
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			reason: "token_budget",
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { finalizeFired: true, refusedCalls: 2 } },
+		});
+	});
+
+	it("does not count reads from a new reply that began before steer delivery", async () => {
+		const { run, issueCalls, queueSteer, deliverSteer, refuse, answer } =
+			await budgetScript();
+		issueCalls(81, "pending");
+		refuse("pending");
+		queueSteer();
+		issueCalls(1, "late-1", "late-2");
+		refuse("late-1");
+		refuse("late-2");
+		deliverSteer();
+		answer();
+		expect(await run).toMatchObject({
+			ok: true,
+			assistantText: '<verify><verified id="1"/></verify>',
+			meta: { tokenBudget: { finalizeFired: true, refusedCalls: 0 } },
+		});
+	});
+
+	it.each([
+		"undelivered",
+		"rewritten",
+	] as const)("bounds the exemption when the steer is %s", async (delivery) => {
+		const { child, run, issueCalls, queueSteer, deliverSteer, refuse } =
+			await budgetScript();
+		issueCalls(81, "pending");
+		queueSteer();
+		refuse("pending");
+		if (delivery === "rewritten") deliverSteer(" (added by an input handler)");
+		for (const id of ["slipped", "post-1", "post-2"]) {
+			issueCalls(2, id);
+			refuse(id);
+		}
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { spent: 87, refusedCalls: 2, hardStopped: true } },
+		});
+	});
+
+	it("bounds the exemption after a step-reserve finalize with no delivery", async () => {
+		const { child, run, issueCalls, queueSteer, refuse } =
+			await budgetScript(3_000_000);
+		for (let i = 1; i <= 57; i++) issueCalls(10, `read-${i}`);
+		issueCalls(10, "pending");
+		queueSteer();
+		refuse("pending");
+		issueCalls(10, "slipped");
+		refuse("slipped");
+		issueCalls(10, "post-1", "post-2");
+		refuse("post-1");
+		refuse("post-2");
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: {
+				tokenBudget: { spent: 600, finalizeFired: true, refusedCalls: 2 },
+			},
+		});
+	});
+
+	it("does not mistake an unrelated user message for the finalize steer", async () => {
+		const {
+			run,
+			issueCalls,
+			queueSteer,
+			sendUserMessage,
+			deliverSteer,
+			refuse,
+			answer,
+		} = await budgetScript();
+		issueCalls(81, "pending");
+		queueSteer();
+		refuse("pending");
+		sendUserMessage("An unrelated message");
+		issueCalls(1, "slipped-1", "slipped-2");
+		refuse("slipped-1");
+		refuse("slipped-2");
+		deliverSteer();
+		answer();
+		expect(await run).toMatchObject({
+			ok: true,
+			meta: { tokenBudget: { refusedCalls: 0 } },
+		});
+	});
+
+	it("spares three calls in each of the two eligible replies then counts two after delivery", async () => {
+		const { child, run, issueCalls, queueSteer, deliverSteer, refuse } =
+			await budgetScript();
+		issueCalls(81, "pending-1", "pending-2", "pending-3");
+		queueSteer();
+		for (const id of ["pending-1", "pending-2", "pending-3"]) refuse(id);
+		issueCalls(1, "slipped-1", "slipped-2", "slipped-3");
+		for (const id of ["slipped-1", "slipped-2", "slipped-3"]) refuse(id);
+		deliverSteer();
+		for (const id of ["post-1", "post-2"]) {
+			issueCalls(1, id);
+			refuse(id);
+		}
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { spent: 84, refusedCalls: 2 } },
+		});
+	});
+
+	it("ends a finalized run when the RPC input pipe breaks", async () => {
+		const { child, run, issueCalls } = await budgetScript();
+		issueCalls(81, "pending");
+		child.stdin.emit("error", new Error("write EPIPE"));
+		expect(await run).toMatchObject({
+			ok: false,
+			reason: "token_budget",
+			error: "Pi RPC input failed: write EPIPE",
+		});
+	});
+
+	it.each([
+		"result",
+		"invocation",
+	] as const)("counts refusals without ids on the %s", async (missing) => {
+		const { child, run, issueCalls, refuse } = await budgetScript();
+		if (missing === "result") {
+			issueCalls(81, "pending-a", "pending-b");
+			refuse();
+			refuse();
+		} else {
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					stopReason: "toolUse",
+					usage: { input: 81 },
+					content: [
+						{ type: "toolCall", name: "read" },
+						{ type: "toolCall", name: "read" },
+					],
+				},
+			});
+			refuse("pending-a");
+			refuse("pending-b");
+		}
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { refusedCalls: 2 } },
+		});
+	});
+
+	it.each([
+		false,
+		true,
+	])("counts reused tool IDs after delivery (retry: %s)", async (retry) => {
+		const { child, run, issueCalls, queueSteer, deliverSteer, refuse } =
+			await budgetScript();
+		issueCalls(81, "dup");
+		queueSteer();
+		refuse("dup");
+		deliverSteer();
+		if (retry) {
+			child.writeStdoutLine({
+				type: "message_end",
+				message: {
+					role: "assistant",
+					stopReason: "error",
+					usage: { input: 0 },
+					content: [],
+				},
+			});
+			child.writeStdoutLine({ type: "auto_retry_start" });
+		}
+		issueCalls(2, "dup", "post");
+		refuse("dup");
+		refuse("post");
+		child.emitClose();
+		expect(await run).toMatchObject({
+			ok: false,
+			error: "MC-D11: Pi dreamer made two calls after finalize",
+			meta: { tokenBudget: { spent: 83, refusedCalls: 2 } },
+		});
+	});
+
+	it("logs a swallowed finalize steer and the IDs of spared refusals", async () => {
+		const logs = spyOn(loggerModule, "sessionLog").mockImplementation(() => {});
+		try {
+			const { child, run, issueCalls, queueSteer, refuse } =
+				await budgetScript();
+			issueCalls(81, "pending");
+			queueSteer("handled");
+			refuse("pending");
+			issueCalls(1, "slipped");
+			refuse("slipped");
+			issueCalls(1, "post-1", "post-2");
+			refuse("post-1");
+			refuse("post-2");
+			child.emitClose();
+			expect(await run).toMatchObject({
+				reason: "token_budget",
+				meta: { tokenBudget: { refusedCalls: 2 } },
+			});
+			expect(
+				logs.mock.calls.filter(([, message]) =>
+					message.startsWith("Pi dreamer finalize:"),
+				),
+			).toEqual([
+				[
+					"subagent",
+					"Pi dreamer finalize: steer was handled by an input extension",
+				],
+				[
+					"subagent",
+					"Pi dreamer finalize: refusal spared for a call issued before steer delivery was confirmed",
+					{ toolCallId: "pending" },
+				],
+				[
+					"subagent",
+					"Pi dreamer finalize: refusal spared for a call issued before steer delivery was confirmed",
+					{ toolCallId: "slipped" },
+				],
+			]);
+		} finally {
+			logs.mockRestore();
+		}
 	});
 });
 

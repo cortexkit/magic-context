@@ -1,11 +1,13 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { writeJsonAtomically } from "../../src/write-json-atomically";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { historianReasoningBudgetDiagnostic } from "../../../plugin/src/hooks/magic-context/compartment-runner-historian";
 import { assertOpenPaths, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { restoreEnvironmentVariable } from "../../src/root-environment";
 
 async function waitFile(path: string) {
     const deadline = Date.now() + 20000;
@@ -21,10 +23,10 @@ test("OpenCode 2 ordinary and hidden historian omit caps; a provider default exh
     const root = join(tmpdir(), "magic-context", "issue-551");
     mkdirSync(root, { recursive: true });
     const previousTmp = process.env.TMPDIR;
-    process.env.TMPDIR = realpathSync(root);
     const bundle = mkdtempSync(join(root, "probe-"));
     let host: Awaited<ReturnType<typeof spawnOpencode2>> | undefined;
     try {
+        process.env.TMPDIR = realpathSync(root);
         const build = await Bun.build({ entrypoints: [join(import.meta.dir, "output-cap-probe.ts")], outdir: bundle, naming: "index.js", target: "node", format: "esm", define: { "process.env.NODE_ENV": '"production"' }, external: ["bun:sqlite", "node:sqlite"] });
         if (!build.success) throw new Error(build.logs.join("\n"));
         host = await spawnOpencode2({ probePlugin: bundle, includeMagicContext: false, defaultModelID: "mock-model-user", additionalModelIDs: ["mock-model-cheap"], modelContextLimit: 200000, modelOutputLimit: 4096 });
@@ -55,7 +57,7 @@ test("OpenCode 2 ordinary and hidden historian omit caps; a provider default exh
             };
             return { text: "successful historian", usage: { input_tokens: 101, output_tokens: 21 } };
         });
-        writeFileSync(join(host.cwd, "hidden-child-command.json"), JSON.stringify({ seq: 1, parentSessionID: user.id }));
+        writeJsonAtomically(join(host.cwd, "hidden-child-command.json"), { seq: 1, parentSessionID: user.id });
         await waitFile(join(host.cwd, "hidden-child-result-1.json"));
         const hidden = host.mock.requests().find((request) => JSON.stringify(request.body).includes("EXACT_HISTORIAN_CHUNK_1"));
         expect(hidden).toBeDefined();
@@ -69,7 +71,7 @@ test("OpenCode 2 ordinary and hidden historian omit caps; a provider default exh
         expect(diagnostic).toContain("ran out of output budget while reasoning");
         expect(diagnostic).toContain("historian.maxTokens");
         expect(diagnostic).not.toContain("no assistant output");
-        writeFileSync(join(host.cwd, "hidden-child-command.json"), JSON.stringify({ seq: 2, parentSessionID: user.id, maxOutputTokens: 4096 }));
+        writeJsonAtomically(join(host.cwd, "hidden-child-command.json"), { seq: 2, parentSessionID: user.id, maxOutputTokens: 4096 });
         await waitFile(join(host.cwd, "hidden-child-result-2.json"));
         const second = JSON.parse(readFileSync(join(host.cwd, "hidden-child-result-2.json"), "utf8"));
         expect(second.completion).toMatchObject({ text: "successful historian", lengthCapped: false });
@@ -80,8 +82,11 @@ test("OpenCode 2 ordinary and hidden historian omit caps; a provider default exh
         if (host) console.error(host.stderr(), host.stdout());
         throw error;
     } finally {
-        if (host) await host.stop();
-        rmSync(bundle, { recursive: true, force: true });
-        process.env.TMPDIR = previousTmp;
+        try {
+            if (host) await host.stop();
+            rmSync(bundle, { recursive: true, force: true });
+        } finally {
+            restoreEnvironmentVariable("TMPDIR", previousTmp);
+        }
     }
 }, 120000);

@@ -3,6 +3,7 @@ import { openTestDb } from "../src/test-db";
 // The e2e harness starts a local mock LLM, isolated host roots and a local
 // embeddings endpoint; the lsof check refuses any live-store file descriptor.
 import { execFileSync } from "node:child_process";
+import { Database } from "../../plugin/src/shared/sqlite";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -45,7 +46,7 @@ try {
     }
     console.log(`lsof verified pid=${pid} forbidden=0 root=${h.dataDir}`);
     const sessionId = await h.createSession();
-    const db = openTestDb(h.contextDbPath());
+    const db = openTestDb(h.contextDbPath(), undefined, Database);
     // Use the same synthetic source and FTS mapping that the session drain reads.
     recordSessionProjectIdentity(db, sessionId, resolveProjectIdentity(h.workdir));
     const insert = db.prepare(`INSERT INTO compartments (session_id,sequence,start_message,end_message,title,content,p1,created_at)

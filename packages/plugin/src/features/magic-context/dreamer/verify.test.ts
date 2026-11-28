@@ -11,6 +11,7 @@ import { hiddenModelCooldowns } from "../../../shared/hidden-model-cooldown";
 import * as logger from "../../../shared/logger";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
+import { isolatedTestGitEnv } from "../../../shared/test-git-env";
 import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 import {
     getProjectEmbeddings,
@@ -21,7 +22,12 @@ import {
     saveEmbedding,
 } from "../memory";
 import { applyMemoryVerification } from "../memory/lifecycle-applier";
-import { getMemoryById, updateMemoryVerification } from "../memory/storage-memory";
+import { computeNormalizedHash } from "../memory/normalize-hash";
+import {
+    getMemoryById,
+    updateMemoryContent,
+    updateMemoryVerification,
+} from "../memory/storage-memory";
 import {
     getMemoryVerifications,
     recordMemoryVerifications,
@@ -69,15 +75,11 @@ function tempProject(): string {
  * load, so both are switched off here.
  */
 function fixtureGit(dir: string, args: string[], extraEnv: Record<string, string> = {}): void {
-    const env: Record<string, string | undefined> = { ...process.env, ...extraEnv };
-    for (const key of Object.keys(env)) {
-        if (key.startsWith("GIT_CONFIG_")) delete env[key];
-    }
-    execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args], {
+    execFileSync("git", args, {
         windowsHide: true,
         cwd: dir,
         timeout: 10_000,
-        env,
+        env: isolatedTestGitEnv(extraEnv),
     });
 }
 
@@ -585,6 +587,60 @@ describe("runVerify disposition", () => {
         }
     });
 
+    test.each([
+        "update",
+        "archive",
+        "verified",
+        "skip",
+    ] as const)("verify ignores the %s verdict for content edited during the batch", async (verdict) => {
+        const db = freshDb();
+        try {
+            const project = `git:verify-concurrent-edit-${verdict}`;
+            const memory = insertMemory(db, {
+                projectPath: project,
+                category: "ARCHITECTURE",
+                content: "The exported counter in src/old.ts starts at zero.",
+                sourceSessionId: "ses",
+            });
+            recordMemoryVerifications(db, memory.id, ["src/old.ts"], 1_000);
+            const corrected = "The exported counter in src/old.ts starts at one.";
+            const scripted = scriptedVerifyClient(() => {
+                updateMemoryContent(db, memory.id, corrected, computeNormalizedHash(corrected));
+                const entries = {
+                    update: `<update id="${memory.id}">The exported counter in src/old.ts starts at two.</update>`,
+                    archive: `<archive id="${memory.id}" reason="the counter no longer exists"/>`,
+                    verified: `<verified id="${memory.id}"/>`,
+                    skip: `<skip id="${memory.id}" reason="unable to confirm"/>`,
+                };
+                return { kind: "text", text: `<verify>${entries[verdict]}</verify>` };
+            });
+            const args = verifyArgs(db, tempProject(), project);
+            args.forceBroad = true;
+            args.client = scripted.client as never;
+
+            const result = await runVerify(args);
+
+            expect(scripted.promptIds()).toEqual([[memory.id]]);
+            expect(getMemoryById(db, memory.id)).toMatchObject({
+                content: corrected,
+                status: "active",
+                metadataJson: memory.metadataJson,
+            });
+            // A verdict on changed content is refused (a skip stays a skip) and
+            // writes nothing; the memory's verification timestamp is not
+            // advanced, so it stays due for the next verification run.
+            expect(result).toMatchObject({
+                verified: 0,
+                updated: 0,
+                archived: 0,
+                skipped: verdict === "skip" ? 1 : 0,
+                refused: verdict === "skip" ? 0 : 1,
+            });
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
     test("commits a closed subset and re-selects only its silent id on the next verify run", async () => {
         const db = freshDb();
         try {
@@ -624,6 +680,7 @@ describe("runVerify disposition", () => {
             expect(afterFirst.get(first.id)?.verifiedAt).toBeGreaterThan(1_000);
             const head = execFileSync("git", ["rev-parse", "HEAD"], {
                 cwd: dir,
+                env: isolatedTestGitEnv(),
                 encoding: "utf8",
                 windowsHide: true,
             }).trim();

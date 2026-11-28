@@ -1,10 +1,11 @@
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { resolveCortexKitUserConfigPath } from "@magic-context/core/config/migrate-config-location";
 import {
     getMagicContextHistorianDir as getMagicContextHistorianDirCore,
     getMagicContextLogPath as getMagicContextLogPathCore,
+    getProjectMagicContextDir,
 } from "@magic-context/core/shared/data-path";
 import type { HarnessId } from "@magic-context/core/shared/harness";
 
@@ -291,9 +292,22 @@ export function getMagicContextLogPath(harness: HarnessId): string {
     return getMagicContextLogPathCore(harness);
 }
 
-/** Historian dump + state-file dir under the harness-scoped temp dir. */
+/**
+ * Root of the historian dump dirs under the harness-scoped temp dir. Current
+ * plugins write each session's dumps into its own subdirectory; plugins before
+ * 0.18 wrote dumps directly into this directory.
+ */
 export function getMagicContextHistorianDir(harness: HarnessId): string {
     return getMagicContextHistorianDirCore(harness);
+}
+
+/**
+ * `<project>/.cortexkit/magic-context/historian/`, where plugins up to 0.49.57
+ * wrote historian dumps. Doctor still reads it so users who have old dumps
+ * there see them; nothing writes to it any more.
+ */
+export function getProjectHistorianDumpDir(directory: string): string {
+    return join(getProjectMagicContextDir(directory), "historian");
 }
 
 /**
@@ -307,9 +321,12 @@ export function getMagicContextHistorianDir(harness: HarnessId): string {
  * stayed untouched. The plugin runtime fixed the same bug in
  * packages/plugin/src/shared/data-path.ts; this CLI helper must stay aligned.
  */
+export function getOpenCodeCacheHome(): string {
+    return process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
+}
+
 export function getOpenCodePluginCacheDir(): string {
-    const xdg = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
-    return join(xdg, "opencode", "packages");
+    return join(getOpenCodeCacheHome(), "opencode", "packages");
 }
 
 /**
@@ -319,8 +336,7 @@ export function getOpenCodePluginCacheDir(): string {
  * generation. It shares the 1.x cache root, so the same XDG rule applies.
  */
 export function getOpenCodeV2NpmCacheDir(): string {
-    const xdg = process.env.XDG_CACHE_HOME || join(homedir(), ".cache");
-    return join(xdg, "opencode", "npm");
+    return join(getOpenCodeCacheHome(), "opencode", "npm");
 }
 
 /** True if `path` exists and is a directory. */
@@ -334,13 +350,13 @@ export function isDir(path: string): boolean {
 
 /** Recursive size in bytes of a directory; returns 0 if missing. */
 export function dirSizeBytes(path: string): number {
-    if (!isDir(path)) return 0;
     let total = 0;
     const stack = [path];
     while (stack.length > 0) {
         const cur = stack.pop();
         if (cur === undefined) break;
         try {
+            if (!lstatSync(cur).isDirectory()) continue;
             const entries = readdirSync(cur, { withFileTypes: true });
             for (const entry of entries) {
                 const child = join(cur, entry.name);
@@ -348,7 +364,8 @@ export function dirSizeBytes(path: string): number {
                     stack.push(child);
                 } else if (entry.isFile()) {
                     try {
-                        total += statSync(child).size;
+                        const file = lstatSync(child);
+                        if (file.isFile()) total += file.size;
                     } catch {
                         // ignore unreadable
                     }

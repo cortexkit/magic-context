@@ -105,6 +105,7 @@ test.skipIf(!copy)(
 		}
 		const after = openTestDb(dbPath, { readonly: true }, Database);
 		try {
+			after.exec("PRAGMA busy_timeout = 5000");
 			const sessionsAfter = (
 				after.prepare("SELECT COUNT(*) AS n FROM session_meta").get() as {
 					n: number;

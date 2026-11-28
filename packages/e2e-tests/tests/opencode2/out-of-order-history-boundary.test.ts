@@ -39,6 +39,7 @@ type Row = { id: string; type: string; seq: number };
 
 function rows(path: string, sessionId: string): Row[] {
     const db = new Database(path, { readonly: true });
+    db.exec("PRAGMA busy_timeout = 5000");
     try { return db.prepare("SELECT id, type, seq FROM session_message WHERE session_id=? ORDER BY seq").all(sessionId) as Row[]; }
     finally { db.close(); }
 }
@@ -90,8 +91,14 @@ for (const operation of ["session_move", "offline row deletion"] as const) {
             await turn("materialize the in-order baseline");
             if (operation === "session_move") {
                 copyFileSync(join(fixture.cwd, "opencode.json"), join(destination, "opencode.json"));
+                // OpenCode 2.4 nests the Code Mode operation under session.move.
+                // Use the name advertised by the host rather than hard-coding its version.
+                const catalog = JSON.stringify(mock.lastRequest()?.body);
+                const move = ["tools.opencode.session.move", "tools.opencode.session_move"]
+                    .find((name) => catalog.includes(name));
+                expect(move, "session move in the host catalog").toBeDefined();
                 mock.enqueue({ openaiOutput: [{ type: "function_call", call_id: "move-session", name: "execute", arguments: JSON.stringify({
-                    code: `await tools.opencode.session_move({ directory: ${JSON.stringify(destination)} });`,
+                    code: `await ${move}({ directory: ${JSON.stringify(destination)} });`,
                 }) }], usage: { input_tokens: 100, output_tokens: 10 } });
                 await turn("move the session to the destination directory");
                 expect((await client.session.get({ sessionID: session.id })).location.directory).toBe(destination);
@@ -105,6 +112,7 @@ for (const operation of ["session_move", "offline row deletion"] as const) {
             await host.stopHost();
             if (operation === "offline row deletion") {
                 const db = new Database(store);
+                db.exec("PRAGMA busy_timeout = 5000");
                 try { db.prepare("DELETE FROM session_message WHERE session_id=? AND id=?").run(session.id, raw[1]!.id); }
                 finally { db.close(); }
                 const after = rows(store, session.id);
@@ -148,6 +156,7 @@ for (const operation of ["session_move", "offline row deletion"] as const) {
                 expect(new Set(instructions).size).toBe(1);
                 const db = new Database(store, { readonly: true });
                 try {
+                    db.exec("PRAGMA busy_timeout = 5000");
                     const updates = db.prepare("SELECT seq FROM session_message WHERE session_id=? AND type='system' AND data LIKE ?")
                         .all(session.id, "%UNSUMMARIZED-MOVED-INSTRUCTION%") as { seq: number }[];
                     expect(updates).toHaveLength(1);

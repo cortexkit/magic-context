@@ -1,4 +1,5 @@
 import { cachedPrefixFloor } from "./cache-bust-attribution";
+import type { RunnerStepFacts } from "./cache-bust-runner-feed";
 import type { RunnerDecision } from "./cache-bust-runner-log";
 import {
     creditRunnerViewRewrite,
@@ -24,6 +25,8 @@ export interface RunnerMeterStep {
     read: number;
     write: number;
     prompt?: number;
+    /** Cache facts the runner reported for this step, when it reported any. */
+    facts?: RunnerStepFacts;
 }
 
 export interface RunnerClassification {
@@ -38,6 +41,8 @@ export interface RunnerClassification {
     viewVersion?: number;
     viewAcceptedAt?: number;
     zeroReadWaveStartedAt?: number;
+    /** Astrocyte's cause, set only when that cause decided `class`. */
+    cause?: string;
 }
 
 export type RunnerStepClassification = Omit<RunnerClassification, "class"> & {
@@ -55,6 +60,11 @@ export interface RunnerViewRewrite {
     written: number;
     idleGapMs?: number;
 }
+
+/** How long after a step's recorded start the Magic Context module's log
+ * (ck-mc) may still show the Setup or signed-floor move of the runner
+ * preparing that step's request. */
+const STEP_PREPARATION_MS = 2_000;
 
 /** Group only rewrites already attributed to distinct accepted views. */
 export function extendRunnerRebuildChain(
@@ -87,6 +97,17 @@ export interface RunnerCacheFacts {
     viewAttribution?: RunnerViewAttributionState;
 }
 
+export function runnerIdleExpiry(
+    previousAt: number,
+    currentAt: number,
+    facts: Pick<RunnerCacheFacts, "cacheTtlMs" | "lastTouchAt" | "previousCompletedAt"> = {},
+): { idleMs: number; ttlMs: number } | undefined {
+    const lastTouch = Math.max(previousAt, facts.lastTouchAt ?? -Infinity, facts.previousCompletedAt ?? -Infinity);
+    const idleMs = currentAt - lastTouch;
+    const ttlMs = facts.cacheTtlMs ?? 3_600_000;
+    return idleMs > ttlMs ? { idleMs, ttlMs } : undefined;
+}
+
 /** Providers refresh the cached prompt when a request starts, so a start-to-start gap needs no expiry margin. */
 export function classifyRunnerStep(
     previous: RunnerMeterStep,
@@ -97,12 +118,21 @@ export function classifyRunnerStep(
     const views = facts.viewAttribution ?? emptyRunnerViewAttribution();
     observeRunnerViewStep(views, decisions, previous.at);
     observeRunnerViewStep(views, decisions, current.at);
-    const cacheTtlMs = facts.cacheTtlMs ?? 3_600_000;
     const previousTotal = previous.read + previous.write;
     const window = decisions.filter(
         (event) => event.at > (facts.previousCompletedAt ?? previous.at) && event.at <= current.at,
     );
-    const afterRestart = window.some((event) => event.kind === "setup");
+    // A runner that restarts a session sends Setup and reports a signed-floor
+    // move while it prepares the step's request, so the Magic Context module's
+    // log (ck-mc) shows them a moment after the step's recorded start. Both
+    // still belong to this step's request.
+    const preparing = decisions.filter(
+        (event) =>
+            (event.kind === "setup" || event.kind === "signed_floor") &&
+            event.at > current.at &&
+            event.at <= current.at + STEP_PREPARATION_MS,
+    );
+    const afterRestart = [...window, ...preparing].some((event) => event.kind === "setup");
     const base = {
         previousTotal,
         rewrittenTokens: Math.max(0, previousTotal - current.read),
@@ -137,22 +167,18 @@ export function classifyRunnerStep(
                   .split(",")
                   .map((cause) => cause.trim())
             : [];
-    const plan = window.find(
+    const plan = [...window, ...preparing].find(
         (event) =>
             event.kind === "signed_floor" ||
             causes(event).some((cause) => ["SurfaceChange", "ModelChange"].includes(cause)),
     );
     if (plan) return result("plan_changed", plan.line ?? plan.detail);
-    const lastTouch = Math.max(
-        previous.at,
-        facts.lastTouchAt ?? -Infinity,
-        facts.previousCompletedAt ?? -Infinity,
-    );
-    if (current.at - lastTouch > cacheTtlMs) {
+    const expiry = runnerIdleExpiry(previous.at, current.at, facts);
+    if (expiry) {
         const applied = creditRunnerViewsOnExpiry(views, current.at);
         return result(
             "expired",
-            `idle ${current.at - lastTouch}ms exceeds lifetime ${cacheTtlMs}ms${applied ? `; ${applied}` : ""}`,
+            `idle ${expiry.idleMs}ms exceeds lifetime ${expiry.ttlMs}ms${applied ? `; ${applied}` : ""}`,
         );
     }
     const view = creditRunnerViewRewrite(views, decisions, current.at);

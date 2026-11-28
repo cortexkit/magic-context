@@ -88,7 +88,7 @@ function options(stateFile: string): CacheBustSentinelOptions {
         databasePath: join(stateFile, "missing-context.db"),
         rustStorePath: join(stateFile, "missing-store.db"),
         connectionFile: join(stateFile, "missing-subc.json"),
-        wakeModuleId: "prefrontal-core",
+        wakeModuleId: "prefrontal",
         wakeAgentId: "agent_b613e5cf2ee55b8c",
         wakeFromAgent: "mc-cache-bust-sentinel",
     };
@@ -922,7 +922,7 @@ describe("agent.deliver contract", () => {
         let closed = false;
         const transport = new SubcWakeEventTransport(
             "fixture-connection.json",
-            "prefrontal-core",
+            "prefrontal",
             "agent_fixture",
             "mc-cache-bust-sentinel",
             async () => ({
@@ -955,7 +955,7 @@ describe("agent.deliver contract", () => {
 
         expect(calls).toEqual([
             {
-                moduleId: "prefrontal-core",
+                moduleId: "prefrontal",
                 method: "agent.deliver",
                 params: fixture,
                 options: {
@@ -1012,11 +1012,15 @@ describe("agent.deliver contract", () => {
             "agent_override",
             "--wake-from-agent",
             "agent_sender_override",
+            "--wake-module-id",
+            "fixture-module",
         ]);
 
-        expect(defaults.wakeModuleId).toBe("prefrontal-core");
+        // With no module given, delivery defaults to prefrontal.
+        expect(defaults.wakeModuleId).toBeUndefined();
         expect(defaults.wakeAgentId).toBe("agent_b613e5cf2ee55b8c");
         expect(defaults.wakeFromAgent).toBe("mc-cache-bust-sentinel");
+        expect(override.wakeModuleId).toBe("fixture-module");
         expect(override.wakeAgentId).toBe("agent_override");
         expect(override.wakeFromAgent).toBe("agent_sender_override");
     });

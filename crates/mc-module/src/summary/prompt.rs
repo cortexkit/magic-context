@@ -231,7 +231,7 @@ fn seeds_by_band(corpus: &[ReferenceSeed]) -> Vec<Vec<usize>> {
 fn select_seed_indices(
     corpus: &[ReferenceSeed],
     session_id: &str,
-    chunk_start: i64,
+    _chunk_start: i64,
     count: usize,
 ) -> Vec<usize> {
     if count == 0 || corpus.is_empty() {
@@ -239,7 +239,9 @@ fn select_seed_indices(
     }
 
     let bands = seeds_by_band(corpus);
-    let seed = fnv1a(&format!("{session_id}:{chunk_start}"));
+    // Keyed by session alone, so a session's examples stay the same as the
+    // summarized chunk advances and the summary request's prefix can be cached.
+    let seed = fnv1a(session_id);
     let seed_usize = seed as usize;
     let mut picks = Vec::with_capacity(count.min(corpus.len()));
 
@@ -276,7 +278,7 @@ fn select_seed_indices(
     picks
 }
 
-/// Select deterministic calibration examples from the profile's `corpus` for
+/// Select session-stable calibration examples from the profile's `corpus` for
 /// a summary run.
 pub fn select_seeds(
     corpus: &[ReferenceSeed],
@@ -541,14 +543,17 @@ pub fn render_historian_memory_block(memories: &[StoredMemory]) -> String {
 
 pub fn build_compartment_agent_prompt(inputs: &CompartmentPromptInputs<'_>) -> String {
     let mut parts = Vec::new();
+    // Reusable blocks first (project memory, then the session's calibration
+    // examples), the per-chunk references after them, so consecutive summary
+    // requests share the longest possible prefix.
+    if inputs.memory_enabled && !inputs.project_memory.is_empty() {
+        parts.push(inputs.project_memory.to_string());
+    }
     if !inputs.seed_examples.is_empty() {
         parts.push(inputs.seed_examples.to_string());
     }
     if !inputs.session_references.is_empty() {
         parts.push(inputs.session_references.to_string());
-    }
-    if inputs.memory_enabled && !inputs.project_memory.is_empty() {
-        parts.push(inputs.project_memory.to_string());
     }
     if inputs.extraction_free {
         parts.push(EXTRACTION_FREE_TOGGLE.to_string());

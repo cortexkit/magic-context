@@ -433,3 +433,153 @@ it("Pi refuses a complete protected over-limit final envelope but not untrusted 
 		),
 	).toBeUndefined();
 });
+
+// Issue 938: base64 image payloads were priced as input text, so any
+// image-heavy request read as over the window.
+function imageToolTurns(count: number, imageBytes: number): unknown[] {
+	const messages: unknown[] = [{ role: "user", content: "make images" }];
+	for (let i = 0; i < count; i++) {
+		messages.push(
+			{
+				role: "assistant",
+				content: [
+					{
+						type: "toolCall",
+						id: `img-${i}`,
+						name: "generate_image",
+						arguments: { prompt: `image ${i}` },
+					},
+				],
+			},
+			{
+				role: "toolResult",
+				toolCallId: `img-${i}`,
+				toolName: "generate_image",
+				content: [
+					{ type: "text", text: `generated image ${i}` },
+					{
+						type: "image",
+						mimeType: "image/png",
+						data: "A".repeat(imageBytes),
+					},
+				],
+			},
+		);
+	}
+	return messages;
+}
+
+it("prices each image at its token cost, so an image-heavy request under the window fits", () => {
+	const envelope = {
+		modelKey: "mock/mock",
+		systemTokens: 100,
+		toolDefinitionTokens: 0,
+	};
+	// 30 images of 200 KB base64 each: about 6 MB of payload, 36k image tokens.
+	const messages = imageToolTurns(30, 200_000);
+	for (const limit of [272_000, undefined]) {
+		const estimate = estimatePiOutgoingInputTokens(
+			messages,
+			envelope,
+			undefined,
+			limit,
+		);
+		expect(estimate.trusted).toBe(true);
+		expect(estimate.tokens).toBeLessThan(272_000);
+		expect(classifyPiOutgoingFit(estimate, 272_000)).toBe("fits-or-unknown");
+	}
+});
+
+it("an image count past the window reads as pressure, never as proof", () => {
+	const envelope = {
+		modelKey: "mock/mock",
+		systemTokens: 100,
+		toolDefinitionTokens: 0,
+	};
+	// 300 tiny images: little payload, but 300 images at 1,200 tokens each.
+	const messages = imageToolTurns(300, 64);
+	for (const limit of [272_000, undefined]) {
+		const estimate = estimatePiOutgoingInputTokens(
+			messages,
+			envelope,
+			undefined,
+			limit,
+		);
+		expect(estimate.tokens).toBeGreaterThan(272_000);
+		// A fixed per-image price is no proven minimum.
+		expect(estimate.refusalGrade).toBe(false);
+		expect(classifyPiOutgoingFit(estimate, 272_000)).toBe(
+			"upper-estimate-pressure",
+		);
+	}
+});
+
+it("the replay fit check prices images like the outgoing estimate, on both sides of the limit", () => {
+	const envelope = {
+		modelKey: "mock/mock",
+		systemTokens: 100,
+		toolDefinitionTokens: 0,
+	};
+	// About 6 MB of base64 in 30 images: 36k image tokens, well inside 272k.
+	const heavy = imageToolTurns(30, 200_000);
+	const lines: string[] = [];
+	expect(() =>
+		assertPiRawFallbackFits(
+			heavy,
+			272_000,
+			(line) => lines.push(line),
+			null,
+			envelope,
+		),
+	).not.toThrow();
+	expect(
+		classifyPiOutgoingFit(
+			estimatePiOutgoingInputTokens(heavy, envelope, undefined, 272_000),
+			272_000,
+		),
+	).toBe("fits-or-unknown");
+	// 300 tiny images: 360k image tokens, over the limit by count alone.
+	const many = imageToolTurns(300, 64);
+	lines.length = 0;
+	expect(() =>
+		assertPiRawFallbackFits(
+			many,
+			272_000,
+			(line) => lines.push(line),
+			null,
+			envelope,
+		),
+	).toThrow();
+	expect(lines.join("\n")).toContain("raw_fallback_over_context_limit");
+});
+
+it("a replay refused for a part it cannot price says so, not that it is over the limit", () => {
+	const lines: string[] = [];
+	let refusal: unknown;
+	try {
+		assertPiRawFallbackFits(
+			[
+				{
+					role: "user",
+					content: [
+						{ type: "text", text: "small" },
+						{ type: "extension-metadata", details: "not provider text" },
+					],
+				},
+			],
+			983_040,
+			(line) => lines.push(line),
+			null,
+			{ modelKey: "mock/mock", systemTokens: 100, toolDefinitionTokens: 0 },
+		);
+	} catch (error) {
+		refusal = error;
+	}
+	expect(String((refusal as Error | undefined)?.message)).toContain(
+		"fallback-messages-incomplete",
+	);
+	expect(lines.join("\n")).toContain(
+		"raw_fallback_refused completeness=partial messages=unpriceable",
+	);
+	expect(lines.join("\n")).not.toContain("raw_fallback_over_context_limit");
+});

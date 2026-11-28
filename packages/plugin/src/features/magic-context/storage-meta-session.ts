@@ -26,6 +26,7 @@ import {
 } from "./storage-meta-persisted";
 import {
     BOOLEAN_META_KEYS,
+    CACHED_TRIM_PARTIAL_SQL,
     ensureSessionMetaRow,
     getDefaultSessionMeta,
     isSessionMetaRow,
@@ -34,6 +35,7 @@ import {
     SESSION_META_SELECT_COLUMNS,
     toSessionMeta,
 } from "./storage-meta-shared";
+import { getTableColumnNames } from "./storage-schema-helpers";
 import {
     isSessionRenderCacheColumn,
     type SessionRenderCacheColumn,
@@ -53,6 +55,7 @@ const SESSION_META_FALLBACK_SELECTS: Partial<
     last_todo_state: "'' AS last_todo_state",
     tool_reclaim_watermark: "0 AS tool_reclaim_watermark",
     cached_m0_bytes: "NULL AS cached_m0_bytes",
+    cached_m0_last_baseline_end_message_id: "NULL AS cached_m0_last_baseline_end_message_id",
     cached_m0_mural_data_url: "NULL AS cached_m0_mural_data_url",
     cached_m0_mural_hash: "NULL AS cached_m0_mural_hash",
     cached_m1_bytes: "NULL AS cached_m1_bytes",
@@ -98,12 +101,18 @@ function getSessionMetaSelectColumns(db: Database): string {
     const separated = !!db
         .prepare("SELECT 1 FROM sqlite_master WHERE name = 'session_render_cache'")
         .get();
-    const projection = SESSION_META_SELECT_COLUMNS.map((column) => {
+    const columns = SESSION_META_SELECT_COLUMNS.map((column) => {
         if (separated && isSessionRenderCacheColumn(column))
             return sessionRenderCacheSelect(column);
         if (existingColumns.has(column)) return column;
         return SESSION_META_FALLBACK_SELECTS[column] ?? `0 AS ${column}`;
-    }).join(", ");
+    });
+    if (
+        existingColumns.has("cached_m0_last_baseline_end_message_id") &&
+        getTableColumnNames(db, "compartments").has("end_block_index")
+    )
+        columns.push(`${CACHED_TRIM_PARTIAL_SQL} AS cached_trim_partial`);
+    const projection = columns.join(", ");
     sessionMetaSelectColumnsCache.set(db, projection);
     return projection;
 }

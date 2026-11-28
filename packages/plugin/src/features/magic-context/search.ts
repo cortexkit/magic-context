@@ -11,6 +11,7 @@ import {
     loadCompartmentChunkEmbeddingsForSearch,
     peekCompartmentChunkSearchPool,
     type StoredCompartmentChunkEmbedding,
+    trackCompartmentChunkSearchPool,
     warmCompartmentChunkSearchPool,
 } from "./compartment-chunk-embedding";
 import { type GitCommitSearchHit, searchGitCommitsSync } from "./git-commits";
@@ -239,6 +240,12 @@ export interface UnifiedSearchOptions {
      * build.
      */
     chunkPoolWarmOnly?: boolean;
+    /**
+     * Do not start the pool warm during the search. Set by the search worker
+     * that stays alive between turns: it warms the pool in its own upkeep,
+     * right after it posts the result, so the search itself answers sooner.
+     */
+    deferChunkPoolWarmup?: boolean;
     /** Optional sink for how long each lane took. Durations and states only. */
     stepTimings?: UnifiedSearchStepTimings;
 }
@@ -820,6 +827,7 @@ async function getSemanticScores(args: {
      *  same query twice in parallel. */
     queryEmbedding: Float32Array | null;
     queryModelId?: string | null;
+    queryGeneration?: number;
     workspace?: SearchWorkspaceContext;
     backfillMemoryEmbeddings?: boolean;
 }): Promise<Map<number, number>> {
@@ -834,6 +842,7 @@ async function getSemanticScores(args: {
         return semanticScores;
     }
 
+    const expectedEmbedding = { modelId: args.queryModelId, generation: args.queryGeneration };
     if (!args.workspace?.isWorkspaced) {
         const cachedEmbeddings = getProjectEmbeddings(args.db, args.projectPath, args.queryModelId);
         const embeddings =
@@ -844,11 +853,12 @@ async function getSemanticScores(args: {
                       projectIdentity: args.projectPath,
                       memories: args.memories,
                       existingEmbeddings: cachedEmbeddings,
+                      expectedEmbedding,
                   });
 
         for (const memory of args.memories) {
             const memoryEmbedding = embeddings.get(memory.id);
-            if (!memoryEmbedding) {
+            if (!memoryEmbedding || memoryEmbedding.modelId !== args.queryModelId) {
                 continue;
             }
 
@@ -881,6 +891,7 @@ async function getSemanticScores(args: {
             projectIdentity: args.projectPath,
             memories: ownMemories,
             existingEmbeddings: ownEmbeddings,
+            expectedEmbedding,
         });
     }
 
@@ -1053,6 +1064,7 @@ async function searchMemories(args: {
      *  searchGitCommitsAsync — never embed twice for one query. */
     queryEmbedding: Float32Array | null;
     queryModelId?: string | null;
+    queryGeneration?: number;
     workspace?: SearchWorkspaceContext;
     visibleMemoryIds?: Set<number> | null;
     dateRange: InclusiveDateRange | null;
@@ -1104,6 +1116,7 @@ async function searchMemories(args: {
         backfillMemoryEmbeddings: args.backfillMemoryEmbeddings,
         queryEmbedding: args.queryEmbedding,
         queryModelId: args.queryModelId,
+        queryGeneration: args.queryGeneration,
         workspace: args.workspace,
     });
 
@@ -1796,6 +1809,7 @@ async function searchCompartmentChunks(args: {
     modelId?: string | null;
     dateRange: InclusiveDateRange | null;
     warmOnly?: boolean;
+    deferWarmup?: boolean;
     signal?: AbortSignal;
     timings?: UnifiedSearchStepTimings;
     diagnostics?: AutoSearchDiagnostics;
@@ -1811,15 +1825,25 @@ async function searchCompartmentChunks(args: {
         if (args.timings) args.timings.chunkPool = "no-vector";
         if (args.diagnostics) args.diagnostics.pool = "no-vector";
         args.reportDiagnostics?.();
-        // A late query vector is common for automatic hints. Warm the pool now
-        // anyway, so a later turn whose vector does arrive finds it ready.
-        if (args.warmOnly)
-            void warmCompartmentChunkSearchPool(
-                args.db,
-                args.sessionId,
-                args.projectPath,
-                args.modelId,
-            );
+        // A missing query vector skips scoring, not warmup. Register the scope
+        // for the worker's post-result upkeep, or start warming it directly
+        // when no worker will do the upkeep.
+        if (args.warmOnly) {
+            if (args.deferWarmup)
+                trackCompartmentChunkSearchPool(
+                    args.db,
+                    args.sessionId,
+                    args.projectPath,
+                    args.modelId,
+                );
+            else
+                void warmCompartmentChunkSearchPool(
+                    args.db,
+                    args.sessionId,
+                    args.projectPath,
+                    args.modelId,
+                );
+        }
         return [];
     }
     const cutoff = args.maxOrdinal != null && args.maxOrdinal >= 0 ? args.maxOrdinal : null;
@@ -1840,14 +1864,15 @@ async function searchCompartmentChunks(args: {
                 args.diagnostics.poolRows = 0;
             }
             args.reportDiagnostics?.();
-            // Never throws. It runs between this thread's later work, which
-            // already yields between pages and batches.
-            void warmCompartmentChunkSearchPool(
-                args.db,
-                args.sessionId,
-                args.projectPath,
-                args.modelId,
-            );
+            // The peek already registered the scope. The worker's post-result
+            // upkeep can warm it without contending with this search.
+            if (!args.deferWarmup)
+                void warmCompartmentChunkSearchPool(
+                    args.db,
+                    args.sessionId,
+                    args.projectPath,
+                    args.modelId,
+                );
             return [];
         }
         if (args.timings) args.timings.chunkPool = "warm";
@@ -2523,6 +2548,7 @@ export async function unifiedSearch(
               modelId: chunkModelId && chunkModelId !== "off" ? chunkModelId : null,
               dateRange,
               warmOnly: options.chunkPoolWarmOnly,
+              deferWarmup: options.deferChunkPoolWarmup,
               signal: options.signal,
               timings,
               diagnostics: options.autoSearchDiagnostics,
@@ -2557,6 +2583,7 @@ export async function unifiedSearch(
                   queryEmbedding,
                   queryModelId:
                       embeddingModelId && embeddingModelId !== "off" ? embeddingModelId : null,
+                  queryGeneration: queryContract?.generation ?? embeddingSnapshot?.generation,
                   workspace,
                   visibleMemoryIds: options.visibleMemoryIds,
                   backfillMemoryEmbeddings: options.backfillMemoryEmbeddings,

@@ -272,6 +272,7 @@ export class PiRpcClient {
           "--extension",
           PI_RELOAD_EXTENSION,
           ...discoveryArgs,
+          ...(this.options.hostArgs ?? []),
           "--model",
           `${host === "omp" ? "mock" : "anthropic"}/${this.options.mockModelID ?? (host === "omp" ? "mock-model" : "claude-haiku-4-5")}`,
           ...(this.options.reasoning ? ["--thinking", "low"] : []),

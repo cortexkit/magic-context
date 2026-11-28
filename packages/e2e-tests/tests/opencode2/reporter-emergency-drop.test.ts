@@ -4,6 +4,7 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { Database } from "../../../plugin/src/shared/sqlite";
+import { V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import { MockProvider } from "../../src/mock-provider/server";
 import {
     conversionFixture, SHARED_MOCK_MODEL_ID, SHARED_MOCK_PROVIDER_ID, spawnOpencode1,
@@ -18,14 +19,19 @@ const RESULT_TEXT = "payload ".repeat(2_300);
 
 function seedConvertedTail(path: string, sessionID: string): void {
     const db = new Database(path);
+    db.exec("PRAGMA busy_timeout = 5000");
+    const reader = new V2StoreReader(path);
     try {
         const rows = db.prepare("SELECT id, type, data FROM session_message WHERE session_id = ? ORDER BY seq")
             .all(sessionID) as Array<{ id: string; type: string; data: string }>;
         const user = rows.find((row) => row.type === "user");
         const tool = rows.find((row) => row.type === "assistant" && row.data.includes('"type":"tool"'));
-        const warmup = [...rows].reverse().find((row) => row.type === "assistant" && row.data.includes('"text":"warmup"'));
+        // Converted tool rows are inline; 2.4 records the new warmup response
+        // in session_part. Read the provider response in either host format.
+        const warmup = reader.history(sessionID).findLast((row) => row.type === "assistant" &&
+            row.data.content?.some((part) => part.type === "text" && part.text === "warmup"));
         if (!user || !tool || !warmup) throw new Error("conversion did not produce tool and provider-proven warmup rows");
-        const warmupTokens = (JSON.parse(warmup.data) as { tokens: unknown }).tokens;
+        const warmupTokens = warmup.data.tokens;
         const add = db.prepare(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
             SELECT ?, session_id, type, ?, time_created, time_updated, ? FROM session_message WHERE id = ?`);
         const max = db.prepare("SELECT MAX(seq) AS seq FROM session_message WHERE session_id = ?").get(sessionID) as { seq: number };
@@ -57,6 +63,7 @@ function seedConvertedTail(path: string, sessionID: string): void {
                 .run(seq, sessionID);
         })();
     } finally {
+        reader.close();
         db.close();
     }
 }
@@ -165,6 +172,7 @@ test("converted 750k session explicit flush exercises reporter emergency drop pa
         // restart, before the host starts again.
         const usageDb = openTestDb(fixture.contextDbPath, { readonly: true }, Database);
         try {
+            usageDb.exec("PRAGMA busy_timeout = 5000");
             const usage = usageDb.prepare(`SELECT last_input_tokens AS inputTokens,
                 last_usage_context_limit AS contextLimit, last_context_percentage AS percentage
                 FROM session_meta WHERE session_id = ?`).get(sessionID) as {
@@ -205,6 +213,7 @@ test("converted 750k session explicit flush exercises reporter emergency drop pa
         while (!recordedFreshUsage && Date.now() < usageDeadline) {
             const usageDb = openTestDb(fixture.contextDbPath, { readonly: true }, Database);
             try {
+                usageDb.exec("PRAGMA busy_timeout = 5000");
                 const row = usageDb.prepare(`SELECT last_response_time AS responseTime,
                     last_input_tokens AS inputTokens, last_context_percentage AS percentage
                     FROM session_meta WHERE session_id = ?`).get(sessionID) as {
@@ -265,6 +274,7 @@ test("converted 750k session explicit flush exercises reporter emergency drop pa
         console.log("REPORTER_V2_USAGE", milestones.filter((line) => line.includes("v2 usage:")).join("\n"));
         const drained = openTestDb(fixture.contextDbPath, { readonly: true }, Database);
         try {
+            drained.exec("PRAGMA busy_timeout = 5000");
             expect(drained.prepare("SELECT tag_id FROM pending_ops WHERE session_id = ?").all(sessionID)).toHaveLength(0);
         } finally { drained.close(); }
         // The reporter pass is the first priced pass after the restart. Its

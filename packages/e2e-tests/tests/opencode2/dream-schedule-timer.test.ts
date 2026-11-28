@@ -45,7 +45,7 @@ function contextDbPath(env: NodeJS.ProcessEnv): string {
 }
 
 function withContextDb<T>(env: NodeJS.ProcessEnv, use: (db: Database) => T): T {
-	const db = openTestDb(contextDbPath(env), { readwrite: true, fileMustExist: true }, Database);
+	const db = openTestDb(contextDbPath(env), { fileMustExist: true }, Database);
 	try {
 		db.exec("PRAGMA busy_timeout = 5000");
 		return use(db);

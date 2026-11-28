@@ -1,8 +1,16 @@
 {
-    "schema": 1,
+    "schema": 2,
     "rust_lane": "retired",
-    "header": "CI push workflows run the manifest-derived TypeScript suites. The Rust hermetic lane is retired (rust_lane: \"retired\"): transform_mode no longer selects the full-array Rust transform, so no entry has a rust invocation and scripts/run-rust-hermetic-e2e.sh exits 0 with no files selected. The independent rust-dashboard CI job tests the dashboard backend and its database schema compatibility using packages/dashboard/src-tauri/Cargo.lock; it does not revive the retired transform lane. Cargo.lock pins the Rust dependency versions and git revisions. CI mc-module daemon tests and push/release builders use the locked subconscious source to build ck-subc; the scheduled CI builder intentionally probes default-branch HEAD as drift, while test shards consume its prebuilt artifact.",
+    "header": "CI push workflows run the manifest-derived TypeScript suites. Direct CI commands are recorded by runs_in; files that do not run in CI carry an exclusion reason. The Rust hermetic lane is retired (rust_lane: \"retired\"): transform_mode no longer selects the full-array Rust transform, so no entry has a rust invocation and scripts/run-rust-hermetic-e2e.sh exits 0 with no files selected. The independent rust-dashboard CI job tests the dashboard backend and its database schema compatibility using packages/dashboard/src-tauri/Cargo.lock; it does not revive the retired transform lane. Cargo.lock pins the Rust dependency versions and git revisions. CI mc-module daemon tests and push/release builders use the locked subconscious source to build ck-subc; the scheduled CI builder intentionally probes default-branch HEAD as drift, while test shards consume its prebuilt artifact.",
     "entries": [
+        {
+            "path": "tests/dreamer-budget-finalize-oc1.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 1 verify-broad refuses tools on finalize, banks only the completed partial manifest above the per-child hard token limit, and stops after two refusals without banking false verdicts. PID lsof verifies private stores.",
+            "contract_refs": ["DREAMER-TIMEOUTS"],
+            "hosts": ["opencode"]
+        },
         {
             "path": "tests/opencode2/issue-889-model-switch.test.ts",
             "tier": "ts-only",
@@ -46,17 +54,10 @@
         {
             "path": "tests/omp-compaction-marker.test.ts",
             "tier": "ts-only",
-            "invocation": {
-                "ts": true,
-                "rust": false
-            },
+            "invocation": { "ts": true, "rust": false },
             "rationale": "A real OMP host supersedes shifted compaction markers with a verified entry-id boundary; the next provider request omits older raw history and duplicate summaries. Host PID lsof proves throwaway-store containment.",
-            "contract_refs": [
-                "FOLD-UNDER-PRESSURE"
-            ],
-            "hosts": [
-                "omp"
-            ]
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp"]
         },
         {
             "path": "tests/pi-context-tool-surface.test.ts",
@@ -67,36 +68,36 @@
             "hosts": ["omp", "pi"]
         },
         {
+            "path": "tests/issue-904-reduce-callable.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real Pi and OMP requests carry tag prefixes, ctx_reduce guidance and reduce reminders only while ctx_reduce is in the session's tool list: absent from the start under pressure, removed and restored with one rebuild at each change and the queued drop landing, and OMP task children recorded as subagents (plan-mode children without ctx_reduce). Host PID lsof proves throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp", "pi"]
+        },
+        {
+            "path": "tests/issue-948-blank-assistant-text.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real Pi and OMP sessions whose mock provider streams each tool-calling reply as visible text, the call and a trailing empty text block (Gemini's stream shape): every request only appends to the previous one, each reply keeps its first tag number and no content-derived text identity is stored. Pi hands Magic Context the empty block; OMP removes it before its context handlers on this Anthropic wire, so the OMP lane is a control. Host PID lsof proves throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["omp", "pi"]
+        },
+        {
             "path": "tests/opencode2/native-fold-hidden-edit.test.ts",
             "tier": "ts-only",
-            "invocation": {
-                "ts": true,
-                "rust": false
-            },
+            "invocation": { "ts": true, "rust": false },
             "rationale": "A real hidden-row edit under unchanged checkpoint coordinates revokes cold provenance and renders current history through one executed shared fold, then replays unchanged through defer and restart. PID lsof proves isolated stores.",
-            "contract_refs": [
-                "OC2-S1",
-                "FOLD-UNDER-PRESSURE"
-            ],
-            "hosts": [
-                "opencode2"
-            ]
+            "contract_refs": ["OC2-S1", "FOLD-UNDER-PRESSURE"],
+            "hosts": ["opencode2"]
         },
         {
             "path": "tests/opencode2/native-fold-fork-cache-review.test.ts",
             "tier": "ts-only",
-            "invocation": {
-                "ts": true,
-                "rust": false
-            },
+            "invocation": { "ts": true, "rust": false },
             "rationale": "An invisible-fold fork inherits managed compartments without reviving the host checkpoint's obsolete raw context. Mock provider and PID lsof prove isolated real-host coverage.",
-            "contract_refs": [
-                "OC2-S1",
-                "FOLD-UNDER-PRESSURE"
-            ],
-            "hosts": [
-                "opencode2"
-            ]
+            "contract_refs": ["OC2-S1", "FOLD-UNDER-PRESSURE"],
+            "hosts": ["opencode2"]
         },
         {
             "path": "tests/opencode2/oc2-manual-fold-ride.test.ts",
@@ -107,59 +108,28 @@
             "hosts": ["opencode2"]
         },
         {
-            "path": "tests/opencode2/native-fold-provenance.test.ts",
-            "tier": "ts-only",
-            "invocation": {
-                "ts": true,
-                "rust": false
-            },
-            "rationale": "Real host plugin KV stores digest-only fold provenance and removes it on deletion before any post-restart context pass; PID lsof proves throwaway containment.",
-            "contract_refs": [
-                "OC2-S1"
-            ],
-            "hosts": [
-                "opencode2"
-            ]
-        },
-        {
-            "path": "tests/issue-752-restart-first-pass.test.ts",
-            "tier": "excluded",
-            "invocation": {
-                "ts": false,
-                "rust": false
-            },
-            "rationale": "opt-in reproduction probe (MC_REPRO_752=1): the first pass after a real host restart, warm and idle-expired, with one queued drop on a session at about 60%; records decision rows, the queued drop, the served bytes against the last pre-restart request and the usage reading, with PID lsof throwaway-store containment. Its red cases name the defects that are real, so it runs by hand, outside the mode lanes",
-            "contract_refs": [
-                "S2-MIGRATION"
-            ],
-            "hosts": [
-                "opencode",
-                "opencode2",
-                "pi"
-            ]
-        },
-        {
-            "path": "tests/opencode2/hidden-mapping-transcript.test.ts",
-            "tier": "excluded",
-            "invocation": {
-                "ts": false,
-                "rust": false
-            },
-            "rationale": "Issue 725: a real OpenCode 2 host mock drives the dreamer mapper's tool loop and verifies that complete, incremental and replacement mapping replies are committed and the offered reasoning variant is used; dedicated v2 lane",
-            "contract_refs": [
-                "OC2-S1"
-            ],
-            "hosts": [
-                "opencode2"
-            ]
-        },
-        {
-            "path": "tests/prefix-binding-validator.test.ts",
+            "path": "tests/opencode2/partial-boundary-manual-compaction.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
-            "rationale": "CI-fast unit guard for the strict prefix-binding mock: accepted request prefixes, signed thinking, tool pairing and captured refusals. It needs no host and runs once in the OpenCode 1 lane.",
-            "contract_refs": ["FOLD-UNDER-PRESSURE"],
-            "hosts": ["opencode"]
+            "rationale": "Real host manual /compact when the newest compartment ends inside a tool step (end_block_index on the call, its result unsummarized): the result is served once before and after the compaction, on the next turn and after a restart, and each request keeps the previous one as its exact prefix; a whole-row arm pins the unchanged request. Background compaction (OpenCode 2.3.1+) is turned off so the hook sees the running row. PID lsof proves isolated stores.",
+            "contract_refs": ["OC2-S1"],
+            "hosts": ["opencode2"]
+        },
+        {
+            "path": "tests/opencode2/rowless-compaction-hook.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real host compaction requests with no running checkpoint row, held by barrier plugins before and after Magic Context: 2.3.1+ background preparation after a high-usage reply, 2.0.22/2.1.0 provider compaction mode, and the ordinary automatic checkpoint on every version (on 2.3.1+ the host may record the row while the hooks run). The stored session row is byte-identical across the call, both history head messages stay as served across the call and the completed checkpoint, a queued drop waits for a real rebuild or lands on the force ride, a restart replays, and a restart that changes the system prompt folds the summary from m[1] into m[0] exactly once with every later message sent once. PID lsof proves throwaway-store containment.",
+            "contract_refs": ["OC2-S1"],
+            "hosts": ["opencode2"]
+        },
+        {
+            "path": "tests/opencode2/native-fold-provenance.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real host plugin KV stores digest-only fold provenance and removes it on deletion before any post-restart context pass; PID lsof proves throwaway containment.",
+            "contract_refs": ["OC2-S1"],
+            "hosts": ["opencode2"]
         },
         {
             "path": "tests/opencode2/checkpoint-note.test.ts",
@@ -210,6 +180,14 @@
             "hosts": ["pi", "omp"]
         },
         {
+            "path": "tests/recomp-paused.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 1 and Pi keep the published summaries, cached history and marker when a recomp stops early. The next provider body matches a control byte for byte, and the following recomp resumes at the first unbuilt ordinal. Host PID lsof confirms throwaway-store containment.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["opencode", "pi"]
+        },
+        {
             "path": "tests/opencode2/error-result-compaction.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
@@ -222,6 +200,14 @@
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
             "rationale": "Real OpenCode 1 thinking-capable mock proves an over-budget defer retains identical provider bytes, a rebuilding pass keeps whole steps within budget, and later defers replay the frozen watermark; host PID lsof proves throwaway-store containment. Pi and Rust have corresponding module/unit gates.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["opencode"]
+        },
+        {
+            "path": "tests/wrapup-next-message.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 1 serves successful wrapup history on the next request below execute, without changing the baseline head. A subsequent defer and a wrapup with no publication preserve the served prefix; PID lsof proves throwaway containment.",
             "contract_refs": ["FOLD-UNDER-PRESSURE"],
             "hosts": ["opencode"]
         },
@@ -291,7 +277,17 @@
             "behavior": true
         },
         {
+            "path": "tests/issue-752-restart-first-pass.test.ts",
+            "exclusion": {"reason": "manual-opt-in-probe"},
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "rationale": "opt-in reproduction probe (MC_REPRO_752=1): the first pass after a real host restart, warm and idle-expired, with one queued drop on a session at about 60%; records decision rows, the queued drop, the served bytes against the last pre-restart request and the usage reading, with PID lsof throwaway-store containment. Its red cases name the defects that are real, so it runs by hand, outside the mode lanes",
+            "contract_refs": ["S2-MIGRATION"],
+            "hosts": ["opencode", "opencode2", "pi"]
+        },
+        {
             "path": "tests/issue-797-restart-tool-rows.test.ts",
+            "exclusion": {"reason": "triage-pending", "since": "2026-11-27"},
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
             "rationale": "opt-in real-host check (MC_REPRO_797=1): after a restart with stored tool-definition rows of 74 tools the route no longer offers and an expired provider cache, the first pass sizes the session from the request's own tools (no emergency drop) and the retired rows are deleted, with PID lsof throwaway-store containment; runs by hand on OpenCode 1 and OpenCode 2, outside the mode lanes",
@@ -300,6 +296,7 @@
         },
         {
             "path": "tests/system-prompt-change-order.test.ts",
+            "exclusion": {"reason": "manual-pinned-host"},
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
             "rationale": "Opt-in real-host hook-order probe: run directly with bun test tests/system-prompt-change-order.test.ts (also with MC_E2E_MODE=rust) and a pinned npm opencode-darwin-arm64 1.18.30/1.18.35 executable first on PATH. An AGENTS.md edit and a configured instruction-file edit with a queued drop must each rewrite the provider prefix once, not again on the next request. Only these executable hashes have been validated as messages-first; Linux CI installs OpenCode 1.18.32, which is not a validated reference host, so selecting this probe there yields zero passing tests. Keep the hash guard and byte assertions intact until a Linux reference host is validated",
@@ -340,12 +337,12 @@
         },
         {
             "path": "tests/adv-identical-bytes-hard.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "adversarial gate reproduction for identical-bytes HARD folds on a real OpenCode 1 host; run by hand, outside the mode lanes",
+            "rationale": "adversarial gate reproduction for identical-bytes HARD folds on a real OpenCode 1 host",
             "contract_refs": [
                 "FOLD-UNDER-PRESSURE"
             ],
@@ -355,6 +352,7 @@
         },
         {
             "path": "tests/live-providers.test.ts",
+            "exclusion": {"reason": "manual-paid-provider"},
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
             "rationale": "opt-in real-provider acceptance probes (MC_LIVE_PROVIDERS=1): billed calls to OpenAI, Bedrock, OpenRouter, DeepSeek and Kimi with keys served by CKCRED to the mc-e2e consumer, on OpenCode 1.18.30 in throwaway roots with host PID lsof containment; never run in CI",
@@ -363,6 +361,7 @@
         },
         {
             "path": "tests/historian-host-timeout.test.ts",
+            "exclusion": {"reason": "manual-long-running"},
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
             "rationale": "manual regression probe on OpenCode 1.18.30, about 7 minutes: a historian run held by a slow model past Bun's default fetch timer completes under historian_timeout_ms, while a held synchronous prompt on the same plain-fetch client fails at the timer; throwaway root with host PID lsof containment",
@@ -371,14 +370,15 @@
         },
         {
             "path": "tests/fork-over-window-oc1.test.ts",
-            "tier": "excluded",
-            "invocation": { "ts": false, "rust": false },
-            "rationale": "manual regression probe on OpenCode 1.18.30 (issue 608): a 1.x /fork is an unlinked copy, so nothing is inherited; the fork's over-window first pass and every retry after it must be reduced or refused (MC-H06) before the mock provider's enforced window, never sent as is; throwaway root with host PID lsof containment",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "OpenCode 1 regression (issue 608): a 1.x /fork is an unlinked copy, so nothing is inherited; the fork's over-window first pass and every retry after it must be reduced or refused (MC-H06) before the mock provider's enforced window, never sent as is; throwaway root with host PID lsof containment",
             "contract_refs": ["FOLD-UNDER-PRESSURE"],
             "hosts": ["opencode"]
         },
         {
             "path": "tests/issue-574-unborn-project.test.ts",
+            "exclusion": {"reason": "manual-pinned-host"},
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
             "rationale": "manual regression probe on OpenCode 1.18.30: a git repo with no commits keeps its dir: identity and existing memories, and sidebar refreshes log no identity errors; throwaway root with host PID lsof containment",
@@ -387,20 +387,22 @@
         },
         {
             "path": "tests/issue-570-home-project.test.ts",
+            "runs_in": "scripts/ci/e2e-host-opencode-cache-analysis-oracle.sh",
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
-            "rationale": "manual regression probe on OpenCode 1.18.30 with throwaway HOME and host PID lsof containment",
+            "rationale": "OpenCode 1 historian and sidebar RPC honor allow_home_project for a throwaway home project.",
             "contract_refs": ["FOLD-UNDER-PRESSURE"],
             "hosts": ["opencode"]
         },
         {
             "path": "tests/issue-538-engine-wall.test.ts",
+            "runs_in": "scripts/ci/e2e-host-opencode-cache-analysis-oracle.sh",
             "tier": "excluded",
             "invocation": {
                 "ts": false,
                 "rust": false
             },
-            "rationale": "issue 538 reproduction: an engine that rejects oversized prompts before any model call, on a real OpenCode 1 host; run by hand, outside the mode lanes",
+            "rationale": "issue 538 reproduction: an engine that rejects oversized prompts before any model call, on a real OpenCode 1 host.",
             "contract_refs": [
                 "FOLD-UNDER-PRESSURE"
             ],
@@ -1003,12 +1005,12 @@
         },
         {
             "path": "tests/opencode2/automatic-s3-paths.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "Automatic historian and dreamer paths run in the dedicated real GA lane",
+            "rationale": "Real OpenCode 2 runs the automatic historian and dreamer paths.",
             "contract_refs": [
                 "R22",
                 "R36"
@@ -1018,13 +1020,21 @@
             ]
         },
         {
+            "path": "tests/opencode2/background-compaction-known-limitation.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "On hosts with background compaction, a manual compaction answered from a prepared result preserves history without shrinking the next Magic Context request",
+            "contract_refs": ["OC2-S1"],
+            "hosts": ["opencode2"]
+        },
+        {
             "path": "tests/opencode2/empty-text-sentinels.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: a system row Magic Context neutralizes on canonical Anthropic must leave the request instead of reaching the API as an empty text block (OpenCode 2 sends system rows to Claude models with native system updates as they are), checked against an Anthropic-strict mock on the real host; the v2 lane runs from its own invocation (bun test tests/opencode2), not through the v1 mode-selected spawn seam",
+            "rationale": "OpenCode v2 lane: a system row Magic Context neutralizes on canonical Anthropic must leave the request instead of reaching the API as an empty text block (OpenCode 2 sends system rows to Claude models with native system updates as they are), checked against an Anthropic-strict mock on the real host.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1034,12 +1044,12 @@
         },
         {
             "path": "tests/opencode2/commands-s2-flush.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: /ctx-flush through the real TUI keymap command must make the NEXT request a priced pass that applies the queued work, read from the plugin's own per-pass decision log with the preceding turns as the control; the v2 lane runs from its own invocation (bun test tests/opencode2) and joins the release gates when the v2 hooks slice lands, not through the v1 mode-selected spawn seam",
+            "rationale": "OpenCode v2 lane: /ctx-flush through the real TUI keymap command reaches the next request as an explicit flush, verified in the plugin's per-pass decision log against the preceding turns.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1049,12 +1059,12 @@
         },
         {
             "path": "tests/opencode2/commands-s2-host-registration.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: the GA command domain lists the /ctx-* definitions and executes one over HTTP with no terminal UI running at all, so the commands are reachable from `opencode run`, the API and Desktop; the v2 lane runs from its own invocation (bun test tests/opencode2) and joins the release gates when the v2 hooks slice lands, not through the v1 mode-selected spawn seam",
+            "rationale": "OpenCode v2 lane: the GA command domain lists the /ctx-* definitions and executes one over HTTP with no terminal UI running at all, so the commands are reachable from `opencode run`, the API and Desktop.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1069,7 +1079,7 @@
                 "ts": true,
                 "rust": false
             },
-            "rationale": "Real OpenCode 2 /ctx-wrapup publishes through v2 bounded history and hidden completions on a pure-v2 store, including before the first pass after reopening, and a real v1-converted store. A flush renders the publication; no v1 pending marker, legacy row write or reconversion is allowed; PID lsof proves throwaway-store containment.",
+            "rationale": "Real OpenCode 2 /ctx-wrapup plans with the same model window and threshold before and after reopening, then replaces covered raw history on the next request without changing the baseline head. A later defer preserves the served prefix; no v1 pending marker, legacy row write or reconversion is allowed; PID lsof proves throwaway-store containment.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1094,12 +1104,28 @@
         },
         {
             "path": "tests/opencode2/fork-inheritance.test.ts",
+            "exclusion": {"reason": "known-product-gap", "since": "2026-11-27", "issue": 860},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane (issue 608): a parent session with compartments and a dropped tool output is forked with OpenCode's own fork, and the fork's first request must be served under the mock provider's enforced window with the history head rendered from the inherited compartments; a session Magic Context has no state for whose raw history is over the window must be refused (MC-H06) until the historian has caught up, never sent unmanaged; a small first pass is served unchanged; the v2 lane runs from its own invocation (bun test tests/opencode2)",
+            "rationale": "The fit check does not count request framing; a stateless fork can be served less than 1% over the window (issue 860). The landing run accepted an estimate of 58,962 within its 58,976-token usable window; the provider received 60,386 against 60,000.",
+            "contract_refs": [
+                "OC2-S1"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
+            "path": "tests/opencode2/fork-stale-summary.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "Real OpenCode 2 sibling requests pin healthy fork bytes. Straddling and damaged-parent forks keep unproven history raw. A status line and terminal toast name the rebuild without changing a damaged fork's request or transcript, and disappear from status after /ctx-recomp. PID lsof proves throwaway-store containment.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1109,12 +1135,12 @@
         },
         {
             "path": "tests/opencode2/missing-history-boundary.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane (issue 590): compartments and a host compaction, then the newest compartment's end row deleted from the throwaway store (or its end id cleared, or every end deleted); the next turn must re-anchor on one rebuild pass and fit the mock provider's enforced window, or be refused, never sent uncut; the v2 lane runs from its own invocation (bun test tests/opencode2)",
+            "rationale": "Real OpenCode 2 repairs a deleted or missing history boundary, or refuses with a stored notice if no safe anchor survives.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1123,13 +1149,51 @@
             ]
         },
         {
+            "path": "tests/opencode2/recomp-paused.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 2 with a manual checkpoint keeps all user and assistant history exactly once when a recomp stops early. The next provider body matches a same-session control byte for byte with a cache hit, and the following recomp resumes from the staged boundary. Host PID lsof confirms throwaway-store containment.",
+            "contract_refs": ["OC2-S1"],
+            "hosts": ["opencode2"]
+        },
+        {
             "path": "tests/opencode2/compartment-boundary-host-row.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: the host writes an instruction update (changed AGENTS.md) as a session_message system row it never serves by id; a /ctx-wrapup cut and a compartment stored by an older build both end on that row, and the HARD pass plus two defers after it must serve a byte-stable prefix with no degraded injection and no covered row served raw; the v2 lane runs from its own invocation (bun test tests/opencode2)",
+            "rationale": "OpenCode v2 lane: the host writes an instruction update (changed AGENTS.md) as a session_message system row it never serves by id; a /ctx-wrapup cut and a compartment stored by an older build both end on that row, and the HARD pass plus two defers after it must serve a byte-stable prefix with no degraded injection and no covered row served raw.",
+            "contract_refs": [
+                "OC2-S1"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
+            "path": "tests/opencode2/stale-native-floor.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "Real manual checkpoints after a partial history rebuild or a committed revert restore the surviving rows, preserving recorded reductions and the next request's prefix. Also measures pressure when the unreached raw range exceeds the model window.",
+            "contract_refs": [
+                "OC2-S1"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
+            "path": "tests/opencode2/stale-imported-floor.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "Real sessions created on OpenCode 1 and converted by OpenCode 2 pin stable healthy replay, restoration after a partial rebuild, and summary retirement after a committed revert.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1139,12 +1203,27 @@
         },
         {
             "path": "tests/opencode2/image-attachment.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: a user image attached inline or by file URI, and the turns after it, must reach the provider with Magic Context loaded; OpenCode 2.0.15 rebuilds the context draft with a schema that accepts only its own Media.Asset instance, so a plain-object copy of the attachment fails the turn with 'Schema validation failed'. It also covers an image restored from before a host compaction checkpoint, in the same process and after a host restart, which must reach the provider byte-identical to the host's own rendering. The v2 lane runs from its own invocation (bun test tests/opencode2)",
+            "rationale": "OpenCode 2 requires its own Media.Asset instances for inline and file-URI attachments. Images must survive subsequent turns and, when restored from before a host compaction checkpoint, reach the provider byte-identical to the host's own rendering, both in the same process and after a host restart.",
+            "contract_refs": [
+                "OC2-S1"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
+            "path": "tests/opencode2/restored-image-system-first-draft.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "An image restored from before an OpenCode 2 compaction checkpoint must remain a host Media.Asset even after a restart whose first draft starts with a reasoning-effort system message. From OpenCode 2.3 the system message class has no media member, so that first message cannot determine the host's media representation.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1154,12 +1233,12 @@
         },
         {
             "path": "tests/opencode2/execute-threshold-model.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: with execute_threshold_percentage {default 50, the session's model 20}, a pass at 31% on that model executes and the proactive historian floor derives from 20%, read from the plugin's per-pass threshold and scheduler logs; before the context hook supplied the draft model key it deferred against the default. The v2 lane runs from its own invocation (bun test tests/opencode2)",
+            "rationale": "OpenCode v2 lane: with execute_threshold_percentage {default 50, the session's model 20}, a pass at 31% on that model executes and the proactive historian floor derives from 20%, read from the plugin's per-pass threshold and scheduler logs; before the context hook supplied the draft model key it deferred against the default.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1169,12 +1248,12 @@
         },
         {
             "path": "tests/opencode2/execute-threshold-tokens.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: with execute_threshold_percentage 80 and execute_threshold_tokens.default 20000 on a 100k window, a pass after a 10k-token turn defers (the control) and a pass after a 30k-token turn executes, read from the plugin's per-pass scheduler log; before the token threshold reached the OpenCode 2 context hook that pass deferred. The v2 lane runs from its own invocation (bun test tests/opencode2)",
+            "rationale": "OpenCode v2 lane: with execute_threshold_percentage 80 and execute_threshold_tokens.default 20000 on a 100k window, a pass after a 10k-token turn defers (the control) and a pass after a 30k-token turn executes, read from the plugin's per-pass scheduler log; before the token threshold reached the OpenCode 2 context hook that pass deferred.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1184,12 +1263,12 @@
         },
         {
             "path": "tests/opencode2/tool-result-image.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: an image the agent reads with the host's read tool comes back as a content tool result holding a file entry, which the host sends as a provider image block. With Magic Context loaded it must reach the provider as the host's own image block, never serialized into the tool output as base64 text, across a priced pass and the defer after it (whose shared prefix must be byte-identical), and after a host compaction checkpoint in the same process and after a host restart. The v2 lane runs from its own invocation (bun test tests/opencode2)",
+            "rationale": "OpenCode v2 lane: an image the agent reads with the host's read tool comes back as a content tool result holding a file entry, which the host sends as a provider image block. With Magic Context loaded it must reach the provider as the host's own image block, never serialized into the tool output as base64 text, across a priced pass and the defer after it (whose shared prefix must be byte-identical), and after a host compaction checkpoint in the same process and after a host restart.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1199,6 +1278,7 @@
         },
         {
             "path": "tests/opencode2/commands-s2-keymap.test.ts",
+            "exclusion": {"reason": "manual-tui"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -1214,6 +1294,7 @@
         },
         {
             "path": "tests/opencode2/commands-s2-tui-feedback.test.ts",
+            "exclusion": {"reason": "manual-tui"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -1229,6 +1310,7 @@
         },
         {
             "path": "tests/opencode2/context-s2-lanes.test.ts",
+            "exclusion": {"reason": "triage-pending", "since": "2026-11-27"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -1253,12 +1335,12 @@
         },
         {
             "path": "tests/opencode2/bounded-raw-reads.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode 2 adapter reads raw history through bounded store queries (readPage/getCount and the provider id/ordinal lookups) instead of decoding every session_message row; it runs only in the dedicated v2 lane",
+            "rationale": "OpenCode 2 adapter reads raw history through bounded store queries (readPage/getCount and the provider id/ordinal lookups) instead of decoding every session_message row",
             "contract_refs": [
                 "S2-MIGRATION",
                 "OC2-S1"
@@ -1269,12 +1351,13 @@
         },
         {
             "path": "tests/opencode2/converted-store-overwindow.test.ts",
+            "runs_in": "scripts/ci/e2e-host-opencode2-run-oc2-conversion-and-marker-regressions.sh",
             "tier": "excluded",
             "invocation": {
                 "ts": false,
                 "rust": false
             },
-            "rationale": "Conversion in the loop: the real 1.x host creates completed tool output, the real 2.x host converts the same throwaway store, and the first cache-busting model-switch pass must reclaim the over-window converted tail before one provider request; it runs only in the dedicated v2 lane",
+            "rationale": "A first priced OpenCode 2 pass rejects the old model reading and reduces an over-window tool tail in a converted OpenCode 1 store. Runs serially with the other conversion fixtures.",
             "contract_refs": [
                 "S2-MIGRATION",
                 "OC2-S1"
@@ -1285,12 +1368,12 @@
         },
         {
             "path": "tests/opencode2/dream-loop.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode 2.0.15 pinned-host tool-loop proof: scoped read, memory and search tools, retained calibrated prompt and results, host-applied mapping, denied tools, and child cleanup; runs in the dedicated v2 lane",
+            "rationale": "Real OpenCode 2 tool loop proves scoped read, memory and search tools, retained calibrated prompt and results, host-applied mapping, denied tools, and child cleanup.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1300,9 +1383,9 @@
         },
         {
             "path": "tests/opencode2/converted-drop-replay.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
             "rationale": "Converted 1.x tool arc reduced via the real ctx_reduce tool and replayed on the pinned OpenCode 2 host; the runner validates every returned draft against the host schema",
@@ -1316,9 +1399,9 @@
         },
         {
             "path": "tests/opencode2/mural-media-schema.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
             "rationale": "The real OpenCode 2 host replays a persisted vision mural and validates m0 media against its own LLM schema",
@@ -1332,9 +1415,9 @@
         },
         {
             "path": "tests/opencode2/synthetic-todo-schema.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
             "rationale": "The real OpenCode 2 host with a native todowrite fixture captures todo state, then validates priced and cached synthetic reminder drafts against its own LLM schema",
@@ -1348,9 +1431,9 @@
         },
         {
             "path": "tests/opencode2/restart-system-prompt-change.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
             "rationale": "Restarts a real OpenCode 2 host with a config change that alters the system prompt and proves the change is folded exactly once, on the first pass after the restart, with a queued drop riding that fold and the following passes served from cache",
@@ -1379,12 +1462,12 @@
         },
         {
             "path": "tests/opencode2/dreamer-s2-carrier.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: the three Dreamer tasks that need no tool loop (review-user-memories, evaluate-smart-notes, promote-primers) run on the pinned GA host against the mock provider; the v2 lane runs from its own invocation (bun test tests/opencode2) and joins the release gates when the v2 hooks slice lands, not through the v1 mode-selected spawn seam",
+            "rationale": "Real OpenCode 2 executes reclassified Dreamer tasks through the hidden carrier.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1394,9 +1477,9 @@
         },
         {
             "path": "tests/opencode2/entry-s2-context.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
             "rationale": "Real OpenCode 2 directory-load proof for the dual-loader entry",
@@ -1408,31 +1491,13 @@
             ]
         },
         {
-            "path": "tests/opencode2/fold-s3-owner.test.ts",
-            "tier": "excluded",
-            "invocation": {
-                "ts": false,
-                "rust": false
-            },
-            "rationale": "Checkpoint ownership and restored-tail taxonomy run in the dedicated real GA lane",
-            "contract_refs": [
-                "I6a",
-                "I7",
-                "I8",
-                "R39"
-            ],
-            "hosts": [
-                "opencode2"
-            ]
-        },
-        {
             "path": "tests/opencode2/harness-s3-identity.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "Real GA OpenCode 2 boot-time harness identity proof runs in the dedicated v2 lane",
+            "rationale": "Real GA OpenCode 2 boot-time harness identity proof runs in the",
             "contract_refs": [
                 "R12"
             ],
@@ -1442,12 +1507,12 @@
         },
         {
             "path": "tests/opencode2/session-project-binding.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "Real OpenCode 2 host: a session in a git and in a non-git directory gets its session_projects binding (the Dashboard's project grouping) and the plugin logs under the opencode2 temp subtree; runs in the dedicated v2 lane",
+            "rationale": "Real OpenCode 2 host: a session in a git and in a non-git directory gets its session_projects binding (the Dashboard's project grouping) and the plugin logs under the opencode2 temp subtree; runs in the",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1457,12 +1522,12 @@
         },
         {
             "path": "tests/opencode2/hidden-child-native-remove.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode 2.0.22 native hidden children are parented, removed at completion, and leave no root sessions; dedicated v2 lane",
+            "rationale": "Native hidden runs are removed at completion without touching the user's session or the permanent background holder",
             "contract_refs": [
                 "R44",
                 "OC2-S1"
@@ -1472,16 +1537,40 @@
             ]
         },
         {
-            "path": "tests/opencode2/hidden-child-terminal-failure.test.ts",
+            "path": "tests/opencode2/hidden-run-notifications.test.ts",
+            "runs_in": "scripts/ci/e2e-host-opencode2-run-background-notification-guard.sh",
             "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "rationale": "Real OpenCode 2 host: historian and maintenance runs do not wake their holder or the user; the user's own completion remains notifiable; dedicated v2 lane",
+            "contract_refs": ["R44", "OC2-S1"],
+            "hosts": ["opencode2"]
+        },
+        {
+            "path": "tests/opencode2/hidden-child-terminal-failure.test.ts",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "Native hidden children preserve host provider retries, clean up terminal failures and isolate user sessions; dedicated v2 lane",
+            "rationale": "Native hidden children preserve host provider retries, clean up terminal failures and isolate user sessions",
             "contract_refs": [
                 "R44",
                 "R44b"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
+            "path": "tests/opencode2/hidden-mapping-transcript.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "A mock provider on a real OpenCode 2 host verifies that the dreamer commits complete, incremental and replacement mapping replies and uses the offered reasoning variant.",
+            "contract_refs": [
+                "OC2-S1"
             ],
             "hosts": [
                 "opencode2"
@@ -1505,20 +1594,20 @@
         },
         {
             "path": "tests/opencode2/hidden-child-two-directories.test.ts",
-            "tier": "excluded",
-            "invocation": { "ts": false, "rust": false },
-            "rationale": "Real OpenCode 2 host dispatches hidden runs from two git worktrees with shared project identity to their respective directory hooks; dedicated v2 lane",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 2 host dispatches hidden runs from two git worktrees with shared project identity to their respective directory hooks",
             "contract_refs": ["R44"],
             "hosts": ["opencode2"]
         },
         {
             "path": "tests/opencode2/compaction-off-host-compaction.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: with Magic Context compaction off, the compaction hook stays registered for hidden children but leaves a user session's result unset; the real host must then compact that session itself (completed model-written checkpoint, turn continues to the provider), exactly as with no hook registered; needs the real v2 host's compaction, so it runs only in the dedicated v2 lane",
+            "rationale": "With Magic Context compaction disabled, real OpenCode 2 still compacts through the native host; the completed checkpoint shrinks the served request without repeating.",
             "contract_refs": [
                 "OC2-S1",
                 "ISSUE-602"
@@ -1529,12 +1618,12 @@
         },
         {
             "path": "tests/opencode2/hidden-child-host-compaction.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: a hidden child the real host compacts before its first step (started as /ctx-dream map-memories under serve --service) must still run its registered prompt, reach the provider and record progress, instead of being refused as an unregistered prompt; needs the real v2 host's compaction and checkpoint rendering, so it runs only in the dedicated v2 lane",
+            "rationale": "OpenCode v2 lane: a hidden child the real host compacts before its first step (started as /ctx-dream map-memories under serve --service) must still run its registered prompt, reach the provider and record progress, instead of being refused as an unregistered prompt; needs the real v2 host's compaction and checkpoint rendering",
             "contract_refs": [
                 "OC2-S1",
                 "ISSUE-602"
@@ -1545,14 +1634,15 @@
         },
         {
             "path": "tests/opencode2/hidden-step-limit.test.ts",
-            "tier": "excluded",
-            "invocation": { "ts": false, "rust": false },
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
             "rationale": "Real OpenCode 2 host mock drives the Dreamer tool loop to its step cap and verifies the persisted failure classification",
             "contract_refs": ["OC2-S1"],
             "hosts": ["opencode2"]
         },
         {
             "path": "tests/opencode2/marker-s3-runtime.test.ts",
+            "runs_in": "scripts/ci/e2e-host-opencode2-run-oc2-conversion-and-marker-regressions.sh",
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -1583,12 +1673,12 @@
         },
         {
             "path": "tests/opencode2/probes.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: boots the real @opencode/cli@2.0.5 in the hermetic v2 runner (throwaway roots, fd guard); v1/v2 payload, hidden-agent and rpc-entry probes; the v2 lane runs from its own invocation (bun test tests/opencode2) and joins the release gates when the v2 hooks slice lands, not through the v1 mode-selected spawn seam",
+            "rationale": "OpenCode v2 lane: boots the real OpenCode 2 CLI in the hermetic v2 runner (throwaway roots, fd guard); v1/v2 payload, hidden-agent and rpc-entry probes.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1598,12 +1688,12 @@
         },
         {
             "path": "tests/opencode2/prompt-surface-s6.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: per-model ctx_* description rewrite and draft-authoritative model tracking on the real GA host; the v2 lane runs from its own invocation (bun test tests/opencode2) and joins the release gates when the v2 hooks slice lands, not through the v1 mode-selected spawn seam",
+            "rationale": "OpenCode v2 lane: per-model ctx_* description rewrite and draft-authoritative model tracking on the real GA host.",
             "contract_refs": [
                 "R42",
                 "R43"
@@ -1614,12 +1704,12 @@
         },
         {
             "path": "tests/opencode2/rpc-s2-listener.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: the v2 RPC listener publishes a non-zero sidebar snapshot after a real prompt on the pinned GA host; the v2 lane runs from its own invocation (bun test tests/opencode2) and joins the release gates when the v2 hooks slice lands, not through the v1 mode-selected spawn seam",
+            "rationale": "OpenCode v2 lane: the v2 RPC listener publishes a non-zero sidebar snapshot after a real prompt on the pinned GA host.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1629,12 +1719,12 @@
         },
         {
             "path": "tests/opencode2/runner.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: hermetic runner guards and handoff against the real GA host; the v2 lane runs from its own invocation (bun test tests/opencode2) and joins the release gates when the v2 hooks slice lands, not through the v1 mode-selected spawn seam",
+            "rationale": "OpenCode v2 lane: hermetic runner guards and handoff against the real GA host.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1644,12 +1734,12 @@
         },
         {
             "path": "tests/opencode2/store-directories.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: a replayed store's session directories are moved under the run root (or the run refuses), and the post-run write fence and live-store snapshot each catch what the other cannot; runs from the v2 lane's own invocation (bun test tests/opencode2), not the v1 mode-selected spawn seam",
+            "rationale": "OpenCode v2 lane: a replayed store's session directories are moved under the run root (or the run refuses), and the post-run write fence and live-store snapshot each catch what the other cannot.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1659,12 +1749,13 @@
         },
         {
             "path": "tests/opencode2/sidebar-component.test.ts",
+            "exclusion": {"reason": "manual-tui"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: rows only the real sidebar component draws on the GA 2.0.5 sidebar.content slot, which the v2 TUI's plain-text fallback projection never produces; the v2 lane runs from its own invocation (bun test tests/opencode2) and joins the release gates when the v2 hooks slice lands, not through the v1 mode-selected spawn seam",
+            "rationale": "The real OpenCode 2 sidebar component draws rows absent from the plain-text fallback; requires a PTY and TUI capture.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1674,6 +1765,7 @@
         },
         {
             "path": "tests/opencode2/status-dialog.test.ts",
+            "exclusion": {"reason": "manual-tui"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -1689,17 +1781,17 @@
         },
         {
             "path": "tests/opencode2/output-cap.test.ts",
-            "tier": "excluded",
-            "invocation": { "ts": false, "rust": false },
-            "rationale": "Real OpenCode 2 output-cap wire comparison and reasoning-only provider default regression; runs in the dedicated v2 lane",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 2 ordinary and hidden historian requests omit synthetic output caps; an explicit limit lets a reasoning-only provider answer after its default is exhausted.",
             "contract_refs": ["R44"],
             "hosts": ["opencode2"]
         },
         {
             "path": "tests/opencode2/over-limit-recovery.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
             "rationale": "Seeds a converted session whose stored usage is over its usable window on a real OpenCode 2 host and proves the next turn runs a reducing pass and reaches the provider; the dedicated OC2 host step runs this sequentially",
@@ -1713,9 +1805,9 @@
         },
         {
             "path": "tests/opencode2/overflow-reading-retention.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
             "rationale": "OpenCode 2 provider overflow rejection records request input tokens and subsequent context passes retain that reading until a newer reply completes",
@@ -1729,12 +1821,12 @@
         },
         {
             "path": "tests/opencode2/v1-v2-reconversion.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "Clears the conversion marker and reconverts a throwaway store on a real OpenCode 2 host to prove doctor never offers the reconversion that deletes post-conversion messages; the dedicated OC2 host step runs this sequentially",
+            "rationale": "Clears the conversion marker and reconverts a throwaway store on a real OpenCode 2 host to prove doctor never offers the reconversion that deletes post-conversion messages",
             "contract_refs": [
                 "S2-MIGRATION",
                 "OC2-S1"
@@ -1745,6 +1837,7 @@
         },
         {
             "path": "tests/opencode2/store-generation-conversion.test.ts",
+            "runs_in": "scripts/ci/e2e-host-opencode2-run-oc2-conversion-and-marker-regressions.sh",
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -1761,12 +1854,12 @@
         },
         {
             "path": "tests/opencode2/store-reader.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: session_message reader against real v2 host writes; the v2 lane runs from its own invocation (bun test tests/opencode2) and joins the release gates when the v2 hooks slice lands, not through the v1 mode-selected spawn seam",
+            "rationale": "OpenCode v2 lane: session_message reader against real v2 host writes.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1776,12 +1869,12 @@
         },
         {
             "path": "tests/opencode2/tool-definition-telemetry.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode v2 lane: OpenCode 2 has no tool.definition hook, so the tool set is measured from the request draft, and the served m[0] bytes must not move while the tool-set hash is recorded; the v2 lane runs from its own invocation (bun test tests/opencode2) and joins the release gates when the v2 hooks slice lands, not through the v1 mode-selected spawn seam",
+            "rationale": "OpenCode v2 lane: OpenCode 2 has no tool.definition hook, so the tool set is measured from the request draft, and the served m[0] bytes must not move while the tool-set hash is recorded.",
             "contract_refs": [
                 "OC2-S1"
             ],
@@ -1791,12 +1884,28 @@
         },
         {
             "path": "tests/opencode2/emergency-refusal-visible.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode 2 provider-proven >=95% refusal must reach the user: the v2 lane has no v1 client, so the notice routes through the TUI RPC toast before session.interrupt; it runs only in the dedicated v2 lane",
+            "rationale": "Real OpenCode 2 stores the emergency refusal notice and its interrupted idle event before the follow-up can reach the provider.",
+            "contract_refs": [
+                "S2-MIGRATION",
+                "OC2-S1"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
+            "path": "tests/opencode2/storage-notice-boundaries.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "Tests emitted storage notices across the real OpenCode 2 side-question, fork, and tool-step boundaries.",
             "contract_refs": [
                 "S2-MIGRATION",
                 "OC2-S1"
@@ -1807,12 +1916,12 @@
         },
         {
             "path": "tests/opencode2/storage-refusal-reason.test.ts",
-            "tier": "excluded",
+            "tier": "ts-only",
             "invocation": {
-                "ts": false,
+                "ts": true,
                 "rust": false
             },
-            "rationale": "OpenCode 2 turn refused because a live older host blocks the context.db migration must name that host in the Magic Context log and the conversation, and the next turn after the blocker stops must migrate and get a reply without a host restart; it runs only in the dedicated v2 lane",
+            "rationale": "Real OpenCode 2 names a migration refused by an older live host and resumes safe requests after the blocker exits without restarting.",
             "contract_refs": [
                 "S2-MIGRATION",
                 "OC2-S1"
@@ -2044,12 +2153,12 @@
                 {
                     "host": "pi",
                     "reason": "Pi has no native subagent session mode; Magic Context children are isolated subprocesses",
-                    "contract_ref": "packages/pi-plugin/PARITY.md#1-pi-has-no-native-subagents--no-reduced-mode-fullfeaturemode-gate"
+                    "contract_ref": "packages/pi-plugin/PARITY.md#1-subagents-on-pi-and-oh-my-pi"
                 },
                 {
                     "host": "omp",
                     "reason": "OMP uses the Pi-compatible isolated child-process model rather than parent-linked sessions",
-                    "contract_ref": "packages/pi-plugin/PARITY.md#1-pi-has-no-native-subagents--no-reduced-mode-fullfeaturemode-gate"
+                    "contract_ref": "packages/pi-plugin/PARITY.md#1-subagents-on-pi-and-oh-my-pi"
                 }
             ]
         },
@@ -2153,6 +2262,7 @@
         },
         {
             "path": "tests/opencode2/ts-mode-on-migrated-real-store.test.ts",
+            "exclusion": {"reason": "manual-opt-in-probe"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -2167,22 +2277,8 @@
             ]
         },
         {
-            "path": "tests/dreamer-verify-budget.test.ts",
-            "tier": "excluded",
-            "invocation": {
-                "ts": false,
-                "rust": false
-            },
-            "rationale": "verify's per-batch floor on a real OpenCode 1 host: a verify-broad scope too big for the old even split banks its first batch and stops before a batch that cannot get the floor; takes several minutes of wall clock, so it runs by hand outside the mode lanes",
-            "contract_refs": [
-                "DREAMER-TIMEOUTS"
-            ],
-            "hosts": [
-                "opencode"
-            ]
-        },
-        {
             "path": "tests/dreamer-token-budget-oc1.test.ts",
+            "exclusion": {"reason": "manual-pinned-host"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -2197,18 +2293,8 @@
             ]
         },
         {
-            "path": "tests/dreamer-verify-token-budget-oc1.test.ts",
-            "tier": "excluded",
-            "invocation": {
-                "ts": false,
-                "rust": false
-            },
-            "rationale": "Opt-in real OpenCode 1.18.30 budget probes (MC_E2E_OC1_BUDGET_PROBE=1): completed manifests, refusal limits, coarse usage and normal verify/map batches; run on demand outside the mode lanes, like dreamer-token-budget-oc1.",
-            "contract_refs": ["DREAMER-TIMEOUTS"],
-            "hosts": ["opencode"]
-        },
-        {
             "path": "tests/dreamer-host-timeout.test.ts",
+            "exclusion": {"reason": "manual-long-running"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -2224,6 +2310,7 @@
         },
         {
             "path": "tests/issue-586-pi-responses-orphans.test.ts",
+            "exclusion": {"reason": "manual-opt-in-probe"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -2239,6 +2326,7 @@
         },
         {
             "path": "tests/historian-no-tools.test.ts",
+            "exclusion": {"reason": "manual-pinned-host"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -2255,6 +2343,7 @@
         },
         {
             "path": "tests/historian-window-fit.test.ts",
+            "exclusion": {"reason": "manual-pinned-host"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -2348,14 +2437,16 @@
         },
         {
             "path": "tests/degraded-pass-lock.test.ts",
+            "runs_in": "scripts/ci/e2e-host-opencode-run-pinned-degraded-pass.sh",
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
-            "rationale": "manual regression probe on OpenCode 1.18.30: a context.db writer lock held across the tagging step replays the last good request instead of sending the conversation without its persisted drops; opt-in TMPDIR root with host and locker PID lsof containment",
+            "rationale": "Real OpenCode 1.18.30 keeps managed requests on a degraded pass or refuses visibly without sending raw history; the source writer-lock probe verifies isolated stores.",
             "contract_refs": ["FOLD-UNDER-PRESSURE"],
             "hosts": ["opencode"]
         },
         {
             "path": "tests/opencode2/session-api-cutover.test.ts",
+            "exclusion": {"reason": "manual-pinned-host"},
             "tier": "excluded",
             "invocation": {
                 "ts": false,
@@ -2371,27 +2462,424 @@
         },
         {
             "path": "tests/dreamer-mapper-step-cap-pi.test.ts",
+            "runs_in": "scripts/ci/e2e-host-pi-run-mapper-step-cap.sh",
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
-            "rationale": "manual regression probe on a real Pi host (MC_E2E_MAPPER_STEP_PROBE=1): a 20-memory verify-broad batch that needs more than 60 mapper calls finalizes before the step cap and keeps a partial manifest instead of failing MC-D10; throwaway root with host PID lsof containment",
+            "rationale": "Real Pi refuses both reads from the step-reserve trigger reply, sees the finalize instruction, banks two of five verdicts and resumes the rest; host PID lsof verifies isolated stores.",
             "contract_refs": ["FOLD-UNDER-PRESSURE"],
             "hosts": ["pi"]
         },
         {
             "path": "tests/opencode2/mapper-step-finalize.test.ts",
+            "runs_in": "scripts/ci/e2e-host-opencode2-run-oc2-conversion-and-marker-regressions.sh",
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
-            "rationale": "manual regression probe on a real OpenCode 2.0.22 host (MC_E2E_MAPPER_STEP_PROBE=1): before the native 60-step ceiling the mapper is asked for its manifest with tools removed, so a verify-broad batch keeps a partial result; throwaway root with host PID lsof containment",
+            "rationale": "Before the native 60-step ceiling the mapper is asked for its manifest with tools removed and banks a partial result; the host PID is checked for isolated stores.",
             "contract_refs": ["OC2-S1"],
             "hosts": ["opencode2"]
         },
         {
-            "path": "tests/zen-primary-surface.test.ts",
+            "path": "tests/pi-issue-938-images-recomp.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Issue 938 on real Pi and OMP hosts: an extension tool returns images; their tags count each image at the per-image cost, the protected tail ends inside the image outputs, and queued drops on old images land past the execute threshold and leave the request. A full /ctx-recomp over a pending marker that ended on a folded tool result stages and applies the marker for the rebuilt history, so the request is cut and the restarted host no longer loads summarized messages. Mock provider only, throwaway roots.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["pi", "omp"]
+        },
+        {
+            "path": "scripts/check-rust-prerequisites.test.ts",
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
-            "rationale": "Opt-in probe on real OpenCode 1 and 2 hosts that an ordinary session never exposes the Zen hidden summarizer variants (system prompt, Task tool, agent lists). Set MC_PRIMARY_PROBE_ROOT, MC_PRIMARY_BASE_PLUGIN, MC_PRIMARY_OC1 and MC_PRIMARY_OC2; without them the host tests skip and the carrier-leak guard tests run as plain unit tests.",
-            "contract_refs": ["ZEN-PRIMARY-SURFACE"],
-            "hosts": ["opencode", "opencode2"]
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "scripts/ci-dists.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-check-compiled-contracts.sh",
+            "rationale": "Verifies that CI restores the producer dists before loading compiled plugin contracts.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "scripts/ci-workflow.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "scripts/ckios-reasoning-only-probe.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/e2e-host-opencode-cache-analysis-oracle.sh",
+            "rationale": "Exercises the reasoning-only and marker-boundary probes against the installed OpenCode 1 host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": ["opencode"]
+        },
+        {
+            "path": "scripts/known-oc2-failures.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "scripts/run-slow-unit-tests.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "scripts/select-host-shard.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "scripts/select-rust-shard.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "scripts/select-unit-shard.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "scripts/test-db-guard.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "scripts/tool-sweep-concurrency-gate.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "scripts/tool-sweep-marker-refusal-gate.test.ts",
+            "runs_in": "scripts/ci/e2e-host-opencode-cache-analysis-oracle.sh",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "rationale": "The durable marker stays pending through an unproven trim and advances once when an explicit flush permits a rewrite.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": ["opencode"]
+        },
+        {
+            "path": "scripts/validate-mode-manifest.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/cache-analysis.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/e2e-host-opencode-cache-analysis-oracle.sh",
+            "rationale": "Runs the OpenCode 1 cache oracle against the CI host and compiled plugin.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": ["opencode"]
+        },
+        {
+            "path": "src/contention-turn-outcome.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/harness.test.ts",
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "rationale": "Host-free tests of the OpenCode prompt-completion envelope.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/host-open-files.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/live-providers/auth.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "exclusion": {"reason": "manual-paid-provider"},
+            "rationale": "The live-auth case requires an explicit opt-in, a real host and paid provider credentials.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/live-providers/calibrate.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/live-providers/recorder.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/live-providers/thinking-matrix.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/live-providers/trim-only.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/live-providers/wire.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/mid-turn-prefix-ab.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/mock-provider/server.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/mock-routing.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/opencode-runner/spawn.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/opencode2-runner/cli-resolution.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/opencode2-runner/open-file-inventory.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/opencode2-runner/opencode1-prompt-diagnostics.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/opencode2-runner/plugin-activation.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/opencode2-runner/schema-guard.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/pi-harness.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/pi-runner/rpc-client.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/repro/prefill-tail-repro.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/rust-pass-observation.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/rust-runner/executable-staging.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/rust-runner/hermetic-subc.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/temp-dir.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/mock-provider/historian-protocol.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/test-db.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/transform-decision-turn.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/write-json-atomically.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "tests/prefix-binding-validator.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "CI-fast unit guard for the strict prefix-binding mock: accepted request prefixes, signed thinking, tool pairing and captured refusals. It needs no host and runs once in the OpenCode 1 lane.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["opencode"]
         }
     ]
 }

@@ -1,10 +1,96 @@
+import { createHash } from "node:crypto";
 import { sessionLog } from "../../shared/logger";
 import { clonePreservingInstances, clonePreservingInstancesMeasured } from "./payload";
 import type { SessionContext, V2Message } from "./types";
 
 interface GenerateReplayAnchor {
     id: string;
-    tail: V2Message[];
+    prefixDigest: string;
+    tailCount: number;
+}
+
+// The built-in typed-array tag getter gives a typed-array subclass and its structured
+// clone the same name (for example "Uint8Array"), so a host class and its clone match.
+const typedArrayName = Object.getOwnPropertyDescriptor(
+    Object.getPrototypeOf(Uint8Array.prototype),
+    Symbol.toStringTag,
+)?.get;
+
+function hostPrefixDigest(messages: V2Message[], end: number): string {
+    const hash = createHash("sha256");
+    const chunks: string[] = [];
+    let pendingCodeUnits = 0;
+    const batchCodeUnits = 16 * 1024 * 1024;
+    const flush = () => {
+        if (chunks.length === 0) return;
+        // Hash the original code units; UTF-8 merges distinct lone surrogates.
+        hash.update(chunks.join(""), "utf16le");
+        chunks.length = 0;
+        pendingCodeUnits = 0;
+    };
+    const append = (chunk: string): void => {
+        if (pendingCodeUnits + chunk.length > batchCodeUnits) flush();
+        if (chunk.length > batchCodeUnits) hash.update(chunk, "utf16le");
+        else {
+            chunks.push(chunk);
+            pendingCodeUnits += chunk.length;
+        }
+    };
+    const text = (type: string, value: string): void => {
+        append(`${type}${value.length}:`);
+        append(value);
+    };
+    const binary = (value: Uint8Array): void => {
+        append(`b${value.byteLength}:`);
+        flush();
+        hash.update(value);
+    };
+    const visit = (value: unknown): void => {
+        if (typeof value === "string") {
+            text("s", value);
+        } else if (typeof value === "number") {
+            text("n", Object.is(value, -0) ? "-0" : String(value));
+        } else if (typeof value === "boolean") {
+            append(value ? "t" : "f");
+        } else if (value === null) {
+            append("0");
+        } else if (value === undefined) {
+            append("u");
+        } else if (ArrayBuffer.isView(value)) {
+            text("v", typedArrayName?.call(value) ?? "DataView");
+            binary(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+        } else if (value instanceof ArrayBuffer) {
+            binary(new Uint8Array(value));
+        } else if (Array.isArray(value)) {
+            append("[");
+            for (let index = 0; index < value.length; index++) {
+                if (Object.hasOwn(value, index)) visit(value[index]);
+                else append("h");
+            }
+            append("]");
+        } else if (typeof value === "object") {
+            append("{");
+            for (const key in value) {
+                if (!Object.hasOwn(value, key)) continue;
+                text("s", key);
+                visit((value as Record<string, unknown>)[key]);
+            }
+            append("}");
+        } else if (typeof value === "bigint") {
+            text("i", value.toString());
+        } else {
+            // Functions and symbols are not wire content. Record their presence, not their identity.
+            append(typeof value === "function" ? "x" : "y");
+        }
+    };
+    for (let index = 0; index < end; index++) {
+        if (Object.hasOwn(messages, index)) visit(messages[index]);
+        else append("h");
+    }
+    // Batch one length-framed serialization, passing binary data directly and
+    // bounding the temporary string even for very large histories.
+    flush();
+    return hash.digest("hex");
 }
 
 /** Preserve the host boundary before Magic Context tags or drops tool results. */
@@ -14,7 +100,11 @@ export function generateReplayAnchor(messages: V2Message[]): GenerateReplayAncho
     if (index < 0) return undefined;
     const id = messages.at(index)?.id;
     if (!id) return undefined;
-    return { id, tail: clonePreservingInstances(messages.slice(index + 1)) };
+    return {
+        id,
+        prefixDigest: hostPrefixDigest(messages, messages.length),
+        tailCount: messages.length - index - 1,
+    };
 }
 
 interface ServedPrefix {
@@ -161,14 +251,14 @@ export class V2GenerateReplay {
         // already-served history from the live tail, so leave the request alone.
         const index = draft.messages.findIndex((message) => message.id === prefix.anchor.id);
         if (index < 0) return skip("anchor-not-found");
-        const end = index + 1 + prefix.anchor.tail.length;
+        const end = index + 1 + prefix.anchor.tailCount;
         // Count alone can consume a new side question after a checkpoint removed
         // tool results. Match the original host tail, not its managed replacement.
-        if (
-            JSON.stringify(draft.messages.slice(index + 1, end)) !==
-            JSON.stringify(prefix.anchor.tail)
-        )
-            return skip("anchor-tail-mismatch");
+        if (draft.messages.length < end) return skip("anchor-tail-mismatch");
+        // Edit and revert events also discard the saved prefix, but a generate
+        // request can race a late event or follow an edit whose event never reached us.
+        if (hostPrefixDigest(draft.messages, end) !== prefix.anchor.prefixDigest)
+            return skip("history-mismatch");
         const tail = draft.messages.slice(end);
         draft.messages.splice(
             0,

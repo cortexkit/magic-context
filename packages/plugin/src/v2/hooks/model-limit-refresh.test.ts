@@ -8,7 +8,12 @@ import { resetCtxReduceRegisteredGloballyForTest } from "../../hooks/magic-conte
 import * as budgets from "../../hooks/magic-context/derive-budgets";
 import * as transformModule from "../../hooks/magic-context/transform";
 import { _resetDreamTimerForTests } from "../../plugin/dream-timer";
-import { getSdkContextLimit, refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
+import {
+    getSdkContextLimit,
+    getSdkOutputLimit,
+    modelSupportsVision,
+    refreshModelLimitsFromApi,
+} from "../../shared/models-dev-cache";
 import { Database } from "../../shared/sqlite";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
 import { registerContext } from "./context";
@@ -28,6 +33,8 @@ const config = MagicContextConfigSchema.parse({
 });
 
 let currentLimit = 1_000_000;
+let currentOutputLimit = 32_000;
+let currentInputs = ["text", "image"];
 let listCalls = 0;
 let hook: ((draft: SessionContext) => Promise<void>) | undefined;
 let dispose: (() => Promise<void>) | undefined;
@@ -50,7 +57,8 @@ function catalog() {
                 id: "gpt-4.1",
                 providerID: "openai",
                 name: "GPT-4.1",
-                limit: { context: currentLimit, output: 32_000 },
+                limit: { context: currentLimit, output: currentOutputLimit },
+                capabilities: { input: currentInputs },
             },
         ],
     };
@@ -168,17 +176,25 @@ afterAll(async () => {
 test("re-reads the model catalog after a provider reload", async () => {
     const limit = () => getSdkContextLimit("openai", "gpt-4.1", undefined, { reservation: "none" });
     expect(limit()).toBe(1_000_000);
+    expect(modelSupportsVision("openai", "gpt-4.1")).toBe(true);
 
     await hook!(pass("u1"));
     const callsAfterFirstPass = listCalls;
     expect(callsAfterFirstPass).toBeGreaterThan(0);
     expect(limit()).toBe(1_000_000);
+    expect(modelSupportsVision("openai", "gpt-4.1")).toBe(true);
 
     currentLimit = 500_000;
+    currentOutputLimit = 0;
+    currentInputs = ["text"];
     releaseEvent();
     await processed;
 
-    await hook!(pass("u2"));
+    const draft = pass("u2");
+    draft.model.limit = { context: 450_000, output: 0 };
+    await hook!(draft);
     expect(listCalls).toBe(callsAfterFirstPass + 1);
-    expect(limit()).toBe(500_000);
+    expect(limit()).toBe(450_000);
+    expect(modelSupportsVision("openai", "gpt-4.1")).toBe(false);
+    expect(getSdkOutputLimit("openai", "gpt-4.1")).toBeUndefined();
 });

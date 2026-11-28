@@ -1,5 +1,7 @@
+import { getLastCompartmentEndMessageId } from "../../features/magic-context/compartment-storage";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { readSessionMeta } from "../../features/magic-context/storage-meta-session";
+import { sessionRenderCacheValueSql } from "../../features/magic-context/storage-session-cache";
 import { HEAD_IDS } from "../hooks/payload";
 import type { SessionContext, V2Context, V2Message } from "../hooks/types";
 import {
@@ -9,7 +11,7 @@ import {
     type V2StoreReader,
 } from "../store-reader";
 import { supersededInstructionIDs } from "./code-mode-catalog";
-import { hostMediaAsset, hostUsesMediaAssets, rememberHostMedia } from "./host-media";
+import { rememberHostMedia } from "./host-media";
 import { retiredLiveInstructionIDs } from "./instruction-supersession";
 import type { NativeFoldCache, NativeRowRecord } from "./memory-cache";
 import { encodeNative, NativeReplayUnavailable, reviveNative } from "./native-codec";
@@ -34,7 +36,8 @@ import {
     validReplayState,
 } from "./native-replay-v3";
 import { foldDigest, stripCheckpointRecentContext } from "./owner";
-import { restoreRow } from "./restore";
+import { restoreAfter } from "./partial-boundary";
+import { HOST_RESTORE_MEDIA, restoreRow } from "./restore";
 import { isCheckpointNote } from "./summary";
 
 interface NativeTail {
@@ -155,6 +158,11 @@ export async function forgetNativeFoldProvenance(
     } while (after);
 }
 
+interface FloorCoverage {
+    id: string | null;
+    after: number;
+}
+
 /** A disposable per-session row cache. The host owns the session history and
  * every edit and revert to it; this cache only holds copies. Host events
  * invalidate the copies of hidden rows, and visible rows are replaced from each
@@ -206,6 +214,13 @@ export class NativeFoldReplay {
         private readonly options: {
             protocol?: 2 | 3;
             log?: (sessionID: string, line: string) => void;
+            rendersHistory?: (sessionID: string) => boolean;
+            servesHostCheckpoint?: (sessionID: string, checkpointID: string) => boolean;
+            onUncoveredFloor?: (
+                sessionID: string,
+                floor: ReplayFloor,
+                coverage: FloorCoverage,
+            ) => void;
         } = {},
     ) {
         storage.onEvict((sessionID) => this.clear(sessionID));
@@ -313,6 +328,42 @@ export class NativeFoldReplay {
             this.options.log?.(sessionID, `v3 host fold: ${reason}`);
         } catch {}
     }
+    private historyCoverage(sessionID: string, reader: V2StoreReader): FloorCoverage | undefined {
+        if (!this.options.rendersHistory?.(sessionID)) return undefined;
+        const db = this.storage.db;
+        const cached = db
+            .prepare(
+                `SELECT cached_m0_last_baseline_end_message_id AS id, ${sessionRenderCacheValueSql("cached_m0_bytes")} IS NOT NULL AS hasBytes FROM session_meta WHERE session_id=?`,
+            )
+            .get(sessionID) as { id: string | null; hasBytes: number } | null;
+        const id = cached?.hasBytes ? cached.id : getLastCompartmentEndMessageId(db, sessionID);
+        const after = id
+            ? reader.sequenceForId(sessionID, id)
+            : (reader.earliestSequence(sessionID) ?? 0) - 1;
+        // A missing boundary needs store-based repair or replay refusal. It
+        // does not prove that the cached summaries cover no rows.
+        return after === undefined ? undefined : { id, after };
+    }
+    private floorCovered(
+        sessionID: string,
+        floor: ReplayFloor,
+        coverage?: FloorCoverage,
+        record?: ReplayStateV3,
+    ): boolean {
+        // Legacy admissions proved coverage with the serialized transcript.
+        // After its retirement, the rendered summary boundary is the evidence.
+        if (
+            !coverage ||
+            floor.kind === "start" ||
+            (floor.kind === "host-checkpoint" &&
+                !record?.withoutRecentContext &&
+                this.options.servesHostCheckpoint?.(sessionID, floor.id)) ||
+            floor.after <= coverage.after
+        )
+            return true;
+        this.options.onUncoveredFloor?.(sessionID, floor, coverage);
+        return false;
+    }
     private async floorState(
         sessionID: string,
         reader: V2StoreReader,
@@ -320,6 +371,7 @@ export class NativeFoldReplay {
         served?: SessionContext,
         preferCapture = false,
     ): Promise<ReplayStateV3 | undefined> {
+        const coverage = this.historyCoverage(sessionID, reader);
         const retained = this.tail(sessionID)?.replay;
         const controlsKnown = (replay: ReplayStateV3) =>
             replay.controls.every(
@@ -330,7 +382,8 @@ export class NativeFoldReplay {
             retained &&
             validReplayState(retained) &&
             controlsKnown(retained) &&
-            validFloor(reader, sessionID, retained.floor)
+            validFloor(reader, sessionID, retained.floor) &&
+            this.floorCovered(sessionID, retained.floor, coverage, retained)
                 ? retained
                 : undefined;
         const cut = reader.latestCompaction(sessionID);
@@ -340,11 +393,19 @@ export class NativeFoldReplay {
             saved.proof.sourceDigest === foldDigest(reader.hostIdentity()) &&
             (!cut || saved.proof.admissionID === cut.id) &&
             controlsKnown(saved.replay) &&
-            validFloor(reader, sessionID, saved.replay.floor)
+            validFloor(reader, sessionID, saved.replay.floor) &&
+            this.floorCovered(sessionID, saved.replay.floor, coverage, saved.replay)
                 ? saved.replay
                 : undefined;
-        const imported = importedFloor(reader, sessionID, cut?.seq);
-        const captured = await this.readCapturedReplay(sessionID, reader);
+        const marker = importedFloor(reader, sessionID, cut?.seq);
+        const imported =
+            marker && this.floorCovered(sessionID, marker, coverage) ? marker : undefined;
+        const capturedRecord = await this.readCapturedReplay(sessionID, reader);
+        const captured =
+            capturedRecord &&
+            this.floorCovered(sessionID, capturedRecord.floor, coverage, capturedRecord)
+                ? capturedRecord
+                : undefined;
         const existing = preferCapture
             ? (captured ?? memory ?? durable)
             : (memory ?? durable ?? captured);
@@ -542,6 +603,7 @@ export class NativeFoldReplay {
         sessionID: string,
         _cut: StoreRow<"compaction">,
         reader: V2StoreReader,
+        options?: { allowMissingFloor?: boolean },
     ): Promise<number | undefined> {
         // V2 records have no replay floor. A healthy writer stages a proven
         // summary boundary, a complete host checkpoint, or the legacy-only
@@ -551,6 +613,7 @@ export class NativeFoldReplay {
         if (this.options.protocol !== 3) return undefined;
         const replay = await this.floorState(sessionID, reader);
         if (replay) return replay.floor.after;
+        if (options?.allowMissingFloor) return undefined;
         const current = await this.admissions?.get(this.admissionKey(sessionID));
         const legacy = (await this.admissions?.get(admissionKey(sessionID))) as
             | { payload?: string }
@@ -812,6 +875,15 @@ export class NativeFoldReplay {
                 );
                 return false;
             }
+            if (
+                !this.floorCovered(
+                    sessionID,
+                    replay.floor,
+                    this.historyCoverage(sessionID, reader),
+                    replay,
+                )
+            )
+                return false;
             await this.retainReplay(
                 sessionID,
                 saved.replay,
@@ -957,6 +1029,12 @@ export class NativeFoldReplay {
             return saved.proof.sourceDigest === foldDigest(reader.hostIdentity()) &&
                 saved.proof.summaryDigest === foldDigest(cut.data.summary ?? "") &&
                 validFloor(reader, sessionID, saved.replay.floor) &&
+                this.floorCovered(
+                    sessionID,
+                    saved.replay.floor,
+                    this.historyCoverage(sessionID, reader),
+                    saved.replay,
+                ) &&
                 saved.proof.historyDigest ===
                     historyDigest(reader, sessionID, cut.seq - 1, saved.replay.floor.after)
                 ? "native"
@@ -1008,7 +1086,7 @@ export class NativeFoldReplay {
         if (this.options.protocol === 3) {
             const replay = replayOverride ?? this.tail(sessionID)?.replay;
             if (!replay || !validFloor(reader, sessionID, replay.floor)) return undefined;
-            after = replay.floor.after;
+            after = restoreAfter(this.storage.db, reader, sessionID, replay.floor);
         } else if (args.bounded && !this.changed.has(sessionID)) {
             const state = readSessionMeta(this.storage.db, sessionID);
             const max = this.storage.db
@@ -1089,16 +1167,7 @@ export class NativeFoldReplay {
         return this.replayInput(args, replay);
     }
     private rendered(row: StoreRow, model: SessionContext["model"]): V2Message[] {
-        return restoreRow(
-            row,
-            model,
-            hostUsesMediaAssets()
-                ? {
-                      asset: hostMediaAsset,
-                      unavailable: () => {},
-                  }
-                : undefined,
-        );
+        return restoreRow(row, model, HOST_RESTORE_MEDIA);
     }
     private record(
         row: Pick<StoreRow, "id" | "seq" | "type">,
@@ -1113,7 +1182,9 @@ export class NativeFoldReplay {
         reader: V2StoreReader,
         selection?: { floor: ReplayFloor; baseline?: string },
     ): Omit<NativeRowRecord, "revision">[] {
-        const after = selection?.floor.after;
+        const after = selection
+            ? restoreAfter(this.storage.db, reader, sessionID, selection.floor)
+            : undefined;
         const candidates = native.flatMap((message) => {
             if (!selection) return [{ message, covered: false }];
             const id = nativeRowID(message);
@@ -1132,7 +1203,7 @@ export class NativeFoldReplay {
                 id && selection.floor.kind !== "start"
                     ? reader.sequenceForId(sessionID, id)
                     : undefined;
-            return [{ message, covered: seq !== undefined && seq <= selection.floor.after }];
+            return [{ message, covered: seq !== undefined && after !== undefined && seq <= after }];
         });
         native = candidates.filter(({ covered }) => !covered).map(({ message }) => message);
         const through = reader.latestSequence(sessionID);
@@ -1245,6 +1316,7 @@ export class NativeFoldReplay {
         draft: SessionContext,
         native: readonly V2Message[],
         boundary?: { id: string; summary: string },
+        restoredFirstRow?: string,
     ): Promise<void> {
         // Capture is optional and runs after a servable transform. Cache trouble
         // cannot undo that transform or turn a usable request into an interruption.
@@ -1257,6 +1329,14 @@ export class NativeFoldReplay {
             try {
                 if (this.options.protocol === 3) {
                     replay = await this.floorState(draft.sessionID, reader, boundary, draft);
+                    if (!replay && restoredFirstRow) {
+                        const first = reader.page(draft.sessionID, { limit: 1 }).rows[0];
+                        // This pass already restored the session from its first
+                        // stored row and gave the transform every stored row.
+                        // Recheck that the store still starts at that row.
+                        if (first?.id === restoredFirstRow)
+                            replay = { floor: floorFor(first, "start"), controls: [] };
+                    }
                     if (!replay)
                         throw new NativeReplayUnavailable("No usable host replay boundary");
                     // Match stored instruction-update system messages, including
@@ -1352,9 +1432,15 @@ export class NativeFoldReplay {
                     saved &&
                     !this.editedAdmissions.has(draft.sessionID) &&
                     cut?.id === saved.proof.admissionID &&
-                    replay.floor.after > saved.replay.floor.after &&
-                    boundary &&
-                    this.servedBaseline(draft) === boundary.summary
+                    (replay.floor.after > saved.replay.floor.after ||
+                        !this.floorCovered(
+                            draft.sessionID,
+                            saved.replay.floor,
+                            this.historyCoverage(draft.sessionID, reader),
+                            saved.replay,
+                        )) &&
+                    ((boundary && this.servedBaseline(draft) === boundary.summary) ||
+                        (replay.floor.kind === "start" && restoredFirstRow === replay.floor.id))
                 ) {
                     const value: AdmissionV3 = {
                         ...saved,
@@ -1630,12 +1716,15 @@ export class NativeFoldReplay {
     ): Promise<V2Message[] | undefined> {
         let replay: ReplayStateV3 | undefined;
         let controls: ReplayStateV3["controls"] = [];
+        let after: number | undefined;
         if (this.options.protocol === 3) {
             const reader = this.openReader(sessionID);
             try {
                 replay = await this.floorState(sessionID, reader);
-                if (replay)
+                if (replay) {
                     controls = controlsThrough(replay.controls, reader, sessionID, cut.seq - 1);
+                    after = restoreAfter(this.storage.db, reader, sessionID, replay.floor);
+                }
             } finally {
                 reader.close();
             }
@@ -1646,7 +1735,7 @@ export class NativeFoldReplay {
             options = {
                 ...options,
                 bounded: false,
-                after: replay.floor.after,
+                after,
                 retiredInstructionThrough: replay.retiredInstructionThrough,
                 retiredInstructionIDs: replay.retiredInstructionIDs,
             };
@@ -1710,7 +1799,13 @@ export class NativeFoldReplay {
             }
             const through = cut.seq - 1;
             let metadata = this.metadata.get(sessionID);
-            if (!metadata || (this.metadataThrough.get(sessionID) ?? -1) < through) {
+            if (
+                !metadata ||
+                (this.metadataThrough.get(sessionID) ?? -1) < through ||
+                (this.options.protocol === 3 &&
+                    this.options.rendersHistory?.(sessionID) &&
+                    (this.metadataAfter.get(sessionID) ?? -1) > after)
+            ) {
                 reader ??= this.openReader(sessionID);
                 metadata = reader
                     .rowStampsThrough(
@@ -1721,6 +1816,7 @@ export class NativeFoldReplay {
                     .filter(conversational);
                 this.metadata.set(sessionID, metadata);
                 this.metadataThrough.set(sessionID, through);
+                this.metadataAfter.set(sessionID, this.options.protocol === 3 ? after : undefined);
             }
             const required = metadata.filter((row) => row.seq > after && row.seq <= through);
             // Sequence numbers also cover non-message rows. Only explicit source-row
@@ -1793,8 +1889,11 @@ export class NativeFoldReplay {
                 throw new NativeReplayUnavailable("Host checkpoint replay boundary is unavailable");
             }
             const retired = instructionRetirement(replay);
+            const after = replay
+                ? restoreAfter(this.storage.db, reader, sessionID, replay.floor)
+                : -1;
             const messages = reader
-                .range(sessionID, replay?.floor.after ?? -1, cut.seq - 1)
+                .range(sessionID, after, cut.seq - 1)
                 .filter(conversational)
                 .filter((row) => !retired(row))
                 .flatMap((row) => {

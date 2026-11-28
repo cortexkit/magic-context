@@ -21,10 +21,7 @@ import {
     resolveSessionProjectIdentity,
     UnprovenCachedProjectOwnerError,
 } from "../../features/magic-context/memory/session-identity-decision";
-import {
-    getMemoriesByProject,
-    ModuleMemoryAuthorityError,
-} from "../../features/magic-context/memory/storage-memory";
+import { ModuleMemoryAuthorityError } from "../../features/magic-context/memory/storage-memory";
 import {
     allocateTurnOneSend,
     blocksSentToHistorian,
@@ -69,10 +66,7 @@ import {
 import { updateSessionMeta } from "../../features/magic-context/storage-meta";
 import { insertPrimerCandidates } from "../../features/magic-context/storage-primers";
 import { getLatestHistorianInvocationId } from "../../features/magic-context/storage-subagent-invocations";
-import {
-    readCoordinateRebaseNotice,
-    recoverUnresolvedCompartments,
-} from "../../features/magic-context/store-generation-rebase";
+import { recoverUnresolvedCompartments } from "../../features/magic-context/store-generation-rebase";
 import { insertUserMemoryCandidates } from "../../features/magic-context/user-memory/storage-user-memory";
 import { normalizeSDKResponse } from "../../shared";
 import { describeError } from "../../shared/error-message";
@@ -109,6 +103,10 @@ import {
     validateStoredCompartments,
 } from "./compartment-runner-validation";
 import { producerSourceLocalBudget } from "./derive-budgets";
+import {
+    clearRepeatedHistorianFailureWarning,
+    takeRepeatedHistorianFailureWarning,
+} from "./historian-failure-report";
 import {
     clearHistorianHistoryWait,
     recordHistorianNoProgress,
@@ -152,7 +150,6 @@ import {
     hasRawSessionMessageById,
     prepareRawSessionOrdinals,
     readRawSessionMessageOrdinalById,
-    readRawSessionMessageRange,
     readSessionChunk,
     resolveHistorianChunkStart,
 } from "./read-session-chunk";
@@ -162,14 +159,12 @@ import {
     withReadOnlySessionDb,
 } from "./read-session-db";
 import { estimateTokens } from "./read-session-formatting";
-import {
-    areRustHistorianSyntheticParts,
-    dropRawSessionOrdinalCheckpoints,
-    isStrictGapHealingMessage,
-    RawOrdinalsNotReady,
-} from "./read-session-raw";
+import { dropRawSessionOrdinalCheckpoints, RawOrdinalsNotReady } from "./read-session-raw";
 import { readEffectiveReferenceCompartments } from "./score-projection";
 import { sendStatusNotification } from "./send-session-notification";
+import { nonNarrativeStoredGapRanges } from "./stored-compartment-gaps";
+
+export { nonNarrativeStoredGapRanges } from "./stored-compartment-gaps";
 
 const inconsistentProducerWindows = new Set<string>();
 function logInconsistentProducerWindowOnce(
@@ -189,35 +184,6 @@ function logInconsistentProducerWindowOnce(
 /** Suppress repeated historian failure notifications — at most once per 60 seconds per session */
 const HISTORIAN_ALERT_COOLDOWN_MS = 60 * 1000;
 
-export function nonNarrativeStoredGapRanges(
-    db: HiddenCompartmentRunnerDeps["db"],
-    sessionId: string,
-    compartments: ReadonlyArray<{ startMessage: number; endMessage: number }>,
-): Array<{ start: number; end: number }> {
-    const rebasedToV2 = readCoordinateRebaseNotice(db, sessionId)?.generation === "v2";
-    const safeRanges: Array<{ start: number; end: number }> = [];
-    for (let index = 0; index < compartments.length; index += 1) {
-        const previous = compartments[index - 1];
-        const current = compartments[index];
-        if (!current) continue;
-        const start = previous ? previous.endMessage + 1 : 1;
-        const end = current.startMessage - 1;
-        if (end < start) continue;
-        const messages = readRawSessionMessageRange(sessionId, start, end);
-        const ordinals = new Set(messages.map((message) => message.ordinal));
-        const complete =
-            ordinals.size === end - start + 1 &&
-            messages.every(
-                (message) =>
-                    message.ordinal >= start &&
-                    message.ordinal <= end &&
-                    (areRustHistorianSyntheticParts(message.parts) ||
-                        (index > 0 && rebasedToV2 && isStrictGapHealingMessage(message))),
-            );
-        if (complete) safeRanges.push({ start, end });
-    }
-    return safeRanges;
-}
 const lastHistorianAlertBySession = new Map<string, number>();
 const loggedStoredValidationFailures = new Map<string, Set<string>>();
 
@@ -344,6 +310,7 @@ export function clearHistorianAlertState(sessionId: string): void {
     clearHistorianHistoryWait(sessionId);
     lastHistorianAlertBySession.delete(sessionId);
     loggedStoredValidationFailures.delete(sessionId);
+    clearRepeatedHistorianFailureWarning(sessionId);
 }
 
 export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Promise<void> {
@@ -476,6 +443,38 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         await sendStatusNotification(client, sessionId, message, getNotificationParams?.() ?? {});
     };
 
+    /**
+     * The notice for a failure this run has just counted: the repeated-failure
+     * warning when one is due (it has its own spacing, so the per-failure
+     * cooldown does not hold it back), otherwise `notice`.
+     */
+    const notifyCountedFailure = async (failureCount: number, notice: string): Promise<void> => {
+        let warning: string | null = null;
+        try {
+            warning = takeRepeatedHistorianFailureWarning({
+                db,
+                sessionId,
+                failureCount,
+                chunk:
+                    telemetry.chunkStartOrdinal != null && telemetry.chunkEndOrdinal != null
+                        ? { start: telemetry.chunkStartOrdinal, end: telemetry.chunkEndOrdinal }
+                        : undefined,
+                // This run writes its run record when it ends, after this notice.
+                unrecordedFailures: 1,
+            });
+        } catch (error) {
+            sessionLog(sessionId, "historian repeated-failure warning failed:", error);
+        }
+        if (!warning) {
+            await notifyHistorianIssue(notice);
+            return;
+        }
+        issueNotified = true;
+        lastHistorianAlertBySession.set(sessionId, Date.now());
+        sessionLog(sessionId, `historian repeated-failure warning sent: count=${failureCount}`);
+        await sendStatusNotification(client, sessionId, warning, getNotificationParams?.() ?? {});
+    };
+
     const truncateHistorianInputIfNeeded = (text: string, budget: number): string => {
         if (estimateTokens(text) <= budget) return text;
         let lo = 0;
@@ -601,9 +600,10 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             if (unresolvedInvolved) {
                 // Record the failure time like any other permanent historian
                 // failure, which is also what the backoff above measures from.
-                await notifyHistorianIssue(buildStoredCompartmentsInvalidNotice());
+                await notifyCountedFailure(failCount, buildStoredCompartmentsInvalidNotice());
             } else {
-                await notifyHistorianIssue(
+                await notifyCountedFailure(
+                    failCount,
                     buildHistorianFailureNotice(failCount, existingValidationError),
                 );
             }
@@ -879,10 +879,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 sessionId,
                 priorCompartments,
             ),
-            memories: () =>
-                !memoryEnabled || anchoredFacts || !projectPath
-                    ? []
-                    : getMemoriesByProject(db, projectPath, ["active", "permanent"]),
+            // An anchored-facts run gets no memory block (see `anchoredFacts` above);
+            // otherwise the summarizer sees the memories the main session's memory
+            // budget selects for this project.
+            ...(anchoredFacts || !projectPath
+                ? { memories: [] }
+                : { memoryProject: { db, projectPath } }),
+            memoryInjectionBudgetTokens: deps.memoryInjectionBudgetTokens,
             memoryEnabled,
             anchoredFacts,
             userObservationsRequested,
@@ -904,9 +907,9 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 sessionId,
                 `historian failure: source=prompt-fit reason="${promptFit.reason}"`,
             );
-            incrementHistorianFailure(db, sessionId, promptFit.reason);
+            const failCount = incrementHistorianFailure(db, sessionId, promptFit.reason);
             retainDrainReservationForRetryThrottle = true;
-            await notifyHistorianIssue(buildHistorianWindowTooSmallNotice());
+            await notifyCountedFailure(failCount, buildHistorianWindowTooSmallNotice());
             return;
         }
         const chunkTokens = promptFit.chunkTokens;
@@ -966,6 +969,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             deps.forceKeepLastCompartment === true && !chunk.hasMore;
         telemetry.chunkStartOrdinal = chunk.startIndex;
         telemetry.chunkEndOrdinal = chunk.endIndex;
+        deps.onChunkSelected?.({ start: chunk.startIndex, end: chunk.endIndex });
         if (!chunk.text || chunk.messageCount === 0) {
             if (persistFilteredNoise(db, sessionId, chunk, eligibleEndOrdinal)) {
                 telemetry.status = "noop";
@@ -1067,7 +1071,10 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             // recovery flag unchanged), making the loop bug invisible in
             // diagnostics.
             const failCount = incrementHistorianFailure(db, sessionId, chunkCoverageError);
-            await notifyHistorianIssue(buildHistorianFailureNotice(failCount, chunkCoverageError));
+            await notifyCountedFailure(
+                failCount,
+                buildHistorianFailureNotice(failCount, chunkCoverageError),
+            );
             rollbackDrainReservation();
             return;
         }
@@ -1080,9 +1087,15 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // same transform pass's pending-op drain.
         historianRunStarted = true;
         deps.onHistorianRunStarted?.();
+        if (deps.recoveryTriggerReason) {
+            sessionLog(
+                sessionId,
+                `historian recovery fire: admittedBy=${deps.recoveryTriggerReason} trueRawTokens=${boundarySnapshot.trueRawEligibleTokens} formattedChunkTokens=${chunk.tokenEstimate}`,
+            );
+        }
 
         // v2 bounded reference model (replaces the unbounded existing_state dump):
-        //   - 3 rotating seeds + 3 diverse older + 4 recent session compartments
+        //   - 3 session-stable seeds + 3 diverse older + 4 recent session compartments
         //     (no embedding at historian time). Only seeds and diverse references
         //     show scores, preventing recent-score anchoring in one-compartment runs.
         //   - <project-memory> for fact dedup, rendered id-free because the
@@ -1242,7 +1255,10 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             );
             const failCount = incrementHistorianFailure(db, sessionId, validatedPass.error);
             telemetry.failureReason = validatedPass.failureReason ?? validatedPass.error;
-            await notifyHistorianIssue(buildHistorianFailureNotice(failCount, validatedPass.error));
+            await notifyCountedFailure(
+                failCount,
+                buildHistorianFailureNotice(failCount, validatedPass.error),
+            );
             return;
         }
         retainDrainReservationForRetryThrottle = false;
@@ -1315,7 +1331,8 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                 `no forward progress beyond raw message ${offset - 1}`,
             );
             try {
-                await notifyHistorianIssue(
+                await notifyCountedFailure(
+                    failCount,
                     buildHistorianFailureNotice(
                         failCount,
                         `historian made no forward progress beyond raw message ${offset - 1}`,
@@ -1448,7 +1465,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             );
             sessionLog(sessionId, "historian output discarded: reason=dangling_boundary");
             const failCount = incrementHistorianFailure(db, sessionId, reason);
-            await notifyHistorianIssue(buildHistorianFailureNotice(failCount, reason));
+            await notifyCountedFailure(failCount, buildHistorianFailureNotice(failCount, reason));
             rollbackDrainReservation();
             return;
         }
@@ -1501,7 +1518,18 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             // They are the last `persistedCompartments.length` rows by sequence
             // (appendCompartments inserts at the tail). Used for events anchoring +
             // embedding. Pure DB read — cheap, no message mutation.
-            const durableRows = getCompartments(db, sessionId).slice(-persistedCompartments.length);
+            // Only the rows just appended are read, not the session's whole archive.
+            const durableRows = (
+                db
+                    .prepare(
+                        "SELECT id, start_message AS startMessage, end_message AS endMessage FROM compartments WHERE session_id = ? ORDER BY sequence DESC LIMIT ?",
+                    )
+                    .all(sessionId, persistedCompartments.length) as Array<{
+                    id: number;
+                    startMessage: number;
+                    endMessage: number;
+                }>
+            ).reverse();
             persistedIds = durableRows.map((c) => c.id);
             // The historian emits only this chunk's facts. This transaction also commits
             // turn one's publication, once: the activity ledger counts the new
@@ -1970,7 +1998,10 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         );
         if (!issueNotified) {
             const failCount = incrementHistorianFailure(db, sessionId, desc.brief);
-            await notifyHistorianIssue(buildHistorianFailureNotice(failCount, desc.brief));
+            await notifyCountedFailure(
+                failCount,
+                buildHistorianFailureNotice(failCount, desc.brief),
+            );
         }
     } finally {
         if (retainedChild) {

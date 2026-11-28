@@ -106,6 +106,7 @@ for (const { kind, reopen } of [
 				{ readonly: true, fileMustExist: true },
 			 Database);
 			try {
+				db.exec("PRAGMA busy_timeout = 5000");
 				const count = () =>
 					(
 						db

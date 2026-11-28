@@ -411,6 +411,38 @@ export function piFitMessageBytes(raw: unknown): number {
 	);
 }
 
+/**
+ * piFitMessageBytes with each image part's base64 payload replaced by a fixed
+ * `bytesPerImage`: providers price an image by the image, not by the length of
+ * its encoding. Callers choose the figure that makes an image cost
+ * PI_IMAGE_TOKENS, the per-image cost tokenizePiMessages uses, in their own
+ * reading of bytes: the outgoing estimate reads bytes as an upper bound on
+ * tokens (the default, one byte per token), the replay fit proxy reads four
+ * bytes per token. A message without images measures exactly as
+ * piFitMessageBytes.
+ */
+export function piFitMessageBytesPricingImages(
+	raw: unknown,
+	bytesPerImage = PI_IMAGE_TOKENS,
+): number {
+	const message = raw as MaybeMessage | null;
+	if (
+		!Array.isArray(message?.content) ||
+		!message.content.some(
+			(part) => part && typeof part === "object" && part.type === "image",
+		)
+	)
+		return piFitMessageBytes(raw);
+	let images = 0;
+	const content = message.content.map((part) => {
+		if (!part || typeof part !== "object" || part.type !== "image") return part;
+		images += 1;
+		const { data: _data, ...rest } = part as MaybePart;
+		return rest;
+	});
+	return piFitMessageBytes({ ...message, content }) + images * bytesPerImage;
+}
+
 function tokenCacheFingerprintsEqual(
 	left: readonly (string | null)[],
 	right: readonly (string | null)[],

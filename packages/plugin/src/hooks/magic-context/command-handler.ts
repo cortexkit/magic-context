@@ -213,19 +213,19 @@ const ERROR_REPORTER_IGNORE = "~effect/ErrorReporter/ignore";
  *  An official `command.execute.before` handled/cancel/noReply contract remains
  *  the real fix; this is a duck-typed shim until then. */
 function throwSentinel(command: string): never {
-    const sentinel = new Error(`${SENTINEL_PREFIX}${command.toUpperCase()}_HANDLED__`) as Error &
-        Record<string, unknown>;
-    sentinel[HTTP_SERVER_RESPONSE_TYPE_ID] = HTTP_SERVER_RESPONSE_TYPE_ID;
-    // effect 4 rc declares this key on the global Error interface as readonly, so
-    // any program that also loads those typings (the e2e OpenCode 2 harness does)
-    // rejects a direct write. The sentinel is the producer of the flag, so write it
-    // through the plain record view; the runtime object and key are unchanged.
-    (sentinel as Record<string, unknown>)[ERROR_REPORTER_IGNORE] = true;
-    sentinel.status = 204;
-    sentinel.statusText = undefined;
-    sentinel.headers = {};
-    sentinel.cookies = { [HTTP_COOKIES_TYPE_ID]: HTTP_COOKIES_TYPE_ID, cookies: {} };
-    sentinel.body = { [HTTP_BODY_TYPE_ID]: HTTP_BODY_TYPE_ID, _tag: "Empty" };
+    const fields: Record<string, unknown> = {
+        [HTTP_SERVER_RESPONSE_TYPE_ID]: HTTP_SERVER_RESPONSE_TYPE_ID,
+        [ERROR_REPORTER_IGNORE]: true,
+        status: 204,
+        statusText: undefined,
+        headers: {},
+        cookies: { [HTTP_COOKIES_TYPE_ID]: HTTP_COOKIES_TYPE_ID, cookies: {} },
+        body: { [HTTP_BODY_TYPE_ID]: HTTP_BODY_TYPE_ID, _tag: "Empty" },
+    };
+    const sentinel = Object.assign(
+        new Error(`${SENTINEL_PREFIX}${command.toUpperCase()}_HANDLED__`),
+        fields,
+    );
     throw sentinel;
 }
 
@@ -309,6 +309,9 @@ async function executeDreaming(
             /** Run dream tasks NOW (Dreamer v2 per-task scheduler manual path).
              *  `task` forces one task ignoring its gate; omitted runs all enabled. */
             runManual: (task?: DreamTaskName) => Promise<ManualDreamSummary>;
+            /** Whether the current configuration sets `dreamer.disable`, re-read
+             *  on every call because the key applies without a restart. */
+            isDisabled?: () => boolean;
         };
     },
     sessionId: string,
@@ -318,7 +321,7 @@ async function executeDreaming(
         toastDurationMs: deps.sampleToastDurationMs?.() ?? deps.toastDurationMs ?? 5000,
     };
 
-    if (!deps.dreamer) {
+    if (!deps.dreamer || deps.dreamer.isDisabled?.() === true) {
         await deps.sendNotification(
             sessionId,
             "## /ctx-dream\n\nDreaming is not configured for this project.",
@@ -429,7 +432,10 @@ export function createMagicContextCommandHandler(deps: {
     ) => Promise<string>;
     executeRescore?: (sessionId: string, args: string) => Promise<string>;
     /** Runs /ctx-wrapup over the live raw tail, keeping the newest N raw messages. */
-    executeWrapup?: (sessionId: string, options: { messagesToKeep: number }) => Promise<string>;
+    executeWrapup?: (
+        sessionId: string,
+        options: { messagesToKeep: number; model?: { providerID: string; modelID: string } },
+    ) => Promise<string>;
     /** `/ctx-embed start` — backfill this session's compartment embeddings. */
     executeEmbedHistory?: (
         sessionId: string,
@@ -458,6 +464,8 @@ export function createMagicContextCommandHandler(deps: {
         /** Dreamer v2 manual `/ctx-dream` entry — runs tasks now via the per-task
          *  scheduler (one forced task, or all enabled). Wired in hook.ts. */
         runManual: (task?: DreamTaskName) => Promise<ManualRunResult>;
+        /** Whether the current configuration sets `dreamer.disable`. */
+        isDisabled?: () => boolean;
     };
 }) {
     // Notification delivery MUST NOT bypass the sentinel. Every command path
@@ -733,6 +741,14 @@ export function createMagicContextCommandHandler(deps: {
                     resultInTranscript = parsed.messagesToKeep > 0;
                     result = await deps.executeWrapup(sessionId, {
                         messagesToKeep: parsed.messagesToKeep,
+                        ...(_params.providerId && _params.modelId
+                            ? {
+                                  model: {
+                                      providerID: _params.providerId,
+                                      modelID: _params.modelId,
+                                  },
+                              }
+                            : {}),
                     });
                 }
             }

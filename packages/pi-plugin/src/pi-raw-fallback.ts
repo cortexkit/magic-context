@@ -12,8 +12,10 @@ import {
 import { UNKNOWN_FIT_RATIO } from "@magic-context/core/hooks/magic-context/tokenizer-calibration";
 import { isTransientSqliteError } from "@magic-context/core/shared/sqlite";
 import { isTransientPiStorageError } from "./pi-lkg";
+import { piMessagesWithWireImages } from "./strip-processed-images-pi";
 import {
-	piFitMessageBytes,
+	PI_IMAGE_TOKENS,
+	piFitMessageBytesPricingImages,
 	type TokenizePiMessagesOptions,
 	tokenizePiMessages,
 } from "./tokenize-pi-messages";
@@ -40,9 +42,13 @@ export class PiDegradedPassError extends Error {
 
 	constructor(
 		readonly site: string,
-		options?: { cause?: unknown },
+		/** `message` replaces the generic wording when the cause has its own refusal text. */
+		options?: { cause?: unknown; message?: string },
 	) {
-		super(describeDegradedPassFailure(site, options?.cause), options);
+		super(
+			options?.message ?? describeDegradedPassFailure(site, options?.cause),
+			options,
+		);
 		this.name = "PiDegradedPassError";
 	}
 }
@@ -104,14 +110,42 @@ export interface PiFitEnvelope {
 	envelopeSignature?: string;
 	/** Session's saved fit policy; without one, use the unknown-model rule. */
 	calibration?: DecisionCalibration;
+	/**
+	 * False when the session's model declares no image input, so the host sends
+	 * a short note instead of each image. Missing means images are sent.
+	 */
+	modelAcceptsImages?: boolean;
+}
+
+/** The messages with their images as the request carries them (piMessagesWithWireImages). */
+function piSentMessages(
+	messages: readonly unknown[],
+	observed: PiFitEnvelope | undefined,
+): readonly unknown[] {
+	return piMessagesWithWireImages(messages, {
+		modelAcceptsImages: observed?.modelAcceptsImages !== false,
+	});
+}
+
+/** A measured prefix whose appended messages carry their images as the request does. */
+function piSentMeasuredPrefix(
+	measuredPrefix: PiMeasuredPrefixFit | undefined,
+	observed: PiFitEnvelope | undefined,
+): PiMeasuredPrefixFit | undefined {
+	if (!measuredPrefix || observed?.modelAcceptsImages !== false)
+		return measuredPrefix;
+	return {
+		...measuredPrefix,
+		appendedMessages: piSentMessages(measuredPrefix.appendedMessages, observed),
+	};
 }
 
 /** Require current system/tool counts for an estimate. Missing metadata alone
- * must not reject a request. */
+ * must not reject a request. Images are priced as the request carries them. */
 export function estimatePiOutgoingInputTokens(
-	messages: readonly unknown[],
+	servedMessages: readonly unknown[],
 	observed?: PiFitEnvelope,
-	measuredPrefix?: PiMeasuredPrefixFit,
+	servedMeasuredPrefix?: PiMeasuredPrefixFit,
 	contextLimit?: number,
 	/**
 	 * The pass's per-message token cache. Every cached count is checked against
@@ -135,6 +169,8 @@ export function estimatePiOutgoingInputTokens(
 		!hasTokenizerForFit()
 	)
 		return { tokens: 0, trusted: false };
+	const messages = piSentMessages(servedMessages, observed);
+	const measuredPrefix = piSentMeasuredPrefix(servedMeasuredPrefix, observed);
 	const knownRole = (message: unknown) => {
 		if (!message || typeof message !== "object") return false;
 		return ["user", "assistant", "toolResult", "custom"].includes(
@@ -151,13 +187,30 @@ export function estimatePiOutgoingInputTokens(
 					(p) =>
 						p &&
 						typeof p === "object" &&
-						["text", "thinking", "redacted_thinking", "toolCall"].includes(
-							String(p.type),
-						),
+						[
+							"text",
+							"thinking",
+							"redacted_thinking",
+							"toolCall",
+							"image",
+						].includes(String(p.type)),
 				))
 		);
 	};
 	const complete = messages.every(countable);
+	// An image is priced at a fixed per-image cost (PI_IMAGE_TOKENS), an
+	// estimate that a small image can come in under. It can ask for reclaim but
+	// is no proven minimum, so a request with images never yields refusal-grade
+	// evidence from this count.
+	const hasImages = messages.some((message) => {
+		const content = (message as { content?: unknown } | null)?.content;
+		return (
+			Array.isArray(content) &&
+			content.some(
+				(part) => part && typeof part === "object" && part.type === "image",
+			)
+		);
+	});
 	const measuredForBounds =
 		measuredPrefix &&
 		measuredPrefix.modelKey === observed.modelKey &&
@@ -232,7 +285,7 @@ export function estimatePiOutgoingInputTokens(
 			envelope +
 			Math.max(UNKNOWN_FIT_RATIO, fit.toolsRatio, fit.proseRatio) *
 				priced.reduce<number>(
-					(sum, message) => sum + piFitMessageBytes(message),
+					(sum, message) => sum + piFitMessageBytesPricingImages(message),
 					0,
 				);
 		if (upper <= contextLimit)
@@ -254,7 +307,7 @@ export function estimatePiOutgoingInputTokens(
 					tools:
 						observed.toolDefinitionTokens +
 						messages.reduce<number>(
-							(sum, message) => sum + piFitMessageBytes(message),
+							(sum, message) => sum + piFitMessageBytesPricingImages(message),
 							0,
 						),
 				},
@@ -289,7 +342,7 @@ export function estimatePiOutgoingInputTokens(
 					tools:
 						observed.toolDefinitionTokens +
 						messages.reduce<number>(
-							(sum, message) => sum + piFitMessageBytes(message),
+							(sum, message) => sum + piFitMessageBytesPricingImages(message),
 							0,
 						),
 				},
@@ -321,6 +374,7 @@ export function estimatePiOutgoingInputTokens(
 	);
 	const refusalGrade =
 		Number.isFinite(tokens) &&
+		!hasImages &&
 		messages.every((rawMessage) => {
 			const content = (rawMessage as { content: unknown }).content;
 			if (typeof content === "string") return !tokenCountUsesByteBound(content);
@@ -391,13 +445,15 @@ export interface PiMeasuredPrefixFit {
 
 /** Prefer correlated provider input plus the new tail; otherwise price the full envelope. */
 export function assertPiRawFallbackFits(
-	messages: readonly unknown[],
+	servedMessages: readonly unknown[],
 	contextLimit: number | undefined,
 	log: (message: string) => void,
 	cause: unknown,
 	observed?: PiFitEnvelope,
-	measuredPrefix?: PiMeasuredPrefixFit,
+	servedMeasuredPrefix?: PiMeasuredPrefixFit,
 ): void {
+	const messages = piSentMessages(servedMessages, observed);
+	const measuredPrefix = piSentMeasuredPrefix(servedMeasuredPrefix, observed);
 	if (
 		!contextLimit ||
 		!Number.isFinite(contextLimit) ||
@@ -428,6 +484,9 @@ export function assertPiRawFallbackFits(
 	);
 	// Explicit count-only callers use a conservative proxy for their measured
 	// envelope. The installed handler supplies the actual serialized host metadata.
+	// The proxy reads four bytes per token, so each image counts as
+	// 4 × PI_IMAGE_TOKENS bytes: the same per-image price the outgoing estimate
+	// and the token count below use, not its base64 payload.
 	let bytes = measured
 		? 1
 		: 1 +
@@ -436,7 +495,7 @@ export function assertPiRawFallbackFits(
 	let serializationFailed = false;
 	try {
 		for (const message of pricedMessages) {
-			bytes += piFitMessageBytes(message) + 1;
+			bytes += piFitMessageBytesPricingImages(message, 4 * PI_IMAGE_TOKENS) + 1;
 			if (baseInputTokens + Math.ceil(bytes / 4) > contextLimit) break;
 		}
 	} catch {
@@ -454,6 +513,9 @@ export function assertPiRawFallbackFits(
 			cause,
 		);
 	}
+	// Image parts are countable: tokenizePiMessages prices each at
+	// PI_IMAGE_TOKENS, as the outgoing estimate does, so both checks agree on a
+	// request that carries images.
 	const complete = pricedMessages.every((message) => {
 		if (!message || typeof message !== "object") return false;
 		const m = message as { role?: string; content?: unknown };
@@ -465,9 +527,13 @@ export function assertPiRawFallbackFits(
 						(p: unknown) =>
 							p !== null &&
 							typeof p === "object" &&
-							["text", "thinking", "redacted_thinking", "toolCall"].includes(
-								String((p as { type?: unknown }).type),
-							),
+							[
+								"text",
+								"thinking",
+								"redacted_thinking",
+								"toolCall",
+								"image",
+							].includes(String((p as { type?: unknown }).type)),
 					)))
 		);
 	});
@@ -487,21 +553,21 @@ export function assertPiRawFallbackFits(
 			observed.calibration ?? calibrationForModelKey(observed.modelKey),
 			true,
 		);
-	if (
-		!complete ||
-		!Number.isFinite(tokens) ||
-		tokens <= 0 ||
-		tokens > contextLimit ||
-		serializationFailed ||
-		proxyTokens > contextLimit
-	) {
+	// Name the actual reason for refusing: a message this count cannot price
+	// is not a request over the limit.
+	if (!complete) {
+		log("raw_fallback_refused completeness=partial messages=unpriceable");
+		throw piFallbackRefusal("fallback-messages-incomplete", cause);
+	}
+	if (!Number.isFinite(tokens) || tokens <= 0) {
+		log(`raw_fallback_refused count=unusable tokens=${tokens}`);
+		throw piFallbackRefusal("fallback-over-context-limit", cause);
+	}
+	if (tokens > contextLimit) {
 		log(
-			`raw_fallback_over_context_limit proxy_bytes=${bytes} proxy_tokens=${proxyTokens} limit=${contextLimit} early_abort=true serialization_failed=${serializationFailed}`,
+			`raw_fallback_over_context_limit tokens=${Math.ceil(tokens)} limit=${contextLimit} proxy_bytes=${bytes} proxy_tokens=${proxyTokens}`,
 		);
-		throw piFallbackRefusal(
-			complete ? "fallback-over-context-limit" : "fallback-messages-incomplete",
-			cause,
-		);
+		throw piFallbackRefusal("fallback-over-context-limit", cause);
 	}
 }
 

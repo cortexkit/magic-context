@@ -1,6 +1,7 @@
 import {
     type Dirent,
     existsSync,
+    lstatSync,
     readdirSync,
     readFileSync,
     rmdirSync,
@@ -215,12 +216,86 @@ export const LATEST_SUPPORTED_VERSION = 105;
  */
 export const BOOT_SQLITE_BUSY_TIMEOUT_MS = 5_000;
 
-function ensureSecureStorageDir(dir: string): void {
-    ensureStorageDirectorySync(dir);
+function isLinkedStorageRoot(dir: string): boolean {
+    if (process.platform === "win32") return false;
+    try {
+        return lstatSync(dir).isSymbolicLink();
+    } catch {
+        return false;
+    }
 }
 
-function tightenStorageTree(dir: string): void {
-    const { failures } = tightenStorageTreeSync(dir);
+function ensureSecureStorageDir(dir: string, dbPath: string): void {
+    try {
+        ensureStorageDirectorySync(dir);
+    } catch (error) {
+        // A broken root link can fail during mkdir, before the startup check.
+        // Report the permission failure without replacing the original open error.
+        if (shouldEnforcePrivateStoragePermissions() && isLinkedStorageRoot(dir)) {
+            tightenStorageTree(dbPath, true);
+        }
+        throw error;
+    }
+}
+
+function describeLinkedStorageSkip(
+    reason: "filesystem-root" | "home-folder" | "mount-point" | number,
+): string {
+    switch (reason) {
+        case "filesystem-root":
+            return "it is a filesystem root";
+        case "home-folder":
+            return "it is your home folder";
+        case "mount-point":
+            return "it is a mount point";
+        default: {
+            const entries = reason === 1 ? "entry" : "entries";
+            return `it holds ${reason} ${entries} that Magic Context did not create`;
+        }
+    }
+}
+
+// An issue report keeps a log line's text only where it matches a fixed
+// template (packages/cli/src/lib/issue-log-templates.generated.ts) and omits
+// free text. Return one of a few fixed strings so the reason survives there.
+function describeLinkedStorageFailure(failure: string, nonDirectoryPath?: string): string {
+    if (nonDirectoryPath !== undefined) return `${nonDirectoryPath} is not a directory`;
+    switch (failure) {
+        case "ENOENT":
+            return "ENOENT";
+        case "ELOOP":
+            return "ELOOP";
+        case "EACCES":
+            return "EACCES";
+        case "EPERM":
+            return "EPERM";
+        case "ENOTDIR":
+            return "ENOTDIR";
+        default:
+            return "could not resolve or inspect the linked target";
+    }
+}
+
+function tightenStorageTree(dbPath: string, reportResolvedLink = false): void {
+    const { failures, rootLink } = tightenStorageTreeSync(dirname(dbPath), dbPath);
+    if (rootLink && "failure" in rootLink) {
+        log(
+            `[magic-context] storage permission tightening failures=${failures}: storage root link ${rootLink.path}: ${describeLinkedStorageFailure(rootLink.failure, rootLink.nonDirectoryTarget)}`,
+        );
+        return;
+    }
+    if (rootLink?.skipped !== undefined) {
+        if (reportResolvedLink) {
+            const { path: linkPath, target: targetPath } = rootLink;
+            log(
+                `[magic-context] linked storage folder ${linkPath} -> ${targetPath} was not made private because ${describeLinkedStorageSkip(rootLink.skipped)}. Move the store to a folder of its own so Magic Context can protect it.`,
+            );
+        }
+        return;
+    }
+    if (rootLink && reportResolvedLink) {
+        log(`[magic-context] resolved storage root link ${rootLink.path} -> ${rootLink.target}`);
+    }
     log(`[magic-context] storage permission tightening failures=${failures}`);
 }
 
@@ -317,7 +392,7 @@ function migrateLegacyStorageIfNeeded(targetDbPath: string, targetDbDir: string)
     log(
         `[magic-context] migrating legacy plugin storage: ${legacyDir} -> ${targetDbDir} (legacy left in place as backup)`,
     );
-    ensureSecureStorageDir(targetDbDir);
+    ensureSecureStorageDir(targetDbDir, targetDbPath);
 
     // Fold the legacy WAL into the main DB FIRST so the copied target is one
     // crash-consistent file. Copying .db/-wal/-shm as three separate files is
@@ -1164,10 +1239,10 @@ function finishDatabaseOpen(
     setToolDefinitionDatabase(db);
     loadToolDefinitionMeasurements(db);
     // When enabled, tighten the DB + WAL/SHM sidecars now that WAL mode has
-    // created them. Externally managed trusted-group storage skips this entirely.
+    // created them. storage.enforce_private_permissions=false skips mode changes.
     // SQLite creates WAL sidecars itself; the startup tree pass also covers files
-    // materialized during this open. The helper logs failure counts only.
-    tightenStorageTree(dirname(dbPath));
+    // materialized during this open. The pre-open check logs a resolved root link.
+    tightenStorageTree(dbPath);
     databases.set(dbPath, db);
     pathByDatabase.set(db, dbPath);
     persistenceByDatabase.set(db, true);
@@ -2831,8 +2906,8 @@ export function openDatabase(dbPathOrOptions?: string | OpenDatabaseOptions): Da
         if (!explicitDbPath) {
             migrateLegacyStorageIfNeeded(dbPath, dbDir);
         }
-        ensureSecureStorageDir(dbDir);
-        tightenStorageTree(dbDir);
+        ensureSecureStorageDir(dbDir, dbPath);
+        tightenStorageTree(dbPath, true);
         if (!existsSync(dbPath) && shouldEnforcePrivateStoragePermissions()) {
             try {
                 writeStorageFileSync(dbPath, new Uint8Array(), { flag: "wx" });
@@ -2887,8 +2962,8 @@ export function openDatabase(dbPathOrOptions?: string | OpenDatabaseOptions): Da
 /** An independently owned bridge handle must not close a host's cached connection or migrate implicitly. */
 export function openBridgeDatabase(dbPath: string, allowMigration = false): Database {
     const dbDir = dirname(dbPath);
-    ensureSecureStorageDir(dbDir);
-    tightenStorageTree(dbDir);
+    ensureSecureStorageDir(dbDir, dbPath);
+    tightenStorageTree(dbPath);
     if (!existsSync(dbPath) && shouldEnforcePrivateStoragePermissions()) {
         try {
             writeStorageFileSync(dbPath, new Uint8Array(), { flag: "wx" });
@@ -2913,7 +2988,7 @@ export function openBridgeDatabase(dbPath: string, allowMigration = false): Data
             throw new StoreVersionMismatchError(finalVersion, LATEST_SUPPORTED_VERSION);
         }
         ensureContextStoreUuid(db);
-        tightenStorageTree(dbDir);
+        tightenStorageTree(dbPath);
         pathByDatabase.set(db, dbPath);
         persistenceByDatabase.set(db, true);
         return db;
@@ -2992,8 +3067,8 @@ export async function openDatabaseAsync(
         let migrateStartedAt: number | null = null;
         try {
             if (!explicitDbPath) migrateLegacyStorageIfNeeded(dbPath, dbDir);
-            ensureSecureStorageDir(dbDir);
-            tightenStorageTree(dbDir);
+            ensureSecureStorageDir(dbDir, dbPath);
+            tightenStorageTree(dbPath, true);
             if (!existsSync(dbPath) && shouldEnforcePrivateStoragePermissions()) {
                 try {
                     writeStorageFileSync(dbPath, new Uint8Array(), { flag: "wx" });

@@ -636,7 +636,9 @@ mod tests {
     /// and the summarizer gets the same prompt bytes. The hashes were taken
     /// from the version that handed every summary's body to the run, with
     /// these summaries, memories and windows: one that keeps every
-    /// reference, one that trims some, and one that trims them all.
+    /// reference, one that trims some, and one that trims them all. The first
+    /// two were taken again when the prompt moved the memory block to its
+    /// front; the third prompt did not change.
     #[test]
     fn references_chosen_from_the_index_send_the_same_prompt_as_before() {
         let summaries: Vec<_> = (0..60).map(varied).collect();
@@ -660,8 +662,8 @@ mod tests {
         assert_eq!(
             hashes,
             [
-                "33cf478b05c956bd3c4d520967c04d3753c7282f5cde3e0e9524d2c856285537",
-                "e85781760a1f87473a0d50ea025bc60aacf296f46e2f823d59da4eda9459ff71",
+                "8c61712c28ca41b979e4ce0a2abc02e3be4018bdfbd64457f0c9dcf421c6391b",
+                "b47aa1739326f59b6b9200204a0d7faeec08bf30dd73998a94ef50b11f235aa2",
                 "1ae116163ec6ae1384ca1fa66654bca59d0a3918cdcaec2dfeb61f29aa3e72d5",
             ]
         );

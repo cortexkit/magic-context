@@ -1,6 +1,7 @@
 import type { ProtectedTokensTierOverrides } from "../../config/project-security";
 import { getLastCompartmentEndMessage } from "../../features/magic-context/compartment-storage";
 import { clearHostTokenBreakdownMemo } from "../../features/magic-context/host-token-breakdown-state";
+import { observeSessionProjectBinding } from "../../features/magic-context/memory/project-binding-notice";
 import { takeDubiousOwnershipProjectIdentityWarning } from "../../features/magic-context/memory/project-identity";
 import {
     awaitSessionIdentityDecision,
@@ -23,7 +24,6 @@ import { sessionDecisionCalibration } from "../../features/magic-context/session
 import {
     getServedSessionProjectIdentity,
     reconcileServedSessionProjectIdentity,
-    recordSessionProjectIdentity,
 } from "../../features/magic-context/session-project-storage";
 import {
     type ContextDatabase,
@@ -49,7 +49,6 @@ import {
     getChannel1NudgeState,
     getChannel2NudgeState,
     getEmergencyInputSample,
-    getHistorianFailureState,
     getLastNudgeUndropped,
     getMergedReasoningStrippedIds,
     getOverflowState,
@@ -66,6 +65,7 @@ import type { CoordinateGeneration } from "../../features/magic-context/store-ge
 import { rebaseSessionCoordinatesAsync } from "../../features/magic-context/store-generation-rebase";
 import type { Tagger } from "../../features/magic-context/tagger";
 import { observeTemporalDecisions } from "../../features/magic-context/temporal-decisions";
+import { getExactSessionToolDefinitionTokens } from "../../features/magic-context/tool-definition-tokens";
 import {
     clearOpenCodePendingTransformDecision,
     normalizeMaterializeReason,
@@ -128,9 +128,11 @@ import {
     describeFinalWireTail,
     estimateFinalWireInputTokens,
     estimateMessageTokens,
+    type FinalWireTokenEstimate,
 } from "./final-wire-token-estimate";
 import type { ForeignTextParts } from "./foreign-text-parts";
 import { isHistorianDrainBudgetSpent } from "./historian-drain-gate";
+import { readHistorianFailureStreak } from "./historian-failure-report";
 import {
     forgetHistoryBoundaryRecovery,
     historyBoundaryRecoveryStateKey,
@@ -208,7 +210,7 @@ import {
     pendingDropEligibilityKey,
 } from "./pending-drop-eligibility";
 import {
-    hasPendingMaterializationOrigin,
+    hasExplicitRefreshRequest,
     requestPendingMaterialization,
 } from "./pending-materialization";
 import {
@@ -299,7 +301,11 @@ import {
 } from "./transform-postprocess-phase";
 import { logTransformTiming, withTransformTimingSummary } from "./transform-stage-logger";
 import { ParkedBustTriggers } from "./trigger-parking";
-import { isClearlyOverWindow, UnmanagedOverWindowError } from "./unmanaged-over-window";
+import {
+    appendedTailMayExceedWindow,
+    isClearlyOverWindow,
+    UnmanagedOverWindowError,
+} from "./unmanaged-over-window";
 import {
     type HistoryBoundaryRefusalRemedy,
     historyBoundaryRefusalCause,
@@ -564,6 +570,7 @@ export interface TransformDeps {
     hostProtectedTailBoundary?: typeof resolveOpenCodeProtectedTailBoundary;
     hostModelFallback?: typeof findLastAssistantModelFromOpenCodeDb;
     hostRefusalNotice?: HostRefusalNotice;
+    hostProjectBindingNotice?: (sessionId: string, text: string) => void;
     hostRefuse?: typeof abortSessionFailClosed;
     tagger: Tagger;
     /**
@@ -878,6 +885,39 @@ export function resolveTransformHostSeams(
     };
 }
 
+function fitRequestCounts(
+    served: FinalWireTokenEstimate,
+    systemPromptTokens: number,
+    exactToolDefinitionTokens: number | undefined,
+) {
+    const routeToolDefinitionTokens =
+        (served.rawComponents?.tools ?? served.messageTokens.toolCall) -
+        served.messageTokens.toolCall;
+    const rawTokens = served.rawTokens ?? served.tokens;
+    // Count the current OpenCode 2 tool definitions instead of a scaled copy of
+    // the session's last tool count or a persisted route measurement. Keep the
+    // system prompt and messages in the count even if the host cut older history.
+    const localTokens =
+        exactToolDefinitionTokens !== undefined
+            ? rawTokens - routeToolDefinitionTokens + exactToolDefinitionTokens
+            : served.toolDefinitionsMeasured
+              ? rawTokens
+              : Math.max(0, systemPromptTokens) +
+                served.messageTokens.conversation +
+                served.messageTokens.toolCall;
+    const toolDefinitionTokens =
+        exactToolDefinitionTokens ??
+        (served.toolDefinitionsMeasured ? routeToolDefinitionTokens : 0);
+    // A calibrated total includes the route's tool count. A provider prefix
+    // was measured by the provider and does not use that count.
+    const provenTokens =
+        served.refusalGrade &&
+        (exactToolDefinitionTokens === undefined || served.refusalBasis === "provider-prefix")
+            ? served.refusalTokens
+            : undefined;
+    return { localTokens, toolDefinitionTokens, provenTokens };
+}
+
 // A control entry for the thinking-omission ledger, not a message id. After a
 // signed-fit refusal, check later requests against the model window even if thinking was omitted.
 const SIGNED_FIT_REFUSED_MARKER = "signed_fit:refused:v1";
@@ -909,6 +949,10 @@ function deferredTokenAttribution(
             route,
             blocks,
         ).buckets;
+}
+
+export function rendersCompartmentHistory(isSubagent: boolean, compactionOff: boolean): boolean {
+    return !isSubagent && !compactionOff;
 }
 
 export function createTransform(deps: TransformDeps) {
@@ -969,6 +1013,7 @@ export function createTransform(deps: TransformDeps) {
     const transform = async (
         _input: Record<string, never>,
         output: { messages: unknown[] },
+        warmFitRetry?: { tokens: number; limit: number },
     ): Promise<void> => {
         const startTime = performance.now();
         const historianRun = deps.resolveHistorianRun?.();
@@ -1583,16 +1628,41 @@ export function createTransform(deps: TransformDeps) {
                     currentOutgoingModel.modelID,
                 );
                 const lastUsageModelKey = persistedUsageBeforeResets?.lastObservedModelKey ?? null;
-                if (
+                const modelChangedSinceUsage =
                     lastUsageModelKey != null &&
                     outgoingModelKey != null &&
                     piModelRefToCanonical(lastUsageModelKey) !==
-                        piModelRefToCanonical(outgoingModelKey)
-                ) {
-                    const outgoingOverflow = getOverflowState(db, sessionId, outgoingModelKey);
+                        piModelRefToCanonical(outgoingModelKey);
+                // A detected limit belongs to the model whose provider reported
+                // it. The usage-based trigger above can miss leaving that model:
+                // the last usage is only updated by an accepted reply, so a model
+                // whose only request was refused never becomes the last usage
+                // model, and a reset leaves no usage to compare with at all.
+                // Checking the stored limit's own model key against the outgoing
+                // model on every pass clears it whenever the session is not on
+                // that model, as Pi does on every model switch. A limit with no
+                // model key is left alone: nothing says which model it belongs to.
+                const storedOverflow = getOverflowState(db, sessionId);
+                const detectedLimitForOtherModel =
+                    outgoingModelKey != null &&
+                    storedOverflow.detectedContextLimit > 0 &&
+                    storedOverflow.detectedContextLimitModelKey !== null &&
+                    storedOverflow.detectedContextLimitModelKey !==
+                        piModelRefToCanonical(outgoingModelKey);
+                if (detectedLimitForOtherModel && !modelChangedSinceUsage) {
+                    sessionLog(
+                        sessionId,
+                        `transform: clearing detected limit ${storedOverflow.detectedContextLimit} and overflow recovery recorded for ${storedOverflow.detectedContextLimitModelKey}; outgoing model is ${outgoingModelKey}`,
+                    );
+                    clearDetectedContextLimit(db, sessionId);
+                    clearEmergencyRecovery(db, sessionId);
+                    forgetHistoryBoundaryRecovery(sessionId);
+                }
+                if (modelChangedSinceUsage) {
                     const preserveOutgoingOverflow =
-                        outgoingOverflow.detectedContextLimit > 0 &&
-                        outgoingOverflow.detectedContextLimitModelKey !== null;
+                        storedOverflow.detectedContextLimit > 0 &&
+                        storedOverflow.detectedContextLimitModelKey !== null &&
+                        !detectedLimitForOtherModel;
                     dropSlot(sessionId, "model-change", deps.compactionOff !== true);
                     sessionLog(
                         sessionId,
@@ -1616,7 +1686,7 @@ export function createTransform(deps: TransformDeps) {
                     if (preserveOutgoingOverflow) {
                         sessionLog(
                             sessionId,
-                            `transform: preserving detected limit ${outgoingOverflow.detectedContextLimit} and overflow recovery for outgoing model ${outgoingModelKey}`,
+                            `transform: preserving detected limit ${storedOverflow.detectedContextLimit} and overflow recovery for outgoing model ${outgoingModelKey}`,
                         );
                     } else {
                         clearDetectedContextLimit(db, sessionId);
@@ -1988,9 +2058,10 @@ export function createTransform(deps: TransformDeps) {
         // Sessions with compartments or drops are not checked here: their
         // incoming array still holds the history and tool output the pass is
         // about to replace, so its size says nothing about the request.
-        let unmanagedOverWindowPass: { tokens: number; limit: number } | null = null;
+        let unmanagedOverWindowPass = warmFitRetry ?? null;
         const unmanagedOverWindowCarried = unmanagedOverWindowSessions.has(sessionId);
         if (
+            !warmFitRetry &&
             fullFeatureMode &&
             !compactionOff &&
             typeof resolvedContextLimit === "number" &&
@@ -2047,6 +2118,13 @@ export function createTransform(deps: TransformDeps) {
                     `transform: over-window first-pass check could not estimate the incoming history: ${getErrorMessage(error)}`,
                 );
             }
+        }
+        if (warmFitRetry) {
+            contextUsageEarly = {
+                inputTokens: warmFitRetry.tokens,
+                percentage: (warmFitRetry.tokens / warmFitRetry.limit) * 100,
+            };
+            usagePercentageSynthetic = true;
         }
         const emergencyUsagePercentageEarly = usagePercentageSynthetic
             ? Math.max(95, contextUsageEarly.percentage)
@@ -2338,6 +2416,21 @@ export function createTransform(deps: TransformDeps) {
                   deps.getModelKey?.(sessionId),
                   resolvedContextLimit,
               );
+        const hardFitLimit = windowGeometry?.usableHard ?? resolvedContextLimit;
+        // A new user paste may outrun the previous provider reading. The byte
+        // sample only selects passes to size after replay; it does not change
+        // the scheduler's pressure reading.
+        // Tool-loop steps and execute passes keep their existing fit paths.
+        const warmAppendFit =
+            schedulerDecision === "defer" &&
+            !compactionOff &&
+            !isFirstTransformPassForSession &&
+            !unmanagedOverWindowPass &&
+            hardFitLimit !== undefined &&
+            hardFitLimit > contextUsageEarly.inputTokens &&
+            appendedTailMayExceedWindow(messages, contextUsageEarly.inputTokens, hardFitLimit)
+                ? { limit: hardFitLimit, input: structuredClone(entryOrderForThinkingFit) }
+                : undefined;
         // True only when the saved reading turned a deferred pass into an
         // execute pass.
         const executeFromSavedReading =
@@ -2499,6 +2592,11 @@ export function createTransform(deps: TransformDeps) {
                     historianChunkTokens:
                         historianRun?.chunkTokens ?? deps.getHistorianChunkTokens?.() ?? 20_000,
                     boundarySnapshot: boundarySnapshot ?? undefined,
+                    recoveryTriggerReason: emergencyRecoveryArmed
+                        ? "overflow_recovery"
+                        : urgent
+                          ? "emergency_95"
+                          : "startup_recovery",
                     currentContextLimit: boundaryContextLimit,
                     historyBudgetTokens,
                     historianTimeoutMs: historianRun?.timeoutMs ?? deps.historianTimeoutMs,
@@ -2520,6 +2618,8 @@ export function createTransform(deps: TransformDeps) {
                     // Issue #44: gate historian-driven memory promotion so users
                     // who disable the feature actually see no memories created.
                     memoryEnabled: deps.memoryConfig?.enabled === true,
+                    memoryInjectionBudgetTokens: deps.memoryConfig?.injectionBudgetTokens,
+                    memoryProjectPath: passProjectIdentity ?? null,
                     autoPromote: historianRun?.autoPromote ?? deps.memoryConfig?.autoPromote,
                     ensureProjectRegistered: deps.ensureProjectRegistered,
                     // Historian publication invalidates the injection cache AND
@@ -2634,7 +2734,26 @@ export function createTransform(deps: TransformDeps) {
             servedProjectIdentity === undefined &&
             recordedSessionProjectIdentity.get(sessionId) !== sessionIdentityForBinding
         ) {
-            recordSessionProjectIdentity(db, sessionId, sessionIdentityForBinding);
+            observeSessionProjectBinding(
+                db,
+                sessionId,
+                sessionIdentityForBinding,
+                sessionDirectory,
+                (notice) => {
+                    if (deps.hostProjectBindingNotice)
+                        deps.hostProjectBindingNotice(sessionId, notice);
+                    else {
+                        void withoutSqliteTransformPass(() =>
+                            sendStatusNotification(
+                                deps.client,
+                                sessionId,
+                                `## Project memory warning\n\n${notice}`,
+                                notificationParams,
+                            ),
+                        );
+                    }
+                },
+            );
             recordedSessionProjectIdentity.set(sessionId, sessionIdentityForBinding);
         }
         // Queue the fold immediately, but leave ownership on the frozen block
@@ -2779,12 +2898,9 @@ export function createTransform(deps: TransformDeps) {
                             contextUsageEarly.percentage >= forceMaterializationPercentage &&
                             (contextUsageEarly.percentage >= 95 ||
                                 getEmergencyInputSample(db, sessionId) === 0),
-                        // Postprocess counts a pending materialization as the flush
-                        // ride only when a user flush requested it.
-                        explicitFlush: hasPendingMaterializationOrigin(
+                        explicitFlush: hasExplicitRefreshRequest(
                             deps.pendingMaterializationSessions,
                             sessionId,
-                            "user_flush",
                         ),
                         publishedHistory: isCacheBusting,
                         // The same gate postprocess applies. First render is not
@@ -2826,7 +2942,7 @@ export function createTransform(deps: TransformDeps) {
         // render, no raw-tail trim, no boundary splice, no marker write.
         // Memory/docs surfaces materialize independently through the
         // zero-compartment m[0]/m[1] path in postprocess.
-        if (fullFeatureMode && !compactionOff) {
+        if (rendersCompartmentHistory(reducedMode, compactionOff)) {
             const tInj = performance.now();
             pendingCompartmentInjection = prepareCompartmentInjection(
                 db,
@@ -2837,6 +2953,13 @@ export function createTransform(deps: TransformDeps) {
                 projectIdentity,
                 deps.memoryConfig?.injectionBudgetTokens,
                 deps.experimentalTemporalAwareness,
+                sessionMeta.cachedM0TrimBoundaryId === undefined
+                    ? undefined
+                    : {
+                          hasCachedM0: sessionMeta.cachedM0Bytes !== null,
+                          boundary: sessionMeta.cachedM0TrimBoundaryId,
+                          partial: sessionMeta.cachedM0TrimBoundaryPartial ?? true,
+                      },
             );
             if (messagesBeforeInitialPrepare) {
                 const skippedVisibleMessages =
@@ -3627,10 +3750,9 @@ export function createTransform(deps: TransformDeps) {
                         !(sessionMeta.cachedM0Bytes != null && sessionMeta.cachedM1Bytes != null) &&
                         !hasCompleteCachedM0M1(db, sessionId),
                     folds: protectionFoldWillBust,
-                    explicitFlush: hasPendingMaterializationOrigin(
+                    explicitFlush: hasExplicitRefreshRequest(
                         deps.pendingMaterializationSessions,
                         sessionId,
-                        "user_flush",
                     ),
                     materializationRequested:
                         deps.pendingMaterializationSessions.has(sessionId) ||
@@ -4394,6 +4516,40 @@ export function createTransform(deps: TransformDeps) {
                     );
                 }
             }
+            if (warmAppendFit) {
+                const served = estimateFinalWireInputTokens({
+                    messages,
+                    systemPromptTokens: sessionMeta.systemPromptTokens,
+                    providerID: modelForBudget?.providerID,
+                    modelID: modelForBudget?.modelID,
+                    agentName: notificationParams.agent,
+                    sessionId,
+                });
+                const { localTokens, provenTokens } = fitRequestCounts(
+                    served,
+                    sessionMeta.systemPromptTokens,
+                    getExactSessionToolDefinitionTokens(
+                        modelForBudget?.providerID,
+                        modelForBudget?.modelID,
+                        sessionId,
+                    ),
+                );
+                if (
+                    provenTokens !== undefined
+                        ? provenTokens > warmAppendFit.limit
+                        : isClearlyOverWindow(localTokens, warmAppendFit.limit)
+                ) {
+                    // The replayed request does not fit. Re-enter the fit path
+                    // with the original host input so normal reclaim runs before
+                    // its final admission check.
+                    messages.splice(0, messages.length, ...warmAppendFit.input);
+                    await transform({}, output, {
+                        tokens: provenTokens ?? localTokens,
+                        limit: warmAppendFit.limit,
+                    });
+                    return;
+                }
+            }
             // The pass began clearly over the window with nothing to replace the
             // history (see the check before the scheduler decision). Whatever
             // this pass reclaimed, a request still over the window does not go
@@ -4407,35 +4563,39 @@ export function createTransform(deps: TransformDeps) {
                     agentName: notificationParams.agent,
                     sessionId,
                 });
-                // Count the request the way it will really go out: system
-                // prompt, history and this route's measured tool definitions,
-                // unscaled. When the route's tool definitions are not measured
-                // yet, the estimate's figure is an upper envelope (the tool set
-                // this session last sent, scaled up), which would refuse
-                // a request that fits and keep the session flagged; leave it
-                // out then, as the entry check does. The system prompt and
-                // history stay in, so a carried session whose host-cut history
-                // shrank while the request is still over the window is still
-                // refused.
-                const servedTokens = served.toolDefinitionsMeasured
-                    ? (served.rawTokens ?? served.tokens)
-                    : Math.max(0, sessionMeta.systemPromptTokens) +
-                      served.messageTokens.conversation +
-                      served.messageTokens.toolCall;
+                const {
+                    localTokens,
+                    toolDefinitionTokens: localToolDefinitionTokens,
+                    provenTokens: fitProvenTokens,
+                } = fitRequestCounts(
+                    served,
+                    sessionMeta.systemPromptTokens,
+                    getExactSessionToolDefinitionTokens(
+                        modelForBudget?.providerID,
+                        modelForBudget?.modelID,
+                        sessionId,
+                    ),
+                );
+                const provenTokens = warmFitRetry ? fitProvenTokens : undefined;
+                const servedTokens = provenTokens ?? localTokens;
+                const toolDefinitionTokens =
+                    provenTokens === undefined
+                        ? localToolDefinitionTokens
+                        : (served.toolDefinitionTokens ?? 0);
                 if (
                     !Number.isFinite(servedTokens) ||
                     servedTokens > unmanagedOverWindowPass.limit
                 ) {
                     sessionLog(
                         sessionId,
-                        `over-window first pass not sent: the request is still about ${servedTokens} tokens after this pass, over the ${unmanagedOverWindowPass.limit}-token window (history started at ${unmanagedOverWindowPass.tokens}) (MC-H06)`,
+                        `over-window first pass not sent: the request is still about ${servedTokens} tokens after this pass (tool definitions: ${toolDefinitionTokens}), over the ${unmanagedOverWindowPass.limit}-token window (history started at ${unmanagedOverWindowPass.tokens}) (MC-H06)`,
                     );
                     throw new UnmanagedOverWindowError(servedTokens, unmanagedOverWindowPass.limit);
                 }
                 unmanagedOverWindowSessions.delete(sessionId);
                 sessionLog(
                     sessionId,
-                    `over-window first pass reduced: the request is about ${servedTokens} tokens (history started at ${unmanagedOverWindowPass.tokens}), under the ${unmanagedOverWindowPass.limit}-token window`,
+                    `over-window first pass reduced: the request is about ${servedTokens} tokens (tool definitions: ${toolDefinitionTokens}; history started at ${unmanagedOverWindowPass.tokens}), under the ${unmanagedOverWindowPass.limit}-token window`,
                 );
             }
             const timedOutHistorianFailure = compartmentPhase.historianJoinTimedOut
@@ -4444,13 +4604,15 @@ export function createTransform(deps: TransformDeps) {
                       budgetMs: compartmentPhase.historianJoinBudgetMs,
                       finalWireEstimate,
                       contextLimitTokens: boundaryContextLimit,
-                      lastHistorianError: getHistorianFailureState(db, sessionId).lastError,
+                      joinedRun: compartmentPhase.historianJoinedRun,
+                      failures: readHistorianFailureStreak(db, sessionId),
+                      usagePercentage: contextUsage.percentage,
                   })
                 : null;
             if (timedOutHistorianFailure) {
                 sessionLog(
                     sessionId,
-                    `transform: ${timedOutHistorianFailure}; finalEstimate=${finalWireEstimate?.tokens ?? "unavailable"} estimateTrusted=${finalWireEstimate?.trusted ?? false} contextLimit=${boundaryContextLimit} emergencyReclaimed=${postTransformResult.emergencyReclaimedTokens}`,
+                    `transform: historian join refusal: ${timedOutHistorianFailure}; finalEstimate=${finalWireEstimate?.tokens ?? "unavailable"} estimateTrusted=${finalWireEstimate?.trusted ?? false} contextLimit=${boundaryContextLimit} emergencyReclaimed=${postTransformResult.emergencyReclaimedTokens}`,
                 );
                 keepRecoveryArmed();
                 throw new EmergencyFailClosedError(timedOutHistorianFailure);
@@ -4568,6 +4730,7 @@ export function createTransform(deps: TransformDeps) {
                 } catch (error) {
                     throw new EmergencyFailClosedError("Emergency recovery notification failed", {
                         cause: error,
+                        noticeHandled: true,
                     });
                 }
                 try {
@@ -4582,6 +4745,7 @@ export function createTransform(deps: TransformDeps) {
                     );
                     throw new EmergencyFailClosedError("Emergency recovery abort failed", {
                         cause: error,
+                        noticeHandled: true,
                     });
                 }
                 // The abort prevents a fresh provider usage sample. Release the
@@ -4591,6 +4755,7 @@ export function createTransform(deps: TransformDeps) {
                 } catch (error) {
                     throw new EmergencyFailClosedError("Emergency recovery cleanup failed", {
                         cause: error,
+                        noticeHandled: true,
                     });
                 }
                 sessionLog(

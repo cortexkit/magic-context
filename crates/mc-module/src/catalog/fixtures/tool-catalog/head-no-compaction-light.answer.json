@@ -1,6 +1,6 @@
 {
-  "generation": "ecf63dc8845a4481dd2bd08dc9bc25e7220ce80474fdeb357379ff6697dfb999",
-  "catalog_digest": "ecf63dc8845a4481dd2bd08dc9bc25e7220ce80474fdeb357379ff6697dfb999",
+  "generation": "2be86b7e95e919990ee02ba686242c248dccb890f23075206f7bfacd738d1312",
+  "catalog_digest": "2be86b7e95e919990ee02ba686242c248dccb890f23075206f7bfacd738d1312",
   "composition_digest": "4f419cf9a5a1a35380ef9ce2dbf1452e9e1f8f137218053ac076174a389df77e",
   "tools": [
     {
@@ -85,7 +85,7 @@
       "capabilities": [
         "magic-context:memory.write/v1"
       ],
-      "description": "Durable facts about this project, shared with every agent on it and kept for the months this work lasts; active ones are already in <project-memory> as `#id: fact`. Write one standalone fact when it must not have to be found again — a rule, an architecture fact, a constraint, a config value, a naming convention — especially what cost you turns. A pending intention with evidence is ctx_note, not memory. write (content + category); update one id (content; category optional); archive one or more ids (reason optional); merge two or more ids (content); get 1–20 ids in any status.",
+      "description": "Durable facts about this project, shared with every agent and kept for the months this work lasts; active ones are already in <project-memory> as `#id: fact`. Write one standalone fact you must not have to find again — a rule, an architecture fact, a constraint, a config value, a naming convention — especially what cost you turns. A pending intention with evidence is ctx_note, not memory. write (content + category); update one id (content + category); archive one or more ids (reason optional); merge 2+ distinct same-category ids (content); get 1–20 ids in any status.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -102,7 +102,7 @@
           },
           "content": {
             "type": "string",
-            "description": "One standalone fact (write, update, merge). Archive and get: empty string."
+            "description": "Send on every call: the fact (write, update, merge); empty string for archive/get."
           },
           "category": {
             "type": "string",
@@ -113,7 +113,7 @@
               "CONFIG_VALUES",
               "NAMING"
             ],
-            "description": "Kind of fact (write; on update/merge pass the current category to keep it). Archive and get ignore it."
+            "description": "Send on every call: kind for write; current category for update/merge; any category for archive/get (ignored)."
           },
           "ids": {
             "type": "array",
@@ -199,7 +199,7 @@
   "system_text": {
     "text": "## Magic Context\n\n`ctx_search` searches this project's archive — what earlier sessions said and decided, commits and notes; ask it before asking the user anything that may already be recorded, phrased as a question with the exact names in it. `ctx_memory` pins facts that stay true for the months this work lasts, for you and every agent on the project: what must not have to be found again, especially what cost you turns. They are not shown to you automatically; recall them with `ctx_search`. `ctx_note` is the tray for work you intend to return to, with its findings attached; findings without an intention are not a note; \"take a note\" from the user always goes there.",
     "item_digest": "7ab356879bd31a5af7b0899ff5c41c2d85ea663f35ec05f032a94db23e934726",
-    "preflight_digest": "882dd8d33a819ee84aeed04e0d6a9e3cafe8024aa3d7ed4ea8a8fecf1ad3bb62",
+    "preflight_digest": "14b5c4ac78e5cf7fd5ac33def28f2449e72e71b48e352a0bdd7daa5b87f4ecf6",
     "tool_names": [
       "ctx_memory",
       "ctx_note",

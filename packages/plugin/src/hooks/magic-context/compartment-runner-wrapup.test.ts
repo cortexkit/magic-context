@@ -273,15 +273,31 @@ async function runWithLease(args: {
 }
 
 describe("runCompartmentAgent wrapup controls", () => {
-    it("OpenCode publish selects drop candidates and reads raw messages before taking the writer", async () => {
+    it("OpenCode publish reads only new IDs inside the writer and prepares drops outside it", async () => {
         const db = createDb();
         const sessionId = "ses-publish-lock-scope";
         insertTag(db, sessionId, "m-1:p0", "message", 10, 1);
         const scanStates: boolean[] = [];
         const queueStates: boolean[] = [];
         const rawReadStates: boolean[] = [];
+        const lockedCompartmentReads: string[] = [];
+        // Only the publish writer counts: reference rows are read earlier, in a
+        // read snapshot of their own, while the summary prompt is built.
+        let writerOpen = false;
+        const exec = db.exec.bind(db);
+        const execSpy = spyOn(db, "exec").mockImplementation((sql) => {
+            if (sql === "BEGIN IMMEDIATE") writerOpen = true;
+            if (sql === "COMMIT" || sql === "ROLLBACK") writerOpen = false;
+            return exec(sql);
+        });
         const prepare = db.prepare.bind(db);
         const prepareSpy = spyOn(db, "prepare").mockImplementation((sql) => {
+            if (
+                writerOpen &&
+                /FROM compartments WHERE session_id = \? ORDER BY sequence/.test(sql)
+            ) {
+                lockedCompartmentReads.push(sql);
+            }
             const statement = prepare(sql);
             if (
                 sql.startsWith("SELECT") &&
@@ -326,8 +342,12 @@ describe("runCompartmentAgent wrapup controls", () => {
             expect(rawReadStates.length).toBeGreaterThan(0);
             expect(rawReadStates.every((inTransaction) => !inTransaction)).toBe(true);
             expect(queueStates).toEqual([true]);
+            expect(lockedCompartmentReads).toEqual([
+                "SELECT id, start_message AS startMessage, end_message AS endMessage FROM compartments WHERE session_id = ? ORDER BY sequence DESC LIMIT ?",
+            ]);
         } finally {
             unregister();
+            execSpy.mockRestore();
             prepareSpy.mockRestore();
             closeQuietly(db);
         }

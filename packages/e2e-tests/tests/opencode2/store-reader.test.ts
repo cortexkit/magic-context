@@ -37,6 +37,7 @@ test("OpenCode 2 runner scopes retrospective probes to its root sessions", () =>
 	const fixture = isolation();
 	const db = new ContextDatabase(":memory:");
 	try {
+		db.exec("PRAGMA busy_timeout = 5000");
 		initializeDatabase(db);
 		runMigrations(db);
 		const project = "git:opencode2-retrospective-gate";
@@ -133,7 +134,7 @@ test("session_message_reader seq pages idle boundaries and checkpoint window", (
 			JSON.stringify(reader.window(id).map(({ time_created: _, ...row }) => row)),
 		).toBe(JSON.stringify(rows));
 		expect(() =>
-			(reader as unknown as { db: Database }).db.exec(
+			(reader as unknown as { db: ContextDatabase }).db.exec(
 				"DELETE FROM session_message",
 			),
 		).toThrow();

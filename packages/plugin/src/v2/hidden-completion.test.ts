@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { parsePluginConfig } from "../config";
 import { withLiveDreamerOutputCap } from "../config/live-child-output-cap";
 import { acquireLease } from "../features/magic-context/dreamer/lease";
@@ -6,7 +6,12 @@ import {
     mapMemories,
     parseMapMemoriesCompletion,
 } from "../features/magic-context/dreamer/map-memories";
-import { inspectCurateMemoryOperations } from "../features/magic-context/dreamer/task-executor";
+import { getDreamRuns } from "../features/magic-context/dreamer/storage-dream-runs";
+import {
+    createDreamTaskExecutor,
+    inspectCurateMemoryOperations,
+} from "../features/magic-context/dreamer/task-executor";
+import { leaseKeyFor } from "../features/magic-context/dreamer/task-registry";
 import { getMemoryVerifications, insertMemory } from "../features/magic-context/memory";
 import { runMigrations } from "../features/magic-context/migrations";
 import { RescoreService } from "../features/magic-context/rescore-service";
@@ -33,9 +38,15 @@ import {
 import { Database } from "../shared/sqlite";
 import { createTestTempDir } from "../shared/test-temp-dir";
 import {
+    HIDDEN_CHILD_DEADLINE_GRACE_MS,
+    HIDDEN_CHILD_MAX_AGE_MS,
+    sweepHiddenChildren,
+} from "./hidden-child-sweep";
+import {
     createLateHiddenExecutor,
     createV2HiddenCompletionExecutor,
     type HiddenChildHost,
+    HiddenProviderError,
     toolLoopMessages,
 } from "./hidden-completion";
 import { HiddenModelActivity } from "./hidden-model-activity";
@@ -68,6 +79,67 @@ const dreamerRun: HiddenRunIdentity = {
     kind: "dreamer-task",
 };
 
+for (const identity of [run, dreamerRun]) {
+    test(`${identity.kind} retries extend the durable deadline before each attempt`, async () => {
+        const f = await setup();
+        const started = Date.now();
+        const now = spyOn(Date, "now").mockReturnValue(started);
+        const timeoutMs = 2 * HIDDEN_CHILD_MAX_AGE_MS;
+        const handle = await f.executor.open({ ...identity, timeoutMs });
+        try {
+            const record = () =>
+                JSON.parse(
+                    (
+                        f.db
+                            .prepare("SELECT value FROM schema_migrations_meta WHERE key = ?")
+                            .get(`hidden_child:${handle.id}`) as { value: string }
+                    ).value,
+                );
+            expect(record().deadline_at).toBe(started + timeoutMs);
+            await f.executor.attempt(handle, request());
+            now.mockReturnValue(started + timeoutMs);
+            await f.executor.attempt(handle, request());
+            expect(record().deadline_at).toBe(started + 2 * timeoutMs);
+            const removed: string[] = [];
+            // No live-process guard: another process only has the durable deadline.
+            await sweepHiddenChildren(
+                f.db,
+                async ({ sessionID }) => {
+                    removed.push(sessionID);
+                },
+                () => {},
+                {
+                    now: started + timeoutMs + HIDDEN_CHILD_DEADLINE_GRACE_MS + 1,
+                },
+            );
+            expect(removed).toEqual([]);
+        } finally {
+            now.mockRestore();
+            await close(f.executor, handle, true);
+            f.db.close();
+        }
+    });
+}
+
+test("a failed deadline extension is logged without refusing the attempt", async () => {
+    const logs: string[] = [];
+    const f = await setup("deadline-write-failure", { logs });
+    const handle = await f.executor.open(run);
+    try {
+        f.db.exec(
+            "CREATE TRIGGER reject_deadline BEFORE UPDATE ON schema_migrations_meta BEGIN SELECT RAISE(FAIL, 'store unavailable'); END",
+        );
+        await f.executor.attempt(handle, request());
+        expect((await f.executor.collect(handle, 50)).text).toBe("editor completion");
+        expect(
+            logs.some((line) => line.includes("deadline update deferred: store unavailable")),
+        ).toBe(true);
+    } finally {
+        await close(f.executor, handle, true);
+        f.db.close();
+    }
+});
+
 test("host unknown terminal error retains the hook's typed local refusal", async () => {
     const f = await setup();
     const handle = await f.executor.open(dreamerRun);
@@ -84,9 +156,12 @@ test("host unknown terminal error retains the hook's typed local refusal", async
                 messages: [
                     {
                         role: "user",
+                        // No text part equals the run's registered prompt
+                        // (`input.text`): an instruction appended to it makes the
+                        // part foreign, so the hook refuses.
                         content: [
                             { type: "text", text: "extra instruction before marker" },
-                            { type: "text", text: input.text },
+                            { type: "text", text: `${input.text} extra instruction after marker` },
                         ],
                     },
                 ],
@@ -139,6 +214,7 @@ const request = (
 class Rows {
     private readonly rows = new Map<string, StoreRow<"assistant">[]>();
     private readonly idle = new Map<string, StoreRow<"idle">[]>();
+    private readonly synthetic: StoreRow<"synthetic">[] = [];
     private seq = 0;
     latestAssistantCalls = 0;
     latestIdleCalls = 0;
@@ -154,6 +230,25 @@ class Rows {
         return (this.rows.get(sessionID) ?? []).filter((row) => row.seq > afterSeq);
     }
 
+    range(sessionID: string, afterSeq: number, throughSeq: number): StoreRow[] {
+        return [...this.assistantSince(sessionID, afterSeq), ...this.synthetic]
+            .filter(
+                (row) =>
+                    row.session_id === sessionID && row.seq > afterSeq && row.seq <= throughSeq,
+            )
+            .sort((left, right) => left.seq - right.seq);
+    }
+
+    appendSynthetic(sessionID: string, text: string) {
+        this.synthetic.push({
+            id: `message-${++this.seq}`,
+            session_id: sessionID,
+            type: "synthetic",
+            seq: this.seq,
+            data: { text, time: { created: Date.now() } },
+        });
+    }
+
     latestAssistant(sessionID: string): StoreRow<"assistant"> | undefined {
         this.latestAssistantCalls += 1;
         return this.rows.get(sessionID)?.at(-1);
@@ -164,13 +259,21 @@ class Rows {
         return this.idle.get(sessionID)?.at(-1);
     }
 
-    appendIdle(sessionID: string, outcome: "succeeded" | "failed" | "interrupted") {
+    appendIdle(
+        sessionID: string,
+        outcome: "succeeded" | "failed" | "interrupted",
+        error?: unknown,
+    ) {
         const row: StoreRow<"idle"> = {
             id: `message-${++this.seq}`,
             session_id: sessionID,
             type: "idle",
             seq: this.seq,
-            data: { outcome, time: { created: Date.now() } },
+            data: {
+                outcome,
+                time: { created: Date.now() },
+                ...(error === undefined ? {} : { error }),
+            },
         };
         const current = this.idle.get(sessionID) ?? [];
         current.push(row);
@@ -254,6 +357,7 @@ async function setup(
         owner?: unknown;
         keepSubagents?: boolean;
         skipContextHook?: boolean;
+        writeRows?: (rows: Rows, sessionID: string) => void;
     } = {},
 ) {
     const db = new Database(":memory:");
@@ -331,6 +435,10 @@ async function setup(
             };
             if (!capabilities.skipContextHook) hook.apply(draft);
             requests.push(structuredClone(draft));
+            if (capabilities.writeRows) {
+                capabilities.writeRows(rows, input.sessionID);
+                return;
+            }
             if (failPrompt) throw new Error("provider unavailable");
             if (promptError) throw promptError;
             if (providerError !== undefined) {
@@ -471,6 +579,7 @@ async function close(
 }
 
 describe("OpenCode 2 hidden child completion", () => {
+    afterEach(() => jest.useRealTimers());
     for (const retryAfterMs of [undefined, 190_000_000]) {
         test(`retains structured quota delay when the host exposes it (${retryAfterMs ?? "unavailable"})`, async () => {
             const f = await setup();
@@ -572,6 +681,7 @@ describe("OpenCode 2 hidden child completion", () => {
             });
             const prompt = f.host.prompt;
             const sent: string[] = [];
+            const primaryReady = Promise.withResolvers<void>();
             f.host.prompt = async (input) => {
                 const model = f.creates.find((_, i) => `child-${i + 1}` === input.sessionID)?.model
                     .id;
@@ -592,10 +702,14 @@ describe("OpenCode 2 hidden child completion", () => {
                         type: "session.reasoning.delta",
                         data: { sessionID: input.sessionID, delta: "thinking" },
                     });
+                primaryReady.resolve();
             };
             f.host.wait = async ({ sessionID }) => {
                 if (sessionID === "child-1") await new Promise(() => {});
             };
+            jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+            jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));
+            const flushAttempt = () => new Promise<void>((resolve) => setImmediate(resolve));
             const startedAt = Date.now();
             try {
                 const result = promptSyncWithValidatedOutputRetry(undefined, request(), {
@@ -606,16 +720,34 @@ describe("OpenCode 2 hidden child completion", () => {
                     fetchOutput: () => f.executor.collect(handle),
                     validateOutput: (completion) => completion.text,
                 });
+                let settledAt: number | undefined;
+                void result.then(
+                    () => {
+                        settledAt = Date.now();
+                    },
+                    () => {
+                        settledAt = Date.now();
+                    },
+                );
+                const deadline = streaming ? 500 : 60;
+                // Keep virtual time still until the host has published its activity.
+                await Promise.race([primaryReady.promise, result]);
+                await flushAttempt();
+                expect(sent).toEqual(["cheap"]);
+                jest.advanceTimersByTime(deadline - 1);
+                await flushAttempt();
+                expect(sent).toEqual(["cheap"]);
+                expect(settledAt).toBeUndefined();
+                jest.advanceTimersByTime(1);
+                await flushAttempt();
+                expect(settledAt).toBe(startedAt + deadline);
                 if (streaming) {
                     await expect(result).rejects.toThrow("prompt timed out after 500ms");
                     expect(sent).toEqual(["cheap"]);
-                    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(450);
                     expect(getSubagentInvocations(f.db, "user-session")).toHaveLength(0);
                 } else {
                     expect((await result).validated).toBe("editor completion");
                     expect(sent).toEqual(["cheap", "fallback"]);
-                    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(55);
-                    expect(Date.now() - startedAt).toBeLessThan(400);
                     expect(f.interrupts).toContain("child-1");
                     expect(getSubagentInvocations(f.db, "user-session")).toMatchObject([
                         {
@@ -850,6 +982,191 @@ describe("OpenCode 2 hidden child completion", () => {
             state.db.close();
         }
     });
+
+    const outputLimit = {
+        type: "output-limit",
+        message: "Response still truncated after two output token limit continuations",
+    };
+
+    function writeContinuedLengthRows(rows: Rows, sessionID: string, continuations = 2) {
+        // OpenCode persists a synthetic instruction before each continuation.
+        for (let call = 0; call <= continuations; call++) {
+            if (call > 0) {
+                rows.appendSynthetic(
+                    sessionID,
+                    "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.",
+                );
+            }
+            const row = rows.append(sessionID, "", { finish: "length" });
+            row.data.rawFinish = "max_output_tokens";
+            row.data.content = [{ type: "reasoning", text: "budget spent reasoning" }];
+            row.data.tokens = {
+                input: 101,
+                output: 64,
+                reasoning: 0,
+                cache: { read: 0, write: 0 },
+            };
+        }
+    }
+
+    test("collects the last assistant when OpenCode ends a hidden run at the output limit", async () => {
+        const state = await setup(undefined, {
+            writeRows(rows, sessionID) {
+                writeContinuedLengthRows(rows, sessionID);
+                rows.appendIdle(sessionID, "failed", outputLimit);
+            },
+        });
+        const handle = await state.executor.open({ ...run, kind: "historian", agent: "historian" });
+        try {
+            await state.executor.attempt(handle, request());
+            expect(await state.executor.collect(handle, 50)).toMatchObject({
+                text: null,
+                reasoning: "budget spent reasoning",
+                lengthCapped: true,
+                usage: { input: 101, output: 64, reasoning: 0, cacheRead: 0, cacheWrite: 0 },
+                tokenLog: { input: 101, output: 64, finish_reason: "length" },
+            });
+            expect(state.requests).toHaveLength(1);
+        } finally {
+            await close(state.executor, handle, true);
+            state.db.close();
+        }
+    });
+
+    test.each([
+        { host: "2.4.2", continuations: 2, spent: 642 },
+        { host: "2.0.22", continuations: 0, spent: 440 },
+    ])("records tool-loop steps and the capped reply on OpenCode $host", async ({
+        continuations,
+        spent,
+    }) => {
+        const state = await setup(undefined, {
+            writeRows(rows, sessionID) {
+                for (let step = 0; step < 3; step++) {
+                    const row = rows.append(sessionID, "", { finish: "tool-calls" });
+                    row.data.content = [
+                        {
+                            type: "tool",
+                            name: "read",
+                            state: { status: "completed", input: { filePath: `file-${step}.ts` } },
+                        },
+                    ];
+                }
+                writeContinuedLengthRows(rows, sessionID, continuations);
+                if (continuations) rows.appendIdle(sessionID, "failed", outputLimit);
+                else rows.appendIdle(sessionID, "succeeded");
+            },
+        });
+        const db = new Database(":memory:");
+        initializeDatabase(db);
+        runMigrations(db);
+        const { dir: projectIdentity, cleanup } = createTestTempDir("mc-v2-map-capped-");
+        try {
+            insertMemory(db, {
+                projectPath: projectIdentity,
+                category: "ARCHITECTURE",
+                content: "Prefer explicit error handling.",
+            });
+            const holderId = "holder";
+            const leaseKey = leaseKeyFor("map-memories", projectIdentity);
+            expect(acquireLease(db, holderId, leaseKey)).toBe(true);
+            const execute = createDreamTaskExecutor({
+                hiddenCompletionExecutor: state.executor,
+                parentSessionId: "parent",
+                sessionDirectory: projectIdentity,
+                openOpenCodeDb: () => null,
+            });
+            const result = await execute(
+                {
+                    task: "map-memories",
+                    schedule: "0 5 * * *",
+                    timeoutMinutes: 20,
+                    tokenBudget: 1000,
+                    model: "mock/cheap",
+                },
+                { db, projectIdentity, holderId, leaseKey },
+            );
+            expect(result).toMatchObject({
+                status: "failed",
+                error: expect.stringContaining("length-capped"),
+            });
+            expect(state.requests).toHaveLength(1);
+            const summary = JSON.parse(getDreamRuns(db, projectIdentity)[0]!.tasks_json)[0];
+            expect(summary).toMatchObject({
+                name: "map-memories",
+                status: "failed",
+                error: expect.stringContaining("length-capped"),
+                children: [{ sessionId: "child-1", promptTokens: spent }],
+                tokenBudget: { budget: 1000, spent, finalizeFired: false, banked: 0 },
+            });
+            expect(getSubagentInvocations(db, "parent")).toMatchObject([
+                {
+                    task: "map-memories",
+                    status: "empty",
+                    error: expect.stringContaining("length-capped at 97 tokens"),
+                    inputTokens: 404,
+                    outputTokens: 97,
+                    cacheReadTokens: 21,
+                    cacheWriteTokens: 15,
+                },
+            ]);
+        } finally {
+            db.close();
+            state.db.close();
+            cleanup();
+        }
+    });
+
+    test("rejects provider failure even after length-capped assistant rows", async () => {
+        const providerError = { ...outputLimit, type: "provider.rate-limit" };
+        const state = await setup(undefined, {
+            writeRows(rows, sessionID) {
+                writeContinuedLengthRows(rows, sessionID);
+                rows.appendIdle(sessionID, "failed", providerError);
+            },
+        });
+        state.setEventSessionError(providerError);
+        const handle = await state.executor.open(run);
+        try {
+            const attempt = state.executor.attempt(handle, request());
+            await expect(attempt).rejects.toBeInstanceOf(HiddenProviderError);
+            await expect(attempt).rejects.toMatchObject({ hostError: providerError });
+        } finally {
+            await close(state.executor, handle, false);
+            state.db.close();
+        }
+    });
+
+    test("rejects interruption even after length-capped assistant rows", async () => {
+        const state = await setup(undefined, {
+            writeRows(rows, sessionID) {
+                writeContinuedLengthRows(rows, sessionID);
+                rows.appendIdle(sessionID, "interrupted", outputLimit);
+            },
+        });
+        const handle = await state.executor.open(run);
+        try {
+            await expect(state.executor.attempt(handle, request())).rejects.toThrow(
+                "outcome=interrupted",
+            );
+        } finally {
+            await close(state.executor, handle, false);
+            state.db.close();
+        }
+    });
+
+    test("times out and interrupts a hidden run with no terminal rows", async () => {
+        const state = await setup(undefined, { writeRows() {} });
+        const handle = await state.executor.open({ ...run, timeoutMs: 40 });
+        try {
+            await expect(state.executor.attempt(handle, request())).rejects.toThrow("timed out");
+            expect(state.interrupts).toEqual([handle.id]);
+        } finally {
+            await close(state.executor, handle, false);
+            state.db.close();
+        }
+    });
+
     test("sends the exact calibrated pair with options and provider usage", async () => {
         const state = await setup("host-generation-1", {
             modelCatalog: async () => [
@@ -865,7 +1182,7 @@ describe("OpenCode 2 hidden child completion", () => {
                     title: "Magic Context historian",
                     agent: "historian",
                     model: { providerID: "mock", id: "cheap" },
-                    parentID: "user-session",
+                    location: { directory: "/project" },
                     metadata: { magic_context: "hidden-run", role: "historian" },
                     // The historian has no tools: the session rules deny everything,
                     // and the host evaluates them after the user's own rules.
@@ -1005,7 +1322,7 @@ describe("OpenCode 2 hidden child completion", () => {
                     await close(state.executor, handle, false);
                     const role = identity.kind === "dreamer-task" ? "dreamer" : "historian";
                     expect(logs.filter((line) => line.includes("hidden child child-1 "))).toEqual([
-                        `[magic-context] hidden child child-1 created role=${role} parent=none keep_subagents=${keepSubagents}`,
+                        `[magic-context] hidden child child-1 created role=${role} keep_subagents=${keepSubagents}`,
                         ...(keepSubagents && role === "historian"
                             ? ["[magic-context] hidden child child-1 kept (keep_subagents)"]
                             : [
@@ -1741,6 +2058,34 @@ describe("curate validation over the OpenCode 2 tool-loop transcript", () => {
         expect(inspectCurateMemoryOperations(toolLoopMessages({} as never, [row]))).toEqual({
             totalCalls: 1,
             completedActions: status === "completed" ? ["archive"] : [],
+            refusals: [],
+        });
+    });
+
+    test("counts a persisted safety refusal as a refused call, not an applied operation", () => {
+        const rows = new Rows();
+        const row = rows.append("child", "");
+        row.data.content = [
+            {
+                type: "tool",
+                id: "c1",
+                name: "ctx_memory",
+                state: {
+                    status: "completed",
+                    input: { action: "archive", ids: [1, 2] },
+                    content: [
+                        {
+                            type: "text",
+                            text: "Skipped archive for memory [ID: 1, 2]: curate safety refusal (directive-shaped-project-rule,user-profile-is-not-project-memory); refused=7.",
+                        },
+                    ],
+                },
+            },
+        ];
+        expect(inspectCurateMemoryOperations(toolLoopMessages({} as never, [row]))).toEqual({
+            totalCalls: 1,
+            completedActions: [],
+            refusals: [["directive-shaped-project-rule", "user-profile-is-not-project-memory"]],
         });
     });
 
@@ -1761,6 +2106,7 @@ describe("curate validation over the OpenCode 2 tool-loop transcript", () => {
         expect(inspectCurateMemoryOperations(messages)).toEqual({
             totalCalls: 1,
             completedActions: ["archive"],
+            refusals: [],
         });
     });
 
@@ -1804,6 +2150,7 @@ describe("curate validation over the OpenCode 2 tool-loop transcript", () => {
         expect(inspectCurateMemoryOperations(messages)).toEqual({
             totalCalls: 1,
             completedActions: [],
+            refusals: [],
         });
     });
 
@@ -1839,6 +2186,7 @@ describe("curate validation over the OpenCode 2 tool-loop transcript", () => {
         expect(inspectCurateMemoryOperations(messages)).toEqual({
             totalCalls: 2,
             completedActions: [],
+            refusals: [],
         });
         const [refused] = messages as { parts: { state: { status: string } }[] }[];
         expect(refused?.parts[0]?.state.status).toBe("error");

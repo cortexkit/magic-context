@@ -113,7 +113,7 @@ for (const host of ["OpenCode 1", "OpenCode 2"]) {
         const { output } = fixture();
         let notices = 0;
         const handler = createMessagesTransformHandler({
-            onStorageBusyRefusal: async (_session, message) => {
+            onRefusal: async (_session, message) => {
                 expect(message).toBe(STORAGE_BUSY_MESSAGE);
                 notices++;
             },
