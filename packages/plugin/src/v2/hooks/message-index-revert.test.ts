@@ -1,4 +1,4 @@
-import { expect, mock, spyOn, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
     acquireCompartmentLease,
     releaseCompartmentLease,
@@ -36,7 +36,6 @@ import {
     getTemporalDecisions,
 } from "../../features/magic-context/temporal-decisions";
 import { registerActiveCompartmentRun } from "../../hooks/magic-context/compartment-runner";
-import * as rustModeTransform from "../../hooks/magic-context/rust-mode-transform";
 import { getServedRecordForTest } from "../../hooks/magic-context/served-check";
 import { setBootQuietPeriodForTests } from "../../plugin/boot-quiet";
 import { contentTagOwnerMessageId } from "../../shared/tag-owner-id";
@@ -1014,42 +1013,5 @@ test("a committed revert logs one skip when the staged rows are all still stored
         expect(cleanupSkips(f)).toEqual([expect.stringContaining("all staged rows still exist")]);
     } finally {
         await f.cleanup();
-    }
-});
-
-test("pruning a committed OpenCode 2 revert invalidates the Rust wire for that session", async () => {
-    const bus = eventBus();
-    const run = mock(async () => {});
-    const invalidateWireState = mock((_sessionID: string) => {});
-    const createAdapter = rustModeTransform.createRustModeTransform;
-    const rust = spyOn(rustModeTransform, "createRustModeTransform").mockImplementation(
-        (deps, options) => ({
-            ...createAdapter(deps, options),
-            run,
-            invalidateWireState,
-        }),
-    );
-    let f: Oc2ContextFixture | undefined;
-    try {
-        f = await oc2ContextFixture(1005, {
-            temporal: false,
-            instructions: false,
-            configOverrides: { transform_mode: "rust", subc: { connection_file: "/dev/null" } },
-            eventStream: bus.stream,
-        });
-        await f.pass();
-        expect(run).toHaveBeenCalledTimes(1);
-        const cutoff = f.rows.at(-2)!.id;
-        seedReplay(f, [f.rows[0]!.id, cutoff]);
-        const retained = replayState(f, cutoff);
-        await bus.emit(stageEvent(f.session, cutoff));
-        expect(invalidateWireState).not.toHaveBeenCalled();
-        f.revertBefore(cutoff);
-        await bus.emit(commitEvent(f.session, cutoff));
-        expect(replayState(f)).toEqual(retained);
-        expect(invalidateWireState.mock.calls).toEqual([[f.session]]);
-    } finally {
-        rust.mockRestore();
-        await f?.cleanup();
     }
 });

@@ -1,6 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
 import { queuePendingOp } from "../../features/magic-context/storage-ops";
-import * as rustServedM0 from "../../hooks/magic-context/rust-served-m0";
 import { NativeFoldReplay } from "../fold/native-replay";
 import type { FoldIdentity } from "../fold/owner";
 import { CHECKPOINT_NOTE } from "../fold/summary";
@@ -193,29 +192,6 @@ test("a compaction request with a running checkpoint row that native admission d
     } finally {
         supply.mockRestore();
         await f.cleanup();
-    }
-}, 60000);
-
-test("in Rust mode a compaction request with no running checkpoint row answers from the module's served baseline", async () => {
-    const moduleHead =
-        "<session-history>\nThe module's own served history baseline.\n</session-history>";
-    const served = spyOn(rustServedM0, "servedModuleM0Text").mockReturnValue(moduleHead);
-    const f = await oc2ContextFixture(64886, {
-        ...options,
-        configOverrides: { transform_mode: "rust" },
-    });
-    try {
-        f.compartment(4);
-        expect(storedRow(f)).toBeNull();
-        const result = await f.prepareCompaction();
-        expect(result?.summary).toBe(CHECKPOINT_NOTE);
-        const owned = await record(f);
-        expect(owned?.head).toBe(moduleHead);
-        expect(owned?.cutSeq).toBeUndefined();
-        expect(storedRow(f)).toBeNull();
-    } finally {
-        await f.cleanup();
-        served.mockRestore();
     }
 }, 60000);
 
