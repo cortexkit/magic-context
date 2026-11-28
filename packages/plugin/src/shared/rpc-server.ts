@@ -1,7 +1,10 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { readdirSync, readFileSync, rmdirSync, unlinkSync } from "node:fs";
 import type { Server, ServerWebSocket } from "bun";
-import { resolveProjectIdentity } from "../features/magic-context/memory/project-identity";
+import {
+    ProjectIdentityError,
+    resolveProjectIdentity,
+} from "../features/magic-context/memory/project-identity";
 import { log } from "./logger";
 import { reapDeadRpcDiscovery } from "./rpc-discovery-cleanup";
 import {
@@ -63,6 +66,22 @@ function websocketToken(req: Request): string {
     // v0.32 TUI clients put the token in the upgrade URL. Keep this fallback only
     // for the v0.32→v0.32.1 skew window; remove it when v0.32 clients are unsupported.
     return new URL(req.url).searchParams.get("token") ?? "";
+}
+
+/**
+ * The project identity the discovery file advertises, which the dashboard uses
+ * to find the server for a project's memory. A directory with no identity (the
+ * home folder while allow_home_project is off, or a git identity that cannot be
+ * read right now) advertises none. Its server still runs the sidebar and the
+ * commands, so the discovery file must still be written.
+ */
+function discoveryProjectPath(directory: string): string | null {
+    try {
+        return resolveProjectIdentity(directory);
+    } catch (error) {
+        if (error instanceof ProjectIdentityError) return null;
+        throw error;
+    }
 }
 
 /**
@@ -192,7 +211,7 @@ export class MagicContextRpcServer {
                         token: this.token,
                         instance_id: this.instanceId,
                         directory: this.directory,
-                        projectPath: resolveProjectIdentity(this.directory),
+                        projectPath: discoveryProjectPath(this.directory),
                     }),
                 );
             try {
