@@ -49,7 +49,7 @@ import { Database } from "bun:sqlite";
  * By default the process stays alive and scans every 60 seconds. Use --once from
  * launchd/cron or for a manual pass. Without --send, each new event is printed
  * as one JSON line and nothing is sent. With --send, the sentinel connects to
- * subc (the CortexKit module daemon) and asks the prefrontal-core module, which
+ * subc (the CortexKit module daemon) and asks the prefrontal module, which
  * delivers agent messages, to send each event as a high-urgency peer message.
  */
 import { createHash } from "node:crypto";
@@ -78,6 +78,7 @@ import {
 import { type CacheBustScanProgress, parseScanCursor } from "./cache-bust-scan";
 import { DEFAULT_RUNNER_DATA_DIR } from "./cache-bust-runner-sources";
 import { AstrocyteRunnerMeterSource, type RunnerMeterSource } from "./cache-bust-runner-feed";
+import { PREFRONTAL_MODULE_ID } from "./prefrontal-wake-module";
 import { emptyRunnerState, headsWithoutMeter, loadRunnerHeads, parseRunnerMonitorState, pruneRunnerState, scanRunnerFeed, type RunnerHeads, type RunnerMonitorState, type RunnerRunSummary } from "./cache-bust-runner-monitor";
 
 const STATE_VERSION = 1;
@@ -88,7 +89,6 @@ const MAX_INTERVAL_MS = 5 * 60_000;
 const DEFAULT_LOOKBACK_MS = 5 * 60_000;
 export const DEFAULT_MAX_WAKE_AGE_MS = 30 * 60_000;
 const IDLE_SESSION_RETENTION_MS = 24 * 60 * 60_000;
-const DEFAULT_WAKE_MODULE_ID = "prefrontal-core";
 const DEFAULT_WAKE_AGENT_ID = "agent_b613e5cf2ee55b8c";
 const DEFAULT_WAKE_FROM_AGENT = "mc-cache-bust-sentinel";
 const SENTINEL_FROM_SESSION_ID = "health-sentinel-mc";
@@ -109,7 +109,8 @@ export interface CacheBustSentinelOptions {
     databasePath: string;
     rustStorePath: string;
     connectionFile: string;
-    wakeModuleId: string;
+    /** The CortexKit daemon module that delivers wakes; defaults to `prefrontal`. */
+    wakeModuleId?: string;
     wakeAgentId: string;
     wakeFromAgent: string;
     mcLogPath?: string;
@@ -560,7 +561,7 @@ export function parseSentinelArgs(argv: string[]): CacheBustSentinelOptions {
         connectionFile:
             values.get("--connection-file") ??
             join(getDataDir(), "cortexkit", "run", "subc-connection.json"),
-        wakeModuleId: values.get("--wake-module-id") ?? DEFAULT_WAKE_MODULE_ID,
+        wakeModuleId: values.get("--wake-module-id"),
         wakeAgentId: values.get("--wake-agent-id") ?? DEFAULT_WAKE_AGENT_ID,
         wakeFromAgent: values.get("--wake-from-agent") ?? DEFAULT_WAKE_FROM_AGENT,
         anthropicDir: values.get("--anthropic-dir"),
@@ -1233,6 +1234,7 @@ export function parseAgentDeliverReply(
     return { ...reply, accepted: true, contractViolation: true };
 }
 
+/** A CortexKit daemon (subc) client, as the wake transport uses it. */
 export interface SubcWakeClient {
     call(
         moduleId: string,
@@ -1248,7 +1250,7 @@ export type SubcWakeClientFactory = (options: {
     handshakeTimeoutMs: number;
 }) => Promise<SubcWakeClient>;
 
-const connectSubcWakeClient: SubcWakeClientFactory = async (options) =>
+export const connectSubcWakeClient: SubcWakeClientFactory = async (options) =>
     await SubcClient.connect(options);
 
 function errorCode(error: unknown): string | undefined {
@@ -1263,9 +1265,10 @@ function errorMessage(error: unknown): string {
 export class SubcWakeEventTransport implements CacheBustTransport {
     private clientPromise: Promise<SubcWakeClient> | null = null;
 
+    /** Without a `moduleId`, deliveries use `prefrontal`. */
     constructor(
         private readonly connectionFile: string,
-        private readonly moduleId = DEFAULT_WAKE_MODULE_ID,
+        private readonly moduleId?: string,
         private readonly agentId = DEFAULT_WAKE_AGENT_ID,
         private readonly fromAgent = DEFAULT_WAKE_FROM_AGENT,
         private readonly connect: SubcWakeClientFactory = connectSubcWakeClient,
@@ -1285,13 +1288,14 @@ export class SubcWakeEventTransport implements CacheBustTransport {
 
     async record(event: CacheBustEvent, timeoutMs = 15_000): Promise<unknown> {
         const client = await this.client();
+        const moduleId = this.moduleId ?? PREFRONTAL_MODULE_ID;
         const projectRoot =
             isAbsolute(event.directory) && existsSync(event.directory)
                 ? event.directory
                 : process.cwd();
         try {
             return await client.call(
-                this.moduleId,
+                moduleId,
                 AGENT_DELIVER_METHOD,
                 agentDeliverRequest(event, this.agentId, this.fromAgent),
                 {
@@ -1322,12 +1326,13 @@ export class SubcWakeEventTransport implements CacheBustTransport {
 
     async recordLag(notice: { deliveryId: string; content: string }, timeoutMs = 15_000): Promise<unknown> {
         const client = await this.client();
+        const moduleId = this.moduleId ?? PREFRONTAL_MODULE_ID;
         const request: AgentDeliverRequest = {
             agent_id: this.agentId, delivery_id: notice.deliveryId, urgency: "normal",
             body: { kind: "peer_message", from_agent: this.fromAgent, from_session_id: SENTINEL_FROM_SESSION_ID,
                 from_harness: SENTINEL_FROM_HARNESS, content: notice.content, one_way: true },
         };
-        return await client.call(this.moduleId, AGENT_DELIVER_METHOD, request, {
+        return await client.call(moduleId, AGENT_DELIVER_METHOD, request, {
             identity: { project_root: process.cwd(), harness: SENTINEL_FROM_HARNESS, session: SENTINEL_FROM_SESSION_ID },
             consumerIdentity: null, timeoutMs,
         });

@@ -50,7 +50,7 @@ const toolResult = (id: string): V2Message => ({
         },
     ],
 });
-function fixture(count = 2, imported = 0, budget?: NativeFoldBudget) {
+function fixture(count = 2, imported = 0, budget?: NativeFoldBudget, rendersHistory = false) {
     const db = new Database(":memory:");
     initializeDatabase(db);
     runMigrations(db);
@@ -80,6 +80,7 @@ function fixture(count = 2, imported = 0, budget?: NativeFoldBudget) {
         close() {},
         hostIdentity: () => "private-host",
         latestSequence: () => Math.max(...rows.map((row) => row.seq), running?.seq ?? 0),
+        earliestSequence: () => rows[0]?.seq,
         latestCompaction: () => completed,
         latestRunningCompaction: () => running,
         sequenceForId: (_s: string, id: string) => rows.find((row) => row.id === id)?.seq,
@@ -138,10 +139,12 @@ function fixture(count = 2, imported = 0, budget?: NativeFoldBudget) {
         new NativeFoldReplay(nativeFoldCache(db), () => reader, storage, {
             protocol: version,
             log: (_sid, line) => logs.push(line),
+            rendersHistory: () => rendersHistory,
         });
     const replay = new NativeFoldReplay(cache, () => reader, storage, {
         protocol: 3,
         log: (_sid, line) => logs.push(line),
+        rendersHistory: () => rendersHistory,
     });
     let cuts = 0;
     const begin = () => {
@@ -554,6 +557,105 @@ async function oldReceipt(f: ReturnType<typeof fixture>, summary = "head") {
     const bytes = JSON.stringify(f.kv.get("native-fold/v2/s"));
     return { raw, cut, bytes };
 }
+
+test("a legacy start floor may follow a non-conversational row without skipping conversation", async () => {
+    const f = fixture(4, 0, undefined, true);
+    const first = f.rows[0]!;
+    f.rows[0] = { ...first, type: "compaction", data: { status: "failed" } };
+    const { raw, cut } = await oldReceipt(f);
+    const draft = context([message(cut.id, "host checkpoint")]);
+    expect(await f.replay.prepareLegacyUpgrade({ draft, cut, reader: f.reader })).toBe(true);
+    expect(f.replay.legacyUpgradeInput("s", draft.model)).toEqual(raw);
+    expect(await f.replay.commitLegacyUpgrade("s", true)).toBe(true);
+    const receipt = f.kv.get("native-fold/v3/s") as { payload: string };
+    expect(JSON.parse(receipt.payload).replay.floor).toMatchObject({
+        kind: "start",
+        id: "u2",
+        after: first.seq,
+    });
+    expect(f.reader.earliestSequence("s")).toBe(first.seq);
+    const cold = f.make();
+    expect(await cold.admits("s", cut, f.reader)).toBe(true);
+    expect((await cold.restore("s", cut, "p/m"))?.map(({ id }) => id)).toEqual(
+        raw.map(({ id }) => id),
+    );
+});
+
+function cachedSummary(f: ReturnType<typeof fixture>, id: string) {
+    f.db
+        .prepare(
+            "UPDATE session_meta SET cached_m0_bytes = ?, cached_m0_last_baseline_end_message_id = ? WHERE session_id = 's'",
+        )
+        .run(Buffer.from("served summary"), id);
+}
+
+test("an unplaceable cached boundary is not evidence against a valid native floor", async () => {
+    const f = fixture(6, 0, undefined, true);
+    cachedSummary(f, "u4");
+    f.begin();
+    const cut = f.finish();
+    expect((await f.replay.restore("s", cut, "p/m"))?.map(({ id }) => id)).toEqual(["u5", "u6"]);
+
+    // The store cannot resolve this boundary, but u4 and its validated floor
+    // still exist. An unknown coordinate is not the same as an empty head.
+    cachedSummary(f, "missing-cache-end");
+    expect(await f.replay.restorationFloor("s", cut, f.reader)).toBe(4);
+    expect(
+        (await f.replay.restoreRead("s", cut, { providerID: "p", id: "m" })).map(({ id }) => id),
+    ).toEqual(["u5", "u6"]);
+});
+
+test("warm native restore reads rows absent from its stamps after coverage shrinks", async () => {
+    const f = fixture(6, 0, undefined, true);
+    cachedSummary(f, "u4");
+    f.begin();
+    const cut = f.finish();
+    expect((await f.replay.restore("s", cut, "p/m"))?.map(({ id }) => id)).toEqual(["u5", "u6"]);
+
+    // The cut and cache stay warm, but now the head covers only u1 and u2.
+    cachedSummary(f, "u2");
+    expect((await f.replay.restore("s", cut, "p/m"))?.map(({ id }) => id)).toEqual([
+        "u3",
+        "u4",
+        "u5",
+        "u6",
+    ]);
+});
+
+test("capture does not save a start floor when the first source row changed after restoration", async () => {
+    const f = fixture(6, 0, undefined, true);
+    f.begin();
+    f.finish();
+    const restored = f.rows
+        .filter(({ type }) => type === "user")
+        .map(({ id, data }) => message(id, String(data.text)));
+    const first = f.rows[0]!;
+    // The restore had already read u1, but the host now exposes a different
+    // first row. Capture must not certify a floor for a row it did not restore.
+    f.rows.unshift({ ...first, seq: first.seq - 1, id: "new-first-row" });
+    await f.replay.capture(context(restored), restored, undefined, first.id);
+    expect(f.kv.has("native-fold-state/v3/s")).toBe(false);
+    expect(f.logs.join("\n")).toContain("No usable host replay boundary");
+});
+
+test("applying the coverage limit to a legacy checkpoint with an empty source range is a no-op", async () => {
+    const f = fixture(1, 0, undefined, true);
+    f.rows[0] = { ...f.rows[0]!, type: "compaction", data: { status: "failed" } };
+    const { cut } = await oldReceipt(f);
+    const draft = context([message(cut.id, "host checkpoint")]);
+    expect(await f.replay.prepareLegacyUpgrade({ draft, cut, reader: f.reader })).toBe(true);
+    expect(f.replay.legacyUpgradeInput("s", draft.model)).toEqual([]);
+    expect(await f.replay.commitLegacyUpgrade("s", true)).toBe(true);
+    const saved = f.kv.get("native-fold/v3/s") as { payload: string };
+    expect(JSON.parse(saved.payload).replay.floor.kind).toBe("checkpoint");
+    expect(await f.replay.admits("s", cut, f.reader)).toBe(false);
+    expect(
+        await f.replay.restorationFloor("s", cut, f.reader, { allowMissingFloor: true }),
+    ).toBeUndefined();
+    expect(f.reader.range("s", 0, cut.seq - 1).every((row) => row.type === "compaction")).toBe(
+        true,
+    );
+});
 
 test("a V2 receipt upgrades once from exact summary coverage, not keepID alone", async () => {
     const f = fixture(8);

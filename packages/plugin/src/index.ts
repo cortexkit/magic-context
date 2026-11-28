@@ -74,6 +74,7 @@ import { startHostStallProfilerSwitch } from "./plugin/host-stall-profiler";
 import { isDisposedInstanceDirectory } from "./plugin/instance-disposal";
 import { createMessagesTransformHandler } from "./plugin/messages-transform";
 import { disableNativeAutoCompaction } from "./plugin/native-compaction-guard";
+import { sendOpenCodeRefusal } from "./plugin/refusal-notice";
 import { isDebugRpcEnabled, registerRpcHandlers } from "./plugin/rpc-handlers";
 import { bindStaleBuildNotice } from "./plugin/stale-build-notice";
 import { primaryOnlyToolIds } from "./plugin/subagent-tool-policy";
@@ -933,18 +934,8 @@ const server: Plugin = async (ctx) => {
             compactionOff: !isCompactionEnabled(pluginConfig),
             internalChildSessions: liveSessionState.internalChildSessions,
             tryReopenStorage,
-            onStorageBusyRefusal: async (sessionId, message) => {
-                const { sendStatusNotification } = await importPluginModule(
-                    () => import("./hooks/magic-context/send-session-notification"),
-                );
-                const { abortSessionFailClosed } = await importPluginModule(
-                    () => import("./hooks/magic-context/transform-postprocess-phase"),
-                );
-                await sendStatusNotification(ctx.client, sessionId, message, {
-                    toastDurationMs: 15000,
-                });
-                await abortSessionFailClosed(ctx.client, sessionId);
-            },
+            onRefusal: (sessionId, message, refusal) =>
+                sendOpenCodeRefusal(ctx.client, sessionId, message, refusal),
         }) as unknown as NonNullable<Hooks["experimental.chat.messages.transform"]>,
         "experimental.chat.system.transform": async (input, output) => {
             await magicContextRuntime.magicContext?.["experimental.chat.system.transform"]?.(

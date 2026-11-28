@@ -19,9 +19,11 @@ import {
     type PromptDriver,
     SHARED_MOCK_MODEL_ID,
     SHARED_MOCK_PROVIDER_ID,
+    type SpawnedOpenCode1,
     spawnOpencode1,
 } from "../../src/opencode2-runner/conversion-lane";
 import { spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
+import { providerSystemText } from "../../src/provider-system-text";
 
 /**
  * Issue 492 finding 1, conversion in the loop.
@@ -57,13 +59,10 @@ function allStrings(value: unknown, sink: string[] = []): string[] {
 /**
  * Historian requests are told apart by their own system prompt, not by model:
  * both generations route the historian at the same mock model the main agent
- * uses, and the two hosts carry the system prompt in different fields
- * (`system` on the 1.x Anthropic body, `instructions` on the 2.x OpenAI body).
+ * uses. The provider wire may carry instructions separately or as developer input.
  */
 function isHistorianRequest(body: Record<string, unknown>): boolean {
-    return allStrings(body.system).concat(allStrings(body.instructions)).some((text) =>
-        text.includes(HISTORIAN_SYSTEM_MARKER),
-    );
+    return providerSystemText(body).includes(HISTORIAN_SYSTEM_MARKER);
 }
 
 function historianOrdinalRange(
@@ -80,13 +79,12 @@ function historianOrdinalRange(
 
 /**
  * The injected head, m[0], as each host puts it on the wire: the first user
- * message's text on the 1.x Anthropic body, the first input item's text on the
- * 2.x OpenAI body.
+ * message's text, after any developer header in the OpenAI Responses input.
  */
 function headText(body: Record<string, unknown>): string {
     const container = Array.isArray(body.messages) ? body.messages : body.input;
     if (!Array.isArray(container) || container.length === 0) return "";
-    const content = (container[0] as { content?: unknown }).content;
+    const content = container.find((item) => item?.role === "user")?.content;
     if (typeof content === "string") return content;
     if (!Array.isArray(content)) return "";
     return content
@@ -168,6 +166,7 @@ const cleanup: Array<() => Promise<void>> = [];
 function contextRows<T>(fixture: ConversionFixture, sql: string, ...params: unknown[]): T[] {
     const db = openTestDb(fixture.contextDbPath, { readonly: true, fileMustExist: true }, Database);
     try {
+        db.exec("PRAGMA busy_timeout = 5000");
         return db.prepare(sql).all(...params) as T[];
     } finally {
         db.close();
@@ -452,6 +451,7 @@ function v2Projection(fixture: ConversionFixture, sessionId: string) {
 function v1Projection(fixture: ConversionFixture, sessionId: string) {
     const db = new Database(fixture.openCodeDbPath, { readonly: true, fileMustExist: true });
     try {
+        db.exec("PRAGMA busy_timeout = 5000");
         return readRawSessionMessagesFromDb(db, sessionId).map((message) => ({
             id: message.id,
             ordinal: message.ordinal,
@@ -646,27 +646,29 @@ beforeAll(async () => {
     const sessionId = created.data?.id;
     if (!sessionId) throw new Error("1.x session create returned no id");
 
-    const promptOn = (client: V1Client): PromptDriver =>
+    const promptOn = (host: SpawnedOpenCode1, client: V1Client): PromptDriver =>
         async (text, extraParts = []) => {
-            const result = await client.session.prompt({
-                path: { id: sessionId },
-                body: {
-                    model: { providerID: SHARED_MOCK_PROVIDER_ID, modelID: SHARED_MOCK_MODEL_ID },
-                    parts: [{ type: "text", text }, ...extraParts],
-                },
-            });
+            const result = await host.withPromptDiagnostics(() =>
+                client.session.prompt({
+                    path: { id: sessionId },
+                    body: {
+                        model: { providerID: SHARED_MOCK_PROVIDER_ID, modelID: SHARED_MOCK_MODEL_ID },
+                        parts: [{ type: "text", text }, ...extraParts],
+                    },
+                }),
+            );
             if (!result.data) {
                 const logs = readdirSync(fixture.root, { recursive: true })
                     .filter((path) => String(path).endsWith(".log"))
                     .map((path) => `${path}:\n${readFileSync(join(fixture.root, String(path)), "utf8").slice(-30000)}`)
                     .join("\n");
-                throw new Error(`1.x prompt failed: ${JSON.stringify(result.error)}\n${v1.stderr()}\n${logs}`);
+                throw new Error(`1.x prompt failed: ${JSON.stringify(result.error)}\n${host.stderr()}\n${logs}`);
             }
             if (result.data.info?.error) {
                 throw new Error(`1.x assistant error: ${JSON.stringify(result.data.info.error)}`);
             }
         };
-    const promptV1 = promptOn(v1Client);
+    const promptV1 = promptOn(v1, v1Client);
 
     const driveHistorian = async (
         prompt: PromptDriver,
@@ -746,6 +748,7 @@ beforeAll(async () => {
     const syntheticParts = (() => {
         const db = new Database(fixture.openCodeDbPath, { readonly: true, fileMustExist: true });
         try {
+            db.exec("PRAGMA busy_timeout = 5000");
             return db
                 .prepare(
                     `SELECT DISTINCT message_id AS id FROM part
@@ -838,6 +841,7 @@ beforeAll(async () => {
     const markerEvidence = (() => {
         const db = new Database(fixture.openCodeDbPath, { readonly: true, fileMustExist: true });
         try {
+            db.exec("PRAGMA busy_timeout = 5000");
             const marker = db
                 .prepare(
                     `SELECT json_extract(data, '$.parentID') AS boundaryId,
@@ -927,6 +931,7 @@ beforeAll(async () => {
     const convertedMarkerCount = (() => {
         const db = new Database(fixture.openCodeDbPath, { readonly: true, fileMustExist: true });
         try {
+            db.exec("PRAGMA busy_timeout = 5000");
             const row = db
                 .prepare(
                     "SELECT COUNT(*) AS count FROM session_message WHERE id = ? AND type = 'compaction'",
@@ -965,6 +970,7 @@ beforeAll(async () => {
     const syntheticRowId = (() => {
         const db = new Database(fixture.openCodeDbPath, { readonly: true, fileMustExist: true });
         try {
+            db.exec("PRAGMA busy_timeout = 5000");
             const rows = db
                 .prepare(
                     "SELECT id FROM session_message WHERE session_id = ? AND type = 'synthetic' ORDER BY seq",
@@ -1108,7 +1114,7 @@ beforeAll(async () => {
         if (!backStopped) await back.stop();
     });
     const backClient = sdk.createOpencodeClient({ baseUrl: back.url }) as unknown as V1Client;
-    const promptBack = promptOn(backClient);
+    const promptBack = promptOn(back, backClient);
 
     const backFirstRequest = mock.requests().length;
     await promptBack("first prompt back on the old host");

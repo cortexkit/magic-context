@@ -26,6 +26,7 @@ import {
 } from "./compartment-runner";
 import { runCompartmentAgent } from "./compartment-runner-incremental";
 import type { RecompProgress } from "./compartment-runner-types";
+import { requestPendingMaterialization } from "./pending-materialization";
 import {
     describeBoundaryDiagnostics,
     hasRunnableCompartmentWindow,
@@ -38,9 +39,9 @@ import { setRecompStarting, setRecompTerminal } from "./recomp-orchestrator";
 import { sendStatusNotification } from "./send-session-notification";
 
 export interface ManagedWrapupContext extends ManagedRecompContext {
+    memoryInjectionBudgetTokens?: number;
     contextLimit: number;
     executeThresholdPercentage: number;
-    hasPendingNaturalBust?: (sessionId: string) => boolean;
     runCompartmentAgentForWrapup?: typeof runCompartmentAgent;
     wrapupLeaseWaitTimeoutMs?: number;
 }
@@ -105,11 +106,6 @@ function formatAlreadyRunningMessage(state: ReturnType<typeof getWrapupInProgres
     const through =
         state.lastCompartmentEnd > 0 ? ` through message ${state.lastCompartmentEnd}` : "";
     return `/ctx-wrapup is already running for this session${chunk}${through}. Wait for it to finish, then run /ctx-wrapup again if more history remains.`;
-}
-
-function appendFlushHint(ctx: ManagedWrapupContext, sessionId: string, message: string): string {
-    if (ctx.hasPendingNaturalBust?.(sessionId)) return message;
-    return `${message} If you want it applied on the very next message, run /ctx-flush first.`;
 }
 
 function buildPlan(
@@ -251,6 +247,7 @@ async function runOneWrapupIteration(args: {
         historianTurnTwoIsEnabled: ctx.historianTurnTwoIsEnabled,
         historianExpandTools: ctx.historianExpandTools,
         memoryEnabled: ctx.memoryEnabled,
+        memoryInjectionBudgetTokens: ctx.memoryInjectionBudgetTokens,
         autoPromote: ctx.autoPromote,
         // User-memory collection is forwarded on the same gate as every other
         // historian surface: wrapup chunks persist user observations exactly when
@@ -370,8 +367,8 @@ async function runStartedWrapup(
         return `## Magic Wrapup — Skipped\n\n${message}`;
     }
 
-    const startLastEnd = getLastCompartmentEndMessage(ctx.db, sessionId);
-    const startCompartmentCount = getCompartments(ctx.db, sessionId).length;
+    let startLastEnd = getLastCompartmentEndMessage(ctx.db, sessionId);
+    let startCompartmentCount = getCompartments(ctx.db, sessionId).length;
     let chunkIndex = 0;
     let lastEnd = startLastEnd;
     let stoppedForFailure = false;
@@ -423,6 +420,11 @@ async function runStartedWrapup(
         if (activeAtStart === "timeout") {
             stoppedForFailure = true;
             stoppedReason = "Timed out waiting for the active historian run.";
+        } else {
+            // An already-running historian may have covered the target while
+            // wrapup waited. Its rows are not a publication by this command.
+            startLastEnd = lastEnd = getLastCompartmentEndMessage(ctx.db, sessionId);
+            startCompartmentCount = getCompartments(ctx.db, sessionId).length;
         }
 
         // The command blocks until the drain finishes and fires no message events,
@@ -583,8 +585,18 @@ async function runStartedWrapup(
     } catch {
         // Best-effort: normal historian recovery disarm remains the backstop.
     }
-    const base = `Wrapped up ${messagesWrapped} messages into ${compartmentsCreated} compartments. The compacted history is queued and materializes on your next message.`;
-    const message = appendFlushHint(ctx, sessionId, base);
+    let message = `Wrapped up ${messagesWrapped} messages into ${compartmentsCreated} compartments.`;
+    // Publish the intent once, after the whole run succeeds, rather than rewriting
+    // the served history once for every chunk or after a partial failure.
+    if (compartmentsCreated > 0) {
+        requestPendingMaterialization(
+            ctx.liveSessionState.pendingMaterializationSessions,
+            sessionId,
+            "user_wrapup",
+        );
+        message +=
+            " The compacted history applies on your next message, or on the next rebuild if the host restarts first.";
+    }
     setRecompTerminal(ctx.liveSessionState, sessionId, "done", message);
     return message;
 }

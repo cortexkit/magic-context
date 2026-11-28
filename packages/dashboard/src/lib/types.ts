@@ -304,7 +304,6 @@ export interface SessionMessageRow {
   timestamp_ms: number;
   role: string;
   text_preview: string;
-  raw_json: unknown;
 }
 
 export interface PiCompactionEntry {
@@ -358,6 +357,8 @@ export interface ProjectCard {
   memory_count: number;
   workspace_name: string | null;
   last_activity_ms: number;
+  /** The home directory, which can never join a workspace. */
+  is_home_project: boolean;
 }
 
 export interface Compartment {

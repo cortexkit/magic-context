@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 
+import { selectRustShard } from "./mode-selection";
 import {
     emptyRustSelectionAllowed,
     filesForMode,
@@ -7,13 +8,8 @@ import {
     type ValidationResult,
     validateModeManifest,
 } from "./validate-mode-manifest";
-import durations from "./shard-durations.json";
-import { selectWeightedShard } from "./select-weighted-shard";
 
-/** The validated manifest owns membership; historical timings only affect assignment. */
-export function selectRustShard(files: string[], spec: string): string[] {
-    return selectWeightedShard(files, spec, durations.seconds.rust);
-}
+export { selectRustShard } from "./mode-selection";
 
 /**
  * Select one shard of the manifest's Rust list. A retired Rust lane has no

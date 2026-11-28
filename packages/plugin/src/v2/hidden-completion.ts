@@ -63,6 +63,7 @@ export interface V2HiddenCompletionOptions {
     openReader: () => HiddenChildRows & { close?: () => void };
     ensureAgent?(): Promise<void>;
     generation?: string;
+    hostVersion?: string;
     /** Maximum time shutdown waits for the host to remove a child. */
     removalTimeoutMs?: number;
     /**
@@ -250,6 +251,43 @@ function sumRowUsage(rows: readonly StoreRow<"assistant">[]): HiddenCompletion["
     );
 }
 
+function isLengthCapped(row: StoreRow): boolean {
+    return row.data.finish === "length" || row.data.finish === "max_tokens";
+}
+
+// Match the instruction verbatim as observed on OpenCode 2.1.0–2.4.2. If the
+// host changes it, scanning the continuation chain stops and usage counts every repeat.
+// That reports more usage, never less.
+const OUTPUT_LIMIT_CONTINUATION_TEXT =
+    "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
+
+function outputLimitChainStart(rows: readonly StoreRow[], finalSeq: number): number {
+    let firstSeq = finalSeq;
+    // OpenCode stores a synthetic user instruction, not a flag on the assistant.
+    // Walk only those instructions between consecutive capped replies, so earlier
+    // tool steps and any real user input end the chain.
+    for (let i = rows.findIndex((row) => row.seq === finalSeq); i >= 2; i -= 2) {
+        const instruction = rows[i - 1];
+        const prior = rows[i - 2];
+        if (
+            instruction?.type !== "synthetic" ||
+            instruction.data.text !== OUTPUT_LIMIT_CONTINUATION_TEXT ||
+            prior?.type !== "assistant" ||
+            !isLengthCapped(prior) ||
+            prior.data.content?.some(
+                (part) =>
+                    part.type === "tool" ||
+                    part.type === "tool-call" ||
+                    part.type === "tool-result",
+            )
+        ) {
+            break;
+        }
+        firstSeq = prior.seq;
+    }
+    return firstSeq;
+}
+
 /**
  * Rebuild the child's assistant text and tool calls in the host message shape the dreamer validators read
  * (`state.status`, `state.input`, `state.output`), matching what the OpenCode 1 transport
@@ -428,7 +466,7 @@ async function awaitAssistantRow(
     afterSeq: number,
     deadline: number,
     signal?: AbortSignal,
-): Promise<StoreRow<"assistant">> {
+): Promise<{ row: StoreRow<"assistant">; outputLimit?: true }> {
     for (;;) {
         // Checked before reading: a cancelled run must not open another reader.
         const refusedBefore = localFailure();
@@ -443,6 +481,20 @@ async function awaitAssistantRow(
         if (refused) throw refused;
         if (newIdle && (!newAssistant || newIdle.seq > newAssistant.seq)) {
             const outcome = newIdle.data.outcome;
+            const error = newIdle.data.error;
+            // OpenCode fails the session after its own continuations hit the output limit,
+            // but the last assistant row still holds a completed, truncated reply.
+            if (
+                outcome === "failed" &&
+                newAssistant &&
+                isLengthCapped(newAssistant) &&
+                error &&
+                typeof error === "object" &&
+                "type" in error &&
+                error.type === "output-limit"
+            ) {
+                return { row: newAssistant, outputLimit: true };
+            }
             if (outcome === "failed" || outcome === "interrupted") {
                 const sessionError = (await readSessionError()) ?? newAssistant?.data.error;
                 const details = [
@@ -456,7 +508,7 @@ async function awaitAssistantRow(
                       })
                     : new HiddenProviderError(details.join("; "), { hostError: sessionError });
             }
-            if (outcome === "succeeded" && newAssistant) return newAssistant;
+            if (outcome === "succeeded" && newAssistant) return { row: newAssistant };
         }
         if (newAssistant) {
             const outcome = assistantOutcome(newAssistant);
@@ -480,7 +532,7 @@ async function awaitAssistantRow(
                 });
             }
             if (typeof newAssistant.data.finish === "string" || outcome === "succeeded") {
-                return newAssistant;
+                return { row: newAssistant };
             }
         }
         if (Date.now() >= deadline) {
@@ -550,12 +602,13 @@ export async function createV2HiddenCompletionExecutor(
         host,
         (input) => removeSession.call(host, input),
         {
+            db: options.db,
             hook: options.hook,
             generation,
+            hostVersion: options.hostVersion,
             keepSubagents: options.keepSubagents === true,
             log: note,
             removalTimeoutMs: options.removalTimeoutMs,
-            directory: options.directory,
         },
     );
 
@@ -865,6 +918,7 @@ export async function createV2HiddenCompletionExecutor(
             run.attempt = { child: attempt, baseline };
             options.hook.registerAttempt(marker, attempt);
             const deadline = Date.now() + run.identity.timeoutMs;
+            lifecycle.extendDeadline(run.child, deadline);
             const budget = run.budget;
             if (budget?.snapshot().finalizeFired) {
                 throw new DreamTokenBudgetExceeded(run.child.id, budget.snapshot().spent);
@@ -1015,7 +1069,7 @@ export async function createV2HiddenCompletionExecutor(
                     aborted,
                     ...(budget ? [budgetStopped] : []),
                 ]);
-                const row = await Promise.race([
+                const { row, outputLimit } = await Promise.race([
                     awaitAssistantRow(
                         options.openReader,
                         async () => {
@@ -1056,10 +1110,18 @@ export async function createV2HiddenCompletionExecutor(
                     typeof value === "number" && Number.isFinite(value) ? value : undefined;
                 // A refused tool still consumes a model step. Count every assistant
                 // row in this attempt, excluding earlier runs on a reused carrier.
-                const steps = withReader(
+                const attemptRows = withReader(
                     options.openReader,
-                    (reader) => reader.assistantSince?.(run.child.id, baseline) ?? [row],
-                ).filter((step) => step.seq > baseline && step.seq <= row.seq);
+                    (reader) =>
+                        (outputLimit
+                            ? reader.range?.(run.child.id, baseline, row.seq)
+                            : undefined) ??
+                        reader.assistantSince?.(run.child.id, baseline) ?? [row],
+                );
+                const steps = attemptRows.filter(
+                    (step): step is StoreRow<"assistant"> =>
+                        step.type === "assistant" && step.seq > baseline && step.seq <= row.seq,
+                );
                 // Short runs can settle before the first poll; also collect the final
                 // step of longer runs without charging previously polled steps twice.
                 const exceeded = chargeBudgetRows(steps);
@@ -1067,12 +1129,24 @@ export async function createV2HiddenCompletionExecutor(
                     await interruptAndRetire(run, "token-budget");
                     throw exceeded;
                 }
-                const reportedUsage = steps.some(
+                const cappedChainStart = outputLimit
+                    ? outputLimitChainStart(attemptRows, row.seq)
+                    : row.seq;
+                // Report every earlier real step and the returned reply. In a continuation chain
+                // this is the host's last repeat, whose input is larger because it includes the
+                // earlier replies and instructions. The local budget still charges every request.
+                const usageRows =
+                    cappedChainStart < row.seq
+                        ? steps.filter(
+                              (step) => step.seq < cappedChainStart || step.seq === row.seq,
+                          )
+                        : steps;
+                const reportedUsage = usageRows.some(
                     (step) =>
                         tokenNumber(step.data.tokens?.input) !== undefined ||
                         tokenNumber(step.data.tokens?.output) !== undefined,
                 );
-                const usage = sumRowUsage(steps);
+                const usage = sumRowUsage(usageRows);
                 // A host promise may resolve at the same instant as cancellation.
                 // Never publish a completion after the child has been retired.
                 if (request.signal?.aborted || run.retired || Date.now() >= deadline) {
@@ -1105,7 +1179,7 @@ export async function createV2HiddenCompletionExecutor(
                     // and floor omitted components to zero. With no numeric usage,
                     // use the local meter so budget accounting remains finite.
                     usage: reportedUsage ? usage : meter(system, promptText(request), text ?? ""),
-                    lengthCapped: ["length", "max_tokens"].includes(row.data.finish ?? ""),
+                    lengthCapped: outputLimit || isLengthCapped(row),
                     providerId: row.data.model?.providerID ?? requested.providerID,
                     modelId: row.data.model?.id ?? requested.modelID,
                     attemptedModel: requestedRef,

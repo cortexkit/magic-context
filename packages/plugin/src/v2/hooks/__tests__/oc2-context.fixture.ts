@@ -5,7 +5,7 @@ import { join } from "node:path";
 import * as configLoader from "../../../config";
 import { MagicContextConfigSchema } from "../../../config/schema/magic-context";
 import { appendCompartments } from "../../../features/magic-context/compartment-storage";
-import { closeDatabase, openDatabase } from "../../../features/magic-context/storage";
+import { closeDatabase } from "../../../features/magic-context/storage";
 import { sessionRenderCacheSelect } from "../../../features/magic-context/storage-session-cache";
 import { resetCtxReduceRegisteredGloballyForTest } from "../../../hooks/magic-context/ctx-reduce-availability";
 import { resetLkgSlotsForTest } from "../../../hooks/magic-context/lkg-slot";
@@ -81,6 +81,8 @@ export async function oc2ContextFixture(
         limit = { context: 1000000 } as { context: number; input?: number; output?: number },
         /** Further plugin settings, merged over the fixture's own. */
         configOverrides = {} as Record<string, unknown>,
+        listModels = undefined as V2Context["model"]["list"] | undefined,
+        mockStorageBoot = true,
         eventStream = (_options: { signal: AbortSignal }): AsyncIterable<unknown> =>
             (async function* () {})(),
     } = {},
@@ -139,7 +141,9 @@ export async function oc2ContextFixture(
     const load = spyOn(configLoader, "loadPluginConfigDetailed").mockReturnValue({
         config,
     } as ReturnType<typeof configLoader.loadPluginConfigDetailed>);
-    const probe = spyOn(storageGate, "probeV2StorageAtBoot").mockResolvedValue(db);
+    const probe = mockStorageBoot
+        ? spyOn(storageGate, "probeV2StorageAtBoot").mockResolvedValue(db)
+        : undefined;
     const logs = spyOn(logger, "sessionLog");
     const storage = new Map<string, unknown>();
     let hooks = new Map<string, (draft: SessionContext) => Promise<void>>();
@@ -148,7 +152,7 @@ export async function oc2ContextFixture(
         location: { directory: root },
         agent: { transform: async () => {}, reload: async () => {} },
         model: {
-            list: () => [{ id: model, providerID: provider, limit }],
+            list: listModels ?? (() => [{ id: model, providerID: provider, limit }]),
         },
         storage: {
             get: async (key: string) => storage.get(key),
@@ -301,6 +305,39 @@ export async function oc2ContextFixture(
     const ordinalOf = (id: string) => rows.findIndex((row) => row.id === id) + 1;
     let compartments = 0;
     let coveredThrough = -1;
+    /**
+     * Store a completed summary checkpoint after the existing rows and keep
+     * the newest `windowRows` rows as the host's window after it.
+     */
+    const storeCheckpoint = (summary: string, windowRows: number) => {
+        const id = `fold-${seed}-${rows.length}`;
+        hostWindowStart = rows.length - windowRows;
+        providerWindow = undefined;
+        // 2.1.0 names the first row it kept after the checkpoint.
+        const metadata =
+            host === "2.1.0" ? { metadata: { keepID: rows[hostWindowStart]!.id } } : {};
+        raw.prepare(
+            "INSERT INTO session_message(id,session_id,type,seq,time_created,data) VALUES (?,?,?,?,?,?)",
+        ).run(
+            id,
+            session,
+            "compaction",
+            nextSeq++,
+            Date.now(),
+            JSON.stringify({
+                status: "completed",
+                summary,
+                time: { completed: Date.now() },
+                ...metadata,
+            }),
+        );
+        checkpoint = {
+            id,
+            role: "user",
+            content: [{ type: "text", text: `<summary>\n${summary}\n</summary>` }],
+            ...metadata,
+        };
+    };
     return {
         db,
         raw,
@@ -344,6 +381,13 @@ export async function oc2ContextFixture(
                 logs: logs.mock.calls.slice(before).map((args) => args.map(String).join(" ")),
             };
         },
+        async generate(question: string, editInput?: (draft: SessionContext) => void) {
+            const draft = inputDraft();
+            editInput?.(draft);
+            draft.messages.push({ role: "user", content: [{ type: "text", text: question }] });
+            await hooks.get("generate")!(draft);
+            return draft;
+        },
         /** A pass whose refusal is returned rather than thrown. */
         async attempt() {
             const draft = inputDraft();
@@ -365,8 +409,13 @@ export async function oc2ContextFixture(
                 logs: logs.mock.calls.slice(before).map((args) => args.map(String).join(" ")),
             };
         },
-        /** Publish the next compartment, covering rows through `endIndex` (a served row). */
-        compartment(endIndex: number) {
+        /**
+         * Publish the next compartment, covering rows through `endIndex` (a served
+         * row). With `endBlockIndex` it covers that row only through that block,
+         * as a summary written by the Rust module can, and the row's later
+         * blocks stay unsummarized.
+         */
+        compartment(endIndex: number, endBlockIndex?: number) {
             if (rows[endIndex]!.type === "system") throw new Error("boundary must be served");
             const sequence = compartments++;
             const startIndex = coveredThrough + 1;
@@ -378,6 +427,7 @@ export async function oc2ContextFixture(
                     endMessage: endIndex + 1,
                     startMessageId: rows[startIndex]!.id,
                     endMessageId: rows[endIndex]!.id,
+                    ...(endBlockIndex === undefined ? {} : { endBlockIndex }),
                     title: `Review history ${sequence}`,
                     content: prose.repeat(3),
                     p1: prose.repeat(3),
@@ -393,33 +443,29 @@ export async function oc2ContextFixture(
             const draft = structuredClone(lastDraft!);
             await hooks.get("compaction")!(draft);
             if (!draft.result) throw new Error("compaction hook supplied no summary");
-            const id = `fold-${seed}-${rows.length}`;
-            hostWindowStart = rows.length - windowRows;
-            providerWindow = undefined;
-            // 2.1.0 names the first row it kept after the checkpoint.
-            const metadata =
-                host === "2.1.0" ? { metadata: { keepID: rows[hostWindowStart]!.id } } : {};
-            raw.prepare(
-                "INSERT INTO session_message(id,session_id,type,seq,time_created,data) VALUES (?,?,?,?,?,?)",
-            ).run(
-                id,
-                session,
-                "compaction",
-                nextSeq++,
-                Date.now(),
-                JSON.stringify({
-                    status: "completed",
-                    summary: draft.result.summary,
-                    time: { completed: Date.now() },
-                    ...metadata,
-                }),
-            );
-            checkpoint = {
-                id,
-                role: "user",
-                content: [{ type: "text", text: `<summary>\n${draft.result.summary}\n</summary>` }],
-                ...metadata,
-            };
+            storeCheckpoint(draft.result.summary, windowRows);
+        },
+        /**
+         * The host asks for a checkpoint summary while no checkpoint row is
+         * running, as OpenCode 2.3.1+ does when it prepares a compaction in the
+         * background after a high-usage reply. Nothing is stored and nothing
+         * is cut; the hook's answer is returned.
+         */
+        async prepareCompaction() {
+            const draft = structuredClone(lastDraft ?? inputDraft());
+            await hooks.get("compaction")!(draft);
+            return draft.result;
+        },
+        /**
+         * The host folds with a summary its own model wrote, as it does when the
+         * compaction hook leaves the result unset (Magic Context's compaction
+         * off). The hook is asked first, as the host asks it, and must decline.
+         */
+        async hostFold(summary: string, windowRows = 3) {
+            const draft = structuredClone(lastDraft!);
+            await hooks.get("compaction")!(draft);
+            if (draft.result) throw new Error("compaction hook answered for the host");
+            storeCheckpoint(summary, windowRows);
         },
         /** A real running native checkpoint, optionally written by the V2
          * admission producer to exercise upgrading a V2 admission record.
@@ -632,7 +678,7 @@ export async function oc2ContextFixture(
         async cleanup() {
             await duties?.dispose();
             logs.mockRestore();
-            probe.mockRestore();
+            probe?.mockRestore();
             load.mockRestore();
             clock.mockRestore();
             _resetDreamTimerForTests();

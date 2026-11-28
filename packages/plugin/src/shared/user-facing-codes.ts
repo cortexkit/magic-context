@@ -14,6 +14,11 @@ export const USER_FACING_FAILURES = {
             "History compression is paused because this session's saved summaries no longer line up with its messages.",
         action: "Run /ctx-recomp to rebuild them.",
     },
+    fork_history_gap: {
+        code: "MC-H09",
+        sentence: "This fork's saved history has a gap.",
+        action: "Run /ctx-recomp to rebuild its history.",
+    },
     history_boundary_unresolved: {
         code: "MC-H04",
         sentence:
@@ -294,10 +299,13 @@ export type UserFacingTextStyle = "markdown" | "plain";
 export function renderUserFacingFailure(
     key: UserFacingFailureKey,
     style: UserFacingTextStyle = "markdown",
+    overrides?: { sentence?: string; action?: string },
 ): string {
     const failure = USER_FACING_FAILURES[key];
-    const action = style === "plain" ? failure.action.replaceAll("`", "") : failure.action;
-    return `${failure.sentence} ${action} (${failure.code})`;
+    const sentence = overrides?.sentence ?? failure.sentence;
+    const action = overrides?.action ?? failure.action;
+    const styledAction = style === "plain" ? action.replaceAll("`", "") : action;
+    return `${sentence}${styledAction ? ` ${styledAction}` : ""} (${failure.code})`;
 }
 
 export function userFacingFailureCode(key: UserFacingFailureKey): string {

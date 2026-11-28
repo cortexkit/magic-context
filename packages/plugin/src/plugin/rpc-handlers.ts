@@ -3,7 +3,7 @@
  * and returns typed responses for TUI consumption.
  */
 import { once } from "node:events";
-import { closeSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 
 import { COMPACTION_ENABLED_PATH, isCompactionEnabled } from "../config/agent-disable";
@@ -33,6 +33,7 @@ import {
     emptyMemoryImportanceHistogram,
     getActiveMemoryImportanceHistogram,
 } from "../features/magic-context/memory/memory-diagnostics";
+import { getProjectBindingWarning } from "../features/magic-context/memory/project-binding-notice";
 import {
     ProjectIdentityError,
     resolveProjectIdentity,
@@ -82,6 +83,8 @@ import {
     resolveContextLimit,
     resolveContextWindowGeometry,
     resolveExecuteThresholdDetail,
+    resolveOpenCodeWrapupWindow,
+    WRAPUP_WINDOW_UNAVAILABLE,
 } from "../hooks/magic-context/event-resolvers";
 import { executeFlush } from "../hooks/magic-context/execute-flush";
 import { formatEmbedStatusText } from "../hooks/magic-context/format-embed-status";
@@ -451,6 +454,7 @@ export function buildSidebarSnapshot(
             lastTransformError: meta?.last_transform_error
                 ? String(meta.last_transform_error)
                 : null,
+            projectBindingWarning: getProjectBindingWarning(db, sessionId),
             lastDreamerRunAt,
             projectIdentity,
             dreamerBacklog,
@@ -1204,9 +1208,14 @@ export function registerRpcHandlers(
         prepareHistorySession?: (sessionId: string) => void;
         /** Read the session's current host directory, not the plugin's pre-move cached directory. */
         readSessionDirectory?: (sessionId: string) => Promise<string | null>;
+        readSelectedSessionModel?: (
+            sessionId: string,
+        ) => Promise<{ providerID: string; modelID: string } | undefined>;
         storageDir?: string;
         getDebugMemoryHolders?: () => RuntimeDebugMemoryHolders | undefined;
         getDatabase?: () => Database | null;
+        /** Optional read-only diagnosis supplied by the OpenCode 2 adapter. */
+        readForkHistoryGap?: (db: Database, sessionId: string) => boolean;
     },
 ): void {
     const { directory, config, liveSessionState } = args;
@@ -1240,6 +1249,15 @@ export function registerRpcHandlers(
         });
     }
     const injectionBudgetTokens = config.memory?.injection_budget_tokens;
+    const showForkHistoryGap = (db: Database, sessionId: string) => {
+        if (!compactionEnabled) return false;
+        try {
+            return args.readForkHistoryGap?.(db, sessionId) === true;
+        } catch {
+            // An unreadable host store is not evidence of a history gap.
+            return false;
+        }
+    };
 
     rpcServer.handle("rescore", async (params) => {
         const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
@@ -1295,7 +1313,7 @@ export function registerRpcHandlers(
         const dir = String(params.directory ?? directory);
         const db = readDatabase();
         if (!db || !sessionId) return { error: "unavailable" };
-        return buildSidebarSnapshotRpcResponse(
+        const snapshot = buildSidebarSnapshotRpcResponse(
             db,
             sessionId,
             dir,
@@ -1304,6 +1322,9 @@ export function registerRpcHandlers(
             rawConfig,
             compactionEnabled,
         );
+        if (!snapshot.error && snapshot.disabled !== true && showForkHistoryGap(db, sessionId))
+            snapshot.forkHistoryGap = true;
+        return snapshot;
     });
 
     // A TUI whose session directory matched no discovery directory asks every
@@ -1347,6 +1368,7 @@ export function registerRpcHandlers(
             injectionBudgetTokens,
             compactionEnabled,
         );
+        if (showForkHistoryGap(db, sessionId)) detail.forkHistoryGap = true;
         // Name the tasks this host cannot run. Only the RPC boundary knows which
         // completion transport the host supplies, and a user who never sees the
         // list has no way to tell a task that is unavailable here from one that
@@ -1552,16 +1574,19 @@ export function registerRpcHandlers(
         const { runManagedWrapup } = await importPluginModule(
             () => import("../hooks/magic-context/wrapup-orchestrator"),
         );
-        const model = liveSessionState.liveModelBySession.get(sessionId);
-        const contextLimit = model
-            ? resolveContextLimit(model.providerID, model.modelID, { db, sessionID: sessionId })
-            : 128_000;
+        const model =
+            (await args.readSelectedSessionModel?.(sessionId)) ??
+            liveSessionState.liveModelBySession.get(sessionId);
+        const window = resolveOpenCodeWrapupWindow(db, sessionId, model);
+        if (!window) return { ok: false, error: WRAPUP_WINDOW_UNAVAILABLE };
+        const { contextLimit, modelKey } = window;
         const ctx = {
             ...(await buildManagedCtx(db)),
+            memoryInjectionBudgetTokens: config.memory?.injection_budget_tokens,
             contextLimit,
             executeThresholdPercentage: resolveExecuteThresholdDetail(
                 config.execute_threshold_percentage ?? 65,
-                model ? `${model.providerID}/${model.modelID}` : undefined,
+                modelKey,
                 65,
                 {
                     tokensConfig: config.execute_threshold_tokens,
@@ -1569,10 +1594,6 @@ export function registerRpcHandlers(
                     sessionId,
                 },
             ).percentage,
-            hasPendingNaturalBust: (sid: string) =>
-                liveSessionState.historyRefreshSessions.has(sid) ||
-                liveSessionState.systemPromptRefreshSessions.has(sid) ||
-                liveSessionState.pendingMaterializationSessions.has(sid),
         };
         log(`[rpc] wrapup requested for session ${sessionId} (keep ${messagesToKeep})`);
         args.prepareHistorySession?.(sessionId);

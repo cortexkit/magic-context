@@ -162,7 +162,7 @@ pub fn apply_workspace_changes(
     add_members: Vec<crate::workspaces::WorkspaceMemberChange>,
     remove_members: Vec<String>,
     set_display_names: Vec<crate::workspaces::WorkspaceDisplayNameChange>,
-    share_categories: Vec<String>,
+    share_categories: Option<Vec<String>>,
 ) -> Result<(), String> {
     let path = state.get_db_path()?;
     let mut conn = db::open_readwrite(&path).map_err(|e| e.to_string())?;
@@ -977,12 +977,13 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 /// Run a binary with args, bounded by [`PROBE_TIMEOUT`]. `kill_on_drop` reaps
 /// the child when the future is dropped on timeout so orphans do not accumulate.
 async fn run_bounded_binary(program: &str, args: &[&str]) -> Option<String> {
-    let fut = tokio::process::Command::new(program)
-        .args(args)
-        .no_window()
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(PROBE_TIMEOUT, fut).await {
+    let mut command = tokio::process::Command::new(program);
+    command.args(args).no_window().kill_on_drop(true);
+    run_bounded_command(command).await
+}
+
+async fn run_bounded_command(mut command: tokio::process::Command) -> Option<String> {
+    match tokio::time::timeout(PROBE_TIMEOUT, command.output()).await {
         Ok(Ok(output)) if output.status.success() => {
             Some(String::from_utf8_lossy(&output.stdout).to_string())
         }
@@ -1001,29 +1002,107 @@ async fn run_bounded_binary(program: &str, args: &[&str]) -> Option<String> {
 ///
 /// Owned `String` arg (not `&str`): this lives in the commands module and an
 /// async fn with a reference input would trip Tauri's command macro rules.
+///
+/// `cwd` is `None` to keep the dashboard's own working directory.
 #[cfg(unix)]
-async fn run_via_login_shell(command: String) -> Option<String> {
+async fn run_via_login_shell(command: String, cwd: Option<PathBuf>) -> Option<String> {
     // Only the user's real login shell carries their version-manager PATH; a
     // bare /bin/sh fallback wouldn't, so skip when SHELL is unset.
     let shell = std::env::var("SHELL").ok()?;
-    let fut = tokio::process::Command::new(&shell)
-        .arg("-l")
-        .arg("-c")
-        .arg(&command)
-        .no_window()
-        .kill_on_drop(true)
-        .output();
-    match tokio::time::timeout(PROBE_TIMEOUT, fut).await {
-        Ok(Ok(output)) if output.status.success() => {
-            Some(String::from_utf8_lossy(&output.stdout).to_string())
-        }
-        _ => None,
+    run_in_login_shell(shell, command, cwd).await
+}
+
+#[cfg(unix)]
+async fn run_in_login_shell(
+    shell: String,
+    command: String,
+    cwd: Option<PathBuf>,
+) -> Option<String> {
+    run_bounded_command(login_shell_command(&shell, &command, cwd.as_deref())).await
+}
+
+#[cfg(unix)]
+fn login_shell_command(shell: &str, command: &str, cwd: Option<&Path>) -> tokio::process::Command {
+    let mut shell_command = tokio::process::Command::new(shell);
+    shell_command.arg("-l").arg("-c").arg(command);
+    if let Some(cwd) = cwd {
+        shell_command.current_dir(cwd);
     }
+    shell_command.no_window().kill_on_drop(true);
+    shell_command
 }
 
 #[cfg(not(unix))]
-async fn run_via_login_shell(_command: String) -> Option<String> {
+async fn run_via_login_shell(_command: String, _cwd: Option<PathBuf>) -> Option<String> {
     None
+}
+
+/// Build an OpenCode CLI probe that runs in `cwd`. OpenCode opens a project
+/// location in its working directory, so a probe that inherits the dashboard's
+/// directory (for an AppImage, its temporary mount) adds a false project (#964).
+fn opencode_probe_command(bin: &str, args: &[&str], cwd: &Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(bin);
+    command
+        .args(args)
+        .current_dir(cwd)
+        .no_window()
+        .kill_on_drop(true);
+    command
+}
+
+const NO_OPENCODE_PROBE_DIR: &str = "no safe working folder. Set MAGIC_CONTEXT_STORAGE_DIR to a folder outside the system temp folder and the AppImage mount, then restart the dashboard.";
+
+fn opencode_probe_dir() -> Option<PathBuf> {
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+    opencode_probe_dir_from(
+        log_parser::resolve_storage_dir(),
+        dirs::home_dir(),
+        &std::env::temp_dir(),
+        appdir.as_deref(),
+    )
+}
+
+fn opencode_probe_dir_from(
+    storage: Option<PathBuf>,
+    home: Option<PathBuf>,
+    temp: &Path,
+    appdir: Option<&Path>,
+) -> Option<PathBuf> {
+    let safe_dir = |dir: &Path| {
+        if !dir.is_absolute() {
+            return None;
+        }
+        let dir = dir.canonicalize().ok()?;
+        // A filesystem root (`/`, or a drive root on Windows) would let OpenCode open the
+        // whole filesystem as a project, for example with `HOME=/` in a container.
+        (dir.is_dir()
+            && dir.parent().is_some()
+            && opencode_probe_dir_outside(&dir, temp)
+            && appdir.map_or(true, |root| opencode_probe_dir_outside(&dir, root)))
+        .then_some(dir)
+    };
+
+    if let Some(dir) = storage.filter(|dir| dir.is_absolute()) {
+        match config::ensure_private_config_directory(&dir) {
+            Ok(()) => {
+                if let Some(dir) = safe_dir(&dir) {
+                    return Some(dir);
+                }
+            }
+            Err(err) => eprintln!(
+                "WARN: cannot prepare {} for the OpenCode probe ({err})",
+                dir.display()
+            ),
+        }
+    }
+    home.as_deref().and_then(safe_dir)
+}
+
+fn opencode_probe_dir_outside(dir: &Path, root: &Path) -> bool {
+    match root.canonicalize() {
+        Ok(root) => !dir.starts_with(root),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -1058,21 +1137,31 @@ async fn resolve_via_where(_tool: &str) -> Option<String> {
 }
 
 async fn opencode_cli_available() -> bool {
+    let Some(cwd) = opencode_probe_dir() else {
+        eprintln!("WARN: cannot check the OpenCode version: {NO_OPENCODE_PROBE_DIR}");
+        return false;
+    };
     for bin in opencode_cli_candidates() {
-        if run_bounded_binary(&bin, &["--version"]).await.is_some() {
+        if run_bounded_command(opencode_probe_command(&bin, &["--version"], &cwd))
+            .await
+            .is_some()
+        {
             return true;
         }
     }
 
     if cfg!(target_os = "windows") {
         if let Some(bin) = resolve_via_where("opencode").await {
-            if run_bounded_binary(&bin, &["--version"]).await.is_some() {
+            if run_bounded_command(opencode_probe_command(&bin, &["--version"], &cwd))
+                .await
+                .is_some()
+            {
                 return true;
             }
         }
     }
 
-    run_via_login_shell("opencode --version".to_string())
+    run_via_login_shell("opencode --version".to_string(), Some(cwd))
         .await
         .is_some()
 }
@@ -1174,14 +1263,15 @@ async fn probe_opencode_catalog(
     bin: &str,
     timeout: std::time::Duration,
     verbose: bool,
+    cwd: &Path,
 ) -> Result<OpencodeCatalog, String> {
-    let mut command = tokio::process::Command::new(bin);
-    command.arg("models");
-    if verbose {
-        command.arg("--verbose");
-    }
-    let output =
-        tokio::time::timeout(timeout, command.no_window().kill_on_drop(true).output()).await;
+    let args: &[&str] = if verbose {
+        &["models", "--verbose"]
+    } else {
+        &["models"]
+    };
+    let mut command = opencode_probe_command(bin, args, cwd);
+    let output = tokio::time::timeout(timeout, command.output()).await;
     match output {
         Err(_) => Err(format!(
             "Couldn't load models from OpenCode (timed out after {}s)",
@@ -1206,13 +1296,30 @@ async fn probe_opencode_catalog(
 async fn probe_opencode_models(
     bin: &str,
     timeout: std::time::Duration,
+    cwd: &Path,
 ) -> Result<Vec<String>, String> {
-    probe_opencode_catalog(bin, timeout, false)
+    probe_opencode_catalog(bin, timeout, false, cwd)
         .await
         .map(|catalog| catalog.models)
 }
 
 async fn discover_opencode_models() -> Result<OpencodeCatalog, String> {
+    discover_opencode_models_with(opencode_probe_dir(), discover_opencode_models_in).await
+}
+
+async fn discover_opencode_models_with<F>(
+    cwd: Option<PathBuf>,
+    probe: impl FnOnce(PathBuf) -> F,
+) -> Result<OpencodeCatalog, String>
+where
+    F: std::future::Future<Output = Result<OpencodeCatalog, String>>,
+{
+    let cwd =
+        cwd.ok_or_else(|| format!("Couldn't load models from OpenCode: {NO_OPENCODE_PROBE_DIR}"))?;
+    probe(cwd).await
+}
+
+async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, String> {
     let candidates = opencode_cli_candidates();
     let mut failure = None;
 
@@ -1225,12 +1332,12 @@ async fn discover_opencode_models() -> Result<OpencodeCatalog, String> {
     // not triggered by a model listing.
     for bin in &candidates {
         // Older/newer hosts may not expose verbose model metadata. IDs remain usable.
-        let catalog = match probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, true).await {
+        let catalog = match probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, true, &cwd).await {
             Ok(catalog) => Ok(catalog),
             Err(error) if error.contains("timed out") || error.contains("Couldn't run") => {
                 Err(error)
             }
-            Err(_) => probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, false).await,
+            Err(_) => probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, false, &cwd).await,
         };
         match catalog {
             Ok(models) => return Ok(models),
@@ -1241,7 +1348,8 @@ async fn discover_opencode_models() -> Result<OpencodeCatalog, String> {
 
     if cfg!(target_os = "windows") {
         if let Some(bin) = resolve_via_where("opencode").await {
-            if let Ok(models) = probe_opencode_catalog(&bin, MODEL_PROBE_TIMEOUT, false).await {
+            if let Ok(models) = probe_opencode_catalog(&bin, MODEL_PROBE_TIMEOUT, false, &cwd).await
+            {
                 return Ok(models);
             }
         }
@@ -1249,7 +1357,7 @@ async fn discover_opencode_models() -> Result<OpencodeCatalog, String> {
 
     // Login-shell fallback for version-manager (mise/nvm/fnm) installs the
     // hardcoded candidates can't enumerate — see run_via_login_shell.
-    if let Some(text) = run_via_login_shell("opencode models".to_string()).await {
+    if let Some(text) = run_via_login_shell("opencode models".to_string(), Some(cwd)).await {
         let models = parse_opencode_models_output(&text);
         if !models.is_empty() {
             return Ok(OpencodeCatalog {
@@ -1416,7 +1524,7 @@ async fn get_available_omp_models() -> Vec<String> {
         }
     }
 
-    if let Some(text) = run_via_login_shell("omp models --json".to_string()).await {
+    if let Some(text) = run_via_login_shell("omp models --json".to_string(), None).await {
         return parse_omp_models_output(&text);
     }
     Vec::new()
@@ -1495,7 +1603,7 @@ async fn discover_pi_models() -> Vec<String> {
 
     // Resolve Pi through the user's login shell before reporting an empty Pi
     // catalog. OMP discovery remains a separate harness-scoped catalog.
-    if let Some(text) = run_via_login_shell("pi --list-models".to_string()).await {
+    if let Some(text) = run_via_login_shell("pi --list-models".to_string(), None).await {
         let models = parse_pi_models_output(&text);
         if !models.is_empty() {
             return models;
@@ -1880,7 +1988,6 @@ mod tests {
             "XDG_DATA_HOME",
             "XDG_STATE_HOME",
             "XDG_RUNTIME_DIR",
-            "MAGIC_CONTEXT_STORAGE_DIR",
         ] {
             let root = std::env::var(key).expect("private root required");
             assert!(
@@ -1889,6 +1996,16 @@ mod tests {
                 temp.display()
             );
         }
+        let storage = PathBuf::from(
+            std::env::var_os("MAGIC_CONTEXT_STORAGE_DIR").expect("private probe folder required"),
+        );
+        assert!(storage.is_absolute() && storage.is_dir());
+        let storage = storage.canonicalize().expect("real probe folder");
+        assert!(
+            storage.ends_with("magic-context-opencode-probe-test"),
+            "use a dedicated magic-context-opencode-probe-test folder outside system temp"
+        );
+        assert_eq!(super::opencode_probe_dir(), Some(storage));
         assert!(
             std::env::var("OPENCODE_DB").is_ok(),
             "private DB name required"
@@ -1916,14 +2033,17 @@ mod tests {
             "",
         );
         let empty = crate::test_bin::write_test_executable("opencode", "#!/bin/sh\nexit 0\n", "");
+        let cwd = tempfile::tempdir().unwrap();
         let bin = slow.to_str().expect("UTF-8 path");
         let timeout = std::time::Duration::from_millis(30);
         // The failure text is printed: a stub that could not be started fails
         // this probe too, with a different error than the timeout.
-        let slow_error = probe_opencode_models(bin, timeout).await.unwrap_err();
+        let slow_error = probe_opencode_models(bin, timeout, cwd.path())
+            .await
+            .unwrap_err();
         assert!(slow_error.contains("timed out after 0s"), "{slow_error}");
         assert_eq!(
-            probe_opencode_models(bin, std::time::Duration::from_secs(2))
+            probe_opencode_models(bin, std::time::Duration::from_secs(2), cwd.path())
                 .await
                 .unwrap(),
             vec!["opencode/big-pickle"]
@@ -1933,10 +2053,269 @@ mod tests {
         // for a malware scan) from surfacing as a timeout instead.
         let bin = empty.to_str().expect("UTF-8 path");
         assert!(
-            probe_opencode_models(bin, std::time::Duration::from_secs(2))
+            probe_opencode_models(bin, std::time::Duration::from_secs(2), cwd.path())
                 .await
                 .unwrap_err()
                 .contains("returned no models")
+        );
+    }
+
+    // #964: OpenCode opens a project location in its working directory. The
+    // probe must not inherit the dashboard's own directory (an AppImage mount).
+    #[test]
+    fn opencode_probe_command_carries_probe_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let command =
+            super::opencode_probe_command("opencode", &["models", "--verbose"], dir.path());
+        let std_command = command.as_std();
+        assert_eq!(std_command.get_current_dir(), Some(dir.path()));
+        assert_eq!(std_command.get_program(), "opencode");
+        assert_eq!(
+            std_command.get_args().collect::<Vec<_>>(),
+            vec!["models", "--verbose"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_shell_command_carries_probe_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = super::login_shell_command("/bin/sh", "opencode models", Some(dir.path()));
+        let std_command = command.as_std();
+        assert_eq!(std_command.get_current_dir(), Some(dir.path()));
+        assert_eq!(
+            std_command.get_args().collect::<Vec<_>>(),
+            vec!["-l", "-c", "opencode models"]
+        );
+        // Pi and OMP keep their earlier behaviour.
+        let inherited = super::login_shell_command("/bin/sh", "pi --list-models", None);
+        assert_eq!(inherited.as_std().get_current_dir(), None);
+    }
+
+    #[test]
+    fn opencode_probe_dir_creates_private_storage_dir() {
+        let (_root, temp, home) = probe_dir_fixture();
+        let storage = home.join(".local/share/cortexkit/magic-context");
+        assert_eq!(
+            super::opencode_probe_dir_from(Some(storage.clone()), Some(home), &temp, None),
+            Some(storage.clone())
+        );
+        assert!(storage.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&storage).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+    }
+
+    #[test]
+    fn opencode_probe_dir_falls_back_to_home_not_process_dir() {
+        let (root, temp, home) = probe_dir_fixture();
+        let blocker = root.path().join("file");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        assert_eq!(
+            super::opencode_probe_dir_from(
+                Some(blocker.join("magic-context")),
+                Some(home.clone()),
+                &temp,
+                None,
+            ),
+            Some(home.clone())
+        );
+        assert_eq!(
+            super::opencode_probe_dir_from(None, Some(home.clone()), &temp, None),
+            Some(home)
+        );
+    }
+
+    fn probe_dir_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let real_root = root.path().canonicalize().unwrap();
+        let temp = real_root.join("temp");
+        let home = real_root.join("home");
+        std::fs::create_dir(&temp).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        (root, temp, home)
+    }
+
+    #[test]
+    fn opencode_probe_dir_is_none_without_storage_or_home() {
+        let (_root, temp, _home) = probe_dir_fixture();
+        assert_eq!(
+            super::opencode_probe_dir_from(None, None, &temp, None),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_discovery_skips_probe_without_safe_folder() {
+        let called = std::cell::Cell::new(false);
+        let result = super::discover_opencode_models_with(None, |_| {
+            called.set(true);
+            std::future::ready(Ok(super::OpencodeCatalog::default()))
+        })
+        .await;
+
+        assert_eq!(
+            result.unwrap_err(),
+            "Couldn't load models from OpenCode: no safe working folder. Set MAGIC_CONTEXT_STORAGE_DIR to a folder outside the system temp folder and the AppImage mount, then restart the dashboard."
+        );
+        assert!(!called.get());
+    }
+
+    #[test]
+    fn opencode_probe_dir_rejects_temp_storage_overrides() {
+        let (_root, temp, home) = probe_dir_fixture();
+        for storage in [temp.clone(), temp.join("magic-context")] {
+            assert_eq!(
+                super::opencode_probe_dir_from(Some(storage), Some(home.clone()), &temp, None),
+                Some(home.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_probe_dir_rejects_appdir_storage_override() {
+        let (root, temp, home) = probe_dir_fixture();
+        let appdir = root.path().canonicalize().unwrap().join("appimage");
+        std::fs::create_dir(&appdir).unwrap();
+        for storage in [appdir.clone(), appdir.join("magic-context")] {
+            assert_eq!(
+                super::opencode_probe_dir_from(
+                    Some(storage),
+                    Some(home.clone()),
+                    &temp,
+                    Some(&appdir)
+                ),
+                Some(home.clone())
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_probe_dir_rejects_unsafe_home_fallback() {
+        let (_root, temp, home) = probe_dir_fixture();
+        let appdir = home.join("appimage");
+        std::fs::create_dir(&appdir).unwrap();
+        for unsafe_home in [temp.clone(), appdir.clone()] {
+            assert_eq!(
+                super::opencode_probe_dir_from(None, Some(unsafe_home), &temp, Some(&appdir)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_probe_dir_rejects_filesystem_root_home() {
+        let (_root, temp, _home) = probe_dir_fixture();
+        let fs_root = temp.ancestors().last().unwrap().to_path_buf();
+        assert_eq!(
+            super::opencode_probe_dir_from(None, Some(fs_root), &temp, None),
+            None
+        );
+    }
+
+    #[test]
+    fn opencode_probe_dir_rejects_filesystem_root_storage_override() {
+        let (_root, temp, home) = probe_dir_fixture();
+        let fs_root = temp.ancestors().last().unwrap().to_path_buf();
+        assert_eq!(
+            super::opencode_probe_dir_from(Some(fs_root), Some(home.clone()), &temp, None),
+            Some(home)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_probe_dir_checks_real_path_after_storage_creation() {
+        let (_root, temp, home) = probe_dir_fixture();
+        let link = home.join("link");
+        std::os::unix::fs::symlink(&temp, &link).unwrap();
+        assert_eq!(
+            super::opencode_probe_dir_from(
+                Some(link.join("magic-context")),
+                Some(home.clone()),
+                &temp,
+                None
+            ),
+            Some(home)
+        );
+    }
+
+    #[test]
+    fn opencode_probe_dir_rejects_relative_storage_dir() {
+        let (_root, temp, home) = probe_dir_fixture();
+        let relative =
+            std::path::PathBuf::from(format!("mc-probe-relative-{}", std::process::id()));
+        assert_eq!(
+            super::opencode_probe_dir_from(Some(relative.clone()), Some(home.clone()), &temp, None),
+            Some(home)
+        );
+        assert!(!relative.exists(), "a relative folder must not be created");
+    }
+
+    #[test]
+    fn storage_dir_treats_blank_xdg_data_home_as_unset() {
+        // Resolve only: the probe would create the folder in the real home
+        // on Windows, where `dirs` ignores HOME.
+        let mut env = crate::test_env::EnvGuard::new();
+        env.remove("MAGIC_CONTEXT_STORAGE_DIR");
+        env.set("XDG_DATA_HOME", "  ");
+        let expected = dirs::home_dir().map(|home| {
+            home.join(".local")
+                .join("share")
+                .join("cortexkit")
+                .join("magic-context")
+        });
+        assert_eq!(crate::log_parser::resolve_storage_dir(), expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_model_probes_run_in_probe_working_directory() {
+        // The stub writes its own working directory into a marker file there.
+        let opencode = crate::test_bin::write_test_executable(
+            "opencode",
+            "#!/bin/sh\npwd -P > probe-cwd\nprintf 'opencode/big-pickle\\n'\n",
+            "",
+        );
+        let bin = opencode.to_str().expect("UTF-8 path");
+        for verbose in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let catalog = super::probe_opencode_catalog(
+                bin,
+                std::time::Duration::from_secs(5),
+                verbose,
+                dir.path(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(catalog.models, vec!["opencode/big-pickle"]);
+            let recorded = std::fs::read_to_string(dir.path().join("probe-cwd")).unwrap();
+            assert_eq!(
+                Path::new(recorded.trim()),
+                dir.path().canonicalize().unwrap()
+            );
+        }
+
+        let shell = crate::test_bin::write_test_executable(
+            "login-shell",
+            "#!/bin/sh\npwd -P > shell-cwd\nprintf 'opencode/big-pickle\\n'\n",
+            "",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let output = super::run_in_login_shell(
+            shell.to_str().expect("UTF-8 path").to_string(),
+            "opencode models".to_string(),
+            Some(dir.path().to_path_buf()),
+        )
+        .await;
+        assert_eq!(output.as_deref(), Some("opencode/big-pickle\n"));
+        let recorded = std::fs::read_to_string(dir.path().join("shell-cwd")).unwrap();
+        assert_eq!(
+            Path::new(recorded.trim()),
+            dir.path().canonicalize().unwrap()
         );
     }
 
@@ -2058,6 +2437,7 @@ mod tests {
             bin.to_str().unwrap(),
             std::time::Duration::from_secs(2),
             true,
+            &std::env::temp_dir(),
         )
         .await
         .unwrap();

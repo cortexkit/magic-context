@@ -1,9 +1,8 @@
 import { z } from "zod";
-import type { RunnerClassification, RunnerMeterStep } from "./cache-bust-runner-classification";
+import { runnerIdleExpiry, type RunnerClassification, type RunnerMeterStep } from "./cache-bust-runner-classification";
 
 export const ZERO_READ_WAVE_WINDOW_MS = 10 * 60_000;
-export const ZERO_READ_WAVE_LIFETIME_MS = 6 * 3_600_000;
-export const ZERO_READ_WAVE_SUMMARY_MS = 30 * 60_000;
+const ZERO_READ_WAVE_QUIET_MS = 15 * 60_000;
 
 const time = z.number().finite().nonnegative();
 const memberSchema = z.object({
@@ -12,6 +11,10 @@ const memberSchema = z.object({
     at: time,
     written: time,
     previousStepAt: time,
+    // Present only when Astrocyte named an account change and the runner's
+    // account facts differ between the two steps: the first 8 characters of
+    // each hashed account ref.
+    account: z.object({ from: z.string(), to: z.string() }).optional(),
 });
 export const runnerWaveStateSchema = z.object({
     candidates: z.array(memberSchema).default([]),
@@ -19,7 +22,6 @@ export const runnerWaveStateSchema = z.object({
         startedAt: time,
         members: z.array(memberSchema),
         summarizedMembers: time,
-        lastSummaryAt: time.optional(),
     }).optional(),
 });
 export type RunnerWaveMember = z.infer<typeof memberSchema>;
@@ -27,17 +29,27 @@ export type RunnerWaveState = z.infer<typeof runnerWaveStateSchema>;
 export type RunnerZeroReadWave = NonNullable<RunnerWaveState["open"]>;
 export const emptyRunnerWaveState = (): RunnerWaveState => ({ candidates: [] });
 
+export function runnerWaveClosesAt(wave: RunnerZeroReadWave): number {
+    const newest = wave.members.reduce((latest, member) => Math.max(latest, member.at), wave.startedAt);
+    return newest + ZERO_READ_WAVE_QUIET_MS;
+}
+
 /** Advance in step order, then to scan time only once the backlog is drained. */
 export function advanceRunnerWave(state: RunnerWaveState, at: number): RunnerZeroReadWave | undefined {
     state.candidates = state.candidates.filter((member) => member.at >= at - ZERO_READ_WAVE_WINDOW_MS);
-    if (!state.open || at < state.open.startedAt + ZERO_READ_WAVE_LIFETIME_MS) return;
+    if (!state.open || at < runnerWaveClosesAt(state.open)) return;
     const closed = state.open;
     delete state.open;
     state.candidates = [];
     return closed;
 }
 
-/** Recorded causes keep their own classification; only unexplained rewrites join. */
+/**
+ * Recorded causes keep their own classification; only unexplained rewrites join,
+ * and those Astrocyte proved were an account change. A zero-read wave is what an
+ * account that stopped being given looks like, so a proven move between accounts
+ * still groups with the other sessions it moved.
+ */
 export function observeRunnerWave(
     state: RunnerWaveState,
     identity: { session: string; harness: string },
@@ -45,10 +57,21 @@ export function observeRunnerWave(
     current: RunnerMeterStep,
     classification: RunnerClassification,
 ): { member?: RunnerWaveMember; opened?: RunnerZeroReadWave; superseded?: RunnerZeroReadWave } {
-    if (classification.class !== "unexplained" || current.read !== 0 || current.write < 20_000 ||
+    const accountChange = classification.class === "scope_changed" && classification.cause === "account_or_model_changed";
+    if ((classification.class !== "unexplained" && !accountChange) || current.read !== 0 || current.write < 20_000 ||
         (previous.prompt ?? previous.read + previous.write) < 20_000 || previous.model !== current.model) return {};
+    // A change of account can be real even when there is no warm cache left to lose.
+    if (runnerIdleExpiry(previous.at, current.facts?.started_at_ms ?? current.at, {
+        cacheTtlMs: previous.facts?.cache_ttl_ms,
+        previousCompletedAt: previous.facts?.finished_at_ms,
+    })) return {};
+    const before = previous.facts?.account_ref;
+    const after = current.facts?.account_ref;
     const member: RunnerWaveMember = {
         ...identity, at: current.at, written: current.write, previousStepAt: previous.at,
+        ...(accountChange && before !== undefined && after !== undefined && before !== after
+            ? { account: { from: before.slice(0, 8), to: after.slice(0, 8) } }
+            : {}),
     };
     if (state.open) {
         // A member's second rewrite stays its own urgent event.
@@ -76,10 +99,32 @@ export function observeRunnerWave(
     return { member, opened, ...(superseded ? { superseded } : {}) };
 }
 
-export function attributeRunnerWave(classification: RunnerClassification, startedAt: number): void {
+/** `member` is the wave member this step became; its account says whether the move is proven. */
+export function attributeRunnerWave(
+    classification: RunnerClassification,
+    startedAt: number,
+    member?: Pick<RunnerWaveMember, "account">,
+): void {
+    // Keep Astrocyte's evidence, which starts at "cause=". It can prove the
+    // account moved, which the feed's counts alone cannot. Extracting it keeps
+    // a repeated attribution of the same step from nesting it twice.
+    const from = classification.cause === undefined ? -1 : classification.evidence.indexOf("cause=");
+    const astrocyte = from < 0 ? "" : `; ${classification.evidence.slice(from)}`;
+    const proven = member?.account !== undefined;
     classification.class = "zero_read_wave";
     classification.zeroReadWaveStartedAt = startedAt;
-    classification.evidence = `zero_read_wave began at ${new Date(startedAt).toISOString()}; account or route change is not proven by the feed`;
+    classification.evidence = `zero_read_wave began at ${new Date(startedAt).toISOString()}${proven ? "" : "; account or route change is not proven by the feed"}${astrocyte}`;
+}
+
+/**
+ * The accounts every member moved between, as "from→to" pairs, when each
+ * member's account change is proven by the runner's account facts. Undefined
+ * when any member lacks that proof: a wave can also come from a tool or system
+ * change, which looks the same in the feed's counts.
+ */
+export function runnerWaveProvenAccounts(members: readonly RunnerWaveMember[]): string | undefined {
+    if (!members.length || members.some((member) => member.account === undefined)) return undefined;
+    return [...new Set(members.map((member) => `${member.account!.from}→${member.account!.to}`))].join(", ");
 }
 
 export function runnerWaveMembersText(members: readonly RunnerWaveMember[]): string {

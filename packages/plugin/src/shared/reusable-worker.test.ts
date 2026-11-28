@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -22,6 +22,8 @@ async function result(worker: Worker) {
 }
 
 describe("reusable job workers", () => {
+    afterEach(() => jest.useRealTimers());
+
     test("reuses a thread but gives each job fresh input and port state", async () => {
         const path = `reuse-${++key}`;
         const first = await result(start(path, { value: "first" }));
@@ -45,20 +47,27 @@ describe("reusable job workers", () => {
     test("terminates a hung job and replaces its thread", async () => {
         const path = `hang-${++key}`;
         const first = await result(start(path));
-        const hung = start(path, { hang: true });
-        // Allow dispatch, then terminate the worker to exercise the hard-stop behavior.
-        await new Promise((resolve) => setTimeout(resolve, 25));
-        await hung.terminate();
+        const hung = start(path, { hang: true, acknowledgeHang: true });
+        try {
+            const [reply] = await once(hung, "message");
+            expect(reply).toEqual({ threadId: first.threadId, hanging: true });
+        } finally {
+            await hung.terminate();
+        }
         const next = await result(start(path));
         expect(next.threadId).not.toBe(first.threadId);
     });
 
     test("shuts the thread down after its idle lifetime", async () => {
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         const path = `idle-${++key}`;
         const first = await result(start(path, {}, 20));
-        await new Promise((resolve) => setTimeout(resolve, 80));
+        jest.advanceTimersByTime(19);
+        expect((await result(start(path, {}, 20))).threadId).toBe(first.threadId);
+        jest.advanceTimersByTime(20);
         const next = await result(start(path, {}, 20));
         expect(next.threadId).not.toBe(first.threadId);
+        jest.advanceTimersByTime(20);
     });
 
     test("rejects late replies from a released job", async () => {
@@ -67,13 +76,14 @@ describe("reusable job workers", () => {
         const oldReplies: unknown[] = [];
         prior.on("message", (reply) => oldReplies.push(reply));
         const first = await result(prior);
-        const next = start(path, { hang: true });
+        const next = start(path, { deliverLate: true, value: "next" });
         const replies: unknown[] = [];
         next.on("message", (reply) => replies.push(reply));
-        await new Promise((resolve) => setTimeout(resolve, 60));
+        // The fixture sends both stale packets before acknowledging the next job.
+        const nextReply = await result(next);
+        expect(nextReply).toEqual({ threadId: first.threadId, value: "next" });
         expect(oldReplies).toHaveLength(1);
-        expect(replies).toEqual([]);
-        await next.terminate();
+        expect(replies).toEqual([nextReply]);
         expect(first.threadId).toBeGreaterThan(0);
     });
 
@@ -156,35 +166,33 @@ describe("reusable job workers", () => {
     test("a file ending with queued jobs cannot interrupt the next parallel file", () => {
         withTestTempDir("reusable-worker-files-", (dir) => {
             const outcomes = join(dir, "outcomes.jsonl");
+            const owner = join(dir, "owner-started");
             writeFileSync(outcomes, "");
-            writeFileSync(
-                join(dir, "01-owner.test.ts"),
-                `import { test } from "bun:test";
-import { appendFileSync } from "node:fs";
+            // The single Bun worker visits both files, but it need not visit them
+            // in filename order. The first file to run takes the owner role.
+            const fixture = `import { expect, test } from "bun:test";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { reuseWorker } from ${JSON.stringify(new URL("./reusable-worker.ts", import.meta.url).href)};
-test("owner finishes with queued work", async () => {
-    const entry = new URL(${JSON.stringify(entry.href)});
-    const active = reuseWorker(entry, { workerData: { path: "file-exit", hang: true } });
-    active.on("error", () => {});
-    for (let id = 0; id < 3; id++) {
-        const queued = reuseWorker(entry, { workerData: { path: "file-exit", value: "queued" } });
-        let replied = false;
-        let failed = false;
-        queued.on("message", () => { replied = true; });
-        queued.on("error", () => { failed = true; });
-        queued.on("exit", code => appendFileSync(${JSON.stringify(outcomes)}, JSON.stringify({
-            id, outcome: code === 0 && replied && !failed ? "completed" : "failed",
-        }) + "\\n"));
-    }
-    await Promise.resolve();
-});`,
-            );
-            writeFileSync(
-                join(dir, "02-next.test.ts"),
-                `import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-await new Promise(resolve => setTimeout(resolve, 50));
-describe("next file", () => {
+const owner = ${JSON.stringify(owner)};
+if (!existsSync(owner)) {
+    test("owner finishes with queued work", async () => {
+        writeFileSync(owner, "");
+        const entry = new URL(${JSON.stringify(entry.href)});
+        const active = reuseWorker(entry, { workerData: { path: "file-exit", hang: true } });
+        active.on("error", () => {});
+        for (let id = 0; id < 3; id++) {
+            const queued = reuseWorker(entry, { workerData: { path: "file-exit", value: "queued" } });
+            let replied = false;
+            let failed = false;
+            queued.on("message", () => { replied = true; });
+            queued.on("error", () => { failed = true; });
+            queued.on("exit", code => appendFileSync(${JSON.stringify(outcomes)}, JSON.stringify({
+                id, outcome: code === 0 && replied && !failed ? "completed" : "failed",
+            }) + "\\n"));
+        }
+        await Promise.resolve();
+    });
+} else {
     test("still registers after every queued client settles once", () => {
         const outcomes = readFileSync(${JSON.stringify(outcomes)}, "utf8").trim().split("\\n").filter(Boolean).map(line => JSON.parse(line));
         expect(outcomes).toHaveLength(3);
@@ -194,8 +202,8 @@ describe("next file", () => {
             expect(["completed", "failed"]).toContain(client[0].outcome);
         }
     });
-});`,
-            );
+}`;
+            for (const name of ["a.test.ts", "b.test.ts"]) writeFileSync(join(dir, name), fixture);
             // The real preload owns file teardown. Bun may discard a bare file's
             // callbacks without notifying its workers' clients during VM teardown.
             const child = spawnSync(
@@ -212,6 +220,10 @@ describe("next file", () => {
             const output = child.stdout + child.stderr;
             expect(output).toContain("2 pass");
             expect(output).toContain("0 fail");
+            expect(output).toContain("(pass) owner finishes with queued work");
+            expect(output).toContain(
+                "(pass) still registers after every queued client settles once",
+            );
             expect(output).not.toContain("Unhandled error");
             expect(child.status).toBe(0);
             const settled = readFileSync(outcomes, "utf8").trim().split("\n").filter(Boolean);

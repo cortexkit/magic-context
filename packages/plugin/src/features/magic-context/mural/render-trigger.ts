@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 import { piModelRefToCanonical } from "../../../shared/harness-provider-map";
-import { log } from "../../../shared/logger";
+import { log, sessionLog } from "../../../shared/logger";
 import { modelSupportsVision } from "../../../shared/models-dev-cache";
 import type { Database } from "../../../shared/sqlite";
 import { DEFAULT_MURAL_MEMORY_BUDGET } from "./mural-selection";
@@ -26,6 +26,9 @@ import { getMural, upsertMural } from "./storage-mural";
 export const DETERMINISTIC_MURAL_MODEL = "deterministic";
 export const MIN_MURAL_CUED_MEMORIES = 15;
 export const MIN_MURAL_COVERAGE = 0.5;
+
+const visionSkipsLogged = new Set<string>();
+const MAX_VISION_SKIP_LOG_KEYS = 4096;
 
 // Resolve the pool on every refresh, but retain at most sixteen exact render inputs
 // per database. Weak ownership releases all PNGs when a database is discarded.
@@ -88,7 +91,8 @@ export interface EnsureMuralResult {
     contentHash?: string;
     /** True when this call encoded a new PNG (persisted unless read-only). */
     rerendered: boolean;
-    /** Set when the coverage gate intentionally omitted the mural. */
+    /** Set when the mural was intentionally omitted: the coverage gate failed, or
+     *  no overflow cue can be drawn by the mural font. */
     skipReason?: string;
     width?: number;
     height?: number;
@@ -130,10 +134,16 @@ export function ensureMuralRendered(
         coverage.activeMemoryCount === 0 ||
         !muralCoverageGate(coverage.cuedMemoryCount, coverage.activeMemoryCount)
     ) {
+        // Cues the font cannot draw are not counted as coverage; name them so a
+        // pool written in another script shows why it gets no mural.
+        const undrawable =
+            coverage.undrawableCueCount > 0
+                ? ` the mural font can draw (${coverage.undrawableCueCount} more use characters it has no glyph for)`
+                : "";
         const skipReason =
             coverage.activeMemoryCount === 0
                 ? "no active memories"
-                : `only ${coverage.cuedMemoryCount}/${coverage.activeMemoryCount} active memories have current cues (requires ${MIN_MURAL_CUED_MEMORIES} cues or ${MIN_MURAL_COVERAGE * 100}% coverage)`;
+                : `only ${coverage.cuedMemoryCount}/${coverage.activeMemoryCount} active memories have current cues${undrawable} (requires ${MIN_MURAL_CUED_MEMORIES} cues or ${MIN_MURAL_COVERAGE * 100}% coverage)`;
         log(`[mural] skipped for ${projectIdentity}: ${skipReason}`);
         return { hasMural: false, rerendered: false, skipReason };
     }
@@ -161,6 +171,14 @@ export function ensureMuralRendered(
         return { ...cached.result };
     }
     const plan = planMuralRender(entries);
+    if (plan.layout.renderedIds.length === 0) {
+        // Every overflow cue uses characters the font cannot draw, so the image would
+        // be blank. Send none, like an empty overflow pool, and leave any stored row
+        // alone for the dashboard.
+        const skipReason = `none of the ${entries.length} overflow cues can be drawn (${plan.undrawableIds.length} use characters the mural font has no glyph for)`;
+        log(`[mural] skipped for ${projectIdentity}: ${skipReason}`);
+        return { hasMural: false, rerendered: false, skipReason };
+    }
     const textHash = createHash("sha256").update(plan.layout.text).digest("hex");
     if (
         existing &&
@@ -181,6 +199,10 @@ export function ensureMuralRendered(
     }
 
     const rendered = renderPlannedMural(plan);
+    if (rendered.undrawableIds.length > 0)
+        log(
+            `[mural] rendered for ${projectIdentity}: ${rendered.renderedIds.length} cues drawn, ${rendered.droppedIds.length} left out for space, ${rendered.undrawableIds.length} left out because the mural font has no glyph for their characters`,
+        );
     if (mode === "persist")
         upsertMural(db, {
             projectPath: projectIdentity,
@@ -228,8 +250,8 @@ export function modelKeyAcceptsImages(modelKey: string | undefined): boolean {
  * the injected data-url only swaps on a natural fold (defer passes replay the
  * baked-in bytes), matching the existing inject-compartments cache rule.
  *
- * Returns `{ enabled: false }` (no image) when the feature is off, the model
- * can't take images, or the cue pool is empty.
+ * Returns no image when the feature is off, the model can't take images, or
+ * there are no mural cues to render.
  */
 export function resolveMuralWire(
     db: Database,
@@ -239,8 +261,21 @@ export function resolveMuralWire(
     budgetTokens: number = DEFAULT_MURAL_MEMORY_BUDGET,
     mode: "persist" | "read-only" = "persist",
     capturedPool?: MuralPool,
+    sessionId?: string,
 ): MuralWireOptions {
-    if (!enabled || !projectIdentity || !modelKeyAcceptsImages(modelKey)) {
+    if (!enabled || !projectIdentity) return { enabled, supportsVision: false };
+    if (!modelKeyAcceptsImages(modelKey)) {
+        if (sessionId && modelKey) {
+            const key = JSON.stringify([sessionId, modelKey]);
+            if (!visionSkipsLogged.has(key)) {
+                visionSkipsLogged.add(key);
+                if (visionSkipsLogged.size > MAX_VISION_SKIP_LOG_KEYS) {
+                    const oldest = visionSkipsLogged.values().next().value;
+                    if (oldest !== undefined) visionSkipsLogged.delete(oldest);
+                }
+                sessionLog(sessionId, `[mural] skipped: model ${modelKey} does not accept images`);
+            }
+        }
         return { enabled, supportsVision: false };
     }
     const result = ensureMuralRendered(db, projectIdentity, budgetTokens, mode, capturedPool);

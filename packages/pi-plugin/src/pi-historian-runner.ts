@@ -64,7 +64,6 @@ import {
 	resolveSessionProjectIdentity,
 	UnprovenCachedProjectOwnerError,
 } from "@magic-context/core/features/magic-context/memory/session-identity-decision";
-import { getMemoriesByProject } from "@magic-context/core/features/magic-context/memory/storage-memory";
 import {
 	allocateTurnOneSend,
 	blocksSentToHistorian,
@@ -121,6 +120,7 @@ import {
 	buildHistorianEditorPrompt,
 	HISTORIAN_EDITOR_SYSTEM_PROMPT,
 	historianSystem,
+	logHistorianPromptSizes,
 } from "@magic-context/core/hooks/magic-context/compartment-prompt";
 import {
 	prepareCompartmentDrops,
@@ -141,6 +141,11 @@ import {
 	resolveHistorianProducerLimits,
 	resolveKnownHistorianContextLimit,
 } from "@magic-context/core/hooks/magic-context/derive-budgets";
+import {
+	clearRepeatedHistorianFailureWarning,
+	type HistorianChunkRange,
+	takeRepeatedHistorianFailureWarning,
+} from "@magic-context/core/hooks/magic-context/historian-failure-report";
 import {
 	clearHistorianHistoryWait,
 	recordHistorianNoProgress,
@@ -208,6 +213,7 @@ import {
 	reportedProfile,
 	schedulePiHistorianTurnTwo,
 } from "./pi-historian-turn-two";
+import { resolvePiMarkerKeptEntry } from "./pi-history-cut";
 import { acknowledgePiHistoryRetirement } from "./pi-history-retirement";
 import {
 	isPiOrdinalAlignmentUnanchored,
@@ -337,6 +343,11 @@ async function runHistorianSubagentWithTransientRetriesGuarded(args: {
 			});
 			if (failure) throw new Error(failure);
 			args.onDispatch?.();
+			logHistorianPromptSizes(
+				args.sessionId,
+				args.options.systemPrompt,
+				args.options.userMessage,
+			);
 			result = await args.runner.run({
 				...args.options,
 				cacheTail:
@@ -444,6 +455,7 @@ function shouldSuppressHistorianAlert(sessionId: string): boolean {
 export function clearPiHistorianAlertState(sessionId: string): void {
 	clearHistorianHistoryWait(sessionId);
 	lastHistorianAlertBySession.delete(sessionId);
+	clearRepeatedHistorianFailureWarning(sessionId);
 }
 
 export interface PiHistorianDeps {
@@ -508,6 +520,8 @@ export interface PiHistorianDeps {
 	thinkingLevel?: string;
 	/** Cross-session memory feature gate (`memory.enabled`). */
 	memoryEnabled?: boolean;
+	memoryInjectionBudgetTokens?: number;
+	recoveryTriggerReason?: "history_retirement" | "startup_recovery";
 	/** Allow a session started exactly in the canonical home directory only when user-level configuration enables it. */
 	allowHomeProject?: boolean;
 	/** Automatic-promotion gate (`memory.auto_promote`). */
@@ -535,6 +549,12 @@ export interface PiHistorianDeps {
 	readBranchEntries?: () => unknown[];
 	/** Optional callback for surfacing failure notices (Pi UI / logs). */
 	notifyIssue?: (message: string) => void | Promise<void>;
+	/**
+	 * Called once the run has read its chunk, with the chunk's raw message
+	 * ordinals. A pass that waits for the run names the chunk if the wait
+	 * runs out.
+	 */
+	onChunkSelected?: (chunk: HistorianChunkRange) => void;
 	/** Test seam / embedding bootstrap override. Defaults to Pi directory registration. */
 	ensureProjectRegistered?: (
 		directory: string,
@@ -714,6 +734,50 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			});
 		}
 	};
+	// The chunk this run reads, once read; named by the repeated-failure warning.
+	let selectedChunk: HistorianChunkRange | undefined;
+	/**
+	 * The notice for a failure this run has just counted: the repeated-failure
+	 * warning when one is due (it has its own spacing, so the per-failure
+	 * cooldown does not hold it back), otherwise `notice`.
+	 */
+	const notifyCountedFailure = async (
+		failureCount: number,
+		notice: string,
+	): Promise<void> => {
+		let warning: string | null = null;
+		try {
+			warning = takeRepeatedHistorianFailureWarning({
+				db,
+				sessionId,
+				failureCount,
+				chunk: selectedChunk,
+				// This run writes its run record when it ends, after this notice.
+				unrecordedFailures: 1,
+			});
+		} catch (error) {
+			sessionLog(sessionId, "historian repeated-failure warning failed", {
+				error: describeError(error).brief,
+			});
+		}
+		if (!warning) {
+			await notify(notice);
+			return;
+		}
+		issueNotified = true;
+		lastHistorianAlertBySession.set(sessionId, Date.now());
+		sessionLog(
+			sessionId,
+			`historian repeated-failure warning sent: count=${failureCount}`,
+		);
+		try {
+			await notifyIssue?.(warning);
+		} catch (error) {
+			sessionLog(sessionId, "historian notify failed", {
+				error: describeError(error).brief,
+			});
+		}
+	};
 
 	updateSessionMeta(db, sessionId, { compartmentInProgress: true });
 
@@ -765,7 +829,8 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						sessionId,
 						existingValidationError,
 					);
-					await notify(
+					await notifyCountedFailure(
+						failCount,
 						buildHistorianFailureNotice(failCount, existingValidationError),
 					);
 				}
@@ -985,10 +1050,13 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					sessionId,
 					priorCompartments,
 				),
-				memories: () =>
-					projectMemoryEnabled && projectPath && !anchoredFacts
-						? getMemoriesByProject(db, projectPath, ["active", "permanent"])
-						: [],
+				// An anchored-facts run gets no memory block; otherwise the
+				// summarizer sees the memories the main session's memory budget
+				// selects for this project.
+				...(projectMemoryEnabled && projectPath && !anchoredFacts
+					? { memoryProject: { db, projectPath } }
+					: { memories: [] }),
+				memoryInjectionBudgetTokens: deps.memoryInjectionBudgetTokens,
 				memoryEnabled: projectMemoryEnabled,
 				anchoredFacts,
 				userObservationsRequested: projectPath
@@ -1014,9 +1082,16 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					sessionId,
 					`historian failure: source=prompt-fit reason="${promptFit.reason}"`,
 				);
-				incrementHistorianFailure(db, sessionId, promptFit.reason);
+				const failCount = incrementHistorianFailure(
+					db,
+					sessionId,
+					promptFit.reason,
+				);
 				retainDrainReservationForRetryThrottle = true;
-				await notify(buildHistorianWindowTooSmallNotice());
+				await notifyCountedFailure(
+					failCount,
+					buildHistorianWindowTooSmallNotice(),
+				);
 				return;
 			}
 			const chunkTokens = promptFit.chunkTokens;
@@ -1069,6 +1144,8 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			);
 			const forceKeepLastCompartmentForChunk =
 				forceKeepLastCompartment === true && !chunk.hasMore;
+			selectedChunk = { start: chunk.startIndex, end: chunk.endIndex };
+			deps.onChunkSelected?.(selectedChunk);
 			if (!chunk.text || chunk.messageCount === 0) {
 				if (persistFilteredNoise(db, sessionId, chunk, eligibleEndOrdinal)) {
 					telemetry.status = "noop";
@@ -1109,7 +1186,8 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						sessionId,
 						chunkCoverageError,
 					);
-					await notify(
+					await notifyCountedFailure(
+						failCount,
 						buildHistorianFailureNotice(failCount, chunkCoverageError),
 					);
 				}
@@ -1177,6 +1255,12 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				);
 			}
 
+			if (deps.recoveryTriggerReason) {
+				sessionLog(
+					sessionId,
+					`historian recovery fire: admittedBy=${deps.recoveryTriggerReason} trueRawTokens=${boundarySnapshot.trueRawEligibleTokens} formattedChunkTokens=${chunk.tokenEstimate}`,
+				);
+			}
 			const prompt = buildCompartmentAgentPrompt({
 				seedExamples: promptFit.seedExamples,
 				sessionReferences: promptFit.sessionReferences,
@@ -1668,7 +1752,10 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				sessionLog(sessionId, `historian failure: ${errorMsg}`);
 				{
 					const failCount = incrementHistorianFailure(db, sessionId, errorMsg);
-					await notify(buildHistorianFailureNotice(failCount, errorMsg));
+					await notifyCountedFailure(
+						failCount,
+						buildHistorianFailureNotice(failCount, errorMsg),
+					);
 				}
 				return;
 			}
@@ -1806,7 +1893,10 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				);
 				{
 					const failCount = incrementHistorianFailure(db, sessionId, errorMsg);
-					await notify(buildHistorianFailureNotice(failCount, errorMsg));
+					await notifyCountedFailure(
+						failCount,
+						buildHistorianFailureNotice(failCount, errorMsg),
+					);
 				}
 				recordHistorianNoProgress(boundarySnapshot, inEmergency);
 				rollbackDrainReservation();
@@ -1819,17 +1909,15 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			let firstKeptEntryId: string | null = null;
 			if (readBranchEntries) {
 				try {
-					const branchEntries = readBranchEntries();
-					const alignment = resolvePiOrdinalAlignment(
-						db,
-						sessionId,
-						branchEntries,
-					);
-					// Leave the marker unresolved (pending) while stored ordinals
-					// cannot be placed on the branch; a later drain resolves it.
-					firstKeptEntryId = isPiOrdinalAlignmentUnanchored(alignment)
-						? null
-						: findFirstKeptEntryId(branchEntries, lastNewEnd, alignment.offset);
+					firstKeptEntryId = lastNewEndMessageId
+						? placePiMarkerKeptEntry(
+								db,
+								sessionId,
+								readBranchEntries(),
+								lastNewEndMessageId,
+								lastNewEnd,
+							)
+						: null;
 					if (!firstKeptEntryId) {
 						sessionLog(
 							sessionId,
@@ -2373,7 +2461,10 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 		);
 		if (!issueNotified) {
 			const failCount = incrementHistorianFailure(db, sessionId, desc.brief);
-			await notify(buildHistorianFailureNotice(failCount, desc.brief));
+			await notifyCountedFailure(
+				failCount,
+				buildHistorianFailureNotice(failCount, desc.brief),
+			);
 		}
 	} finally {
 		if (!completedSuccessfully) {
@@ -2592,6 +2683,29 @@ export function buildPiCompactionSummary(
 	return `Magic Context compacted ${titles.length} segments: ${shown}; …and ${
 		titles.length - MAX_SUMMARY_TITLES
 	} more`;
+}
+
+/**
+ * The entry a Pi compaction marker for a summary ending at `endMessageId`
+ * (stored ordinal `endOrdinal`) keeps first, or null while there is none yet:
+ * the first message the history cut keeps (resolvePiMarkerKeptEntry). A
+ * boundary this branch does not hold falls back to the stored ordinal, placed
+ * as every raw reader places it. Null while the stored ordinals cannot be
+ * placed on the branch at all, as before.
+ */
+export function placePiMarkerKeptEntry(
+	db: Database,
+	sessionId: string,
+	branchEntries: readonly unknown[],
+	endMessageId: string,
+	endOrdinal: number,
+): string | null {
+	const alignment = resolvePiOrdinalAlignment(db, sessionId, branchEntries);
+	if (isPiOrdinalAlignmentUnanchored(alignment)) return null;
+	const kept = resolvePiMarkerKeptEntry(branchEntries, endMessageId);
+	if (kept.kind === "resolved") return kept.entryId;
+	if (kept.kind === "waiting") return null;
+	return findFirstKeptEntryId(branchEntries, endOrdinal, alignment.offset);
 }
 
 /**

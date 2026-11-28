@@ -3,6 +3,7 @@ import { openTestDb } from "../src/test-db";
 // allocates every host store below it, and this probe checks open files against it.
 import { execFileSync } from "node:child_process";
 import { Database } from "bun:sqlite";
+import { Database as PluginDatabase } from "../../plugin/src/shared/sqlite";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -167,7 +168,7 @@ try {
             check(await prepareCompactionMarkerCandidates(session), "Marker candidate preparation failed");
             const marker = injectCompactionMarker({ sessionId: session, endOrdinal: 1, endMessageId: boundary, summaryText: MARKER_SUMMARY_TEXT, directory: h.workdir });
             check(marker, "Real marker injection failed");
-            const writer = openTestDb(h.contextDbPath());
+            const writer = openTestDb(h.contextDbPath(), undefined, PluginDatabase);
             try { setPersistedCompactionMarkerState(writer, session, { ...marker!, boundaryOrdinal: 1, targetEndMessageId: boundary }); }
             finally { writer.close(); }
         } finally {
@@ -253,7 +254,7 @@ try {
             check(text, "Loop did not write its served prefix record");
             report.servedPrefixBefore = JSON.parse(String(text));
         }
-        const writer = openTestDb(h.contextDbPath());
+        const writer = openTestDb(h.contextDbPath(), undefined, PluginDatabase);
         try {
             writer.prepare("INSERT INTO pending_ops (session_id, tag_id, operation, queued_at, harness) VALUES (?, ?, 'drop', ?, ?)")
                 .run(session, tag!.tag_number as number, Date.now(), h.harnessId);

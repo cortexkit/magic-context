@@ -48,6 +48,7 @@ import {
 } from "@magic-context/core/shared/run-token-log";
 import type {
 	CompletedSubagentToolCall,
+	CurateMemoryToolCall,
 	SubagentProgressEvent,
 	SubagentRunner,
 	SubagentRunOptions,
@@ -2255,6 +2256,11 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 			// + no toolCall content), then drain until natural child exit.
 			const accumulatedMessages: unknown[] = [];
 			accountingMessages = accumulatedMessages;
+			let finalizeDelivered = false;
+			let exemptRepliesRemaining = 2;
+			let preSteerToolCalls:
+				| ReturnType<typeof extractToolInvocations>
+				| undefined;
 			let rpcTurnDelivered = false;
 			let rpcToolActivity = false;
 			if (retainedRpc && rpcBudget) {
@@ -2270,6 +2276,9 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 							);
 						rpcTurnDelivered = false;
 						pendingRpcDelivery = undefined;
+						finalizeDelivered = false;
+						exemptRepliesRemaining = 2;
+						preSteerToolCalls = undefined;
 						sawAgentEnd = false;
 						preserveDrainedResult = false;
 						finalAssistantText = null;
@@ -2368,6 +2377,7 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 					type?: string;
 					messages?: unknown;
 					message?: unknown;
+					toolCallId?: string;
 				};
 				// Capture the current decision before a token/step guard can settle.
 				if (isMemoryMapper) {
@@ -2377,15 +2387,18 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 						mappingMessages = e.messages;
 				}
 
-				if (
-					rpcBudget &&
-					e.type === "response" &&
-					(event as { command?: string; success?: boolean }).success === false
-				) {
-					const reply = event as { command?: string; error?: string };
+				if (rpcBudget && e.type === "response") {
+					const reply = event as {
+						id?: string;
+						command?: string;
+						success?: boolean;
+						error?: string;
+						data?: { disposition?: string };
+					};
 					if (
-						reply.command === "prompt" ||
-						(reply.command === "steer" && !sawAgentEnd)
+						reply.success === false &&
+						(reply.command === "prompt" ||
+							(reply.command === "steer" && !sawAgentEnd))
 					) {
 						terminateChild(child);
 						settle({
@@ -2396,6 +2409,17 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 							durationMs: Date.now() - startTime,
 						});
 						return;
+					}
+					if (
+						reply.success === true &&
+						reply.command === "steer" &&
+						reply.id === "dreamer-finalize" &&
+						reply.data?.disposition === "handled"
+					) {
+						sessionLog(
+							options.accountingSessionId ?? "subagent",
+							"Pi dreamer finalize: steer was handled by an input extension",
+						);
 					}
 				}
 				telemetry.observe(event);
@@ -2459,6 +2483,15 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 							});
 							return;
 						}
+						// Match refusals to the reply that issued them. Exempt the finalize
+						// reply and at most one slipped reply before delivery, so a lost
+						// or rewritten steer cannot disable the two-refusal stop.
+						if (decision === "finalize" || preSteerToolCalls) {
+							preSteerToolCalls =
+								finalizeDelivered || exemptRepliesRemaining-- === 0
+									? undefined
+									: extractToolInvocations([message]);
+						}
 						if (decision === "finalize" && rpcBudget) {
 							try {
 								if (!budgetGuardFile)
@@ -2482,6 +2515,22 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 								})}\n`,
 							);
 						}
+					} else if (
+						preSteerToolCalls &&
+						message?.role === "user" &&
+						Array.isArray(message.content) &&
+						message.content.some((part) => {
+							const text = part as { type?: string; text?: string } | null;
+							return (
+								text?.type === "text" &&
+								text.text === TOKEN_BUDGET_FINALIZE_MESSAGE
+							);
+						})
+					) {
+						// Only the verbatim user message confirms delivery, not the RPC
+						// acknowledgement. End the exemption at the next reply (or its
+						// existing bound), without reclassifying calls already issued.
+						finalizeDelivered = true;
 					}
 				}
 				const resultParts = (
@@ -2492,17 +2541,27 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 					e.type === "tool_execution_end" &&
 					resultParts?.some((part) => part.text === TOKEN_BUDGET_TOOL_REFUSAL)
 				) {
-					const refusal = budget.refuseTool();
-					if (refusal?.hardStopped) {
-						terminateChild(child);
-						settle({
-							ok: false,
-							reason: "token_budget",
-							error: "MC-D11: Pi dreamer made two calls after finalize",
-							durationMs: Date.now() - startTime,
-							meta: { tokenBudget: budget.snapshot() },
-						});
-						return;
+					if (e.toolCallId && preSteerToolCalls?.has(e.toolCallId)) {
+						sessionLog(
+							options.accountingSessionId ?? "subagent",
+							"Pi dreamer finalize: refusal spared for a call issued before steer delivery was confirmed",
+							{ toolCallId: e.toolCallId },
+						);
+					} else {
+						// refusedCalls counts only refusals toward the stop. Missing IDs
+						// cannot establish an exemption and still count.
+						const refusal = budget.refuseTool();
+						if (refusal?.hardStopped) {
+							terminateChild(child);
+							settle({
+								ok: false,
+								reason: "token_budget",
+								error: "MC-D11: Pi dreamer made two calls after finalize",
+								durationMs: Date.now() - startTime,
+								meta: { tokenBudget: budget.snapshot() },
+							});
+							return;
+						}
 					}
 				}
 				if (cap !== undefined && telemetry.steps > cap) {
@@ -2899,13 +2958,24 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 					return;
 				}
 
-				const settleCompletedToolOnlyDreamer = (
+				const toolResults = (messages: unknown[]) => {
+					if (options.accountingTask === "curate")
+						return {
+							curateMemoryToolCalls: extractCurateMemoryToolCalls(messages),
+						};
+					const completedToolCalls = extractCompletedToolCalls(messages).filter(
+						(call) => call.name === "ctx_memory",
+					);
+					return completedToolCalls.length ? { completedToolCalls } : {};
+				};
+				const settleToolOnlyDreamer = (
 					messages: unknown[],
-					completedMemoryCalls: CompletedSubagentToolCall[],
+					results: ReturnType<typeof toolResults>,
 				): boolean => {
 					if (
 						!DREAMER_ACTION_AGENTS.has(options.agent) ||
-						completedMemoryCalls.length === 0
+						(!results.completedToolCalls?.length &&
+							!results.curateMemoryToolCalls?.length)
 					) {
 						return false;
 					}
@@ -2913,7 +2983,7 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 						ok: true,
 						assistantText: "",
 						toolCallCount: countToolCalls(messages),
-						completedToolCalls: completedMemoryCalls,
+						...results,
 						durationMs: Date.now() - startTime,
 						meta: { stderr: stderr.length > 0 ? stderr : undefined },
 					});
@@ -2927,22 +2997,13 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 				// into a fake subprocess failure.
 				if (sawAgentEnd) {
 					const outputMessages = agentEndMessages ?? accumulatedMessages;
-					const completedCalls = extractCompletedToolCalls(outputMessages);
-					const completedMemoryCalls = completedCalls.filter(
-						(call) => call.name === "ctx_memory",
-					);
+					const results = toolResults(outputMessages);
 					const trimmedAssistantText = finalAssistantText?.trim() ?? null;
 					if (
 						trimmedAssistantText === null ||
 						trimmedAssistantText.length === 0
 					) {
-						if (
-							settleCompletedToolOnlyDreamer(
-								outputMessages,
-								completedMemoryCalls,
-							)
-						)
-							return;
+						if (settleToolOnlyDreamer(outputMessages, results)) return;
 						const emptyAssistantReason =
 							trimmedAssistantText === null
 								? "pi agent_end did not include an assistant message"
@@ -2989,9 +3050,7 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 						// accumulated message_end stream. Counting toolCall content
 						// parts is event-name-independent (see countToolCalls).
 						toolCallCount: countToolCalls(outputMessages),
-						...(completedMemoryCalls.length > 0
-							? { completedToolCalls: completedMemoryCalls }
-							: {}),
+						...results,
 						durationMs: Date.now() - startTime,
 						meta: { stderr: stderr.length > 0 ? stderr : undefined },
 					});
@@ -3031,13 +3090,10 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 					return;
 				}
 
-				const completedMemoryCalls = extractCompletedToolCalls(
-					accumulatedMessages,
-				).filter((call) => call.name === "ctx_memory");
 				if (
-					settleCompletedToolOnlyDreamer(
+					settleToolOnlyDreamer(
 						accumulatedMessages,
-						completedMemoryCalls,
+						toolResults(accumulatedMessages),
 					)
 				)
 					return;
@@ -3556,14 +3612,10 @@ export function extractFinalAssistant(messages: unknown[]): {
 	return { text: null, stopReason: null, errorMessage: null };
 }
 
-/** Pair assistant invocations with non-error tool-result messages from Pi's transcript. */
-export function extractCompletedToolCalls(
+function extractToolInvocations(
 	messages: unknown[],
-): CompletedSubagentToolCall[] {
-	const invocations = new Map<
-		string,
-		{ name: string; arguments: Record<string, unknown> }
-	>();
+): Map<string, CompletedSubagentToolCall> {
+	const invocations = new Map<string, CompletedSubagentToolCall>();
 	for (const message of messages) {
 		if (typeof message !== "object" || message === null) continue;
 		const candidate = message as { role?: unknown; content?: unknown };
@@ -3592,7 +3644,14 @@ export function extractCompletedToolCalls(
 			invocations.set(id, { name, arguments: args });
 		}
 	}
+	return invocations;
+}
 
+/** Pair assistant invocations with non-error tool-result messages from Pi's transcript. */
+export function extractCompletedToolCalls(
+	messages: unknown[],
+): CompletedSubagentToolCall[] {
+	const invocations = extractToolInvocations(messages);
 	const completed: CompletedSubagentToolCall[] = [];
 	const seen = new Set<string>();
 	for (const message of messages) {
@@ -3622,6 +3681,55 @@ export function extractCompletedToolCalls(
 		completed.push(invocation);
 	}
 	return completed;
+}
+
+function extractCurateMemoryToolCalls(
+	messages: unknown[],
+): CurateMemoryToolCall[] {
+	const calls = new Map<string, CurateMemoryToolCall>();
+	for (const [id, call] of extractToolInvocations(messages)) {
+		if (call.name === "ctx_memory")
+			calls.set(id, {
+				id,
+				name: call.name,
+				arguments: call.arguments,
+				status: "pending",
+			});
+	}
+	for (const message of messages) {
+		if (typeof message !== "object" || message === null) continue;
+		const result = message as {
+			role?: unknown;
+			toolCallId?: unknown;
+			toolName?: unknown;
+			isError?: unknown;
+			content?: unknown;
+		};
+		if (
+			result.role !== "toolResult" ||
+			typeof result.toolCallId !== "string" ||
+			typeof result.isError !== "boolean"
+		)
+			continue;
+		const call = calls.get(result.toolCallId);
+		if (
+			call?.status !== "pending" ||
+			(typeof result.toolName === "string" && result.toolName !== call.name)
+		)
+			continue;
+		call.status = result.isError ? "error" : "completed";
+		if (Array.isArray(result.content)) {
+			const text = result.content
+				.flatMap((part) =>
+					part?.type === "text" && typeof part.text === "string"
+						? [part.text]
+						: [],
+				)
+				.join("\n");
+			if (text) call.output = text;
+		}
+	}
+	return [...calls.values()];
 }
 
 /**

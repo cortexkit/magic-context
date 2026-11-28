@@ -35,6 +35,9 @@ afterAll(() => {
 
 // Compare complete handler outputs rather than token estimates. The second seed
 // resumes the original 40-trial PRNG stream after trial 19, even when run alone.
+// All 40 trials of 12 full context passes took 22-28 s on CI's Linux runners,
+// too close to bun's default 30 s per-test timeout, so each half gets an
+// explicit budget. The test checks the outputs, not the speed.
 test.each([
 	{ first: 0, last: 19, seed: 0xa6319b27 },
 	{ first: 20, last: 39, seed: 0x5055a80c },
@@ -44,7 +47,7 @@ test.each([
 	seed,
 }) => {
 	await runTrials(first, last, seed);
-});
+}, 120_000);
 
 async function runTrials(first: number, last: number, seed: number) {
 	let state = seed;

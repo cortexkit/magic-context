@@ -1,5 +1,8 @@
-import { describe, expect, mock, test } from "bun:test";
-import { refuseBudgetedToolCall } from "../features/magic-context/dreamer/token-budget";
+import { afterEach, beforeEach, describe, expect, jest, mock, test } from "bun:test";
+import {
+    createDreamTokenBudget,
+    refuseBudgetedToolCall,
+} from "../features/magic-context/dreamer/token-budget";
 import { createDroppedInputToolExecuteBeforeHook } from "../hooks/magic-context/dropped-input-guard";
 import { promptSyncWithValidatedOutputRetry } from "./model-suggestion-retry";
 import {
@@ -609,6 +612,234 @@ describe("dreamer budget on an async child", () => {
     });
 });
 
+describe("tool refusals at finalize submission", () => {
+    const toolPart = (callID: string, status = "running", interrupted = false) => ({
+        type: "tool",
+        callID,
+        state: {
+            status,
+            ...(interrupted
+                ? { error: "Tool execution aborted", metadata: { interrupted: true } }
+                : {}),
+        },
+    });
+    const interruptedPart = (id: string) => toolPart(id, "error", true);
+
+    interface RefusalScript {
+        beforeAbort?: ReturnType<typeof toolPart>[];
+        afterAbort?: ReturnType<typeof toolPart>[] | null;
+        duringAbort?: string[];
+        afterSubmission?: (string | undefined)[];
+        counts: number[];
+        answer?: boolean;
+    }
+
+    async function runScript(script: RefusalScript) {
+        const before = createDroppedInputToolExecuteBeforeHook();
+        const budget = createDreamTokenBudget(100);
+        const counts: number[] = [];
+        const answer = { type: "text", text: "<mappings/>" };
+        const replies = (parts: ReturnType<typeof toolPart>[]) => [
+            {
+                info: {
+                    id: "meter",
+                    role: "assistant",
+                    tokens: { input: 81 },
+                    finish: "tool-calls",
+                },
+            },
+            { info: { id: "pending", role: "assistant" }, parts },
+        ];
+        let submissions = 0;
+        let latest: unknown;
+        const refuse = async (id: string | undefined) => {
+            let reason: unknown;
+            try {
+                await before({ tool: "read", sessionID: "ses-child", callID: id }, { args: {} });
+            } catch (error) {
+                reason = error;
+            }
+            counts.push(budget.snapshot().refusedCalls);
+            expect(reason).toBeInstanceOf(Error);
+            expect((reason as Error).message).toContain("Out of token budget");
+        };
+        const abort = mock(async () => {
+            if (submissions === 1) {
+                for (const id of script.duringAbort ?? []) await refuse(id);
+            }
+        });
+        const client = {
+            session: {
+                promptAsync: async () => {
+                    submissions++;
+                    if (submissions === 1) {
+                        await before(
+                            { tool: "read", sessionID: "ses-child", callID: "a" },
+                            { args: {} },
+                        );
+                        expect(refuseBudgetedToolCall("ses-child")).toBeNull();
+                    }
+                    if (submissions === 2) {
+                        await before(
+                            { tool: "read", sessionID: "other-child", callID: "a" },
+                            { args: {} },
+                        );
+                        for (const id of script.afterSubmission ?? []) await refuse(id);
+                        if (script.answer) {
+                            latest = {
+                                info: {
+                                    id: "final",
+                                    role: "assistant",
+                                    finish: "stop",
+                                    time: { completed: 1 },
+                                },
+                                parts: [answer],
+                            };
+                        }
+                    }
+                    return { data: undefined };
+                },
+                abort,
+                status: async () => ({
+                    data:
+                        submissions === 1 && abort.mock.calls.length === 0
+                            ? { "ses-child": { type: "busy" } }
+                            : {},
+                }),
+                messages: async () => {
+                    if (!submissions) return { data: [] };
+                    if (abort.mock.calls.length === 0)
+                        return { data: replies(script.beforeAbort ?? []) };
+                    if (submissions === 1 && script.afterAbort === null)
+                        return { error: "unavailable" };
+                    const rows: unknown[] = replies(script.afterAbort ?? script.beforeAbort ?? []);
+                    if (submissions === 2) rows.push({ info: { id: "finalize", role: "user" } });
+                    if (latest) rows.push(latest);
+                    return { data: rows };
+                },
+            },
+        } as never;
+        const result = await promptAsyncAndWaitForIdle(client, request(), {
+            pollIntervalMs: 1,
+            startGraceMs: 30,
+            budgetGuard: budget,
+        }).catch((error: unknown) => error);
+        expect(counts).toEqual(script.counts);
+        expect(submissions).toBe(2);
+        if (script.answer) {
+            expect(result).toBeUndefined();
+            expect(latest).toMatchObject({ parts: [answer] });
+            expect(abort).toHaveBeenCalledTimes(1);
+        } else {
+            expect(result).toBeInstanceOf(Error);
+            expect((result as Error).message).toContain("token_budget");
+            expect(abort).toHaveBeenCalledTimes(2);
+        }
+        expect(refuseBudgetedToolCall("ses-child")).toBeNull();
+    }
+
+    test("keeps the answer after two old calls are refused before submission", () =>
+        runScript({ duringAbort: ["a", "b"], counts: [0, 0], answer: true }));
+
+    test("keeps the answer when two cancelled tools reach the guard after submission", () =>
+        runScript({
+            beforeAbort: [toolPart("a")],
+            afterAbort: [interruptedPart("a"), interruptedPart("b")],
+            afterSubmission: ["b", "a"],
+            counts: [0, 0],
+            answer: true,
+        }));
+
+    test("spares a call that is still running in the cancellation snapshot", () =>
+        runScript({
+            afterAbort: [toolPart("a", "running")],
+            afterSubmission: ["a"],
+            counts: [0],
+            answer: true,
+        }));
+
+    test("counts a call whose part closed with an ordinary tool error", () =>
+        runScript({
+            afterAbort: [{ ...toolPart("a"), state: { status: "error", error: "File not found" } }],
+            afterSubmission: ["a", "b"],
+            counts: [1, 2],
+        }));
+
+    test("spares an early refusal but counts a reuse and a second new call", () =>
+        runScript({
+            beforeAbort: [toolPart("a")],
+            duringAbort: ["a"],
+            afterSubmission: ["a", "b"],
+            counts: [0, 1, 2],
+        }));
+
+    test("stops on exactly two new calls issued after submission", () =>
+        runScript({ afterSubmission: ["a", "b"], counts: [1, 2] }));
+
+    test("spares each in-flight id only once when ids are reused after submission", () =>
+        runScript({
+            afterAbort: [interruptedPart("a"), toolPart("b", "pending")],
+            afterSubmission: ["a", "b", "a", "b"],
+            counts: [0, 0, 1, 2],
+        }));
+
+    test("counts both refusals when the cancellation snapshot is unreadable", () =>
+        runScript({
+            beforeAbort: [toolPart("a"), toolPart("b")],
+            afterAbort: null,
+            afterSubmission: ["a", "b"],
+            counts: [1, 2],
+        }));
+
+    test("releases the guard without submitting finalize when the cancellation read throws", async () => {
+        const readError = new Error("socket hang up");
+        const meter = { info: { id: "meter", role: "assistant", tokens: { input: 81 } } };
+        const cancelled = {
+            info: {
+                id: "cancelled",
+                role: "assistant",
+                finish: "tool-calls",
+                time: { completed: 1 },
+            },
+            parts: [toolPart("a", "completed")],
+        };
+        const promptAsync = mock(async () => ({ data: undefined }));
+        const abort = mock(async () => ({ data: true }));
+        const messages = mock(async () => {
+            if (!promptAsync.mock.calls.length) return { data: [] };
+            if (!abort.mock.calls.length) return { data: [meter] };
+            if (promptAsync.mock.calls.length === 1) throw readError;
+            // A settled tool reply missing from the poll that triggered cancellation
+            // must not be mistaken for the finalize response.
+            return { data: [meter, cancelled] };
+        });
+        const client = {
+            session: { promptAsync, abort, messages, status: async () => ({ data: {} }) },
+        } as never;
+        const run = promptAsyncAndWaitForIdle(client, request(), {
+            pollIntervalMs: 1,
+            tokenBudget: 100,
+        });
+        await expect(run).rejects.toBe(readError);
+        expect(promptAsync).toHaveBeenCalledTimes(1);
+        expect(abort).toHaveBeenCalledTimes(1);
+        expect(refuseBudgetedToolCall("ses-child")).toBeNull();
+    });
+
+    test("counts missing ids and ids of completed tools after submission", () =>
+        runScript({
+            beforeAbort: [toolPart("a"), toolPart("b")],
+            afterAbort: [toolPart("a", "completed"), toolPart("b", "running")],
+            afterSubmission: ["a", undefined],
+            counts: [1, 2],
+        }));
+
+    test("does not carry an unspent exemption into a fresh run on the same child", async () => {
+        await runScript({ afterAbort: [interruptedPart("a")], counts: [], answer: true });
+        await runScript({ afterSubmission: ["a", "b"], counts: [1, 2] });
+    });
+});
+
 describe("prompt_async transport under the retry chain", () => {
     test("our slice stays the only timer and aborts the busy child when it expires", async () => {
         const host = asyncHost({ plan: ["busy"] });
@@ -683,6 +914,18 @@ test("session errors belonging to another child do not fail the run", async () =
 });
 
 describe("prompt_async transport and the first-output deadline", () => {
+    beforeEach(() => {
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));
+    });
+    afterEach(() => jest.useRealTimers());
+
+    async function poll(ms: number) {
+        jest.advanceTimersByTime(ms);
+        // Drain the host replies and let the waiter arm its next poll.
+        await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
     /**
      * A child session where each model answers its own way. "dead" leaves the
      * empty assistant row the host writes before the provider responds and stays
@@ -784,19 +1027,38 @@ describe("prompt_async transport and the first-output deadline", () => {
         const host = modelHost({ "opencode/free-model": "dead" });
         const startedAt = Date.now();
 
-        const run = await runChain(host, 5_000, 60);
+        const pending = runChain(host, 5_000, 60);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        await poll(59);
+        expect(host.sent).toEqual(["opencode/free-model"]);
+        expect(host.abort).not.toHaveBeenCalled();
+        await poll(1);
+        expect(host.sent).toEqual(["opencode/free-model", "anthropic/claude-sonnet-5-5"]);
+        await poll(5);
+        const run = await pending;
 
         expect(run.attempt.label).toBe("anthropic/claude-sonnet-5-5");
-        expect(host.sent).toEqual(["opencode/free-model", "anthropic/claude-sonnet-5-5"]);
         // The dead model's run is stopped on the host before the fallback is sent.
         expect(host.abort).toHaveBeenCalledWith({ path: { id: "ses-child" } });
-        expect(Date.now() - startedAt).toBeLessThan(2_000);
+        expect(Date.now() - startedAt).toBe(65);
     });
 
     test("a model that streamed part of an answer keeps its timeout and does not fall back", async () => {
         const host = modelHost({ "opencode/free-model": "partial" });
 
-        await expect(runChain(host, 200, 40)).rejects.toThrow("prompt timed out after 200ms");
+        let outcome: unknown;
+        const pending = runChain(host, 200, 40).then(
+            (result) => (outcome = result),
+            (error: unknown) => (outcome = error),
+        );
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        await poll(5); // Let the first poll see the streamed answer before advancing to the cut.
+        await poll(194);
+        expect(host.abort).not.toHaveBeenCalled();
+        await poll(1);
+        expect(outcome).toBeInstanceOf(Error);
+        expect((outcome as Error).message).toBe("prompt timed out after 200ms");
+        await pending;
         expect(host.sent).toEqual(["opencode/free-model"]);
     });
 
@@ -804,12 +1066,17 @@ describe("prompt_async transport and the first-output deadline", () => {
         test(`a recorded provider ${failure} stops the host retry loop and immediately tries the fallback`, async () => {
             const host = modelHost({ "opencode/free-model": failure });
             const startedAt = Date.now();
-            const result = await runChain(host, 5_000, 5_000);
+            const pending = runChain(host, 5_000, 5_000);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            await poll(5);
+            expect(host.sent).toEqual(["opencode/free-model", "anthropic/claude-sonnet-5-5"]);
+            await poll(5);
+            const result = await pending;
             expect(result.attempt.label).toBe("anthropic/claude-sonnet-5-5");
             expect(host.sent).toEqual(["opencode/free-model", "anthropic/claude-sonnet-5-5"]);
             expect(host.abort).toHaveBeenCalledTimes(1);
             expect(host.abort).toHaveBeenCalledWith({ path: { id: "ses-child" } });
-            expect(Date.now() - startedAt).toBeLessThan(2_000);
+            expect(Date.now() - startedAt).toBe(10);
         });
     }
 });

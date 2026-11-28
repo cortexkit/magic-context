@@ -56,6 +56,7 @@ function readContextDb<T>(env: NodeJS.ProcessEnv, read: (db: Database) => T): T 
 		fileMustExist: true,
 	}, Database);
 	try {
+		db.exec("PRAGMA busy_timeout = 5000");
 		return read(db);
 	} finally {
 		db.close();
@@ -64,10 +65,10 @@ function readContextDb<T>(env: NodeJS.ProcessEnv, read: (db: Database) => T): T 
 
 function writeContextDb(env: NodeJS.ProcessEnv, write: (db: Database) => void): void {
 	const db = openTestDb(contextDbPath(env), {
-		readwrite: true,
 		fileMustExist: true,
 	}, Database);
 	try {
+		db.exec("PRAGMA busy_timeout = 5000");
 		write(db);
 	} finally {
 		db.close();

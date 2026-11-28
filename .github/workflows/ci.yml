@@ -31,7 +31,7 @@ env:
 #   preflight publishes complete dists before independent checks
 #        ├─ unit suites and packaging smokes
 #        ├─ Docker install smokes (independent of unit/host results)
-#        ├─ host behavior (OC1: four whole-file shards; OC2: two)
+#   ├─ host behavior (OpenCode 1: four whole-file shards; OpenCode 2: three)
 #   Rust clippy and lib archive → lib partitions start immediately.
 #   Rust integration/scenarios/wire/doctests and remaining crates run independently.
 #   ci-summary always checks every required leg, including cancelled/skipped jobs.
@@ -458,6 +458,13 @@ jobs:
           MC_E2E_MODE: ts
           MC_E2E_HOST: opencode
         run: bash scripts/ci/e2e-host-opencode-cache-analysis-oracle.sh
+      - name: Run pinned source-only degraded-pass regressions
+        if: ${{ !cancelled() && matrix.shard == 0 && steps.dists.outcome == 'success' }}
+        env:
+          NODE_ENV: ""
+          MC_E2E_MODE: ts
+          MC_E2E_HOST: opencode
+        run: bash scripts/ci/e2e-host-opencode-run-pinned-degraded-pass.sh
 
   e2e-host-pi:
     name: E2E (Pi, host behavior)
@@ -486,6 +493,7 @@ jobs:
         run: bash scripts/ci/e2e-host-pi-verify-opencode-on-path.sh
 
       - uses: ./.github/actions/restore-ci-dists
+        id: dists
 
       # Per-test timeout bumped to 300s for the same cold-start reason as
       # the OpenCode host job. Pi historian publish path also crosses an
@@ -497,14 +505,21 @@ jobs:
           MC_E2E_MODE: ts
           MC_E2E_HOST: pi
         run: bash scripts/ci/e2e-host-pi-run-host-e2e-suite-pi-tests-from-mode-manifest.sh
+      - name: Run Pi mapper step-cap regression in a private home
+        if: ${{ !cancelled() && steps.dists.outcome == 'success' }}
+        env:
+          NODE_ENV: ""
+          MC_E2E_MODE: ts
+          MC_E2E_HOST: pi
+        run: bash scripts/ci/e2e-host-pi-run-mapper-step-cap.sh
   e2e-host-opencode2:
-    name: E2E (OpenCode ${{ matrix.version }}, host behavior ${{ matrix.shard }}/2)
+    name: E2E (OpenCode ${{ matrix.version }}, host behavior ${{ matrix.shard }}/3)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1]
-        version: [2.0.22, 2.1.0]
+        shard: [0, 1, 2]
+        version: [2.0.22, 2.1.0, 2.3.2, 2.4.2]
     env:
       MC_E2E_OPENCODE2_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
@@ -551,6 +566,27 @@ jobs:
           MC_E2E_MODE: ts
           MC_E2E_HOST: opencode2
         run: bash scripts/ci/e2e-host-opencode2-run-oc2-conversion-and-marker-regressions.sh
+  e2e-host-opencode2-230-notifications:
+    name: E2E (OpenCode 2.3.0 background notifications)
+    runs-on: ubuntu-latest
+    env:
+      MC_E2E_OPENCODE2_VERSION: 2.3.0
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install workspace deps
+        run: bun install --frozen-lockfile
+      - name: Install the selected exact host
+        run: bash scripts/ci/e2e-host-opencode2-install-the-selected-exact-host.sh "$MC_E2E_OPENCODE2_VERSION"
+      - name: Guard the root completion exception
+        env:
+          NODE_ENV: ""
+          MC_E2E_MODE: ts
+          MC_E2E_HOST: opencode2
+        run: bash scripts/ci/e2e-host-opencode2-run-background-notification-guard.sh
   e2e-host-omp:
     name: E2E (Oh My Pi, host behavior)
     runs-on: ubuntu-latest
@@ -733,7 +769,7 @@ jobs:
     name: CI (required)
     runs-on: ubuntu-latest
     if: ${{ always() }}
-    needs: [preflight, check-docs-layout, check-plugin, check-pi-plugin, check-plugin-compat, unit-plugin, unit-pi-plugin, slow-unit, check-dashboard, e2e-opencode, e2e-opencode2, e2e-pi, e2e-omp, e2e-host-opencode, e2e-host-opencode2, e2e-host-pi, e2e-host-omp, rust-clippy, rust-lib-archive, rust-mc-module-lib, rust-mc-module-integration, rust-workspace-crates, rust-dashboard, rust-crates]
+    needs: [preflight, check-docs-layout, check-plugin, check-pi-plugin, check-plugin-compat, unit-plugin, unit-pi-plugin, slow-unit, check-dashboard, e2e-opencode, e2e-opencode2, e2e-pi, e2e-omp, e2e-host-opencode, e2e-host-opencode2, e2e-host-opencode2-230-notifications, e2e-host-pi, e2e-host-omp, rust-clippy, rust-lib-archive, rust-mc-module-lib, rust-mc-module-integration, rust-workspace-crates, rust-dashboard, rust-crates]
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2

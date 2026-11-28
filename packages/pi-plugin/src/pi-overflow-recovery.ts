@@ -10,6 +10,7 @@ import {
 	estimatePiOutgoingInputTokens,
 	type PiFitEnvelope,
 } from "./pi-raw-fallback";
+import { piMessagesWithWireImages } from "./strip-processed-images-pi";
 import { PI_IMAGE_TOKENS, tokenizePiMessages } from "./tokenize-pi-messages";
 
 export function piRecoveryFitCalibration(calibration: DecisionCalibration): {
@@ -21,8 +22,35 @@ export function piRecoveryFitCalibration(calibration: DecisionCalibration): {
 		: { toolsRatio: UNKNOWN_FIT_RATIO, proseRatio: UNKNOWN_FIT_RATIO };
 }
 
+/**
+ * Image mass of each tool result, by tool call id, as provider-overflow
+ * recovery counts it: the serialized payload, the same units its whole-request
+ * estimate uses (see estimatePiOverflowRecoveryInputTokens).
+ */
 export function piRecoveryToolImageTokens(
 	messages: readonly unknown[],
+): Map<string, number> {
+	return piToolResultImageTokens(messages, (part) =>
+		estimateTokens(JSON.stringify(part)),
+	);
+}
+
+/**
+ * Image mass of each tool result, by tool call id, at the fixed per-image token
+ * cost the request's own token count uses (PI_IMAGE_TOKENS), whatever the
+ * size of the base64 payload. The emergency planner uses it outside
+ * provider-overflow recovery, where it is set against the provider's reading of
+ * the previous request.
+ */
+export function piToolImageCostTokens(
+	messages: readonly unknown[],
+): Map<string, number> {
+	return piToolResultImageTokens(messages, () => PI_IMAGE_TOKENS);
+}
+
+function piToolResultImageTokens(
+	messages: readonly unknown[],
+	priceImage: (part: unknown) => number,
 ): Map<string, number> {
 	const counts = new Map<string, number>();
 	const seen = new Set<string>();
@@ -48,8 +76,7 @@ export function piRecoveryToolImageTokens(
 			if (part?.type === "image")
 				counts.set(
 					message.toolCallId,
-					(counts.get(message.toolCallId) ?? 0) +
-						estimateTokens(JSON.stringify(part)),
+					(counts.get(message.toolCallId) ?? 0) + priceImage(part),
 				);
 		}
 	}
@@ -62,11 +89,15 @@ export function piRecoveryToolImageTokens(
  * counts neutrally), the way OpenCode counts a served request; the default
  * applies the fit envelope's margin for unseeded models. */
 export function estimatePiOverflowRecoveryInputTokens(
-	messages: readonly unknown[],
+	servedMessages: readonly unknown[],
 	envelope: PiFitEnvelope | undefined,
 	options: { fitEnvelope?: boolean } = {},
 ): number | undefined {
 	if (!envelope || !estimatePiOutgoingInputTokens([], envelope).trusted) return;
+	// Images the model cannot take go out as a short note.
+	const messages = piMessagesWithWireImages(servedMessages, {
+		modelAcceptsImages: envelope.modelAcceptsImages !== false,
+	});
 	const raw = tokenizePiMessages([...messages]);
 	for (const value of messages) {
 		if (!value || typeof value !== "object") return;

@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+    existsSync,
+    mkdirSync,
+    readdirSync,
+    readFileSync,
+    realpathSync,
+    rmSync,
+    writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
@@ -72,6 +80,27 @@ describe("doctor --issue --report dispatch", () => {
     });
 });
 
+describe("doctor --fix dispatch", () => {
+    it("forwards --fix to the Pi doctor without --force", async () => {
+        const pi = spyOn(piDoctor, "doctor").mockResolvedValue(0);
+        restores.push(() => pi.mockRestore());
+
+        await dispatchDoctor({ kind: "pi" }, { fix: true });
+
+        expect(pi).toHaveBeenCalledWith(["--fix"]);
+    });
+
+    it("forwards --fix to the Oh My Pi doctor without --force", async () => {
+        const omp = spyOn(ompDoctor, "runDoctor").mockResolvedValue(0);
+        restores.push(() => omp.mockRestore());
+
+        await dispatchDoctor({ kind: "omp" }, { fix: true });
+
+        expect(omp).toHaveBeenCalledWith(expect.objectContaining({ fix: true }));
+        expect(omp.mock.calls[0]?.[0]?.force).toBeUndefined();
+    });
+});
+
 function fakeReport(root: string, opencodeVersion = "1.0.0"): DiagnosticReport {
     const logPath = join(root, "opencode.log");
     writeFileSync(logPath, "INFO started\n");
@@ -107,7 +136,11 @@ function fakeReport(root: string, opencodeVersion = "1.0.0"): DiagnosticReport {
         },
         logFile: { path: logPath, exists: true, sizeKb: 1 },
         recentSessions: { available: true, rows: [] },
-        historianDumps: { byProject: [], legacyDumps: { dir: root, count: 0, recent: [] } },
+        historianDumps: {
+            sessionDumps: { dir: root, count: 0, sessionCount: 0, sessions: [] },
+            byProject: [],
+            legacyDumps: { dir: root, count: 0, recent: [] },
+        },
         historianFailures: { available: true, rows: [] },
         historianRuns: { available: true, rows: [] },
     };
@@ -139,7 +172,8 @@ describe("OpenCode doctor --issue --report", () => {
     });
 
     it("shows the sanitized backup warning for OpenCode 1 and OpenCode 2", async () => {
-        const root = tempRoot();
+        // Match process.cwd()'s physical path when the temp directory is reached through a symlink.
+        const root = realpathSync(tempRoot());
         const originalHome = process.env.HOME;
         process.env.HOME = root;
         restores.push(() => {

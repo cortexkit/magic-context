@@ -1,8 +1,8 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { resolveCortexKitProjectConfigPath } from "@magic-context/core/config/migrate-config-location";
 import {
     dropInheritedEmbeddingKeyOnRedirect,
@@ -30,6 +30,7 @@ import {
 } from "@magic-context/core/features/magic-context/shadow-backfill-state";
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import { getLiveMigrationBlockingProcesses } from "@magic-context/core/features/magic-context/storage-db";
+import { isValidSemver } from "@magic-context/core/hooks/auto-update-checker/semver";
 import {
     getMagicContextStorageDir,
     getMagicContextStorageResolution,
@@ -41,6 +42,8 @@ import {
     parseJsoncRecovering,
     sanitizeParsedJson,
 } from "@magic-context/core/shared/jsonc-parser";
+import { piHarnessKindFromExecutable } from "@magic-context/core/shared/pi-executable";
+import { classifyProcessKind, readProcessCommand } from "@magic-context/core/shared/rpc-utils";
 import { loadPiConfig } from "@magic-context/pi-core/config";
 import {
     findEmptyPiModelChains,
@@ -50,6 +53,7 @@ import {
 } from "@magic-context/pi-core/model-chain-health";
 import { parse as parseCommentJson, stringify as stringifyJsonc } from "comment-json";
 import { writeFileAtomic } from "../lib/atomic-write";
+import { checkCacheClearPath, describeCacheClearRefusal } from "../lib/cache-clear-path";
 import {
     hasUserConfigLocationMigrationRefusal,
     migrateConfigLocationsForCli,
@@ -75,6 +79,7 @@ import {
 } from "../lib/github-issue";
 import { formatLogFileInspection, inspectMagicContextLogs, readLogLines } from "../lib/log-lines";
 import { bundleIssueReport } from "../lib/logs-pi";
+import { isOpenCodePluginDistTag } from "../lib/opencode-plugin-cache";
 import {
     getPiAgentConfigDir,
     getPiCacheRoot,
@@ -105,6 +110,12 @@ import {
     readStorageVersions,
 } from "../lib/storage-versions";
 import { runV22BackfillCommands, type V22BackfillCommandArgs } from "../lib/v22-backfill-commands";
+import {
+    compareSemverPrecedence,
+    type HostUseProbe,
+    type HostUseProbeTargets,
+    probeHostProcessesUsing,
+} from "./doctor-opencode2-cache";
 import { removeDeprecatedReasoningAge } from "./reasoning-config-migration";
 import { writePiSettingsPackage } from "./setup-pi";
 
@@ -125,7 +136,7 @@ interface CheckResult {
 interface RepairPlan {
     addPackageEntry: boolean;
     writeUserConfig: boolean;
-    clearCachePaths: string[];
+    clearCachePaths: PiCacheCandidate[];
     reasoningAgeConfigPaths: string[];
 }
 
@@ -144,10 +155,12 @@ interface DoctorDeps {
     getPiVersion: (piPath: string) => string | null;
     /** `provider/model` ids from `pi --list-models`; empty when the list is unavailable. */
     listPiModels: (piPath: string) => string[];
-    getLatestNpmVersion: () => string | null;
+    getLatestNpmVersion: (tag?: string) => string | null;
     selfVersion: () => string;
     probeEmbeddingEndpoint: typeof probeEmbeddingEndpoint;
     openExistingContextDatabase: typeof openExistingContextDatabase;
+    probeCacheUse: (targets: HostUseProbeTargets) => HostUseProbe;
+    readProcessCommand: typeof readProcessCommand;
     now: () => Date;
     execFileSync: typeof execFileSync;
     spawnSync: typeof spawnSync;
@@ -155,6 +168,7 @@ interface DoctorDeps {
 
 export interface RunDoctorOptions extends V22BackfillCommandArgs {
     force?: boolean;
+    fix?: boolean;
     issue?: boolean;
     report?: string;
     help?: boolean;
@@ -169,10 +183,13 @@ const DEFAULT_DEPS: DoctorDeps = {
     detectPiBinary,
     getPiVersion,
     listPiModels: getAvailableModels,
-    getLatestNpmVersion: () => getLatestNpmVersion(PACKAGE_NAME),
+    getLatestNpmVersion: (tag) =>
+        getLatestNpmVersion(tag ? `${PACKAGE_NAME}@${tag}` : PACKAGE_NAME),
     selfVersion,
     probeEmbeddingEndpoint,
     openExistingContextDatabase,
+    probeCacheUse: probeHostProcessesUsing,
+    readProcessCommand,
     now: () => new Date(),
     execFileSync,
     spawnSync,
@@ -193,7 +210,12 @@ function printDoctorHelp(): void {
     console.log("");
     console.log("  Usage:");
     console.log("    magic-context-pi doctor          Run health checks");
-    console.log("    magic-context-pi doctor --force  Repair safe issues, then re-check");
+    console.log(
+        "    magic-context-pi doctor --fix    Repair config and clear stale caches, then re-check",
+    );
+    console.log(
+        "    magic-context-pi doctor --force  Repair config and clear caches even if current",
+    );
     console.log("    magic-context-pi doctor --issue  Create a sanitized bug report");
     console.log(
         "    magic-context-pi doctor --issue --report <path>  Write a report without prompting",
@@ -465,28 +487,45 @@ function countTable(db: ContextDatabase, table: string): number | null {
     }
 }
 
-function pinnedVersionFromPackageSpecifier(specifier: string | null): string | null {
+function expectedPiCacheVersion(
+    specifier: string | null,
+    latest: string | null,
+    lookupTag: DoctorDeps["getLatestNpmVersion"],
+): string | null {
     if (!specifier) return null;
-    const normalized = specifier.replace(/^npm:/, "");
-    const slash = normalized.indexOf("/");
-    const versionAt = normalized.indexOf("@", slash + 1);
-    if (versionAt < 0) return null;
-    const version = normalized.slice(versionAt + 1);
-    return /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version) ? version : null;
+    const spec = specifier.replace(/^npm:/, "").slice(PACKAGE_NAME.length + 1);
+    if (isValidSemver(spec)) return spec;
+    // A range or failed tag lookup supplies no single version to compare against.
+    const version =
+        !spec || spec === "latest"
+            ? latest
+            : isOpenCodePluginDistTag(spec)
+              ? lookupTag(spec)
+              : null;
+    return version && isValidSemver(version) ? version : null;
 }
 
-function cacheRoots(cwd: string): string[] {
+interface PiCacheCandidate {
+    root: string;
+    path: string;
+    version?: string;
+}
+
+function cacheSearchPaths(cwd: string): PiCacheCandidate[] {
     const home = process.env.HOME?.trim();
     const cacheHome = process.env.XDG_CACHE_HOME || join(home || homedir(), ".cache");
     const piCacheRoot = getPiCacheRoot();
+    const xdgPi = join(cacheHome, "pi");
+    const agent = getPiAgentConfigDir();
+    const projectPi = join(cwd, ".pi");
     return [
-        join(piCacheRoot, "extensions"),
-        join(piCacheRoot, "packages"),
-        join(cacheHome, "pi", "extensions"),
-        join(cacheHome, "pi", "packages"),
-        join(getPiAgentConfigDir(), "cache", "extensions"),
-        join(getPiAgentConfigDir(), "npm", "node_modules", PACKAGE_NAME),
-        join(cwd, ".pi", "npm", "node_modules", PACKAGE_NAME),
+        { root: piCacheRoot, path: join(piCacheRoot, "extensions") },
+        { root: piCacheRoot, path: join(piCacheRoot, "packages") },
+        { root: xdgPi, path: join(xdgPi, "extensions") },
+        { root: xdgPi, path: join(xdgPi, "packages") },
+        { root: agent, path: join(agent, "cache", "extensions") },
+        { root: agent, path: join(agent, "npm", "node_modules", PACKAGE_NAME) },
+        { root: projectPi, path: join(projectPi, "npm", "node_modules", PACKAGE_NAME) },
     ];
 }
 
@@ -494,14 +533,19 @@ function findPiMagicContextCacheDirs(
     cwd: string,
     expectedVersion: string | null,
     force = false,
-): Array<{ path: string; version?: string }> {
-    const found = new Map<string, { path: string; version?: string }>();
-    const visit = (path: string, depth: number): void => {
-        if (depth < 0 || !existsSync(path)) return;
-        let stat: ReturnType<typeof statSync>;
+): { staleCaches: PiCacheCandidate[]; warnings: string[] } {
+    const found = new Map<string, PiCacheCandidate>();
+    const warnings = new Set<string>();
+    const visit = (root: string, path: string, depth: number): void => {
+        if (depth < 0) return;
+        let stat: ReturnType<typeof lstatSync>;
         try {
-            stat = statSync(path);
+            stat = lstatSync(path);
         } catch {
+            return;
+        }
+        if (stat.isSymbolicLink()) {
+            warnings.add(describeCacheClearRefusal(path, "linked"));
             return;
         }
         if (!stat.isDirectory()) return;
@@ -516,12 +560,16 @@ function findPiMagicContextCacheDirs(
                 const name = typeof pkg.name === "string" ? pkg.name : "";
                 const version = typeof pkg.version === "string" ? pkg.version : undefined;
                 if (name === PACKAGE_NAME) {
-                    if (force || !version || (expectedVersion && version !== expectedVersion)) {
-                        found.set(path, { path, version });
+                    const order =
+                        version && expectedVersion
+                            ? compareSemverPrecedence(version, expectedVersion)
+                            : null;
+                    if (force || (order !== null && order < 0)) {
+                        found.set(path, { root, path, version });
                     }
                 }
             } catch {
-                if (path.includes("pi-magic-context")) found.set(path, { path });
+                if (force && path.includes("pi-magic-context")) found.set(path, { root, path });
             }
         }
 
@@ -531,11 +579,17 @@ function findPiMagicContextCacheDirs(
         } catch {
             return;
         }
-        for (const entry of entries) visit(join(path, entry), depth - 1);
+        for (const entry of entries) visit(root, join(path, entry), depth - 1);
     };
 
-    for (const root of cacheRoots(cwd)) visit(root, 5);
-    return [...found.values()];
+    for (const { root, path } of cacheSearchPaths(cwd)) {
+        const check = checkCacheClearPath(root, path);
+        if (check.allowed) visit(root, path, 5);
+        else if (check.reason !== "missing") {
+            warnings.add(describeCacheClearRefusal(check.path, check.reason));
+        }
+    }
+    return { staleCaches: [...found.values()], warnings: [...warnings] };
 }
 
 /**
@@ -1065,21 +1119,31 @@ async function runHealthChecks(options: {
 
         const configuredEntry = packages.find(isPiMagicContextPackageEntry);
         const configuredSpecifier = getPiMagicContextPackageSpecifier(configuredEntry);
-        const expectedPluginVersion =
-            pinnedVersionFromPackageSpecifier(configuredSpecifier) ?? latest ?? null;
-        const staleCaches = findPiMagicContextCacheDirs(
+        const expectedPluginVersion = expectedPiCacheVersion(
+            configuredSpecifier,
+            latest,
+            options.deps.getLatestNpmVersion,
+        );
+        const { staleCaches, warnings } = findPiMagicContextCacheDirs(
             options.cwd,
             expectedPluginVersion,
             options.force === true,
         );
-        if (staleCaches.length > 0) {
-            repairPlan.clearCachePaths = staleCaches.map((entry) => entry.path);
+        for (const warning of warnings) add(results, "warn", warning);
+        if (!expectedPluginVersion && !options.force) {
             add(
                 results,
                 "warn",
-                `Stale Pi extension cache found: ${staleCaches.map((entry) => `${entry.path}${entry.version ? ` (v${entry.version})` : ""}`).join(", ")}`,
+                "Pi extension cache version check unavailable; preserving cached packages. Use doctor --force to clear them.",
             );
-        } else {
+        } else if (staleCaches.length > 0) {
+            repairPlan.clearCachePaths = staleCaches;
+            add(
+                results,
+                "warn",
+                `${options.force ? "Pi extension cache selected for clearing" : "Stale Pi extension cache found"}: ${staleCaches.map((entry) => `${entry.path}${entry.version ? ` (v${entry.version})` : ""}`).join(", ")}`,
+            );
+        } else if (warnings.length === 0) {
             add(results, "pass", "Pi extension cache clean (no stale cached package found)");
         }
 
@@ -1106,18 +1170,44 @@ async function runHealthChecks(options: {
         }
     }
 
-    // Historian dumps now live per-project under `<dir>/.cortexkit/magic-context/historian/`
-    // and are surfaced grouped by project. The legacy harness-scoped tmp-dir
-    // layout is still listed when no project-local dumps exist (older plugin
-    // versions or fresh installs).
+    // Historian dumps: current plugins write one temp subdirectory per session;
+    // plugins up to 0.49.57 wrote them into project directories, and plugins
+    // before 0.18 directly into the temp historian dir. All three are listed so
+    // users with old dumps still find them.
     const diagnosticsForDumps = await collectDiagnostics(options.cwd);
+    const sessionDumps = diagnosticsForDumps.historianDumps.sessionDumps;
+    if (sessionDumps.count > 0) {
+        add(
+            results,
+            "warn",
+            `Historian debug dumps: ${sessionDumps.count} file(s) across ${sessionDumps.sessionCount} session(s) in ${sessionDumps.dir}`,
+        );
+        for (const session of sessionDumps.sessions) {
+            add(results, "info", `  [${session.sessionId}] ${session.count} file(s)`);
+            for (const dump of session.recent.slice(0, 3)) {
+                const age = dump.ageMinutes;
+                const ageStr = age < 60 ? `${age}m ago` : `${Math.round(age / 60)}h ago`;
+                add(results, "info", `    ${dump.name} (${ageStr})`);
+            }
+            if (session.count > 3) {
+                add(results, "info", `    ... and ${session.count - 3} more`);
+            }
+        }
+        if (sessionDumps.sessionCount > sessionDumps.sessions.length) {
+            add(
+                results,
+                "info",
+                `  ... and ${sessionDumps.sessionCount - sessionDumps.sessions.length} more session(s)`,
+            );
+        }
+    }
     const dumpBuckets = diagnosticsForDumps.historianDumps.byProject;
     if (dumpBuckets.length > 0) {
         const totalCount = dumpBuckets.reduce((sum, b) => sum + b.count, 0);
         add(
             results,
             "warn",
-            `Historian debug dumps: ${totalCount} file(s) across ${dumpBuckets.length} project(s)`,
+            `Historian debug dumps from older plugins in project directories: ${totalCount} file(s) across ${dumpBuckets.length} project(s)`,
         );
         for (const bucket of dumpBuckets) {
             add(results, "info", `  [${bucket.directory}] ${bucket.count} file(s)`);
@@ -1157,7 +1247,53 @@ function writeDefaultMagicContextConfig(path: string): void {
     writeFileAtomic(path, `${stringifyJsonc(config, null, 2)}\n`, { ownerOnly: true });
 }
 
-function repair(plan: RepairPlan, prompts: PromptIO): number {
+function cacheHolderName(command: string | null): string {
+    const [executable, script] = command?.replaceAll("\u0000", " ").trim().split(/\s+/, 2) ?? [];
+    if (classifyProcessKind(command) === "Pi") {
+        return piHarnessKindFromExecutable(executable) === "omp" ||
+            piHarnessKindFromExecutable(script) === "omp" ||
+            script?.includes("/@oh-my-pi/")
+            ? "Oh My Pi"
+            : "Pi";
+    }
+    // Report an executable name, never the command line (which can hold credentials).
+    const name = basename(executable?.replaceAll("\\", "/") ?? "");
+    return /^[\w.-]+$/.test(name) ? name : "process";
+}
+
+function piCacheClearBlocker(paths: string[], deps: DoctorDeps): string | undefined {
+    const cache = deps.probeCacheUse({ files: [], directories: paths });
+    if (cache.status === "unknown") return cache.reason;
+    if (cache.status === "in_use") {
+        const holders = cache.pids.map(
+            (pid) => `${cacheHolderName(deps.readProcessCommand(pid))} (PID ${pid})`,
+        );
+        return `cache files are in use by ${holders.join(", ")}`;
+    }
+
+    // Loaded extension files need not stay open, but Magic Context keeps the
+    // database open until Pi exits. OpenCode also uses this database, but it
+    // does not load the Pi cache.
+    const db = join(getMagicContextStorageDir(), "context.db");
+    const use = deps.probeCacheUse({ files: [db, `${db}-wal`, `${db}-shm`], directories: [] });
+    if (use.status === "unknown") return use.reason;
+    if (use.status === "free") return undefined;
+    const holders: string[] = [];
+    for (const pid of use.pids) {
+        const command = deps.readProcessCommand(pid);
+        if (!command?.trim()) return `could not identify shared database holder (PID ${pid})`;
+        if (classifyProcessKind(command) === "Pi") {
+            holders.push(`${cacheHolderName(command)} (PID ${pid})`);
+        }
+    }
+    if (holders.length) return `shared database is in use by ${holders.join(", ")}`;
+}
+
+function repair(
+    plan: RepairPlan,
+    prompts: PromptIO,
+    deps: DoctorDeps,
+): { fixed: number; cacheBlocked: boolean } {
     let fixed = 0;
     for (const path of plan.reasoningAgeConfigPaths) {
         const content = readFileSync(path, "utf8");
@@ -1203,10 +1339,27 @@ function repair(plan: RepairPlan, prompts: PromptIO): number {
         }
     }
 
-    for (const path of plan.clearCachePaths) {
+    if (plan.clearCachePaths.length === 0) return { fixed, cacheBlocked: false };
+    const blocker = piCacheClearBlocker(
+        plan.clearCachePaths.map(({ path }) => path),
+        deps,
+    );
+    if (blocker !== undefined) {
+        prompts.log.warn(
+            `Pi extension cache was not cleared: ${blocker}. Quit Pi or Oh My Pi and rerun doctor.`,
+        );
+        return { fixed, cacheBlocked: true };
+    }
+
+    for (const { root, path } of plan.clearCachePaths) {
+        const check = checkCacheClearPath(root, path);
+        if (!check.allowed) {
+            prompts.log.warn(describeCacheClearRefusal(path, check.reason));
+            continue;
+        }
         try {
-            rmSync(path, { recursive: true, force: true });
-            prompts.log.success(`Cleared stale Pi extension cache: ${path}`);
+            rmSync(check.path, { recursive: true, force: true });
+            prompts.log.success(`Cleared Pi extension cache: ${path}`);
             fixed += 1;
         } catch (error) {
             console.error(
@@ -1215,7 +1368,7 @@ function repair(plan: RepairPlan, prompts: PromptIO): number {
         }
     }
 
-    return fixed;
+    return { fixed, cacheBlocked: false };
 }
 
 function runGhCommandWithDeps(deps: DoctorDeps, args: string[]): GhCommandResult {
@@ -1408,8 +1561,8 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<number>
     console.log("");
     prompts.log.message(`Summary: PASS ${first.pass} / WARN ${first.warn} / FAIL ${first.fail}`);
 
-    if (options.force) {
-        const fixed = repair(first.repairPlan, prompts);
+    if (options.fix || options.force) {
+        const { fixed, cacheBlocked } = repair(first.repairPlan, prompts, deps);
         console.log("");
         prompts.log.message(
             `Repair attempted; ${fixed} item(s) changed. Re-running health checks.`,
@@ -1425,10 +1578,11 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<number>
         prompts.log.message(
             `Summary: PASS ${second.pass} / WARN ${second.warn} / FAIL ${second.fail}`,
         );
+        const failed = second.fail > 0 || cacheBlocked;
         prompts.outro(
-            second.fail > 0 ? "Doctor found failures after repair" : "Doctor repair complete",
+            failed ? "Doctor found issues that need manual attention" : "Doctor repair complete",
         );
-        return second.fail > 0 ? 1 : 0;
+        return failed ? 1 : 0;
     }
 
     prompts.outro(first.fail > 0 ? "Doctor found failures" : "Doctor complete");
@@ -1452,6 +1606,7 @@ export function parseDoctorArgs(args: string[]): RunDoctorOptions {
     const report = valueAfter(args, "--report");
     return {
         force: args.includes("--force"),
+        fix: args.includes("--fix"),
         issue: args.includes("--issue") || report !== null,
         ...(report !== null ? { report } : {}),
         help: args.includes("--help") || args.includes("-h"),

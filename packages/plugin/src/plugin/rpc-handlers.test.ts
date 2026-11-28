@@ -21,6 +21,7 @@ import {
 } from "../features/magic-context/memory/project-identity";
 import { FORK_MIGRATION_VERSION_FLOOR, runMigrations } from "../features/magic-context/migrations";
 import { upsertMural } from "../features/magic-context/mural/storage-mural";
+import { updateSessionMeta } from "../features/magic-context/storage";
 import {
     getPersistedSchemaVersion,
     initializeDatabase,
@@ -52,6 +53,7 @@ import { Database } from "../shared/sqlite";
 import { closeQuietly } from "../shared/sqlite-helpers";
 import { buildStatusViewFor } from "../shared/status-view";
 import { checkStatusDetailPayload } from "../shared/status-view-check";
+import { isolatedTestGitEnv } from "../shared/test-git-env";
 import { createTestTempDirFromPath } from "../shared/test-temp-dir";
 import { registerV2Commands } from "../v2/hooks/commands";
 import {
@@ -369,7 +371,12 @@ async function exerciseManagedOutputCap(args: {
     const caps: Array<number | undefined> = [];
     const rpc = new MagicContextRpcServer(join(liveConfig.root, "storage"), liveConfig.directory);
     try {
+        _resetHarnessForTesting();
         setHarness(args.surface === "opencode2-command" ? "opencode2" : "opencode");
+        updateSessionMeta(db, sessionId, {
+            lastObservedModelKey: "test/manual-wrapup",
+            lastUsageContextLimit: 200_000,
+        });
         registerRpcHandlers(rpc, {
             directory: liveConfig.directory,
             config: liveConfig.bootConfig,
@@ -439,6 +446,42 @@ describe("manual historian cap reaches the OpenCode historian executor", () => {
                 });
             }
         }
+    }
+});
+
+test("wrapup RPC refuses an unknown selected window rather than reusing the previous model", async () => {
+    const sessionId = "ses-wrapup-window-refusal";
+    const db = createTestDb();
+    const liveSessionState = createLiveSessionState();
+    const rpc = new MagicContextRpcServer(process.cwd(), process.cwd());
+    const selected = { providerID: "fictional", modelID: "selected" };
+    const prepareHistorySession = mock(() => {});
+    try {
+        registerRpcHandlers(rpc, {
+            directory: process.cwd(),
+            config: MagicContextConfigSchema.parse({}),
+            client: undefined,
+            liveSessionState,
+            getDatabase: () => db,
+            readSelectedSessionModel: async () => selected,
+            prepareHistorySession,
+        });
+        const refused = await rpc.dispatch("wrapup", { sessionId });
+        expect(refused).toMatchObject({
+            ok: false,
+            error: expect.stringContaining("context window is unknown"),
+        });
+
+        const previous = { providerID: "fictional", modelID: "previous" };
+        liveSessionState.liveModelBySession.set(sessionId, previous);
+        updateSessionMeta(db, sessionId, {
+            lastObservedModelKey: "fictional/previous",
+            lastUsageContextLimit: 750_000,
+        });
+        expect(await rpc.dispatch("wrapup", { sessionId })).toEqual(refused);
+        expect(prepareHistorySession).not.toHaveBeenCalled();
+    } finally {
+        closeQuietly(db);
     }
 });
 
@@ -671,7 +714,10 @@ describe("sidebar snapshot RPC failures", () => {
         const directory = createTestTempDirFromPath(join(tmpdir(), "sidebar-unborn-"));
         const db = createTestDb();
         try {
-            execFileSync("git", ["init", "-q", directory], { windowsHide: true });
+            execFileSync("git", ["init", "-q", directory], {
+                env: isolatedTestGitEnv(),
+                windowsHide: true,
+            });
             const identity = `dir:${createHash("md5").update(directory).digest("hex").slice(0, 12)}`;
             insertMemory(db, {
                 projectPath: identity,
@@ -689,7 +735,10 @@ describe("sidebar snapshot RPC failures", () => {
 
     test("paused sidebar logs once per directory and reason without stacks", () => {
         const directory = createTestTempDirFromPath(join(tmpdir(), "sidebar-paused-"));
-        execFileSync("git", ["init", "-q", directory], { windowsHide: true });
+        execFileSync("git", ["init", "-q", directory], {
+            env: isolatedTestGitEnv(),
+            windowsHide: true,
+        });
         // A repository with commits: one with none is recognized from its files and gets its
         // directory identity without asking git, so a failing git could not pause it.
         execFileSync(
@@ -704,7 +753,7 @@ describe("sidebar snapshot RPC failures", () => {
                 "-qm",
                 "first",
             ],
-            { cwd: directory, windowsHide: true },
+            { cwd: directory, env: isolatedTestGitEnv(), windowsHide: true },
         );
         const db = createTestDb();
         const logged = spyOn(logger, "log").mockImplementation(() => {});

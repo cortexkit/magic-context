@@ -101,12 +101,11 @@ export interface OpenCode2Isolation {
 	referencedDirectories?: string[];
 }
 
-export function isolation(): OpenCode2Isolation {
+export function isolation(root = createE2ETempDir("mc-opencode2-")): OpenCode2Isolation {
 	// The retrospective gate counts only the selected host's root sessions.
 	// Match the OpenCode 2 host for in-process database probes, but do not select
 	// a host when importing utilities that OpenCode 1 tests also use.
 	setHarness("opencode2");
-	const root = createE2ETempDir("mc-opencode2-");
 	const env: NodeJS.ProcessEnv = {
 		PATH: process.env.PATH,
 		OPENCODE_DB: "opencode2.db",
@@ -296,7 +295,15 @@ export interface OpenCode2SpawnOptions {
 	probeStandalone?: boolean;
 	defaultModelID?: string;
     visionModel?: boolean;
+	modelCapabilities?: Record<string, { input: string[]; output?: string[] }>;
 	additionalModelIDs?: string[];
+	/** The host's `variants` list for every configured model (`[{ id: "high" }]`), so a
+	 * session can switch its reasoning variant; OpenCode 2.3 renders that switch as a system
+	 * message whose only content is the new effort level. */
+	modelVariants?: Array<{ id: string; settings?: Record<string, unknown> }>;
+	/** The `compaction` setting of every configured model, for example
+	 * `{ mode: "provider" }` to have the host compact that model the provider's way. */
+	modelCompaction?: Record<string, unknown>;
 	mockResponse?: MockResponse;
 	extraConfig?: Record<string, unknown>;
 	magicContextConfig?: Record<string, unknown>;
@@ -308,7 +315,9 @@ export interface OpenCode2SpawnOptions {
 	modelInputLimit?: number;
 	/** Use the supplied Magic Context config without the e2e mock defaults/pins. */
 	preserveMagicContextDefaults?: boolean;
-	/** Service registration can precede API readiness on newer hosts. Default off. */
+	/** A host can announce its address before its API answers; the first call
+	 * then gets a 503. Spawn retries that for up to 30 seconds before it checks
+	 * plugins. Pass false only to observe that startup window itself. */
 	waitForTransport?: boolean;
 	/**
 	 * Register a second mock model and pin the historian to it, so a scenario can
@@ -325,6 +334,12 @@ export interface OpenCode2SpawnOptions {
 	/** models.dev catalogue copied into the throwaway host cache before boot. */
 	modelsCatalog?: string;
 	compactionAuto?: boolean;
+	/**
+	 * The host's own compaction settings (`compaction` in opencode.json), in place of
+	 * the default `{ auto, background: false, buffer: 1024, keep: { tokens: 1024 } }`,
+	 * for a scenario that needs different compaction behavior or budgets.
+	 */
+	compactionConfig?: Record<string, unknown>;
 	existingIsolation?: OpenCode2Isolation;
 	existingMock?: { mock: MockProvider; baseURL: string };
 	/**
@@ -441,7 +456,7 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 					schemaGuard,
 				],
 				model: `${providerID}/${defaultModelID}`,
-				compaction: { auto: options.compactionAuto ?? true, buffer: 1024, keep: { tokens: 1024 } },
+				compaction: options.compactionConfig ?? { auto: options.compactionAuto ?? true, background: false, buffer: 1024, keep: { tokens: 1024 } },
 				providers: {
 					[providerID]: {
 						settings: openCode2ProviderSettings(options, provider.baseURL),
@@ -450,7 +465,12 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 								id,
 								{
 									name: id,
+									...(options.modelVariants ? { variants: options.modelVariants } : {}),
+									...(options.modelCompaction ? { compaction: options.modelCompaction } : {}),
 	                                ...(options.visionModel ? { modalities: { input: ["text", "image"], output: ["text"] } } : {}),
+									...(options.modelCapabilities?.[id]
+										? { capabilities: options.modelCapabilities[id] }
+										: {}),
 									limit: {
 										// 2.0.5 required() is unchanged, but 16k minus a 32k output
 										// makes the first-request ceiling negative. Ordinary turns
@@ -605,7 +625,7 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
                 baseUrl: ready.url,
                 headers: { authorization: `Basic ${btoa(`opencode:${ready.password}`)}` },
             });
-            await awaitOpenCode2Transport(options.waitForTransport ?? false,
+            await awaitOpenCode2Transport(options.waitForTransport ?? true,
                 (signal) => readinessClient.plugin.list({ location: { directory: fixture.cwd } }, { signal }), {
                     log: (line) => { stderr += `${line}\n`; console.error(line); },
                 });
@@ -696,44 +716,52 @@ export function inspectOpenFiles(
 	env: NodeJS.ProcessEnv,
 ): string[] {
 	const sample = () => {
-		const ps = spawnSync("ps", ["-axo", "pid=,pgid="], { encoding: "utf8" });
+		const ps = spawnSync("ps", ["-axo", "pid=,pgid="], { encoding: "utf8", windowsHide: true });
 		if (ps.status !== 0) throw new Error("Cannot inspect v2 process group");
 		const pids = ps.stdout.trim().split("\n")
 			.map((line) => line.trim().split(/\s+/))
 			.filter(([, group]) => Number(group) === pid).map(([id]) => id);
 		if (!pids.length) throw new Error("v2 process group disappeared before fd inspection");
-		return spawnSync("lsof", ["-p", pids.join(","), "-Fin"], { encoding: "utf8" });
+		return spawnSync("lsof", ["-p", pids.join(","), "-Fin"], { encoding: "utf8", windowsHide: true });
 	};
-	// A short-lived group member can exit between ps and lsof. Resample the whole
-	// live group, but still require a successful inventory and the database inode.
-	const result = resampleTransientInventory(sample);
-	if (result.status !== 0)
-		throw new Error(`Cannot inspect v2 open files: ${result.stderr}`);
-	let fd = "";
-	const paths: string[] = [];
-	const writable: string[] = [];
-	for (const line of result.stdout.split("\n")) {
-		if (line.startsWith("f")) fd = line.slice(1);
-		if (!line.startsWith("n")) continue;
-		const path = line.slice(1);
-		paths.push(path);
-		// lsof's fd suffix is r, w or u (read/write). Program text, cwd,
-		// shared libraries and TUI source files are read-only inputs, not leaks.
-		if (/[0-9]+[wu]$/.test(fd)) writable.push(path);
-	}
-	// Mapped libraries and terminal-interface source files are read-only inputs.
-	// Check database/config paths even when their descriptors are read-only.
-	assertOpenPaths(paths, root, [], writable);
+	// A single sample can catch the child at a moment when it holds no open
+	// connection to its database (seen in CI shortly after startup), so the
+	// "database is open" check resamples for up to five seconds. Every sample is
+	// still checked for forbidden paths.
 	const db = join(env.XDG_DATA_HOME!, "opencode", env.OPENCODE_DB!);
-	const expected = statSync(db);
-	let inode: number | undefined;
-	const placements = result.stdout.split("\n").some((line) => {
-		if (line.startsWith("i")) inode = Number(line.slice(1));
-		return line === `n${db}` && inode === expected.ino;
-	});
-	if (!placements)
-		throw new Error(
-			`v2 child did not open its throwaway XDG_DATA_HOME database: expected ${db}; open paths=${JSON.stringify(paths)}`,
-		);
-	return paths;
+	const deadline = Date.now() + 5_000;
+	for (;;) {
+		// A short-lived group member can exit between ps and lsof. Resample the whole
+		// live group, but still require a successful inventory and the database inode.
+		const result = resampleTransientInventory(sample);
+		if (result.status !== 0)
+			throw new Error(`Cannot inspect v2 open files: ${result.stderr}`);
+		let fd = "";
+		const paths: string[] = [];
+		const writable: string[] = [];
+		for (const line of result.stdout.split("\n")) {
+			if (line.startsWith("f")) fd = line.slice(1);
+			if (!line.startsWith("n")) continue;
+			const path = line.slice(1);
+			paths.push(path);
+			// lsof's fd suffix is r, w or u (read/write). Program text, cwd,
+			// shared libraries and TUI source files are read-only inputs, not leaks.
+			if (/[0-9]+[wu]$/.test(fd)) writable.push(path);
+		}
+		// Mapped libraries and terminal-interface source files are read-only inputs.
+		// Check database/config paths even when their descriptors are read-only.
+		assertOpenPaths(paths, root, [], writable);
+		const expected = statSync(db);
+		let inode: number | undefined;
+		const placements = result.stdout.split("\n").some((line) => {
+			if (line.startsWith("i")) inode = Number(line.slice(1));
+			return line === `n${db}` && inode === expected.ino;
+		});
+		if (placements) return paths;
+		if (Date.now() >= deadline)
+			throw new Error(
+				`v2 child did not open its throwaway XDG_DATA_HOME database: expected ${db}; open paths=${JSON.stringify(paths)}`,
+			);
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+	}
 }

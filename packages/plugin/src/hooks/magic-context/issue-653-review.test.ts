@@ -164,7 +164,7 @@ function restartFromDurableSlot(format: "legacy" | "current"): void {
 }
 function busyHandler(onRefusal?: () => void) {
     return createMessagesTransformHandler({
-        onStorageBusyRefusal: async (_id, message) => {
+        onRefusal: async (_id, message) => {
             expect(message).toBe(STORAGE_BUSY_MESSAGE);
             onRefusal?.();
         },

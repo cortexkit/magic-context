@@ -22,7 +22,7 @@ serveWorkerJobs<AutoSearchWorkerInput>(async (initial, port) => {
     }
     const [
         { ensureMemoryEmbeddings },
-        { getProjectEmbeddings },
+        { getProjectEmbeddings, keepWorkerMemoryEmbeddings, maintainKeptWorkerMemoryEmbeddings },
         { getMemoriesByProject },
         { installProjectEmbeddingSearchBridge },
         { searchMessageHistory, unifiedSearch },
@@ -79,19 +79,17 @@ serveWorkerJobs<AutoSearchWorkerInput>(async (initial, port) => {
     // embedding snapshot and reset its query dimensions before running search.
     db = new Database(input.path, input.job === "backfill" ? undefined : { readonly: true });
     db.exec("PRAGMA busy_timeout = 250");
+    if (persistent && input.job === "search") keepWorkerMemoryEmbeddings(db);
     // The owner disposes this worker by asking it to close: the connection must be
     // closed here, before the thread ends, or Bun 1.4.4's teardown blocks the
     // owner's next write (see worker-shutdown.ts).
     const { closePort } = exitOnWorkerClose(port, () => db.close());
 
     /**
-     * How often a pooled search worker checks whether the sessions it searched have
-     * new or changed history-chunk vectors, and decodes them into its pool. This is
-     * what keeps the pool warm between turns: after a compartment is published or
-     * its vectors are written, the next check picks the rows up, so the next hint
-     * finds the pool warm. Between full metadata probes (at most one a minute per
-     * session), a check that finds nothing new costs one index-only count per
-     * session.
+     * Upkeep keeps history and memory vectors warm between searches. History
+     * normally checks session row counts, with periodic checks of each row's
+     * metadata. Memory refreshes aged entries after a database commit, in at
+     * most one batch per minute.
      */
     const CHUNK_POOL_MAINTENANCE_INTERVAL_MS = 5_000;
     let maintenanceTimer: ReturnType<typeof setInterval> | undefined;
@@ -99,6 +97,11 @@ serveWorkerJobs<AutoSearchWorkerInput>(async (initial, port) => {
     function maintainChunkPools(): void {
         if (maintaining) return;
         maintaining = true;
+        try {
+            maintainKeptWorkerMemoryEmbeddings(db);
+        } catch {
+            // A failed background refresh must not disturb history upkeep or the next search.
+        }
         void maintainCompartmentChunkSearchPools(db)
             .catch(() => {})
             .finally(() => {
@@ -194,6 +197,7 @@ serveWorkerJobs<AutoSearchWorkerInput>(async (initial, port) => {
                     input.query,
                     {
                         ...input.options,
+                        deferChunkPoolWarmup: persistent,
                         backfillMemoryEmbeddings: false,
                         countRetrievals: false,
                         measurementDisabled: true,

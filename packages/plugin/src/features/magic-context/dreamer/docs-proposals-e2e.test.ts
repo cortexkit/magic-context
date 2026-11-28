@@ -6,14 +6,17 @@ import { join } from "node:path";
 import { DREAMER_DOCS_ALLOWED_TOOLS } from "../../../agents/dreamer";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
+import { isolatedTestGitEnv } from "../../../shared/test-git-env";
 import { createTestTempDirFromPath } from "../../../shared/test-temp-dir";
 import { runMigrations } from "../migrations";
 import { initializeDatabase } from "../storage-db";
 import { listPendingDocsProposals } from "./docs-proposals";
 import { acquireLease } from "./lease";
-import { writeTaskStateJson } from "./storage-task-schedule";
+import { getDreamRuns } from "./storage-dream-runs";
+import { getTaskScheduleState, writeTaskStateJson } from "./storage-task-schedule";
 import { createDreamTaskExecutor } from "./task-executor";
 import { leaseKeyFor } from "./task-registry";
+import { runManualDream } from "./task-scheduler";
 
 let dir: string;
 let db: Database;
@@ -25,7 +28,12 @@ afterEach(() => {
 function fixture(architecture = "# Architecture\n\n## Core\nOld sentence.\n") {
     dir = createTestTempDirFromPath(join(tmpdir(), "mc-docs-e2e-"));
     const git = (...args: string[]) =>
-        execFileSync("git", args, { windowsHide: true, cwd: dir, encoding: "utf8" }).trim();
+        execFileSync("git", args, {
+            windowsHide: true,
+            cwd: dir,
+            encoding: "utf8",
+            env: isolatedTestGitEnv(),
+        }).trim();
     const file = join(dir, "ARCHITECTURE.md");
     writeFileSync(file, architecture);
     writeFileSync(join(dir, "STRUCTURE.md"), "# Structure\n\n## Layout\nLayout.\n");
@@ -62,12 +70,14 @@ function retryFixture(
 ) {
     const repo = fixture(options.architecture);
     const models: unknown[] = [];
+    const prompts: string[] = [];
     const client = {
         session: {
             list: async () => ({ data: [{ id: "parent" }] }),
             create: async () => ({ data: { id: "child" } }),
-            prompt: async (args: { body: { model: unknown } }) => {
+            prompt: async (args: { body: { model: unknown; parts: { text: string }[] } }) => {
                 models.push(args.body.model);
+                prompts.push(args.body.parts[0].text);
                 options.onPrompt?.();
                 return {};
             },
@@ -88,20 +98,21 @@ function retryFixture(
         openOpenCodeDb: () => null,
     });
     const leaseKey = leaseKeyFor("maintain-docs", dir);
-    expect(acquireLease(db, "holder", leaseKey)).toBe(true);
-    const run = () =>
-        executor(
-            {
-                task: "maintain-docs",
-                schedule: "0 4 * * *",
-                timeoutMinutes: 20,
-                model: "test/docs-primary",
-                fallbackModels: ["test/docs-fallback"],
-                docsMaxTokens: options.docsMaxTokens,
-            },
-            { db, projectIdentity: dir, holderId: "holder", leaseKey },
-        );
-    return { ...repo, models, run };
+    const config = {
+        task: "maintain-docs" as const,
+        schedule: "0 4 * * *",
+        timeoutMinutes: 20,
+        model: "test/docs-primary",
+        fallbackModels: ["test/docs-fallback"],
+        docsMaxTokens: options.docsMaxTokens,
+    };
+    const run = () => {
+        expect(acquireLease(db, "holder", leaseKey)).toBe(true);
+        return executor(config, { db, projectIdentity: dir, holderId: "holder", leaseKey });
+    };
+    const runManual = () =>
+        runManualDream({ db, projectIdentity: dir, tasks: [config], executor, task: config.task });
+    return { ...repo, models, prompts, run, runManual };
 }
 
 test("maintain-docs stub model cannot edit docs, emits a proposal and skips the next run", async () => {
@@ -165,6 +176,41 @@ test("maintain-docs stub model cannot edit docs, emits a proposal and skips the 
     expect(readFileSync(file)).toEqual(before);
 });
 
+test.each([
+    "dismissed",
+    "applied",
+])("maintain-docs reviews deferred commits after the pending proposal is %s", async (resolution) => {
+    const change = { ...validChange, text: "## Core\nCurrent description of `src.ts`." };
+    const { git, file, prompts, runManual } = retryFixture([JSON.stringify([change]), "[]"], {
+        architecture: "# Architecture\n\n## Core\nOld description of `src.ts`.\n",
+    });
+    expect((await runManual()).ran).toEqual(["maintain-docs"]);
+    expect(listPendingDocsProposals(dir)).toHaveLength(1);
+    const [pending] = listPendingDocsProposals(dir);
+
+    writeFileSync(join(dir, "src.ts"), "export const core = false;\n");
+    git("add", "src.ts");
+    git("commit", "-qm", "change documented implementation");
+    expect((await runManual()).details).toEqual(["pending proposal matches current docs"]);
+    expect(prompts).toHaveLength(1);
+
+    if (resolution === "dismissed") {
+        rmSync(pending);
+    } else {
+        writeFileSync(file, `# Architecture\n\n${change.text}\n`);
+        git("add", "ARCHITECTURE.md");
+        git("commit", "-qm", "apply docs proposal");
+    }
+
+    const after = await runManual();
+    expect(after.details).toEqual(["no corrections proposed"]);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("+export const core = false;");
+    expect(getTaskScheduleState(db, dir, "maintain-docs")?.taskStateJson).toBe(
+        JSON.stringify({ head: git("rev-parse", "HEAD") }),
+    );
+});
+
 test("maintain-docs retries non-JSON prose with the fallback and writes only a proposal", async () => {
     const { run, models, file, before, structureBefore, git } = retryFixture([
         "I could not produce the proposal.",
@@ -183,10 +229,27 @@ test("maintain-docs retries non-JSON prose with the fallback and writes only a p
     expect(readFileSync(join(dir, "STRUCTURE.md"))).toEqual(structureBefore);
 });
 
+test("maintain-docs records a dropped entry and checkpoints the remaining proposal", async () => {
+    const { run, models, file, before, git } = retryFixture([JSON.stringify([null, validChange])]);
+    const result = await run();
+    expect(models).toEqual([primary]);
+    expect(result.status).toBe("completed");
+    expect(result.detail).toContain("entry 1");
+    expect(result.detail).toContain("expected an object");
+    expect(JSON.parse(getDreamRuns(db, dir)[0]!.tasks_json)[0].progress).toBe(result.detail);
+    expect(JSON.parse(result.schedulePatch?.taskStateJson ?? "null")).toEqual({
+        head: git("rev-parse", "HEAD"),
+    });
+    const pending = listPendingDocsProposals(dir);
+    expect(pending).toHaveLength(1);
+    expect(readFileSync(pending[0]!, "utf8")).toContain("+Current sentence.");
+    expect(readFileSync(file)).toEqual(before);
+});
+
 test("maintain-docs fails exhausted invalid output without an anchor or proposal", async () => {
     const { run, models, file, before, structureBefore } = retryFixture([
         "I could not produce the proposal.",
-        JSON.stringify([{ ...validChange, reason: "" }]),
+        JSON.stringify(validChange),
     ]);
     const result = await run();
     expect(models).toEqual([primary, fallback]);
@@ -218,34 +281,47 @@ test.each([
 });
 
 test.each([
+    ["one-line reason", { reason: "" }],
     ["protected region", { text: "## Core\nRemoved hand authored text." }],
-    ["base drifted", {}],
     ["over budget", {}],
-    ["markdown structure", { action: "add", heading: "## Extra", text: "## Extra\n### Sneaked\n" }],
+    ["invalid addition", { action: "add", heading: "## Extra", text: "## Extra\n## Sneaked\n" }],
     ["invalid replacement", { text: "## Wrong heading\nCurrent sentence." }],
-] as const)("maintain-docs rejects %s host validation without retrying", async (failure, change) => {
-    const { run, models, file, before, structureBefore } = retryFixture(
-        [JSON.stringify([{ ...validChange, ...change }]), "[]"],
+] as const)("maintain-docs records %s and checkpoints even with no applicable entries", async (failure, change) => {
+    const { run, models, file, before, structureBefore, git } = retryFixture(
+        [JSON.stringify([{ ...validChange, ...change }])],
         {
             architecture:
                 failure === "protected region"
                     ? "# Architecture\n\n## Core\n<!-- mc:protected START -->\nHand authored\n<!-- mc:protected END -->\n"
                     : undefined,
             docsMaxTokens: failure === "over budget" ? 1 : undefined,
-            onPrompt:
-                failure === "base drifted"
-                    ? () => writeFileSync(join(dir, "STRUCTURE.md"), "# Structure\n\nDrifted.\n")
-                    : undefined,
         },
     );
     const result = await run();
     expect(models).toEqual([primary]);
+    expect(result.status).toBe("completed");
+    expect(result.detail).toContain(`no corrections proposed; dropped entry 1:`);
+    expect(result.detail).toContain(failure);
+    expect(JSON.parse(getDreamRuns(db, dir)[0]!.tasks_json)[0].progress).toBe(result.detail);
+    expect(JSON.parse(result.schedulePatch?.taskStateJson ?? "null")).toEqual({
+        head: git("rev-parse", "HEAD"),
+    });
+    expect(listPendingDocsProposals(dir)).toEqual([]);
+    expect(readFileSync(file)).toEqual(before);
+    expect(readFileSync(join(dir, "STRUCTURE.md"))).toEqual(structureBefore);
+});
+
+test("maintain-docs fails closed on base drift without retrying or checkpointing", async () => {
+    const drifted = "# Structure\n\nDrifted.\n";
+    const { run, models, file, before } = retryFixture([proposal], {
+        onPrompt: () => writeFileSync(join(dir, "STRUCTURE.md"), drifted),
+    });
+    const result = await run();
+    expect(models).toEqual([primary]);
     expect(result.status).toBe("failed");
-    expect(result.error).toContain(failure);
+    expect(result.error).toContain("base drifted");
     expect(result.schedulePatch?.taskStateJson).toBeUndefined();
     expect(listPendingDocsProposals(dir)).toEqual([]);
     expect(readFileSync(file)).toEqual(before);
-    expect(readFileSync(join(dir, "STRUCTURE.md"))).toEqual(
-        failure === "base drifted" ? Buffer.from("# Structure\n\nDrifted.\n") : structureBefore,
-    );
+    expect(readFileSync(join(dir, "STRUCTURE.md"), "utf8")).toBe(drifted);
 });

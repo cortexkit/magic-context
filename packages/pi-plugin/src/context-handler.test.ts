@@ -628,7 +628,7 @@ describe("Pi project binding retry", () => {
 			expect(changeLogs()).toHaveLength(1);
 			expect(changeLogs()[0]).toEqual([
 				sessionId,
-				"project binding changed harness=pi cwd=/workspace/new old=git:old new=git:new",
+				"project binding changed harness=pi cwd=/workspace/new old=git:old new=git:new memories=0",
 			]);
 
 			contextHandlerInternals.updateSessionProjectTracking(
@@ -640,6 +640,73 @@ describe("Pi project binding retry", () => {
 			expect(changeLogs()).toHaveLength(1);
 		} finally {
 			log.mockRestore();
+			clearContextHandlerSession(sessionId);
+			closeQuietly(db);
+		}
+	});
+
+	it("notifies once per old folder key without moving memories", async () => {
+		const db = createTestDb();
+		const sessionId = "ses-pi-binding-left-behind";
+		const notify = mock((_message: string) => {});
+		const logger = await import("@magic-context/core/shared/logger");
+		const log = spyOn(logger, "sessionLog");
+		const oldDir = "/workspace/old folder";
+		const from = `dir:${createHash("md5").update(oldDir).digest("hex").slice(0, 12)}`;
+		const observe = (identity: string, directory: string) =>
+			contextHandlerInternals.updateSessionProjectTracking(
+				sessionId,
+				identity,
+				db,
+				directory,
+				notify,
+			);
+		try {
+			db.prepare(
+				"INSERT INTO memories(project_path, category, content, normalized_hash, first_seen_at, created_at, updated_at, last_seen_at) VALUES (?, 'fact', 'keep me', 'hash', 1, 1, 1, 1)",
+			).run(from);
+			observe(from, oldDir);
+			observe("git:new", "/workspace/new");
+			observe(from, oldDir);
+			observe("git:new", "/workspace/new");
+
+			expect(notify).toHaveBeenCalledTimes(1);
+			expect(notify.mock.calls[0]?.[0]).toContain(
+				"npx @cortexkit/magic-context@latest doctor merge-identities --from '/workspace/old folder' --to git:new\nIt shows what would move. Add --apply to move them.",
+			);
+			expect(
+				log.mock.calls.find(([, line]) => line.includes("notice="))?.[1],
+			).toContain(`notice=${JSON.stringify(notify.mock.calls[0]?.[0])}`);
+			expect(db.prepare("SELECT project_path FROM memories").all()).toEqual([
+				{ project_path: from },
+			]);
+		} finally {
+			log.mockRestore();
+			clearContextHandlerSession(sessionId);
+			closeQuietly(db);
+		}
+	});
+
+	it("points to doctor when it cannot offer a repository merge command", () => {
+		const db = createTestDb();
+		const sessionId = "ses-pi-binding-doctor-guidance";
+		const notify = mock((_message: string) => {});
+		try {
+			db.prepare(
+				"INSERT INTO memories(project_path, category, content, normalized_hash, first_seen_at, created_at, updated_at, last_seen_at) VALUES ('git:old', 'fact', 'keep me', 'hash', 1, 1, 1, 1)",
+			).run();
+			recordSessionProjectIdentity(db, sessionId, "git:old");
+			contextHandlerInternals.updateSessionProjectTracking(
+				sessionId,
+				"git:new",
+				db,
+				"/workspace/new",
+				notify,
+			);
+			expect(notify.mock.calls[0]?.[0]).toEndWith(
+				"Run `npx @cortexkit/magic-context@latest doctor` to see how these memories can be merged.",
+			);
+		} finally {
 			clearContextHandlerSession(sessionId);
 			closeQuietly(db);
 		}
@@ -848,6 +915,105 @@ describe("Pi pressure guards", () => {
 });
 
 describe("Pi reasoning variant cache policy", () => {
+	it.each([
+		"claude-sonnet-5-5",
+		"claude-haiku-5-5",
+		"claude-fable-5-2",
+		"claude-mythos-5-1",
+		"claude-mythos-5-2",
+		"claude-opus-5-5",
+	])("Pi anthropic/%s effort change leaves queued work deferred", async (id) => {
+		const db = createTestDb();
+		const sessionId = `ses-pi-effort-${id}`;
+		try {
+			const fake = createFakePi();
+			registerPiContextHandler(fake.pi as never, { db, protectedTags: 0 });
+			const contextHandler = fake.handlers.get("context") as (
+				event: { messages: never[] },
+				ctx: never,
+			) => Promise<{ messages: never[] }>;
+			const model = {
+				provider: "anthropic",
+				id,
+				api: "anthropic-messages",
+				contextWindow: 100_000,
+			};
+			const runPass = async () => {
+				const messages = [
+					userMessage("keep", 1),
+					assistantMessage("queued evidence", 2),
+				];
+				return contextHandler({ messages: messages as never[] }, {
+					...fakeContext(
+						sessionId,
+						process.cwd(),
+						["entry-1", "entry-2"],
+						messages,
+					),
+					model,
+				} as never);
+			};
+			await runPass();
+			decisionLogs.clearTransformDecisionSession(sessionId);
+			const before = JSON.stringify((await runPass()).messages);
+			queuePendingOp(db, sessionId, 2, "drop");
+			const queued = getPendingOps(db, sessionId);
+			expect(queued).toHaveLength(1);
+
+			const selectLevel = fake.handlers.get("thinking_level_select");
+			if (!selectLevel) throw new Error("Pi effort handler not registered");
+			await selectLevel(
+				{ previousLevel: "high", level: "xhigh" } as never,
+				{
+					...fakeContext(sessionId),
+					model,
+				} as never,
+			);
+			expect(
+				contextHandlerInternals.variantRefreshStateForTests(sessionId),
+			).toEqual({
+				history: false,
+				systemPrompt: false,
+				materialization: false,
+			});
+			const after = JSON.stringify((await runPass()).messages);
+			expect(after).toBe(before);
+			expect(decisionLogs.__test.getPendingPi(sessionId)).toBeUndefined();
+			expect(getPendingOps(db, sessionId)).toEqual(queued);
+		} finally {
+			clearContextHandlerSession(sessionId);
+			closeQuietly(db);
+		}
+	});
+
+	it("Pi anthropic/claude-opus-4-1 effort change still schedules a flush", async () => {
+		const db = createTestDb();
+		const sessionId = "ses-pi-effort-flush-opus-4-1";
+		try {
+			const fake = createFakePi();
+			registerPiContextHandler(fake.pi as never, { db });
+			const selectLevel = fake.handlers.get("thinking_level_select");
+			if (!selectLevel) throw new Error("Pi effort handler not registered");
+			await selectLevel(
+				{ previousLevel: "high", level: "xhigh" } as never,
+				{
+					...fakeContext(sessionId),
+					model: { provider: "anthropic", id: "claude-opus-4-1" },
+				} as never,
+			);
+			expect(
+				contextHandlerInternals.variantRefreshStateForTests(sessionId),
+			).toEqual({
+				history: true,
+				systemPrompt: true,
+				materialization: true,
+			});
+		} finally {
+			clearContextHandlerSession(sessionId);
+			closeQuietly(db);
+		}
+	});
+
 	it.each([
 		["Astra canonical xhigh -> high", "openai", "gpt-6-astra", false],
 		["Astra Codex alias xhigh -> high", "openai-codex", "gpt-6-astra", false],
@@ -2721,17 +2887,34 @@ describe("registerPiContextHandler", () => {
 				event: { messages: never[] },
 				ctx: never,
 			) => Promise<{ messages: never[] }>;
+			// Prose is not in U (#954), so the queued drop is an old tool output.
+			// Three newer, larger outputs keep it outside the protection window.
 			const runDeferPass = async () => {
 				const messages = [
 					userMessage("keep user", 1),
-					assistantMessage("queued drop stays pending", 2),
+					assistantToolCall("call-queued", "read", { path: "queued" }, 2),
+					toolResultMessage("call-queued", "queued output ".repeat(300), 3),
+					...[1, 2, 3].flatMap((index) => [
+						assistantToolCall(
+							`call-fresh-${index}`,
+							"read",
+							{ path: `fresh-${index}` },
+							2 + index * 2,
+						),
+						toolResultMessage(
+							`call-fresh-${index}`,
+							"fresh output ".repeat(8_000),
+							3 + index * 2,
+						),
+					]),
+					userMessage("next", 10),
 				] as never[];
 				return handler(
 					{ messages },
 					fakeContext(
 						sessionId,
 						process.cwd(),
-						["entry-user", "entry-assistant"],
+						messages.map((_, index) => `entry-${index}`),
 						messages as never,
 					) as never,
 				);
@@ -2742,9 +2925,9 @@ describe("registerPiContextHandler", () => {
 			const baselineBytes = JSON.stringify(baseline.messages);
 			const baselineHygiene = getPiChannel1Baseline(sessionId);
 			const pendingTag = getTagsBySession(db, sessionId).find(
-				(tag) => tag.type === "message" && tag.tagNumber === 2,
+				(tag) => tag.type === "tool" && tag.messageId === "call-queued",
 			);
-			if (!pendingTag) throw new Error("expected assistant tag to queue");
+			if (!pendingTag) throw new Error("expected tool tag to queue");
 			queuePendingOp(db, sessionId, pendingTag.tagNumber, "drop");
 			updateSessionMeta(db, sessionId, {
 				lastResponseTime: Date.now(),
@@ -4849,7 +5032,13 @@ describe("registerPiContextHandler", () => {
 				ordinal: index + 1,
 				id: `msg-${index + 1}`,
 				role: "user",
-				parts: [{ type: "text", text: `meaningful turn ${index + 1}` }],
+				// Exercise a proactive fire on text mass, not on message count.
+				parts: [
+					{
+						type: "text",
+						text: `meaningful turn ${index + 1}${" durable ledger".repeat(280)}`,
+					},
+				],
 			}));
 			for (let i = 1; i <= 20; i++) {
 				insertTag(db, sessionId, `msg-${i}`, "message", 1000, i);
@@ -6636,7 +6825,7 @@ describe("registerPiContextHandler", () => {
 			await handler({ messages }, ctx as never);
 		}
 
-		it("retires a permanently synthetic kept boundary once without appending", async () => {
+		it("keeps the turn's prompt for a summary ending inside a turn instead of retiring the marker", async () => {
 			const db = createTestDb();
 			const sessionId = "ses-pi-marker-synthetic-kept";
 			const logger = await import("@magic-context/core/shared/logger");
@@ -6669,19 +6858,17 @@ describe("registerPiContextHandler", () => {
 				await runDrainPass(args);
 				expect(getPendingPiCompactionMarkerState(db, sessionId)).toBeNull();
 				await runDrainPass(args);
-				expect(appendCompaction).not.toHaveBeenCalled();
-				expect(
-					log.mock.calls.filter(
-						([id, text]) =>
-							id === sessionId &&
-							text.startsWith("Pi compaction-marker clear:"),
-					),
-				).toEqual([
-					[
-						sessionId,
-						"Pi compaction-marker clear: reason=synthetic-kept-entry endMessageId=entry-2 ordinal=2 firstKeptEntryId=<none>",
-					],
-				]);
+				// The summary ends on "second"; a tool result and the reply "fourth"
+				// follow, so the turn prompted by "first" goes on and the request's
+				// history cut keeps that prompt. The marker keeps it as well.
+				expect(appendCompaction).toHaveBeenCalledTimes(1);
+				expect(appendCompaction.mock.calls[0]?.[1]).toBe("entry-1");
+				const clears = log.mock.calls.filter(
+					([id, text]) =>
+						id === sessionId && text.startsWith("Pi compaction-marker clear:"),
+				);
+				expect(clears).toHaveLength(1);
+				expect(clears[0]?.[1]).toContain("reason=applied");
 			} finally {
 				log.mockRestore();
 				clearContextHandlerSession(sessionId);
@@ -8500,9 +8687,11 @@ describe("Pi transform_decisions dropped_tokens telemetry", () => {
 
 			await new Promise((resolve) => setTimeout(resolve, 150));
 
+			// The first pass records a row too, bound to e4, the reply to its
+			// request. Read the drop pass's row: e5 answered that pass's request.
 			const row = db
 				.prepare(
-					"SELECT session_id, message_id, decision, dropped_count, dropped_tokens FROM transform_decisions WHERE session_id = ?",
+					"SELECT session_id, message_id, decision, dropped_count, dropped_tokens FROM transform_decisions WHERE session_id = ? AND message_id = 'e5'",
 				)
 				.get(sessionId) as
 				| {
@@ -8819,16 +9008,19 @@ describe("Pi transform_decisions dropped_tokens telemetry", () => {
 
 			await new Promise((resolve) => setTimeout(resolve, 150));
 
+			// Each session's first pass records a row too, bound to the reply to
+			// its request (e4, e24). Read each drop pass's row: e5 and e25 answered
+			// those passes' requests.
 			const row1 = db
 				.prepare(
-					"SELECT dropped_tokens, dropped_count FROM transform_decisions WHERE session_id = ?",
+					"SELECT dropped_tokens, dropped_count FROM transform_decisions WHERE session_id = ? AND message_id = 'e5'",
 				)
 				.get(session1) as
 				| { dropped_tokens: number; dropped_count: number }
 				| undefined;
 			const row2 = db
 				.prepare(
-					"SELECT dropped_tokens, dropped_count FROM transform_decisions WHERE session_id = ?",
+					"SELECT dropped_tokens, dropped_count FROM transform_decisions WHERE session_id = ? AND message_id = 'e25'",
 				)
 				.get(session2) as
 				| { dropped_tokens: number; dropped_count: number }
@@ -10063,7 +10255,8 @@ it("invalidates pre-publication pressure through repeated Pi turns without disca
 			} catch (error) {
 				expect(error).toMatchObject({ name: "PiDegradedPassError" });
 				expect(String(error)).toContain("stage=emergency historian");
-				expect(String(error)).toContain("This request was not sent.");
+				// The historian wait ran out: the shared refusal wording says so.
+				expect(String(error)).toContain("This turn was not sent: ");
 				return "refused";
 			}
 		};

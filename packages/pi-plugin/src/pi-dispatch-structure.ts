@@ -41,6 +41,11 @@ import {
 	piResponsesWireTexts,
 } from "./pi-dispatch-responses-history";
 import {
+	type PiResponsesReplayedCalls,
+	piResponsesReplayedCalls,
+	piResponsesReplayRows,
+} from "./pi-dispatch-responses-replay";
+import {
 	type PiDispatchRowDiagnostic,
 	piDispatchRowDiagnostic,
 } from "./pi-dispatch-row-diagnostic";
@@ -57,6 +62,8 @@ interface MessageStructure {
 	resultNames?: string[];
 	timestamp?: number;
 	exactText?: string;
+	/** Other exact bodies the host can derive from the same prepared orphan. */
+	exactTextAlternatives?: readonly string[];
 	systemText?: readonly string[];
 	exactImages?: readonly string[];
 	wireContent?: unknown;
@@ -139,6 +146,9 @@ const dateReminderPlans = new WeakMap<
 
 const MAX_MESSAGES = 100_000;
 const ORPHAN_NOTE = Symbol("prepared orphan tool result");
+const ORPHAN_NOTE_ALTERNATIVES = Symbol("prepared orphan tool result variants");
+const OMP_PROVIDER_ERROR_REPLAY_TEXT =
+	"Tool call was not executed because the provider stream ended with an error before the tool could run.";
 const rowDiagnostics = new WeakMap<MessageStructure, PiDispatchRowDiagnostic>();
 const preparedSources = new WeakMap<
 	PiPreparedStructure,
@@ -255,6 +265,8 @@ function messageStructure(value: unknown): MessageStructure | undefined {
 	if (ORPHAN_NOTE in message && typeof message.content === "string") {
 		if (message.content.length > 32 * 1024 * 1024) return undefined;
 		row.exactText = message.content;
+		const alternatives = Reflect.get(message, ORPHAN_NOTE_ALTERNATIVES);
+		if (Array.isArray(alternatives)) row.exactTextAlternatives = alternatives;
 	}
 	if (typeof message.timestamp === "number") row.timestamp = message.timestamp;
 	if (role === "toolResult") {
@@ -363,29 +375,21 @@ function appendDuplicateSuffix(id: string, suffix: string, max: number) {
  * The input is not mutated; the projection may add, drop, move or replace rows
  * and rename duplicate tool ids.
  */
-function projectMissingToolResults(
-	messages: readonly unknown[],
+/**
+ * The deduplication pass of the host's transformMessages: a call id seen
+ * before is renamed with a duplicate suffix, and the next result for that id
+ * follows it. The output is aligned with `input`, so position i holds message
+ * i with its renamed ids. Also files every real result by its pairing key at
+ * its position, and collects the pairing key of every call left standing.
+ * @oh-my-pi/pi-ai src/providers/transform-messages.ts:227 deduplicateToolCallIds
+ * (the same in every pinned release; see projectMissingToolResults).
+ */
+function deduplicateToolCallIds(
+	input: readonly unknown[],
+	pairingId: (id: string) => string,
 	model?: PiChatHistoryModel,
-	host: PiDispatchHost = "omp",
-): unknown[] {
-	// Excluded executions never reach the host transform (convertToLlm drops
-	// them), so they neither close a window nor take a position.
-	const input = messages.filter((value) => {
-		const message = object(value);
-		return !(
-			(message?.role === "bashExecution" ||
-				message?.role === "pythonExecution") &&
-			message.excludeFromContext === true
-		);
-	});
-	if (host === "pi") return projectPiToolResults(input);
-	const api = model?.api;
-	if (!TRANSFORM_MESSAGES_APIS.has(api ?? ""))
-		return projectUnmodeledToolResults(messages);
-	const pairingId = piToolCallPairing(input);
+) {
 	const { prefix, max } = duplicateSuffix(model);
-	// Deduplication pass: rename reused call ids and file every real result by
-	// its pairing key at its position.
 	const seen = new Map<string, number>();
 	const renames = new Map<string, (string | undefined)[]>();
 	const realResults = new Map<
@@ -463,6 +467,48 @@ function projectMissingToolResults(
 			validToolUseIds.add(pairingId(call.id));
 		return changed ? { ...message, content } : value;
 	});
+	return { deduplicated, realResults, validToolUseIds };
+}
+
+/**
+ * The prepared messages with the call and result ids Oh My Pi's
+ * transformMessages gives them (see deduplicateToolCallIds), aligned with
+ * `messages`; unchanged for an API the host does not run that transform on.
+ */
+export function piDeduplicatedToolCallIds(
+	messages: readonly unknown[],
+	model: PiChatHistoryModel | undefined,
+): unknown[] {
+	if (!TRANSFORM_MESSAGES_APIS.has(model?.api ?? "")) return [...messages];
+	return deduplicateToolCallIds(messages, piToolCallPairing(messages), model)
+		.deduplicated;
+}
+
+function projectMissingToolResults(
+	messages: readonly unknown[],
+	model?: PiChatHistoryModel,
+	host: PiDispatchHost = "omp",
+): unknown[] {
+	// Excluded executions never reach the host transform (convertToLlm drops
+	// them), so they neither close a window nor take a position.
+	const input = messages.filter((value) => {
+		const message = object(value);
+		return !(
+			(message?.role === "bashExecution" ||
+				message?.role === "pythonExecution") &&
+			message.excludeFromContext === true
+		);
+	});
+	if (host === "pi") return projectPiToolResults(input);
+	const api = model?.api;
+	if (!TRANSFORM_MESSAGES_APIS.has(api ?? ""))
+		return projectUnmodeledToolResults(messages);
+	const pairingId = piToolCallPairing(input);
+	const { deduplicated, realResults, validToolUseIds } = deduplicateToolCallIds(
+		input,
+		pairingId,
+		model,
+	);
 	const takeRealResult = (id: string, afterIndex: number) => {
 		for (const entry of realResults.get(pairingId(id)) ?? []) {
 			if (entry.consumed || entry.index <= afterIndex) continue;
@@ -577,7 +623,18 @@ function projectMissingToolResults(
 		});
 		if (!parts.length) continue;
 		const error = message.isError ? ' is-error="true"' : "";
-		const note = `<stale-tool-result tool="${message.toolName}" id="${message.toolCallId}"${error}>\n${parts.join("\n")}\n</stale-tool-result>`;
+		const staleNote = (text: string) =>
+			`<stale-tool-result tool="${message.toolName}" id="${message.toolCallId}"${error}>\n${text}\n</stale-tool-result>`;
+		const note = staleNote(parts.join("\n"));
+		const details = object(message.details);
+		// Oh My Pi 19.0.1's provider replay policy replaces this result's body
+		// before transformMessages, using only its structured synthetic-error
+		// marker. Oh My Pi 18.22.0 sends the prepared body, and the model has no
+		// host-version field, so both exact notes must remain valid for this orphan.
+		const replayNote =
+			details?.__synthetic === true && details.source === "assistant_stop_error"
+				? staleNote(OMP_PROVIDER_ERROR_REPLAY_TEXT)
+				: undefined;
 		projected.push({
 			role: "user",
 			content:
@@ -586,6 +643,9 @@ function projectMissingToolResults(
 					: new TextDecoder().decode(new TextEncoder().encode(note)),
 			timestamp: message.timestamp,
 			[ORPHAN_NOTE]: true,
+			...(replayNote !== undefined && replayNote !== note
+				? { [ORPHAN_NOTE_ALTERNATIVES]: [replayNote] }
+				: {}),
 		});
 	}
 	flush();
@@ -1005,6 +1065,14 @@ function buildPiPreparedStructure(
 	const fallbackMessages: MessageStructure[] = [];
 	const coldMessages: MessageStructure[] = [];
 	let unsignedAlternatives = false;
+	// Every row again, for the replay plans below: an assistant row carries the
+	// texts each plan gives it and, when OMP sends its stored output items with
+	// other calls than the rebuilt turn has, those calls.
+	const planRows: {
+		row: MessageStructure;
+		texts?: Record<"warm" | "fallback" | "cold", readonly string[]>;
+		replayed?: PiResponsesReplayedCalls;
+	}[] = [];
 	const appendResponse = (
 		output: MessageStructure[],
 		row: MessageStructure,
@@ -1030,6 +1098,7 @@ function buildPiPreparedStructure(
 				responsesMessages.push(row);
 				fallbackMessages.push(row);
 				coldMessages.push(row);
+				planRows.push({ row });
 				continue;
 			}
 			const alternatives: {
@@ -1053,8 +1122,69 @@ function buildPiPreparedStructure(
 			appendResponse(responsesMessages, row, texts);
 			appendResponse(fallbackMessages, row, alternatives.fallback ?? texts);
 			appendResponse(coldMessages, row, alternatives.cold ?? texts);
+			planRows.push({
+				row,
+				texts: {
+					warm: texts,
+					fallback: alternatives.fallback ?? texts,
+					cold: alternatives.cold ?? texts,
+				},
+				replayed:
+					host === "omp"
+						? piResponsesReplayedCalls(
+								projectedMessages[index],
+								row.calls,
+								row.wireCalls,
+								model,
+							)
+						: undefined,
+			});
 		}
 	}
+	// A turn whose stored items OMP replays with other calls than the rebuilt
+	// turn (a reused call id; see pi-dispatch-responses-replay) changes the rows
+	// of every plan that replays it. Warm provider state replays every such
+	// turn, the fallback plan none, the cold plan the cold-replayable ones. The
+	// rebuilt plans stay as they are, and so do plans no such turn touches.
+	const replays = planRows.some((entry) => entry.replayed);
+	const replayPlan = (
+		rows: MessageStructure[],
+		plan: "warm" | "fallback" | "cold",
+	): MessageStructure[] => {
+		if (!replays) return rows;
+		const replayedIn = (entry: (typeof planRows)[number]) =>
+			plan === "warm" || (plan === "cold" && entry.replayed?.cold)
+				? entry.replayed
+				: undefined;
+		if (!planRows.some(replayedIn)) return rows;
+		return (
+			piResponsesReplayRows<MessageStructure>(
+				planRows.map((entry) =>
+					entry.texts
+						? {
+								row: entry.row,
+								texts: entry.texts[plan],
+								replayed: replayedIn(entry),
+							}
+						: { row: entry.row },
+				),
+				(callId) => ({
+					role: "toolResult",
+					calls: [],
+					results: [callId],
+					wireResults: [callId],
+				}),
+				(source) => ({
+					...source,
+					calls: [],
+					wireCalls: [],
+					responseTexts: [],
+				}),
+			) ?? rows
+		);
+	};
+	if (responsesMessages)
+		responsesMessages = replayPlan(responsesMessages, "warm");
 	const plan = piChatHistoryPlan(projectedMessages, model);
 	let pendingToolImages: PiImageRun[] = [];
 	const chatMessages = plan?.flatMap((step): MessageStructure[] => {
@@ -1096,8 +1226,13 @@ function buildPiPreparedStructure(
 		// 18.12.x :2267-2271 additionally replays cold-safe turns (:2098-2107).
 		// Each alternative is a complete fallback or cold message list for the
 		// whole request; individual rows cannot choose different alternatives.
-		...(responsesMessages && unsignedAlternatives
-			? { responsesAlternatives: [fallbackMessages, coldMessages] }
+		...(responsesMessages && (unsignedAlternatives || replays)
+			? {
+					responsesAlternatives: [
+						replayPlan(fallbackMessages, "fallback"),
+						replayPlan(coldMessages, "cold"),
+					],
+				}
 			: {}),
 		...(model?.api ? { api: model.api } : {}),
 		...(modelsContinuePad ? { anthropicContinuePad: true as const } : {}),
@@ -1487,6 +1622,30 @@ function googleStructure(
 		} else rows.push(row);
 	}
 	return rows;
+}
+
+/** Whether each prepared row names the wire row's call and result ids, as compareRow reads them on Responses. */
+function sameResponsesIds(
+	expected: readonly MessageStructure[],
+	actual: readonly MessageStructure[],
+): boolean {
+	const same = (
+		ids: readonly (string | undefined)[],
+		wire: readonly string[],
+	) =>
+		ids.length === wire.length && ids.every((id, index) => id === wire[index]);
+	return expected.every(
+		(row, index) =>
+			!!actual[index] &&
+			same(
+				row.wireCalls ?? row.calls.map((id) => wireId(id, false, true)),
+				actual[index].calls,
+			) &&
+			same(
+				row.wireResults ?? row.results.map((id) => wireId(id, false, true)),
+				actual[index].results,
+			),
+	);
 }
 
 function wireId(
@@ -2052,16 +2211,30 @@ function preparedStructureMismatch(
 					: prepared?.messages;
 		if (responses && rows && prepared?.responsesAlternatives) {
 			const actual = rows;
+			const candidates = [
+				prepared.responsesMessages,
+				...prepared.responsesAlternatives,
+			];
+			const sameTexts = (candidate: readonly MessageStructure[] | undefined) =>
+				candidate?.length === actual.length &&
+				candidate.every(
+					(expected, index) =>
+						JSON.stringify(expected.responseTexts) ===
+						JSON.stringify(actual[index].responseTexts),
+				);
+			// Plans can also differ in their calls: a turn OMP replays from its
+			// stored items may carry other calls than the rebuilt turn. Prefer the
+			// plan whose call and result ids also match; otherwise the first plan
+			// whose texts match is compared, as before, and names the difference.
 			expectedRows =
-				[prepared.responsesMessages, ...prepared.responsesAlternatives].find(
+				candidates.find(
 					(candidate) =>
-						candidate?.length === actual.length &&
-						candidate.every(
-							(expected, index) =>
-								JSON.stringify(expected.responseTexts) ===
-								JSON.stringify(actual[index].responseTexts),
-						),
-				) ?? expectedRows;
+						sameTexts(candidate) &&
+						!!candidate &&
+						sameResponsesIds(candidate, actual),
+				) ??
+				candidates.find(sameTexts) ??
+				expectedRows;
 		}
 		const optionalPlan =
 			expectedRows === prepared?.messages
@@ -2136,6 +2309,15 @@ function preparedStructureMismatch(
 							prepared?.api,
 							responses,
 							google || body.inferenceConfig !== undefined,
+						) &&
+						!expected.exactTextAlternatives?.some((text) =>
+							matchesUserText(
+								actual.wireContent,
+								text,
+								prepared?.api,
+								responses,
+								google || body.inferenceConfig !== undefined,
+							),
 						)) ||
 					(expected.exactImages !== undefined &&
 						!piMatchesChatImages(actual.wireContent, expected.exactImages))

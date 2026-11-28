@@ -142,10 +142,10 @@ async function twoDirectoryHost(options: { dreamerDisabledAtBoot?: boolean } = {
 	/** Adds unmapped memories to A and makes its map-memories task due now. */
 	const seedDueMapping = (count: number) => {
 		const db = openTestDb(join(host.env.MAGIC_CONTEXT_STORAGE_DIR!, "context.db"), {
-			readwrite: true,
 			fileMustExist: true,
 		}, Database);
 		try {
+			db.exec("PRAGMA busy_timeout = 5000");
 			for (let index = 0; index < count; index++)
 				memoryIds.push(
 					insertMemory(db as never, {
@@ -171,6 +171,7 @@ async function twoDirectoryHost(options: { dreamerDisabledAtBoot?: boolean } = {
 			fileMustExist: true,
 		}, Database);
 		try {
+			read.exec("PRAGMA busy_timeout = 5000");
 			return (
 				read
 					.prepare(

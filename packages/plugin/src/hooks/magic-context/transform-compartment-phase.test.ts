@@ -2,7 +2,7 @@ import { drainNotifications } from "../../shared/rpc-notifications";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 /// <reference types="bun-types" />
 
-import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest, mock, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -341,6 +341,8 @@ describe("runCompartmentPhase boundary handoff", () => {
 });
 
 describe("runCompartmentPhase - 95% emergency notification idempotency", () => {
+    afterEach(() => jest.useRealTimers());
+
     // High pressure may survive many transform passes. Publish one RPC status
     // per active historian run, never a user row that could extend that run.
     it("sends the 95% comparting notification at most once per active compartment run", async () => {
@@ -438,6 +440,8 @@ describe("runCompartmentPhase - 95% emergency notification idempotency", () => {
         expect(notifText).toContain("Context at 97%");
     });
     it("bounds a stuck historian join at 60 seconds and adopts its later publication", async () => {
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));
         const log = spyOn(logger, "sessionLog").mockImplementation(() => {});
         const sessionId = "ses-bounded-historian-join";
         const db = openDatabase();
@@ -475,9 +479,19 @@ describe("runCompartmentPhase - 95% emergency notification idempotency", () => {
 
         try {
             expect(resolveHistorianInlineJoinBudget(600_000)).toBe(HISTORIAN_INLINE_JOIN_BUDGET_MS);
-            const started = performance.now();
-            const timedOut = await runCompartmentPhase(args);
-            expect(performance.now() - started).toBeLessThan(250);
+            let settled = false;
+            const joined = runCompartmentPhase(args).then((result) => {
+                settled = true;
+                return result;
+            });
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            jest.advanceTimersByTime(14);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(settled).toBe(false);
+            jest.advanceTimersByTime(1);
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(settled).toBe(true);
+            const timedOut = await joined;
             expect(timedOut.historianJoinTimedOut).toBe(true);
             expect(timedOut.historianJoinBudgetMs).toBe(15);
             const lines = log.mock.calls.map((call) => String(call[1]));
@@ -573,7 +587,7 @@ describe("runCompartmentPhase - 95% emergency notification idempotency", () => {
                     contextLimitTokens: 100_000,
                     finalWireEstimate: { trusted: false, tokens: 90_000 },
                 }),
-            ).toContain("historian did not complete within");
+            ).toContain("This turn was not sent");
             expect(
                 historianJoinFailClosedMessage({
                     timedOut: repeated.historianJoinTimedOut,
@@ -581,7 +595,9 @@ describe("runCompartmentPhase - 95% emergency notification idempotency", () => {
                     contextLimitTokens: 100_000,
                     finalWireEstimate: { trusted: true, tokens: 101_000 },
                 }),
-            ).toContain("historian did not complete within");
+            ).toContain("This turn was not sent");
+            // The pass that did not wait again still names the run it joined.
+            expect(repeated.historianJoinedRun).toBe(first);
             finish();
             await first.promise;
             second = registerActiveCompartmentRun(
@@ -603,13 +619,24 @@ describe("runCompartmentPhase - 95% emergency notification idempotency", () => {
     });
 
     it("proceeds only when post-timeout emergency reclaim proves the wire fits", () => {
+        const now = new Date(2026, 10, 15, 15, 51, 22).getTime();
+        const failures = {
+            count: 1,
+            lastError: "provider is slow",
+            lastFailureAt: now - 80_000,
+            since: now - 80_000,
+        };
+        const joinedRun = { startedAt: now - 60_000, chunk: { start: 407, end: 443 } };
         expect(
             historianJoinFailClosedMessage({
                 timedOut: true,
                 budgetMs: HISTORIAN_INLINE_JOIN_BUDGET_MS,
                 finalWireEstimate: { tokens: 64_000, trusted: true },
                 contextLimitTokens: 100_000,
-                lastHistorianError: "provider is slow",
+                joinedRun,
+                failures,
+                usagePercentage: 96,
+                now,
             }),
         ).toBeNull();
         expect(
@@ -618,17 +645,25 @@ describe("runCompartmentPhase - 95% emergency notification idempotency", () => {
                 budgetMs: HISTORIAN_INLINE_JOIN_BUDGET_MS,
                 finalWireEstimate: { tokens: 104_000, trusted: true },
                 contextLimitTokens: 100_000,
-                lastHistorianError: "provider is slow",
+                joinedRun,
+                failures,
+                usagePercentage: 96,
+                now,
             }),
-        ).toBe("historian did not complete within 60 s: provider is slow");
+        ).toBe(
+            "This turn was not sent: context is at 96% of the window, and Magic Context waited 60 s for a history summary that did not finish in time. The summary of messages 407-443 is still running after 60 s. The previous run failed at 15:50:02: provider is slow. Summary runs failed in a row: 1, since 15:50:02. What to do: run /ctx-status for detail; change the historian model or its fallback models in magic-context.jsonc (user or project config); or run /ctx-recomp to rebuild the history.",
+        );
         expect(
             historianJoinFailClosedMessage({
                 timedOut: true,
                 budgetMs: HISTORIAN_INLINE_JOIN_BUDGET_MS,
                 finalWireEstimate: { tokens: 64_000, trusted: false },
                 contextLimitTokens: 100_000,
+                now,
             }),
-        ).toBe("historian did not complete within 60 s: background historian is still running");
+        ).toBe(
+            "This turn was not sent: context is nearly full, and Magic Context waited 60 s for a history summary that did not finish in time. What to do: run /ctx-status for detail; change the historian model or its fallback models in magic-context.jsonc (user or project config); or run /ctx-recomp to rebuild the history.",
+        );
     });
 
     it("keeps an in-budget historian completion on the inline fold path", async () => {
@@ -743,6 +778,24 @@ describe("runCompartmentPhase - 95% emergency notification idempotency", () => {
 });
 
 describe("runCompartmentPhase - recovery keeps summarizing until the request fits", () => {
+    beforeEach(() => {
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        jest.setSystemTime(new Date("2026-08-11T12:00:00Z"));
+    });
+    afterEach(() => {
+        jest.useRealTimers();
+    });
+
+    function flushJoins(): Promise<void> {
+        // Let publication and join promises settle before stepping to the next deadline.
+        return new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
+    async function advance(ms: number): Promise<void> {
+        jest.advanceTimersByTime(ms);
+        await flushJoins();
+    }
+
     // On a pass in overflow or model-shrink recovery, one historian run can
     // leave the request far over the window. The blocking join keeps starting
     // the historian on the next eligible chunk while the request it would send
@@ -946,14 +999,16 @@ describe("runCompartmentPhase - recovery keeps summarizing until the request fit
         const sessionId = "ses-recovery-chain-budget";
         const harness = recoveryHarness(sessionId, ["publish", "hang"], [30_000]);
         try {
-            const started = performance.now();
-            const result = await harness.run(80);
-            // One budget for the whole chain, not one per run.
-            expect(performance.now() - started).toBeLessThan(1_000);
+            const pass = harness.run(400);
+            await flushJoins();
             expect(harness.started).toEqual([3, 5]);
+            await advance(399);
+            expect(getActiveCompartmentRun(sessionId)?.inlineJoinTimedOutBudgetMs).toBeUndefined();
+            await advance(1);
+            expect(getActiveCompartmentRun(sessionId)?.inlineJoinTimedOutBudgetMs).toBe(400);
+            const result = await pass;
             expect(result.historianJoinTimedOut).toBe(true);
-            expect(result.historianJoinBudgetMs).toBe(80);
-            expect(getActiveCompartmentRun(sessionId)?.inlineJoinTimedOutBudgetMs).toBe(80);
+            expect(result.historianJoinBudgetMs).toBe(400);
             // The chunks already published are still adopted on this pass.
             expect(result.awaitedCompartmentRun).toBe(true);
             expect(result.pendingCompartmentInjection?.compartmentCount).toBe(2);
@@ -972,14 +1027,21 @@ describe("runCompartmentPhase - recovery keeps summarizing until the request fit
         // hangs and may wait only for what is left of the same budget.
         const harness = recoveryHarness(sessionId, [{ publishAfterMs: 600 }, "hang"], [30_000]);
         try {
-            const result = await harness.run(2_000);
+            const pass = harness.run(2_000);
+            await flushJoins();
+            expect(harness.started).toEqual([3]);
+            await advance(600);
             expect(harness.started).toEqual([3, 5]);
+            await advance(1_399);
+            expect(getActiveCompartmentRun(sessionId)?.inlineJoinTimedOutBudgetMs).toBeUndefined();
+            await advance(1);
+            expect(getActiveCompartmentRun(sessionId)?.inlineJoinTimedOutBudgetMs).toBe(2_000);
+            const result = await pass;
             expect(result.historianJoinTimedOut).toBe(true);
             const waited = log.mock.calls
                 .map(([, text]) => String(text).match(/compartment await timed out after (\d+)ms/))
                 .find((match) => match !== null);
-            expect(waited).toBeDefined();
-            expect(Number(waited?.[1])).toBeLessThanOrEqual(1_400);
+            expect(waited?.[1]).toBe("1400");
         } finally {
             harness.cleanup();
             log.mockRestore();
@@ -990,17 +1052,20 @@ describe("runCompartmentPhase - recovery keeps summarizing until the request fit
         const sessionId = "ses-recovery-chain-min-budget";
         const log = spyOn(logger, "sessionLog");
         // A 2 s budget needs 500 ms left to start a chained run; the first
-        // chained run leaves about 300 ms.
+        // chained run leaves exactly 300 ms.
         const harness = recoveryHarness(sessionId, [{ publishAfterMs: 1_700 }], [30_000]);
         try {
-            const result = await harness.run(2_000);
+            const pass = harness.run(2_000);
+            await flushJoins();
+            await advance(1_700);
+            const result = await pass;
             expect(harness.started).toEqual([3]);
             expect(result.historianJoinTimedOut).toBe(false);
             expect(result.compartmentInProgress).toBe(false);
             expect(
                 log.mock.calls.some(([, text]) =>
-                    /recovery chain stops: \d+ms of the 2000ms inline join budget is left, under the 500ms a chained run needs/.test(
-                        String(text),
+                    String(text).includes(
+                        "recovery chain stops: 300ms of the 2000ms inline join budget is left, under the 500ms a chained run needs",
                     ),
                 ),
             ).toBe(true);

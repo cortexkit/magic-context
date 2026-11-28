@@ -2,18 +2,23 @@
 
 import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import type { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
 import {
+    chmodSync,
     existsSync,
     mkdirSync,
     readdirSync,
     readFileSync,
+    realpathSync,
     rmSync,
     statSync,
+    symlinkSync,
     utimesSync,
     writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import * as logger from "../../shared/logger";
 import {
     __resetRpcIdentityTestHooks,
     __setAsyncProcessProbeForTests,
@@ -238,6 +243,85 @@ describe("upstream migration version lane", () => {
 
 describe("explicit shared storage resolution", () => {
     for (const asynchronous of [false, true]) {
+        it.skipIf(process.platform === "win32")(
+            `opens a store whose storage folder is a symbolic link on the first ${asynchronous ? "async" : "sync"} open`,
+            async () => {
+                // A linked storage folder can put the store on another disk.
+                const open = asynchronous ? openDatabaseAsync : openDatabase;
+                const root = makeTempDir("storage-db-linked-root-");
+                const target = join(root, "target");
+                const alias = join(root, "alias");
+                mkdirSync(target, { mode: 0o700 });
+                symlinkSync(target, alias);
+                const db = await open(join(alias, "context.db"));
+                try {
+                    expect(db).not.toBeNull();
+                    expect(readdirSync(target)).toContain("context.db");
+                } finally {
+                    await closeDatabase();
+                }
+            },
+        );
+
+        for (const [kind, code] of [
+            ["dangling", "ENOENT"],
+            ["file", "EEXIST"],
+            ["loop", "ELOOP"],
+        ]) {
+            it.skipIf(process.platform === "win32")(
+                `keeps the ${asynchronous ? "async" : "sync"} open error for a ${kind} root link and logs one permission failure`,
+                async () => {
+                    const open = asynchronous ? openDatabaseAsync : openDatabase;
+                    const root = realpathSync(makeTempDir("storage-db-bad-root-link-"));
+                    const alias = join(root, "alias");
+                    const target = kind === "loop" ? alias : join(root, "target");
+                    if (kind === "file") writeFileSync(target, "not a directory");
+                    symlinkSync(target, alias);
+                    const log = spyOn(logger, "log");
+                    try {
+                        await expect(
+                            Promise.resolve().then(() => open(join(alias, "context.db"))),
+                        ).rejects.toThrow(
+                            "storage unavailable: EEXIST: file already exists, mkdir",
+                        );
+                        const permissionLines = log.mock.calls
+                            .map(([line]) => line)
+                            .filter((line) => line.includes("storage permission tightening"));
+                        expect(permissionLines).toHaveLength(1);
+                        expect(permissionLines[0]).toContain("failures=1");
+                        expect(permissionLines[0]).toContain(alias);
+                        expect(permissionLines[0]).toContain(
+                            kind === "file" ? "not a directory" : code,
+                        );
+                    } finally {
+                        log.mockRestore();
+                    }
+                },
+            );
+        }
+
+        it.skipIf(process.platform === "win32")(
+            `does not log a linked-root permission failure when the ${asynchronous ? "async" : "sync"} open has enforcement off`,
+            async () => {
+                const open = asynchronous ? openDatabaseAsync : openDatabase;
+                const root = realpathSync(makeTempDir("storage-db-broken-link-off-"));
+                const alias = join(root, "alias");
+                symlinkSync(join(root, "missing"), alias);
+                setStoragePrivatePermissionEnforcement(false);
+                const log = spyOn(logger, "log");
+                try {
+                    await expect(
+                        Promise.resolve().then(() => open(join(alias, "context.db"))),
+                    ).rejects.toThrow("storage unavailable: EEXIST: file already exists, mkdir");
+                    expect(log.mock.calls.map(([line]) => line).join("\n")).not.toContain(
+                        "storage permission tightening",
+                    );
+                } finally {
+                    log.mockRestore();
+                }
+            },
+        );
+
         it(`selects native turn routing before the first ${asynchronous ? "async" : "sync"} open`, async () => {
             const open = asynchronous ? openDatabaseAsync : openDatabase;
             const dbPath = join(makeTempDir("storage-db-turn-routing-"), "context.db");
@@ -255,6 +339,113 @@ describe("explicit shared storage resolution", () => {
             await closeDatabase();
         });
     }
+
+    it.skipIf(process.platform === "win32")(
+        "logs the root link and its target once per open",
+        () => {
+            const root = realpathSync(makeTempDir("storage-db-linked-root-log-"));
+            const target = join(root, "target");
+            const alias = join(root, "alias");
+            mkdirSync(target);
+            symlinkSync(target, alias);
+            const log = spyOn(logger, "log");
+            try {
+                expect(openDatabase(join(alias, "context.db"))).not.toBeNull();
+                const linkLines = log.mock.calls
+                    .map(([line]) => line)
+                    .filter((line) => line.includes("resolved storage root link"));
+                expect(linkLines).toHaveLength(1);
+                expect(linkLines[0]).toContain(`${alias} -> ${target}`);
+            } finally {
+                log.mockRestore();
+            }
+        },
+    );
+
+    it.skipIf(process.platform === "win32")(
+        "tightens an empty linked target and checks it again after creating the store",
+        () => {
+            const root = realpathSync(makeTempDir("storage-db-empty-linked-"));
+            const target = join(root, "target");
+            const alias = join(root, "alias");
+            const database = join(target, "context.db");
+            mkdirSync(target);
+            chmodSync(target, 0o755);
+            symlinkSync(target, alias);
+            const realReaddir = fs.readdirSync;
+            const observations = new Set<boolean>();
+            const readdir = spyOn(fs, "readdirSync").mockImplementation((...args) => {
+                if (args[0] === target) observations.add(existsSync(database));
+                return realReaddir(...args);
+            });
+            try {
+                expect(openDatabase(join(alias, "context.db"))).not.toBeNull();
+            } finally {
+                readdir.mockRestore();
+            }
+            expect(observations).toEqual(new Set([false, true]));
+            expect(statSync(target).mode & 0o777).toBe(0o700);
+            expect(statSync(database).mode & 0o777).toBe(0o600);
+            expect(existsSync(join(target, ".storage-permissions-v1"))).toBe(true);
+        },
+    );
+
+    it.skipIf(process.platform === "win32")(
+        "leaves a linked folder with foreign entries alone even after the store is created",
+        async () => {
+            const root = realpathSync(makeTempDir("storage-db-mixed-linked-"));
+            const target = join(root, "target");
+            const alias = join(root, "alias");
+            const database = join(target, "context.db");
+            const marker = join(target, ".storage-permissions-v1");
+            const foreign = join(target, "my-unrelated-executable.sh");
+            const cache = join(target, "models");
+            mkdirSync(target);
+            chmodSync(target, 0o755);
+            writeFileSync(foreign, "keep");
+            chmodSync(foreign, 0o755);
+            symlinkSync(target, alias);
+            const log = spyOn(logger, "log");
+            try {
+                expect(openDatabase(join(alias, "context.db"))).not.toBeNull();
+                await closeDatabase();
+                expect(statSync(target).mode & 0o777).toBe(0o755);
+                expect(existsSync(marker)).toBe(false);
+
+                mkdirSync(cache);
+                chmodSync(cache, 0o755);
+                chmodSync(database, 0o644);
+                const modeSnapshot = () =>
+                    [target, database, cache, foreign].map((file) => statSync(file).mode & 0o777);
+                const looseModes = [0o755, 0o644, 0o755, 0o755];
+                expect(modeSnapshot()).toEqual(looseModes);
+                for (let start = 0; start < 3; start++) {
+                    expect(openDatabase(join(alias, "context.db"))).not.toBeNull();
+                    expect(modeSnapshot()).toEqual(looseModes);
+                    expect(existsSync(marker)).toBe(false);
+                    await closeDatabase();
+                }
+
+                const skipLines = log.mock.calls
+                    .map(([line]) => line)
+                    .filter((line) => line.includes("was not made private"));
+                expect(skipLines).toHaveLength(4);
+                for (const line of skipLines) {
+                    expect(line).toContain("1 entry");
+                    expect(line).toContain("a folder of its own");
+                    expect(line).not.toContain("my-unrelated-executable.sh");
+                }
+                fs.unlinkSync(foreign);
+                expect(openDatabase(join(alias, "context.db"))).not.toBeNull();
+                expect(
+                    [target, database, cache].map((file) => statSync(file).mode & 0o777),
+                ).toEqual([0o700, 0o600, 0o700]);
+                expect(existsSync(marker)).toBe(true);
+            } finally {
+                log.mockRestore();
+            }
+        },
+    );
 
     it("keeps path resolution and database opening in the per-test XDG fixture", () => {
         process.env.MAGIC_CONTEXT_TEST_DATA_DIR = makeTempDir("storage-db-test-guard-");
@@ -416,7 +607,10 @@ describe("storage-db", () => {
             const callerUmask = process.umask();
             expect(existsSync(dbPath)).toBe(true);
             expect(statSync(dirname(dbPath)).mode & 0o777).toBe(0o777 & ~callerUmask);
-            expect(statSync(dbPath).mode & 0o777).toBe(0o666 & ~callerUmask);
+            // SQLite creates a database file with mode 0644, not 0666, and the
+            // umask then clears bits from that. The two only agree under umask
+            // 0022; a user with a private group (umask 0002) gets 0644 as well.
+            expect(statSync(dbPath).mode & 0o777).toBe(0o644 & ~callerUmask);
         });
 
         it("#when private permission enforcement is enabled #then storage and database are private", () => {

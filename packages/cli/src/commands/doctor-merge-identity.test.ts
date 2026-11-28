@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
     chmodSync,
+    copyFileSync,
     existsSync,
     mkdirSync,
     readdirSync,
@@ -19,6 +20,7 @@ import {
     runMigrations,
 } from "@magic-context/core/features/magic-context/storage";
 import { Database } from "@magic-context/core/shared/sqlite";
+import { isolatedTestGitEnv } from "@magic-context/core/shared/test-git-env";
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 import { CLI_SCHEMA_FLOOR_VERSION, OutdatedSchemaVersionError } from "../lib/database-access";
 import { runMergeIdentityCli } from "./doctor-merge-identity";
@@ -160,23 +162,87 @@ describe("offline identity command", () => {
         ).toThrow("Unknown identity: dir:absent");
         expect(fileHash(path)).toBe(before);
     }, 30_000);
+    it("previews the old directory key from a folder path even after its first git commit", () => {
+        const { path } = fixture();
+        const directory = join(dirname(path), "source with spaces");
+        mkdirSync(directory);
+        execFileSync("git", ["init", "-q", directory], {
+            env: isolatedTestGitEnv(),
+            windowsHide: true,
+        });
+        execFileSync(
+            "git",
+            [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "first",
+            ],
+            { cwd: directory, env: isolatedTestGitEnv(), windowsHide: true },
+        );
+        const key = `dir:${createHash("md5").update(directory).digest("hex").slice(0, 12)}`;
+        const db = new Database(path);
+        db.prepare("INSERT INTO project_state(project_path) VALUES (?)").run(key);
+        db.close();
+        const before = fileHash(path);
+        expect(
+            runMergeIdentityCli([
+                "--db",
+                path,
+                "--from",
+                directory,
+                "--to",
+                "git:target",
+                "--force",
+            ]),
+        ).toBe(0);
+        expect(fileHash(path)).toBe(before);
+    }, 30_000);
     it("previews a checkpointed WAL database without sidecars and preserves its bytes", () => {
-        const { path, args } = fixture();
-        const writer = new Database(path);
-        writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_checkpoint(TRUNCATE)");
-        writer.close();
+        const { path: source } = fixture();
+        const directory = join(dirname(source), "stopped");
+        const path = join(directory, "context.db");
+        const writer = new Database(source);
+        try {
+            expect(writer.prepare("PRAGMA journal_mode=WAL").get()).toEqual({
+                journal_mode: "wal",
+            });
+            expect(writer.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get()).toEqual({
+                busy: 0,
+                log: 0,
+                checkpointed: 0,
+            });
+        } finally {
+            writer.close();
+        }
+        // Apple's SQLite can keep sidecars after close. Copy only the fully checkpointed WAL-mode file.
+        mkdirSync(directory);
+        copyFileSync(source, path);
         expect(existsSync(`${path}-wal`)).toBe(false);
         expect(existsSync(`${path}-shm`)).toBe(false);
 
         const before = fileHash(path);
-        const directory = dirname(path);
         const originalMode = statSync(directory).mode & 0o777;
         const output: string[] = [];
         const originalLog = console.log;
         chmodSync(directory, originalMode & ~0o222);
         console.log = (...values: unknown[]) => output.push(values.join(" "));
         try {
-            expect(runMergeIdentityCli(args)).toBe(0);
+            expect(
+                runMergeIdentityCli([
+                    "--db",
+                    path,
+                    "--from",
+                    "dir:source",
+                    "--to",
+                    "git:target",
+                    "--force",
+                ]),
+            ).toBe(0);
             expect(output.join("\n")).toContain("Identity merge preview: dir:source → git:target");
             expect(output.join("\n")).toContain("project_state: 1 row(s)");
             expect(fileHash(path)).toBe(before);
@@ -326,7 +392,11 @@ describe("offline identity command", () => {
 
 it("repairs a real same-directory split, backs up and updates the sidecar after commit", () => {
     const directory = tempDir();
-    execFileSync("git", ["init", directory], { stdio: "ignore", windowsHide: true });
+    execFileSync("git", ["init", directory], {
+        env: isolatedTestGitEnv(),
+        stdio: "ignore",
+        windowsHide: true,
+    });
     execFileSync(
         "git",
         [
@@ -341,9 +411,9 @@ it("repairs a real same-directory split, backs up and updates the sidecar after 
             "-m",
             "fixture",
         ],
-        { stdio: "ignore", windowsHide: true },
+        { env: isolatedTestGitEnv(), stdio: "ignore", windowsHide: true },
     );
-    const identity = `git:${execFileSync("git", ["-C", directory, "rev-parse", "HEAD"], { encoding: "utf8", windowsHide: true }).trim()}`;
+    const identity = `git:${execFileSync("git", ["-C", directory, "rev-parse", "HEAD"], { encoding: "utf8", env: isolatedTestGitEnv(), windowsHide: true }).trim()}`;
     const path = join(directory, "context.db");
     createCurrentDatabase(path);
     const db = new Database(path);
