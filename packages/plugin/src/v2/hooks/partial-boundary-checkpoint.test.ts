@@ -163,10 +163,9 @@ test("a session cut by the released plugin restores the unsummarized blocks from
 
 // A boundary that covers its row whole, with no block index or with the index
 // of the row's last block (where a summary normally ends), restores exactly what it
-// restored before partly summarized rows were handled. Digests of the requests
-// were captured on commit 0b3f0cdcfc, whose renderer did not yet handle partly
-// summarized rows. (On the 0.49 line the reference was ebf0bf06ea; this line
-// renders the same requests to different bytes.)
+// restored before partly summarized rows were handled. The digests below are of
+// requests rendered by the code as it was before that change, so a match proves
+// that whole-row boundaries were not affected by it.
 const WHOLE_ROW: Record<string, Record<Checkpoint, string>> = {
     none: {
         manual: "25d982be8f888726",

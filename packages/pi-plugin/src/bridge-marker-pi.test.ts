@@ -204,9 +204,9 @@ test("Pi durable applied receipt advances with delivery pending and survives res
 // compaction marker keeps that prompt so later requests still show it (the
 // history cut keeps the prompt of the turn a summary ends inside). The stored
 // runner view still covers the prompt with the summary and does not show it,
-// so the placed cut and the view disagree and the fallback is refused. This
-// owner has no caller in the plugin on this line; the refusal is pinned so the
-// case stays visible until the runner view can show the kept prompt.
+// so the placed cut and the view disagree and the fallback is refused. Nothing
+// in the plugin calls this owner today, only this test does; the refusal is
+// pinned so the case stays visible until the runner view can show the kept prompt.
 test("Pi fallback is refused when the summary ends at a prompt the marker keeps", () => {
 	const f = fixture(false);
 	expect(f.owner.advance(f.receipt, f.record, f.inputs).kind).toBe("applied");

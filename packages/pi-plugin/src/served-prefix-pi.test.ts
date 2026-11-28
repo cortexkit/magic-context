@@ -261,9 +261,10 @@ function compactionOffSession(subagent: boolean) {
 }
 
 // A subagent has no history head (ARCHITECTURE.md, Session modes), so there is
-// no head to hold: through the same HARD trigger its request carries only its
-// own messages, the bytes already sent stay as they were, and no served-prefix
-// record is written.
+// no head to hold. A HARD fold is the rebuild that re-renders the head for a
+// primary session (ARCHITECTURE.md, Pass taxonomy); the same trigger here leaves
+// the subagent's request with only its own messages, the bytes already sent stay
+// as they were, and no served-prefix record is written.
 it("Pi compaction-off subagent sends no head, before or after a HARD", async () => {
 	const { db, id, raw, ids, pass } = compactionOffSession(true);
 	const initial = await pass();
