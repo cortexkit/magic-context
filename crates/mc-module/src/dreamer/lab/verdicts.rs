@@ -343,6 +343,7 @@ enum Kind {
     Memory,
     History,
     Doc,
+    NotFound,
 }
 
 pub(super) fn schema(confirm_record_removals: bool, labelled_history: bool) -> Value {
@@ -367,8 +368,8 @@ pub(super) fn schema(confirm_record_removals: bool, labelled_history: bool) -> V
                 "evidence":{"type":"array","description":"List of evidence objects citing what supports the decision.","items":{
                     "type":"object","additionalProperties":false,"required":["kind","ref","shows"],
                     "properties":{
-                        "kind":{"type":"string","enum":["file","commit","memory","history","doc"],"description":"Type of source being cited, from the listed choices."},
-                        "ref":{"type":"string","description":format!("Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as {history}, using the ref you were shown after `history:`.")},
+                        "kind":{"type":"string","enum":["file","commit","memory","history","doc","not_found"],"description":"Type of source being cited. Use not_found when the proof is that something does not exist."},
+                        "ref":{"type":"string","description":format!("Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as {history}, using the ref you were shown after `history:`. For not_found, the search you ran and where you ran it.")},
                         "shows":{"type":"string","description":"One sentence saying what the cited source shows."}
                     }
                 }},
