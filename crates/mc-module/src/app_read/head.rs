@@ -282,8 +282,10 @@ fn message(slot: &Slot, head: &Head, counter: Counter) -> Result<Value, Refusal>
                 if let Some(baseline) = &head.baseline {
                     let mut items = Vec::new();
                     if !delta {
-                        // A stored text can change or disappear while these bytes replay.
-                        // Only the attribution saved with the baseline describes them.
+                        // The frozen history block is sent again unchanged on later
+                        // requests, while the stored super-summary texts can be
+                        // rewritten or deleted. Only the record saved with the block
+                        // says what its bytes contain.
                         items.extend(baseline.printed_stretches.iter().map(|stretch| {
                             json!({
                                 "kind":"stretch", "stretch_index":stretch.stretch_index,
