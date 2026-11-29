@@ -411,6 +411,9 @@ describe("subagent-runner pure helpers", () => {
 			command: `/standalone/${harness}`,
 			prefixArgs: [],
 			targetHarness: harness,
+			...(harness === "omp" && {
+				ompExecutable: { path: "/standalone/omp" },
+			}),
 		});
 	});
 

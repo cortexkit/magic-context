@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -9,7 +9,7 @@ import { __resetSchemaFenceStateForTests } from "@magic-context/core/features/ma
 import * as logger from "@magic-context/core/shared/logger";
 import { createTestTempDirFromPath } from "../../plugin/src/shared/test-temp-dir";
 import { OmpRetainedRpc } from "./omp-retained-rpc";
-import { PiSubagentRunner } from "./subagent-runner";
+import { __test, PiSubagentRunner } from "./subagent-runner";
 
 let root: string;
 let oldStorage: string | undefined;
@@ -36,7 +36,10 @@ const ready = {
 	maxReassembledFrameBytes: 64 * 1024 * 1024,
 };
 
-function fakeChild(pid: number, supported: boolean) {
+function fakeChild(
+	pid: number,
+	support: boolean | "missing-settlement" | "silent",
+) {
 	const emitter = new EventEmitter();
 	const stdin = new PassThrough();
 	const stdout = new PassThrough();
@@ -82,21 +85,156 @@ function fakeChild(pid: number, supported: boolean) {
 					id: command.id,
 					command: command.type,
 					success: true,
-					data: { dumpTools: [], isSettled: true, hasPendingAsyncWork: false },
+					data:
+						support === "missing-settlement"
+							? { dumpTools: [] }
+							: { dumpTools: [], isSettled: true, hasPendingAsyncWork: false },
 				});
 		}
 	});
-	queueMicrotask(() =>
-		emit(supported ? ready : { ...ready, supportedProtocolVersions: [1] }),
-	);
+	if (support !== "silent")
+		queueMicrotask(() =>
+			emit(support ? ready : { ...ready, supportedProtocolVersions: [1] }),
+		);
 	return { child, commands, emit };
 }
+
+function manifestInvocation(directory: string, version: string) {
+	const packageDir = join(root, directory);
+	mkdirSync(packageDir, { recursive: true });
+	const cli = join(packageDir, "cli.js");
+	writeFileSync(cli, "");
+	writeFileSync(
+		join(packageDir, "package.json"),
+		JSON.stringify({
+			name: "@oh-my-pi/pi-coding-agent",
+			version,
+			bin: { omp: "cli.js" },
+		}),
+	);
+	return __test.resolvePiInvocation({ argv1: cli });
+}
+
+test("OMP probe cache reuses an unsupported answer across summary runners", async () => {
+	const invocation = manifestInvocation("omp", "18.2.6");
+	const log = spyOn(logger, "sessionLog").mockImplementation(() => {});
+	let spawns = 0;
+	try {
+		for (let i = 0; i < 2; i++) {
+			const runner = new PiSubagentRunner({
+				invocation,
+				budgetGuardAvailable: true,
+				spawnImpl: (() =>
+					fakeChild(100 + spawns++, "missing-settlement").child) as never,
+			});
+			const ordinary = spyOn(runner, "run").mockResolvedValue({
+				ok: true,
+				assistantText: "one pass",
+				durationMs: 1,
+			});
+			expect(
+				await runner.runRetainedHistorian({
+					agent: "historian",
+					systemPrompt: "system",
+					userMessage: "first",
+					tokenBudget: 1000,
+					cwd: root,
+				}),
+			).toMatchObject({ result: { assistantText: "one pass" }, child: null });
+			expect(ordinary).toHaveBeenCalledTimes(1);
+			ordinary.mockRestore();
+		}
+		expect(spawns).toBe(1);
+		expect(
+			log.mock.calls.filter((call) =>
+				String(call[1]).includes("using one-pass historian"),
+			),
+		).toHaveLength(1);
+	} finally {
+		log.mockRestore();
+	}
+});
+
+test("OMP probe cache distinguishes both CLI path and manifest version", async () => {
+	let spawns = 0;
+	for (const [directory, version, supported] of [
+		["first", "18.2.6", false],
+		["second", "18.2.6", true],
+		["second", "18.22.0", false],
+		["second", "18.2.6", true],
+	] as const) {
+		const runner = new PiSubagentRunner({
+			invocation: manifestInvocation(directory, version),
+			budgetGuardAvailable: true,
+			spawnImpl: (() => fakeChild(100 + spawns++, supported).child) as never,
+		});
+		expect(await runner.prepareRetainedHistorian(root)).toBe(supported);
+	}
+	expect(spawns).toBe(3);
+});
+
+test("OMP probe cache keys a packaged binary by its file identity", async () => {
+	const execPath = join(root, "omp");
+	const invocation = __test.resolvePiInvocation({
+		execPath,
+		argv1: "/$bunfs/root/omp",
+	});
+	let spawns = 0;
+	const prepare = () =>
+		new PiSubagentRunner({
+			invocation,
+			budgetGuardAvailable: true,
+			spawnImpl: (() => fakeChild(100 + spawns++, false).child) as never,
+		}).prepareRetainedHistorian(root);
+	expect(await prepare()).toBe(false);
+	expect(await prepare()).toBe(false);
+	expect(spawns).toBe(2); // A stat miss is not an identity.
+	spawns = 0;
+	writeFileSync(execPath, "original");
+	expect(await prepare()).toBe(false);
+	expect(await prepare()).toBe(false);
+	writeFileSync(execPath, "replacement of a different size");
+	expect(await prepare()).toBe(false);
+	expect(await prepare()).toBe(false);
+	expect(spawns).toBe(2);
+});
+
+test("OMP probe cache retries a spawn error on the next run", async () => {
+	let spawns = 0;
+	const runner = new PiSubagentRunner({
+		invocation: manifestInvocation("omp", "18.22.0"),
+		budgetGuardAvailable: true,
+		spawnImpl: (() => {
+			if (spawns++ > 0) return fakeChild(101, true).child;
+			const { child } = fakeChild(100, "silent");
+			queueMicrotask(() => child.emit("error", new Error("spawn failed")));
+			return child;
+		}) as never,
+	});
+	expect(await runner.prepareRetainedHistorian(root)).toBe(false);
+	expect(await runner.prepareRetainedHistorian(root)).toBe(true);
+	expect(await runner.prepareRetainedHistorian(root)).toBe(true);
+	expect(spawns).toBe(2);
+});
+
+test("OMP probe cache shares one in-flight probe across runners", async () => {
+	const invocation = manifestInvocation("omp", "18.22.0");
+	let spawns = 0;
+	const prepare = () =>
+		new PiSubagentRunner({
+			invocation,
+			budgetGuardAvailable: true,
+			spawnImpl: (() => fakeChild(100 + spawns++, true).child) as never,
+		}).prepareRetainedHistorian(root);
+	expect(await Promise.all([prepare(), prepare()])).toEqual([true, true]);
+	expect(spawns).toBe(1);
+});
 
 test("OMP without negotiated RPC stays one-pass and logs fallback once", async () => {
 	const log = spyOn(logger, "sessionLog").mockImplementation(() => {});
 	const fake = fakeChild(100, false);
 	const runner = new PiSubagentRunner({
-		invocation: { command: "omp", prefixArgs: [], targetHarness: "omp" },
+		invocation: manifestInvocation("omp", "18.2.6"),
 		budgetGuardAvailable: true,
 		spawnImpl: (() => fake.child) as never,
 	});
@@ -134,7 +272,7 @@ test("OMP negotiated RPC retains one child and waits for correlated prompt resul
 	let actual: ReturnType<typeof fakeChild> | undefined;
 	let spawns = 0;
 	const runner = new PiSubagentRunner({
-		invocation: { command: "omp", prefixArgs: [], targetHarness: "omp" },
+		invocation: manifestInvocation("omp", "18.22.0"),
 		budgetGuardAvailable: true,
 		spawnImpl: (() => {
 			if (spawns++ === 0) return probe.child;
@@ -222,7 +360,7 @@ test("OMP negotiated RPC retains one child and waits for correlated prompt resul
 test("OMP negotiated RPC reports truncation and a fresh retained run succeeds", async () => {
 	let spawns = 0;
 	const runner = new PiSubagentRunner({
-		invocation: { command: "omp", prefixArgs: [], targetHarness: "omp" },
+		invocation: manifestInvocation("omp", "18.22.0"),
 		budgetGuardAvailable: true,
 		spawnImpl: (() => {
 			const index = spawns++;
@@ -325,7 +463,7 @@ test("OMP actual-child negotiation refusal falls back before any prompt is writt
 	let spawns = 0;
 	const log = spyOn(logger, "sessionLog").mockImplementation(() => {});
 	const runner = new PiSubagentRunner({
-		invocation: { command: "omp", prefixArgs: [], targetHarness: "omp" },
+		invocation: manifestInvocation("omp", "18.22.0"),
 		budgetGuardAvailable: true,
 		spawnImpl: (() => (spawns++ === 0 ? probe.child : rejected.child)) as never,
 	});

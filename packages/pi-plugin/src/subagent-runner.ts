@@ -119,7 +119,14 @@ interface FoundPiPackage {
 interface PiCliResolution {
 	cliPath: string | null;
 	targetHarness: PiHarnessKind | null;
+	version?: string;
 	checkedPaths: string[];
+}
+
+interface OmpExecutable {
+	path: string;
+	/** Packaged single-file builds do not expose a package manifest. */
+	version?: string;
 }
 
 /** How to spawn a Pi child: the binary plus any fixed leading args. Always
@@ -129,6 +136,7 @@ interface PiInvocation {
 	prefixArgs: string[];
 	/** The resolved CLI package or executable that will parse prefixArgs and argv. */
 	targetHarness: PiHarnessKind;
+	ompExecutable?: OmpExecutable;
 	/** Present only after the resolver fell through to a PATH-based invocation. */
 	fallbackDiagnostic?: string;
 }
@@ -273,6 +281,8 @@ function resolvePiCliFromPackageJson(
 			checkedPaths,
 		),
 		targetHarness,
+		version:
+			typeof manifest.version === "string" ? manifest.version : undefined,
 		checkedPaths,
 	};
 }
@@ -301,6 +311,10 @@ function resolvePiCliFromRunningEntry(
 		return {
 			cliPath: resolvePiBin(found, fs, checkedPaths),
 			targetHarness: packageHarnessKind(found.manifest.name) ?? null,
+			version:
+				typeof found.manifest.version === "string"
+					? found.manifest.version
+					: undefined,
 			checkedPaths,
 		};
 	} catch {
@@ -406,6 +420,14 @@ function formatCheckedPaths(checkedPaths: readonly string[]): string {
 		: visible.join(", ");
 }
 
+function ompManifestExecutable(
+	cli: PiCliResolution,
+): OmpExecutable | undefined {
+	if (cli.targetHarness === "omp" && cli.cliPath && cli.version)
+		return { path: cli.cliPath, version: cli.version };
+	return undefined;
+}
+
 function resolvePiInvocation(
 	options: ResolvePiInvocationOptions = {},
 ): PiInvocation {
@@ -425,6 +447,7 @@ function resolvePiInvocation(
 	const checkedPaths = [...running.checkedPaths];
 
 	if (running.cliPath) {
+		const ompExecutable = ompManifestExecutable(running);
 		return {
 			command: scriptRuntime,
 			prefixArgs: [running.cliPath],
@@ -432,6 +455,7 @@ function resolvePiInvocation(
 				running.targetHarness ??
 				piHarnessKindFromExecutable(running.cliPath) ??
 				resolvePiHarnessKind(),
+			...(ompExecutable && { ompExecutable }),
 		};
 	}
 
@@ -441,11 +465,15 @@ function resolvePiInvocation(
 			currentScript?.startsWith(BUN_VIRTUAL_SCRIPT_PREFIX))
 	) {
 		// For a packaged single-file CLI, the executable itself parses argv.
+		const targetHarness =
+			piHarnessKindFromExecutable(execPath) ?? resolvePiHarnessKind();
 		return {
 			command: execPath,
 			prefixArgs: [],
-			targetHarness:
-				piHarnessKindFromExecutable(execPath) ?? resolvePiHarnessKind(),
+			targetHarness,
+			...(targetHarness === "omp" && {
+				ompExecutable: { path: resolvePath(execPath) },
+			}),
 		};
 	}
 
@@ -456,6 +484,7 @@ function resolvePiInvocation(
 		checkedPaths,
 	);
 	if (bundled.cliPath) {
+		const ompExecutable = ompManifestExecutable(bundled);
 		return {
 			command: scriptRuntime,
 			prefixArgs: [bundled.cliPath],
@@ -463,6 +492,7 @@ function resolvePiInvocation(
 				bundled.targetHarness ??
 				piHarnessKindFromExecutable(bundled.cliPath) ??
 				resolvePiHarnessKind(),
+			...(ompExecutable && { ompExecutable }),
 		};
 	}
 
@@ -914,6 +944,71 @@ const MODEL_RESOLUTION_ERROR_PATTERNS = [
 /** Canonical provider prefix -> the Pi provider form that last succeeded. */
 const PI_PROVIDER_FORM_CACHE = new Map<string, string>();
 
+type OmpRpcProbeKey =
+	| [kind: "version", path: string, version: string]
+	| [
+			kind: "identity",
+			path: string,
+			dev: string,
+			ino: string,
+			size: string,
+			mtimeNs: string,
+	  ];
+
+const OMP_RPC_PROBE_CACHE_LIMIT = 8;
+// Evict only completed answers. An active probe must stay joinable until it exits.
+const ompRpcProbeAnswers = new Map<string, boolean>();
+const ompRpcProbesInFlight = new Map<string, Promise<boolean | undefined>>();
+
+function ompRpcProbeKey(
+	executable: OmpExecutable | undefined,
+): OmpRpcProbeKey | undefined {
+	if (!executable) return undefined;
+	if (executable.version !== undefined)
+		return ["version", executable.path, executable.version];
+	try {
+		const { dev, ino, size, mtimeNs } = statSync(executable.path, {
+			bigint: true,
+		});
+		return [
+			"identity",
+			executable.path,
+			`${dev}`,
+			`${ino}`,
+			`${size}`,
+			`${mtimeNs}`,
+		];
+	} catch {
+		return undefined;
+	}
+}
+
+async function getOmpRpcProbeAnswer(
+	cacheKey: string | undefined,
+	probe: () => Promise<boolean | undefined>,
+): Promise<boolean | undefined> {
+	if (cacheKey === undefined) return probe();
+	const answer = ompRpcProbeAnswers.get(cacheKey);
+	if (answer !== undefined) return answer;
+	const inFlight = ompRpcProbesInFlight.get(cacheKey);
+	if (inFlight) return inFlight;
+	const pending = probe();
+	ompRpcProbesInFlight.set(cacheKey, pending);
+	try {
+		const result = await pending;
+		if (result !== undefined) {
+			ompRpcProbeAnswers.set(cacheKey, result);
+			if (ompRpcProbeAnswers.size > OMP_RPC_PROBE_CACHE_LIMIT) {
+				const oldest = ompRpcProbeAnswers.keys().next().value;
+				if (oldest !== undefined) ompRpcProbeAnswers.delete(oldest);
+			}
+		}
+		return result;
+	} finally {
+		ompRpcProbesInFlight.delete(cacheKey);
+	}
+}
+
 type ProviderModelAttempt = {
 	canonicalRef: string;
 	canonicalProvider: string;
@@ -1013,8 +1108,11 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 	private readonly platform: NodeJS.Platform;
 	private readonly extraArgs: readonly string[];
 	private readonly budgetGuardOverride: boolean | undefined;
-	private ompRpcVerified = false;
-	private ompRpcPreparation: Promise<boolean> | undefined;
+	private ompRpcState?: {
+		key: string | undefined;
+		verified: boolean;
+		childRefused: boolean;
+	};
 	private ompRpcFallbackLogged = false;
 	private logOmpRpcFallback(): void {
 		if (this.ompRpcFallbackLogged) return;
@@ -1123,7 +1221,9 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 	get canRetainHistorian(): boolean {
 		return (
 			(this.invocation.targetHarness === "pi" ||
-				(this.invocation.targetHarness === "omp" && this.ompRpcVerified)) &&
+				(this.invocation.targetHarness === "omp" &&
+					this.ompRpcState?.verified === true &&
+					!this.ompRpcState.childRefused)) &&
 			this.budgetToolGuardAvailable
 		);
 	}
@@ -1132,59 +1232,67 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 	async prepareRetainedHistorian(cwd?: string): Promise<boolean> {
 		if (this.invocation.targetHarness === "pi")
 			return this.budgetToolGuardAvailable;
-		if (this.ompRpcPreparation) return this.ompRpcPreparation;
-		this.ompRpcPreparation = (async () => {
-			let supported = false;
-			let probeDirectory: string | undefined;
-			try {
-				if (
-					this.invocation.targetHarness === "omp" &&
-					this.budgetToolGuardAvailable &&
-					this.extraArgs.length === 0
-				) {
-					// The capability probe starts a real child, so it needs the same
-					// tool-boundary overlay as a historian run before negotiating RPC.
-					probeDirectory = mkdtempSync(join(tmpdir(), "mc-omp-rpc-probe-"));
-					const ompToolConfigPath = join(probeDirectory, "tool-boundary.yml");
-					writeFileSync(ompToolConfigPath, OMP_CHILD_TOOL_CONFIG, "utf8");
-					const args = buildArgs(
-						{ agent: "historian", systemPrompt: "", userMessage: "", cwd },
-						{
-							targetHarness: "omp",
-							rpc: true,
-							retainedOmp: true,
-							omitPositionalMessage: true,
-							ompToolConfigPath,
-						},
-					);
-					supported = await probeOmpRetainedRpc({
-						spawn: this.spawnImpl,
-						command: this.invocation.command,
-						args: [...this.invocation.prefixArgs, ...args],
-						cwd,
-						env: {
-							...process.env,
-							[MAGIC_CONTEXT_PI_SUBAGENT_ENV]: "1",
-							[OMP_RETAINED_NO_TOOLS_ENV]: "1",
-						},
-					});
-				}
-			} catch {
-				supported = false;
-			} finally {
-				if (probeDirectory) {
-					try {
-						rmSync(probeDirectory, { recursive: true, force: true });
-					} catch {
-						// Cleanup failure must not change the observed RPC capability.
-					}
+		if (!this.budgetToolGuardAvailable || this.extraArgs.length !== 0) {
+			this.logOmpRpcFallback();
+			return false;
+		}
+		const key = ompRpcProbeKey(this.invocation.ompExecutable);
+		const cacheKey = key && JSON.stringify(key);
+		let state = this.ompRpcState;
+		if (!state || state.key !== cacheKey) {
+			state = { key: cacheKey, verified: false, childRefused: false };
+			this.ompRpcState = state;
+		}
+		const answer = await getOmpRpcProbeAnswer(cacheKey, () =>
+			this.probeOmpRpc(cwd),
+		);
+		state.verified = answer === true;
+		return state.verified;
+	}
+
+	private async probeOmpRpc(cwd?: string): Promise<boolean | undefined> {
+		let answer: boolean | undefined;
+		let probeDirectory: string | undefined;
+		try {
+			// Apply the same tool restrictions as a historian run before the
+			// probe child negotiates RPC.
+			probeDirectory = mkdtempSync(join(tmpdir(), "mc-omp-rpc-probe-"));
+			const ompToolConfigPath = join(probeDirectory, "tool-boundary.yml");
+			writeFileSync(ompToolConfigPath, OMP_CHILD_TOOL_CONFIG, "utf8");
+			const args = buildArgs(
+				{ agent: "historian", systemPrompt: "", userMessage: "", cwd },
+				{
+					targetHarness: "omp",
+					rpc: true,
+					retainedOmp: true,
+					omitPositionalMessage: true,
+					ompToolConfigPath,
+				},
+			);
+			answer = await probeOmpRetainedRpc({
+				spawn: this.spawnImpl,
+				command: this.invocation.command,
+				args: [...this.invocation.prefixArgs, ...args],
+				cwd,
+				env: {
+					...process.env,
+					[MAGIC_CONTEXT_PI_SUBAGENT_ENV]: "1",
+					[OMP_RETAINED_NO_TOOLS_ENV]: "1",
+				},
+			});
+		} catch {
+			// A launch failure says nothing about the executable's RPC capability.
+		} finally {
+			if (probeDirectory) {
+				try {
+					rmSync(probeDirectory, { recursive: true, force: true });
+				} catch {
+					// Cleanup failure must not change the observed RPC capability.
 				}
 			}
-			this.ompRpcVerified = supported;
-			if (!supported) this.logOmpRpcFallback();
-			return supported;
-		})();
-		return this.ompRpcPreparation;
+		}
+		if (!answer) this.logOmpRpcFallback();
+		return answer;
 	}
 
 	private get budgetToolGuardAvailable(): boolean {
@@ -1210,6 +1318,7 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 		if (!this.canRetainHistorian || options.tokenBudget === undefined) {
 			return { result: await this.run(options), child: null };
 		}
+		const ompRpcState = this.ompRpcState;
 		let child: PiRpcHistorianChild | null = null;
 		let unavailableBeforePrompt = false;
 		let first = true;
@@ -1229,7 +1338,7 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 				stageKey,
 				unavailableBeforePrompt: () => {
 					unavailableBeforePrompt = true;
-					this.ompRpcVerified = false;
+					if (ompRpcState) ompRpcState.childRefused = true;
 					this.logOmpRpcFallback();
 				},
 				ready: (handle) => {
@@ -1574,7 +1683,7 @@ export class PiSubagentRunner implements PiRpcHistorianRunner {
 		const retainedOmp =
 			retainedRpc !== undefined &&
 			this.invocation.targetHarness === "omp" &&
-			this.ompRpcVerified;
+			this.canRetainHistorian;
 		const rpcBudget =
 			options.tokenBudget !== undefined &&
 			(this.invocation.targetHarness === "pi" || retainedOmp) &&

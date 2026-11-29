@@ -272,7 +272,7 @@ export class OmpRetainedRpc {
 	}
 }
 
-/** An idle process probe never sends a provider prompt or relies on a version string. */
+/** An idle probe sends no provider prompt. Undefined means the child did not answer. */
 export async function probeOmpRetainedRpc(input: {
 	spawn: typeof spawn;
 	command: string;
@@ -280,9 +280,10 @@ export async function probeOmpRetainedRpc(input: {
 	cwd?: string;
 	env: NodeJS.ProcessEnv;
 	timeoutMs?: number;
-}): Promise<boolean> {
+}): Promise<boolean | undefined> {
 	return new Promise((resolve) => {
 		let result: boolean | undefined;
+		let stopping = false;
 		let finished = false;
 		const child = input.spawn(input.command, input.args, {
 			cwd: input.cwd,
@@ -291,7 +292,7 @@ export async function probeOmpRetainedRpc(input: {
 		});
 		const lines = createInterface({ input: child.stdout! });
 		let killTimer: ReturnType<typeof setTimeout> | undefined;
-		const done = (value: boolean) => {
+		const done = (value: boolean | undefined) => {
 			if (finished) return;
 			finished = true;
 			clearTimeout(timer);
@@ -299,8 +300,9 @@ export async function probeOmpRetainedRpc(input: {
 			lines.close();
 			resolve(value);
 		};
-		const stop = (value: boolean) => {
-			if (result !== undefined || finished) return;
+		const stop = (value: boolean | undefined) => {
+			if (stopping || finished) return;
+			stopping = true;
 			result = value;
 			child.kill("SIGTERM");
 			if (finished) return;
@@ -309,19 +311,26 @@ export async function probeOmpRetainedRpc(input: {
 				done(value);
 			}, 500);
 		};
-		const timer = setTimeout(() => stop(false), input.timeoutMs ?? 5000);
+		const timer = setTimeout(() => stop(undefined), input.timeoutMs ?? 5000);
 		const protocol = new OmpRetainedRpc({
 			write: (line) => {
-				child.stdin!.write(line);
+				try {
+					child.stdin!.write(line);
+				} catch {
+					stop(undefined);
+				}
 			},
 			ready: () => stop(true),
 			unavailable: () => stop(false),
 			terminal: () => {},
 		});
 		child.stderr?.resume();
-		child.stdin?.on("error", () => stop(false));
-		child.once("error", () => done(false));
-		child.once("exit", () => done(result ?? false));
+		const onStdioError = () => stop(undefined);
+		child.stdin?.on("error", onStdioError);
+		child.stderr?.on("error", onStdioError);
+		lines.on("error", onStdioError);
+		child.once("error", () => done(undefined));
+		child.once("exit", () => done(result));
 		lines.on("line", (line) => {
 			protocol.accept(line);
 		});
