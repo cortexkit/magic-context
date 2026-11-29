@@ -92,6 +92,10 @@ pub(super) fn render(
         base_level,
         mut tokens,
     } = pick_forms(rows.len(), share, cost);
+    // The shortest form may exceed the share; it is cut only when it exceeds
+    // the whole history budget. Stretch texts must cover an unbroken run from
+    // the first message of the session, so the newest stretches are the ones
+    // that go: their summaries are printed in the ordinary way after the run.
     // Check prefixes from longest to shortest: summing pieces or assuming
     // monotone joined counts can skip the longest prefix that actually fits.
     while base_level == 4 && tokens as f64 > budget {
