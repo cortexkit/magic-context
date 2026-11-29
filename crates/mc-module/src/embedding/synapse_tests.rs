@@ -26,10 +26,18 @@ struct Fake {
     /// The fingerprint replies name instead of the required one.
     served: Mutex<Option<String>>,
     /// When set, `embed.batch` answers with a job whose rows `embed.result`
-    /// pages this many at a time.
+    /// serves this many to a page, in the shape of Synapse's recorded
+    /// replies ([`job_reply`], [`page_reply`]).
     page: Option<usize>,
-    jobs: Mutex<HashMap<String, Vec<Value>>>,
-    calls: Mutex<Vec<(String, String, Value)>>,
+    /// Each job's fingerprint and rows, by job id.
+    jobs: Mutex<HashMap<String, (String, Vec<Value>)>>,
+    /// When set, `embed.batch` answers with this reply, a job id, and
+    /// `embed.result` answers with [`Fake::results`].
+    job: Mutex<Option<Value>>,
+    /// The replies `embed.result` gives, in order, for a scripted job.
+    results: Mutex<VecDeque<Result<Value, Refusal>>>,
+    /// Every call, as (module, method, params, when).
+    calls: Mutex<Vec<(String, String, Value, Instant)>>,
 }
 
 impl Fake {
@@ -41,6 +49,8 @@ impl Fake {
             served: Mutex::default(),
             page: None,
             jobs: Mutex::default(),
+            job: Mutex::default(),
+            results: Mutex::default(),
             calls: Mutex::default(),
         })
     }
@@ -60,7 +70,7 @@ impl Fake {
             .lock()
             .unwrap()
             .iter()
-            .map(|(module, method, _)| (module.clone(), method.clone()))
+            .map(|(module, method, _, _)| (module.clone(), method.clone()))
             .collect()
     }
 
@@ -70,8 +80,19 @@ impl Fake {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, called, _)| called == method)
-            .map(|(_, _, params)| params.clone())
+            .filter(|(_, called, _, _)| called == method)
+            .map(|(_, _, params, _)| params.clone())
+            .collect()
+    }
+
+    /// When each call to `method` was made.
+    fn times(&self, method: &str) -> Vec<Instant> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, called, _, _)| called == method)
+            .map(|(_, _, _, at)| *at)
             .collect()
     }
 
@@ -94,6 +115,9 @@ impl Fake {
                 "vectors": [{"id": params["id"], "vector": vector(&params["text"])}],
             }})),
             "embed.batch" => {
+                if let Some(job) = &*self.job.lock().unwrap() {
+                    return Ok(job.clone());
+                }
                 let rows: Vec<Value> = params["items"]
                     .as_array()
                     .unwrap()
@@ -107,24 +131,35 @@ impl Fake {
                 }
                 let mut jobs = self.jobs.lock().unwrap();
                 let job = format!("job-{}", jobs.len());
-                jobs.insert(job.clone(), rows);
-                Ok(json!({"result": {"job_id": job}}))
+                jobs.insert(job.clone(), (fingerprint, rows));
+                Ok(job_reply(&job))
             }
+            "embed.result" if self.job.lock().unwrap().is_some() => self
+                .results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!("embed.result asked more often than scripted: {params}")),
             "embed.result" => {
-                let rows = self.jobs.lock().unwrap()[params["job_id"].as_str().unwrap()].clone();
-                let start = params["cursor"].as_u64().unwrap_or(0) as usize;
-                let end = (start + self.page.unwrap()).min(rows.len());
-                let next = if end < rows.len() {
-                    json!(end)
-                } else {
-                    Value::Null
-                };
-                Ok(json!({"result": {
-                    "fingerprint": fingerprint,
-                    "table_epoch": 2,
-                    "vectors": rows[start..end],
-                    "next_cursor": next,
-                }}))
+                // A finished job: every page is committed, and a page past
+                // the last is a bad request, as `page-out-of-range.json`.
+                let job = params["job_id"].as_str().unwrap();
+                let (fingerprint, rows) = self.jobs.lock().unwrap()[job].clone();
+                let size = self.page.unwrap();
+                let count = rows.len().div_ceil(size);
+                let page = params["page"].as_u64().unwrap_or(0) as usize;
+                if page >= count {
+                    return Err(Refusal::new("invalid_request"));
+                }
+                let end = (page * size + size).min(rows.len());
+                Ok(page_reply(
+                    job,
+                    &fingerprint,
+                    "done",
+                    page,
+                    count,
+                    rows[page * size..end].to_vec(),
+                ))
             }
             _ => Err(Refusal::new("unknown_method")),
         }
@@ -174,7 +209,12 @@ impl RunnerClient for Fake {
         self.calls
             .lock()
             .unwrap()
-            .push((module.to_owned(), method.to_owned(), params.clone()));
+            .push((
+                module.to_owned(),
+                method.to_owned(),
+                params.clone(),
+                Instant::now(),
+            ));
         if module != self.module {
             return Err(Refusal::new("unknown_module"));
         }
@@ -189,6 +229,55 @@ impl RunnerClient for Fake {
             None => self.answer(method, &params),
         }
     }
+}
+
+/// Synapse's recorded `embed.batch` and `embed.result` exchanges (see the
+/// folder's README).
+const SAMPLES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/testdata/synapse-embed-result-v1"
+);
+
+/// Sample `name` (`queued` for `queued.json`): its request and response.
+fn sample(name: &str) -> Value {
+    let path = format!("{SAMPLES}/{name}.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    serde_json::from_str(&text).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+/// `embed.batch`'s answer when it takes the batch as job `job`: the reply
+/// in `batch-job.json`, with the job id the sample normalized replaced.
+fn job_reply(job: &str) -> Value {
+    let mut reply = sample("batch-job")["response"].clone();
+    reply["result"]["job_id"] = json!(job);
+    reply
+}
+
+/// A committed page of job `job` holding `rows`, built from
+/// `done-page-0.json` with the members that differ replaced.
+fn page_reply(
+    job: &str,
+    fingerprint: &str,
+    state: &str,
+    page: usize,
+    count: usize,
+    rows: Vec<Value>,
+) -> Value {
+    let mut reply = sample("done-page-0")["response"].clone();
+    let result = &mut reply["result"];
+    result["job_id"] = json!(job);
+    result["fingerprint"] = json!(fingerprint);
+    result["state"] = json!(state);
+    result["page"] = json!(page);
+    result["page_count"] = json!(count);
+    result["pages_available"] = json!(count);
+    result["truncation_disclosures"] = json!(vec![
+        json!({"effective_tokens": 1, "submitted_tokens": 1, "truncated": false});
+        rows.len()
+    ]);
+    result["real_token_counts"] = json!(vec![1; rows.len()]);
+    result["vectors"] = json!(rows);
+    reply
 }
 
 /// A catalog row for lane `id`, with a fingerprint of 64 `fingerprint`s.
@@ -469,13 +558,19 @@ async fn batch_results_are_paged_through_embed_result() {
             "embed.result",
         ]
     );
-    let cursors: Vec<Value> = fake
-        .params("embed.result")
-        .iter()
-        .map(|params| params["cursor"].clone())
-        .collect();
-    assert_eq!(cursors, [Value::Null, json!(2), Value::Null]);
-    for params in fake.params("embed.result") {
+    // Each job's pages are read in order, by index, and the request names
+    // only the job and the page: the lane's constraints went with the
+    // batch, and Synapse ignores any other member here.
+    assert_eq!(
+        fake.params("embed.result"),
+        [
+            json!({"job_id": "job-0", "page": 0}),
+            json!({"job_id": "job-0", "page": 1}),
+            json!({"job_id": "job-1", "page": 0}),
+        ]
+    );
+    // The batch itself still carries the lane's constraints and its key.
+    for params in fake.params("embed.batch") {
         assert_eq!(params["required_fingerprint"], "a".repeat(64));
         assert!(params["request_key"]
             .as_str()
@@ -853,3 +948,7 @@ async fn automatic_search_caps_the_deadline_sent_to_synapse() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0]["deadline_ms"], 200);
 }
+
+/// Batch jobs read against Synapse's recorded replies.
+#[path = "synapse_jobs_tests.rs"]
+mod jobs;

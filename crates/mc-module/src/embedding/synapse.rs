@@ -71,8 +71,15 @@ const DEFAULT_BATCH: usize = 16;
 const MAX_BATCH: usize = 64;
 /// How long a `model_loading` refusal that names no wait is waited out.
 const LOADING_WAIT: Duration = Duration::from_millis(250);
-/// How long to wait before asking `embed.result` again after an empty page.
-const EMPTY_PAGE_WAIT: Duration = Duration::from_millis(50);
+/// How long to wait before asking `embed.result` again for a batch job's
+/// page that is not committed yet. Each wait for the same job is twice the
+/// one before, up to [`POLL_WAIT_MAX`].
+const POLL_WAIT: Duration = Duration::from_millis(250);
+const POLL_WAIT_MAX: Duration = Duration::from_secs(2);
+/// The longest ck-mc reads one batch job, from its first `embed.result`
+/// call. A job not done by then keeps running in Synapse; the items it has
+/// not given vectors for are embedded on a later run.
+const JOB_LIMIT: Duration = Duration::from_secs(5 * 60);
 /// The id a provider with no serving lane reports. Nothing is stored under
 /// it, since such a provider embeds nothing, so a search with it finds no
 /// vectors.
@@ -341,91 +348,235 @@ impl Link {
         params: &Value,
         deadline: Instant,
     ) -> Result<Value, Failure> {
+        match self
+            .exchange(module, model, lane, method, params, deadline)
+            .await
+        {
+            Ok(reply) => Ok(reply),
+            Err(Refused::Ended(failure)) => Err(failure),
+            Err(Refused::Said { refusal, .. }) => {
+                Err(self.refused(module, model, lane, method, &refusal))
+            }
+        }
+    }
+
+    /// [`Self::send`] before a refusal is classified, so that a caller can
+    /// tell a refusal of the request itself from an error the reply carries.
+    async fn exchange(
+        &self,
+        module: &str,
+        model: &str,
+        lane: &Lane,
+        method: &'static str,
+        params: &Value,
+        deadline: Instant,
+    ) -> Result<Value, Refused> {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(Failure::TimedOut);
+                return Err(Refused::Ended(Failure::TimedOut));
             }
-            let answer = self
-                .call
-                .call(module, method, params.clone(), left)
-                .await
-                .and_then(body);
-            let refusal = match answer {
-                Ok(reply) if lane.made(&reply) => {
-                    self.served(module, model, lane);
-                    return Ok(reply);
-                }
-                Ok(_) => {
-                    tracing::warn!(
-                        %method,
-                        lane_id = %lane.id,
-                        "ck-mc: a Synapse reply had a different fingerprint than the lane's; the vectors are refused"
-                    );
-                    self.forget(module, model, lane, "fingerprint_mismatch", None);
-                    return Err(Failure::Failed);
-                }
-                Err(refusal) => refusal,
+            let answer = self.call.call(module, method, params.clone(), left).await;
+            let (refusal, channel) = match answer {
+                Err(refusal) => (refusal, true),
+                Ok(reply) => match body(reply) {
+                    Ok(reply) if lane.made(&reply) => {
+                        self.served(module, model, lane);
+                        return Ok(reply);
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            %method,
+                            lane_id = %lane.id,
+                            "ck-mc: a Synapse reply had a different fingerprint than the lane's; the vectors are refused"
+                        );
+                        self.forget(module, model, lane, "fingerprint_mismatch", None);
+                        return Err(Refused::Ended(Failure::Failed));
+                    }
+                    Err(refusal) => (refusal, false),
+                },
             };
             if refusal.code == "model_loading" {
                 tokio::time::sleep(refusal.retry_after.unwrap_or(LOADING_WAIT).min(left)).await;
                 continue;
             }
-            let cause = Cause::of(&refusal.code, &lane.model);
-            let unavailable = cause.is_some();
-            if unavailable || LANE_GONE.contains(&refusal.code.as_str()) {
-                self.forget(module, model, lane, &refusal.code, cause);
-            } else {
-                self.note_failure(method, &refusal.code);
-            }
-            return Err(if unavailable {
-                Failure::Unavailable
-            } else if refusal.code == "deadline_exceeded" {
-                Failure::TimedOut
-            } else {
-                Failure::Failed
-            });
+            return Err(Refused::Said { refusal, channel });
         }
     }
 
-    /// Every row of batch job `job`'s results, page by page.
+    /// What a refusal of `method` on `lane` means: the lane is let go when
+    /// the refusal says it no longer serves, and other failures are logged
+    /// once.
+    fn refused(
+        &self,
+        module: &str,
+        model: &str,
+        lane: &Lane,
+        method: &str,
+        refusal: &Refusal,
+    ) -> Failure {
+        let cause = Cause::of(&refusal.code, &lane.model);
+        let unavailable = cause.is_some();
+        if unavailable || LANE_GONE.contains(&refusal.code.as_str()) {
+            self.forget(module, model, lane, &refusal.code, cause);
+        } else {
+            self.note_failure(method, &refusal.code);
+        }
+        if unavailable {
+            Failure::Unavailable
+        } else if refusal.code == "deadline_exceeded" {
+            Failure::TimedOut
+        } else {
+            Failure::Failed
+        }
+    }
+
+    /// The rows of batch job `job`, read page by page with `embed.result`
+    /// until the job is done, the job fails, the job is gone, or the time
+    /// for reading it runs out: `deadline`, or [`JOB_LIMIT`] after the first
+    /// read, whichever comes first.
+    ///
+    /// Synapse keeps the job's pages, numbered from 0, and answers a request
+    /// for a page that is not committed yet with the job's state instead.
+    /// A job's `page_count` grows while it runs and is final only once its
+    /// state is `done`, so the job is read when it is done and the next
+    /// page to read is its `page_count`.
     async fn results(
         &self,
         module: &str,
         model: &str,
         lane: &Lane,
         job: &str,
-        key: &str,
         deadline: Instant,
-    ) -> Result<Vec<Value>, Failure> {
-        let mut cursor = Value::Null;
-        let mut found = Vec::new();
+    ) -> Result<Pages, Failure> {
+        let limit = deadline.min(Instant::now() + JOB_LIMIT);
+        let mut pages = Pages::default();
+        let mut seen = HashSet::new();
+        let mut wait = POLL_WAIT;
+        let mut state = "queued";
+        let mut page: u64 = 0;
         loop {
-            let mut params = json!({"job_id": job, "cursor": cursor, "request_key": key});
-            lane.constrain(&mut params);
-            let page = self
-                .send(module, model, lane, "embed.result", &params, deadline)
-                .await?;
-            let rows = rows(&page).cloned().unwrap_or_default();
-            let empty = rows.is_empty();
-            found.extend(rows);
-            let next = page
-                .get("next_cursor")
-                .or_else(|| page.get("cursor"))
-                .filter(|next| !next.is_null())
-                .cloned();
-            let done = page["done"] == true || page["complete"] == true;
-            match next {
-                Some(next) if !done => {
-                    if empty {
-                        tokio::time::sleep(EMPTY_PAGE_WAIT).await;
-                    }
-                    cursor = next;
+            // Only the job and the page: Synapse checked the lane's
+            // constraints when it took the batch, and ignores any other
+            // member of this request.
+            let params = json!({"job_id": job, "page": page});
+            let reply = match self
+                .exchange(module, model, lane, "embed.result", &params, limit)
+                .await
+            {
+                Ok(reply) => reply,
+                Err(Refused::Said { refusal, channel })
+                    if channel && refusal.code == "invalid_request" =>
+                {
+                    // The job id is unknown or its results expired, or the
+                    // page is past the job's end. That ends this job only:
+                    // nothing is wrong with the lane.
+                    tracing::info!(
+                        job_id = %job,
+                        page,
+                        "ck-mc: a Synapse embedding job has no more results to read (invalid_request); its items without a vector are embedded on a later run"
+                    );
+                    pages.end = End::Gone;
+                    return Ok(pages);
                 }
-                _ => return Ok(found),
+                Err(_) if Instant::now() >= limit => {
+                    // Out of time. The job keeps running in Synapse, and an
+                    // identical batch later finds it by its request key.
+                    tracing::info!(
+                        job_id = %job,
+                        %state,
+                        pages_read = page,
+                        "ck-mc: stopped reading a Synapse embedding job at its time limit; its items without a vector are embedded on a later run"
+                    );
+                    pages.end = End::OutOfTime;
+                    return Ok(pages);
+                }
+                // A reply from another fingerprint refuses the whole batch,
+                // as it does for a batch answered inline.
+                Err(Refused::Ended(failure)) => return Err(failure),
+                // A failed job (its status carries the error), or a refusal
+                // of the request: classified as the same refusal of
+                // `embed.batch` is, keeping the rows already read.
+                Err(Refused::Said { refusal, .. }) => {
+                    let failure = self.refused(module, model, lane, "embed.result", &refusal);
+                    pages.end = End::Failed(failure);
+                    return Ok(pages);
+                }
+            };
+            if reply["job_id"].as_str() != Some(job) {
+                return Err(Failure::Unusable);
+            }
+            state = match reply["state"].as_str() {
+                Some("queued") => "queued",
+                Some("running") => "running",
+                Some("done") => "done",
+                _ => return Err(Failure::Unusable),
+            };
+            let Some(rows) = rows(&reply) else {
+                // A status: the page is not committed yet.
+                if state == "done" {
+                    return Err(Failure::Unusable);
+                }
+                tokio::time::sleep(wait.min(limit.saturating_duration_since(Instant::now())))
+                    .await;
+                wait = (wait * 2).min(POLL_WAIT_MAX);
+                continue;
+            };
+            let count = reply["page_count"].as_u64();
+            if state == "queued"
+                || reply["page"].as_u64() != Some(page)
+                || count.is_none_or(|count| count <= page)
+            {
+                return Err(Failure::Unusable);
+            }
+            for row in rows {
+                // A row whose id came on an earlier page is taken once.
+                if row["id"]
+                    .as_str()
+                    .is_none_or(|id| seen.insert(id.to_owned()))
+                {
+                    pages.rows.push(row.clone());
+                }
+            }
+            page += 1;
+            if state == "done" && count == Some(page) {
+                return Ok(pages);
             }
         }
     }
+}
+
+/// How one call on a lane ended without a reply from the lane.
+enum Refused {
+    /// The deadline passed, or the reply came from another fingerprint
+    /// (already logged, and the lane let go).
+    Ended(Failure),
+    /// A refusal other than `model_loading`, not yet classified. `channel`
+    /// when the request itself was refused, rather than the reply carrying
+    /// an `error`.
+    Said { refusal: Refusal, channel: bool },
+}
+
+/// What reading a batch job came to: the rows of every page read, and why
+/// reading stopped.
+#[derive(Default)]
+struct Pages {
+    rows: Vec<Value>,
+    end: End,
+}
+
+/// Why ck-mc stopped reading a batch job.
+#[derive(Default)]
+enum End {
+    /// Every page was read.
+    #[default]
+    Done,
+    /// Synapse knows no such job or page any more.
+    Gone,
+    /// The time for reading the job ran out.
+    OutOfTime,
+    /// The job failed, or `embed.result` was refused.
+    Failed(Failure),
 }
 
 /// Why no lane serves.
@@ -980,7 +1131,7 @@ impl Synapse {
 
     /// Embed stored texts as they are, one slot per text in order: `None`
     /// when a request failed, a `None` slot when only that text's vector
-    /// came back unusable.
+    /// came back unusable, or when a batch job ended before it gave one.
     pub(crate) async fn documents(&self, texts: &[String]) -> Option<Vec<Option<Vec<f32>>>> {
         if texts.is_empty() {
             return Some(Vec::new());
@@ -1022,12 +1173,17 @@ impl Synapse {
                         deadline,
                     )
                     .await?;
-                let found = match reply["job_id"].as_str() {
+                let (found, end) = match reply["job_id"].as_str() {
                     Some(job) => {
-                        link.results(&self.module, &self.model, &lane, job, &key, deadline)
-                            .await?
+                        let pages = link
+                            .results(&self.module, &self.model, &lane, job, deadline)
+                            .await?;
+                        (pages.rows, pages.end)
                     }
-                    None => rows(&reply).cloned().ok_or(Failure::Unusable)?,
+                    None => (
+                        rows(&reply).cloned().ok_or(Failure::Unusable)?,
+                        End::Done,
+                    ),
                 };
                 for row in found {
                     let index = row["id"]
@@ -1035,6 +1191,18 @@ impl Synapse {
                         .and_then(|id| ids.iter().position(|known| known == id))
                         .ok_or(Failure::Unusable)?;
                     slots[start + index] = vector(&row);
+                }
+                // A job that ran out of time or failed ends the request, as
+                // a refused batch does, but the vectors read so far are kept:
+                // the texts without one are embedded on a later run. A job
+                // Synapse no longer knows ends only itself.
+                match end {
+                    End::Done | End::Gone => {}
+                    End::OutOfTime => break,
+                    End::Failed(failure) if slots.iter().all(Option::is_none) => {
+                        return Err(failure)
+                    }
+                    End::Failed(_) => break,
                 }
             }
             // One lane gives one width; a reply mixing widths is not used.
