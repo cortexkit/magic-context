@@ -324,7 +324,27 @@ fn same_file(path: &Path, live: &Path) -> Result<bool, String> {
     Ok(a.dev() == b.dev() && a.ino() == b.ino())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn same_file(path: &Path, live: &Path) -> Result<bool, String> {
+    use crate::windows_file::information;
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    let mut options = OpenOptions::new();
+    options.access_mode(FILE_READ_ATTRIBUTES);
+    let a = options
+        .open(path)
+        .map_err(|e| format!("checking {}: {e}", path.display()))?;
+    let b = options
+        .open(live)
+        .map_err(|e| format!("checking live context.db: {e}"))?;
+    let left = information(&a).map_err(|e| format!("checking {}: {e}", path.display()))?;
+    let right = information(&b).map_err(|e| format!("checking live context.db: {e}"))?;
+    Ok(left.identity == right.identity)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn same_file(_path: &Path, _live: &Path) -> Result<bool, String> {
     Ok(false)
 }

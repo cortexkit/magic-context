@@ -1833,7 +1833,7 @@ async fn spec_refuses_live_path_hardlink_and_checkout_escape() {
         .err()
         .unwrap()
         .contains("live context.db"));
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let link = fixture.root.join("hardlink.sqlite");
         fs::hard_link(&fixture.live, &link).unwrap();
@@ -1844,6 +1844,9 @@ async fn spec_refuses_live_path_hardlink_and_checkout_escape() {
             .err()
             .unwrap()
             .contains("live context.db"));
+    }
+    #[cfg(unix)]
+    {
         let link = fixture.root.join("link");
         std::os::unix::fs::symlink(&fixture.checkout, &link).unwrap();
         spec["store"] = json!(fixture.frozen);

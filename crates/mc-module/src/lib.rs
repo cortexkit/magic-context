@@ -143,6 +143,8 @@ pub mod upkeep;
 mod user_commands;
 pub mod vault;
 pub mod view_builder;
+#[cfg(windows)]
+mod windows_file;
 pub mod workspace;
 pub(crate) mod workspace_members;
 
