@@ -942,7 +942,15 @@ async fn a_request_refusal_defers_one_memory_without_stopping_verification() {
         row(2, "`gone_function` does it."),
         row(3, "`live_function` is in `src/live.rs`."),
     ]);
-    let refused = Ends::Error("invalid_request_error: the prompt is too long");
+    let refused = Ends::Result(Box::new(
+        cortexkit_role_llm_runner::run::RunResult::new("run", "error").with_error(
+            cortexkit_role_llm_runner::run::RunError::new(
+                "permanent",
+                "invalid_request_error: the prompt is too long",
+                "request_invalid",
+            ),
+        ),
+    ));
     let settings = Settings::default();
     let ran = broad_through_engine(fixture, &[
         refused.clone(), refused,

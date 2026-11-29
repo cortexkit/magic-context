@@ -13,17 +13,18 @@ use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_llm_runner::awaits::AwaitParty;
 use cortexkit_role_llm_runner::finish::Finish;
-use cortexkit_role_llm_runner::run::{states, RunResult, RunResultRequest, RunStatusRequest};
+use cortexkit_role_llm_runner::run::{
+    states, RunError, RunResult, RunResultRequest, RunStatusRequest,
+};
 use cortexkit_role_llm_runner::send::states as send_states;
 use cortexkit_role_llm_runner::send::SendRequest;
 use serde_json::{json, Map, Value};
 
-use super::account_wait::{caller_next_ms, AccountWait, Reselect, SendKind};
+use super::account_wait::{
+    caller_next_ms, refusal_retry_after_secs, AccountWait, Reselect, SendKind,
+};
 use super::two_pass::turn_one;
 use super::{chunk, fit};
-use std::sync::OnceLock;
-
-use regex::Regex;
 
 use super::prompt::{
     build_compartment_agent_prompt, with_content_language_directive, CompartmentPromptInputs,
@@ -457,7 +458,7 @@ async fn run_inner<C: RunnerClient + Router>(
 }
 
 /// Why a summarizer send, or a whole run, produced no reply.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum SummaryError {
     /// An account is unavailable or the run needs a person. Neither wait
     /// spends a summary attempt or counts against the route.
@@ -472,8 +473,9 @@ pub enum SummaryError {
     PaidThenWait { error: String, wait: AccountWait },
     /// Any other failure, as text.
     Failed(String),
-    /// A runner ending whose provider message and reason must stay separate
-    /// until the caller has decided whether to retry.
+    /// The runner refused the send but said a short retry could succeed.
+    RetryableSend { error: String, floor: Duration },
+    /// An ended run with the runner's structured failure and reason.
     RunFailed(RunFailure),
 }
 
@@ -488,49 +490,67 @@ impl std::fmt::Display for SummaryError {
                 wait.send.name(),
                 wait.until_ms
             ),
-            Self::Failed(error) | Self::Uncertain(error) | Self::PaidThenWait { error, .. } => {
-                f.write_str(error)
-            }
+            Self::Failed(error)
+            | Self::Uncertain(error)
+            | Self::PaidThenWait { error, .. }
+            | Self::RetryableSend { error, .. } => f.write_str(error),
             Self::RunFailed(error) => error.fmt(f),
         }
     }
 }
 
 impl SummaryError {
-    /// The error text used to decide whether to retry or defer a request.
-    /// A runner's reason is diagnostic only; only the provider message can
-    /// supply a retry keyword or a request-refusal code.
-    pub(crate) fn failure_policy_text(&self) -> Option<std::borrow::Cow<'_, str>> {
-        match self {
-            Self::Failed(error) | Self::PaidThenWait { error, .. } => Some(error.as_str().into()),
-            Self::RunFailed(error) => {
-                Some(format!("the run ended {}: {}", error.state, error.message).into())
+    pub(crate) fn retry_delay(&self, retry: usize) -> Option<Duration> {
+        if retry >= MAX_RETRIES {
+            return None;
+        }
+        let floor = match self {
+            Self::RetryableSend { floor, .. } => *floor,
+            Self::RunFailed(failure) => {
+                let error = failure.policy_error()?;
+                if error.class != "transient" {
+                    return None;
+                }
+                retry_floor(error.retry_after_secs)?
             }
+            _ => return None,
+        };
+        Some(backoff(retry).max(floor))
+    }
+
+    pub(crate) fn run_policy_error(&self) -> Option<&RunError> {
+        match self {
+            Self::RunFailed(failure) => failure.policy_error(),
             _ => None,
         }
     }
-
-    pub(crate) fn retryable(&self) -> bool {
-        !matches!(self, Self::PaidThenWait { .. })
-            && self
-                .failure_policy_text()
-                .is_some_and(|error| retryable(&error))
-    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct RunFailure {
     state: String,
-    message: String,
+    error: Option<Box<RunError>>,
     reason: Option<String>,
 }
 
 impl RunFailure {
+    fn policy_error(&self) -> Option<&RunError> {
+        if self.state != states::ERROR {
+            return None;
+        }
+        self.error.as_deref()
+    }
+
+    fn message(&self) -> &str {
+        self.error.as_deref().map_or("", |error| &error.message)
+    }
+
     fn detail(&self) -> std::borrow::Cow<'_, str> {
-        match (self.message.is_empty(), self.reason.as_deref()) {
+        let message = self.message();
+        match (message.is_empty(), self.reason.as_deref()) {
             (true, reason) => reason.unwrap_or("no reason given").into(),
-            (false, Some(reason)) => format!("{} (reason: {reason})", self.message).into(),
-            (false, None) => self.message.as_str().into(),
+            (false, Some(reason)) => format!("{message} (reason: {reason})").into(),
+            (false, None) => message.into(),
         }
     }
 }
@@ -607,7 +627,9 @@ impl From<SummaryError> for Failure {
         match error {
             SummaryError::AccountWait(wait) => Self::AccountWait(wait),
             SummaryError::NeverRan(wait) => Self::NeverRan(wait),
-            SummaryError::Failed(error) => Self::Failed(error),
+            SummaryError::Failed(error) | SummaryError::RetryableSend { error, .. } => {
+                Self::Failed(error)
+            }
             SummaryError::RunFailed(error) => Self::Failed(error.to_string()),
             SummaryError::Uncertain(error) => Self::Uncertain(error),
             SummaryError::PaidThenWait { error, wait } => Self::PaidThenWait { error, wait },
@@ -1027,6 +1049,23 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
             };
             usage.push((id, spent));
         }
+        if let Err(CallError::Summary(error)) = &result {
+            if let Some(delay) = error.retry_delay(retry) {
+                let remaining = how
+                    .deadline
+                    .saturating_duration_since(tokio::time::Instant::now());
+                let error = format!("{error} (child {})", child.session.session);
+                if paid {
+                    paid_failure = Some(error.clone());
+                }
+                if delay >= remaining {
+                    return Err(Failure::Failed(error));
+                }
+                tokio::time::sleep(delay).await;
+                retry += 1;
+                continue;
+            }
+        }
         match result {
             Ok(text) => return Ok((text, child)),
             Err(CallError::RetryAt { next_ms, error }) => {
@@ -1051,21 +1090,6 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
                 tokio::time::sleep(backoff(retry).max(floor).min(remaining)).await;
                 retry += 1;
             }
-            Err(CallError::Summary(error)) if retry < MAX_RETRIES && error.retryable() => {
-                let remaining = how
-                    .deadline
-                    .saturating_duration_since(tokio::time::Instant::now());
-                let delay = backoff(retry);
-                let error = format!("{error} (child {})", child.session.session);
-                if paid {
-                    paid_failure = Some(error.clone());
-                }
-                if delay >= remaining {
-                    return Err(Failure::Failed(error));
-                }
-                tokio::time::sleep(delay).await;
-                retry += 1;
-            }
             Err(CallError::Summary(SummaryError::NeverRan(wait)))
                 if retry < MAX_RETRIES && wait.code == "handover_failed" =>
             {
@@ -1082,7 +1106,9 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
             // The child names the run to the runner's owner, who can match it
             // against the runner's own records.
             Err(CallError::Summary(
-                error @ (SummaryError::Failed(_) | SummaryError::RunFailed(_)),
+                error @ (SummaryError::Failed(_)
+                | SummaryError::RetryableSend { .. }
+                | SummaryError::RunFailed(_)),
             )) => {
                 return Err(Failure::Failed(format!(
                     "{error} (child {})",
@@ -1282,6 +1308,7 @@ pub(crate) async fn send_and_wait<C: RunnerClient>(
         .and_then(Ended::completed)
         .map_err(|error| match error {
             SummaryError::RunFailed(error) => SummaryError::Failed(error.to_string()),
+            SummaryError::RetryableSend { error, .. } => SummaryError::Failed(error),
             error => error,
         })
 }
@@ -1625,22 +1652,21 @@ async fn send_and_wait_inner<C: RunnerClient>(
             }
             return Err(SummaryError::AccountWait(wait).into());
         }
-        let failure = RunFailure {
-            state: result.state.clone(),
-            message: result
+        let retry_at = caller_next_ms(&result).filter(|_| {
+            result
                 .error
                 .as_ref()
-                .map_or_else(String::new, |error| error.message.clone()),
-            reason: result
-                .reason
-                .as_ref()
-                .filter(|reason| !reason.is_empty())
-                .cloned(),
+                .is_some_and(|error| error.provider_code == "transient")
+        });
+        let failure = RunFailure {
+            state: result.state,
+            error: result.error.map(Box::new),
+            reason: result.reason.filter(|reason| !reason.is_empty()),
         };
         if let Some(reason) = failure
             .reason
             .as_deref()
-            .or_else(|| failure.message.is_empty().then_some("no reason given"))
+            .or_else(|| failure.message().is_empty().then_some("no reason given"))
         {
             tracing::info!(
                 session = %child.session.session,
@@ -1650,31 +1676,24 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 "ck-mc: a child run ended without completing"
             );
         }
-        if let Some(next_ms) = caller_next_ms(&result).filter(|_| {
-            result
-                .error
-                .as_ref()
-                .is_some_and(|error| error.provider_code == "transient")
-        }) {
-            let error = if failure.message.is_empty() {
+        if let Some(next_ms) = retry_at {
+            let error = if failure.message().is_empty() {
                 failure.to_string()
             } else {
                 failure.detail().into_owned()
             };
             return Err(CallError::RetryAt { next_ms, error });
         }
-        if result.state == states::ERROR
-            && result
-                .error
-                .as_ref()
-                .is_some_and(|error| error.class == "host_refused")
+        if failure
+            .policy_error()
+            .is_some_and(|error| error.class == "host_refused")
         {
             if let Some(observed) = reported {
                 observed.never_delivered = true;
             }
             return Err(CallError::HostRefused(SummaryError::RunFailed(failure)));
         }
-        if result.state == states::MAX_STEPS {
+        if failure.state == states::MAX_STEPS {
             return Ok(Ended {
                 run_id,
                 reply: Reply {
@@ -1904,15 +1923,12 @@ pub(crate) fn add_usage(total: Option<StepUsage>, more: &StepUsage) -> StepUsage
     usage
 }
 
-/// Marks a send the runner refused by name with the code `transient`, the
-/// contract's "nothing happened, send again". The provider-text rule in
-/// [`is_transient`] never sees that code, so without the mark a runner busy
-/// with the parent session failed the whole summary run.
+/// Preserve the diagnostic text for the named `transient` refusal.
 const RUNNER_TRANSIENT: &str = "the runner refused it as transient: ";
 
 /// A failed `session.send`: an account wait when the runner refused it as
 /// one, a short wait when the runner was restarting and the send never left,
-/// otherwise the run's error text.
+/// or a refusal that the runner may accept after a short delay.
 fn send_refused(error: &crate::client::ClientError, send: SendKind) -> SummaryError {
     // The daemon refused the route because the runner module is reloading or
     // not up yet, and proved nothing was sent. That says nothing about the
@@ -1932,10 +1948,19 @@ fn send_refused(error: &crate::client::ClientError, send: SendKind) -> SummaryEr
             super::account_wait::now_ms(),
         )
     });
-    match wait {
-        Some(wait) => SummaryError::AccountWait(wait),
-        None => SummaryError::Failed(send_error(error)),
+    if let Some(wait) = wait {
+        return SummaryError::AccountWait(wait);
     }
+    let detail = error.detail.as_ref().unwrap_or(&Value::Null);
+    let transient = error.code.as_deref() == Some("transient")
+        || detail.get("class").and_then(Value::as_str) == Some("transient");
+    let text = send_error(error);
+    if transient {
+        if let Some(floor) = retry_floor(refusal_retry_after_secs(detail)) {
+            return SummaryError::RetryableSend { error: text, floor };
+        }
+    }
+    SummaryError::Failed(text)
 }
 
 /// A failed `session.send` as the run's error text.
@@ -1947,28 +1972,13 @@ fn send_error(error: &crate::client::ClientError) -> String {
     }
 }
 
-/// Whether a failed summarizer call is retried: the runner said so, or the
-/// provider's error text reads as transient.
-pub(crate) fn retryable(error: &str) -> bool {
-    error.contains(RUNNER_TRANSIENT) || is_transient(error)
-}
-
-/// Whether a failed call is worth retrying on the same model, as the plugin
-/// decides (`historian-transient-error.ts`): provider errors arrive as free
-/// text, so each keyword must stand alone ("auth" must not match "author",
-/// 500 must not match "250000"), and request or authorization errors never
-/// retry.
-pub fn is_transient(error: &str) -> bool {
-    static NON_TRANSIENT: OnceLock<Regex> = OnceLock::new();
-    static TRANSIENT: OnceLock<Regex> = OnceLock::new();
-    let lower = error.to_lowercase();
-    let non_transient = NON_TRANSIENT.get_or_init(|| {
-        Regex::new(r"(?:^|[^a-z])(?:invalid[ _]request|bad[ _]request|unauthori[sz]ed|forbidden|authentication|authenticate|authorization|o?auth)(?:[^a-z]|$)|(?:^| )400(?:[^0-9]|$)").unwrap()
-    });
-    let transient = TRANSIENT.get_or_init(|| {
-        Regex::new(r"(?:^|[^0-9])(?:429|500|502|503)(?:[^0-9]|$)|rate[ _]limit|timeout|econnreset|etimedout|overloaded").unwrap()
-    });
-    !non_transient.is_match(&lower) && transient.is_match(&lower)
+/// A long provider cooldown is a reason to move on to another model, not
+/// to make the current route wait. Missing or invalid hints leave no floor.
+fn retry_floor(hint: Option<f64>) -> Option<Duration> {
+    let seconds = hint
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .unwrap_or_default();
+    (seconds <= 30.0).then(|| Duration::from_secs_f64(seconds))
 }
 
 /// The wait before retry `retry` (0 or 1): 2 to 3 s, then 6 to 8 s, with
@@ -2203,7 +2213,7 @@ async fn cancel_waiting<C: RunnerClient>(client: &C, child: &Child, run_id: &str
 
 #[cfg(test)]
 mod tests {
-    use super::{is_transient, truncate_to, TRUNCATION_MARKER};
+    use super::{truncate_to, TRUNCATION_MARKER};
 
     /// A chunk over its budget is cut to fit it, ending in the plugin's
     /// marker; one within it is untouched.
@@ -2218,17 +2228,21 @@ mod tests {
         assert_eq!(truncate_to("short", 500, counter), "short");
     }
 
-    // The cases the plugin's classifier is written for.
     /// A send the runner refused with the code `transient` is retried, while
     /// any other refusal ends the run as before.
     #[test]
     fn a_send_the_runner_refuses_as_transient_is_retried() {
+        use super::{send_refused, SendKind};
         let mut transient = crate::client::ClientError::new("session changed during external I/O");
         transient.code = Some("transient".into());
-        assert!(super::retryable(&super::send_error(&transient)));
+        assert!(send_refused(&transient, SendKind::TurnOne)
+            .retry_delay(0)
+            .is_some());
         let mut refused = crate::client::ClientError::new("only the session's owner may do this");
         refused.code = Some("scope_owner_mismatch".into());
-        assert!(!super::retryable(&super::send_error(&refused)));
+        assert!(send_refused(&refused, SendKind::TurnOne)
+            .retry_delay(0)
+            .is_none());
     }
 
     /// A send the daemon refused because the runner was reloading, with
@@ -2260,27 +2274,5 @@ mod tests {
             send_refused(&other, SendKind::Dream),
             SummaryError::Failed(_)
         ));
-    }
-
-    #[test]
-    fn transient_errors_retry_and_request_errors_never_do() {
-        for error in [
-            "429 Too Many Requests",
-            "HTTP 503: overloaded",
-            "rate_limit_error",
-            "request timeout",
-            "ECONNRESET",
-        ] {
-            assert!(is_transient(error), "{error}");
-        }
-        for error in [
-            "400 Bad Request",
-            "invalid_request: prompt is too long: 250000 tokens",
-            "401 Unauthorized",
-            "OAuth token expired, rate limit",
-            "the model could not parse the author list",
-        ] {
-            assert!(!is_transient(error), "{error}");
-        }
     }
 }

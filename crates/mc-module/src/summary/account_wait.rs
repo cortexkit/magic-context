@@ -172,12 +172,7 @@ impl AccountWait {
             return None;
         }
         let detail = detail.unwrap_or(&Value::Null);
-        // `retry_after_secs` is the float twin of the whole seconds in
-        // `retry_after_s`; the contract sends both or neither.
-        let seconds = detail
-            .get("retry_after_secs")
-            .and_then(Value::as_f64)
-            .or_else(|| detail.get("retry_after_s").and_then(Value::as_f64));
+        let seconds = refusal_retry_after_secs(detail);
         let reset = detail.get("resets_at_ms").and_then(Value::as_u64);
         Some(Self {
             code: code.to_owned(),
@@ -426,6 +421,15 @@ pub fn caller_next_ms(run: &RunResult) -> Option<u64> {
         .as_ref()
         .filter(|wait| wait.party == AwaitParty::Caller)
         .and_then(|wait| wait.next_ms)
+}
+
+/// Read a refusal's relative hint, preferring fractional seconds to the
+/// whole-second member when both are present.
+pub(super) fn refusal_retry_after_secs(detail: &Value) -> Option<f64> {
+    detail
+        .get("retry_after_secs")
+        .and_then(Value::as_f64)
+        .or_else(|| detail.get("retry_after_s").and_then(Value::as_f64))
 }
 
 /// When summaries may be sent again after a refusal received at `now_ms`.

@@ -647,6 +647,29 @@ async fn attempt_on(
 }
 
 #[tokio::test(start_paused = true)]
+async fn summary_model_retry_honors_the_structured_run_floor() {
+    let failed = RunResult::new("r1", states::ERROR).with_error(
+        RunError::new("transient", "Please try again.", "provider_error")
+            .with_retry_after_secs(12.0),
+    );
+    let client = Runner::ended(failed);
+    let mut completed = RunResult::new("r1", states::COMPLETED);
+    completed.final_message = Some(cortexkit_role_llm_runner::run::FinalMessage {
+        ordinal: 1,
+        mid: "answer".into(),
+        text: "summary".into(),
+    });
+    client.results.lock().unwrap().push_back(completed);
+    let started = tokio::time::Instant::now();
+    let (text, _) = attempt_on(&client, started + Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(text, "summary");
+    assert_eq!(started.elapsed(), Duration::from_secs(12));
+    assert_eq!(*client.sends.lock().unwrap(), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn run_awaits_caller_transient_retry_honors_next_and_existing_backoff() {
     for floor_ms in [0, 10_000] {
         let client = Runner::ended(transient(Some((now_ms() + floor_ms) as u64)));

@@ -299,6 +299,7 @@ impl Record {
                         if matches!(
                             error,
                             SummaryError::Failed(_)
+                                | SummaryError::RetryableSend { .. }
                                 | SummaryError::RunFailed(_)
                                 | SummaryError::PaidThenWait { .. }
                         ) {
@@ -412,7 +413,7 @@ pub(crate) fn summary_error_class(error: &SummaryError) -> &'static str {
         SummaryError::AccountWait(_) => "account_wait",
         SummaryError::NeverRan(_) => "never_ran",
         SummaryError::Uncertain(_) => "unconfirmed",
-        SummaryError::RunFailed(_) => "provider_error",
+        SummaryError::RunFailed(_) | SummaryError::RetryableSend { .. } => "provider_error",
         SummaryError::Failed(message) | SummaryError::PaidThenWait { error: message, .. } => {
             if message.starts_with("prompt_over_window:") {
                 "prompt_over_window"

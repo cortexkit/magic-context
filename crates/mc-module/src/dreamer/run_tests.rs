@@ -18,8 +18,11 @@ use crate::child_scopes::{ChildScopes, WorkerScope};
 use crate::client::ClientError;
 use crate::routing::DREAM_DEMANDS;
 use crate::runner_capabilities::SessionRetention;
-use crate::summary::run::send_and_wait;
+use crate::summary::run::{send_and_wait, MAX_RETRIES};
 use cortexkit_role_llm_runner::tool_calls::{ToolCallsPage, ToolCallsRequest};
+
+#[path = "run_error_policy_tests.rs"]
+mod run_error_policy_tests;
 
 /// How the runner ends one run.
 #[derive(Clone)]
@@ -54,6 +57,16 @@ impl Ends {
             before: Box::new(Self::Spent("", 100)),
             after,
         }
+    }
+
+    fn transient(message: &str) -> Self {
+        Self::Result(Box::new(
+            RunResult::new("run", states::ERROR).with_error(RunError::new(
+                "transient",
+                message,
+                "provider_error",
+            )),
+        ))
     }
 }
 
@@ -891,7 +904,10 @@ async fn a_waiting_fallback_preserves_the_failed_dreamer_route() {
 
 #[tokio::test(start_paused = true)]
 async fn a_transient_error_retries_on_the_same_model_in_a_new_child() {
-    let client = Client::new(&["p/a"], &[Ends::Error("overloaded"), Ends::Reply("ok")]);
+    let client = Client::new(
+        &["p/a"],
+        &[Ends::transient("overloaded"), Ends::Reply("ok")],
+    );
     let reply = run(&client, &job(), &Task { fits: true }).await.unwrap();
     assert_eq!(reply.child, "mc-dream:17:0.1");
     assert_eq!(client.children(), ["mc-dream:17:0.0", "mc-dream:17:0.1"]);
@@ -1090,7 +1106,10 @@ fn kept(days: u32) -> serde_json::Value {
 
 #[tokio::test(start_paused = true)]
 async fn a_declaring_runner_is_asked_to_keep_every_dreamer_child_seven_days() {
-    let mut client = Client::new(&["p/a"], &[Ends::Error("overloaded"), Ends::Reply("ok")]);
+    let mut client = Client::new(
+        &["p/a"],
+        &[Ends::transient("overloaded"), Ends::Reply("ok")],
+    );
     client.retention = Some(SessionRetention { max_days: Some(30) });
     run(&client, &job(), &Task { fits: true }).await.unwrap();
     let sends = client.sends.lock().unwrap();

@@ -41,8 +41,8 @@ use crate::routing::{self, DreamDemand, Router, DREAM_OUTPUT_TOKENS};
 use crate::summary::account_wait::{AccountWait, Reselect, SendKind};
 use crate::summary::fit::Window;
 use crate::summary::run::{
-    backoff, now_ms, send_and_wait_recorded, send_and_wait_stepped, Ended, Model, PlanRun, Reply,
-    SummaryError, MAX_RETRIES,
+    now_ms, send_and_wait_recorded, send_and_wait_stepped, Ended, Model, PlanRun, Reply,
+    SummaryError,
 };
 
 mod tool_evidence;
@@ -583,9 +583,7 @@ async fn run_inner<C: RunnerClient + Router>(
                 Err(error) => {
                     report(Outcome::Failed, &reports).await;
                     return Err(TaskError::Failed {
-                        request_specific: error
-                            .failure_policy_text()
-                            .is_some_and(|text| request_refusal(&text)),
+                        request_specific: request_refusal(&error),
                         error: error.to_string(),
                         usage: used,
                         unusable_reply,
@@ -675,6 +673,19 @@ async fn run_inner<C: RunnerClient + Router>(
                 (Ok(ended), _) => ended.completed_with_id(),
                 (Err(error), _) => Err(error),
             };
+            if let Err(error) = &sent {
+                if let Some(delay) = error.retry_delay(retry) {
+                    let used = batch_usage(usage);
+                    if budget_spent(job.remaining_tokens, used) {
+                        report(Outcome::Failed, &reports).await;
+                        return Err(TaskError::BudgetStopped(used));
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::sleep(delay.min(remaining)).await;
+                    retry += 1;
+                    continue;
+                }
+            }
             match sent {
                 Ok((reply, _)) if reply.length_capped => {
                     unusable_reply = true;
@@ -715,16 +726,6 @@ async fn run_inner<C: RunnerClient + Router>(
                 Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)) => {
                     break Err(AttemptError::Wait(wait));
                 }
-                Err(error) if retry < MAX_RETRIES && error.retryable() => {
-                    let used = batch_usage(usage);
-                    if budget_spent(job.remaining_tokens, used) {
-                        report(Outcome::Failed, &reports).await;
-                        return Err(TaskError::BudgetStopped(used));
-                    }
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    tokio::time::sleep(backoff(retry).min(remaining)).await;
-                    retry += 1;
-                }
                 Err(SummaryError::Uncertain(error)) => {
                     report(Outcome::Failed, &reports).await;
                     return Err(TaskError::Failed {
@@ -736,16 +737,14 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
                 Err(
                     error @ (SummaryError::Failed(_)
+                    | SummaryError::RetryableSend { .. }
                     | SummaryError::PaidThenWait { .. }
                     | SummaryError::RunFailed(_)),
                 ) => {
                     let suffix = format!(" (child {})", child.session.session);
-                    let request_specific = error
-                        .failure_policy_text()
-                        .is_some_and(|text| request_refusal(&format!("{text}{suffix}")));
                     break Err(AttemptError::Failed {
                         error: format!("{error}{suffix}"),
-                        request_specific,
+                        request_specific: request_refusal(&error),
                     });
                 }
             }
@@ -810,24 +809,27 @@ fn retain_usage(
     }
 }
 
+/// A code belongs here when this one request can never succeed as sent and
+/// the code says nothing about the account, model availability or runner.
+const REQUEST_REFUSALS: &[&str] = &[
+    "request_invalid",
+    "invalid_request_error",
+    "invalid_request",
+    "context_length_exceeded",
+    "context_overflow",
+    "content_policy_violation",
+    "request_too_large",
+    "safety_refusal",
+];
+
 /// Only explicit request-level provider errors may move a memory back in
 /// the queue. An unknown error, including a missing provider, must stop the
 /// run instead of making the next batch pay for the same failure.
-fn request_refusal(error: &str) -> bool {
-    error
-        .strip_prefix("the run ended error: ")
-        .and_then(|message| message.split_once(':'))
-        .is_some_and(|(code, _)| {
-            matches!(
-                code.trim(),
-                "invalid_request_error"
-                    | "invalid_request"
-                    | "context_length_exceeded"
-                    | "content_policy_violation"
-                    | "request_too_large"
-                    | "safety_refusal"
-            )
-        })
+fn request_refusal(error: &SummaryError) -> bool {
+    error.run_policy_error().is_some_and(|error| {
+        error.class == "context_overflow"
+            || REQUEST_REFUSALS.contains(&error.provider_code.as_str())
+    })
 }
 
 fn waiting(

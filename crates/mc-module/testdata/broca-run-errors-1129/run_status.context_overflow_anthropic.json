@@ -1,0 +1,1 @@
+{"state":"error","auth_selection":"oauth:anthropic","undelivered_steers":[],"retries_used":0,"error":{"class":"context_overflow","message":"400: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 1002096 tokens > 1000000 maximum\"}}","status":400,"provider_code":"context_length_exceeded"}}

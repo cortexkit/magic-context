@@ -547,7 +547,7 @@ async fn a_same_route_retry_wait_does_not_erase_a_paid_attempt() {
     let mut usage = cortexkit_role_llm_runner::run::RunUsage::new();
     usage.input_tokens = Some(10_000);
     let mut failed = RunResult::new("run", states::ERROR).with_error(RunError::new(
-        "provider",
+        "transient",
         "503 overloaded",
         "provider_error",
     ));
