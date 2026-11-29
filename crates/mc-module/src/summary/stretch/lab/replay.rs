@@ -160,8 +160,9 @@ fn import(
         };
         let form_lengths = std::array::from_fn::<_, 4, _>(|i| forms[i].as_ref().map(|body| body.chars().count()));
         let form_tokens = std::array::from_fn(|i| forms[i].as_ref().map(|body| mc_tokenizer::estimate_tokens(body) as u64));
-        // The file has no model provenance. The replay model is a render
-        // counter, not the model that wrote the imported reply.
+        // The file does not say which model wrote its texts. `--model` only
+        // picks the tokenizer the render counts with, so it is not recorded
+        // as the author of an imported text.
         let outcome = WriteOutcome::Written(Text { forms, form_tokens, model: "lab-import".into() });
         if !store::commit(db, &args.harness, &args.session, stretch, &outcome, now)
             .map_err(|error| format!("storing stretch {}: {error}", entry.stretch_index))? {

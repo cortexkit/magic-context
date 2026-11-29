@@ -6,7 +6,9 @@ use crate::context_db::{ContextDb, StoredCompartment};
 use crate::store::Store;
 use crate::summary::dates::{search_time_near, search_times, summary_times, utc_day, StoredTimes};
 
-/// Same storage fallbacks as a session fold, with no in-memory transcript.
+/// The day a message was written, read the way a live session reads it when
+/// it prints history: the times saved with the summaries first, then a search
+/// of the stored messages. The lab has no transcript in memory to ask.
 pub(super) fn date(
     rows: &mut [StoredCompartment],
     db: &ContextDb,

@@ -236,8 +236,9 @@ pub(super) struct Scratch(Directory);
 impl Scratch {
     fn new(protected: &[PathBuf]) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        // The system may use a link for its temp root (for example /var on
-        // macOS). It is not an operand; use its physical path and check it too.
+        // The system's temp root may itself be a link (for example /var on
+        // macOS). The caller did not name it, so a link there is not refused:
+        // use its physical path, and check that path like the others.
         let temp = std::env::temp_dir();
         let temp = temp.canonicalize().map_err(|error| at(&temp, error))?;
         let base = Directory::open(&temp, protected)?;

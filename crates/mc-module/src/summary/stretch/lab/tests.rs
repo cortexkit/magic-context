@@ -380,7 +380,7 @@ fn replays_wal_dates_and_uses_saved_dates_only_for_the_requested_runner() {
     let before = fs::read(&path).unwrap();
     db.with_connection(|conn| {
         // Only the WAL knows this inner message's time. Boundary dates need
-        // the product's nearest-time lookup, not just its exact lookup.
+        // the nearest-time lookup, not just the exact one.
         conn.execute(
             "INSERT INTO message_fts_rowid_map VALUES (?1,11,1,1704067200000)",
             [SESSION],
