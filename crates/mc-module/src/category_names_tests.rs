@@ -1,7 +1,8 @@
 //! No category name of the coding profile is written into the module's
-//! code. A session's categories come from its memory profile
-//! ([`crate::memory_categories`]); a tag spelled in the code would hold for
-//! the coding profile only, and every other profile would quietly miss it.
+//! code: neither its tags nor the ids it files them under. A session's
+//! categories come from its memory profile ([`crate::memory_categories`]);
+//! a name spelled in the code would hold for the coding profile only, and
+//! every other profile would quietly miss it.
 //!
 //! The scan reads the module's production source as the embedded-text
 //! check does ([`crate::embedded_text_tests`]): test modules and test files
@@ -9,7 +10,8 @@
 //! (declared under `#[cfg(test)]`), the profiles and other assets, which
 //! are not Rust. The store upgrade (`context_migrations.rs`) keeps its
 //! frozen copy of the coding profile's old tag map and of the 0.49 settings'
-//! defaults, so it may name them.
+//! defaults, so it may name them. Any other file that keeps a name on
+//! purpose is listed, with the reason, in [`EXCEPTIONS`].
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -34,8 +36,30 @@ const NAMES: [&str; 12] = [
     "KNOWN_ISSUES",
 ];
 
+/// The ids the coding profile files its five tags under: naming one ties
+/// the code to the coding profile just as naming its tag does.
+const IDS: [&str; 5] = [
+    "swe:project-rules",
+    "swe:architecture",
+    "swe:constraints",
+    "swe:config-values",
+    "swe:naming",
+];
+
 /// The file that may name them: the store upgrade's frozen map.
 const STORE_UPGRADE: &str = "src/context_migrations.rs";
+
+/// Names one production file keeps on purpose, each with the reason.
+const EXCEPTIONS: &[(&str, &str, &str)] = &[(
+    "src/dreamer/tasks/directive.rs",
+    "swe:project-rules",
+    // The verify and map tasks treat a project rule that tells how to act
+    // (a directive) differently from a fact the code decides. Which
+    // categories of another pack hold such directives is for the pack
+    // format to say, and it says nothing yet; until it does, only the
+    // coding pack's project rules are recognised as directives.
+    "which categories hold directives is not yet a pack setting",
+)];
 
 /// Each string literal of `source` (plain, raw and byte strings), with the
 /// line it starts on. Comments and character literals are skipped.
@@ -99,13 +123,14 @@ fn string_literals(source: &str) -> Vec<(usize, &str)> {
     literals
 }
 
-/// The category names `text` spells as a tag: standing on their own, not
-/// part of a longer name, and not a document's file name such as
-/// `ARCHITECTURE.md`.
+/// The category names `text` spells as a tag or a coding category id:
+/// standing on their own, not part of a longer name, and not a document's
+/// file name such as `ARCHITECTURE.md`.
 fn names_in(text: &str) -> Vec<&'static str> {
     let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
     NAMES
         .iter()
+        .chain(IDS.iter())
         .copied()
         .filter(|name| {
             text.match_indices(name).any(|(at, _)| {
@@ -227,7 +252,12 @@ fn no_category_name_is_written_in_the_modules_code() {
         let source = production_source(&fs::read_to_string(&file).unwrap());
         for (line, literal) in string_literals(&source) {
             for name in names_in(literal) {
-                found.push(format!("{}:{line}: {name}", relative.display()));
+                let excepted = EXCEPTIONS
+                    .iter()
+                    .any(|(path, kept, _)| relative == Path::new(path) && *kept == name);
+                if !excepted {
+                    found.push(format!("{}:{line}: {name}", relative.display()));
+                }
             }
         }
     }
@@ -236,6 +266,30 @@ fn no_category_name_is_written_in_the_modules_code() {
         "category names written in the module's code; take them from the session's categories (memory_categories):\n{}",
         found.join("\n")
     );
+}
+
+/// The ids the scan looks for are the bundled coding pack's, and each
+/// exception still names what it is kept for, so neither goes stale.
+#[test]
+fn the_ids_are_the_coding_packs_and_each_exception_is_still_needed() {
+    let mut bundled: Vec<&str> = crate::memory_categories::Categories::bundled()
+        .facts()
+        .map(|category| category.id.as_str())
+        .collect();
+    bundled.sort_unstable();
+    let mut ids = IDS.to_vec();
+    ids.sort_unstable();
+    assert_eq!(bundled, ids);
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (path, name, _) in EXCEPTIONS {
+        let source = production_source(&fs::read_to_string(root.join(path)).unwrap());
+        assert!(
+            string_literals(&source)
+                .iter()
+                .any(|(_, literal)| names_in(literal).contains(name)),
+            "{path} no longer names {name}; drop its exception"
+        );
+    }
 }
 
 #[test]
