@@ -164,7 +164,7 @@ struct Ckbus {
 
 fn refusal(error: cortexkit_bus_client::Error) -> Refusal {
     match error {
-        cortexkit_bus_client::Error::HubUnavailable => Refusal::Unavailable,
+        cortexkit_bus_client::Error::HubUnavailable(_) => Refusal::Unavailable,
         cortexkit_bus_client::Error::HubNotGranted => Refusal::NotGranted,
         other => Refusal::Failed(other.to_string()),
     }
