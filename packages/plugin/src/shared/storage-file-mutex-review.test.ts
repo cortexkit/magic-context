@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { existsSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import * as logger from "./logger";
 import { __resetRpcIdentityTestHooks, __setRpcIdentityTestHooks } from "./rpc-utils";
 import { withStorageFileMutex } from "./storage-file-mutex";
 import * as permissions from "./storage-permissions";
@@ -301,3 +302,112 @@ test.skipIf(process.platform === "win32")(
     },
     15000,
 );
+
+/** Create the ticket file the way a real open would, then fail before any byte is written. */
+function failTicketWriteAfterCreate() {
+    return spyOn(permissions, "writeStorageFileSync").mockImplementationOnce((path) => {
+        fs.closeSync(fs.openSync(path as string, "wx", 0o600));
+        throw Object.assign(new Error("injected ticket write failure"), { code: "ENOSPC" });
+    });
+}
+
+async function acquireInChild(directory: string, root: string) {
+    const script = `
+import { withStorageFileMutex } from ${JSON.stringify(mutex)};
+withStorageFileMutex(${JSON.stringify(directory)}, () => console.log('ACQUIRED'), 200);`;
+    const child = Bun.spawn([process.execPath, "--eval", script], {
+        env: {
+            ...process.env,
+            XDG_DATA_HOME: root,
+            XDG_CONFIG_HOME: root,
+            MAGIC_CONTEXT_STORAGE_DIR: root,
+            MAGIC_CONTEXT_TEST_DATA_DIR: root,
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+    });
+    const [exit, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+    ]);
+    return { exit, stdout, stderr };
+}
+
+test("a ticket whose write fails after creation is removed, so later acquisitions proceed", async () => {
+    const { dir: root, cleanup } = createTestTempDir("mc-mutex-failed-write-");
+    const directory = join(root, "locks");
+    const writer = failTicketWriteAfterCreate();
+    try {
+        // The caller sees the write failure itself, not a cleanup or lock error.
+        expect(() => withStorageFileMutex(directory, () => "unreached")).toThrow(
+            "injected ticket write failure",
+        );
+        expect(existsSync(directory) ? readdirSync(directory) : []).toEqual([]);
+        // This process stays alive, so a ticket left behind would make both of these
+        // refuse when their short budgets run out.
+        expect(withStorageFileMutex(directory, () => "same process", 200)).toBe("same process");
+        const second = await acquireInChild(directory, root);
+        expect(second.stdout, second.stderr).toContain("ACQUIRED");
+        expect(second.exit).toBe(0);
+    } finally {
+        writer.mockRestore();
+        cleanup();
+    }
+}, 15000);
+
+test("a failed ticket write leaves another contender's ticket in place", () => {
+    const { dir: root, cleanup } = createTestTempDir("mc-mutex-failed-write-peer-");
+    const directory = join(root, "locks");
+    // A live contender (this process) that is still choosing its number.
+    const peer = join(directory, `${process.pid}-00000000-0000-0000-0000-000000000000.lock`);
+    fs.mkdirSync(directory, { mode: 0o700 });
+    writeFileSync(peer, "choosing", { mode: 0o600 });
+    const writer = failTicketWriteAfterCreate();
+    try {
+        expect(() => withStorageFileMutex(directory, () => "unreached")).toThrow(
+            "injected ticket write failure",
+        );
+        expect(readdirSync(directory)).toEqual([peer.slice(directory.length + 1)]);
+        expect(readFileSync(peer, "utf8")).toBe("choosing");
+    } finally {
+        writer.mockRestore();
+        cleanup();
+    }
+});
+
+test("when the unwritten ticket cannot be removed, the write error wins and the path is logged", () => {
+    const { dir: root, cleanup } = createTestTempDir("mc-mutex-failed-write-cleanup-");
+    const directory = join(root, "locks");
+    const writer = failTicketWriteAfterCreate();
+    const rm = fs.rmSync;
+    let refusedPath: string | undefined;
+    const remover = spyOn(fs, "rmSync").mockImplementation((...args) => {
+        if (refusedPath === undefined && String(args[0]).endsWith(".lock")) {
+            refusedPath = String(args[0]);
+            throw Object.assign(new Error("injected removal failure"), { code: "EACCES" });
+        }
+        return rm(...args);
+    });
+    const logged = spyOn(logger, "log");
+    try {
+        expect(() => withStorageFileMutex(directory, () => "unreached")).toThrow(
+            "injected ticket write failure",
+        );
+        expect(refusedPath).toBeString();
+        const lines = logged.mock.calls.map((call) => String(call[0]));
+        expect(lines.filter((line) => line.includes(refusedPath!))).toHaveLength(1);
+        remover.mockRestore();
+        // The empty ticket still has a live owner, so a later acquisition waits for
+        // it and refuses within its budget.
+        expect(() => withStorageFileMutex(directory, () => "blocked", 100)).toThrow(
+            "Storage safety publication lock is unavailable",
+        );
+    } finally {
+        logged.mockRestore();
+        remover.mockRestore();
+        writer.mockRestore();
+        cleanup();
+    }
+});
