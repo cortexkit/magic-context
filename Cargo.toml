@@ -68,12 +68,11 @@ cortexkit-role-step-transform-provider = "=0.5.1"
 mc-tokenizer = { path = "crates/mc-tokenizer" }
 mc-mock-runner = { path = "crates/mc-mock-runner" }
 
-# Third-party. rusqlite pinned to the same version+features cortexkit-store uses so
-# the Connection/Transaction types unify across the with_conn boundary.
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+# Keep the bundled native SQLite and statement cache without the default WASM backend.
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 sha2 = { version = "0.10", features = ["compress"] }
 
 # Keep test safety checks while reducing CPU-heavy differential runtime.
