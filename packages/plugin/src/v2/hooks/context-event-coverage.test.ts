@@ -6,7 +6,15 @@ test("context dispatch rejects unrequested types in the loop and in a new helper
     const context = join(import.meta.dir, "context.ts");
     const helper = join(import.meta.dir, "extra-context-handler.ts");
     const adjacent = (name: string) => join(import.meta.dir, name);
-    const host = ts.createCompilerHost({});
+    const options = {
+        noResolve: true,
+        lib: ["lib.es2022.d.ts"],
+        types: [],
+        strict: true,
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+    };
+    const host = ts.createCompilerHost(options);
     const source = host.readFile(context);
     if (!source) throw new Error("context source is unavailable");
     const dispatch = "hiddenModelActivity.observe(event);";
@@ -20,6 +28,7 @@ ${source.replace(
     dispatch,
     () => `${dispatch}
                         if (event.type === EXTRA_RELOAD) queriedModels.clear();
+                        if (event.type === "session.status") queriedModels.clear();
                         extraHandler(event);`,
 )}`,
         ],
@@ -33,7 +42,6 @@ export function extraHandler(event: Input<typeof observeSyntheticAdmissionEvent>
 }`,
         ],
     ]);
-    const options = { noResolve: true, noLib: true, types: [], strict: true };
     const readFile = host.readFile;
     const fileExists = host.fileExists;
     host.readFile = (path) => files.get(path) ?? readFile(path);
@@ -69,8 +77,15 @@ export function extraHandler(event: Input<typeof observeSyntheticAdmissionEvent>
     };
     expect({
         constant: comparisons(context, "event.type === EXTRA_RELOAD"),
+        literal: comparisons(context, 'event.type === "session.status"'),
         helperCall: comparisons(context, "extraHandler(event)"),
         helperRevert: comparisons(helper, 'event.type === "session.revert.extra"'),
         knownRevert: comparisons(helper, 'event.type === "session.revert.staged"'),
-    }).toEqual({ constant: [2367], helperCall: [], helperRevert: [2367], knownRevert: [] });
+    }).toEqual({
+        constant: [2367],
+        literal: [2367],
+        helperCall: [],
+        helperRevert: [2367],
+        knownRevert: [],
+    });
 });

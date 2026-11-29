@@ -1,18 +1,10 @@
 import { isRecord } from "../shared/record-type-guard";
-
-const DELTA_TYPES: readonly string[] = [
-    "session.text.delta",
-    "session.reasoning.delta",
-    "session.tool.input.delta",
-];
-const END_TYPES: readonly string[] = ["session.text.ended", "session.reasoning.ended"];
-const TOOL_INPUT_STARTED = "session.tool.input.started";
-
-export const HIDDEN_ACTIVITY_SUBSCRIPTION_TYPES = [
-    ...DELTA_TYPES,
-    ...END_TYPES,
+import {
+    type ContextEvent,
+    OUTPUT_DELTA_TYPES,
+    OUTPUT_END_TYPES,
     TOOL_INPUT_STARTED,
-];
+} from "./hooks/context-event-types";
 
 /** Routes streamed output only to the hidden attempt currently watching that child. */
 export class HiddenModelActivity {
@@ -25,14 +17,18 @@ export class HiddenModelActivity {
         };
     }
 
-    observe(event: unknown): void {
+    observe(event: ContextEvent): void {
         if (!isRecord(event) || !isRecord(event.data)) return;
         const { sessionID, delta, text } = event.data;
         if (typeof sessionID !== "string") return;
-        const type = String(event.type);
         const streamed =
-            DELTA_TYPES.includes(type) && typeof delta === "string" && delta.length > 0;
-        const ended = END_TYPES.includes(type) && typeof text === "string" && text.length > 0;
+            OUTPUT_DELTA_TYPES.some((name) => name === event.type) &&
+            typeof delta === "string" &&
+            delta.length > 0;
+        const ended =
+            OUTPUT_END_TYPES.some((name) => name === event.type) &&
+            typeof text === "string" &&
+            text.length > 0;
         if (streamed || ended || event.type === TOOL_INPUT_STARTED) {
             this.watchers.get(sessionID)?.();
         }

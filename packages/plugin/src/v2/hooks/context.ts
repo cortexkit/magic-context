@@ -232,7 +232,7 @@ import {
     settleWithin,
     type V2HiddenCompletionExecutor,
 } from "../hidden-completion";
-import { HIDDEN_ACTIVITY_SUBSCRIPTION_TYPES, HiddenModelActivity } from "../hidden-model-activity";
+import { HiddenModelActivity } from "../hidden-model-activity";
 import { V2MessageTimesCache } from "../message-times";
 import {
     gaDatabasePath,
@@ -249,6 +249,7 @@ import {
     syntheticCandidates,
 } from "./channel2";
 import { registerV2Commands } from "./commands";
+import { CONTEXT_EVENT_TYPES, isContextEvent, isContextRevert } from "./context-event-types";
 import { stripCopiedTagNotation } from "./copied-tag-notation";
 import { DeletedSessionTombstones } from "./deleted-session-tombstones";
 import { resolveManualDreamTask, runManualDreamNow } from "./dream-manual";
@@ -265,11 +266,7 @@ import {
     modelLimitCacheWarm,
     warmModelLimitCacheFromCatalog,
 } from "./model-limit-cache";
-import {
-    notifyV2ProviderOverflow,
-    OVERFLOW_SUBSCRIPTION_TYPES,
-    V2OverflowRecovery,
-} from "./overflow-recovery";
+import { notifyV2ProviderOverflow, V2OverflowRecovery } from "./overflow-recovery";
 import { adaptPayload, HEAD_IDS } from "./payload";
 import { interruptBeforeProvider, V2ContextRefusal } from "./refusal";
 import { RestoredRowCache } from "./restore-rows";
@@ -303,25 +300,6 @@ import { createV2AutoEmbedSession, createV2TransformFeatureDeps } from "./transf
 import type { SessionContext, V2Context, V2Message } from "./types";
 import { persistV2UsageReading } from "./usage-persist";
 import { resolveUsageReading } from "./usage-reading";
-
-// OpenCode 2.0.22 and 2.1.0 ignore `types`, so keep the checks after receipt.
-// Keep legacy and internal names out of the list: the host warns about unknown names.
-const CONTEXT_EVENT_TYPES = [
-    "model.updated",
-    "provider.updated",
-    "session.deleted",
-    "session.execution.interrupted",
-    "session.execution.started",
-    "session.execution.succeeded",
-    "session.message.content.updated",
-    "session.revert.cleared",
-    "session.revert.committed",
-    "session.revert.staged",
-    "session.step.ended",
-    "session.step.started",
-    ...OVERFLOW_SUBSCRIPTION_TYPES,
-    ...HIDDEN_ACTIVITY_SUBSCRIPTION_TYPES,
-];
 
 class V2LkgAdmissionReplay extends Error {}
 
@@ -2153,21 +2131,13 @@ async function setupContext(
         while (!usageController.signal.aborted) {
             const subscribedAt = Date.now();
             try {
-                for await (const value of context.event.subscribe({
+                for await (const event of context.event.subscribe({
                     signal: usageController.signal,
                     types: CONTEXT_EVENT_TYPES,
                 })) {
                     if (usageController.signal.aborted) break;
-                    const event = value as {
-                        type?: string;
-                        data?: {
-                            sessionID?: string;
-                            assistantMessageID?: string;
-                            error?: unknown;
-                            revert?: { messageID?: unknown };
-                            to?: string;
-                        };
-                    };
+                    // OpenCode 2.0.22 and 2.1.0 ignore the subscription types.
+                    if (!isContextEvent(event)) continue;
                     try {
                         hiddenModelActivity.observe(event);
                         // A provider or model reload can change the limit for the same
@@ -2246,7 +2216,7 @@ async function setupContext(
                             continue;
                         }
                         if (
-                            event.type?.startsWith("session.revert.") ||
+                            isContextRevert(event.type) ||
                             event.type === "session.message.content.updated"
                         ) {
                             nativeFoldReplay?.onEvent(event);
@@ -2368,7 +2338,7 @@ async function setupContext(
                         }
                     } catch (error) {
                         log(
-                            `[magic-context] v2 event handler failed (type=${event.type ?? "unknown"}, session=${event.data?.sessionID ?? "none"})`,
+                            `[magic-context] v2 event handler failed (type=${event.type}, session=${event.data?.sessionID ?? "none"})`,
                             error,
                         );
                     }

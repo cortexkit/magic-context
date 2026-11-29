@@ -11,6 +11,7 @@ import {
     currentReclaimableToolOutputCount,
     evaluateChannel2,
 } from "../../hooks/magic-context/ctx-reduce-nudge";
+import { type ContextEvent, isContextRevert } from "./context-event-types";
 import {
     admittedSynthetic,
     clearSyntheticAdmissions,
@@ -43,14 +44,10 @@ export function clearSyntheticCandidates(context: Pick<V2Context, "storage">): v
 
 export function observeSyntheticAdmissionEvent(
     context: Pick<V2Context, "storage">,
-    event: { type?: string; data?: { sessionID?: string } },
+    event: ContextEvent,
 ): void {
     const sessionID = event.data?.sessionID;
-    if (
-        !sessionID ||
-        !(event.type === "session.deleted" || event.type?.startsWith("session.revert."))
-    )
-        return;
+    if (!sessionID || !(event.type === "session.deleted" || isContextRevert(event.type))) return;
     forgetSyntheticAdmission(context.storage, sessionID);
 }
 

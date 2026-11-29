@@ -16,12 +16,8 @@ import {
 } from "../../hooks/magic-context/provider-overflow-notice";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { pushLiveNotification } from "../../shared/rpc-notifications";
+import { type ContextEvent, OVERFLOW_SUBSCRIPTION_TYPES } from "./context-event-types";
 import { hiddenTerminalError } from "./hidden-terminal-error";
-
-export const OVERFLOW_SUBSCRIPTION_TYPES: readonly string[] = [
-    "session.step.failed",
-    "session.execution.failed",
-];
 
 type Model = { providerID: string; id: string };
 interface PrimaryRequest {
@@ -96,10 +92,7 @@ export class V2OverflowRecovery {
     }
 
     observeTerminal(
-        event: {
-            type?: string;
-            data?: { sessionID?: string; assistantMessageID?: string; error?: unknown };
-        },
+        event: ContextEvent,
         readStep: (
             sessionID: string,
             messageID?: string,
@@ -113,7 +106,7 @@ export class V2OverflowRecovery {
     ): void {
         if (
             event.type !== "session.error" &&
-            !OVERFLOW_SUBSCRIPTION_TYPES.includes(event.type ?? "")
+            !OVERFLOW_SUBSCRIPTION_TYPES.some((name) => name === event.type)
         )
             return;
         const sessionID = event.data?.sessionID;
