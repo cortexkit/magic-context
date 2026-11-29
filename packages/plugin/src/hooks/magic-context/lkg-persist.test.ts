@@ -1,5 +1,5 @@
 import { Database as BunDatabase } from "bun:sqlite";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { join } from "node:path";
 import {
     LKG_SLOT_CHUNKS_DDL,
@@ -39,28 +39,102 @@ describe("LKG durable write discipline", () => {
         const { db, raw } = fixture();
         try {
             expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            const failure = new Error("metadata preparation failed");
             let serializations = 0;
             const digests = [...slot.inputContentDigests];
             Object.defineProperty(digests, "toJSON", {
                 value: () => {
                     serializations++;
-                    throw new Error("metadata preparation failed");
+                    throw failure;
                 },
             });
             let published = false;
-            expect(
-                saveLkgSlotToDb(db, "ses", { ...slot, inputContentDigests: digests }, () => {
+            const replacement = {
+                ...slot,
+                jsonPrefix: '[{"text":"two"}]',
+                inputContentDigests: digests,
+            };
+            expect(() =>
+                saveLkgSlotToDb(db, "ses", replacement, () => {
                     published = true;
                 }),
-            ).toBe(false);
+            ).toThrow(failure);
             expect(serializations).toBe(1);
             expect(published).toBe(false);
             expect(raw.inTransaction).toBe(false);
-            expect(loadPersistedLkgSlot(db, "ses")?.jsonPrefix).toBe(slot.jsonPrefix);
+            expect(loadPersistedLkgSlot(db, "ses")).toEqual(slot);
         } finally {
             raw.close();
         }
     });
+
+    it("propagates a marker admission read error on an unchanged save", () => {
+        const { db, raw } = fixture();
+        try {
+            expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            raw.query("INSERT INTO session_meta VALUES (?, ?)").run("ses", "{");
+            expect(() => saveLkgSlotToDb(db, "ses", slot)).toThrow("malformed JSON");
+            expect(raw.inTransaction).toBe(false);
+        } finally {
+            raw.close();
+        }
+    });
+
+    const fingerprintCases: [string, Partial<LkgSlot>][] = [
+        ["input ids in the Pi envelope", { inputIdSeq: ["other", "m2"] }],
+        ["Pi output ownership", { piOutputEntryIds: ["m1"] }],
+        ["input digests", { inputContentDigests: ["other", "digest-2"] }],
+        ["input signatures", { inputContentSignatures: ["other", "signature-2"] }],
+        ["model", { modelKey: "other" }],
+        ["provider", { providerKey: "other" }],
+    ];
+    it.each(fingerprintCases)("rewrites the slot after a change to %s", (_, change) => {
+        const { db, raw } = fixture();
+        const original: LkgSlot = {
+            ...slot,
+            inputIdSeq: ["m1", "m2"],
+            inputContentDigests: ["digest", "digest-2"],
+            inputContentSignatures: ["signature", "signature-2"],
+            lastInputMessageId: "m2",
+            piOutputEntryIds: ["m2"],
+        };
+        const changed = { ...original, ...change };
+        try {
+            expect(saveLkgSlotToDb(db, "ses", original)).toBe(true);
+            expect(loadPersistedLkgSlot(db, "ses")).toEqual(original);
+            expect(saveLkgSlotToDb(db, "ses", changed)).toBe(true);
+            expect(loadPersistedLkgSlot(db, "ses")).toEqual(changed);
+        } finally {
+            raw.close();
+        }
+    });
+
+    it("serializes the incoming and stored digests once each on an unchanged save", () => {
+        const { db, raw } = fixture();
+        try {
+            expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            const changes = raw.query("SELECT total_changes() AS count");
+            const before = changes.get();
+            const stringify = spyOn(JSON, "stringify");
+            try {
+                expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+                const digests = stringify.mock.calls.flatMap(([value]) => {
+                    if (!Array.isArray(value)) return [];
+                    const values = value[0] === "digest" ? [value] : value;
+                    return values.filter((entry) => Array.isArray(entry) && entry[0] === "digest");
+                });
+                const incoming = digests.filter((value) => value === slot.inputContentDigests);
+                expect(incoming).toHaveLength(1);
+                expect(digests.length - incoming.length).toBe(1);
+            } finally {
+                stringify.mockRestore();
+            }
+            expect(changes.get()).toEqual(before);
+        } finally {
+            raw.close();
+        }
+    });
+
     it("does not hydrate a durable slot while marker rebuilding admission is fenced", () => {
         const { db, raw } = fixture();
         try {
