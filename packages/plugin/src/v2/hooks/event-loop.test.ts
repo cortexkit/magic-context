@@ -12,6 +12,7 @@ import {
     snapshotSessionRows,
 } from "../../features/magic-context/session-retention.fixture";
 import { closeDatabase, openDatabase } from "../../features/magic-context/storage";
+import { getOverflowState } from "../../features/magic-context/storage-meta-persisted";
 import * as sessionStorage from "../../features/magic-context/storage-meta-session";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage-meta-session";
 import {
@@ -36,7 +37,10 @@ import { registerContext } from "./context";
 import * as storageGate from "./storage-gate";
 import type { SessionContext, V2Context } from "./types";
 
-type Event = { type: string; data: { sessionID: string; assistantMessageID?: string } };
+type Event = {
+    type: string;
+    data: { sessionID: string; assistantMessageID?: string; error?: unknown };
+};
 const sessionID = "ses-event-usage";
 const succeeded: Event = { type: "session.execution.succeeded", data: { sessionID } };
 const deleted: Event = { type: "session.deleted", data: { sessionID: "ses-deleted" } };
@@ -96,6 +100,7 @@ function controlledBackoff(realRetries = 0) {
 async function fixture(
     stream: (signal: AbortSignal, subscription: number) => AsyncIterable<Event>,
     failDeletion = false,
+    filterTypes = false,
 ) {
     const dir = createTestTempDir("mc-v2-event-loop-").dir;
     const oldEnv = {
@@ -170,7 +175,13 @@ async function fixture(
                     starts.push(Date.now());
                     signals.push(signal);
                     subscriptions.push(types);
-                    return stream(signal, starts.length);
+                    const events = stream(signal, starts.length);
+                    if (!filterTypes) return events;
+                    return (async function* () {
+                        for await (const event of events) {
+                            if (!types?.length || types.includes(event.type)) yield event;
+                        }
+                    })();
                 },
             },
             tool: { hook: async () => {} },
@@ -244,6 +255,47 @@ async function fixture(
         },
     };
 }
+
+test("v2 host filtering delivers usage and failed-step overflow recovery", async () => {
+    const ready = Promise.withResolvers<void>();
+    const consumed = Promise.withResolvers<void>();
+    const f = await fixture(
+        async function* (signal) {
+            await ready.promise;
+            yield succeeded;
+            yield {
+                type: "session.step.failed",
+                data: {
+                    sessionID,
+                    assistantMessageID: "a1",
+                    error: { message: "This model's maximum context length is 100000 tokens." },
+                },
+            };
+            consumed.resolve();
+            await aborted(signal);
+        },
+        false,
+        true,
+    );
+    try {
+        await f.start();
+        expect(getOrCreateSessionMeta(f.db, sessionID).lastInputTokens).toBe(0);
+        expect(getOverflowState(f.db, sessionID).needsEmergencyRecovery).toBe(false);
+        ready.resolve();
+        await consumed.promise;
+        expect({
+            ...getOverflowState(f.db, sessionID),
+            lastInputTokens: getOrCreateSessionMeta(f.db, sessionID).lastInputTokens,
+        }).toMatchObject({
+            lastInputTokens: 12345,
+            needsEmergencyRecovery: true,
+            detectedContextLimit: 100000,
+        });
+    } finally {
+        ready.resolve();
+        await f.cleanup();
+    }
+});
 
 test("v2 requests every public event type used by context dispatch", async () => {
     const f = await fixture(async function* (signal) {
