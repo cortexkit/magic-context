@@ -32,6 +32,7 @@ import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-di
 import { getWorkerShutdownStats } from "../../shared/worker-shutdown";
 import { HostFoldIdle } from "../fold/idle";
 import { NativeFoldReplay } from "../fold/native-replay";
+import { HiddenModelActivity } from "../hidden-model-activity";
 import { V2MessageTimesCache } from "../message-times";
 import { registerContext } from "./context";
 import * as storageGate from "./storage-gate";
@@ -310,6 +311,53 @@ test("v2 requests public content updates but not the v1 session error", async ()
         expect(f.subscriptions[0]).not.toContain("session.error");
     } finally {
         await f.cleanup();
+    }
+});
+
+test("v2 invalidates cached message times for an unknown revert event", async () => {
+    const ready = Promise.withResolvers<void>();
+    const consumed = Promise.withResolvers<void>();
+    const cleared = spyOn(V2MessageTimesCache.prototype, "delete");
+    const f = await fixture(async function* (signal) {
+        await ready.promise;
+        yield { type: "session.revert.extra", data: { sessionID } };
+        consumed.resolve();
+        await aborted(signal);
+    });
+    try {
+        await f.start();
+        cleared.mockClear();
+        ready.resolve();
+        await consumed.promise;
+        expect(cleared).toHaveBeenCalledWith(sessionID);
+    } finally {
+        ready.resolve();
+        await f.cleanup();
+        cleared.mockRestore();
+    }
+});
+
+test("v2 passes unlisted events from an unfiltered host to dispatch", async () => {
+    const ready = Promise.withResolvers<void>();
+    const consumed = Promise.withResolvers<void>();
+    const observed = spyOn(HiddenModelActivity.prototype, "observe");
+    const status = { type: "session.status", data: { sessionID } };
+    const f = await fixture(async function* (signal) {
+        await ready.promise;
+        yield status;
+        consumed.resolve();
+        await aborted(signal);
+    });
+    try {
+        await f.start();
+        expect(f.subscriptions[0]).not.toContain(status.type);
+        ready.resolve();
+        await consumed.promise;
+        expect(observed).toHaveBeenCalledWith(status);
+    } finally {
+        ready.resolve();
+        await f.cleanup();
+        observed.mockRestore();
     }
 });
 

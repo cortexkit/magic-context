@@ -106,6 +106,7 @@ test("synthetic admission forgets reverts, deletion and disposal and isolates st
         for (const type of [
             "session.revert.started",
             "session.revert.committed",
+            "session.revert.extra",
             "session.deleted",
         ]) {
             const before = f.reads();
