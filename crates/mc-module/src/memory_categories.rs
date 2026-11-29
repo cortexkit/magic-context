@@ -8,7 +8,7 @@
 //! expiry. No category name belongs in the code that asks.
 
 use std::cmp::Ordering;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use serde_json::Value;
 
@@ -42,9 +42,14 @@ pub struct Category {
     pub rgb: Option<[u8; 3]>,
 }
 
-/// A session's categories, in the profile's order.
+/// A session's categories, in the profile's order. A clone shares the same
+/// view: a session builds it once for its memory context, and every render
+/// of its head takes the shared view instead of copying the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Categories {
+pub struct Categories(Arc<View>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct View {
     list: Vec<Category>,
     /// Names the profile no longer writes memories under but still knows
     /// (the keys of its `retention.legacy_ttl_ms`), by name. Memories filed
@@ -60,6 +65,12 @@ pub struct Categories {
 impl Categories {
     /// The categories `profile` declares.
     pub(crate) fn of_profile(profile: &Profile) -> Self {
+        Self::declared(profile, None)
+    }
+
+    /// The categories `profile` declares, for a session that may not write
+    /// memories when `refused` says why.
+    fn declared(profile: &Profile, refused: Option<&'static str>) -> Self {
         let retention = &profile.body["retention"];
         let default_ttl = retention["default_ttl_ms"].as_i64();
         let mut list: Vec<Category> = profile.body["categories"]
@@ -89,32 +100,35 @@ impl Categories {
             .as_object()
             .map(|names| names.keys().cloned().collect())
             .unwrap_or_default();
-        Self {
+        Self(Arc::new(View {
             list,
             older,
-            refused: None,
-        }
+            refused,
+        }))
+    }
+
+    /// No categories, for a profile that did not load.
+    fn none(refused: Option<&'static str>) -> Self {
+        Self(Arc::new(View {
+            list: Vec::new(),
+            older: Vec::new(),
+            refused,
+        }))
     }
 
     /// The categories of a session with this memory context.
     pub(crate) fn of_context(context: &MemoryContext) -> Self {
         let refused = refusal(context);
-        let mut categories = match crate::memory_profile::prompt_profile(Some(context)) {
-            Ok(profile) => Self::of_profile(&profile),
+        match crate::memory_profile::prompt_profile(Some(context)) {
+            Ok(profile) => Self::declared(&profile, refused),
             Err(refusal) => {
                 tracing::warn!(
                     ?refusal,
                     "ck-mc: the session's memory profile did not load; it has no categories"
                 );
-                Self {
-                    list: Vec::new(),
-                    older: Vec::new(),
-                    refused: None,
-                }
+                Self::none(refused)
             }
-        };
-        categories.refused = refused;
-        categories
+        }
     }
 
     /// The bundled coding profile's categories: what a session without a
@@ -125,11 +139,7 @@ impl Categories {
                 Ok(profile) => Categories::of_profile(&profile),
                 Err(refusal) => {
                     tracing::error!(?refusal, "ck-mc: the bundled memory profile did not load");
-                    Categories {
-                        list: Vec::new(),
-                        older: Vec::new(),
-                        refused: None,
-                    }
+                    Categories::none(None)
                 }
             });
         &BUNDLED
@@ -137,29 +147,36 @@ impl Categories {
 
     /// Why this session may not write memories, as the start of a sentence.
     pub fn refused(&self) -> Option<&'static str> {
-        self.refused
+        self.0.refused
+    }
+
+    /// Whether `other` is this very view, not a copy of it.
+    #[cfg(test)]
+    pub(crate) fn same_view(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Every category, in the profile's order.
     pub fn all(&self) -> impl Iterator<Item = &Category> {
-        self.list.iter()
+        self.0.list.iter()
     }
 
     /// The fact categories, in the profile's order.
     pub fn facts(&self) -> impl Iterator<Item = &Category> {
-        self.list
+        self.0
+            .list
             .iter()
             .filter(|category| category.stream == Stream::Fact)
     }
 
     /// The older names the profile still knows, by name.
     pub fn older(&self) -> impl Iterator<Item = &str> {
-        self.older.iter().map(String::as_str)
+        self.0.older.iter().map(String::as_str)
     }
 
     /// The category written under `tag`.
     pub fn get(&self, tag: &str) -> Option<&Category> {
-        self.list.iter().find(|category| category.tag == tag)
+        self.0.list.iter().find(|category| category.tag == tag)
     }
 
     /// The fact category written under `tag`.
@@ -202,7 +219,8 @@ impl Categories {
     pub fn banner_order(&self, left: &str, right: &str) -> Ordering {
         ranked(
             |tag| {
-                self.list
+                self.0
+                    .list
                     .iter()
                     .filter(|category| category.rgb.is_some())
                     .position(|category| category.tag == tag)

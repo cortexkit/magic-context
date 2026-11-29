@@ -513,12 +513,12 @@ impl Session {
 
     /// The categories of the session's memory profile, which order the
     /// head's memory groups: those its writes check against, or the bundled
-    /// coding profile's for a session without a memory context.
-    fn memory_categories(&self) -> crate::memory_categories::Categories {
-        match (&self.authority, &self.memory_context) {
-            (Some(authority), _) => authority.categories.clone(),
-            (None, Some(context)) => crate::memory_categories::Categories::of_context(context),
-            (None, None) => crate::memory_categories::Categories::bundled().clone(),
+    /// coding profile's for a session without a memory context. A shared
+    /// view, built once for the context: taking it copies nothing.
+    pub(super) fn memory_categories(&self) -> crate::memory_categories::Categories {
+        match &self.memory_categories {
+            Some(categories) => categories.clone(),
+            None => crate::memory_categories::Categories::bundled().clone(),
         }
     }
 

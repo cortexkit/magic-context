@@ -342,6 +342,11 @@ pub struct Session {
     memory_context: Option<crate::memory_profile::MemoryContext>,
     workspace_write_pending: bool,
     authority: Option<crate::memory_levels::Authority>,
+    /// The categories of the memory profile `memory_context` resolves,
+    /// built once when the context is set and shared by every render of the
+    /// head: the authority's own when there is one. `None` until the
+    /// session has a context.
+    memory_categories: Option<crate::memory_categories::Categories>,
     /// The decay classes of the memory profile `memory_context` resolves,
     /// which a fold ranks memories by; read once, and again when the
     /// context is set.

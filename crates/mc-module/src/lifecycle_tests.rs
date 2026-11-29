@@ -96,6 +96,9 @@ pub(super) fn head_fixture(dir: &std::path::Path) -> (Session, Settings) {
 #[path = "memory_desk_head_tests.rs"]
 mod memory_desk_head_tests;
 
+#[path = "head_categories_tests.rs"]
+mod head_categories_tests;
+
 #[path = "head_dates_tests.rs"]
 mod head_dates_tests;
 
