@@ -29,7 +29,9 @@
 //! The rendered PNG is stored per project in `mural_manifest`, keyed by the
 //! layout text's checksum, which the plugin uses too: when the layout is
 //! unchanged, the stored image is used as it is, whichever side drew it, so
-//! both serve the same bytes for the same mural.
+//! both serve the same bytes for the same mural. A mural whose banners take
+//! colours other than the coding pack's is keyed by its colours as well
+//! ([`stored_key`]).
 
 pub mod font;
 pub mod render;
@@ -184,6 +186,7 @@ pub fn ensure(
         return Ok(None);
     }
     let hash = content_hash(&plan.text);
+    let key = stored_key(&plan, categories, &hash);
     let stored: Option<(Vec<u8>, String, i64, i64)> = conn
         .query_row(
             "SELECT image, content_hash, width, height FROM mural_manifest WHERE project_path = ?1",
@@ -191,8 +194,8 @@ pub fn ensure(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    if let Some((png, stored_hash, width, height)) = stored {
-        if stored_hash == hash && width as usize == plan.width && height as usize == plan.height {
+    if let Some((png, stored_key, width, height)) = stored {
+        if stored_key == key && width as usize == plan.width && height as usize == plan.height {
             return Ok(Some(Mural {
                 png,
                 content_hash: hash,
@@ -214,7 +217,7 @@ pub fn ensure(
         params![
             project,
             png,
-            hash,
+            key,
             now_ms,
             DETERMINISTIC_MODEL,
             serde_json::to_string(&plan.rendered_ids).expect("ids serialize"),
@@ -229,6 +232,27 @@ pub fn ensure(
         height: plan.height,
         memory_ids: plan.rendered_ids,
     }))
+}
+
+/// The key the project's drawn image is stored under in `mural_manifest`.
+/// The plugin draws every banner in the coding pack's colours and keys its
+/// image by the layout text's checksum alone, so a mural whose drawn banners
+/// all have those colours keeps that key, and either side reuses the other's
+/// image. When any drawn banner has another colour (another pack's, or a
+/// pack whose colours changed), the colours join the key: an image drawn
+/// with other colours is never served for this one. The key is only read on
+/// a fold that is already drawing the mural; the mural's identity in the
+/// head stays the layout's checksum.
+fn stored_key(plan: &render::Plan, categories: &Categories, layout: &str) -> String {
+    let drawn = render::banner_colours(plan, categories);
+    if drawn == render::banner_colours(plan, Categories::bundled()) {
+        return layout.to_owned();
+    }
+    let colours: Vec<String> = drawn
+        .iter()
+        .map(|(tag, [r, g, b])| format!("{tag}={r},{g},{b}"))
+        .collect();
+    content_hash(&format!("{}\n{}", plan.text, colours.join(";")))
 }
 
 #[cfg(test)]
@@ -463,5 +487,108 @@ mod tests {
         });
         assert_eq!(stored, redrawn.png);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One `PEOPLE` memory left out of the head's text, with a current cue,
+    /// in a fresh store.
+    fn one_person() -> (rusqlite::Connection, StoredMemory, HashSet<i64>) {
+        let conn = ContextDb::fresh_in_memory();
+        let person = StoredMemory {
+            id: 1,
+            project_path: "p".into(),
+            category: "PEOPLE".into(),
+            content: "Dana keeps the ledger.".into(),
+            ..StoredMemory::default()
+        };
+        conn.execute(
+            "INSERT INTO memories(id, level, owner_id, category, origin_category, content, normalized_hash,
+                                  first_seen_at, created_at, updated_at, last_seen_at, mural_cue, mural_cue_hash)
+             VALUES (1, 'project', 'p', 'test.desk:people', 'PEOPLE', ?1, 'h', 1, 1, 1, 1, 'ledger', ?2)",
+            params![person.content, content_hash(&person.content)],
+        )
+        .unwrap();
+        (conn, person, HashSet::from([1]))
+    }
+
+    /// The desk profile with its `PEOPLE` banner in another colour.
+    fn recoloured_desk() -> Categories {
+        let mut profile = crate::memory_profile::desk_tests::desk();
+        for category in profile.body["categories"].as_array_mut().unwrap() {
+            if category["tag"] == "PEOPLE" {
+                category["mural_rgb"] = serde_json::json!([31, 55, 75]);
+            }
+        }
+        Categories::of_profile(&profile)
+    }
+
+    /// The same layout drawn with other banner colours is another image: the
+    /// stored one is not served for it, and what is drawn instead is what a
+    /// clean draw gives.
+    #[test]
+    fn a_stored_image_drawn_in_other_colours_is_drawn_again() {
+        let (conn, person, left_out) = one_person();
+        let desk = Categories::of_profile(&crate::memory_profile::desk_tests::desk());
+        let recoloured = recoloured_desk();
+        let mural = |categories: &Categories, now| {
+            ensure(
+                &conn,
+                "p",
+                std::slice::from_ref(&person),
+                &left_out,
+                categories,
+                now,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let first = mural(&desk, 1);
+        let after = mural(&recoloured, 2);
+        conn.execute("DELETE FROM mural_manifest", []).unwrap();
+        let clean = mural(&recoloured, 3);
+        assert_ne!(first.png, clean.png, "the colours change the pixels");
+        assert_eq!(
+            after.png, clean.png,
+            "the image drawn in the old colours was served"
+        );
+        // The mural's identity in the head is its layout either way.
+        assert_eq!(after.content_hash, first.content_hash);
+    }
+
+    /// A coding mural keeps the plugin's key, the layout's checksum, so an
+    /// image either side stored before is served as it is; another pack's
+    /// colours give the same layout another key.
+    #[test]
+    fn a_mural_in_the_coding_colours_keeps_the_layout_key() {
+        let (conn, person, left_out) = one_person();
+        let stored_key = || -> String {
+            conn.query_row("SELECT content_hash FROM mural_manifest", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        let coding = ensure(
+            &conn,
+            "p",
+            std::slice::from_ref(&person),
+            &left_out,
+            Categories::bundled(),
+            1,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stored_key(), coding.content_hash);
+        let desk = Categories::of_profile(&crate::memory_profile::desk_tests::desk());
+        let drawn = ensure(
+            &conn,
+            "p",
+            std::slice::from_ref(&person),
+            &left_out,
+            &desk,
+            2,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(drawn.content_hash, coding.content_hash);
+        assert_ne!(stored_key(), coding.content_hash);
     }
 }

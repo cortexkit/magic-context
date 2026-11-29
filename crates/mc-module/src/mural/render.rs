@@ -530,6 +530,35 @@ fn fill_rect(
     }
 }
 
+/// The colour a row of the layout is filled with when it is a banner: its
+/// category's in the session's `categories`, else the neutral one. `None`
+/// for a row that is not a banner.
+fn banner_colour(text: &str, categories: &Categories) -> Option<[u8; 3]> {
+    let is_banner = text.contains('<') && text.contains('>');
+    is_banner.then(|| {
+        banner_category(text)
+            .and_then(|category| categories.colour(category))
+            .unwrap_or(OTHER_BANNER)
+    })
+}
+
+/// The colour of every banner `plan` draws with `categories`, once per
+/// banner text, sorted: what the image's pixels take from the categories.
+pub fn banner_colours(plan: &Plan, categories: &Categories) -> Vec<(String, [u8; 3])> {
+    let mut colours: Vec<(String, [u8; 3])> = plan
+        .grid
+        .iter()
+        .flat_map(|rows| rows.iter().take(plan.row_count))
+        .filter_map(|text| {
+            let colour = banner_colour(text, categories)?;
+            Some((banner_category(text).unwrap_or_default().to_owned(), colour))
+        })
+        .collect();
+    colours.sort();
+    colours.dedup();
+    colours
+}
+
 /// The mural's RGB pixels, row by row, on white. Each banner takes its
 /// colour from the session's `categories`.
 pub fn raster(plan: &Plan, categories: &Categories) -> Vec<u8> {
@@ -540,11 +569,8 @@ pub fn raster(plan: &Plan, categories: &Categories) -> Vec<u8> {
         let x = left + (column * (plan.room_width + COLUMN_GAP) * CELL_WIDTH) as i64;
         for (row, text) in rows.iter().take(plan.row_count).enumerate() {
             let y = (row * LINE_PITCH) as i64;
-            let is_banner = text.contains('<') && text.contains('>');
-            if is_banner {
-                let color = banner_category(text)
-                    .and_then(|category| categories.colour(category))
-                    .unwrap_or(OTHER_BANNER);
+            let banner = banner_colour(text, categories);
+            if let Some(color) = banner {
                 fill_rect(
                     &mut pixels,
                     width,
@@ -553,7 +579,7 @@ pub fn raster(plan: &Plan, categories: &Categories) -> Vec<u8> {
                     color,
                 );
             }
-            let ink = if is_banner {
+            let ink = if banner.is_some() {
                 BANNER_INK
             } else if text.contains('⊘') {
                 PROHIBITION_INK
