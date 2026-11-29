@@ -306,15 +306,42 @@ interface ReaderConnection {
     blobTable?: boolean;
 }
 
-function connect(path: string, identity = ""): ReaderConnection {
+function fileIdentity(path: string): string {
     const stat = statSync(path);
-    const acquiredIdentity = identity || `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+    return `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+}
+
+function openConfirmed(path: string, identity: string): Database | undefined {
     const db = new Database(path, { readonly: true, fileMustExist: true });
     try {
-        assertOpenCodeStoreGeneration(db, "v2", path);
+        // The SQLite bindings don't expose descriptor identity. Path stats detect
+        // a rename during open, but not a swap away and back or an in-place
+        // overwrite that keeps the inode (copying a backup over the file). They
+        // also can't tell whether OpenCode, after a backup was moved over its
+        // path while it runs, still serves drafts from its own connection to
+        // the old, unlinked file.
+        // `hostIdentity()` also includes the machine's host name, read on every
+        // call: a host name that changes while the process runs changes every
+        // identity. That costs a cache rebuild (or one refused turn if it lands
+        // inside a pass's restore), never a wrong request.
+        if (fileIdentity(path) === identity) {
+            assertOpenCodeStoreGeneration(db, "v2", path);
+            return db;
+        }
     } catch (error) {
         db.close();
         throw error;
+    }
+    db.close();
+    return undefined;
+}
+
+function connect(path: string, identity = fileIdentity(path)): ReaderConnection {
+    let db = openConfirmed(path, identity);
+    if (!db) {
+        identity = fileIdentity(path);
+        db = openConfirmed(path, identity);
+        if (!db) throw new Error("OpenCode database file changed during reader open");
     }
     const counters = debugCounters();
     counters.openReaders += 1;
@@ -323,7 +350,7 @@ function connect(path: string, identity = ""): ReaderConnection {
     return {
         db,
         statements: new Map(),
-        identity: acquiredIdentity,
+        identity,
         leases: 0,
         retired: false,
         ordinalSequences: new Map(),
@@ -369,8 +396,7 @@ export class V2StoreReaderPool {
     acquire(path: string): ReaderConnection {
         if (this.closed) throw new Error("Store reader pool is closed");
         const key = resolve(path);
-        const stat = statSync(key);
-        const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+        const identity = fileIdentity(key);
         let connection = this.connections.get(key);
         if (connection && connection.identity !== identity) {
             this.connections.delete(key);
@@ -501,7 +527,7 @@ export class V2StoreReader {
         this.db = this.connection.db;
     }
 
-    /** Identifies the database file this reader's connection actually opened: the
+    /** Identifies the database file as checked at connection open: the
      * machine's host name, the resolved path, and the file's device, inode and
      * creation time recorded when the connection was opened.
      * If OpenCode's database file is later replaced (for example a new file moved

@@ -53,6 +53,7 @@ function fixture() {
     let misses = 0;
     const reader = {
         close() {},
+        hostIdentity: () => "fixture-host",
         latestCompaction: () => undefined,
         rowStampsThrough: (_sid: string, through: number) =>
             rows.filter((row) => row.seq <= through).map((row) => ({ ...row, time_created: 0 })),
@@ -112,7 +113,7 @@ test("cached native bytes and id-less carriers survive a cut with detached copie
         user("u", "literal <recent-context>café</recent-context>"),
         { role: "system", content: [{ type: "text", text: "instruction update" }] },
     ];
-    await replay.capture(context(raw), raw);
+    await replay.capture(context(raw), raw, f.reader.hostIdentity());
     const draft = context([]); // The native compaction hook may omit all of its recent exchange.
     await replay.supply({ draft, reader: f.reader, summary: f.cut.data.summary! });
     expect(f.misses()).toBe(1);
@@ -124,37 +125,49 @@ test("cached native bytes and id-less carriers survive a cut with detached copie
             content: [{ type: "text", text: "unseen final answer", providerMetadata: undefined }],
         },
     ];
-    expect(await replay.restore("s", f.cut, "p/m")).toEqual(expected);
+    expect(await replay.restore("s", f.cut, "p/m", f.reader.hostIdentity())).toEqual(expected);
     const restart = replay;
-    expect(await restart.restore("s", f.cut, "p/m")).toEqual(expected);
+    expect(await restart.restore("s", f.cut, "p/m", f.reader.hostIdentity())).toEqual(expected);
     expect(f.misses()).toBe(1);
-    const restored = await restart.restore("s", f.cut, "p/m");
+    const restored = await restart.restore("s", f.cut, "p/m", f.reader.hostIdentity());
     restored![0]!.content[0]!.text = "mutated draft";
-    expect(await restart.restore("s", f.cut, "p/m")).toEqual(expected);
+    expect(await restart.restore("s", f.cut, "p/m", f.reader.hostIdentity())).toEqual(expected);
 });
 
 test("native replay restores unowned local cuts from source and excludes provider cuts", async () => {
     const f = fixture();
     const replay = new NativeFoldReplay(f.storage, () => f.reader);
-    await replay.capture(context([user("u", "kept")]), [user("u", "kept")]);
+    await replay.capture(
+        context([user("u", "kept")]),
+        [user("u", "kept")],
+        f.reader.hostIdentity(),
+    );
     await replay.supply({
         draft: context([]),
         reader: f.reader,
         summary: f.cut.data.summary!,
     });
-    expect((await replay.restore("s", { ...f.cut, id: "foreign" }, "p/m"))?.[0]).toEqual(
-        user("u", "served"),
-    );
+    expect(
+        (
+            await replay.restore("s", { ...f.cut, id: "foreign" }, "p/m", f.reader.hostIdentity())
+        )?.[0],
+    ).toEqual(user("u", "served"));
     expect(
         await replay.restore(
             "s",
             { ...f.cut, data: { ...f.cut.data, providerContext: {} } },
             "p/m",
+            f.reader.hostIdentity(),
         ),
     ).toBeUndefined();
-    expect(await replay.restore("s", f.cut, "other/model")).toBeDefined();
+    expect(await replay.restore("s", f.cut, "other/model", f.reader.hostIdentity())).toBeDefined();
     expect(
-        await replay.restore("s", { ...f.cut, data: { ...f.cut.data, summary: "changed" } }, "p/m"),
+        await replay.restore(
+            "s",
+            { ...f.cut, data: { ...f.cut.data, summary: "changed" } },
+            "p/m",
+            f.reader.hostIdentity(),
+        ),
     ).toBeDefined();
 });
 
@@ -187,21 +200,25 @@ test("capturing retains trimmed raw rows and keeps a tool carrier with its sourc
             ],
         },
     ];
-    await replay.capture(context(raw.slice(1)), raw);
+    await replay.capture(context(raw.slice(1)), raw, f.reader.hostIdentity());
     await replay.supply({
         draft: context([]),
         reader: f.reader,
         summary: f.cut.data.summary!,
     });
-    expect((await replay.restore("s", f.cut, "p/m"))!.slice(0, 3)).toEqual(raw);
+    expect((await replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))!.slice(0, 3)).toEqual(
+        raw,
+    );
 });
 
 test("a failed second host cut preserves the previous snapshot even before its first primary replay", async () => {
     const f = fixture();
     const replay = new NativeFoldReplay(f.storage, () => f.reader);
-    await replay.capture(context([user("u", "original native bytes")]), [
-        user("u", "original native bytes"),
-    ]);
+    await replay.capture(
+        context([user("u", "original native bytes")]),
+        [user("u", "original native bytes")],
+        f.reader.hostIdentity(),
+    );
     await replay.supply({ draft: context([]), reader: f.reader, summary: f.cut.data.summary! });
     // The first checkpoint completed before any model-context callback restored its history.
     Object.assign(f.reader, { latestRunningCompaction: () => ({ id: "failed-cut" }) });
@@ -213,7 +230,7 @@ test("a failed second host cut preserves the previous snapshot even before its f
     });
     // The second compaction failed, so the first checkpoint still selects the history to restore.
     const restarted = replay;
-    const restored = await restarted.restore("s", f.cut, "p/m");
+    const restored = await restarted.restore("s", f.cut, "p/m", f.reader.hostIdentity());
     expect(restored?.[0]).toEqual(user("u", "original native bytes"));
     expect(restored).toHaveLength(2);
 });
@@ -227,17 +244,21 @@ test("restart restores byte-identical native history once and hot passes perform
         { id: "a", role: "assistant", content: [{ type: "text", text: "unseen final answer" }] },
     ];
     const first = new NativeFoldReplay(nativeFoldCache(f.db), () => f.reader);
-    await first.capture(context(expected), expected);
+    await first.capture(context(expected), expected, f.reader.hostIdentity());
     await first.supply({ draft: context([]), reader: f.reader, summary: f.cut.data.summary! });
-    const before = JSON.stringify(await first.restore("s", f.cut, "p/m"));
+    const before = JSON.stringify(await first.restore("s", f.cut, "p/m", f.reader.hostIdentity()));
     const restart = new NativeFoldReplay(nativeFoldCache(f.db), () => f.reader);
     expect(await restart.baseline("s")).toBeUndefined();
     const reads = f.misses();
-    expect(JSON.stringify(await restart.restore("s", f.cut, "p/m"))).toBe(before);
+    expect(JSON.stringify(await restart.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        before,
+    );
     expect(f.misses() - reads).toBe(1);
-    const delivered = await restart.restore("s", f.cut, "p/m");
+    const delivered = await restart.restore("s", f.cut, "p/m", f.reader.hostIdentity());
     delivered![0]!.content[0]!.text = "host mutation";
-    expect(JSON.stringify(await restart.restore("s", f.cut, "p/m"))).toBe(before);
+    expect(JSON.stringify(await restart.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        before,
+    );
     expect(f.misses() - reads).toBe(1);
 });
 
@@ -248,31 +269,38 @@ test("an incoming newest assistant replaces the same row id without a restore re
         user("u", "served"),
         { id: "a", role: "assistant", content: [{ type: "text", text: "partial" }] },
     ];
-    await replay.capture(context(initial), initial);
+    await replay.capture(context(initial), initial, f.reader.hostIdentity());
     const before = f.misses();
     const updated = [
         user("u", "served"),
         { id: "a", role: "assistant", content: [{ type: "text", text: "complete" }] },
     ];
-    await replay.capture(context(updated), updated);
+    await replay.capture(context(updated), updated, f.reader.hostIdentity());
     await replay.supply({ draft: context([]), reader: f.reader, summary: f.cut.data.summary! });
-    expect(JSON.stringify(await replay.restore("s", f.cut, "p/m"))).toBe(JSON.stringify(updated));
+    expect(JSON.stringify(await replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        JSON.stringify(updated),
+    );
     expect(f.misses() - before).toBe(1); // Supplying the compaction hook reads newly stored rows after the last captured message.
 });
 
 test("a host revert truncates the memory tail and never revives it on later passes", async () => {
     const f = fixture();
     const replay = new NativeFoldReplay(f.storage, () => f.reader);
-    await replay.capture(context([user("u", "served"), user("a", "removed tail")]), [
-        user("u", "served"),
-        user("a", "removed tail"),
-    ]);
+    await replay.capture(
+        context([user("u", "served"), user("a", "removed tail")]),
+        [user("u", "served"), user("a", "removed tail")],
+        f.reader.hostIdentity(),
+    );
     await replay.supply({ draft: context([]), reader: f.reader, summary: f.cut.data.summary! });
     f.rows.pop();
     replay.onEvent({ type: "session.revert.committed", data: { sessionID: "s", to: "a" } });
-    expect(await replay.restore("s", f.cut, "p/m")).toEqual([user("u", "served")]);
+    expect(await replay.restore("s", f.cut, "p/m", f.reader.hostIdentity())).toEqual([
+        user("u", "served"),
+    ]);
     const reads = f.misses();
-    expect(await replay.restore("s", f.cut, "p/m")).toEqual([user("u", "served")]);
+    expect(await replay.restore("s", f.cut, "p/m", f.reader.hostIdentity())).toEqual([
+        user("u", "served"),
+    ]);
     expect(f.misses()).toBe(reads);
     expect(f.storage.rows("s", -1, 10).map((row) => row.id)).toEqual(["u"]);
 });
@@ -297,7 +325,11 @@ test("an unencodable native asset leaves a servable draft alone and marks its ca
     const f = fixture();
     const replay = new NativeFoldReplay(f.storage, () => f.reader);
     const native = [user("u", "served")];
-    await replay.capture(context([user(HEAD_IDS[0], "baseline"), ...native]), native);
+    await replay.capture(
+        context([user(HEAD_IDS[0], "baseline"), ...native]),
+        native,
+        f.reader.hostIdentity(),
+    );
     expect(await replay.canReplay("s", f.reader)).toBe(true);
     const delivered = context([user(HEAD_IDS[0], "baseline"), ...native]);
     native[0]!.content.push({
@@ -305,7 +337,9 @@ test("an unencodable native asset leaves a servable draft alone and marks its ca
         media: { headers: { authorization: "private fixture value" } },
     });
     const before = JSON.stringify(delivered);
-    await expect(replay.capture(delivered, native)).resolves.toBeUndefined();
+    await expect(
+        replay.capture(delivered, native, f.reader.hostIdentity()),
+    ).resolves.toBeUndefined();
     expect(JSON.stringify(delivered)).toBe(before);
     expect(await replay.canReplay("s", f.reader)).toBe(false);
 });
@@ -334,7 +368,11 @@ for (const count of [3, 25_000]) {
             maxSessions: 1,
         });
         const full = new NativeFoldReplay(fullStorage, () => f.reader);
-        await full.capture(context([user(HEAD_IDS[0], summary), ...native]), native);
+        await full.capture(
+            context([user(HEAD_IDS[0], summary), ...native]),
+            native,
+            f.reader.hostIdentity(),
+        );
         getOrCreateSessionMeta(f.db, "s");
         const boundary = count - 2;
         f.db
@@ -343,10 +381,15 @@ for (const count of [3, 25_000]) {
             )
             .run(Buffer.from(summary), `u${boundary}`, "s");
         const bounded = new NativeFoldReplay(f.storage, () => f.reader);
-        await bounded.capture(context([user(HEAD_IDS[0], summary), ...native]), native, {
-            id: `u${boundary}`,
-            summary,
-        });
+        await bounded.capture(
+            context([user(HEAD_IDS[0], summary), ...native]),
+            native,
+            f.reader.hostIdentity(),
+            {
+                id: `u${boundary}`,
+                summary,
+            },
+        );
         expect(await bounded.baseline("s")).toBe(summary);
         expect(await bounded.canReplay("s", f.reader)).toBe(true);
         expect(f.storage.rows("s", -1, count).map((row) => row.id)).toEqual([`u${count - 1}`]);
@@ -354,14 +397,20 @@ for (const count of [3, 25_000]) {
         for (const replay of [full, bounded]) {
             await replay.supply({ draft: context([]), reader: f.reader, summary });
         }
-        const fullRequest = await full.restore("s", f.cut, "p/m", { bounded: true });
-        const boundedRequest = await bounded.restore("s", f.cut, "p/m", { bounded: true });
+        const fullRequest = await full.restore("s", f.cut, "p/m", f.reader.hostIdentity(), {
+            bounded: true,
+        });
+        const boundedRequest = await bounded.restore("s", f.cut, "p/m", f.reader.hostIdentity(), {
+            bounded: true,
+        });
         expect(JSON.stringify(boundedRequest)).toBe(JSON.stringify(fullRequest));
         expect(boundedRequest).toEqual([user(`u${count - 1}`, `source message ${count - 1}`)]);
         // Rows replaced by the head are still recoverable after an edit or revert.
-        expect((await bounded.restore("s", f.cut, "p/m"))?.map((row) => row.id)).toEqual(
-            native.map((row) => row.id),
-        );
+        expect(
+            (await bounded.restore("s", f.cut, "p/m", f.reader.hostIdentity()))?.map(
+                (row) => row.id,
+            ),
+        ).toEqual(native.map((row) => row.id));
     });
 }
 
@@ -373,7 +422,9 @@ test("a checkpoint without a native capture restores every source message withou
     expect(
         await replay.supply({ draft: context([]), reader: f.reader, summary: "folded source" }),
     ).toBe(true);
-    const restored = await replay.restore("s", f.cut, "p/m", { bounded: true });
+    const restored = await replay.restore("s", f.cut, "p/m", f.reader.hostIdentity(), {
+        bounded: true,
+    });
     expect(restored).toEqual([
         { id: "u", role: "user", content: [{ type: "text", text: "served" }], metadata: {} },
         {
@@ -391,13 +442,19 @@ test("an unsummarized tail exceeding the native budget folds and restores withou
     const text = "x".repeat(9 * 1024 * 1024);
     f.rows[0]!.data.text = text;
     const native = [user("u", text)];
-    await replay.capture(context([user(HEAD_IDS[0], "head"), ...native]), native);
+    await replay.capture(
+        context([user(HEAD_IDS[0], "head"), ...native]),
+        native,
+        f.reader.hostIdentity(),
+    );
     expect(await replay.baseline("s")).toBeUndefined();
     expect(f.storage.usage().bytes).toBe(0);
     expect(await replay.supply({ draft: context([]), reader: f.reader, summary: "head" })).toBe(
         true,
     );
-    const restored = await replay.restore("s", f.cut, "p/m", { bounded: true });
+    const restored = await replay.restore("s", f.cut, "p/m", f.reader.hostIdentity(), {
+        bounded: true,
+    });
     expect(restored?.map((row) => row.id)).toEqual(["u", "a"]);
     expect(restored?.[0]?.content[0]?.text).toBe(text);
     expect(restored?.[1]?.content[0]?.text).toBe("unseen final answer");
@@ -423,9 +480,9 @@ test("bounded replay closes its source reader when resolving an uncached boundar
         },
     } as V2StoreReader;
     const replay = new NativeFoldReplay(f.storage, () => reader);
-    await expect(replay.restore("s", f.cut, "p/m", { bounded: true })).rejects.toThrow(
-        "source unavailable",
-    );
+    await expect(
+        replay.restore("s", f.cut, "p/m", f.reader.hostIdentity(), { bounded: true }),
+    ).rejects.toThrow("source unavailable");
     expect(closed).toBe(1);
 });
 
@@ -445,7 +502,11 @@ test("busy replay admission reads durable native provenance without updating or 
     } as V2Context["storage"];
     const first = new NativeFoldReplay(f.storage, () => f.reader, provenance);
     await first.observeSource("s", f.reader);
-    await first.capture(context([user(HEAD_IDS[0], f.cut.data.summary!)]), [user("u", "served")]);
+    await first.capture(
+        context([user(HEAD_IDS[0], f.cut.data.summary!)]),
+        [user("u", "served")],
+        f.reader.hostIdentity(),
+    );
     expect(
         await first.supply({ draft: context([]), reader: f.reader, summary: f.cut.data.summary! }),
     ).toBe(true);

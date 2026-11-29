@@ -3491,10 +3491,19 @@ async function setupContext(
             let recordedHead: string | undefined;
             let upgradeCheckpointSequence: number | undefined;
             let restoredFirstRow: string | undefined;
+            // The identity of the host database file this pass's reader read
+            // the draft from, kept as a string so it outlives the reader. The
+            // optional capture compares it with its own reader. It is set
+            // whenever native fold replay is on; any throw before it ends the pass.
+            let draftSourceIdentity: string | undefined;
             try {
                 syntheticIDs = await readSyntheticProvenance(reader, draft.messages);
                 const cut = reader.latestCompaction(draft.sessionID);
-                if (nativeFoldReplay) await nativeFoldReplay.observeSource(draft.sessionID, reader);
+                if (nativeFoldReplay)
+                    draftSourceIdentity = await nativeFoldReplay.observeSource(
+                        draft.sessionID,
+                        reader,
+                    );
                 // Before anything restores or trims against the history boundary,
                 // make sure the host store still has it. Only TypeScript mode keeps
                 // its boundary in the compartments this checks; Rust mode's module
@@ -3576,13 +3585,18 @@ async function setupContext(
                     nativeRestored === undefined &&
                     cut &&
                     nativeFoldReplay &&
+                    draftSourceIdentity !== undefined &&
                     (await nativeFoldReplay.admits(draft.sessionID, cut, reader))
                 ) {
+                    // `cut` came from this pass's reader; both restores read only
+                    // from that same file.
+                    const passSource = draftSourceIdentity;
                     try {
                         nativeRestored = await nativeFoldReplay.restore(
                             draft.sessionID,
                             cut,
                             `${draft.model.providerID}/${draft.model.id}`,
+                            passSource,
                             { bounded: !rustModeModuleClient },
                         );
                     } catch (error) {
@@ -3596,6 +3610,7 @@ async function setupContext(
                             draft.sessionID,
                             cut,
                             draft.model,
+                            passSource,
                         );
                     }
                     if (nativeRestored) pass.nativeReplayCheckpointID = cut.id;
@@ -3884,10 +3899,14 @@ async function setupContext(
                     const stripped = await folds.stripRecentContext(draft.sessionID, checkpointID);
                     if (stripped?.rendered) {
                         checkpoint = structuredClone(stripped.rendered);
-                        if (upgradeCheckpointSequence !== undefined)
+                        if (
+                            upgradeCheckpointSequence !== undefined &&
+                            draftSourceIdentity !== undefined
+                        )
                             await nativeFoldReplay?.checkpointCovered(
                                 draft.sessionID,
                                 checkpointID,
+                                draftSourceIdentity,
                             );
                     }
                 }
@@ -3921,7 +3940,11 @@ async function setupContext(
                       : null;
             const servedHead = head && structuredClone(head);
             const headApplied = head ? applyCheckpointHead(draft, head) : false;
-            if (nativeMessages && (!checkpoint || upgradeCheckpointSequence !== undefined)) {
+            if (
+                nativeMessages &&
+                draftSourceIdentity !== undefined &&
+                (!checkpoint || upgradeCheckpointSequence !== undefined)
+            ) {
                 try {
                     const state = db && getOrCreateSessionMeta(db, draft.sessionID);
                     const boundary = db
@@ -3932,6 +3955,7 @@ async function setupContext(
                     await nativeFoldReplay?.capture(
                         draft,
                         nativeMessages,
+                        draftSourceIdentity,
                         boundary?.id && state?.cachedM0Bytes
                             ? { id: boundary.id, summary: state.cachedM0Bytes.toString("utf8") }
                             : undefined,
