@@ -1,8 +1,8 @@
 use std::sync::LazyLock;
 
-const SYSTEM: &str = include_str!("stretch-prompts/system.md");
-const FIRST: &str = include_str!("stretch-prompts/first-message.md");
-const SHORTEN: &str = include_str!("stretch-prompts/shorten.md");
+pub(crate) const SYSTEM: &str = include_str!("stretch-prompts/system.md");
+pub(crate) const FIRST: &str = include_str!("stretch-prompts/first-message.md");
+pub(crate) const SHORTEN: &str = include_str!("stretch-prompts/shorten.md");
 
 /// The base profile's stretch prompts are bundled privately by ck-mc, not
 /// read from installed memory profile packages.

@@ -23,9 +23,9 @@ use crate::summary::validate::ValidatedCompartment;
 
 pub use crate::context_migrations::{check_rollback_context_113, rollback_context_113};
 
-const STORAGE_SOURCE: &str =
+pub(crate) const STORAGE_SOURCE: &str =
     include_str!("../../../packages/plugin/src/features/magic-context/storage-db.ts");
-const MIGRATION_SOURCE: &str =
+pub(crate) const MIGRATION_SOURCE: &str =
     include_str!("../../../packages/plugin/src/features/magic-context/migrations.ts");
 
 /// The last schema version the plugin's migrations produced: its

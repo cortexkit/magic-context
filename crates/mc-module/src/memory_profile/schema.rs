@@ -6,6 +6,9 @@ use serde_json::Value;
 
 use super::{compile_regex, refuse, Result};
 
+pub(crate) const SCHEMA_JSON: &str =
+    include_str!("../../profiles/schema/mc-memory-profile-v1.schema.json");
+
 /// Validate the frozen schema without network references or implicit coercion.
 pub(super) fn validate(body: &Value) -> Result<()> {
     static SCHEMA: LazyLock<Value> = LazyLock::new(parse_schema);
@@ -18,10 +21,7 @@ pub(super) fn validate(body: &Value) -> Result<()> {
 fn parse_schema() -> Value {
     #[cfg(test)]
     SCHEMA_PARSES.with(|parses| parses.set(parses.get() + 1));
-    serde_json::from_str(include_str!(
-        "../../profiles/schema/mc-memory-profile-v1.schema.json"
-    ))
-    .expect("bundled JSON schema")
+    serde_json::from_str(SCHEMA_JSON).expect("bundled JSON schema")
 }
 
 #[cfg(test)]

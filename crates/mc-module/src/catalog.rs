@@ -34,9 +34,9 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-const DEFINITION_JSON: &str = include_str!("../assets/tool_catalog_v1.json");
-const TOOLS_ONLY_FULL: &str = include_str!("../assets/catalog_tools_only.txt");
-const TOOLS_ONLY_LIGHT: &str = include_str!("../assets/catalog_tools_only_light.txt");
+pub(crate) const DEFINITION_JSON: &str = include_str!("../assets/tool_catalog_v1.json");
+pub(crate) const TOOLS_ONLY_FULL: &str = include_str!("../assets/catalog_tools_only.txt");
+pub(crate) const TOOLS_ONLY_LIGHT: &str = include_str!("../assets/catalog_tools_only_light.txt");
 
 /// The `format` the shared definition must declare. A file declaring anything
 /// else was written for a different layout, and loading it fails.
