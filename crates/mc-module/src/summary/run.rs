@@ -188,10 +188,20 @@ pub struct Continuation {
     pub keep_child: bool,
 }
 
-/// The summarizer's system prompt with `language`'s directive.
-pub(crate) fn two_pass_system(system: &str, language: Option<&str>) -> String {
-    with_content_language_directive(system, language, ContentLanguageDirectiveOptions::default())
-        .into_owned()
+/// The summarizer's system prompt with `language`'s directive, which keeps
+/// the session's fact category tags (`categories`) in English.
+pub(crate) fn two_pass_system(
+    system: &str,
+    language: Option<&str>,
+    categories: &crate::memory_categories::Categories,
+) -> String {
+    with_content_language_directive(
+        system,
+        language,
+        ContentLanguageDirectiveOptions::default(),
+        categories,
+    )
+    .into_owned()
 }
 
 /// Transient provider errors retry this many times on the same model.
@@ -296,7 +306,11 @@ async fn run_inner<C: RunnerClient + Router>(
         }),
     )
     .map_err(|error| format!("reading the summaries shown as references: {error}"))?;
-    let system = two_pass_system(&prompts.system, job.language.as_deref());
+    let system = two_pass_system(
+        &prompts.system,
+        job.language.as_deref(),
+        &prompts.categories,
+    );
     let carrier = format!("ck-mc:{}", job.session.runner);
     // A runner may host several harnesses with different model support. Route
     // against the same harness that will receive every attempt's child send.

@@ -2055,6 +2055,7 @@ async fn recover_one<C: RunnerClient>(
         let system = run::two_pass_system(
             &job.continuation.prompts.system,
             carrier.language.as_deref(),
+            &job.continuation.prompts.categories,
         );
         match carrier
             .send(
@@ -2269,6 +2270,7 @@ async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<
     let system = run::two_pass_system(
         &job.continuation.prompts.system,
         carrier.language.as_deref(),
+        &job.continuation.prompts.categories,
     );
     let reply = match carrier
         .send(

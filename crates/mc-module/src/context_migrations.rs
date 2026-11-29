@@ -292,6 +292,12 @@ pub const USER_UNSORTED_CATEGORY: &str = "mc:user-unsorted";
 /// The tag a moved user memory keeps as its origin category.
 pub const USER_MEMORY_TAG: &str = "USER_MEMORY";
 
+/// What a 0.49 workspace shared between its projects when its
+/// `share_categories` setting was missing: constraints only, the 0.49
+/// dashboard's default. Frozen here with the old tag map, for reading 0.49
+/// workspace settings.
+pub const WORKSPACE_SHARE_DEFAULT: &str = "CONSTRAINTS";
+
 /// The SQL `CASE` that maps a tag column to its category id.
 fn category_case(column: &str) -> String {
     let arms: String = CATEGORY_IDS

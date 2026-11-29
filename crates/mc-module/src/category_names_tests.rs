@@ -1,0 +1,271 @@
+//! No category name of the coding profile is written into the module's
+//! code. A session's categories come from its memory profile
+//! ([`crate::memory_categories`]); a tag spelled in the code would hold for
+//! the coding profile only, and every other profile would quietly miss it.
+//!
+//! The scan reads the module's production source as the embedded-text
+//! check does ([`crate::embedded_text_tests`]): test modules and test files
+//! are left out, and so are the files of modules compiled for tests only
+//! (declared under `#[cfg(test)]`), the profiles and other assets, which
+//! are not Rust. The store upgrade (`context_migrations.rs`) keeps its
+//! frozen copy of the coding profile's old tag map and of the 0.49 settings'
+//! defaults, so it may name them.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::embedded_text_tests::{production_source, rust_sources};
+
+/// The coding profile's five tags and the seven older names its memories
+/// were filed under before them.
+const NAMES: [&str; 12] = [
+    "PROJECT_RULES",
+    "ARCHITECTURE",
+    "CONSTRAINTS",
+    "CONFIG_VALUES",
+    "NAMING",
+    "ARCHITECTURE_DECISIONS",
+    "CONFIG_DEFAULTS",
+    "USER_PREFERENCES",
+    "USER_DIRECTIVES",
+    "ENVIRONMENT",
+    "WORKFLOW_RULES",
+    "KNOWN_ISSUES",
+];
+
+/// The file that may name them: the store upgrade's frozen map.
+const STORE_UPGRADE: &str = "src/context_migrations.rs";
+
+/// Each string literal of `source` (plain, raw and byte strings), with the
+/// line it starts on. Comments and character literals are skipped.
+fn string_literals(source: &str) -> Vec<(usize, &str)> {
+    let bytes = source.as_bytes();
+    let line = |at: usize| source[..at].bytes().filter(|&b| b == b'\n').count() + 1;
+    let identifier =
+        |at: usize| at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+    let mut literals = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &source[at..];
+        if rest.starts_with("//") {
+            at += rest.find('\n').unwrap_or(rest.len());
+        } else if rest.starts_with("/*") {
+            at += rest.find("*/").map_or(rest.len(), |end| end + 2);
+        } else if let Some(quoted) = rest.strip_prefix('\'') {
+            // A character literal, or a lifetime.
+            match quoted.chars().next() {
+                Some('\\') => {
+                    // The escaped character, then up to the closing quote.
+                    let after = rest.get(3..).unwrap_or_default();
+                    at += 3 + after.find('\'').map_or(after.len(), |end| end + 1);
+                }
+                Some(c) if quoted[c.len_utf8()..].starts_with('\'') => at += 2 + c.len_utf8(),
+                _ => at += 1,
+            }
+        } else if !identifier(at)
+            && (rest.starts_with("r\"")
+                || rest.starts_with("r#")
+                || rest.starts_with("br\"")
+                || rest.starts_with("br#"))
+        {
+            let prefix = if rest.starts_with('b') { 2 } else { 1 };
+            let hashes = rest[prefix..].bytes().take_while(|&b| b == b'#').count();
+            let open = prefix + hashes;
+            if rest.as_bytes().get(open) != Some(&b'"') {
+                at += 1;
+                continue;
+            }
+            let close = format!("\"{}", "#".repeat(hashes));
+            let body = &rest[open + 1..];
+            let end = body.find(&close).unwrap_or(body.len());
+            literals.push((line(at), &body[..end]));
+            at += open + 1 + end + close.len();
+        } else if rest.starts_with('"') || (!identifier(at) && rest.starts_with("b\"")) {
+            let open = rest.find('"').unwrap();
+            let body = &rest[open + 1..];
+            let mut end = 0;
+            let body_bytes = body.as_bytes();
+            while end < body_bytes.len() && body_bytes[end] != b'"' {
+                end += if body_bytes[end] == b'\\' { 2 } else { 1 };
+            }
+            let end = end.min(body.len());
+            literals.push((line(at), &body[..end]));
+            at += open + 1 + end + 1;
+        } else {
+            at += rest.chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    literals
+}
+
+/// The category names `text` spells as a tag: standing on their own, not
+/// part of a longer name, and not a document's file name such as
+/// `ARCHITECTURE.md`.
+fn names_in(text: &str) -> Vec<&'static str> {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    NAMES
+        .iter()
+        .copied()
+        .filter(|name| {
+            text.match_indices(name).any(|(at, _)| {
+                let after = &text[at + name.len()..];
+                !word(text[..at].chars().next_back())
+                    && !word(after.chars().next())
+                    && !after.starts_with(".md")
+            })
+        })
+        .collect()
+}
+
+/// The files of the modules `file` declares (`mod name;`), each with
+/// whether its declaration is under `#[cfg(test)]`.
+fn declared_modules(file: &Path, source: &str) -> Vec<(PathBuf, bool)> {
+    let here = file.parent().unwrap();
+    // Children of `lib.rs` and `mod.rs` sit beside them; those of `x.rs` in
+    // `x/`.
+    let children = match file.file_name().and_then(|name| name.to_str()) {
+        Some("lib.rs" | "mod.rs") => here.to_path_buf(),
+        _ => here.join(file.file_stem().unwrap()),
+    };
+    let mut modules = Vec::new();
+    let (mut test, mut path) = (false, None);
+    for line in source.lines().map(str::trim) {
+        if line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test,") {
+            test = true;
+        } else if let Some(rest) = line.strip_prefix("#[path = \"") {
+            path = rest.split_once('"').map(|(path, _)| here.join(path));
+        } else if line.starts_with("#[") || line.starts_with("//") {
+            // Another attribute or a comment between them and the item.
+        } else {
+            let declared = line
+                .trim_start_matches("pub(crate) ")
+                .trim_start_matches("pub(super) ")
+                .trim_start_matches("pub ")
+                .strip_prefix("mod ")
+                .and_then(|rest| rest.strip_suffix(';'));
+            if let Some(name) = declared {
+                let file = path.take().unwrap_or_else(|| {
+                    let flat = children.join(format!("{name}.rs"));
+                    if flat.exists() {
+                        flat
+                    } else {
+                        children.join(name).join("mod.rs")
+                    }
+                });
+                modules.push((file, test));
+            }
+            (test, path) = (false, None);
+        }
+    }
+    modules
+}
+
+/// Every Rust file under `dir`, test files included.
+fn every_rust_file(dir: &Path, files: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            every_rust_file(&path, files);
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            files.push(path);
+        }
+    }
+}
+
+/// The source files under `src` compiled only for tests: each module
+/// declared under `#[cfg(test)]`, and every module those declare in turn.
+fn test_only_files(src: &Path) -> BTreeSet<PathBuf> {
+    let mut files = Vec::new();
+    every_rust_file(src, &mut files);
+    let declared: Vec<(PathBuf, Vec<(PathBuf, bool)>)> = files
+        .into_iter()
+        .map(|file| {
+            let source = fs::read_to_string(&file).unwrap();
+            let modules = declared_modules(&file, &source);
+            (file, modules)
+        })
+        .collect();
+    let mut test_only: BTreeSet<PathBuf> = declared
+        .iter()
+        .flat_map(|(_, modules)| modules.iter())
+        .filter(|(_, test)| *test)
+        .map(|(module, _)| module.clone())
+        .collect();
+    loop {
+        let more: Vec<PathBuf> = declared
+            .iter()
+            .filter(|(file, _)| test_only.contains(file))
+            .flat_map(|(_, modules)| modules.iter().map(|(module, _)| module.clone()))
+            .filter(|module| !test_only.contains(module))
+            .collect();
+        if more.is_empty() {
+            return test_only;
+        }
+        test_only.extend(more);
+    }
+}
+
+#[test]
+fn no_category_name_is_written_in_the_modules_code() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files = Vec::new();
+    rust_sources(&root.join("src"), &mut files);
+    files.sort();
+    assert!(files.len() > 100, "the scan found the module's sources");
+    let test_only = test_only_files(&root.join("src"));
+    assert!(
+        test_only.contains(&root.join("src/memory_legacy.rs")),
+        "the scan knows the modules compiled for tests only"
+    );
+    let mut found = Vec::new();
+    for file in files {
+        let relative = file.strip_prefix(root).unwrap();
+        if relative == Path::new(STORE_UPGRADE) || test_only.contains(&file) {
+            continue;
+        }
+        let source = production_source(&fs::read_to_string(&file).unwrap());
+        for (line, literal) in string_literals(&source) {
+            for name in names_in(literal) {
+                found.push(format!("{}:{line}: {name}", relative.display()));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "category names written in the module's code; take them from the session's categories (memory_categories):\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn the_scan_finds_a_name_in_every_kind_of_string_and_nowhere_else() {
+    let source = r####"
+        let plain = "a NAMING rule";
+        let escaped = "say \"CONSTRAINTS\" here";
+        let raw = r#"the "ARCHITECTURE" block"#;
+        let bytes = b"KNOWN_ISSUES";
+        // A comment may say PROJECT_RULES.
+        /* So may a block: CONFIG_VALUES. */
+        let lifetime: &'static str = "the ARCHITECTURE.md file";
+        let longer = "SUPER_NAMING and NAMING_STYLE";
+        let character = '"';
+        let after = "WORKFLOW_RULES";
+        let quote = '\''; let slash = '\\'; let named = "CONFIG_DEFAULTS";
+    "####;
+    let found: Vec<(usize, &str)> = string_literals(source)
+        .into_iter()
+        .flat_map(|(line, literal)| names_in(literal).into_iter().map(move |name| (line, name)))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (2, "NAMING"),
+            (3, "CONSTRAINTS"),
+            (4, "ARCHITECTURE"),
+            (5, "KNOWN_ISSUES"),
+            (11, "WORKFLOW_RULES"),
+            (12, "CONFIG_DEFAULTS")
+        ]
+    );
+}

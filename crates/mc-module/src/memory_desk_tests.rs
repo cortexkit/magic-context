@@ -217,11 +217,13 @@ async fn ctx_memory_in_a_domain_no_profile_serves_saves_nothing_and_says_why() {
 }
 
 /// A runner that answers the summarizer's first turn with a summary of
-/// what it was sent, plus `facts`.
+/// what it was sent, plus `facts`. It keeps each send's prompt and system
+/// text.
 struct Summarizer {
     runner: account_wait_send_tests::Client,
     facts: &'static str,
     prompts: Mutex<Vec<String>>,
+    systems: Mutex<Vec<String>>,
 }
 
 impl RunnerClient for Summarizer {
@@ -254,6 +256,12 @@ impl RunnerClient for Summarizer {
             .lock()
             .unwrap()
             .push(request.prompt.clone().unwrap_or_default());
+        self.systems.lock().unwrap().push(
+            request.runner_params["system"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
         let mut reply = SendReply::new(states::ACTIVE);
         reply.run_id = Some("run".into());
         Ok(reply)
@@ -319,60 +327,111 @@ const REPLY_FACTS: &str = "<facts>
 </ARCHITECTURE>
 </facts>";
 
-/// The facts one summarizer run admits for a session with `context`, and
-/// the fact blocks and facts it dropped.
-async fn admitted(
-    context: Option<crate::memory_profile::MemoryContext>,
-) -> (Vec<(String, String)>, usize, usize) {
+/// What one summarizer run in German does for a session with `context`.
+struct Run {
+    /// The facts it admits, each with its tag.
+    facts: Vec<(String, String)>,
+    /// The fact blocks and the facts it dropped.
+    dropped: (usize, usize),
+    /// The language directive of the first turn's system text.
+    directive: String,
+}
+
+async fn summarized(context: Option<crate::memory_profile::MemoryContext>) -> Run {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     let client = Summarizer {
         runner: account_wait_send_tests::Client::new(account_wait_send_tests::Answer::RefuseSend),
         facts: REPLY_FACTS,
         prompts: Mutex::new(Vec::new()),
+        systems: Mutex::new(Vec::new()),
     };
     let mut job = account_wait_send_tests::job();
     job.project = Some(PROJECT.into());
     job.memory_enabled = true;
     job.auto_promote = true;
+    job.language = Some("de".into());
     job.memory_context = context;
     let summarized = crate::summary::run::run(&client, Some(&db), &job)
         .await
         .expect("the run succeeds")
         .expect("the run has messages to summarize");
+    let system = client.systems.lock().unwrap().last().cloned().unwrap();
+    // The second turn builds its system text from the prompts the first
+    // turn ran with, so it carries the same directive.
+    let continuation = summarized
+        .continuation
+        .as_ref()
+        .expect("memory on with a store calls for a second turn");
+    assert_eq!(
+        crate::summary::run::two_pass_system(
+            &continuation.prompts.system,
+            Some("de"),
+            &continuation.prompts.categories,
+        ),
+        system
+    );
+    let directive = system
+        .split_once("## Output language")
+        .expect("a language directive")
+        .1
+        .to_owned();
     let validated = summarized.validated;
-    (
-        validated
+    Run {
+        facts: validated
             .facts
             .iter()
             .map(|fact| (fact.category.clone(), fact.content.clone()))
             .collect(),
-        validated.dropped_fact_blocks,
-        validated.dropped_facts,
-    )
+        dropped: (validated.dropped_fact_blocks, validated.dropped_facts),
+        directive,
+    }
 }
 
 #[tokio::test]
 async fn the_summarizer_admits_a_desk_sessions_fact_blocks_and_drops_the_coding_ones() {
-    let (facts, blocks, dropped) = admitted(Some(desk_tests::context())).await;
+    let desk = summarized(Some(desk_tests::context())).await;
     assert_eq!(
-        facts,
+        desk.facts,
         [(
             "PEOPLE".to_owned(),
             "Dana Reyes is the user's accountant.".to_owned()
         )]
     );
-    assert_eq!((blocks, dropped), (1, 2));
-    // The same reply in a coding session keeps the other block.
-    let (facts, blocks, dropped) = admitted(None).await;
+    assert_eq!(desk.dropped, (1, 2));
+    // The language directive keeps the desk tags in English, and names no
+    // coding tag.
+    assert!(
+        desk.directive.contains(
+            "must remain English when used:\nPEOPLE, COMMITMENTS, PLACES;\ncausal_incident"
+        ),
+        "{}",
+        desk.directive
+    );
+    for coding in Categories::bundled().facts() {
+        assert!(
+            !desk.directive.contains(&coding.tag),
+            "{}: {}",
+            coding.tag,
+            desk.directive
+        );
+    }
+
+    // The same reply in a coding session keeps the other block, and its
+    // directive names the coding tags.
+    let coding = summarized(None).await;
     assert_eq!(
-        facts
+        coding
+            .facts
             .iter()
             .map(|(tag, _)| tag.as_str())
             .collect::<Vec<_>>(),
         ["ARCHITECTURE", "ARCHITECTURE"]
     );
-    assert_eq!((blocks, dropped), (1, 1));
+    assert_eq!(coding.dropped, (1, 1));
+    assert!(coding
+        .directive
+        .contains("must remain English when used:\nPROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING;\n"));
 }
 
 /// The memory block of the summarizer's prompt shows a desk session's

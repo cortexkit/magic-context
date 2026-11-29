@@ -85,19 +85,33 @@ pub struct ContentLanguageDirectiveOptions {
 }
 
 /// Build the content-language instruction used by hidden prose-producing agents.
+/// The tags it keeps in English are the fact categories of the session's
+/// memory profile (`categories`), in the profile's order: the reply's fact
+/// blocks are written under them.
 ///
 /// The language-name resolver is generated from the TypeScript `Intl.DisplayNames`
 /// implementation so this text stays byte-identical to the TypeScript source of truth.
 pub fn build_content_language_directive(
     language: Option<&str>,
     options: ContentLanguageDirectiveOptions,
+    categories: &Categories,
 ) -> String {
     let Some(target) = crate::content_language::resolve_language_name(language) else {
         return String::new();
     };
+    let tags = categories
+        .facts()
+        .map(|category| category.tag.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tags = if tags.is_empty() {
+        String::new()
+    } else {
+        format!("{tags};\n")
+    };
 
     let mut directive = format!(
-        "## Output language\n\nWrite human-readable prose you author in: {target}.\n\nDo not translate or rename structural tokens. Copy required output schemas exactly:\n- XML tag names, XML attribute names, JSON keys, tool names, tool-call argument keys, enum values, booleans/null, and required sentinel strings stay in English exactly as shown.\n- Keep code identifiers, file paths, commands, config keys, CLI flags, URLs, commit hashes, model/provider IDs, stack traces, diagnostics, and transcript role markers such as U:, A:, and TC: verbatim.\n- Localize only free-text prose values/content: summaries, memory text, explanations, titles, observations, and answers — unless the prompt says to preserve original wording.\n\nThese literal values must remain English when used:\nPROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING;\ncausal_incident, trajectory_correction;\nfeature, design, docs, release, investigation, bug, refactor, infra;\nmemory, observation; true, false; No relevant memories found.\n\nPreserve the required output shape. Do not add commentary outside the requested XML/JSON/tool output."
+        "## Output language\n\nWrite human-readable prose you author in: {target}.\n\nDo not translate or rename structural tokens. Copy required output schemas exactly:\n- XML tag names, XML attribute names, JSON keys, tool names, tool-call argument keys, enum values, booleans/null, and required sentinel strings stay in English exactly as shown.\n- Keep code identifiers, file paths, commands, config keys, CLI flags, URLs, commit hashes, model/provider IDs, stack traces, diagnostics, and transcript role markers such as U:, A:, and TC: verbatim.\n- Localize only free-text prose values/content: summaries, memory text, explanations, titles, observations, and answers — unless the prompt says to preserve original wording.\n\nThese literal values must remain English when used:\n{tags}causal_incident, trajectory_correction;\nfeature, design, docs, release, investigation, bug, refactor, infra;\nmemory, observation; true, false; No relevant memories found.\n\nPreserve the required output shape. Do not add commentary outside the requested XML/JSON/tool output."
     );
     if options.preserve_user_quotes {
         directive.push_str(&format!(
@@ -117,8 +131,9 @@ pub fn with_content_language_directive<'a>(
     system_prompt: &'a str,
     language: Option<&str>,
     options: ContentLanguageDirectiveOptions,
+    categories: &Categories,
 ) -> Cow<'a, str> {
-    let directive = build_content_language_directive(language, options);
+    let directive = build_content_language_directive(language, options, categories);
     if directive.is_empty() {
         Cow::Borrowed(system_prompt)
     } else {
@@ -881,6 +896,7 @@ mod tests {
                     preserve_user_quotes: case.preserve_user_quotes,
                     retrospective: case.retrospective,
                 },
+                Categories::bundled(),
             );
             assert_eq!(
                 actual, case.directive,

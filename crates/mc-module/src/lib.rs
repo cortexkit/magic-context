@@ -57,6 +57,8 @@ pub mod bus;
 mod bus_subject;
 pub mod calibration;
 pub mod catalog;
+#[cfg(test)]
+mod category_names_tests;
 pub mod caveman;
 pub mod child_scopes;
 mod chunk_embedding;
