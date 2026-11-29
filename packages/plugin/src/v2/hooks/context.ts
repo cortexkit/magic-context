@@ -313,6 +313,7 @@ const CONTEXT_EVENT_TYPES = [
     "session.execution.interrupted",
     "session.execution.started",
     "session.execution.succeeded",
+    "session.message.content.updated",
     "session.revert.cleared",
     "session.revert.committed",
     "session.revert.staged",
