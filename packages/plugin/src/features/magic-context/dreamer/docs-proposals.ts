@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { type ExecFileSyncOptionsWithStringEncoding, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
     existsSync,
@@ -52,14 +52,46 @@ export function hasCurrentDocsProposal(projectDir: string): boolean {
     );
 }
 
-function git(projectDir: string, args: string[]): string {
+function git(
+    projectDir: string,
+    args: string[],
+    options?: Pick<ExecFileSyncOptionsWithStringEncoding, "stdio">,
+): string {
     return execFileSync("git", args, {
         windowsHide: true,
         cwd: projectDir,
         encoding: "utf8",
         timeout: 10000,
         maxBuffer: 2_000_000,
+        ...options,
     }).trim();
+}
+
+function gitExitStatus(error: unknown): number | undefined {
+    if (!error || typeof error !== "object") return undefined;
+    const { status, code, signal } = error as {
+        status?: unknown;
+        code?: unknown;
+        signal?: unknown;
+    };
+    return typeof status === "number" && !code && !signal ? status : undefined;
+}
+
+function isCheckpointCommit(projectDir: string, anchor: unknown): boolean {
+    if (typeof anchor !== "string" || !/^[a-f0-9]{40}$/.test(anchor)) return false;
+    try {
+        return git(projectDir, ["cat-file", "-t", anchor], { stdio: "pipe" }) === "commit";
+    } catch (error) {
+        if (gitExitStatus(error) === undefined) throw error;
+        // The type probe cannot distinguish a missing object from other Git
+        // failures. Only a normal exit 1 from the existence probe means missing.
+        try {
+            git(projectDir, ["cat-file", "-e", anchor], { stdio: "pipe" });
+        } catch (existenceError) {
+            if (gitExitStatus(existenceError) === 1) return false;
+        }
+        throw error;
+    }
 }
 
 /**
@@ -87,10 +119,16 @@ function gitOutputPrefix(projectDir: string, args: string[]): string {
  */
 const MAX_PATHSPEC_BYTES = 256_000;
 
-export function docsChangeSet(
-    projectDir: string,
-    storedAnchor?: string,
-): { head: string; text: string; unchanged: boolean; relevant: boolean } | null {
+interface DocsChangeSet {
+    head: string;
+    text: string;
+    unchanged: boolean;
+    relevant: boolean;
+    /** Present only after discarding a checkpoint. Null means no docs commit was found. */
+    recoveredAnchor?: string | null;
+}
+
+export function docsChangeSet(projectDir: string, storedAnchor?: string): DocsChangeSet | null {
     try {
         if (
             realpathSync(git(projectDir, ["rev-parse", "--show-toplevel"])) !==
@@ -98,16 +136,15 @@ export function docsChangeSet(
         )
             return null;
         const head = git(projectDir, ["rev-parse", "HEAD"]);
-        const recorded = Boolean(storedAnchor);
         let anchor = storedAnchor;
-        if (
-            anchor &&
-            (!/^[a-f0-9]{40}$/.test(anchor) ||
-                git(projectDir, ["cat-file", "-t", anchor]) !== "commit")
-        )
-            throw new Error("maintain-docs checkpoint is not a git commit");
+        const recovered = anchor != null && !isCheckpointCommit(projectDir, anchor);
+        if (recovered) anchor = undefined;
+        const recorded = Boolean(anchor);
         if (!anchor) anchor = git(projectDir, ["log", "-1", "--format=%H", "--", ...FILES]);
-        if (!anchor) return null;
+        const emptyRecovery = recovered
+            ? { head, text: "", unchanged: false, relevant: false, recoveredAnchor: anchor || null }
+            : null;
+        if (!anchor) return emptyRecovery;
         if (recorded && anchor === head)
             return { head, text: "", unchanged: true, relevant: false };
         if (recorded) {
@@ -209,7 +246,7 @@ export function docsChangeSet(
             ".",
             ...excluded.map((path) => `:(exclude)${path}`),
         ]);
-        if (!raw) return null;
+        if (!raw) return emptyRecovery;
         const commits = raw.split(/^commit /m);
         const text = raw.slice(0, 24000);
         return {
@@ -217,6 +254,7 @@ export function docsChangeSet(
             unchanged: false,
             relevant: true,
             text: `${text}${raw.length > text.length ? `\n[cut ${raw.length - text.length} bytes]` : ""}${commits.length > 201 ? "\n[cut commits beyond newest 200]" : ""}`,
+            ...(recovered ? { recoveredAnchor: anchor } : {}),
         };
     } catch (error) {
         if (storedAnchor) throw error;

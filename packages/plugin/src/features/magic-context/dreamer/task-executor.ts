@@ -2085,6 +2085,11 @@ async function runAgenticTask(
         /* legacy task state */
     }
     const changes = task === "maintain-docs" ? docsChangeSet(docsDir, anchor) : null;
+    if (changes?.recoveredAnchor !== undefined) {
+        log(
+            "[dreamer] maintain-docs: stored checkpoint was no longer a commit; restarted from the docs files' last commit, if any",
+        );
+    }
     const existingDocs =
         task === "maintain-docs"
             ? {
@@ -2183,9 +2188,12 @@ async function runAgenticTask(
             return { status: "completed", detail: reason };
         }
         if (task === "maintain-docs" && changes && (changes.unchanged || !changes.relevant)) {
+            // An empty recovery keeps the first-run skip message even though HEAD is known.
             const reason = changes.unchanged
                 ? "no commits since last run"
-                : "diff does not describe a documented area";
+                : changes.recoveredAnchor !== undefined
+                  ? "no relevant commits or no git repository"
+                  : "diff does not describe a documented area";
             helpers.recordRun("completed", null, { progress: reason });
             return {
                 status: "completed",
@@ -2196,8 +2204,18 @@ async function runAgenticTask(
         if (task === "maintain-docs" && hasCurrentDocsProposal(docsDir)) {
             const reason = "pending proposal matches current docs";
             helpers.recordRun("completed", null, { progress: reason });
-            // The existing proposal does not review the newer changes in this run.
-            return { status: "completed", detail: reason };
+            // Replace a stale checkpoint without marking the deferred changes as reviewed.
+            return {
+                status: "completed",
+                detail: reason,
+                ...(changes?.recoveredAnchor
+                    ? {
+                          schedulePatch: {
+                              taskStateJson: JSON.stringify({ head: changes.recoveredAnchor }),
+                          },
+                      }
+                    : {}),
+            };
         }
         const curateChunks = curateMemories
             ? chunkCurateMemories(
