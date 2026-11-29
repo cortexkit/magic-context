@@ -2,7 +2,7 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 
-const BUNDLED: &str = include_str!("history.json");
+pub(crate) const BUNDLED: &str = include_str!("history.json");
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

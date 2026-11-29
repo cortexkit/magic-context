@@ -598,13 +598,14 @@ fn neutral_ratio() -> f64 {
     1.0
 }
 
+pub(crate) const SEEDS_JSON: &str = include_str!(
+    "../../../packages/plugin/src/hooks/magic-context/tokenizer-calibration-seeds.json"
+);
+
 fn seeds() -> &'static [SeedEntry] {
     static SEEDS: std::sync::OnceLock<Vec<SeedEntry>> = std::sync::OnceLock::new();
     SEEDS.get_or_init(|| {
-        serde_json::from_str(include_str!(
-            "../../../packages/plugin/src/hooks/magic-context/tokenizer-calibration-seeds.json"
-        ))
-        .expect("compiled static calibration table")
+        serde_json::from_str(SEEDS_JSON).expect("compiled static calibration table")
     })
 }
 

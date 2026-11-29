@@ -12,8 +12,15 @@ pub(crate) fn packages() -> &'static [Package] {
 
 fn build_packages() -> Vec<Package> {
     super::history_settings();
+    embedded_packages(|_, ck, files| Package::decode(ck, files).expect("validated bundled package"))
+}
+
+// Share the raw bytes with the line-ending test before decoding checks their digests.
+pub(crate) fn embedded_packages<T>(
+    mut package: impl FnMut(&str, &[u8], BTreeMap<String, Vec<u8>>) -> T,
+) -> Vec<T> {
     vec![
-        Package::decode(include_bytes!("../../profiles/memory-base/ck.json"), BTreeMap::from([
+        package("memory-base", include_bytes!("../../profiles/memory-base/ck.json"), BTreeMap::from([
             ("prompts/categories/boundaries.historian.md".into(), include_bytes!("../../profiles/memory-base/prompts/categories/boundaries.historian.md").to_vec()),
             ("prompts/categories/communication.historian.md".into(), include_bytes!("../../profiles/memory-base/prompts/categories/communication.historian.md").to_vec()),
             ("prompts/categories/identity.historian.md".into(), include_bytes!("../../profiles/memory-base/prompts/categories/identity.historian.md").to_vec()),
@@ -52,8 +59,8 @@ fn build_packages() -> Vec<Package> {
             ("prompts/main-agent/system.memory-guidance.full.md".into(), include_bytes!("../../profiles/memory-base/prompts/main-agent/system.memory-guidance.full.md").to_vec()),
             ("prompts/main-agent/system.memory-guidance.light.md".into(), include_bytes!("../../profiles/memory-base/prompts/main-agent/system.memory-guidance.light.md").to_vec()),
             ("prompts/main-agent/system.memory-mural-guidance.md".into(), include_bytes!("../../profiles/memory-base/prompts/main-agent/system.memory-mural-guidance.md").to_vec()),
-        ])).expect("validated bundled package"),
-        Package::decode(include_bytes!("../../profiles/memory-swe/ck.json"), BTreeMap::from([
+        ])),
+        package("memory-swe", include_bytes!("../../profiles/memory-swe/ck.json"), BTreeMap::from([
             ("prompts/categories/architecture.historian.md".into(), include_bytes!("../../profiles/memory-swe/prompts/categories/architecture.historian.md").to_vec()),
             ("prompts/categories/config-values.historian.md".into(), include_bytes!("../../profiles/memory-swe/prompts/categories/config-values.historian.md").to_vec()),
             ("prompts/categories/constraints.historian.md".into(), include_bytes!("../../profiles/memory-swe/prompts/categories/constraints.historian.md").to_vec()),
@@ -105,7 +112,7 @@ fn build_packages() -> Vec<Package> {
             ("prompts/historian/system/user-observations-swe.md".into(), include_bytes!("../../profiles/memory-swe/prompts/historian/system/user-observations-swe.md").to_vec()),
             ("prompts/historian/system/what-you-produce.md".into(), include_bytes!("../../profiles/memory-swe/prompts/historian/system/what-you-produce.md").to_vec()),
             ("prompts/historian/system/world-experience-split.md".into(), include_bytes!("../../profiles/memory-swe/prompts/historian/system/world-experience-split.md").to_vec()),
-        ])).expect("validated bundled package"),
+        ])),
     ]
 }
 

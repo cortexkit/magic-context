@@ -71,6 +71,8 @@ pub mod count;
 pub(crate) mod docs_proposals;
 pub mod doctor;
 pub(crate) mod dreamer;
+#[cfg(test)]
+mod embedded_text_tests;
 pub mod embedding;
 /// Following Entorhinal's change markers over the bus.
 pub(crate) mod entorhinal_changes;

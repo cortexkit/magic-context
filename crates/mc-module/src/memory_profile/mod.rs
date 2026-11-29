@@ -15,6 +15,14 @@ mod resolve;
 mod schema;
 mod stretch_prompts;
 
+#[cfg(test)]
+pub(crate) use self::{
+    bundled::embedded_packages,
+    history::BUNDLED,
+    schema::SCHEMA_JSON,
+    stretch_prompts::{FIRST, SHORTEN, SYSTEM},
+};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

@@ -29,3 +29,36 @@ crates/mc-module/assets/catalog_tools_only*.txt text eol=lf
 # The module embeds these prompt files as written and a test pins their bytes.
 # A CRLF checkout on Windows would send different prompts and fail that test.
 crates/mc-module/src/memory_profile/stretch-prompts/* text eol=lf
+
+# Bundled profiles and frames feed model prompts. Profile manifests and their
+# members are also verified against digests of the original bytes.
+crates/mc-module/profiles/** text eol=lf
+crates/mc-module/frames/** text eol=lf
+
+# The module embeds these catalogs, settings, and defaults, and doctor emits
+# its manifest byte for byte.
+crates/mc-module/assets/tool_catalog_v1.json text eol=lf
+crates/mc-module/assets/settings-schema.json text eol=lf
+crates/mc-module/src/memory_profile/history.json text eol=lf
+crates/mc-module/doctor-manifest.json text eol=lf
+
+# ck-mc embeds these shared calibration and schema inputs. Its parity tests
+# also read the reference seeds and the plugin's turn-two scoring SQL.
+packages/plugin/src/hooks/magic-context/tokenizer-calibration-seeds.json text eol=lf
+packages/plugin/src/features/magic-context/storage-db.ts text eol=lf
+packages/plugin/src/features/magic-context/migrations.ts text eol=lf
+packages/plugin/src/hooks/magic-context/reference-seeds.source.xml text eol=lf
+packages/plugin/src/features/magic-context/memory/turn-two-scoring.ts text eol=lf
+
+# These fixtures are embedded by module tests. The docs maintenance tests
+# also embed the real architecture document and verify the proposed bytes.
+crates/mc-module/src/dreamer/lab/fixtures/PERSONA.md text eol=lf
+crates/mc-module/src/dreamer/lab/fixtures/first-message.md text eol=lf
+crates/mc-module/src/summary/stretch/print/no-text-history-f5c471da89.json text eol=lf
+crates/mc-module/src/summary/two_pass/envelope_goldens.json text eol=lf
+crates/mc-module/src/summary/two_pass/text_goldens.json text eol=lf
+crates/mc-module/tests/fixtures/chunk-embedding.json text eol=lf
+crates/mc-module/tests/fixtures/turn-one-anchor-goldens.json text eol=lf
+tests/fixtures/calibration-resolver.json text eol=lf
+tests/fixtures/decision-calibration.json text eol=lf
+/ARCHITECTURE.md text eol=lf
