@@ -231,6 +231,7 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
         cortexkit_role_compaction::COMPACTION_STATEMENT_SEQ_PROVIDES.to_owned(),
         "mc-app-read/v1".to_owned(),
         "mc-context-read/v1".to_owned(),
+        "doctor/v1".to_owned(),
         cortexkit_role_user_commands::PROVIDES.to_owned(),
         // Core finds tool providers and step-transform providers in
         // the daemon's module catalog by these claims, before it calls
@@ -4251,6 +4252,25 @@ mod manifest_tests {
                 .any(|claim| claim.ends_with("-provider/v1") && *claim != "tool-provider/v1"),
             "an old contract version is still claimed: {provides:?}"
         );
+    }
+
+    #[test]
+    fn the_manifest_advertises_doctor_checks_with_or_without_agent_data() {
+        for agent_data in [false, true] {
+            let manifest =
+                serde_json::to_value(super::manifest_for("magic-context", agent_data)).unwrap();
+            let claims = manifest["capabilities"]["provides"]
+                .as_array()
+                .expect("the module manifest should expose capability claims");
+            assert_eq!(
+                claims
+                    .iter()
+                    .filter(|claim| claim.as_str() == Some("doctor/v1"))
+                    .count(),
+                1,
+                "ck doctor expects exactly one doctor/v1 capability (agent_data={agent_data})"
+            );
+        }
     }
 
     /// ck-mc declares that it can serve over the private registration
