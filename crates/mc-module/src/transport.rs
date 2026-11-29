@@ -201,6 +201,7 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
     });
     let mut claims = vec![
         subc_protocol::peer::OBSERVED_PEER_CAPABILITY.to_owned(),
+        subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_owned(),
         COMPACTION_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_OMITTED_PARTS_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES.to_owned(),
@@ -1718,6 +1719,7 @@ fn handler_slots(pools: &[subc_client_rs::RequestPoolSnapshot]) -> String {
 struct AppCaller {
     principal: Principal,
     harness: String,
+    operator_app: Option<String>,
     /// Whether the route is ck-mc's management surface. Only a Direct caller
     /// on the internal service reaches every app read; every other caller
     /// gets the list for its kind, whichever surface it bound.
@@ -1725,6 +1727,28 @@ struct AppCaller {
 }
 
 impl AppCaller {
+    fn log_bind(&self) {
+        let caller_kind = if matches!(self.principal, Principal::Direct) {
+            "direct"
+        } else if self.relayed_as("fed-phone:") {
+            "phone"
+        } else {
+            "remote_desktop"
+        };
+        let surface = if self.management {
+            "management"
+        } else {
+            "mc-app-read/v1"
+        };
+        tracing::info!(
+            caller_kind,
+            stamped = self.operator_app.is_some(),
+            app = self.operator_app.as_deref().unwrap_or("none"),
+            surface,
+            "ck-mc: app read route admitted"
+        );
+    }
+
     fn allowed(&self) -> bool {
         if matches!(self.principal, Principal::Direct) {
             crate::app_read::DEVELOPMENT_ADMITS_DIRECT
@@ -1911,6 +1935,11 @@ fn app_admission(request: &RouteBindRequest) -> Result<AppCaller, Refusal> {
     let caller = AppCaller {
         principal: request.principal.clone().ok_or_else(refused)?,
         harness: request.identity.harness.clone(),
+        operator_app: request
+            .peer
+            .operator_app
+            .as_ref()
+            .map(|stamp| stamp.app.clone()),
         management,
     };
     if !caller.allowed() {
@@ -2821,6 +2850,7 @@ impl ModuleHandler for Handler {
         {
             return match app_admission(request) {
                 Ok(caller) => {
+                    caller.log_bind();
                     self.app_bound
                         .lock()
                         .expect("app routes")
@@ -3531,6 +3561,10 @@ mod agent_surface_tests {
 #[cfg(test)]
 #[path = "transport_app_relay_tests.rs"]
 mod app_relay_tests;
+
+#[cfg(test)]
+#[path = "transport_operator_app_tests.rs"]
+mod operator_app_tests;
 
 #[cfg(test)]
 mod app_read_tests {

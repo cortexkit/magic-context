@@ -3111,6 +3111,7 @@ const TEMPLATE_DATA = [
 "WARN tag owner warm-up failed: \x01",
 "\x01, job n/a; no pool refresh yet",
 "[magic-context] storage error:",
+"ck-mc: app read route admitted",
 "ck-mc: app replica load failed",
 "ck-mc: session: summary failed",
 "hidden child tool call refused",

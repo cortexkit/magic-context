@@ -1,0 +1,28 @@
+{
+  "admission_facts": {
+    "schema": 1,
+    "verified_class": "member"
+  },
+  "consumer_capabilities": [
+    "elicitation",
+    "roots"
+  ],
+  "epoch": 7,
+  "identity": {
+    "harness": "opencode",
+    "session": "session-0001"
+  },
+  "op": "route.bind",
+  "operator_app": {
+    "app": "alfonso-desktop",
+    "pid": 4242
+  },
+  "principal": {
+    "kind": "direct"
+  },
+  "route_channel": 42,
+  "target": {
+    "kind": "tool_provider",
+    "module_id": "aft-tools"
+  }
+}
