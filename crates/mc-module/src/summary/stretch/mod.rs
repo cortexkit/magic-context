@@ -19,6 +19,7 @@ pub(crate) use {
     store::HistoryStretch,
 };
 
+pub mod lab;
 pub(crate) mod print;
 pub(crate) mod write;
 

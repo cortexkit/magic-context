@@ -58,8 +58,13 @@ impl fmt::Debug for CliPathRefusal {
 impl Error for CliPathRefusal {}
 
 fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("lab"))
+        && args.peek().is_some_and(|arg| arg == "history")
+    {
+        return Ok(mc_module::summary::history_lab::run(args.skip(1)));
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("rollback-context-113")) {
         return Ok(match rollback_context_113(args) {
             Ok(message) => {
