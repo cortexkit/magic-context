@@ -1,0 +1,5 @@
+{
+  "name": "page-out-of-range",
+  "request": {"method":"embed.result","params":{"job_id":"job-paged-sample","page":3}},
+  "response": {"code":"invalid_request","message":"embed.result page 3 is outside available page_count 3"}
+}
