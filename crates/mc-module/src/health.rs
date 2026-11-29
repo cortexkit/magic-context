@@ -12,6 +12,7 @@ pub(crate) struct Health {
     pub(crate) dreamer_enabled: bool,
     pub(crate) bus_connected: bool,
     pub(crate) bus_unreachable: bool,
+    pub(crate) sharing: crate::replica::sharing::State,
     pub(crate) settings_source: SettingsSource,
     #[cfg(feature = "memory-replica")]
     pub(crate) replica: Option<std::sync::Arc<crate::replica::health::Health>>,
@@ -36,7 +37,7 @@ impl Health {
 
         // Store constructors check or set the exact schema versions before
         // returning a handle. The schema cannot change while ck-mc serves it.
-        let metrics = json!({
+        let mut metrics = json!({
             "headline": ["session_count", "bus_connected", "context_db_schema_version", "sessions_db_schema_version", "dreamer_enabled", "settings_source"],
             "session_count": self.session_count,
             "bus_connected": self.bus_connected,
@@ -54,16 +55,22 @@ impl Health {
             "bus": {"connected": self.bus_connected},
         });
         #[cfg(feature = "memory-replica")]
-        let metrics = {
-            let mut metrics = metrics;
+        {
             metrics["replica"] = replica(self.replica.as_deref(), &mut reasons);
             metrics["replica_unsent_count"] = metrics["replica"]["unsent_count"].clone();
             metrics["replica_epoch_holds"] = metrics["replica"]["epoch_holds"]["count"].clone();
             let headline = metrics["headline"].as_array_mut().expect("headline array");
             headline.push(json!("replica_unsent_count"));
             headline.push(json!("replica_epoch_holds"));
-            metrics
-        };
+        }
+        let waiting = metrics["replica"]["unsent_count"]
+            .as_u64()
+            .unwrap_or_default();
+        metrics["memory_sharing"] = json!(self.sharing.headline(waiting));
+        metrics["headline"]
+            .as_array_mut()
+            .expect("headline array")
+            .push(json!("memory_sharing"));
 
         let (status, detail) = if reasons.is_empty() {
             (HealthStatus::Ok, None)

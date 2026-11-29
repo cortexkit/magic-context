@@ -506,6 +506,7 @@ struct Replica {
     load_failed: bool,
     store: Option<Connection>,
     context: Option<Connection>,
+    sharing: Arc<crate::replica::sharing::Sharing>,
     message_index: Option<Arc<crate::search::messages::IndexGeneration>>,
     message_coverage: std::cell::RefCell<crate::search::messages::Coverage>,
     watches: watch::Hub,
@@ -518,13 +519,14 @@ struct Replica {
 impl AppRead {
     #[cfg(test)]
     pub(crate) fn new(store: Option<PathBuf>, context: Option<PathBuf>) -> Self {
-        Self::with_message_index(store, context, None)
+        Self::with_message_index(store, context, None, Arc::default())
     }
 
     pub(crate) fn with_message_index(
         store: Option<PathBuf>,
         context: Option<PathBuf>,
         message_index: Option<Arc<crate::search::messages::IndexGeneration>>,
+        sharing: Arc<crate::replica::sharing::Sharing>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
@@ -552,6 +554,7 @@ impl AppRead {
                     load_failed: store_expected && store.is_none(),
                     store,
                     context,
+                    sharing,
                     message_index,
                     message_coverage: Default::default(),
                     watches: watch::Hub::new(),

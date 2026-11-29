@@ -82,6 +82,7 @@ pub(super) fn replica(context: Option<Connection>) -> Replica {
         snapshots: HashMap::from([(s.key.clone(), s)]),
         store: None,
         context,
+        sharing: Arc::default(),
         message_index: None,
         message_coverage: Default::default(),
         watches: watch::Hub::new(),
@@ -1084,6 +1085,73 @@ fn samples_v24() {
     add("search-not-sent", method, params, result);
 
     check_tagged_samples(&testdata, "v24", samples);
+}
+
+#[test]
+fn samples_v25() {
+    use crate::replica::sharing::State;
+
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v24"));
+    let fixture = super::fixture_tests::Fixture::new();
+    let mut replica = fixture.replica();
+    let conn = fixture.context();
+    conn.execute("DELETE FROM replica_outbox", []).unwrap();
+    let method = "memories.stats";
+    let params = json!({"level":"global"});
+    for (name, sharing, expected) in [
+        (
+            "memory-sharing-on",
+            State::On,
+            json!({"state":"on","waiting_changes":0}),
+        ),
+        (
+            "memory-sharing-disabled",
+            State::Disabled,
+            json!({"state":"off","reason":"disabled","waiting_changes":2}),
+        ),
+        (
+            "memory-sharing-not-set-up",
+            State::NotSetUp,
+            json!({"state":"off","reason":"not_set_up","waiting_changes":2}),
+        ),
+        (
+            "memory-sharing-unreachable",
+            State::Unreachable,
+            json!({"state":"waiting","reason":"unreachable","waiting_changes":2}),
+        ),
+        (
+            "memory-sharing-moving",
+            State::Moving,
+            json!({"state":"waiting","reason":"moving","waiting_changes":2}),
+        ),
+    ] {
+        if sharing == State::Disabled {
+            conn.execute_batch("INSERT INTO replica_outbox(kind, local_id, revision, base_revision, change, created_at, state, actor) VALUES
+                ('memory', 1001, 1, 0, 'create', 0, 'pending', 'test'),
+                ('memory', 1002, 1, 0, 'create', 0, 'sending', 'test');").unwrap();
+        }
+        replica.sharing.set(sharing);
+        let mut result = replica.read(method, &params).unwrap();
+        assert_eq!(result["memory_sharing"], expected);
+        // This is the same owner and the same reply apart from the new member.
+        let prior: Value = serde_json::from_slice(&samples["memories-stats-global.json"]).unwrap();
+        result["as_of_ms"] = prior["response"]["result"]["as_of_ms"].clone();
+        let mut prior_members = result.clone();
+        prior_members
+            .as_object_mut()
+            .unwrap()
+            .remove("memory_sharing");
+        assert_eq!(
+            serde_json::to_vec(&prior_members).unwrap(),
+            serde_json::to_vec(&prior["response"]["result"]).unwrap()
+        );
+
+        let sample = json!({"name":name,"request":{"method":method,"params":params},"response":{"result":result}});
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
+        assert!(samples.insert(format!("{name}.json"), bytes).is_none());
+    }
+    check_tagged_samples(&testdata, "v25", samples);
 }
 
 fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {

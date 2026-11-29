@@ -134,6 +134,7 @@ struct Inner<C> {
     dreamer: Option<Arc<crate::dreamer::engine::Engine>>,
     labs: Arc<crate::dreamer::lab::Registry>,
     dreamer_enabled: AtomicBool,
+    sharing: Arc<crate::replica::sharing::Sharing>,
     #[cfg(feature = "memory-replica")]
     replica_health: std::sync::OnceLock<Arc<crate::replica::health::Health>>,
     /// Wakes the rounds that move a 0.49 store's project rows when a Setup
@@ -326,10 +327,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             session_projects.clone(),
             journal.gate().clone(),
         );
+        let sharing = Arc::default();
         let app_read = crate::app_read::AppRead::with_message_index(
             store.as_ref().map(|s| s.path.clone()),
             db.as_ref().map(|d| d.path.clone()),
             db.as_ref().map(|d| d.message_index.clone()),
+            Arc::clone(&sharing),
         );
         let search = db.as_ref().map(|db| {
             crate::search::background::Background::new(
@@ -398,6 +401,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 dreamer,
                 labs: Arc::default(),
                 dreamer_enabled: AtomicBool::new(dreamer_enabled),
+                sharing,
                 #[cfg(feature = "memory-replica")]
                 replica_health: std::sync::OnceLock::new(),
                 legacy_wake: Arc::default(),
@@ -445,6 +449,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             dreamer_enabled: self.inner.dreamer_enabled.load(Ordering::Relaxed),
             bus_connected,
             bus_unreachable,
+            sharing: self.inner.sharing.get(),
             settings_source: self.inner.config.settings_source(),
             #[cfg(feature = "memory-replica")]
             replica: self.inner.replica_health.get().cloned(),
@@ -1255,7 +1260,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         bus: Arc<crate::bus::Bus>,
     ) -> Option<crate::replica::live::ReplicaTask> {
         let db = self.inner.db.clone()?;
-        let task = crate::replica::live::start(db, consumer, bus)?;
+        let task = crate::replica::live::start(db, consumer, bus, self.inner.sharing.clone())?;
         #[cfg(feature = "memory-replica")]
         let _ = self.inner.replica_health.set(Arc::clone(&task.health));
         Some(task)

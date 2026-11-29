@@ -74,29 +74,25 @@ impl Health {
 }
 
 fn read_store(conn: &mut rusqlite::Connection) -> rusqlite::Result<Store> {
-    const OUTBOX_BACKLOG: &str = "('pending', 'sending', 'too_large', 'unaddressable')";
+    let (unsent_count, local_only_count) = super::sharing::backlog(conn)?;
     // Older versions recorded these two kinds of harmless skips as refusals.
     // Do not count them as refusals while they age out of the table.
-    let mut store = conn.query_row(
-        &format!("SELECT (SELECT COUNT(*) FROM replica_outbox WHERE state IN {OUTBOX_BACKLOG}),
-                (SELECT COUNT(*) FROM replica_rejects
+    conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM replica_rejects
                   WHERE reason NOT GLOB 'a copy of *, applied here before: a send tried again after the hub''s duplicate window'
                     AND reason NOT GLOB 'a dreamer change written under generation *, older than generation * the stream holds a change of this row under'),
                 COALESCE((SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key = ?1), 0),
-                held_epoch, held_since FROM replica_state WHERE id = 1"),
+                 held_epoch, held_since FROM replica_state WHERE id = 1",
         [super::ROUTINE_SKIPS_KEY],
         |row| Ok(Store {
-            unsent_count: crate::store::read_unsigned(row, 0)?,
-            local_only_count: 0,
-            reject_count: crate::store::read_unsigned(row, 1)?,
-            routine_skip_count: crate::store::read_unsigned(row, 2)?,
-            hold: match crate::store::read_optional_unsigned(row, 3)? {
-                Some(epoch) => Some((epoch, row.get(4)?)),
+            unsent_count,
+            local_only_count,
+            reject_count: crate::store::read_unsigned(row, 0)?,
+            routine_skip_count: crate::store::read_unsigned(row, 1)?,
+            hold: match crate::store::read_optional_unsigned(row, 2)? {
+                Some(epoch) => Some((epoch, row.get(3)?)),
                 None => None,
             },
         }),
-    )?;
-    store.local_only_count = super::local_only_outbox_count(conn, OUTBOX_BACKLOG)?;
-    store.unsent_count -= store.local_only_count;
-    Ok(store)
+    )
 }

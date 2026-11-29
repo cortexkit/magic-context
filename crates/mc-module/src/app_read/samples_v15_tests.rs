@@ -75,7 +75,17 @@ async fn samples_v15() {
     let fixture = Fixture::new();
     let mut replica = fixture.replica();
     let mut read = |name: &str, method: &str, params: Value| -> Value {
-        let response = replica.read(method, &params);
+        let mut response = replica.read(method, &params);
+        // Freeze the historical envelope while still checking every member it had.
+        if method == "memories.stats" {
+            if let Ok(value) = &mut response {
+                assert!(value
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("memory_sharing")
+                    .is_some());
+            }
+        }
         let bytes = sample(name, method, &params, response.clone());
         assert!(
             samples.insert(format!("{name}.json"), bytes).is_none(),

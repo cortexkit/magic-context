@@ -55,7 +55,7 @@ async fn health_hook_reports_the_open_stores_and_in_memory_state() {
     assert_eq!(metrics["sessions"], json!({"count": 1}));
     assert_eq!(metrics["dreamer"], json!({"enabled": false}));
     assert_eq!(metrics["bus"], json!({"connected": false}));
-    let headline = vec![
+    let mut headline = vec![
         "session_count",
         "bus_connected",
         "context_db_schema_version",
@@ -64,11 +64,8 @@ async fn health_hook_reports_the_open_stores_and_in_memory_state() {
         "settings_source",
     ];
     #[cfg(feature = "memory-replica")]
-    let headline = [
-        headline,
-        vec!["replica_unsent_count", "replica_epoch_holds"],
-    ]
-    .concat();
+    headline.extend(["replica_unsent_count", "replica_epoch_holds"]);
+    headline.push("memory_sharing");
     assert_eq!(metrics["headline"], json!(headline));
     assert_eq!(metrics["session_count"], 1);
     assert_eq!(metrics["bus_connected"], false);
@@ -89,6 +86,76 @@ async fn health_hook_reports_the_open_stores_and_in_memory_state() {
     assert_eq!(metrics["replica"]["enabled"], false);
     #[cfg(not(feature = "memory-replica"))]
     assert!(metrics.get("replica").is_none());
+}
+
+#[tokio::test]
+async fn memory_sharing_health_headline_does_not_degrade_module_health() {
+    let dir = tempfile::tempdir().unwrap();
+    let handler = Handler::new(test_module(
+        Settings::default(),
+        Some(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap()),
+        Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
+    ));
+    let report = handler.health().await;
+    assert_eq!(report.status, HealthStatus::Ok);
+    assert_eq!(report.detail, None);
+    let metrics = report.metrics.unwrap();
+    assert!(metrics["headline"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("memory_sharing")));
+    let headline = metrics["memory_sharing"].as_str().unwrap();
+    if crate::replica::FEATURE {
+        assert_eq!(
+            headline,
+            "the hub is unreachable; 0 changes waiting to be shared"
+        );
+    } else {
+        assert_eq!(headline, "memory sharing is switched off");
+    }
+}
+
+#[tokio::test]
+async fn memory_sharing_does_not_change_a_saved_tool_answer_byte_for_byte() {
+    use crate::replica::sharing::State;
+
+    let mut replies = Vec::new();
+    for sharing in [State::On, State::NotSetUp] {
+        let dir = tempfile::tempdir().unwrap();
+        let module = test_module(
+            Settings::default(),
+            Some(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap()),
+            Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
+        );
+        module.inner.sharing.set(sharing);
+        let route = Route {
+            session: SessionRef::new("runner", "fixture", "tools"),
+            project: Some(crate::route::Project {
+                id: "pj-tools".into(),
+                root: dir.path().display().to_string(),
+            }),
+            workdir: Some(dir.path().display().to_string()),
+            agent_id: None,
+        };
+        let reply = module.tool(&route, "ctx_memory", json!({
+            "action":"write","category":"NAMING","content":"Use the same name on every computer."
+        })).await.unwrap();
+        assert!(reply.starts_with("Saved memory [ID:"), "{reply}");
+        let waiting = module
+            .context_store()
+            .unwrap()
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM replica_outbox WHERE state = 'pending'",
+                    [],
+                    |row| crate::store::read_unsigned::<u64>(row, 0),
+                )
+            })
+            .unwrap();
+        assert_eq!(waiting, 1);
+        replies.push(reply.into_bytes());
+    }
+    assert_eq!(replies[0], replies[1]);
 }
 
 #[tokio::test]

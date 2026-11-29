@@ -301,6 +301,40 @@ fn unreadable_journal_reports_only_its_path() {
 }
 
 #[test]
+fn memory_sharing_doctor_uses_a_recorded_refusal_not_the_absence_of_a_join() {
+    let f = Fixture::healthy();
+    let findings = || {
+        f.findings()
+            .into_iter()
+            .filter(|finding| finding.id().as_str() == "sharing.not_set_up")
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        findings().is_empty(),
+        "a new store does not prove the hub is absent"
+    );
+    f.context().execute(
+        "INSERT INTO schema_migrations_meta (key, value) VALUES ('replica_hub_not_set_up', '1')",
+        [],
+    ).unwrap();
+    let observed = findings();
+    if crate::replica::FEATURE {
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].severity(), Severity::Info);
+        assert!(observed[0].summary().contains("ck upgrade"));
+    } else {
+        assert!(observed.is_empty(), "sharing is disabled in this build");
+    }
+    f.context()
+        .execute(
+            "DELETE FROM schema_migrations_meta WHERE key = 'replica_hub_not_set_up'",
+            [],
+        )
+        .unwrap();
+    assert!(findings().is_empty());
+}
+
+#[test]
 fn sharing_reports_an_overdue_key_and_unsent_changes_without_payloads() {
     let f = Fixture::healthy();
     let conn = f.context();

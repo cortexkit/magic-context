@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cortexkit_bus_client::{ConnectionState, HubRef, HubUnavailableReason};
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
@@ -220,6 +221,8 @@ impl Delivery for Consumer {
 struct LinkState {
     changes: Mutex<Option<watch::Sender<u64>>>,
     refused: Mutex<Option<Refusal>>,
+    connection: watch::Sender<ConnectionState>,
+    hub_reads: AtomicUsize,
 }
 
 impl LinkState {
@@ -253,6 +256,19 @@ impl Link for FakeLink {
 
     fn changes(&self) -> watch::Receiver<u64> {
         self.changes.clone()
+    }
+
+    fn connection_state(&self) -> watch::Receiver<ConnectionState> {
+        self.state.connection.subscribe()
+    }
+
+    fn hub(&self) -> Option<HubRef> {
+        self.state.hub_reads.fetch_add(1, Ordering::SeqCst);
+        None
+    }
+
+    fn refusal(&self) -> Option<Refusal> {
+        self.state.refused.lock().unwrap().clone()
     }
 }
 
@@ -308,6 +324,8 @@ impl Connect for Fake {
         let state = Arc::new(LinkState {
             changes: Mutex::new(Some(changes)),
             refused: Mutex::new(None),
+            connection: watch::channel(ConnectionState::Connected).0,
+            hub_reads: AtomicUsize::new(0),
         });
         self.links.lock().unwrap().push(Arc::clone(&state));
         Ok(Box::new(FakeLink {
@@ -381,6 +399,7 @@ fn start(fake: &Arc<Fake>, db: &Arc<ContextDb>, wake: &Arc<Notify>) -> ReplicaTa
         epochs: Arc::new(super::epochs::UnknownEpochs),
         wake: Arc::clone(wake),
         epoch_wake: Arc::new(Notify::new()),
+        sharing: Arc::default(),
         #[cfg(feature = "memory-replica")]
         health: Arc::default(),
     })
@@ -406,7 +425,7 @@ fn the_hub_is_asked_again_after_five_seconds_doubling_to_five_minutes() {
             .collect::<Vec<_>>()
     };
     for refusal in [
-        Refusal::Unavailable,
+        Refusal::Unavailable(HubUnavailableReason::Unreachable),
         Refusal::Failed("timed out".into()),
         Refusal::NoBox("no bus".into()),
     ] {
@@ -423,7 +442,10 @@ fn the_hub_is_asked_again_after_five_seconds_doubling_to_five_minutes() {
 async fn while_the_hub_is_unavailable_nothing_is_sent_and_the_wait_is_logged_once() {
     let log = crate::test_log::capture();
     let server = Server::new();
-    let fake = Fake::new(&server, vec![Refusal::Unavailable; 4]);
+    let fake = Fake::new(
+        &server,
+        vec![Refusal::Unavailable(HubUnavailableReason::Unreachable); 4],
+    );
     let (db, _dir) = store();
     remember(&db, "Tabs, not spaces.");
     let task = start(&fake, &db, &Arc::new(Notify::new()));
@@ -509,7 +531,8 @@ async fn when_the_connections_maintenance_stops_the_hub_is_asked_for_again() {
     let task = start(&fake, &db, &Arc::new(Notify::new()));
     until(|| server.follows().len() == 1).await;
     let closed = Instant::now();
-    fake.link(0).close(Refusal::Unavailable);
+    fake.link(0)
+        .close(Refusal::Unavailable(HubUnavailableReason::Unreachable));
     until(|| server.follows().len() == 2).await;
     task.stop().await;
     assert_eq!(fake.asks(), 2);
@@ -602,6 +625,7 @@ async fn a_held_message_is_read_again_when_the_epoch_marker_changes() {
         epochs: Arc::new(super::epochs::UnknownEpochs),
         wake: Arc::new(Notify::new()),
         epoch_wake: Arc::clone(&epoch_wake),
+        sharing: Arc::default(),
         #[cfg(feature = "memory-replica")]
         health: Arc::default(),
     });
@@ -629,10 +653,128 @@ fn health_report(health: Arc<super::health::Health>) -> subc_client_rs::HealthRe
         dreamer_enabled: false,
         bus_connected: false,
         bus_unreachable: false,
+        sharing: super::sharing::State::default(),
         settings_source: crate::config::SettingsSource::Unmanaged,
         replica: Some(health),
     }
     .report()
+}
+
+#[tokio::test(start_paused = true)]
+async fn memory_sharing_recovers_when_a_hub_is_set_up_without_a_restart() {
+    use super::sharing::State;
+
+    let server = Server::new();
+    let fake = Fake::new(
+        &server,
+        vec![Refusal::Unavailable(HubUnavailableReason::NotSetUp)],
+    );
+    let (db, _dir) = store();
+    remember(&db, "Queue a change until the hub exists.");
+    let task = start(&fake, &db, &Arc::new(Notify::new()));
+    let marked = || {
+        db.with_connection(|conn| conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key = 'replica_hub_not_set_up' AND value = '1')",
+        [], |row| row.get::<_, bool>(0),
+    )).unwrap()
+    };
+    until(|| task.sharing.get() == State::NotSetUp).await;
+    assert!(marked());
+    assert_eq!(outbox(&db), ["pending"]);
+    assert_eq!(server.messages(), 0);
+
+    until(|| task.sharing.get() == State::On && server.messages() == 1).await;
+    assert!(!marked());
+    assert_eq!(fake.asks(), 2);
+    task.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn memory_sharing_follows_hub_state_and_only_reads_identity_on_installation() {
+    use super::sharing::State;
+
+    let server = Server::new();
+    let fake = Fake::new(&server, Vec::new());
+    let (db, _dir) = store();
+    let task = start(&fake, &db, &Arc::new(Notify::new()));
+    until(|| task.sharing.get() == State::On).await;
+    let link = fake.link(0);
+    assert_eq!(link.hub_reads.load(Ordering::SeqCst), 1);
+
+    link.connection
+        .send_replace(ConnectionState::Reconnecting { since_unix_ms: 1 });
+    until(|| task.sharing.get() == State::Unreachable).await;
+    *link.refused.lock().unwrap() = Some(Refusal::Unavailable(HubUnavailableReason::Moving));
+    until(|| task.sharing.get() == State::Moving).await;
+    assert_eq!(
+        link.hub_reads.load(Ordering::SeqCst),
+        1,
+        "timers did not read hub identity"
+    );
+
+    *link.refused.lock().unwrap() = None;
+    link.connection.send_replace(ConnectionState::Connected);
+    link.replace();
+    until(|| task.sharing.get() == State::On && link.hub_reads.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(fake.asks(), 1, "the installed link recovered in place");
+    task.stop().await;
+}
+
+#[cfg(feature = "memory-replica")]
+#[test]
+fn memory_sharing_health_words_match_each_state_and_only_bus_loss_degrades() {
+    use super::sharing::State;
+    use subc_client_rs::HealthStatus;
+
+    let (db, _dir) = store();
+    remember(&db, "First change still pending.");
+    remember(&db, "Second change still pending.");
+    let replica = Arc::new(super::health::Health::default());
+    replica.refresh(&db);
+    for (sharing, expected) in [
+        (State::On, "memory sharing is on"),
+        (State::Disabled, "memory sharing is switched off"),
+        (
+            State::NotSetUp,
+            "memory sharing is off on this computer until `ck upgrade` sets up a hub",
+        ),
+        (
+            State::Unreachable,
+            "the hub is unreachable; 2 changes waiting to be shared",
+        ),
+        (
+            State::Moving,
+            "the hub is moving; 2 changes waiting to be shared",
+        ),
+    ] {
+        for bus_unreachable in [false, true] {
+            let report = crate::health::Health {
+                context_open: true,
+                sessions_open: true,
+                session_count: 0,
+                dreamer_enabled: false,
+                bus_connected: false,
+                bus_unreachable,
+                sharing,
+                settings_source: crate::config::SettingsSource::Unmanaged,
+                replica: Some(replica.clone()),
+            }
+            .report();
+            assert_eq!(report.metrics.unwrap()["memory_sharing"], expected);
+            assert_eq!(
+                report.detail.as_deref(),
+                bus_unreachable.then_some("bus_unreachable")
+            );
+            assert_eq!(
+                report.status,
+                if bus_unreachable {
+                    HealthStatus::Degraded
+                } else {
+                    HealthStatus::Ok
+                }
+            );
+        }
+    }
 }
 
 #[cfg(feature = "memory-replica")]

@@ -119,7 +119,10 @@ impl Replica {
     /// `memories.stats {level, owner?}`: counts over the whole owner.
     pub(super) fn memories_stats(&self, p: &Map<String, Value>) -> Result<Value, Refusal> {
         let (level, owner) = self.memory_owner(p)?;
-        let conn = self.context()?;
+        let conn = self
+            .context()?
+            .unchecked_transaction()
+            .map_err(pages::store_error)?;
         let counts: Vec<(String, String, i64)> = conn
             .prepare(
                 "SELECT category, COALESCE(status, 'active'), COUNT(*) FROM memories
@@ -160,6 +163,13 @@ impl Replica {
                 .map_err(pages::store_error)?;
             reply["pending_observations"] = json!(pending);
         }
+        // This describes sharing on the computer, not the owner named by the read.
+        // Both words are open, so a later module may add a state or a reason.
+        // A reader treats an unknown state as waiting; an unknown reason under
+        // a known state keeps that state's meaning with no specific cause.
+        // waiting_changes is always present and is 0 when nothing waits.
+        let (waiting, _) = crate::replica::sharing::backlog(&conn).map_err(pages::store_error)?;
+        reply["memory_sharing"] = self.sharing.get().app(waiting);
         Ok(reply)
     }
 

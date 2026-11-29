@@ -60,6 +60,7 @@ pub mod nats;
 pub mod publish;
 pub mod schema;
 pub mod seal;
+pub(crate) mod sharing;
 pub mod snapshot;
 pub mod wire;
 

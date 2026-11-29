@@ -436,6 +436,14 @@ fn check_journal(data: &DataDir, path: &Path, budget: &Budget) -> Result<(), Jou
 }
 
 fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
+    if crate::replica::FEATURE && crate::replica::sharing::last_observed_not_set_up(conn)? {
+        findings.push(finding(
+            "sharing.not_set_up",
+            Severity::Info,
+            "The last hub check found no hub on this computer. Run `ck upgrade` to set one up.",
+            Vec::new(),
+        ));
+    }
     let hold: Option<(u64, i64)> = conn
         .query_row(
             "SELECT held_epoch, held_since FROM replica_state

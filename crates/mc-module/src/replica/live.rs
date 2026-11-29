@@ -36,16 +36,19 @@
 //!   unconfirmed publish is sent again under the same message id. The
 //!   consumer is removed and the hub connection closed.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use cortexkit_bus_client::{ConnectionState, HubRef, HubUnavailableReason};
 use tokio::sync::{watch, Notify};
 
 use super::epochs::FleetEpochs;
 use super::hub::Hub;
 use super::nats::{HubStream, JetStream, NatsHub};
 use super::seal::Sealer;
+use super::sharing::{Recorder, Sharing, State};
 use super::Replica;
 use crate::context_db::ContextDb;
 use crate::entorhinal_changes::{self, MarkerTask, WatchState};
@@ -105,13 +108,22 @@ impl Upkeep {
 pub(crate) enum Refusal {
     /// This computer's box id couldn't be learned from the bus.
     NoBox(String),
-    /// ck-bus has no hub link, or the vault's federation signer isn't
-    /// there yet.
-    Unavailable,
+    /// ck-bus supplied the reason the hub is unavailable.
+    Unavailable(HubUnavailableReason),
     /// ck-bus doesn't grant magic-context the hub.
     NotGranted,
     /// Anything else on the way to a connection.
     Failed(String),
+}
+
+impl Refusal {
+    fn sharing_state(&self) -> State {
+        match self {
+            Self::Unavailable(HubUnavailableReason::NotSetUp) => State::NotSetUp,
+            Self::Unavailable(HubUnavailableReason::Moving) => State::Moving,
+            _ => State::Unreachable,
+        }
+    }
 }
 
 /// How long to wait before asking for the hub again, after `attempt`
@@ -153,6 +165,15 @@ pub(crate) trait Link: Send + Sync {
     /// Changes when the connection was replaced; closes when the
     /// connection's credential maintenance stopped.
     fn changes(&self) -> watch::Receiver<u64>;
+
+    /// Observes reconnects even when the connection is not replaced.
+    fn connection_state(&self) -> watch::Receiver<ConnectionState>;
+
+    /// The identity of the installed hub, if the service names it.
+    fn hub(&self) -> Option<HubRef>;
+
+    /// The credential refusal, if any, cached by the client. This does no I/O.
+    fn refusal(&self) -> Option<Refusal>;
 }
 
 /// The hub through ck-bus: the box id from the module's bus account, and a
@@ -164,7 +185,7 @@ struct Ckbus {
 
 fn refusal(error: cortexkit_bus_client::Error) -> Refusal {
     match error {
-        cortexkit_bus_client::Error::HubUnavailable(_) => Refusal::Unavailable,
+        cortexkit_bus_client::Error::HubUnavailable(reason) => Refusal::Unavailable(reason),
         cortexkit_bus_client::Error::HubNotGranted => Refusal::NotGranted,
         other => Refusal::Failed(other.to_string()),
     }
@@ -199,6 +220,24 @@ impl Link for HubLink {
     fn changes(&self) -> watch::Receiver<u64> {
         self.0.connection_changes()
     }
+
+    fn connection_state(&self) -> watch::Receiver<ConnectionState> {
+        self.0.connection_state()
+    }
+
+    fn hub(&self) -> Option<HubRef> {
+        self.0.hub()
+    }
+
+    fn refusal(&self) -> Option<Refusal> {
+        self.0.client().err().map(refusal)
+    }
+}
+
+fn report_hub_replacement(old: Option<&HubRef>, new: Option<&HubRef>) {
+    if old.zip(new).is_some_and(|(old, new)| old.id() != new.id()) {
+        tracing::debug!("ck-mc: replica: the installed hub identity changed");
+    }
 }
 
 /// The running task, until it is stopped.
@@ -207,6 +246,8 @@ pub struct ReplicaTask {
     handle: tokio::task::JoinHandle<()>,
     #[cfg(feature = "memory-replica")]
     pub(crate) health: Arc<super::health::Health>,
+    #[cfg(test)]
+    pub(crate) sharing: Arc<Sharing>,
     /// The watch on Entorhinal's fleet epoch marker, ended with the task.
     marker: Option<MarkerTask>,
 }
@@ -218,6 +259,8 @@ impl ReplicaTask {
             stop,
             #[cfg(feature = "memory-replica")]
             health: Arc::clone(&live.health),
+            #[cfg(test)]
+            sharing: Arc::clone(&live.sharing),
             handle: tokio::spawn(live.run(stopped)),
             marker: None,
         }
@@ -238,10 +281,11 @@ impl ReplicaTask {
 /// Start the replica task on `db`, in a build with the `memory-replica`
 /// feature; `None` without it. Memory changes this computer's writers
 /// report wake the task's next round.
-pub fn start(
+pub(crate) fn start(
     db: Arc<ContextDb>,
     consumer: crate::transport::SharedConsumer,
     bus: Arc<crate::bus::Bus>,
+    sharing: Arc<Sharing>,
 ) -> Option<ReplicaTask> {
     if !super::switch_from_build() {
         return None;
@@ -269,6 +313,7 @@ pub fn start(
         epochs,
         wake,
         epoch_wake,
+        sharing,
         #[cfg(feature = "memory-replica")]
         health: Arc::default(),
     });
@@ -287,6 +332,7 @@ pub(crate) struct Live {
     pub(crate) wake: Arc<Notify>,
     /// Signalled when Entorhinal's fleet epoch marker changes.
     pub(crate) epoch_wake: Arc<Notify>,
+    pub(crate) sharing: Arc<Sharing>,
     #[cfg(feature = "memory-replica")]
     pub(crate) health: Arc<super::health::Health>,
 }
@@ -320,7 +366,7 @@ impl Reporter {
     fn refused(&mut self, refusal: &Refusal) {
         let phase = match refusal {
             Refusal::NoBox(_) => Phase::NoBox,
-            Refusal::Unavailable => Phase::Unavailable,
+            Refusal::Unavailable(_) => Phase::Unavailable,
             Refusal::NotGranted => Phase::NotGranted,
             Refusal::Failed(_) => Phase::Failed,
         };
@@ -334,7 +380,7 @@ impl Reporter {
                 reason = %why,
                 "ck-mc: replica: this computer's box id is unknown; memories are not shared and changes wait in the outbox until the bus names it"
             ),
-            Refusal::Unavailable => tracing::info!(
+            Refusal::Unavailable(_) => tracing::info!(
                 "ck-mc: replica: the hub is not available (no hub link yet, or the vault's federation signer is not there yet); changes wait in the outbox, and ck-bus is asked again"
             ),
             Refusal::NotGranted => tracing::warn!(
@@ -404,6 +450,7 @@ impl Live {
     pub(crate) async fn run(self, mut stop: watch::Receiver<bool>) {
         let mut report = Reporter::new();
         let mut upkeep = Upkeep::default();
+        let mut recorder = Recorder::default();
         let mut box_id: Option<String> = None;
         let mut attempt = 0;
         loop {
@@ -415,15 +462,20 @@ impl Live {
                 Some(Err(refusal)) => refusal,
                 Some(Ok((box_id, link))) => {
                     attempt = 0;
-                    match self
-                        .serve(&box_id, link.as_ref(), &mut report, &mut upkeep, &mut stop)
-                        .await
-                    {
+                    // Watch while rounds are in flight without cancelling a
+                    // read or send just to update the status surfaces.
+                    let result = tokio::select! {
+                        biased;
+                        never = self.observe_link(link.as_ref(), &mut recorder) => match never {},
+                        result = self.serve(&box_id, link.as_ref(), &mut report, &mut upkeep, &mut stop) => result,
+                    };
+                    match result {
                         None => return,
                         Some(refusal) => refusal,
                     }
                 }
             };
+            self.observe(&mut recorder, refusal.sharing_state());
             report.refused(&refusal);
             let pause = retry_after(&refusal, attempt);
             attempt = attempt.saturating_add(1);
@@ -434,6 +486,48 @@ impl Live {
                 return;
             }
         }
+    }
+
+    fn observe(&self, recorder: &mut Recorder, state: State) {
+        self.sharing.set(state);
+        recorder.observe(&self.db, state);
+    }
+
+    async fn observe_link(&self, link: &dyn Link, recorder: &mut Recorder) -> Infallible {
+        let mut changes = link.changes();
+        changes.borrow_and_update();
+        let mut connection = link.connection_state();
+        let mut hub = link.hub();
+        loop {
+            let connected = *connection.borrow_and_update() == ConnectionState::Connected;
+            let state = match link.refusal() {
+                Some(refusal) => refusal.sharing_state(),
+                None if connected => State::On,
+                None => State::Unreachable,
+            };
+            self.observe(recorder, state);
+            tokio::select! {
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let next = link.hub();
+                    report_hub_replacement(hub.as_ref(), next.as_ref());
+                    hub = next;
+                }
+                changed = connection.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                // A credential refusal can gain a more specific reason while
+                // the connection is still in the same outage. Read the cached
+                // refusal again, but never read the hub identity on this timer.
+                () = tokio::time::sleep(IDLE) => {}
+            }
+        }
+        // The serving loop handles stopped credential maintenance.
+        std::future::pending().await
     }
 
     /// The box id, learned once, and a hub connection.

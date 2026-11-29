@@ -1,0 +1,137 @@
+//! The computer's last observed sharing state. Reading it never contacts the hub.
+
+use rusqlite::Connection;
+use serde_json::{json, Value};
+use tokio::sync::watch;
+
+use crate::context_db::ContextDb;
+
+const NOT_SET_UP_KEY: &str = "replica_hub_not_set_up";
+const OUTBOX_BACKLOG: &str = "('pending', 'sending', 'too_large', 'unaddressable')";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum State {
+    On,
+    Disabled,
+    NotSetUp,
+    Unreachable,
+    Moving,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        if super::FEATURE {
+            Self::Unreachable
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+impl State {
+    pub(crate) fn headline(self, waiting: u64) -> String {
+        let changes = if waiting == 1 { "change" } else { "changes" };
+        match self {
+            Self::On => "memory sharing is on".into(),
+            Self::Disabled => "memory sharing is switched off".into(),
+            Self::NotSetUp => {
+                "memory sharing is off on this computer until `ck upgrade` sets up a hub".into()
+            }
+            Self::Unreachable => {
+                format!("the hub is unreachable; {waiting} {changes} waiting to be shared")
+            }
+            Self::Moving => format!("the hub is moving; {waiting} {changes} waiting to be shared"),
+        }
+    }
+
+    pub(crate) fn app(self, waiting_changes: u64) -> Value {
+        let (state, reason) = match self {
+            Self::On => ("on", None),
+            Self::Disabled => ("off", Some("disabled")),
+            Self::NotSetUp => ("off", Some("not_set_up")),
+            Self::Unreachable => ("waiting", Some("unreachable")),
+            Self::Moving => ("waiting", Some("moving")),
+        };
+        let mut value = json!({"state":state,"waiting_changes":waiting_changes});
+        if let Some(reason) = reason {
+            value["reason"] = json!(reason);
+        }
+        value
+    }
+}
+
+pub(crate) struct Sharing(watch::Sender<State>);
+
+impl Default for Sharing {
+    fn default() -> Self {
+        Self(watch::channel(State::default()).0)
+    }
+}
+
+impl Sharing {
+    pub(crate) fn get(&self) -> State {
+        *self.0.borrow()
+    }
+
+    pub(crate) fn set(&self, state: State) {
+        self.0.send_if_modified(|current| {
+            if *current == state {
+                return false;
+            }
+            *current = state;
+            true
+        });
+    }
+}
+
+/// Only a refusal explicitly naming a missing hub is useful to the offline
+/// doctor. Record it in the existing key/value table and clear it on the next
+/// different observation. A fresh process has not observed anything yet.
+#[derive(Default)]
+pub(super) struct Recorder(Option<bool>);
+
+impl Recorder {
+    pub(super) fn observe(&mut self, db: &ContextDb, state: State) {
+        let not_set_up = state == State::NotSetUp;
+        if self.0 == Some(not_set_up) {
+            return;
+        }
+        let result = db.with_connection(|conn| {
+            if not_set_up {
+                conn.execute(
+                    "INSERT OR IGNORE INTO schema_migrations_meta(key, value) VALUES (?1, '1')",
+                    [NOT_SET_UP_KEY],
+                )
+            } else {
+                conn.execute(
+                    "DELETE FROM schema_migrations_meta WHERE key = ?1",
+                    [NOT_SET_UP_KEY],
+                )
+            }
+        });
+        if result.is_ok() {
+            self.0 = Some(not_set_up);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn last_observed_not_set_up(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key = ?1 AND value = '1')",
+        [NOT_SET_UP_KEY],
+        |row| row.get(0),
+    )
+}
+
+/// `(waiting to share, local only)`, from one read transaction or the writer's
+/// connection. The latter is held by the replica when it samples health.
+pub(crate) fn backlog(conn: &Connection) -> rusqlite::Result<(u64, u64)> {
+    let all: u64 = conn.query_row(
+        &format!("SELECT COUNT(*) FROM replica_outbox WHERE state IN {OUTBOX_BACKLOG}"),
+        [],
+        |row| crate::store::read_unsigned(row, 0),
+    )?;
+    let local_only = super::local_only_outbox_count(conn, OUTBOX_BACKLOG)?;
+    Ok((all - local_only, local_only))
+}

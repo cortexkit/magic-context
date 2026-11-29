@@ -15,6 +15,73 @@ fn ids(page: &Value, list: &str) -> Vec<i64> {
 }
 
 #[test]
+fn memory_sharing_stats_has_the_same_computer_state_for_every_owner() {
+    let fixture = Fixture::new();
+    fixture.context().execute_batch(
+        "DELETE FROM replica_outbox;
+         INSERT INTO replica_outbox(kind, local_id, revision, base_revision, change, created_at, state, actor) VALUES
+            ('memory', 1001, 1, 0, 'create', 0, 'pending', 'test'),
+            ('memory', 1002, 1, 0, 'create', 0, 'sending', 'test'),
+            ('memory', 1003, 1, 0, 'create', 0, 'published', 'test');",
+    ).unwrap();
+    let mut replica = fixture.replica();
+    let expected = if crate::replica::FEATURE {
+        json!({"state":"waiting","reason":"unreachable","waiting_changes":2})
+    } else {
+        json!({"state":"off","reason":"disabled","waiting_changes":2})
+    };
+    for params in [
+        json!({"level":"project","owner":PROJECT}),
+        json!({"level":"workspace","owner":"ws-sample"}),
+        json!({"level":"global"}),
+    ] {
+        let reply = read(&mut replica, "memories.stats", params).unwrap();
+        assert_eq!(reply["memory_sharing"], expected);
+    }
+}
+
+#[tokio::test]
+async fn memory_sharing_stats_uses_the_same_read_deadline_when_the_hub_is_unreachable() {
+    use crate::replica::sharing::{Sharing, State};
+    use std::time::Duration;
+
+    let fixture = Fixture::new();
+    let sharing = Arc::new(Sharing::default());
+    let reader = AppRead::with_message_index(
+        Some(fixture.dir.path().join("sessions.db")),
+        Some(fixture.dir.path().join("context.db")),
+        None,
+        sharing.clone(),
+    );
+    // Both calls use the same in-process projection with no hub or bus client
+    // to consult. They must answer within the same read deadline.
+    let mut before = None;
+    for (state, expected) in [(State::On, "on"), (State::Unreachable, "waiting")] {
+        sharing.set(state);
+        let mut reply = tokio::time::timeout(
+            Duration::from_secs(1),
+            reader.read("memories.stats", json!({"level":"global"})),
+        )
+        .await
+        .expect("the app read did not wait on the hub")
+        .unwrap();
+        let sharing = reply
+            .as_object_mut()
+            .unwrap()
+            .remove("memory_sharing")
+            .unwrap();
+        assert_eq!(sharing["state"], expected);
+        reply.as_object_mut().unwrap().remove("as_of_ms");
+        let bytes = serde_json::to_vec(&reply).unwrap();
+        if let Some(before) = &before {
+            assert_eq!(&bytes, before, "existing members stay byte-identical");
+        } else {
+            before = Some(bytes);
+        }
+    }
+}
+
+#[test]
 fn stats_count_the_whole_owner_and_only_the_person_has_pending_observations() {
     let fixture = Fixture::new();
     let mut replica = fixture.replica();
