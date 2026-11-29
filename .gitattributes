@@ -21,3 +21,7 @@ packages/plugin/scripts/fixtures/cache-bust-runner-structured.log.txt text eol=l
 
 # The tool catalog embeds these bytes and hashes them into its text revision.
 crates/mc-module/assets/catalog_tools_only*.txt text eol=lf
+
+# The module embeds these prompt files as written and a test pins their bytes.
+# A CRLF checkout on Windows would send different prompts and fail that test.
+crates/mc-module/src/memory_profile/stretch-prompts/* text eol=lf
