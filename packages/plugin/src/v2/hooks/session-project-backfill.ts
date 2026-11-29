@@ -14,7 +14,8 @@ import type { V2StoreReader } from "../store-reader";
  * `session_v2`, so sessions created before the plugin started recording the
  * binding (or while it could not) stayed projectless: the Dashboard groups
  * sessions into projects only through `session_projects`. The backfill records
- * completion per harness, so this pass runs to completion once per store.
+ * completion separately for each harness and home-project mode. Within one
+ * mode, only missing directories make a completed pass eligible to run again.
  */
 export function runV2SessionProjectBackfill(
     db: Database,
