@@ -204,9 +204,14 @@ pub(crate) fn resolve(
 
 /// The profile a session's prompts render from: the one its memory context
 /// chose, or the bundled coding profile when it chose none (no context yet, or
-/// a pin that is in conflict, blocked, unavailable or unresolved). The module
-/// installs no profiles of its own yet, so a chosen profile is always one of
-/// the bundled packages.
+/// a pin that is in conflict, blocked, unavailable or unresolved) or chose
+/// one this computer no longer has under the same name, version and digest.
+/// A chosen profile is a bundled package or one of the [`installed`]
+/// profiles. The choice never picks an installed profile under a bundled
+/// package's name, so a bundled name is looked up among the bundled
+/// packages only.
+///
+/// [`installed`]: super::installed
 pub(crate) fn prompt_profile(context: Option<&MemoryContext>) -> super::Result<Profile> {
     let chosen = context.and_then(|context| {
         let pin = &context.profile;
@@ -216,11 +221,16 @@ pub(crate) fn prompt_profile(context: Option<&MemoryContext>) -> super::Result<P
             pin.digest.as_ref()?,
         );
         let packages = bundled::packages();
-        let at = packages
+        let bundled = packages
             .iter()
-            .position(|p| p.env["name"] == name.as_str() && p.env["version"] == version.as_str())?;
-        let profile = bundled::kept_chain(&packages[..=at]).ok()?;
-        (&profile.digest == digest).then_some(profile)
+            .position(|p| p.env["name"] == name.as_str() && p.env["version"] == version.as_str())
+            .and_then(|at| bundled::kept_chain(&packages[..=at]).ok());
+        match bundled {
+            Some(profile) => (&profile.digest == digest).then_some(profile),
+            None => super::installed().into_iter().find(|profile| {
+                (&profile.name, &profile.version, &profile.digest) == (name, version, digest)
+            }),
+        }
     });
     match chosen {
         Some(profile) => Ok(profile),

@@ -42,6 +42,57 @@ pub(crate) fn bundled_swe() -> Result<Profile> {
     bundled::swe()
 }
 
+/// The memory profiles installed on this computer besides the bundled
+/// ones, which a session's profile choice may pick and its prompts render
+/// from. The module has no loader for them yet and reads none from disk, so
+/// outside tests there are none. A test installs its own with
+/// [`install`], for the whole test process.
+pub(crate) fn installed() -> Vec<Profile> {
+    #[cfg(test)]
+    {
+        registry::profiles()
+    }
+    #[cfg(not(test))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+pub(crate) use registry::install;
+
+/// The profiles tests install, kept for the whole test process. Installing
+/// only adds, and a profile is kept under its digest, so a test that
+/// installs a profile never replaces another test's. Tests find their
+/// profile by name, version and digest, so the others don't disturb them.
+#[cfg(test)]
+mod registry {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+
+    use super::Profile;
+
+    static INSTALLED: Mutex<BTreeMap<String, Profile>> = Mutex::new(BTreeMap::new());
+
+    /// Install `profile` for every later choice in this process.
+    pub(crate) fn install(profile: Profile) {
+        INSTALLED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(profile.digest.clone())
+            .or_insert(profile);
+    }
+
+    pub(super) fn profiles() -> Vec<Profile> {
+        INSTALLED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+}
+
 /// Why a profile package or chain was rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Refusal {

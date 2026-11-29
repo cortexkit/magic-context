@@ -479,6 +479,35 @@ fn a_pinned_profile_is_loaded_once_not_per_call() {
     assert_eq!(load::chain_loads(), before, "a chain was loaded again");
 }
 
+/// A profile installed on this computer is one the choice by domain may
+/// pick, and a session whose context chose it renders from it again, found
+/// by the name, version and digest its context recorded. A context that
+/// recorded another digest renders from the bundled coding profile.
+#[test]
+fn an_installed_profile_is_chosen_and_found_again_by_its_digest() {
+    let legal = legal();
+    install(legal.clone());
+    let context = resolve(
+        &project(Some("@acme/domain-legal")),
+        &session(vec![]),
+        &installed(),
+    );
+    assert_eq!(context.profile.state, "resolved");
+    assert_eq!(
+        context.profile.resolution.as_deref(),
+        Some("domain_default")
+    );
+    assert_eq!(context.profile.digest.as_ref(), Some(&legal.digest));
+    assert_eq!(prompt_profile(Some(&context)).unwrap().digest, legal.digest);
+
+    let mut other = context.clone();
+    other.profile.digest = Some("0".repeat(64));
+    assert_eq!(
+        prompt_profile(Some(&other)).unwrap().digest,
+        bundled::swe().unwrap().digest
+    );
+}
+
 /// A session keeps the memory context it got at its start. One stored
 /// before the bundled profiles changed names a version and digest no
 /// bundled profile has any more: its prompts and categories come from the
