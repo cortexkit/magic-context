@@ -1,5 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import { appendCompartments } from "@magic-context/core/features/magic-context/compartment-storage";
+import {
+	insertTag,
+	markTagDropped,
+} from "@magic-context/core/features/magic-context/storage-tags";
 import { createTagger } from "@magic-context/core/features/magic-context/tagger";
 import {
 	getRawSessionMessageCount,
@@ -41,6 +45,151 @@ async function execute(params: {
 function textOf(result: Awaited<ReturnType<typeof execute>>): string {
 	return (result.content[0] as { text: string }).text;
 }
+
+it("Pi recovers a dropped live range and refuses a present one without materializing the raw provider", async () => {
+	const db = createTestDb();
+	const sessionId = "ses-pi-range-visibility";
+	const ctx = fakeContext(
+		sessionId,
+		process.cwd(),
+		["earlier", "removed", "present"],
+		[
+			userMessage("earlier discussion", 1),
+			userMessage("removed details", 2),
+			userMessage("present prompt", 3),
+		],
+	);
+	const read = async (ordinal: number) =>
+		textOf(
+			await createCtxExpandTool({ db }).execute(
+				"expand",
+				{ start: ordinal, end: ordinal },
+				new AbortController().signal,
+				undefined,
+				ctx as never,
+			),
+		);
+	try {
+		appendCompartments(db, sessionId, [
+			{
+				sequence: 0,
+				startMessage: 1,
+				endMessage: 1,
+				startMessageId: "earlier",
+				endMessageId: "earlier",
+				title: "Earlier",
+				content: "Earlier",
+			},
+		]);
+		insertTag(db, sessionId, "removed:p0", "message", 60, 1);
+		markTagDropped(db, sessionId, 1);
+		expect(await read(2)).toContain("removed details");
+		const unregister = setRawMessageProvider(sessionId, {
+			readMessages: () => {
+				throw new Error("whole history read");
+			},
+		});
+		try {
+			expect(await read(3)).toBe(
+				"Range 3-3 is entirely within the live tail (after the last compacted message 1); those messages are already visible in context.",
+			);
+		} finally {
+			unregister();
+		}
+	} finally {
+		db.close();
+	}
+});
+
+async function withUnresolvedPiRange(
+	resolvedPrefix: boolean,
+	check: (
+		read: (start: number, end: number) => Promise<string>,
+	) => Promise<void>,
+) {
+	const db = createTestDb();
+	const sessionId = "ses-pi-unresolved-expansion";
+	const ctx = fakeContext(
+		sessionId,
+		process.cwd(),
+		["a", "b", "c"],
+		[
+			userMessage("earlier raw text", 1),
+			userMessage("dropped raw text", 2),
+			userMessage("present raw text", 3),
+		],
+	);
+	try {
+		if (resolvedPrefix)
+			appendCompartments(db, sessionId, [
+				{
+					sequence: 0,
+					startMessage: 1,
+					endMessage: 1,
+					startMessageId: "a",
+					endMessageId: "a",
+					title: "Earlier",
+					content: "Earlier",
+				},
+			]);
+		appendCompartments(db, sessionId, [
+			{
+				sequence: 1,
+				startMessage: 3,
+				endMessage: 4,
+				startMessageId: "other-projection-start",
+				endMessageId: "other-projection-end",
+				title: "Previous projection",
+				content: "Previous history",
+			},
+		]);
+		db.prepare(
+			"UPDATE compartments SET rebase_status = 'unresolved' WHERE session_id = ? AND sequence = 1",
+		).run(sessionId);
+		insertTag(db, sessionId, "b:p0", "message", 60, 1);
+		markTagDropped(db, sessionId, 1);
+		const expand = createCtxExpandTool({ db });
+		await check(async (start, end) =>
+			textOf(
+				await expand.execute(
+					"expand",
+					{ start, end },
+					new AbortController().signal,
+					undefined,
+					ctx as never,
+				),
+			),
+		);
+	} finally {
+		db.close();
+	}
+}
+
+it("Pi refuses a dropped live-tail range touching unresolved coordinates", async () => {
+	await withUnresolvedPiRange(true, async (read) => {
+		expect(await read(2, 2)).toContain("dropped raw text");
+		expect(await read(2, 3)).toBe(
+			"Range 2-3 is entirely within the live tail (after the last compacted message 1); those messages are already visible in context.",
+		);
+	});
+});
+
+it("Pi keeps the historical clamp for a straddling range touching unresolved coordinates", async () => {
+	await withUnresolvedPiRange(true, async (read) => {
+		const text = await read(1, 3);
+		expect(text).toContain("earlier raw text");
+		expect(text).not.toContain("dropped raw text");
+		expect(text).not.toContain("present raw text");
+	});
+});
+
+it("Pi keeps the historical unclamped read when every compartment is unresolved", async () => {
+	await withUnresolvedPiRange(false, async (read) => {
+		const text = await read(2, 3);
+		expect(text).toContain("dropped raw text");
+		expect(text).toContain("present raw text");
+	});
+});
 
 it("Pi search citation survives a branch prefix loss starting at message 62733", async () => {
 	const db = createTestDb();

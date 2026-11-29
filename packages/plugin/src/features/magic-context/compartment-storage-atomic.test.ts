@@ -5,6 +5,7 @@ import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { acquireCompartmentLease } from "./compartment-lease";
 import {
+    appendCompartments,
     getCompartments,
     getSessionFacts,
     promoteRecompStaging,
@@ -17,6 +18,7 @@ import {
     getAverageCompressionDepth,
     getIncrementDepthStatement,
 } from "./compression-depth-storage";
+import { clearHistoryGapMark, readHistoryGapMark } from "./history-gap-recovery";
 import { initializeDatabase } from "./storage-db";
 
 function makeDb(): Database {
@@ -34,6 +36,95 @@ const compartment = (sequence: number, start: number, end: number, title = `c${s
     title,
     content: `content ${sequence}`,
 });
+
+it("does not mark a replacement with a different end ID at the same ordinal", () => {
+    const db = makeDb();
+    const sessionId = "same-position";
+    try {
+        replaceAllCompartments(db, sessionId, [compartment(0, 1, 6)]);
+        replaceAllCompartments(db, sessionId, [
+            { ...compartment(0, 1, 6), endMessageId: "other-six" },
+        ]);
+        expect(readHistoryGapMark(db, sessionId)).toBeNull();
+    } finally {
+        closeQuietly(db);
+    }
+});
+
+it("an older check cannot clear the mark of a newer shrink", () => {
+    const db = makeDb();
+    const sessionId = "superseding-shrink";
+    try {
+        replaceAllCompartments(db, sessionId, [compartment(0, 1, 8)]);
+        replaceAllCompartments(db, sessionId, [compartment(0, 1, 6)]);
+        const first = readHistoryGapMark(db, sessionId)!;
+        replaceAllCompartments(db, sessionId, [compartment(0, 1, 4)]);
+        const second = readHistoryGapMark(db, sessionId)!;
+        expect(first.id).not.toBe(second.id);
+        clearHistoryGapMark(db, sessionId, first.id);
+        expect(readHistoryGapMark(db, sessionId)).toEqual(second);
+        expect(second.endOrdinal).toBe(4);
+    } finally {
+        closeQuietly(db);
+    }
+});
+
+for (const kind of ["rows", "state", "depth", "staging", "leased-staging"] as const) {
+    it(`${kind} marks a coverage shrink but not initial, equal, or forward coverage`, () => {
+        const db = makeDb();
+        const sessionId = `shrink-${kind}`;
+        const mark = () =>
+            db
+                .prepare(
+                    "SELECT 1 FROM session_meta WHERE session_id = ? AND json_type(deferred_execute_state, '$.historyGapRecovery') = 'object'",
+                )
+                .get(sessionId);
+        try {
+            expect(acquireCompartmentLease(db, sessionId, "holder")).not.toBeNull();
+            const replace = (end: number | null) => {
+                const rows = end === null ? [] : [compartment(0, 1, end)];
+                if (kind === "rows") replaceAllCompartments(db, sessionId, rows);
+                else if (kind === "state") replaceAllCompartmentState(db, sessionId, rows, []);
+                else if (kind === "depth")
+                    expect(
+                        replaceAllCompartmentStateAndBumpDepth(
+                            db,
+                            "holder",
+                            sessionId,
+                            rows,
+                            [],
+                            1,
+                            0,
+                        ),
+                    ).toBe(true);
+                else {
+                    saveRecompStagingPass(db, sessionId, 1, rows, []);
+                    expect(
+                        promoteRecompStaging(
+                            db,
+                            sessionId,
+                            kind === "leased-staging" ? "holder" : undefined,
+                        ),
+                    ).not.toBeNull();
+                }
+            };
+            for (const end of [3, 3, 6]) {
+                replace(end);
+                expect(mark() == null).toBe(true);
+            }
+            const canReplaceWithNothing = kind !== "staging" && kind !== "leased-staging";
+            replace(canReplaceWithNothing ? null : 3);
+            expect(getCompartments(db, sessionId).at(-1)?.endMessage ?? null).toBe(
+                canReplaceWithNothing ? null : 3,
+            );
+            expect(mark()).toBeTruthy();
+            appendCompartments(db, sessionId, [compartment(1, canReplaceWithNothing ? 1 : 4, 6)]);
+            expect(mark() == null).toBe(true);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+}
 
 describe("atomic compartment state publish", () => {
     it("compartment projection preserves rejection of legacy rows missing required coordinates", () => {

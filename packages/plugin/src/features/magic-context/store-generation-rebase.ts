@@ -4,6 +4,7 @@ import {
 } from "../../hooks/magic-context/read-session-raw";
 import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
+import { markHistoryGapAfterCoverageChange, readSummaryCoverage } from "./history-gap-recovery";
 import {
     clearIndexedMessagesInTransaction,
     indexSourcesAfterOrdinal,
@@ -1026,6 +1027,7 @@ function* rebaseSteps(
         outcome.partTagsRekeyed = fold.rekeyedTagNumbers.length;
         outcome.queuedReductionsDiscarded = fold.discardedDropTagNumbers.length;
 
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         const updateCompartment = {
             compartments: db.prepare(
                 "UPDATE compartments SET start_message = ?, end_message = ?, rebase_status = ?, title = ?, content = ?, p1 = ?, p2 = ?, p3 = ?, p4 = ? WHERE id = ?",
@@ -1080,6 +1082,7 @@ function* rebaseSteps(
                 outcome.recompCompartmentsUnresolved += unresolved;
             }
         }
+        markHistoryGapAfterCoverageChange(db, sessionId, previousCoverage, true);
         const updateNote = db.prepare(
             "UPDATE notes SET anchor_ordinal = ? WHERE id = ? AND session_id = ?",
         );
@@ -1261,11 +1264,13 @@ export function recoverUnresolvedCompartments(
     db.exec("BEGIN IMMEDIATE");
     let committed = false;
     try {
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         for (const plan of changed) {
             db.prepare(
                 "UPDATE compartments SET start_message = ?, end_message = ?, rebase_status = ? WHERE id = ?",
             ).run(plan.start, plan.end, plan.status, plan.id);
         }
+        markHistoryGapAfterCoverageChange(db, sessionId, previousCoverage);
         // The recovery is recorded in the existing rebase notice, keeping what
         // the last rebase reported. The generation stamp itself is not touched:
         // nothing about the projection changed.

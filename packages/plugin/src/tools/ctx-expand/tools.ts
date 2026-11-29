@@ -17,7 +17,7 @@ import {
     renderMessageByOrdinal,
     renderVerboseRangeForTool,
 } from "./render";
-import { renderSearchArchiveOffThread } from "./search-archive";
+import { renderSearchArchiveOffThread, unresolvedLiveTailRefusal } from "./search-archive";
 import type { CtxExpandArgs } from "./types";
 import { readV2ArchiveOffThread } from "./v2-archive-reader";
 
@@ -155,16 +155,24 @@ function createCtxExpandTool(deps: CtxExpandToolDeps): ToolDefinition {
             }
             const { start, end, verbose } = mode;
 
-            // Clamp the range to the last compartment boundary, mirroring
-            // ctx_search: anything after that boundary is the live tail the
-            // agent already sees in context, so re-reading it just burns output
-            // tokens and duplicates visible content. -1 means "no compartments
-            // yet" → nothing is compacted, so don't clamp.
+            // Keep the historical clamp for ranges starting in summarized history.
+            // Without a summary, keep reading the requested range as before rather
+            // than refusing a range that was previously readable.
             const lastCompartmentEnd = getLastCompartmentEndMessage(deps.db, sessionId);
-            if (lastCompartmentEnd >= 0 && start > lastCompartmentEnd) {
-                return `Range ${start}-${end} is entirely within the live tail (after the last compacted message ${lastCompartmentEnd}); those messages are already visible in context.`;
-            }
-            const effectiveEnd = lastCompartmentEnd >= 0 ? Math.min(end, lastCompartmentEnd) : end;
+            const refusal = unresolvedLiveTailRefusal(
+                deps.db,
+                sessionId,
+                start,
+                end,
+                lastCompartmentEnd,
+            );
+            if (refusal) return refusal;
+            const liveTailAfter =
+                lastCompartmentEnd >= 0 && start > lastCompartmentEnd
+                    ? lastCompartmentEnd
+                    : undefined;
+            const effectiveEnd =
+                lastCompartmentEnd >= start ? Math.min(end, lastCompartmentEnd) : end;
             if (verbose && source) {
                 if (!path)
                     throw new Error(
@@ -176,6 +184,7 @@ function createCtxExpandTool(deps: CtxExpandToolDeps): ToolDefinition {
                     end: effectiveEnd,
                     tokenBudget: CTX_EXPAND_TOKEN_BUDGET,
                     expandTools: deps.expandTools,
+                    liveTailAfter,
                 });
                 if (text === null)
                     throw new Error("Search archive worker unavailable: unexpected verbose reply");
@@ -187,6 +196,8 @@ function createCtxExpandTool(deps: CtxExpandToolDeps): ToolDefinition {
                 start,
                 effectiveEnd,
                 CTX_EXPAND_TOKEN_BUDGET,
+                false,
+                liveTailAfter,
             );
             if (archived) return archived;
 

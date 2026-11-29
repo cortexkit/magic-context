@@ -64,6 +64,7 @@ export interface RawOrdinalWarmupInput {
         archiveOnly: boolean;
         rawPath: string | null;
         rawIds?: Array<[string, number]>;
+        liveTailAfter?: number;
     };
 }
 

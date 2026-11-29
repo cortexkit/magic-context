@@ -621,7 +621,10 @@ export function checkHistoryBoundary(
             sessionId: sessionID,
             isInHostStore: (messageId) =>
                 storeHasSession ? reader.sequenceForId(sessionID, messageId) !== undefined : null,
-            onRetire: () => clearRecompStaging(db, sessionID),
+            onRetire: () => {
+                clearRecompStaging(db, sessionID);
+                return undefined;
+            },
         });
     } catch (error) {
         sessionLog(sessionID, "history boundary check failed; continuing without repair", error);
