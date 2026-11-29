@@ -3,12 +3,12 @@
 //!
 //! Faithful port of `project-docs-hash.ts`. The rendered block is part of the trusted
 //! m0 baseline, so the security guards are load-bearing and ported verbatim:
-//!  - the docs are read with a NON-following stat (`symlink_metadata`) and must be a
+//!  - the docs are checked without following links and must be a
 //!    regular file (a symlinked doc — e.g. pointed at ~/.ssh/id_rsa to exfiltrate it
 //!    into the prompt — fingerprints as absent and is skipped),
 //!  - a size cap rejects an oversized doc before it can blow up the prompt,
-//!  - the file is opened once and checked on that handle (same file the stat saw, read
-//!    no further than the cap), closing the gap between checking the path and reading it.
+//!  - the read handle must identify the file the first check saw; the read stops one
+//!    byte past the cap so content that grew beyond it can still be rejected.
 //!
 //! Editing docs does not trigger a rebuild of the cached prompt prefix.
 //! Reread the docs when another trigger rebuilds the baseline, and reuse
@@ -70,12 +70,26 @@ fn escape_xml_content(s: &str) -> String {
 /// canonical content, or None if absent/unsafe/oversized.
 ///
 /// Checking the path and then reading it is a race: the file can be swapped for a
-/// symlink in between, and the read would follow it. So the file is opened once and
-/// everything is decided on that open handle: it must be the same file the non-following
-/// stat saw (same device and inode), so a swap between the stat and the open is refused,
-/// and a swap after the open no longer matters. The read itself stops one byte past the
+/// symlink in between, and the read would follow it. The read handle must identify
+/// the same file as the initial non-following check, so a
+/// swap between the check and the open is refused, and a swap after the open no longer
+/// matters. The read itself stops one byte past the
 /// cap, so a file that grows after the check cannot pull an unbounded amount into m0.
 fn read_safe_canonical(path: &Path) -> Option<String> {
+    let file = open_checked_doc(path)?;
+    let mut raw = Vec::new();
+    file.take(MAX_PROJECT_DOC_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_PROJECT_DOC_BYTES {
+        return None;
+    }
+    let raw = String::from_utf8(raw).ok()?;
+    Some(canonicalize_doc_content(&raw))
+}
+
+#[cfg(not(windows))]
+fn open_checked_doc(path: &Path) -> Option<fs::File> {
     // symlink_metadata does NOT follow a symlink (matches the TS lstat guard).
     let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_PROJECT_DOC_BYTES {
@@ -92,15 +106,40 @@ fn read_safe_canonical(path: &Path) -> Option<String> {
     if !opened.is_file() || !same_file(&meta, &opened) {
         return None;
     }
-    let mut raw = Vec::new();
-    file.take(MAX_PROJECT_DOC_BYTES + 1)
-        .read_to_end(&mut raw)
-        .ok()?;
-    if raw.len() as u64 > MAX_PROJECT_DOC_BYTES {
+    Some(file)
+}
+
+#[cfg(windows)]
+fn open_checked_doc(path: &Path) -> Option<fs::File> {
+    use crate::windows_file::information;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+
+    let mut options = fs::OpenOptions::new();
+    options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let first = options.access_mode(FILE_READ_ATTRIBUTES).open(path).ok()?;
+    let before = information(&first).ok()?;
+    if !before.is_regular() || before.len > MAX_PROJECT_DOC_BYTES {
         return None;
     }
-    let raw = String::from_utf8(raw).ok()?;
-    Some(canonicalize_doc_content(&raw))
+    #[cfg(test)]
+    tests::BETWEEN_STAT_AND_OPEN.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook(path);
+        }
+    });
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    let opened = information(&file).ok()?;
+    // Keep the first handle alive until the comparison so its file ID cannot be reused.
+    let matches = opened.is_regular() && before.identity == opened.identity;
+    drop(first);
+    matches.then_some(file)
 }
 
 /// Whether two stats describe the same file.
@@ -112,7 +151,7 @@ fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
 
 /// Whether two stats describe the same file. Without inode numbers in the standard
 /// library, the type, length and modification time stand in for them.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     left.file_type() == right.file_type()
         && left.len() == right.len()
@@ -195,7 +234,7 @@ pub(crate) mod tests {
     type Hook = Box<dyn Fn(&Path)>;
 
     thread_local! {
-        /// Runs between the non-following stat and the open, where a racing writer can act.
+        /// Runs between the non-following check and the read open, where a racing writer can act.
         pub(super) static BETWEEN_STAT_AND_OPEN: RefCell<Option<Hook>> = const { RefCell::new(None) };
     }
 
@@ -328,6 +367,38 @@ pub(crate) mod tests {
             "symlink exfil blocked"
         );
         assert!(docs.rendered_block.contains("real struct"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_a_doc_replaced_with_the_same_size_and_mtime() {
+        let dir = tempdir();
+        let doc = dir.path().join("ARCHITECTURE.md");
+        let replacement = dir.path().join("replacement.md");
+        fs::write(&doc, "original").unwrap();
+        fs::write(&replacement, "replaced").unwrap();
+        let time = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        for path in [&doc, &replacement] {
+            filetime::set_file_mtime(path, time).unwrap();
+        }
+        let before = doc.symlink_metadata().unwrap();
+        let original = dir.path().join("original.md");
+        let docs = with_hook(
+            move |path| {
+                fs::rename(path, &original).expect("rename the original after the first check");
+                fs::rename(&replacement, path).expect("put the replacement in the original path");
+                let after = path.symlink_metadata().unwrap();
+                assert_eq!(before.file_type(), after.file_type());
+                assert_eq!(before.len(), after.len());
+                assert_eq!(before.modified().unwrap(), after.modified().unwrap());
+            },
+            || read_project_docs_canonical(dir.path().to_str().unwrap()),
+        );
+        assert_eq!(
+            docs,
+            ProjectDocs::default(),
+            "a replacement with matching size and mtime is not the original document"
+        );
     }
 
     #[test]
