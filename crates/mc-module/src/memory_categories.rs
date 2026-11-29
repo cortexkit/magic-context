@@ -174,12 +174,6 @@ impl Categories {
             .filter(|category| category.stream == Stream::Fact)
     }
 
-    /// Where the group of `tag` comes among the profile's categories; `None`
-    /// for a tag the profile does not declare.
-    pub fn position(&self, tag: &str) -> Option<usize> {
-        self.list.iter().position(|category| category.tag == tag)
-    }
-
     /// The order of two tags' groups where the prompt lists memories by
     /// category. Only the profile's fact categories are ranked, in the
     /// profile's order; every other tag comes after them, by name. Other tags
@@ -293,7 +287,6 @@ mod tests {
         assert!(categories.get(&user.tag).is_some());
         assert!(categories.fact(&user.tag).is_none());
         assert!(categories.get("NOT_A_CATEGORY").is_none());
-        assert_eq!(categories.position("NOT_A_CATEGORY"), None);
     }
 
     #[test]
