@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { Database } from "../../shared/sqlite";
 import { createTestTempDir } from "../../shared/test-temp-dir";
@@ -72,6 +72,57 @@ async function withLockedStore(
         cleanup();
     }
 }
+
+test("each queued decision writer connection sets busy_timeout once before WAL setup", async () => {
+    const { dir, cleanup } = createTestTempDir("mc-decision-writer-pragmas-");
+    const path = join(dir, "context.db");
+    const db = openDatabase(path);
+    if (!db) throw new Error("throwaway database unavailable");
+    const exec = spyOn(Database.prototype, "exec");
+    const prepare = spyOn(Database.prototype, "prepare");
+    try {
+        for (const messageId of ["msg_first", "msg_second"]) {
+            stageFlushDecision();
+            expect(
+                scheduleOpenCodeTransformDecisionWrite({
+                    db,
+                    sessionId: SESSION,
+                    messageId,
+                    inputTokens: 10_000,
+                }),
+            ).toBe(true);
+            await decisions.waitForWrites(SESSION);
+        }
+        expect(
+            db.prepare("SELECT message_id FROM transform_decisions ORDER BY message_id").all(),
+        ).toEqual([{ message_id: "msg_first" }, { message_id: "msg_second" }]);
+        const connections = prepare.mock.contexts.filter(
+            (_, index) => prepare.mock.calls[index]?.[0] === "PRAGMA journal_mode=WAL",
+        );
+        expect(new Set(connections).size).toBe(2);
+        for (const connection of connections) {
+            const timeouts = exec.mock.calls.filter(
+                ([sql], index) =>
+                    exec.mock.contexts[index] === connection && /^PRAGMA busy_timeout/i.test(sql),
+            );
+            expect(timeouts).toEqual([["PRAGMA busy_timeout=0"]]);
+            const timeoutCall = exec.mock.calls.indexOf(timeouts[0]!);
+            const walCall = prepare.mock.calls.findIndex(
+                ([sql], index) =>
+                    sql === "PRAGMA journal_mode=WAL" &&
+                    prepare.mock.contexts[index] === connection,
+            );
+            expect(exec.mock.invocationCallOrder[timeoutCall]!).toBeLessThan(
+                prepare.mock.invocationCallOrder[walCall]!,
+            );
+        }
+    } finally {
+        prepare.mockRestore();
+        exec.mockRestore();
+        db.close();
+        cleanup();
+    }
+});
 
 test("a decision row that meets another connection's write lock is written once the lock is released", async () => {
     await withLockedStore("mc-decision-retry-", async (db, rows, release) => {

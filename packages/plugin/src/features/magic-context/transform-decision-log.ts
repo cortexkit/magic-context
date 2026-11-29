@@ -778,18 +778,13 @@ function writeTransformDecisionRow(dbPath: string, row: TransformDecisionRow): v
     try {
         db.exec("PRAGMA busy_timeout=0");
         configureContextDatabasePragmas(db);
-        writeTransformDecisionRowOnDatabase(db, row, true);
+        writeTransformDecisionRowOnDatabase(db, row);
     } finally {
         closeQuietly(db);
     }
 }
 
-function writeTransformDecisionRowOnDatabase(
-    db: Database,
-    row: TransformDecisionRow,
-    configureBusyTimeout: boolean,
-): void {
-    if (configureBusyTimeout) db.exec("PRAGMA busy_timeout=0");
+function writeTransformDecisionRowOnDatabase(db: Database, row: TransformDecisionRow): void {
     // Trigger operands only describe a materialized baseline. Tool-set
     // comparison is different: it is deliberately observational rather than a
     // fold trigger, so its evidence must survive a non-materialized bust.

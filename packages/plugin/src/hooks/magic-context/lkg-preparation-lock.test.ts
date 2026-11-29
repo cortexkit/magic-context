@@ -45,8 +45,8 @@ test("slow LKG metadata preparation leaves an independent foreground writer admi
     };
     try {
         expect(saveLkgSlotToDb(saving, "session", slot)).toBe(true);
-        expect(probes).toBe(2);
-        expect(foreground.prepare("SELECT COUNT(*) AS n FROM foreground").get()).toEqual({ n: 2 });
+        expect(probes).toBe(1);
+        expect(foreground.prepare("SELECT COUNT(*) AS n FROM foreground").get()).toEqual({ n: 1 });
         const loaded = loadPersistedLkgSlot(saving, "session");
         expect(loaded?.jsonPrefix).toBe(slot.jsonPrefix);
         expect(loaded?.inputContentDigests).toEqual([...digests]);
