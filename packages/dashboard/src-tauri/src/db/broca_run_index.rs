@@ -84,9 +84,9 @@ impl BrocaRunIndex {
         } else {
             0
         };
-        let stale = self.built_at.map_or(true, |built| {
-            now.duration_since(built) >= FULL_REBUILD_INTERVAL
-        });
+        let stale = self
+            .built_at
+            .is_none_or(|built| now.duration_since(built) >= FULL_REBUILD_INTERVAL);
         if stale || newest_fact < self.export_seq || newest_run < self.run_rowid {
             *self = Self {
                 generation: self.generation + 1,

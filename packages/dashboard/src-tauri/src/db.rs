@@ -180,7 +180,7 @@ fn discover_opencode_db(data_dir: &Path) -> OpenCodeDbResolution {
         };
         let replace = selected
             .as_ref()
-            .map_or(true, |(_, best_modified, best_order)| {
+            .is_none_or(|(_, best_modified, best_order)| {
                 modified > *best_modified || (modified == *best_modified && order < *best_order)
             });
         if replace {
@@ -2916,7 +2916,7 @@ fn build_db_cache_events_with_overrides(
             request_body_len: row.broca.and_then(|broca| broca.request_body_len),
             aggregate: row.broca.is_some_and(|broca| broca.aggregate),
             cold_start: row.broca.is_some_and(|broca| broca.first_in_session),
-            cache_write_reported: row.broca.map_or(true, |broca| broca.cache_write_reported),
+            cache_write_reported: row.broca.is_none_or(|broca| broca.cache_write_reported),
             provider: row.provider,
             model: row.model,
         });
@@ -3009,7 +3009,7 @@ fn build_db_cache_events_with_overrides(
         let prev_finish = last_finish_by_session.get(&session_key).cloned();
         let inferred_is_new_turn = prev_finish
             .as_deref()
-            .map_or(true, |finish| !finish_continues_turn(finish));
+            .is_none_or(|finish| !finish_continues_turn(finish));
         let turn_id = native_turn_id.map(ToString::to_string).unwrap_or_else(|| {
             if inferred_is_new_turn {
                 chronological[i].message_id.clone()
@@ -4401,7 +4401,7 @@ pub fn get_session_cache_stats_from_db(
             Harness::Pi,
             Harness::Omp,
         ] {
-            if harness_filter.map_or(true, |filter| filter == harness) {
+            if harness_filter.is_none_or(|filter| filter == harness) {
                 pre_cap_subagent_flags.extend(
                     load_subagent_map_for_harness(harness)
                         .into_iter()
@@ -4411,9 +4411,9 @@ pub fn get_session_cache_stats_from_db(
         }
         // OpenCode's own parent ids only matter when OpenCode sessions are
         // listed; reading them for another harness filter cost every poll.
-        if harness_filter.map_or(true, |filter| {
-            matches!(filter, Harness::Opencode | Harness::Opencode2)
-        }) {
+        if harness_filter
+            .is_none_or(|filter| matches!(filter, Harness::Opencode | Harness::Opencode2))
+        {
             mark_opencode_store_children_as_subagents(&mut pre_cap_subagent_flags);
         }
     }
@@ -4424,7 +4424,7 @@ pub fn get_session_cache_stats_from_db(
         })
         .map(|((_, session_id), _)| session_id.clone())
         .collect();
-    let includes_harness = |harness| harness_filter.map_or(true, |filter| filter == harness);
+    let includes_harness = |harness| harness_filter.is_none_or(|filter| filter == harness);
 
     let (
         (mut sessions, opencode_activity_note),
@@ -7574,9 +7574,9 @@ pub fn list_all_sessions(filter: SessionFilter) -> Vec<SessionRow> {
 }
 
 pub fn list_sessions_paged(filter: SessionFilter) -> PagedSessions {
-    let include_opencode = filter.harness.map_or(true, |harness| {
-        matches!(harness, Harness::Opencode | Harness::Opencode2)
-    });
+    let include_opencode = filter
+        .harness
+        .is_none_or(|harness| matches!(harness, Harness::Opencode | Harness::Opencode2));
     let rows = list_all_sessions(filter.clone());
     let mut page = page_session_rows(rows, filter.offset, filter.limit);
     if include_opencode {
@@ -10166,7 +10166,7 @@ mod session_identity_map_tests {
         env.remove("OPENCODE_CHANNEL");
         env.remove("OPENCODE_DISABLE_CHANNEL_DB");
         assert_eq!(super::data_home(), data_home.path());
-        assert!(resolve_db_path().map_or(true, |path| path.starts_with(data_home.path())));
+        assert!(resolve_db_path().is_none_or(|path| path.starts_with(data_home.path())));
         crate::pi_sessions::clear_caches_for_tests();
         crate::pi_sessions::set_test_root_for_tests(pi_root.path().to_path_buf());
 

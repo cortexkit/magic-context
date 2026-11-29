@@ -913,7 +913,8 @@ fn read_stored_index<R: Read + Seek>(
     end: u64,
     index_len: u64,
 ) -> Result<HashMap<String, ArchivedMember>, String> {
-    if index_len < 4 || index_len > end || (index_len - 4) % ARCHIVE_INDEX_ENTRY_LEN != 0 {
+    if index_len < 4 || index_len > end || !(index_len - 4).is_multiple_of(ARCHIVE_INDEX_ENTRY_LEN)
+    {
         return Err("invalid archive index length".to_owned());
     }
     let start = end - index_len;
@@ -924,7 +925,10 @@ fn read_stored_index<R: Read + Seek>(
     }
     let mut members = HashMap::new();
     let mut next_offset = 0;
-    for entry in raw[4..].chunks_exact(ARCHIVE_INDEX_ENTRY_LEN as usize) {
+    for entry in raw[4..]
+        .as_chunks::<{ ARCHIVE_INDEX_ENTRY_LEN as usize }>()
+        .0
+    {
         let address = hex_address(&entry[..16])?;
         let offset = u64::from_le_bytes(entry[16..24].try_into().expect("8 bytes"));
         let size = u64::from_le_bytes(entry[24..32].try_into().expect("8 bytes"));
