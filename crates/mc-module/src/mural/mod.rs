@@ -489,6 +489,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Each tag a coding project's profile doesn't declare, nor knows as an
+    /// older name, is one group of its own, by name, after the declared
+    /// ones; within it memories go by importance. Rows of one such tag are
+    /// never split by the importance of another's.
+    #[test]
+    fn tags_the_profile_does_not_know_are_grouped_by_name_after_its_own() {
+        let memories = vec![
+            memory(1, "NAMING", 50, "a name"),
+            memory(2, "TEST_COVERAGE", 90, "a covered parser"),
+            memory(3, "DEBT", 50, "an old shim"),
+            memory(4, "TEST_COVERAGE", 10, "a covered lexer"),
+        ];
+        let cues: HashMap<i64, Cue> = memories
+            .iter()
+            .map(|memory| cued(memory, &format!("cue {}", memory.id)))
+            .collect();
+        let all: HashSet<i64> = memories.iter().map(|memory| memory.id).collect();
+        let ids: Vec<i64> = entries(&memories, &cues, &all, Categories::bundled())
+            .iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(ids, [1, 3, 2, 4]);
+    }
+
     /// One `PEOPLE` memory left out of the head's text, with a current cue,
     /// in a fresh store.
     fn one_person() -> (rusqlite::Connection, StoredMemory, HashSet<i64>) {
