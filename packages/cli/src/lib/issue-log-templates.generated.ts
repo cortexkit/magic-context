@@ -2314,6 +2314,7 @@ const TEMPLATE_DATA = [
 "ck-mc: context.db migrated to a new schema version",
 "ck-mc: dreamer: a task reported an issue for a key",
 "ck-mc: dreamer: acknowledging a role notice failed",
+"ck-mc: replica: the installed hub identity changed",
 "ck-mc: session: deleting reverted summaries failed",
 "ck-mc: session: held summary publication recovered",
 "ck-mc: session: storing summaries failed, retrying",
