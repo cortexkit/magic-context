@@ -322,6 +322,14 @@ function outputMessageIsPostAnchor(
     return linkedIndex === undefined ? null : linkedIndex > anchorIndex;
 }
 
+function canCountWithoutToJSON(value: object): boolean {
+    try {
+        return !("toJSON" in value);
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Build the replay prefix and serialize it once. The returned `jsonPrefix` is
  * the exact artifact stored in the last-known-good replay entry; callers must
@@ -339,6 +347,7 @@ export function buildLkgPrefix(
     inputIdSeq: string[];
     inputContentDigests: string[];
     jsonPrefix: string;
+    prefixCount: number | undefined;
 } | null {
     const projected = asEntryProjection(input);
     let anchorIndex =
@@ -410,6 +419,7 @@ export function buildLkgPrefix(
         .map((message) => message.contentDigest?.() ?? null);
     if (inputContentDigests.some((digest) => digest === null)) return null;
     const prefix: MessageLike[] = [];
+    let canCountFromArray = canCountWithoutToJSON(prefix);
     for (const message of output) {
         const postAnchor = completeOutput
             ? false
@@ -430,7 +440,11 @@ export function buildLkgPrefix(
         // same request; tool metadata such as workspace diagnostics made the
         // snapshot hundreds of MiB, too large to keep, and serializing it cost
         // every pass.
-        if (!postAnchor) prefix.push(providerVisibleMessage(message));
+        if (!postAnchor) {
+            const visible = providerVisibleMessage(message);
+            canCountFromArray &&= canCountWithoutToJSON(visible);
+            prefix.push(visible);
+        }
     }
     let jsonPrefix: string;
     try {
@@ -439,12 +453,16 @@ export function buildLkgPrefix(
     } catch {
         return null;
     }
+    // Code can add a root hook after the first check. The hook can remove itself before this check.
+    // The array count is a fast path. The parsed JSON gives the correct count.
+    canCountFromArray &&= canCountWithoutToJSON(prefix);
     return {
         anchorIndex,
         anchorMessageId,
         inputIdSeq: validIds.slice(0, anchorIndex + 1),
         inputContentDigests: inputContentDigests as string[],
         jsonPrefix,
+        prefixCount: canCountFromArray ? prefix.length : undefined,
     };
 }
 
@@ -466,6 +484,7 @@ export function captureLkgSlot(args: LkgCaptureInput): boolean {
         noteCapturedLkgRequest({
             sessionId: args.sessionId,
             slot,
+            prefixCount: built.prefixCount,
             // In TypeScript mode the saved last-known-good copy can stop before the
             // tool calls still running at the end of the request. Such a partial copy
             // is not what the provider measured, so it gets no usage identity.

@@ -2,6 +2,11 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { createMessagesTransformHandler } from "../../plugin/messages-transform";
 import { EmergencyFailClosedError } from "./emergency-fail-closed";
 import {
+    clearLkgMeasuredRequest,
+    measuredLkgPrefix,
+    noteLkgProviderResponse,
+} from "./lkg-measured-request";
+import {
     buildLkgPrefix,
     captureLkgSlot,
     projectLkgEntry,
@@ -46,6 +51,172 @@ function assistant(id: string, created: number, parts: unknown[] = []): MessageL
 }
 
 describe("LKG transform replay", () => {
+    for (const customSerialization of [false, true]) {
+        test(
+            customSerialization
+                ? "parses the saved prefix when a message has a toJSON hook"
+                : "counts a normal capture without parsing the saved prefix again",
+            () => {
+                resetLkgSlotsForTest();
+                const sessionId = "measured-capture";
+                const modelKey = "test/model";
+                const input = [user("u0", 1), user("u1", 2)];
+                const extra = assistant("a1", 3, [{ type: "text", text: "before" }]);
+                const serializedExtra = { ...extra, parts: [{ type: "text", text: "after" }] };
+                const output = [
+                    ...input,
+                    customSerialization ? { ...extra, toJSON: () => serializedExtra } : extra,
+                ];
+                const served = [...input, customSerialization ? serializedExtra : extra];
+                const jsonPrefix = JSON.stringify(served);
+                const reply = assistant("reply", 4);
+                noteLkgProviderResponse({
+                    sessionId,
+                    modelKey,
+                    responseId: "reply",
+                    inputTokens: 0,
+                });
+                const originalParse = JSON.parse;
+                let prefixParses = 0;
+                try {
+                    const parse = spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+                        if (text === jsonPrefix) prefixParses++;
+                        return originalParse(text, reviver);
+                    });
+                    try {
+                        expect(
+                            captureLkgSlot({
+                                sessionId,
+                                input,
+                                output,
+                                modelKey,
+                                providerKey: "test",
+                                completeOutput: true,
+                            }),
+                        ).toBe(true);
+                    } finally {
+                        parse.mockRestore();
+                    }
+                    const slot = getSlot(sessionId);
+                    expect(slot?.jsonPrefix).toBe(jsonPrefix);
+                    expect(prefixParses).toBe(customSerialization ? 1 : 0);
+                    noteLkgProviderResponse({
+                        sessionId,
+                        modelKey,
+                        responseId: "reply",
+                        inputTokens: 100,
+                        finish: "stop",
+                    });
+                    expect(
+                        measuredLkgPrefix({
+                            sessionId,
+                            slot,
+                            messages: [...served, reply],
+                            modelKey,
+                            systemPromptTokens: 0,
+                        }),
+                    ).toEqual({ inputTokens: 100, appendedMessages: [reply] });
+                } finally {
+                    clearLkgMeasuredRequest(sessionId);
+                    resetLkgSlotsForTest();
+                }
+            },
+        );
+    }
+
+    test.each([
+        "throwing has trap",
+        "root hook before projection",
+        "root hook during projection",
+    ])("parses the saved prefix with a %s", (scenario) => {
+        resetLkgSlotsForTest();
+        const sessionId = "measured-capture-fallback";
+        const modelKey = "test/model";
+        const input = [user("u0", 1), user("u1", 2)];
+        const extra = assistant("a1", 3);
+        const served = scenario === "throwing has trap" ? [...input, extra] : input;
+        const jsonPrefix = JSON.stringify(served);
+        const rootHookBeforeProjection = scenario === "root hook before projection";
+        const originalHook = Object.getOwnPropertyDescriptor(Array.prototype, "toJSON");
+        function restoreRootHook() {
+            if (originalHook) Object.defineProperty(Array.prototype, "toJSON", originalHook);
+            else Reflect.deleteProperty(Array.prototype, "toJSON");
+        }
+        let installed = false;
+        function installRootHook() {
+            if (installed) return;
+            installed = true;
+            Object.defineProperty(Array.prototype, "toJSON", {
+                configurable: true,
+                value(this: unknown[], key: string) {
+                    if (key !== "" || this.length !== 3 || this[0] !== input[0]) return this;
+                    if (rootHookBeforeProjection) restoreRootHook();
+                    return this.slice(0, 2);
+                },
+            });
+        }
+        const message = new Proxy(extra, {
+            has(target, property) {
+                if (scenario === "throwing has trap" && property === "toJSON")
+                    throw new Error("cannot inspect message serializer");
+                return Reflect.has(target, property);
+            },
+            get(target, property, receiver) {
+                if (scenario === "root hook during projection" && property === "parts")
+                    installRootHook();
+                return Reflect.get(target, property, receiver);
+            },
+        });
+        noteLkgProviderResponse({ sessionId, modelKey, responseId: "reply", inputTokens: 0 });
+        const originalParse = JSON.parse;
+        let prefixParses = 0;
+        const parse = spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+            if (text === jsonPrefix) prefixParses++;
+            return originalParse(text, reviver);
+        });
+        try {
+            let captured: boolean;
+            try {
+                if (rootHookBeforeProjection) installRootHook();
+                captured = captureLkgSlot({
+                    sessionId,
+                    input,
+                    output: [...input, message],
+                    modelKey,
+                    providerKey: "test",
+                    completeOutput: true,
+                });
+            } finally {
+                restoreRootHook();
+                parse.mockRestore();
+            }
+            expect(captured).toBe(true);
+            const slot = getSlot(sessionId);
+            expect(slot?.jsonPrefix).toBe(jsonPrefix);
+            expect(prefixParses).toBe(1);
+            const reply = assistant("reply", 4);
+            noteLkgProviderResponse({
+                sessionId,
+                modelKey,
+                responseId: "reply",
+                inputTokens: 100,
+                finish: "stop",
+            });
+            expect(
+                measuredLkgPrefix({
+                    sessionId,
+                    slot,
+                    messages: [...served, reply],
+                    modelKey,
+                    systemPromptTokens: 0,
+                }),
+            ).toEqual({ inputTokens: 100, appendedMessages: [reply] });
+        } finally {
+            clearLkgMeasuredRequest(sessionId);
+            resetLkgSlotsForTest();
+        }
+    });
+
     test("captures entry digests before live tagging mutates the host messages", () => {
         resetLkgSlotsForTest();
         const raw = [user("u0", 1), user("u1", 2)];
