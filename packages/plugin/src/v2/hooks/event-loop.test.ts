@@ -252,22 +252,38 @@ test("v2 requests every public event type used by context dispatch", async () =>
     });
     try {
         await f.start();
-        const source = await Bun.file(new URL("./context.ts", import.meta.url)).text();
-        const notSelectable = new Set(["session.error", "session.message.content.updated"]);
-        const direct = Array.from(
-            source.matchAll(/\bevent\.type\s*[!=]==\s*"([^"]+)"/g),
-            ([, type]) => type,
-        ).filter((type) => !notSelectable.has(type));
-        expect(direct).toContain("session.execution.succeeded");
-        const handled = new Set([
-            ...direct,
-            "session.reasoning.delta",
-            "session.reasoning.ended",
-            "session.text.delta",
-            "session.text.ended",
-            "session.tool.input.delta",
-            "session.tool.input.started",
-        ]);
+        const readSource = (path: string) => Bun.file(new URL(path, import.meta.url)).text();
+        const contextSource = await readSource("./context.ts");
+        const start = contextSource.indexOf("for await (const value of context.event.subscribe(");
+        const end = contextSource.indexOf("v2 usage subscription failed", start);
+        expect(start).toBeGreaterThanOrEqual(0);
+        expect(end).toBeGreaterThan(start);
+        const helpers = await Promise.all(
+            [
+                "../hidden-model-activity.ts",
+                "./channel2.ts",
+                "./overflow-recovery.ts",
+                "./hidden-terminal-error.ts",
+                "../fold/native-replay.ts",
+            ].map(readSource),
+        );
+        const handled = new Set<string>();
+        for (const source of [contextSource.slice(start, end), ...helpers]) {
+            for (const [, type] of source.matchAll(/["']([a-z]+(?:\.[a-z]+)+\.?)["']/g)) {
+                if (type.endsWith(".")) {
+                    expect(type).toBe("session.revert.");
+                    handled.add("session.revert.cleared");
+                    handled.add("session.revert.committed");
+                    handled.add("session.revert.staged");
+                } else {
+                    handled.add(type);
+                }
+            }
+        }
+        expect(handled).toContain("session.execution.succeeded");
+        expect(handled).toContain("session.message.content.updated");
+        // The v2 host sends only public server events. `session.error` is a v1 event.
+        handled.delete("session.error");
         expect(f.subscriptions.map((types) => types?.slice().sort())).toEqual([
             [...handled].sort(),
         ]);
