@@ -134,12 +134,11 @@ impl Fake {
                 jobs.insert(job.clone(), (fingerprint, rows));
                 Ok(job_reply(&job))
             }
-            "embed.result" if self.job.lock().unwrap().is_some() => self
-                .results
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_else(|| panic!("embed.result asked more often than scripted: {params}")),
+            "embed.result" if self.job.lock().unwrap().is_some() => {
+                self.results.lock().unwrap().pop_front().unwrap_or_else(|| {
+                    panic!("embed.result asked more often than scripted: {params}")
+                })
+            }
             "embed.result" => {
                 // A finished job: every page is committed, and a page past
                 // the last is a bad request, as `page-out-of-range.json`.
@@ -206,15 +205,12 @@ impl RunnerClient for Fake {
         params: Value,
         _timeout: Duration,
     ) -> Result<Value, Refusal> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((
-                module.to_owned(),
-                method.to_owned(),
-                params.clone(),
-                Instant::now(),
-            ));
+        self.calls.lock().unwrap().push((
+            module.to_owned(),
+            method.to_owned(),
+            params.clone(),
+            Instant::now(),
+        ));
         if module != self.module {
             return Err(Refusal::new("unknown_module"));
         }

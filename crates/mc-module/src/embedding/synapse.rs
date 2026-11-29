@@ -517,8 +517,7 @@ impl Link {
                 if state == "done" {
                     return Err(Failure::Unusable);
                 }
-                tokio::time::sleep(wait.min(limit.saturating_duration_since(Instant::now())))
-                    .await;
+                tokio::time::sleep(wait.min(limit.saturating_duration_since(Instant::now()))).await;
                 wait = (wait * 2).min(POLL_WAIT_MAX);
                 continue;
             };
@@ -1180,10 +1179,7 @@ impl Synapse {
                             .await?;
                         (pages.rows, pages.end)
                     }
-                    None => (
-                        rows(&reply).cloned().ok_or(Failure::Unusable)?,
-                        End::Done,
-                    ),
+                    None => (rows(&reply).cloned().ok_or(Failure::Unusable)?, End::Done),
                 };
                 for row in found {
                     let index = row["id"]
