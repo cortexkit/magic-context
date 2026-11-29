@@ -32,7 +32,7 @@ describe("mode manifest validator", () => {
     it("derives separate TS and Rust invocation lists", () => {
         const ts = filesForMode(validation, "ts");
         const rust = filesForMode(validation, "rust");
-        expect(ts).toHaveLength(145);
+        expect(ts).toHaveLength(144);
         // The Rust lane is retired with transform_mode: no entry has a rust
         // invocation. Former both-modes files stay in the TypeScript list.
         expect(validation.manifest.rust_lane).toBe("retired");
@@ -41,7 +41,7 @@ describe("mode manifest validator", () => {
         expect(ts).toContain("tests/subagent-behavior.test.ts");
         expect(ts).toContain("tests/prefix-binding-validator.test.ts");
         expect(ts.filter((path) => path.startsWith("tests/pi-")).length).toBe(9);
-        expect(filesForMode(validation, "ts", "opencode")).toHaveLength(51);
+        expect(filesForMode(validation, "ts", "opencode")).toHaveLength(50);
         expect(filesForMode(validation, "ts", "opencode")).toContain("tests/wrapup-next-message.test.ts");
         expect(rust).not.toContain("tests/wrapup-next-message.test.ts");
         expect(filesForMode(validation, "ts", "opencode")).toContain("tests/processed-images.test.ts");
@@ -99,6 +99,7 @@ describe("mode manifest validator", () => {
             .filter((entry) => entry.tier === "excluded")
             .map((entry) => entry.path);
         expect([...excluded].sort()).toEqual([
+            "tests/adv-identical-bytes-hard.test.ts",
             "tests/degraded-pass-lock.test.ts",
             "tests/dreamer-host-timeout.test.ts",
             "tests/dreamer-mapper-step-cap-pi.test.ts",
