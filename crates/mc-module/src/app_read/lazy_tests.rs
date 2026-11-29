@@ -499,7 +499,7 @@ fn app_read_lazy_synthetic_startup_footprint() {
         .query_row(
             "SELECT SUM(length(row)) FROM app_read_messages",
             [],
-            |row| row.get(0),
+            |row| crate::store::read_unsigned(row, 0),
         )
         .unwrap();
     drop(conn);

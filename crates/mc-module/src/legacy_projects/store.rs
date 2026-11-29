@@ -249,11 +249,7 @@ pub(super) fn rows(
         "SELECT {rowid}* FROM {} WHERE {filter}",
         quoted(&table.name)
     ))?;
-    let names: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
     let found = statement
         .query_map(params_from_iter(params.iter()), |row| read_row(row, &names))?
         .collect();

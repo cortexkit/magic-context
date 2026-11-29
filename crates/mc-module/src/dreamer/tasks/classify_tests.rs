@@ -186,11 +186,7 @@ impl Store {
             let mut statement = conn
                 .prepare("SELECT * FROM memories WHERE id = ?1")
                 .unwrap();
-            let names: Vec<String> = statement
-                .column_names()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
             statement
                 .query_row([id], |row| {
                     names

@@ -394,7 +394,7 @@ fn verify_source(
                     move_batches::quoted(&table)
                 ),
                 params![source, from],
-                |r| r.get(0),
+                |r| crate::store::read_unsigned(r, 0),
             )
             .map_err(|e| e.to_string())?;
         if count > 0 {
@@ -405,7 +405,7 @@ fn verify_source(
         .query_row(
             "SELECT count(*) FROM message_history_source WHERE session_id=?1 AND harness=?2",
             params![target, to],
-            |r| r.get(0),
+            |r| crate::store::read_unsigned(r, 0),
         )
         .map_err(|e| e.to_string())?;
     if progress["source_rows"]

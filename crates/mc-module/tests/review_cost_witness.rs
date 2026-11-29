@@ -371,7 +371,7 @@ async fn a_revert_removes_reverted_text_from_search_even_without_a_rowid_map_ent
     settle(&module, &key, "initial indexing").await;
 
     let conn = Connection::open(&path).unwrap();
-    let zebra = |conn: &Connection| -> usize {
+    let zebra = |conn: &Connection| -> i64 {
         conn.query_row(
             "SELECT COUNT(*) FROM message_history_fts
               WHERE session_id = 'session' AND message_history_fts MATCH 'content : zebra'",
@@ -409,7 +409,7 @@ async fn a_revert_removes_reverted_text_from_search_even_without_a_rowid_map_ent
         0,
         "reverted text is still in message_history_fts after the revert was indexed"
     );
-    let rows_for_three: usize = conn
+    let rows_for_three: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM message_history_fts
               WHERE session_id = 'session' AND CAST(message_ordinal AS INTEGER) = 3",
@@ -446,7 +446,7 @@ async fn a_repeated_setup_over_an_unchanged_transcript_rewrites_no_search_rows()
     settle(&module, &key, "initial indexing").await;
 
     let conn = Connection::open(&path).unwrap();
-    let indexed: usize = conn
+    let indexed: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM message_history_source WHERE session_id = 'session'",
             [],
@@ -468,7 +468,7 @@ async fn a_repeated_setup_over_an_unchanged_transcript_rewrites_no_search_rows()
         .unwrap();
     settle(&module, &key, "repeated setup").await;
 
-    let deleted: usize = conn
+    let deleted: i64 = conn
         .query_row("SELECT COUNT(*) FROM witness_deleted", [], |row| row.get(0))
         .unwrap();
     assert_eq!(

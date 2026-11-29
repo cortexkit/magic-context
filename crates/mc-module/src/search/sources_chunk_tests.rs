@@ -144,7 +144,7 @@ fn seed_chunks(
                         window,
                         start + window,
                         MODEL,
-                        query.len(),
+                        i64::try_from(query.len()).expect("fixture length fits SQLite INTEGER"),
                         blob
                     ])
                     .unwrap();

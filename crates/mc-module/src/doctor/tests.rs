@@ -679,19 +679,19 @@ fn sqlite_progress_handler_interrupts_a_query_when_the_overall_deadline_hits() {
         let n = tick.fetch_add(1, Ordering::Relaxed);
         start + if n > 2 { CHECK_BUDGET } else { Duration::ZERO }
     });
-    let conn = Connection::open_in_memory().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
     let query = |conn: &Connection| {
         conn.query_row("WITH RECURSIVE count(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM count WHERE x < 100000) SELECT sum(x) FROM count", [], |row| row.get::<_, i64>(0))
     };
-    stores::attach_progress_handler(&conn, &budget);
+    stores::attach_progress_handler(&mut conn, &budget).unwrap();
     let error = query(&conn).unwrap_err();
     assert_eq!(
         error.sqlite_error_code(),
         Some(rusqlite::ErrorCode::OperationInterrupted)
     );
-    let conn = Connection::open_in_memory().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
     let full = Budget::new(Mode::Full, || panic!("full mode consulted the quick clock"));
-    stores::attach_progress_handler(&conn, &full);
+    stores::attach_progress_handler(&mut conn, &full).unwrap();
     assert_eq!(query(&conn).unwrap(), 5_000_050_000);
 }
 
@@ -721,7 +721,7 @@ fn unsent_excludes_local_only_project_rows_even_after_joining() {
         conn.query_row(
             "SELECT count(*) FROM replica_outbox WHERE state = 'pending'",
             [],
-            |r| r.get::<_, u64>(0)
+            |r| crate::store::read_unsigned::<u64>(r, 0)
         )
         .unwrap(),
         2
@@ -742,7 +742,7 @@ fn a_never_joined_install_does_not_report_its_captured_outbox() {
         conn.query_row(
             "SELECT count(*) FROM replica_outbox WHERE state = 'pending'",
             [],
-            |r| r.get::<_, u64>(0)
+            |r| crate::store::read_unsigned::<u64>(r, 0)
         )
         .unwrap(),
         1

@@ -123,7 +123,10 @@ fn observe(db: &ContextDb, path: &std::path::Path, clock: Clock, seed: usize) ->
         .execute_batch("CREATE TABLE move_lock_probe(id INTEGER PRIMARY KEY)")
         .unwrap();
     OBSERVATION.with_borrow_mut(|state| state.as_mut().unwrap().probe = Some(probe));
-    db.with_connection(|conn| conn.trace(Some(trace)));
+    db.with_connection(|conn| {
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace))
+            .unwrap()
+    });
     guard
 }
 
@@ -152,12 +155,19 @@ fn literals(sql: &str) -> Vec<String> {
     values
 }
 
-fn trace(sql: &str) {
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+fn trace(event: TraceEvent<'_>) {
+    let TraceEvent::Stmt(statement, sql) = event else {
+        return;
+    };
     // FTS shadow-table statements and triggers are SQLite's implementation of
     // a top-level write, not additional plan statements or discovery reads.
     if sql.starts_with("--") {
         return;
     }
+    let expanded = statement.expanded_sql();
+    let sql = expanded.as_deref().unwrap_or(sql);
     OBSERVATION.with_borrow_mut(|state| {
         let Some(state) = state else { return };
         let normalized = sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -243,7 +253,10 @@ fn trace(sql: &str) {
 
 fn finish(db: Option<&ContextDb>) -> Observation {
     if let Some(db) = db {
-        db.with_connection(|conn| conn.trace(None));
+        db.with_connection(|conn| {
+            conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+                .unwrap()
+        });
     }
     let observation = OBSERVATION.with_borrow_mut(Option::take).unwrap();
     assert!(observation.errors.is_empty(), "{:?}", observation.errors);
@@ -327,7 +340,7 @@ fn move_in_never_stop_clock_still_commits_at_the_unit_cap() {
             plan.execute("UPDATE cap_probe SET value=value+1 WHERE rowid=?1", &[&1]).unwrap();
         }
         plan.stage(conn, "move_cap", serde_json::json!({})).unwrap();
-        assert_eq!(conn.query_row("SELECT value FROM cap_probe", [], |row| row.get::<_, usize>(0)).unwrap(), 4097 * 32);
+        assert_eq!(conn.query_row("SELECT value FROM cap_probe", [], |row| crate::store::read_unsigned::<usize>(row, 0)).unwrap(), 4097 * 32);
     });
     let observed = finish(Some(&db));
     assert_eq!(observed.units.len(), 4097);

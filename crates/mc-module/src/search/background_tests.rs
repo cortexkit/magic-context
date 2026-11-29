@@ -257,17 +257,19 @@ impl Fixture {
         let conn = Connection::open(&self.path).unwrap();
         let source: usize = conn
             .query_row("SELECT COUNT(*) FROM message_history_source", [], |r| {
-                r.get(0)
+                crate::store::read_unsigned(r, 0)
             })
             .unwrap();
         let fts: usize = conn
-            .query_row("SELECT COUNT(*) FROM message_history_fts", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM message_history_fts", [], |r| {
+                crate::store::read_unsigned(r, 0)
+            })
             .unwrap();
         let distinct: usize = conn
             .query_row(
                 "SELECT COUNT(DISTINCT message_ordinal) FROM message_history_fts",
                 [],
-                |r| r.get(0),
+                |r| crate::store::read_unsigned(r, 0),
             )
             .unwrap();
         assert_eq!((source, fts, distinct), (expected, expected, expected));
@@ -290,8 +292,10 @@ fn last_active(conn: &Connection, key: &SessionRef) -> Option<i64> {
 }
 
 fn count_activity_writes(conn: &Connection) -> usize {
-    conn.query_row("SELECT COUNT(*) FROM activity_writes", [], |row| row.get(0))
-        .unwrap()
+    conn.query_row("SELECT COUNT(*) FROM activity_writes", [], |row| {
+        crate::store::read_unsigned(row, 0)
+    })
+    .unwrap()
 }
 
 fn track_activity_writes(conn: &Connection) {
@@ -865,7 +869,7 @@ async fn not_wal_stays_dirty_and_only_foreground_open_establishes_wal() {
         assert!(worker.shared.state.lock().unwrap().sessions[&f.key].warned_non_wal);
         let rows: usize = conn
             .query_row("SELECT COUNT(*) FROM message_history_source", [], |r| {
-                r.get(0)
+                crate::store::read_unsigned(r, 0)
             })
             .unwrap();
         assert_eq!(rows, 0);
@@ -934,7 +938,7 @@ async fn revert_and_replacement_remove_stale_rows_and_restart_detects_a_lost_rev
         restarted.idle(&f.key).await.unwrap();
         f.assert_rows(150);
         let conn = Connection::open(&f.path).unwrap();
-        let stale: usize = conn.query_row("SELECT COUNT(*) FROM message_history_source WHERE message_ordinal>100 AND message_id LIKE 'old-%'", [], |r|r.get(0)).unwrap();
+        let stale: usize = conn.query_row("SELECT COUNT(*) FROM message_history_source WHERE message_ordinal>100 AND message_id LIKE 'old-%'", [], |r|crate::store::read_unsigned(r, 0)).unwrap();
         assert_eq!(stale, 0);
     }
 }
@@ -979,7 +983,7 @@ async fn restart_finishes_a_failed_chunked_revert_from_its_durable_dirty_floor()
         .query_row(
             "SELECT dirty_floor_ordinal FROM message_history_index WHERE session_id=?1",
             [&f.key.session],
-            |r| r.get(0),
+            |r| crate::store::read_unsigned(r, 0),
         )
         .unwrap();
     assert_eq!(floor, 101);
@@ -1159,11 +1163,13 @@ async fn setup_reconciles_an_older_changed_tool_even_when_the_tip_id_did_not_cha
     );
     let source: usize = conn
         .query_row("SELECT COUNT(*) FROM message_history_source", [], |r| {
-            r.get(0)
+            crate::store::read_unsigned(r, 0)
         })
         .unwrap();
     let fts: usize = conn
-        .query_row("SELECT COUNT(*) FROM message_history_fts", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM message_history_fts", [], |r| {
+            crate::store::read_unsigned(r, 0)
+        })
         .unwrap();
     assert_eq!(
         (source, fts),

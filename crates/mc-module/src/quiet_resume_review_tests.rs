@@ -208,9 +208,9 @@ async fn large_head(label: &str) -> LargeHead {
                 let start = sequence * 2 - 1;
                 insert
                     .execute(rusqlite::params![
-                        sequence,
-                        start,
-                        start + 1,
+                        i64::try_from(sequence).expect("fixture sequence fits SQLite INTEGER"),
+                        i64::try_from(start).expect("fixture ordinal fits SQLite INTEGER"),
+                        i64::try_from(start + 1).expect("fixture ordinal fits SQLite INTEGER"),
                         format!("m{start}"),
                         format!("m{}", start + 1),
                         format!("Step {sequence}"),

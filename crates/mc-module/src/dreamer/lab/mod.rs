@@ -757,9 +757,9 @@ impl Lab {
         work: impl FnOnce(&Self, &rusqlite::Connection) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         let task = tokio::task::spawn_blocking(move || {
-            let conn = self.store.lock().expect("frozen store");
+            let mut conn = self.store.lock().expect("frozen store");
             frozen::search_with_limit(
-                &conn,
+                &mut conn,
                 deadline.saturating_duration_since(Instant::now()),
                 timed_out,
                 |conn| work(&self, conn),

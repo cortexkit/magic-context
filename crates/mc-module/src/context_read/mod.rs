@@ -382,6 +382,7 @@ fn newest_summaries(
     session: &str,
     count: u64,
 ) -> rusqlite::Result<Vec<StoredCompartment>> {
+    let limit = crate::store::bind_unsigned(count)?;
     let mut statement = conn.prepare(
         "SELECT sequence, start_message, end_message, COALESCE(start_message_id, ''),
                 COALESCE(end_message_id, ''), title, content, p1, p2, p3, p4,
@@ -394,7 +395,7 @@ fn newest_summaries(
           LIMIT ?3",
     )?;
     let mut rows = statement
-        .query_map(params![session, harness, count], |row| {
+        .query_map(params![session, harness, limit], |row| {
             Ok(StoredCompartment {
                 sequence: row.get(0)?,
                 start_message: row.get(1)?,
@@ -462,7 +463,7 @@ impl Reader {
         let mut workspace_id: Option<String> = None;
         let (mut model, mut usable): (Option<String>, u64) = tx.query_row(
             "SELECT COALESCE(NULLIF(last_observed_model_key,''),NULLIF(cached_m0_model_key,'')), MAX(0, CASE WHEN detected_context_limit > 0 THEN detected_context_limit ELSE last_usage_context_limit END) FROM session_meta WHERE harness=?1 AND session_id=?2",
-            params![harness, session], |row| Ok((row.get(0)?, row.get(1)?)),
+            params![harness, session], |row| Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?)),
         ).optional().map_err(|_| unavailable())?.unwrap_or((None, 0));
         if let Some(path) = &self.store {
             let mut store = open(path)?;

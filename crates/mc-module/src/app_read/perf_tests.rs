@@ -110,7 +110,7 @@ async fn app_read_seed_cost() {
     let dirty_write_max_us = store.take_write_max_ns() / 1000;
     assert!(dirty_write_max_us < 100_000, "dirty checkpoint write lock exceeded 100 ms");
     let conn = rusqlite::Connection::open(&store.path).unwrap();
-    let dirty_bytes: u64 = conn.query_row("SELECT (SELECT length(CAST(header AS BLOB)) FROM app_read_headers) + (SELECT length(CAST(row AS BLOB)) FROM app_read_messages WHERE message_id='m9001')", [], |row| row.get(0)).unwrap();
+    let dirty_bytes: u64 = conn.query_row("SELECT (SELECT length(CAST(header AS BLOB)) FROM app_read_headers) + (SELECT length(CAST(row AS BLOB)) FROM app_read_messages WHERE message_id='m9001')", [], |row| crate::store::read_unsigned(row, 0)).unwrap();
     store.take_app_writes();
     let mut times = Vec::new();
     for ordinal in 9002..=9031 {
