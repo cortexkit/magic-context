@@ -139,6 +139,8 @@ fn regex_builds() -> usize {
 }
 
 #[cfg(test)]
+pub(crate) mod desk_tests;
+#[cfg(test)]
 mod render_tests;
 #[cfg(test)]
 mod tests;

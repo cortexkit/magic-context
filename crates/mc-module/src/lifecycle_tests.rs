@@ -87,6 +87,9 @@ mod restart_offer_tests;
 #[path = "head_bytes_tests.rs"]
 mod head_bytes_tests;
 
+#[path = "memory_desk_head_tests.rs"]
+mod memory_desk_head_tests;
+
 #[path = "head_dates_tests.rs"]
 mod head_dates_tests;
 

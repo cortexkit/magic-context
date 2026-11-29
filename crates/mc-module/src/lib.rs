@@ -95,6 +95,10 @@ pub mod memory_categories;
 /// The bus wake sent after memories a history head can show changed.
 pub(crate) mod memory_changed;
 pub(crate) mod memory_context;
+/// A simulation of the head's memory selection over a store copy, run only
+/// when asked (`--ignored`), and its tests on synthetic stores.
+#[cfg(test)]
+mod memory_desk_tests;
 /// The 0.49 head's memory selection, which tests compare against.
 #[cfg(test)]
 pub(crate) mod memory_legacy;
@@ -103,8 +107,6 @@ pub mod memory_line;
 pub mod memory_profile;
 /// The selection a head's memory blocks show.
 pub(crate) mod memory_render;
-/// A simulation of the head's memory selection over a store copy, run only
-/// when asked (`--ignored`), and its tests on synthetic stores.
 #[cfg(test)]
 mod memory_render_sim_tests;
 pub mod memory_tool;
