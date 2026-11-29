@@ -11,6 +11,30 @@ import {
 import { insertMemory } from "../../features/magic-context/memory/storage-memory";
 import { openDatabase } from "../../features/magic-context/storage";
 import { startDreamTrigger } from "./dream-trigger";
+import type { V2Context } from "./types";
+
+test("automatic dreams request only successful execution events", async () => {
+    const requested: (readonly string[] | undefined)[] = [];
+    const trigger = startDreamTrigger(
+        {
+            location: { directory: "/tmp/v2-project" },
+            session: {} as V2Context["session"],
+            event: {
+                async *subscribe(options: { signal: AbortSignal; types?: readonly string[] }) {
+                    requested.push(options.types);
+                    yield { type: "session.status" };
+                },
+            },
+        },
+        {
+            config: DreamerConfigSchema.parse({}),
+            executor: { capabilities: { tools: false } } as never,
+            projectIdentity: () => "git:dream-event-subscription",
+        },
+    );
+    await trigger.dispose();
+    expect(requested).toEqual([["session.execution.succeeded"]]);
+});
 
 /**
  * A context whose event stream delivers one finished session execution.

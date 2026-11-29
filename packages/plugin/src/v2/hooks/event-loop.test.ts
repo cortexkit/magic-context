@@ -143,6 +143,7 @@ async function fixture(
     let hook: ((draft: SessionContext) => Promise<void>) | undefined;
     const starts: number[] = [];
     const signals: AbortSignal[] = [];
+    const subscriptions: (readonly string[] | undefined)[] = [];
     let duties: Awaited<ReturnType<typeof registerContext>>;
     const start = async () => {
         duties = await registerContext({
@@ -159,9 +160,16 @@ async function fixture(
             },
             storage: { get: async () => undefined, set: storageSet },
             event: {
-                subscribe: ({ signal }: { signal: AbortSignal }) => {
+                subscribe: ({
+                    signal,
+                    types,
+                }: {
+                    signal: AbortSignal;
+                    types?: readonly string[];
+                }) => {
                     starts.push(Date.now());
                     signals.push(signal);
+                    subscriptions.push(types);
                     return stream(signal, starts.length);
                 },
             },
@@ -206,6 +214,7 @@ async function fixture(
         hostDb,
         starts,
         signals,
+        subscriptions,
         start,
         log,
         sessionLog,
@@ -235,6 +244,37 @@ async function fixture(
         },
     };
 }
+
+test("v2 requests every public event type used by context dispatch", async () => {
+    const f = await fixture(async function* (signal) {
+        yield { type: "session.status", data: { sessionID } };
+        await aborted(signal);
+    });
+    try {
+        await f.start();
+        const source = await Bun.file(new URL("./context.ts", import.meta.url)).text();
+        const notSelectable = new Set(["session.error", "session.message.content.updated"]);
+        const direct = Array.from(
+            source.matchAll(/\bevent\.type\s*[!=]==\s*"([^"]+)"/g),
+            ([, type]) => type,
+        ).filter((type) => !notSelectable.has(type));
+        expect(direct).toContain("session.execution.succeeded");
+        const handled = new Set([
+            ...direct,
+            "session.reasoning.delta",
+            "session.reasoning.ended",
+            "session.text.delta",
+            "session.text.ended",
+            "session.tool.input.delta",
+            "session.tool.input.started",
+        ]);
+        expect(f.subscriptions.map((types) => types?.slice().sort())).toEqual([
+            [...handled].sort(),
+        ]);
+    } finally {
+        await f.cleanup();
+    }
+});
 
 test("v2 step lifecycle events invalidate the affected message's times", async () => {
     const cleared = spyOn(V2MessageTimesCache.prototype, "deleteMessage");
