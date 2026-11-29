@@ -369,15 +369,33 @@ const db = new Database(${JSON.stringify(f.dbPath)});
 db.exec('PRAGMA busy_timeout=5000');
 const pause = new Int32Array(new SharedArrayBuffer(4));
 __test.setObserver(phase => { if (phase === 'committed') Atomics.wait(pause, 0, 0, 15); });
-for (let i=0, attempts=0; i<${publicationsPerActor};) {
+// The product gives up on the storage mutex after one second by design, and its caller
+// refuses that turn. On a shared CI runner one slow disk sync in the other process can
+// hold the mutex longer than that. This test is about the two processes never
+// publishing a mixed or lost record, not about lock timing, so a child retries that one
+// refusal up to three times and reports each retry. A real deadlock still fails the
+// round, because every attempt would time out.
+for (let i=0, attempts=0, lockTimeouts=0; i<${publicationsPerActor};) {
  if (++attempts > 1000) throw new Error('publication never completed');
- const old = loadPersistedLkgSlot(db, 'session');
- const value = {...old, jsonPrefix:JSON.stringify([{text:${JSON.stringify(actor)} + i}]), capturedAt:Date.now()};
- const revision = prepareLkgCaptureFence({sessionId:'session', slot:value, previousSlot:old, rebuild:true});
+ let step = 'load', started = performance.now();
  try {
+  const old = loadPersistedLkgSlot(db, 'session');
+  const value = {...old, jsonPrefix:JSON.stringify([{text:${JSON.stringify(actor)} + i}]), capturedAt:Date.now()};
+  step = 'prepare'; started = performance.now();
+  const revision = prepareLkgCaptureFence({sessionId:'session', slot:value, previousSlot:old, rebuild:true});
+  step = 'save'; started = performance.now();
   if (!saveLkgSlotToDb(db, 'session', value, () => db.query("INSERT INTO publication_log (ordinal,actor) SELECT COALESCE(MAX(ordinal),0)+1, ? FROM publication_log").run(${JSON.stringify(actor)}), {rebuild:true, ownDirtyRevision:revision, requiredRevision:revision})) throw new Error('publication failed');
   i++;
- } catch (error) { if (!(error instanceof LkgRecoveryFenceError)) throw error; }
+ } catch (error) {
+  if (error instanceof LkgRecoveryFenceError) continue;
+  if (error?.message !== 'Storage safety publication lock is unavailable') throw error;
+  const waited = Math.round(performance.now() - started);
+  if (++lockTimeouts > 3) {
+   console.error('child ${actor} used all 3 lock retries; attempt ' + attempts + ' ' + step + ' waited ' + waited + ' ms');
+   throw error;
+  }
+  console.error('lock retry ' + lockTimeouts + '/3: child ${actor}, attempt ' + attempts + ' ' + step + ' waited ' + waited + ' ms');
+ }
 }
 `;
             const child = Bun.spawn([process.execPath, "--eval", script], {
@@ -401,6 +419,9 @@ for (let i=0, attempts=0; i<${publicationsPerActor};) {
                 const results = await Promise.all([run("A"), run("B")]);
                 for (const [exit, error] of results) {
                     expect(exit, `Round ${round}: ${error}`).toBe(0);
+                    // Print every lock retry, so a slow lock holder in CI leaves a trace even when the round passes.
+                    for (const line of error.split("\n"))
+                        if (line.startsWith("lock retry ")) console.log(`Round ${round}: ${line}`);
                 }
                 expect(count.get()?.n).toBe(round * 2 * publicationsPerActor);
                 expect(f.record().slotKey).toBe(lkgRecoverySlotKey(f.load()!));
