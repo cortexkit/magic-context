@@ -666,6 +666,68 @@ mod tests {
             session.app_materialize()
         }
 
+        pub(crate) fn app_sample_not_sent() -> (crate::app_read::Update, rusqlite::Connection) {
+            // Keep the runner's cut reply and replace the failed retry with a
+            // completed reply so the readers can contrast the two.
+            let born: serde_json::Value = serde_json::from_str(include_str!(
+                "../../testdata/omitted-parts/omitted-parts-born.json"
+            ))
+            .unwrap();
+            let mut entries: Vec<Entry> = serde_json::from_value(born["entries"].clone()).unwrap();
+            let retry = entries.pop().unwrap();
+            let mut text = Part::new(
+                "answer",
+                PartBody::Text {
+                    text: "The example contains one line.".into(),
+                },
+            );
+            text.tag = Some(9);
+            // A runner count lets the row and the breakdown use the same
+            // count for the ordinary reply instead of separate estimates.
+            text.tokens = Some(cortexkit_role_compaction::tokens::PartTokens::count(6));
+            entries.push(Entry::new(
+                retry.ordinal,
+                "completed-reply",
+                Role::Assistant,
+                retry.written_at,
+                vec![text],
+            ));
+
+            let route = Route {
+                session: SessionRef::new("thalamus-harness", "opencode2", "s-not-sent"),
+                project: None,
+                workdir: None,
+                agent_id: None,
+            };
+            let preset = crate::catalog::Preset::Worker.as_str();
+            let setup = SetupRequest::new(
+                preset,
+                ModelRef::new("provider", "model"),
+                100_000,
+                1000,
+                ProviderRules::new(SignedParts::None, EditCost::Suffix),
+                vec![],
+                1,
+            );
+            let mut session = Session::new(
+                &route,
+                &setup,
+                crate::preset::features(preset).unwrap(),
+                None,
+            );
+            session.index_ready = true;
+            let mut conn = ContextDb::fresh_in_memory();
+            crate::search::messages::index(
+                &mut conn,
+                &route.session.harness,
+                &route.session.session,
+                &entries,
+            )
+            .unwrap();
+            session.index.extend_counted(entries, Some("o200k/1"));
+            (session.app_update(), conn)
+        }
+
         /// Decision records for the app-read samples, made through the
         /// paths a session takes: one for each cause a build names and each
         /// status a view reaches, and one with a cause the apps don't know

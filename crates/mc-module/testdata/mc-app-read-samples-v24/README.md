@@ -17,6 +17,20 @@ A stretch item names which of the text's four forms is printed as `form`, 1
 `level` as a word (`global`, `workspace`, `project`), and a reader that types
 that member as text would fail on a number.
 
+Three more samples show parts the host stored but never sent to the model:
+
+- `states-not-sent.json`: `context.states` shows the cut reply's never-run tool
+  call and unused trailing text. `not_sent: true` is additive and absent on
+  every other item. Each marked item has `tokens: 0`.
+- `token-breakdown-not-sent.json`: `session_data.read` shows the same session.
+  Compare `history_raw` (6 tokens, all from the completed reply) and
+  `tool_calls_results` (0 tokens) with the per-item counts in `context.states`.
+  The estimated total of 14 also includes 8 tokens from `user_messages`.
+- `search-not-sent.json`: `context.search` returns the unused text in a
+  message-level snippet without a `not_sent` flag or label. The
+  `(not sent to the model)` label belongs to the `ctx_expand` agent tool,
+  not an app read.
+
 Regenerate from the workspace root:
 
 ```sh

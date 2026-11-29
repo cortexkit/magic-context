@@ -1020,6 +1020,52 @@ fn samples_v24() {
         serde_json::to_vec(row).unwrap()
     );
     add("token-breakdown-stretches", method, params, result);
+
+    let (update, conn) = crate::session::Session::app_sample_not_sent();
+    let key = update.key.clone();
+    replica.context = Some(conn);
+    replica.update(update);
+
+    let method = "context.states";
+    let params = json!({"session":key,"message_ids":["completed-reply","cut-reply"]});
+    let result = replica.read(method, &params).unwrap();
+    let ordinary = result["messages"][0]["items"].as_array().unwrap();
+    assert_eq!(ordinary.len(), 1);
+    assert!(ordinary[0].get("not_sent").is_none());
+    let ordinary_tokens = ordinary[0]["tokens"].as_u64().unwrap();
+    assert!(ordinary_tokens > 0);
+    let omitted = result["messages"][1]["items"].as_array().unwrap();
+    assert_eq!(omitted.len(), 2);
+    for (item, kind) in omitted.iter().zip(["tool", "text"]) {
+        assert_eq!(item["kind"], kind);
+        assert_eq!(item["not_sent"], true, "cut reply's {kind} item");
+        assert_eq!(item["tokens"], 0);
+    }
+    add("states-not-sent", method, params, result);
+
+    let method = "session_data.read";
+    let params = json!({"session":key,"section":"token_breakdown"});
+    let result = replica.read(method, &params).unwrap();
+    let parts = result["row"]["parts"].as_array().unwrap();
+    let tokens = |name: &str| {
+        parts.iter().find(|part| part["part"] == name).unwrap()["tokens"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(tokens("history_raw"), ordinary_tokens);
+    assert_eq!(tokens("tool_calls_results"), 0);
+    add("token-breakdown-not-sent", method, params, result);
+
+    let method = "context.search";
+    let params = json!({"query":"file","scope":{"session":key},"sources":["message"]});
+    let result = replica.read(method, &params).unwrap();
+    let hits = result["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["message_id"], "cut-reply");
+    assert_eq!(hits[0]["snippet"], "I will read the file.");
+    assert!(hits[0].get("not_sent").is_none());
+    add("search-not-sent", method, params, result);
+
     check_tagged_samples(&testdata, "v24", samples);
 }
 
