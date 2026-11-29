@@ -343,12 +343,12 @@ async function scenario(tightLimit: number): Promise<void> {
 			hintCount() === 1 ? true : undefined,
 		);
 		const hintCounts = [hintCount()];
-		const diagnostic =
-			"provider rejected a request sent after recovery; no older history is left to summarize";
+		const diagnostic = `[magic-context][${id}] provider rejected a request sent after recovery; no older history is left to summarize`;
 		const diagnosticCounts: number[] = [];
 		tight = true;
+		let handledLog = log();
 		for (const name of ["resend-1", "resend-2", "resend-3"]) {
-			const offset = log().length;
+			const offset = handledLog.length;
 			const result = await prompt(
 				name,
 				"Please continue after the size error.",
@@ -356,12 +356,15 @@ async function scenario(tightLimit: number): Promise<void> {
 			expect(result.info.error?.data?.message).toContain(
 				"413 Request Entity Too Large",
 			);
-			await until(`${name} overflow handled`, () =>
-				log().slice(offset).includes("overflow detected") ? true : undefined,
+			// OpenCode can deliver either overflow event first. Only the recovery
+			// diagnostic proves the plugin has decided whether to show the hint.
+			await until(`${name} recovery rejection diagnostic`, () =>
+				log().slice(offset).includes(diagnostic) ? true : undefined,
 			);
 			await hello();
 			hintCounts.push(hintCount());
-			diagnosticCounts.push(log().slice(offset).split(diagnostic).length - 1);
+			handledLog = log();
+			diagnosticCounts.push(handledLog.slice(offset).split(diagnostic).length - 1);
 			const wire = decisions.filter((row) => row.stage === name);
 			expect(wire.at(-1)).toMatchObject({
 				kind: "rejected-413",

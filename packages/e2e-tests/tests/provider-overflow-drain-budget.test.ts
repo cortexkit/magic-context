@@ -207,15 +207,30 @@ async function recover(belowExit: boolean, failHistorian = false): Promise<void>
             expect(failedAt).toBeGreaterThan(0);
             expect(meta()?.needs_emergency_recovery).toBe(1);
             expect(resumed.info.error?.name).toBe("MessageAbortedError");
-            const before = decisions.length;
-            const logOffset = log().length;
+            const sessionPrefix = `[magic-context][${id}] `;
+            const skipPrefix = `${sessionPrefix}historian skip during provider recovery: `;
+            const expectedSkip = `failure-backoff; next eligible at ${new Date(failedAt + 60_000).toISOString()}`;
+            // OpenCode can return the abort response before the transform logs its refusal.
+            // Observe that pass's refusal before sending another prompt in this session.
+            const waitForRefusal = (label: string, offset: number) => until(`${label} provider recovery refusal`, () => {
+                const snapshot = log();
+                const refused = snapshot.slice(offset).split("\n").some((entry) =>
+                    entry.includes(`${sessionPrefix}EMERGENCY: fail-closed (`) && entry.includes("recoveryOrigin=provider_overflow,"));
+                return refused ? snapshot : undefined;
+            });
+            let settledLog = await waitForRefusal("resend", 0);
             for (const label of ["backoff-first", "backoff-second"]) {
+                const before = decisions.length;
                 expect((await prompt(label, "Please continue after the failed summary.")).info.error?.name).toBe("MessageAbortedError");
+                const snapshot = await waitForRefusal(label, settledLog.length);
+                expect(decisions.slice(before)).toEqual([]);
+                const skips = snapshot.slice(settledLog.length).split("\n").flatMap((entry) => {
+                    const start = entry.indexOf(skipPrefix);
+                    return start < 0 ? [] : [entry.slice(start + skipPrefix.length)];
+                });
+                expect({ prompt: label, skips }).toEqual({ prompt: label, skips: [expectedSkip] });
+                settledLog = snapshot;
             }
-            expect(decisions.slice(before)).toEqual([]);
-            const line = `historian skip during provider recovery: failure-backoff; next eligible at ${new Date(failedAt + 60_000).toISOString()}`;
-            await until("both backoff passes finished", () => log().slice(logOffset).match(/EMERGENCY: fail-closed/g)?.length === 2 ? true : undefined);
-            expect(log().slice(logOffset).split(line)).toHaveLength(3);
             return;
         }
         expect(recovery.at(-1)).toMatchObject({ kind: "accepted", hasBlob: false });
