@@ -6829,7 +6829,7 @@ export function registerPiContextHandler(
 						);
 						const previousBaseline = getPiChannel1Baseline(sessionId);
 						const rebuildBaseline =
-							previousBaseline?.rebuildAfterAccountingFailure;
+							previousBaseline?.rebuildAfterAccountingFailure === true;
 						const baseline = refreshPiTailHygieneBaseline({
 							assertWork: assertAccountingWork,
 							messages: outputMessages,
@@ -6913,7 +6913,7 @@ export function registerPiContextHandler(
 									db: options.db,
 									sessionId,
 									baseline: channelState,
-									rebuilding: result.bustedThisPass,
+									rebuilding: result.bustedThisPass || rebuildBaseline,
 									previous: rebuildBaseline ? undefined : previousBaseline,
 								});
 							} catch (error) {

@@ -1129,8 +1129,14 @@ export function refreshPiTailHygieneBaseline(
 	};
 	const rawMeasured = measurePiTailHygiene(input);
 	input.assertWork?.();
+	const hygieneUnitsVersion = input.hygieneUnitsVersion ?? 1;
+	// A failed measurement invalidates totals, not their calibration. Keep the
+	// saved ratios unless the durable units changed while the baseline was stale.
 	const frozenCalibration =
-		!refreeze && input.previous
+		input.previous &&
+		(input.rebuildBaseline
+			? input.previous.hygieneUnitsVersion === hygieneUnitsVersion
+			: !input.cacheBusting)
 			? {
 					toolsRatio: input.previous.toolsRatio,
 					proseRatio: input.previous.proseRatio,
@@ -1139,7 +1145,7 @@ export function refreshPiTailHygieneBaseline(
 			: {
 					toolsRatio: input.calibration?.toolsRatio ?? 1,
 					proseRatio: input.calibration?.proseRatio ?? 1,
-					hygieneUnitsVersion: input.hygieneUnitsVersion ?? 1,
+					hygieneUnitsVersion,
 				};
 	const checkpoint = input.assertWork && workCheckpoint(input.assertWork);
 	const measured: TailHygieneMeasurement = {

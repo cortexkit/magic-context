@@ -1,16 +1,23 @@
 import { expect, mock, spyOn, test } from "bun:test";
-import { sessionHygieneUnitsVersion } from "@magic-context/core/features/magic-context/session-decision-calibration";
+import {
+	sessionDecisionCalibration,
+	sessionHygieneUnitsVersion,
+} from "@magic-context/core/features/magic-context/session-decision-calibration";
 import {
 	getChannel1NudgeState,
 	getChannel2NudgeState,
 	getLastNudgeUndropped,
 	getSessionWorkMetrics,
+	getTagsBySession,
 	markChannel1PostReduceGracePending,
+	queuePendingOp,
 	setChannel2NudgeState,
 	setLastNudgeUndropped,
 	setSessionWorkMetrics,
 } from "@magic-context/core/features/magic-context/storage";
 import * as workMetrics from "@magic-context/core/features/magic-context/work-metrics";
+import * as channel2Cycle from "@magic-context/core/hooks/magic-context/channel2-cycle";
+import { CHANNEL1_FLOOR_TOKENS } from "@magic-context/core/hooks/magic-context/ctx-reduce-nudge";
 import { getInMemorySlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import * as logger from "@magic-context/core/shared/logger";
 import {
@@ -48,6 +55,27 @@ function prose(count: number) {
 type Timing = "fast" | "entry" | "after-accounting" | "walking";
 const metricsSentinel = { newWorkTokens: 987, totalInputTokens: 1234 };
 const skipLog = /^channelNudgeAccounting (?:skipped|abandoned):/;
+
+function captureSequence(sessionId: string): number {
+	const sequence = getInMemorySlot(sessionId)?.captureSequence;
+	if (sequence === undefined) throw new Error("missing LKG capture sequence");
+	return sequence;
+}
+
+function reclaimableToolHistory() {
+	return [
+		userMessage("start", 1),
+		...Array.from({ length: 5 }, (_, index) => [
+			assistantToolCall(`call-${index}`, "read", {}, 2 + index * 2),
+			toolResultMessage(
+				`call-${index}`,
+				index === 0 ? "saved output ".repeat(50_000) : `newer output ${index}`,
+				3 + index * 2,
+			),
+		]).flat(),
+		userMessage("continue", 12),
+	];
+}
 
 function fixture(sessionId: string) {
 	const db = createTestDb();
@@ -173,7 +201,9 @@ test("22s final request skips accounting and metrics but publishes the same byte
 			metricsSentinel.newWorkTokens,
 			metricsSentinel.totalInputTokens,
 		);
+		const beforeCapture = captureSequence(sessionId);
 		expect(await f.serve(input, "entry")).toBe(fast);
+		expect(captureSequence(sessionId)).toBeGreaterThan(beforeCapture);
 		expect(f.refresh).toHaveBeenCalledTimes(2);
 		expect(f.metrics).toHaveBeenCalledTimes(2);
 		expect(getSessionWorkMetrics(f.db, sessionId)).toEqual(metricsSentinel);
@@ -212,7 +242,14 @@ test("accounting entered at 20s stops inside a large walk at the work cutoff and
 				},
 			}),
 		);
+		const beforeCapture = captureSequence(sessionId);
 		expect(await f.serve(input, "walking")).toBe(fast);
+		expect(captureSequence(sessionId)).toBeGreaterThan(beforeCapture);
+		expect(
+			f
+				.messagesLogged()
+				.some((line) => line.includes("stage=channelNudgeAccounting")),
+		).toBe(false);
 		expect(visits).toBeGreaterThanOrEqual(17);
 		expect(visits).toBeLessThan(input.length);
 		expect(f.metrics).toHaveBeenCalledTimes(1);
@@ -290,18 +327,7 @@ test("metrics do not start at 21s even when accounting already completed", async
 test("pending reminder waits through skipped accounting and delivers after the next measured defer", async () => {
 	const sessionId = "pi-accounting-next-pass";
 	const f = fixture(sessionId);
-	const input = [
-		userMessage("start", 1),
-		...Array.from({ length: 5 }, (_, index) => [
-			assistantToolCall(`call-${index}`, "read", {}, 2 + index * 2),
-			toolResultMessage(
-				`call-${index}`,
-				index === 0 ? "saved output ".repeat(50_000) : `newer output ${index}`,
-				3 + index * 2,
-			),
-		]).flat(),
-		userMessage("continue", 12),
-	];
+	const input = reclaimableToolHistory();
 	const sendMessage = mock(() => undefined);
 	const deliver = () =>
 		maybeDeliverChannel2Pi({ sendMessage }, f.db, sessionId);
@@ -325,6 +351,98 @@ test("pending reminder waits through skipped accounting and delivers after the n
 		expect(deliver()).toBe(true);
 		expect(sendMessage).toHaveBeenCalledTimes(1);
 		expect(getChannel2NudgeState(f.db, sessionId)).toBe("delivered");
+	} finally {
+		f.clean();
+	}
+});
+
+test("after a skip the first measured defer re-arms Channel 2 without comparing stale counts", async () => {
+	const sessionId = "pi-accounting-rearm-after-skip";
+	const f = fixture(sessionId);
+	const rearm = spyOn(channel2Cycle, "rearmChannel2AfterMeasuredCollapse");
+	const input = reclaimableToolHistory();
+	try {
+		const fast = await f.serve(input);
+		const previous = getPiChannel1Baseline(sessionId);
+		if (!previous) throw new Error("missing prior measurement");
+		expect(hygiene.effectivePiTailHygiene(previous).u).toBeGreaterThan(
+			CHANNEL1_FLOOR_TOKENS,
+		);
+		setChannel2NudgeState(f.db, sessionId, "delivered");
+		const oldOutput = getTagsBySession(f.db, sessionId).find(
+			(row) => row.type === "tool" && row.messageId === "call-0",
+		);
+		if (!oldOutput) throw new Error("missing reclaimable tool output");
+		queuePendingOp(f.db, sessionId, oldOutput.tagNumber, "drop");
+		expect(await f.serve(input, "entry")).toBe(fast);
+		expect(getChannel2NudgeState(f.db, sessionId)).toBe("delivered");
+		rearm.mockClear();
+
+		expect(await f.serve(input)).toBe(fast);
+		expect(f.refresh.mock.calls.at(-1)?.[0].cacheBusting).toBe(false);
+		const measured = getPiChannel1Baseline(sessionId);
+		if (!measured) throw new Error("missing fresh measurement");
+		expect(hygiene.effectivePiTailHygiene(measured).u).toBeLessThan(
+			CHANNEL1_FLOOR_TOKENS,
+		);
+		expect(getChannel2NudgeState(f.db, sessionId)).toBe("");
+		expect(rearm).toHaveBeenCalledTimes(1);
+		// The helper currently ignores previous counts while rebuilding. Verify the
+		// caller still withholds them; they did not measure the skipped request.
+		expect(rearm.mock.calls[0]?.[0].previous).toBeUndefined();
+	} finally {
+		rearm.mockRestore();
+		f.clean();
+	}
+});
+
+test("a defer after skipped accounting re-freezes with the previous ratios when the units match", async () => {
+	const sessionId = "pi-accounting-frozen-ratios";
+	const f = fixture(sessionId);
+	const input = prose(41);
+	function persistCalibration(toolsRatio: number, proseRatio: number) {
+		f.db
+			.prepare(
+				`UPDATE session_meta SET deferred_execute_state = json_set(COALESCE(deferred_execute_state, '{}'), '$.magicContextTokenizerCalibration.active', json(?)) WHERE session_id = ?`,
+			)
+			.run(
+				JSON.stringify({
+					revision: `fixture-${toolsRatio}`,
+					providerId: "fixture",
+					modelId: "fixture",
+					systemRatio: 1,
+					toolsRatio,
+					proseRatio,
+					source: "seed",
+				}),
+				sessionId,
+			);
+	}
+	try {
+		await f.serve(input, "fast", () => persistCalibration(2, 3));
+		const bytes = await f.serve(input);
+		const previous = getPiChannel1Baseline(sessionId);
+		if (!previous) throw new Error("missing prior measurement");
+		expect(previous).toMatchObject({
+			hygieneUnitsVersion: 2,
+			toolsRatio: 2,
+			proseRatio: 3,
+		});
+		persistCalibration(4, 5);
+		expect(await f.serve(input, "entry")).toBe(bytes);
+		expect(getPiChannel1Baseline(sessionId)?.evaluable).toBe(false);
+		expect(await f.serve(input)).toBe(bytes);
+		expect(sessionHygieneUnitsVersion(f.db, sessionId)).toBe(2);
+		expect(sessionDecisionCalibration(f.db, sessionId)).toMatchObject({
+			toolsRatio: 4,
+			proseRatio: 5,
+		});
+		expect(f.refresh.mock.calls.at(-1)?.[0].cacheBusting).toBe(false);
+		const measured = getPiChannel1Baseline(sessionId);
+		expect(measured?.baselineGeneration).toBe(previous.baselineGeneration + 1);
+		expect(measured?.toolsRatio).toBe(2);
+		expect(measured?.proseRatio).toBe(3);
+		expect(measured?.baselineT).toBe(previous.baselineT);
 	} finally {
 		f.clean();
 	}
