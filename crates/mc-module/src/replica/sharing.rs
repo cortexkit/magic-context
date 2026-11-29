@@ -115,7 +115,6 @@ impl Recorder {
     }
 }
 
-#[cfg(unix)]
 pub(crate) fn last_observed_not_set_up(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key = ?1 AND value = '1')",
