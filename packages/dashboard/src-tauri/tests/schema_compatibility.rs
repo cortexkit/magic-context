@@ -130,7 +130,7 @@ fn both_schemas_list_memories_sessions_compartments_workspaces_and_projects() {
             }],
             vec![],
             vec![],
-            vec!["CONSTRAINTS".into()],
+            Some(vec!["CONSTRAINTS".into()]),
         )
         .unwrap();
         assert_eq!(

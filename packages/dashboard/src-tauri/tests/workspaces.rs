@@ -441,6 +441,7 @@ fn apply_workspace_changes_share_categories_change_bumps_and_stores_canonical_js
 
 #[test]
 fn apply_workspace_changes_membership_only_keeps_stored_share_categories() {
+    isolated_home();
     let _g = env_lock();
     let mut conn = make_db_v35();
     let ws = seed_workspace(&conn, "w");
