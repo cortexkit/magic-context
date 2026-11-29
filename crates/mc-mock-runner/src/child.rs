@@ -55,13 +55,36 @@ pub struct StopWhen {
 }
 
 /// A scripted model's reply to one run.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reply {
     pub text: String,
     /// `stop`, `length` and so on, as the runner normalizes it.
     pub finish: Option<String>,
     /// The run fails with this provider error instead of replying.
-    pub error: Option<String>,
+    pub error: Option<ReplyError>,
+}
+
+/// A scripted run error. A bare message keeps the mock's original `provider`
+/// class, `mock` provider code and absent retry hint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplyError(RunError);
+
+impl From<RunError> for ReplyError {
+    fn from(error: RunError) -> Self {
+        Self(error)
+    }
+}
+
+impl From<String> for ReplyError {
+    fn from(message: String) -> Self {
+        Self(RunError::new("provider", message, "mock"))
+    }
+}
+
+impl From<&str> for ReplyError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
 }
 
 pub type Responder = Arc<dyn Fn(&RunSettings, &str) -> Reply + Send + Sync>;
@@ -128,11 +151,9 @@ impl Runs {
         let run_id = format!("run-{}", self.runs.len() + 1);
         let reply = responder(&settings, &prompt);
         self.by_send_id.insert(key, run_id.clone());
-        let mut result = match &reply.error {
-            Some(message) => {
-                let mut result = RunResult::new(run_id.clone(), states::ERROR);
-                result.error = Some(RunError::new("provider", message.clone(), "mock"));
-                result
+        let mut result = match reply.error {
+            Some(ReplyError(error)) => {
+                RunResult::new(run_id.clone(), states::ERROR).with_error(error)
             }
             None => {
                 let mut result = RunResult::new(run_id.clone(), states::COMPLETED);

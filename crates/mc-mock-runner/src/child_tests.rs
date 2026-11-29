@@ -1,6 +1,8 @@
-use super::child::{scripted_summarizer, Runs};
+use super::child::{scripted_summarizer, Reply, Responder, Runs};
+use cortexkit_role_llm_runner::run::RunError;
 use cortexkit_role_llm_runner::send::SendRequest;
 use serde_json::json;
+use std::sync::Arc;
 
 fn request(id: &str) -> SendRequest {
     serde_json::from_value(json!({
@@ -11,6 +13,47 @@ fn request(id: &str) -> SendRequest {
         "cache": {"ttl": "short", "keep_warm": "off"}
     }))
     .unwrap()
+}
+
+#[test]
+fn a_text_only_child_error_keeps_its_original_wire_bytes() {
+    let mut runs = Runs::default();
+    let responder: Responder = Arc::new(|_, _| Reply {
+        error: Some("503 Service Unavailable: overloaded".into()),
+        ..Default::default()
+    });
+    let id = runs.start("child", request("first"), &responder).unwrap();
+    let result = runs.result(&id).unwrap();
+    assert_eq!(
+        serde_json::to_string(&result).unwrap(),
+        r#"{"run_id":"run-1","state":"error","error":{"class":"provider","message":"503 Service Unavailable: overloaded","provider_code":"mock"}}"#,
+    );
+}
+
+#[test]
+fn a_scripted_child_error_keeps_its_structured_fields() {
+    let mut runs = Runs::default();
+    let responder: Responder = Arc::new(|_, _| Reply {
+        error: Some(
+            RunError::new("transient", "Try again shortly.", "rate_limited")
+                .with_retry_after_secs(4.5)
+                .with_status(429)
+                .into(),
+        ),
+        ..Default::default()
+    });
+    let id = runs.start("child", request("first"), &responder).unwrap();
+    let result = runs.result(&id).unwrap();
+    assert_eq!(
+        serde_json::to_value(result).unwrap(),
+        json!({
+            "run_id": "run-1", "state": "error",
+            "error": {
+                "class": "transient", "message": "Try again shortly.",
+                "provider_code": "rate_limited", "retry_after_secs": 4.5, "status": 429
+            }
+        }),
+    );
 }
 
 #[test]

@@ -14,7 +14,7 @@ use cortexkit_role_compaction::ride::{RideAnswer, RideCause, RideRequest};
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::{ModelRef, SetupAnswer, SetupRequest};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
-use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
+use cortexkit_role_llm_runner::run::{RunError, RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
@@ -2623,7 +2623,9 @@ async fn a_transient_provider_error_retries_the_summary_after_a_pause() {
     runner.host().set_responder(summarizer_failing(
         ":turn-one",
         mc_mock_runner::child::Reply {
-            error: Some("503 Service Unavailable: overloaded".into()),
+            error: Some(
+                RunError::new("transient", "503 Service Unavailable: overloaded", "mock").into(),
+            ),
             ..Default::default()
         },
     ));
@@ -2657,6 +2659,56 @@ async fn a_transient_provider_error_retries_the_summary_after_a_pause() {
     assert!(
         m0.contains("<session-history>\n") || m1.contains("<new-compartments>"),
         "{m0}\n{m1}"
+    );
+}
+
+#[tokio::test]
+async fn a_non_transient_provider_error_falls_back_despite_503_wording() {
+    let mut runner = start(config("head", Kind::OpenAi, free())).await;
+    runner.provider().client.routing.lock().unwrap().routes =
+        vec!["broken/model".into(), "good/model".into()];
+    let summarizer = mc_mock_runner::child::scripted_summarizer();
+    runner
+        .host()
+        .set_responder(std::sync::Arc::new(move |settings, prompt| {
+            if settings.model.provider == "broken" {
+                mc_mock_runner::child::Reply {
+                    error: Some(
+                        RunError::new("permanent", "503 Service Unavailable: overloaded", "mock")
+                            .into(),
+                    ),
+                    ..Default::default()
+                }
+            } else {
+                summarizer(settings, prompt)
+            }
+        }));
+    let mut steps = Vec::new();
+    for prompt in ["Look at a.rs.", "Now b.rs.", "And c.rs."] {
+        steps.extend(turn(prompt));
+    }
+    steps.push(answer());
+    runner.play(&steps).await;
+    assert_clean(&runner);
+
+    let runs = runner.host().child_runs();
+    let attempts: Vec<_> = runs
+        .iter()
+        .map(|run| {
+            (
+                run.settings.model.provider.as_str(),
+                run.settings.route_decision_id.as_deref(),
+            )
+        })
+        .collect();
+    assert!(
+        attempts.starts_with(&[("broken", Some("d1")), ("good", Some("d2"))]),
+        "{attempts:?}"
+    );
+    assert_eq!(
+        attempts.iter().filter(|(_, id)| *id == Some("d1")).count(),
+        1,
+        "{attempts:?}"
     );
 }
 
