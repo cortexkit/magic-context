@@ -3,6 +3,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use crate::context_db::{
     compartment_row, ContextDb, StoredCompartment, COMPARTMENT_COLUMNS, CONTEXT_BUSY_TIMEOUT,
 };
+use crate::store::{bind_unsigned, read_optional_unsigned, read_unsigned};
 
 use super::input::{fingerprint, input_piece, join_piece, writer_input};
 
@@ -137,8 +138,8 @@ impl ContextDb {
                     cut.anchor.last_sequence,
                     cut.first_message,
                     cut.last_message,
-                    cut.members,
-                    cut.input_tokens,
+                    bind_unsigned(cut.members)?,
+                    bind_unsigned(cut.input_tokens)?,
                     cut.anchor.input_fingerprint,
                     cut.created_at
                 ],
@@ -269,13 +270,18 @@ fn stretches(
             last_sequence: row.get(2)?,
             first_message: row.get(3)?,
             last_message: row.get(4)?,
-            members: row.get(5)?,
-            input_tokens: row.get(6)?,
+            members: read_unsigned(row, 5)?,
+            input_tokens: read_unsigned(row, 6)?,
             input_fingerprint: row.get(7)?,
             created_at: row.get(8)?,
             attempts: row.get(9)?,
             forms: [row.get(10)?, row.get(11)?, row.get(12)?, row.get(13)?],
-            form_tokens: [row.get(14)?, row.get(15)?, row.get(16)?, row.get(17)?],
+            form_tokens: [
+                read_optional_unsigned(row, 14)?,
+                read_optional_unsigned(row, 15)?,
+                read_optional_unsigned(row, 16)?,
+                read_optional_unsigned(row, 17)?,
+            ],
             model: row.get(18)?,
             written_at: row.get(19)?,
             next_attempt_at: row.get(20)?,

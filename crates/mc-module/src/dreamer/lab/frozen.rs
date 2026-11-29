@@ -56,9 +56,9 @@ impl Related {
         if spec.related.values().all(Vec::is_empty) {
             return Ok(Self::default());
         }
-        let conn = open(&spec.store)?;
+        let mut conn = open(&spec.store)?;
         search_with_limit(
-            &conn,
+            &mut conn,
             deadline.saturating_duration_since(Instant::now()),
             super::VALIDATION_TIMEOUT,
             |conn| {
@@ -247,7 +247,7 @@ fn date(ms: i64) -> String {
 pub(super) const SEARCH_LIMIT: Duration = Duration::from_secs(20);
 
 pub(super) fn search_with_limit<T>(
-    conn: &Connection,
+    conn: &mut Connection,
     limit: Duration,
     timed_out: &str,
     work: impl FnOnce(&Connection) -> Result<T, String>,
@@ -256,9 +256,11 @@ pub(super) fn search_with_limit<T>(
         return Err(timed_out.into());
     }
     let deadline = Instant::now() + limit;
-    conn.progress_handler(1000, Some(move || Instant::now() >= deadline));
+    conn.progress_handler(1000, Some(move || Instant::now() >= deadline))
+        .map_err(|error| error.to_string())?;
     let answer = work(conn);
-    conn.progress_handler(0, None::<fn() -> bool>);
+    conn.progress_handler(0, None::<fn() -> bool>)
+        .map_err(|error| error.to_string())?;
     // Some of the memory and history searches skip a failing database read.
     // A deadline is a tool error even if the interrupted search returned no hits.
     if Instant::now() >= deadline {
@@ -271,9 +273,9 @@ pub(super) fn search_with_limit<T>(
 #[cfg(test)]
 #[test]
 fn lab_search_interrupts_sql_and_keeps_the_connection_usable() {
-    let conn = Connection::open_in_memory().unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
     let result = search_with_limit(
-        &conn,
+        &mut conn,
         std::time::Duration::from_millis(5),
         "memory_search timed out; narrow the query",
         |conn| {

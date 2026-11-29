@@ -500,9 +500,10 @@ impl Finished {
                  ?15, ?16, ?17, ?18, ?19, ?20)",
             params![self.owner.session, self.owner.harness, turn_one, self.status, reason,
                 chunk.map(|c| integer(c.first)), chunk.map(|c| integer(c.last)), self.reply.next.map(integer),
-                output.map_or(0, |o| o.count), output.and_then(|o| o.first_id), output.and_then(|o| o.last_id),
-                self.reply.facts.values().sum::<usize>(), counters.to_string(), self.reply.events,
-                output.and_then(|o| o.importance_min), output.and_then(|o| o.importance_max),
+                crate::store::bind_unsigned(output.map_or(0, |o| o.count))?, output.and_then(|o| o.first_id), output.and_then(|o| o.last_id),
+                crate::store::bind_unsigned(self.reply.facts.values().sum::<usize>())?, counters.to_string(), crate::store::bind_unsigned(self.reply.events)?,
+                output.and_then(|o| o.importance_min).map(crate::store::bind_unsigned).transpose()?,
+                output.and_then(|o| o.importance_max).map(crate::store::bind_unsigned).transpose()?,
                 output.and_then(|o| o.importance_avg), self.reply.discarded_last, output.is_some_and(|o| o.legacy),
                 self.ended_at, self.run_kind],
         )?;

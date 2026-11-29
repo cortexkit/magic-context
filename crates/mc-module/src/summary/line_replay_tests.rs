@@ -236,7 +236,10 @@ fn date(
             .map_err(|error| error.to_string())?;
         let rows = statement
             .query_map([harness, session], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    crate::store::read_unsigned::<u64>(row, 1)?,
+                ))
             })
             .map_err(|error| error.to_string())?;
         for row in rows {

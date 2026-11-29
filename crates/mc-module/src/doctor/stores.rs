@@ -119,8 +119,14 @@ pub(super) fn check_with_open(
                         if !scan.expired(budget) {
                             context = data.sidecars(CONTEXT_DB);
                             if context.clear() && !scan.expired(budget) {
-                                match conn.and_then(|conn| {
-                                    read_context(&conn, budget, unix_ms, sessions.clear(), findings)
+                                match conn.and_then(|mut conn| {
+                                    read_context(
+                                        &mut conn,
+                                        budget,
+                                        unix_ms,
+                                        sessions.clear(),
+                                        findings,
+                                    )
                                 }) {
                                     Ok(()) => (),
                                     Err(_) if scan.expired(budget) => (),
@@ -204,13 +210,13 @@ fn sidecar_evidence(
 }
 
 fn read_context(
-    conn: &Connection,
+    conn: &mut Connection,
     budget: &Budget,
     unix_ms: i64,
     sessions_closed: bool,
     findings: &mut Vec<Finding>,
 ) -> rusqlite::Result<()> {
-    attach_progress_handler(conn, budget);
+    attach_progress_handler(conn, budget)?;
     let found = live_schema_version(conn)?;
     if let Some(finding) = context_version(found) {
         findings.push(finding);
@@ -222,11 +228,15 @@ fn read_context(
     Ok(())
 }
 
-pub(super) fn attach_progress_handler(conn: &Connection, budget: &Budget) {
+pub(super) fn attach_progress_handler(
+    conn: &mut Connection,
+    budget: &Budget,
+) -> rusqlite::Result<()> {
     if budget.limits.is_some() {
         let budget = budget.clone();
-        conn.progress_handler(1000, Some(move || budget.expired()));
+        conn.progress_handler(1000, Some(move || budget.expired()))?;
     }
+    Ok(())
 }
 
 fn record_unreadable(data: &DataDir, details: &mut Vec<Evidence>, key: &str, db: &str) {
@@ -367,7 +377,7 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
             "SELECT held_epoch, held_since FROM replica_state
           WHERE id = 1 AND held_epoch >= 0 AND held_since > 0",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((crate::store::read_unsigned(row, 0)?, row.get(1)?)),
         )
         .optional()?;
     if let Some((epoch, since)) = hold {
@@ -399,7 +409,7 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
     let unsent: u64 = conn.query_row(
         &format!("SELECT COUNT(*) FROM replica_outbox WHERE state IN {SENDABLE}"),
         [],
-        |row| row.get(0),
+        |row| crate::store::read_unsigned(row, 0),
     )?;
     let sendable = unsent - local_only_outbox_count(conn, SENDABLE)?;
     if sendable > 0 {

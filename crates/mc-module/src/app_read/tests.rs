@@ -46,7 +46,11 @@ pub(super) fn insert_summary(conn: &Connection, session: &str, last: u64) {
              created_at, harness)
          VALUES (?1, 1, 1, ?2, 'm1', ?3, 'Earlier work', 'A summary', 'detail', 'short',
              'tiny', 'cue', 70, 40, 'opencode2')",
-        params![session, last, format!("m{last}")],
+        params![
+            session,
+            i64::try_from(last).expect("fixture ordinal fits SQLite INTEGER"),
+            format!("m{last}")
+        ],
     )
     .unwrap();
 }
@@ -396,11 +400,18 @@ fn search_screened_and_fallback_pages_have_identical_bytes() {
     static SCREENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     use std::sync::atomic::Ordering::Relaxed;
     let (dir, mut conn) = search_db();
-    conn.trace(Some(|sql| {
-        if sql.contains("+message_history_fts.rowid IN") && sql.contains(" MATCH ") {
-            SCREENED.fetch_add(1, Relaxed);
-        }
-    }));
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(|event: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(_, sql) = event {
+                if sql.contains("+message_history_fts.rowid IN") && sql.contains(" MATCH ") {
+                    SCREENED.fetch_add(1, Relaxed);
+                }
+            }
+        }),
+    )
+    .unwrap();
     let mut reader = replica(Some(conn));
     let pages = |reader: &mut Replica| {
         let mut p =
@@ -1278,9 +1289,10 @@ async fn archive_message_identity_survives_cut_restart_and_revert() {
     assert_eq!(states["messages"][0]["state"], "outside");
     let conn = Connection::open(&store.path).unwrap();
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM app_read_message_index", [], |row| row
-            .get::<_, u64>(0))
-            .unwrap(),
+        conn.query_row("SELECT count(*) FROM app_read_message_index", [], |row| {
+            crate::store::read_unsigned::<u64>(row, 0)
+        })
+        .unwrap(),
         1
     );
 }
@@ -1443,15 +1455,16 @@ async fn schema_four_app_read_snapshots_migrate_without_changing_reads() {
         conn.query_row(
             "SELECT count(*) FROM sqlite_master WHERE name='app_read_snapshots'",
             [],
-            |row| row.get::<_, u64>(0)
+            |row| crate::store::read_unsigned::<u64>(row, 0)
         )
         .unwrap(),
         0
     );
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM app_read_headers", [], |row| row
-            .get::<_, u64>(0))
-            .unwrap(),
+        conn.query_row("SELECT count(*) FROM app_read_headers", [], |row| {
+            crate::store::read_unsigned::<u64>(row, 0)
+        })
+        .unwrap(),
         2
     );
     let after = AppRead::new(Some(path.clone()), Some(context_path));
@@ -1486,9 +1499,10 @@ async fn schema_four_app_read_snapshots_migrate_without_changing_reads() {
     drop(store);
     drop(crate::store::Store::open(&path).unwrap());
     assert_eq!(
-        conn.query_row("SELECT count(*) FROM app_read_headers", [], |row| row
-            .get::<_, u64>(0))
-            .unwrap(),
+        conn.query_row("SELECT count(*) FROM app_read_headers", [], |row| {
+            crate::store::read_unsigned::<u64>(row, 0)
+        })
+        .unwrap(),
         2
     );
 }

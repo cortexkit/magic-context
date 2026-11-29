@@ -465,7 +465,12 @@ impl ContextDb {
                 .map_err(|error| error.to_string())?;
         }
         #[cfg(feature = "context-db-timing")]
-        let timing = timing::Timing::install(&connection);
+        let (connection, timing) = {
+            let mut connection = connection;
+            let timing =
+                timing::Timing::install(&mut connection).map_err(|error| error.to_string())?;
+            (connection, timing)
+        };
         Ok(Self {
             path: path.to_owned(),
             connection: Mutex::new(connection),

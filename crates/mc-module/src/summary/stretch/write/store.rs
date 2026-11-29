@@ -1,6 +1,7 @@
 use rusqlite::named_params;
 
 use crate::context_db::ContextDb;
+use crate::store::bind_unsigned;
 
 use super::super::HistoryStretch;
 use super::child::{Text, WriteOutcome};
@@ -47,7 +48,10 @@ pub(crate) fn commit(
                 ":session": session, ":harness": harness, ":index": sent.stretch_index,
                 ":first": sent.first_sequence, ":last": sent.last_sequence, ":input": sent.input_fingerprint,
                 ":p1": forms[0], ":p2": forms[1], ":p3": forms[2], ":p4": forms[3],
-                ":t1": form_tokens[0], ":t2": form_tokens[1], ":t3": form_tokens[2], ":t4": form_tokens[3],
+                ":t1": form_tokens[0].map(bind_unsigned).transpose()?,
+                ":t2": form_tokens[1].map(bind_unsigned).transpose()?,
+                ":t3": form_tokens[2].map(bind_unsigned).transpose()?,
+                ":t4": form_tokens[3].map(bind_unsigned).transpose()?,
                 ":model": model, ":now": now,
             },
         ),

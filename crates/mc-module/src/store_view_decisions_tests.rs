@@ -45,8 +45,8 @@ fn rows(path: &Path) -> Vec<(String, String, u64, u64, Value)> {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
+                crate::store::read_unsigned(row, 2)?,
+                crate::store::read_unsigned(row, 3)?,
                 serde_json::from_str(&row.get::<_, String>(4)?).unwrap(),
             ))
         })

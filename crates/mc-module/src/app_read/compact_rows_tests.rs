@@ -92,8 +92,8 @@ fn version_seven_store(path: &std::path::Path) -> Vec<Saved> {
                     key.harness,
                     key.session,
                     mid,
-                    ordinal,
-                    at_ms,
+                    i64::try_from(*ordinal).expect("fixture ordinal fits SQLite INTEGER"),
+                    i64::try_from(*at_ms).expect("fixture time fits SQLite INTEGER"),
                     row
                 ],
             )
@@ -170,7 +170,7 @@ fn opening_a_version_seven_store_compacts_its_rows_and_drops_its_summaries() {
         .query_row(
             "SELECT SUM(length(row)) FROM app_read_messages",
             [],
-            |row| row.get(0),
+            |row| crate::store::read_unsigned(row, 0),
         )
         .unwrap();
     drop(crate::store::Store::open(&path).unwrap());
@@ -196,7 +196,7 @@ fn opening_a_version_seven_store_compacts_its_rows_and_drops_its_summaries() {
         .query_row(
             "SELECT SUM(length(row)) FROM app_read_messages",
             [],
-            |row| row.get(0),
+            |row| crate::store::read_unsigned(row, 0),
         )
         .unwrap();
     // The fixture's older rows stay JSON inside the compact form; the
@@ -266,7 +266,7 @@ fn an_interrupted_compaction_leaves_version_seven_and_runs_again() {
         .query_row(
             "SELECT count(*) FROM app_read_messages WHERE session = 'stale'",
             [],
-            |row| row.get(0),
+            |row| crate::store::read_unsigned(row, 0),
         )
         .unwrap();
     assert_eq!(stale, 0);
@@ -315,6 +315,7 @@ fn compacting_a_large_store() {
             let session = format!("ses_{:04}", n % 1000);
             let mid = format!("msg_{n:012x}a7Yq3kLmN0pQ");
             let row = generated_row(n).to_value(&mid).to_string();
+            let n = i64::try_from(n).expect("fixture ordinal fits SQLite INTEGER");
             insert
                 .execute(params![session, mid, n, 1_700_000_000_000 + n, row])
                 .unwrap();
@@ -322,7 +323,7 @@ fn compacting_a_large_store() {
         let mut summaries = tx
             .prepare("INSERT INTO app_read_summaries VALUES ('runner', 'opencode2', ?1, ?2, ?3)")
             .unwrap();
-        for n in 0..24_000u64 {
+        for n in 0..24_000i64 {
             summaries
                 .execute(params![
                     format!("ses_{:04}", n % 1000),
@@ -337,7 +338,7 @@ fn compacting_a_large_store() {
         .query_row(
             "SELECT SUM(length(row)) FROM app_read_messages",
             [],
-            |row| row.get(0),
+            |row| crate::store::read_unsigned(row, 0),
         )
         .unwrap();
     let file_bytes = std::fs::metadata(&path).unwrap().len();
@@ -354,12 +355,12 @@ fn compacting_a_large_store() {
         .query_row(
             "SELECT SUM(length(row)) FROM app_read_messages",
             [],
-            |row| row.get(0),
+            |row| crate::store::read_unsigned(row, 0),
         )
         .unwrap();
     let rows: u64 = conn
         .query_row("SELECT count(*) FROM app_read_messages", [], |row| {
-            row.get(0)
+            crate::store::read_unsigned(row, 0)
         })
         .unwrap();
     assert_eq!(rows, count);

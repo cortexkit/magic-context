@@ -301,7 +301,9 @@ async fn historian_failure_streak_resets_only_after_a_summary_is_stored() {
 
     let stored: u64 = db
         .with_connection(|conn| {
-            conn.query_row("SELECT COUNT(*) FROM compartments", [], |row| row.get(0))
+            conn.query_row("SELECT COUNT(*) FROM compartments", [], |row| {
+                crate::store::read_unsigned(row, 0)
+            })
         })
         .unwrap();
     assert_eq!(stored, 1);
@@ -398,7 +400,9 @@ async fn fresh_publication_checks_the_runner_before_storing_coverage() {
             .await;
         let rows: i64 = db
             .with_connection(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM compartments", [], |row| row.get(0))
+                conn.query_row("SELECT COUNT(*) FROM compartments", [], |row| {
+                    crate::store::read_unsigned(row, 0)
+                })
             })
             .unwrap();
         assert_eq!(
@@ -493,7 +497,9 @@ async fn failed_summary_publication_is_not_counted_until_the_result_is_given_up(
         assert_eq!(session.summaries.len(), usize::from(!changed));
         let rows: i64 = db
             .with_connection(|conn| {
-                conn.query_row("SELECT COUNT(*) FROM compartments", [], |row| row.get(0))
+                conn.query_row("SELECT COUNT(*) FROM compartments", [], |row| {
+                    crate::store::read_unsigned(row, 0)
+                })
             })
             .unwrap();
         assert_eq!(rows, i64::from(!changed));

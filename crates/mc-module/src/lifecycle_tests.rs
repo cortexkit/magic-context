@@ -1175,7 +1175,7 @@ async fn lifecycle_revert_removes_summary_rows_and_raw_search_rows() {
     search.idle(&key).await.unwrap();
     let db = session.db.as_ref().unwrap();
     assert!(db.compartments("mock", "s1").unwrap().is_empty());
-    let removed: u64 = db.with_connection(|conn| conn.query_row("SELECT COUNT(*) FROM message_history_source WHERE session_id = 's1' AND message_id = 'removed'", [], |row| row.get(0))).unwrap();
+    let removed: u64 = db.with_connection(|conn| conn.query_row("SELECT COUNT(*) FROM message_history_source WHERE session_id = 's1' AND message_id = 'removed'", [], |row| crate::store::read_unsigned(row, 0))).unwrap();
     assert_eq!(removed, 0);
 }
 

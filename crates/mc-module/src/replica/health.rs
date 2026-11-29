@@ -86,11 +86,11 @@ fn read_store(conn: &mut rusqlite::Connection) -> rusqlite::Result<Store> {
                 held_epoch, held_since FROM replica_state WHERE id = 1"),
         [super::ROUTINE_SKIPS_KEY],
         |row| Ok(Store {
-            unsent_count: row.get(0)?,
+            unsent_count: crate::store::read_unsigned(row, 0)?,
             local_only_count: 0,
-            reject_count: row.get(1)?,
-            routine_skip_count: row.get(2)?,
-            hold: match row.get(3)? {
+            reject_count: crate::store::read_unsigned(row, 1)?,
+            routine_skip_count: crate::store::read_unsigned(row, 2)?,
+            hold: match crate::store::read_optional_unsigned(row, 3)? {
                 Some(epoch) => Some((epoch, row.get(4)?)),
                 None => None,
             },

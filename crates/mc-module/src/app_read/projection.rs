@@ -969,14 +969,15 @@ mod tests {
             .extend([Entry::new(201, "m201", Role::Assistant, 201, vec![])]);
         session.publish_app(&app, false);
         assert_eq!(
-            conn.query_row("SELECT count(*) FROM checkpoint_events", [], |row| row
-                .get::<_, u64>(0))
-                .unwrap(),
+            conn.query_row("SELECT count(*) FROM checkpoint_events", [], |row| {
+                crate::store::read_unsigned::<u64>(row, 0)
+            })
+            .unwrap(),
             0
         );
         session.app_age_snapshot();
         session.publish_app(&app, false);
-        let events: Vec<(String,u64)> = conn.prepare("SELECT table_name,count(*) FROM checkpoint_events GROUP BY table_name ORDER BY table_name").unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
+        let events: Vec<(String,u64)> = conn.prepare("SELECT table_name,count(*) FROM checkpoint_events GROUP BY table_name ORDER BY table_name").unwrap().query_map([],|row|Ok((row.get(0)?,crate::store::read_unsigned(row, 1)?))).unwrap().collect::<Result<_,_>>().unwrap();
         assert_eq!(
             events,
             vec![
@@ -1018,7 +1019,7 @@ mod tests {
             .query_row(
                 "SELECT count(*) FROM sqlite_master WHERE name = 'app_read_summaries'",
                 [],
-                |row| row.get(0),
+                |row| crate::store::read_unsigned(row, 0),
             )
             .unwrap();
         assert_eq!(summaries, 0);
@@ -1116,7 +1117,9 @@ mod tests {
         let events = || -> Vec<(String, u64)> {
             conn.prepare("SELECT op, version FROM decision_events ORDER BY rowid")
                 .unwrap()
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .query_map([], |row| {
+                    Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?))
+                })
                 .unwrap()
                 .collect::<Result<_, _>>()
                 .unwrap()

@@ -296,7 +296,7 @@ fn rekey_preserves_every_table_and_restores_session_state() {
 
     let connection = Connection::open(&path).unwrap();
     for table in TABLES {
-        let old: u64 = connection.query_row(&format!("SELECT count(*) FROM {} WHERE runner=?1 AND harness=?2 AND session IN ('head-one','head-two')", quoted(table)), params![request.from,request.harness], |row| row.get(0)).unwrap();
+        let old: u64 = connection.query_row(&format!("SELECT count(*) FROM {} WHERE runner=?1 AND harness=?2 AND session IN ('head-one','head-two')", quoted(table)), params![request.from,request.harness], |row| crate::store::read_unsigned(row, 0)).unwrap();
         assert_eq!(old, 0, "old rows in {table}");
     }
     for snapshot in &mut projection {
@@ -338,7 +338,7 @@ fn rekey_preserves_every_table_and_restores_session_state() {
                 conn.query_row(
                     "SELECT MAX(tag_number) FROM tags WHERE session_id=?1 AND harness='pi'",
                     [id],
-                    |row| row.get(0),
+                    |row| crate::store::read_unsigned(row, 0),
                 )
             })
             .unwrap();

@@ -568,7 +568,7 @@ fn add_history_stretches(session: &Session, first: usize, last: usize) {
                     first_sequence, last_sequence, first_message, last_message, members,
                     input_tokens, input_fingerprint, created_at)
                  VALUES ('s1', 'mock', ?1, ?1, ?1, 4 * ?1 - 3, 4 * ?1, 1, 35000, 'test', 1)",
-                    [index],
+                    [i64::try_from(index).expect("fixture stretch index fits SQLite INTEGER")],
                 )
                 .map_err(|error| error.to_string())?;
             }

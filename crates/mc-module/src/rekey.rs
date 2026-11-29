@@ -204,7 +204,7 @@ fn refuse_context_dependencies(context_path: &Path, request: &Request) -> Result
                                  'envelope_failed','expired','transport_failed',
                                  'parse_failed','counter_reset'))",
                 params![format!("ck-mc:{}", request.from), request.harness, session],
-                |row| row.get(0),
+                |row| crate::store::read_unsigned(row, 0),
             )
             .map_err(|error| format!("context_check_failed: {error}"))?;
         if count > 0 {
@@ -277,12 +277,12 @@ fn rekey_with_check(
                 .query_row(
                     &sql,
                     params![request.from, request.harness, session],
-                    |row| row.get(0),
+                    |row| crate::store::read_unsigned(row, 0),
                 )
                 .map_err(|error| error.to_string())?;
             let target: u64 = tx
                 .query_row(&sql, params![request.to, request.harness, session], |row| {
-                    row.get(0)
+                    crate::store::read_unsigned(row, 0)
                 })
                 .map_err(|error| error.to_string())?;
             if target > 0 {

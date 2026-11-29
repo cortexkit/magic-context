@@ -1129,10 +1129,20 @@ mod tests_113 {
 
     #[test]
     fn migration_113_payload_only_creates_the_table_and_index() {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
         static SQL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let migration = MIGRATIONS.iter().find(|m| m.version == 113).unwrap();
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.trace(Some(|sql| SQL.lock().unwrap().push(sql.trim().to_owned())));
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = event {
+                    SQL.lock().unwrap().push(sql.trim().to_owned());
+                }
+            }),
+        )
+        .unwrap();
         let tx = conn.transaction().unwrap();
         (migration.up)(&tx).unwrap();
         tx.commit().unwrap();
