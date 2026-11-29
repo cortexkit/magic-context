@@ -39,7 +39,8 @@ function normalizePiPath(input: string): string {
 function fileHistoryDirectory(sdkError: unknown): string {
 	// This is the running host's history, not subagent settings. A Pi child can
 	// intentionally ignore the parent's agent override; in-host discovery cannot.
-	// OMP's profiles and XDG session roots follow a different SDK listing rule.
+	// Oh My Pi is left on the SDK alone: it keeps sessions per profile under its
+	// data folder, and a file listing here was not proven to match its SDK's.
 	if (getHarness() !== "pi") throw sdkError;
 	const override = process.env.PI_CODING_AGENT_DIR;
 	return join(
