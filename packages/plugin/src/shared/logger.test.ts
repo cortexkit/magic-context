@@ -388,21 +388,22 @@ describe("logger", () => {
         expect(result.content).toBe("first batch\nsecond batch\n");
     });
 
-    test.each(["absent", "landed", "rotated"] as const)(
-        "writes each unconfirmed line once on exit when the first batch is %s",
-        async (state) => {
-            const result = await runLoggerScenario<AsyncScenarioResult>(`async-exit-${state}`);
-            expect(result.submitted).toBe(1);
-            if (state === "rotated") {
-                expect(result.predecessor).toBe("first batch\n");
-                expect(result.content).toBe("other process\nsecond batch\n");
-            } else if (state === "landed") {
-                expect(result.content).toBe("first batch\nother process\nsecond batch\n");
-            } else {
-                expect(result.content).toBe("first batch\nsecond batch\n");
-            }
-        },
-    );
+    test.each([
+        "absent",
+        "landed",
+        "rotated",
+    ] as const)("writes each unconfirmed line once on exit when the first batch is %s", async (state) => {
+        const result = await runLoggerScenario<AsyncScenarioResult>(`async-exit-${state}`);
+        expect(result.submitted).toBe(1);
+        if (state === "rotated") {
+            expect(result.predecessor).toBe("first batch\n");
+            expect(result.content).toBe("other process\nsecond batch\n");
+        } else if (state === "landed") {
+            expect(result.content).toBe("first batch\nother process\nsecond batch\n");
+        } else {
+            expect(result.content).toBe("first batch\nsecond batch\n");
+        }
+    });
 
     test("prefers a duplicate to loss if the pending append lands during exit replay", async () => {
         const result = await runLoggerScenario<AsyncScenarioResult>("async-exit-race");
@@ -411,7 +412,9 @@ describe("logger", () => {
     });
 
     test("writes a timed batch on Node", async () => {
-        const root = createTestTempDirFromPath(path.join(os.tmpdir(), "magic-context-logger-node-"));
+        const root = createTestTempDirFromPath(
+            path.join(os.tmpdir(), "magic-context-logger-node-"),
+        );
         scenarioRoots.push(root);
         const build = await Bun.build({
             entrypoints: [path.join(import.meta.dir, "logger.ts")],

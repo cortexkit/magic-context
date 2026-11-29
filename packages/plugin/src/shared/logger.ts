@@ -12,8 +12,22 @@ let flushTimer: ReturnType<typeof setTimeout> | null = null;
 const FLUSH_INTERVAL_MS = 500;
 const BUFFER_SIZE_LIMIT = 50;
 const MAX_BUFFERED_BYTES = 1024 * 1024;
+const EXIT_SCAN_BYTES = 2 * MAX_BUFFERED_BYTES;
+const APPEND_OPTIONS = { encoding: "utf8", mode: 0o600, flag: "a" } as const;
 let bufferedBytes = 0;
 let droppedLines = 0;
+
+interface AppendBatch {
+    logFile: string;
+    data: string;
+    lines: string[];
+    bytes: number;
+    dropped: number;
+    nextSize: number;
+}
+
+let pendingAppend: AppendBatch | null = null;
+let followUpFlush: "sync" | "async" | null = null;
 
 function boundBuffer(): void {
     while (bufferedBytes > MAX_BUFFERED_BYTES && buffer.length > 0) {
@@ -148,12 +162,52 @@ function rotateLogFile(logFile: string, size: number): void {
     flushesSinceSizeCheck = 0;
 }
 
-function flush(): void {
+function resetBuffer(): void {
+    buffer = [];
+    bufferedBytes = 0;
+    droppedLines = 0;
+}
+
+function recordFailedAppend(error: unknown): void {
+    activeLogFile = null;
+    activeLogSize = null;
+    flushesSinceSizeCheck = 0;
+    recordSwallowedWrite(error);
+    boundBuffer();
+}
+
+function recordSuccessfulAppend(logFile: string, nextSize: number): void {
+    activeLogFile = logFile;
+    activeLogSize = nextSize;
+    flushesSinceSizeCheck++;
+}
+
+function finishAppend(batch: AppendBatch, error: unknown): void {
+    pendingAppend = null;
+    if (error) {
+        buffer = batch.lines.concat(buffer);
+        bufferedBytes += batch.bytes;
+        droppedLines += batch.dropped;
+        recordFailedAppend(error);
+    } else {
+        recordSuccessfulAppend(batch.logFile, batch.nextSize);
+    }
+
+    const next = followUpFlush;
+    followUpFlush = null;
+    if (next) flush(next === "sync");
+}
+
+function flush(synchronous: boolean, allowRotation = true): void {
     if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
     }
     if (buffer.length === 0 && droppedLines === 0) return;
+    if (pendingAppend) {
+        if (synchronous || !followUpFlush) followUpFlush = synchronous ? "sync" : "async";
+        return;
+    }
     const notice = droppedLines
         ? `[${new Date().toISOString()}] [magic-context][global] logger dropped ${droppedLines} ${droppedLines === 1 ? "line" : "lines"}: buffer exceeded ${MAX_BUFFERED_BYTES} bytes while writes were pending\n`
         : "";
@@ -163,7 +217,7 @@ function flush(): void {
         ensureDir(logFile);
         let currentSize = getCurrentLogSize(logFile);
         const dataSize = Buffer.byteLength(data);
-        if (currentSize > 0 && currentSize + dataSize > MAX_LOG_FILE_BYTES) {
+        if (allowRotation && currentSize > 0 && currentSize + dataSize > MAX_LOG_FILE_BYTES) {
             // Several processes share this file and each caches its size. A stale
             // cache must not rotate a file another process already rotated: that
             // second rotation would overwrite the full predecessor with the few
@@ -175,27 +229,85 @@ function flush(): void {
                 currentSize = 0;
             }
         }
-        fs.appendFileSync(logFile, data, { encoding: "utf8", mode: 0o600 });
-        buffer = [];
-        bufferedBytes = 0;
-        droppedLines = 0;
-        activeLogFile = logFile;
-        activeLogSize = currentSize + dataSize;
-        flushesSinceSizeCheck++;
+        const nextSize = currentSize + dataSize;
+        if (synchronous) {
+            fs.appendFileSync(logFile, data, APPEND_OPTIONS);
+            resetBuffer();
+            recordSuccessfulAppend(logFile, nextSize);
+        } else {
+            const batch = {
+                logFile,
+                data,
+                lines: buffer,
+                bytes: bufferedBytes,
+                dropped: droppedLines,
+                nextSize,
+            };
+            pendingAppend = batch;
+            resetBuffer();
+            try {
+                fs.appendFile(logFile, data, APPEND_OPTIONS, (error) => finishAppend(batch, error));
+            } catch (error) {
+                finishAppend(batch, error);
+            }
+        }
     } catch (error) {
-        activeLogFile = null;
-        activeLogSize = null;
-        flushesSinceSizeCheck = 0;
-        recordSwallowedWrite(error);
-        boundBuffer();
+        recordFailedAppend(error);
     }
+}
+
+function tailContainsBatch(logFile: string, data: Buffer): boolean {
+    try {
+        const fd = fs.openSync(logFile, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+        try {
+            const stat = fs.fstatSync(fd);
+            if (!stat.isFile() || stat.size < data.length) return false;
+            const tail = Buffer.allocUnsafe(Math.min(stat.size, EXIT_SCAN_BYTES));
+            const start = stat.size - tail.length;
+            let read = 0;
+            while (read < tail.length) {
+                const count = fs.readSync(fd, tail, read, tail.length - read, start + read);
+                if (count === 0) break;
+                read += count;
+            }
+            return tail.subarray(0, read).includes(data);
+        } finally {
+            fs.closeSync(fd);
+        }
+    } catch {
+        return false;
+    }
+}
+
+function flushAtExit(): void {
+    const batch = pendingAppend;
+    if (!batch) {
+        flush(true);
+        return;
+    }
+
+    // The asynchronous write can complete before its callback runs. If it
+    // completes after this check, the log can contain two copies of the batch.
+    const data = Buffer.from(batch.data);
+    if (!tailContainsBatch(batch.logFile, data) && !tailContainsBatch(`${batch.logFile}.1`, data)) {
+        try {
+            ensureDir(batch.logFile);
+            fs.appendFileSync(batch.logFile, batch.data, APPEND_OPTIONS);
+        } catch (error) {
+            recordFailedAppend(error);
+        }
+    }
+
+    pendingAppend = null;
+    // An asynchronous append can write to the file after this check. Do not truncate the file.
+    flush(true, false);
 }
 
 function scheduleFlush(): void {
     if (flushTimer) return;
     flushTimer = setTimeout(() => {
         flushTimer = null;
-        flush();
+        flush(false);
     }, FLUSH_INTERVAL_MS);
 }
 
@@ -203,7 +315,7 @@ function appendLine(line: string): void {
     buffer.push(line);
     bufferedBytes += Buffer.byteLength(line);
     boundBuffer();
-    if (syncLogWrites || buffer.length >= BUFFER_SIZE_LIMIT) flush();
+    if (syncLogWrites || buffer.length >= BUFFER_SIZE_LIMIT) flush(syncLogWrites);
     else scheduleFlush();
 }
 
@@ -272,9 +384,9 @@ export function getLoggerDiagnostics(): LoggerDiagnostics {
     };
 }
 
-/** Flush buffered log entries immediately. Primarily useful to diagnostic readers and tests. */
+/** If an append is pending, flush after its callback. */
 export function flushLogger(): void {
-    flush();
+    flush(true);
 }
 
 /**
@@ -287,7 +399,6 @@ export function getLogFilePath(): string {
     return getMagicContextLogPath();
 }
 
-// Flush remaining buffer on process exit
 if (!isTestEnv) {
-    process.on("exit", flush);
+    process.on("exit", flushAtExit);
 }
