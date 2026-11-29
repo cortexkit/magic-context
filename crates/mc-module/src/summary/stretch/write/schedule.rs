@@ -4,9 +4,10 @@ use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::{Connection, OpenFlags};
 use tokio::time::Instant;
 
-use crate::context_db::{ContextDb, CONTEXT_BUSY_TIMEOUT};
+use crate::context_db::{ContextDb, StoredCompartment, CONTEXT_BUSY_TIMEOUT};
 use crate::count::Counter;
 use crate::summary::index::Summaries;
+use crate::summary::line::effective_budget;
 
 use super::super::{cut_history_stretches, fingerprint, history_run, writer_input, HistoryStretch};
 use super::store::{oldest_unwritten, Selection};
@@ -72,32 +73,37 @@ pub(crate) fn check(
         .busy_timeout(CONTEXT_BUSY_TIMEOUT)
         .map_err(|error| error.to_string())?;
     let summaries = ContextDb::read_compartments(&reader, harness, session)?;
+    // The same budget the renderer uses, so a session whose window is
+    // unknown (budget 0) writes the run it would print.
     let run = history_run(
         &stretches,
         &summaries,
-        plan.budget as f64,
+        effective_budget(plan.budget as f64),
         Counter::for_model(Some(&plan.model)),
         plan.summaries.undated_counts(),
     );
     Ok(match oldest_unwritten(run, now) {
         Selection::Empty => Checked::Empty,
         Selection::Wait(at) => Checked::Wait(at),
-        Selection::Due(stretch) => {
-            let first = summaries.partition_point(|row| row.sequence < stretch.first_sequence);
-            let end = summaries.partition_point(|row| row.sequence <= stretch.last_sequence);
-            let input = writer_input(&summaries[first..end]);
-            if fingerprint(&input) != stretch.input_fingerprint {
-                // History changed between the guard and this read. Never
-                // send text that no longer describes the cut we selected.
-                Checked::Empty
-            } else {
-                Checked::Due {
-                    stretch: Box::new(stretch.clone()),
-                    input,
-                }
-            }
-        }
+        Selection::Due(stretch) => match current_input(stretch, &summaries) {
+            Some(input) => Checked::Due {
+                stretch: Box::new(stretch.clone()),
+                input,
+            },
+            // History changed between the guard and this read. Never send
+            // text that no longer describes the cut we selected.
+            None => Checked::Empty,
+        },
     })
+}
+
+/// The writer input for `stretch` from `summaries`, or `None` when it no
+/// longer matches the input the stretch was cut from.
+fn current_input(stretch: &HistoryStretch, summaries: &[StoredCompartment]) -> Option<String> {
+    let first = summaries.partition_point(|row| row.sequence < stretch.first_sequence);
+    let end = summaries.partition_point(|row| row.sequence <= stretch.last_sequence);
+    let input = writer_input(&summaries[first..end]);
+    (fingerprint(&input) == stretch.input_fingerprint).then_some(input)
 }
 
 pub(crate) struct ChildOptions {
@@ -107,3 +113,7 @@ pub(crate) struct ChildOptions {
     pub(crate) agent_id: Option<String>,
     pub(crate) keep_subagents: bool,
 }
+
+#[cfg(test)]
+#[path = "schedule_tests.rs"]
+mod tests;

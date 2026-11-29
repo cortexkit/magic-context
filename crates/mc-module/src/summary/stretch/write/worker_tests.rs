@@ -43,6 +43,8 @@ struct Trace {
     invalid: AtomicBool,
     over_first: bool,
     host_refused: AtomicBool,
+    /// The context window every route reports.
+    window: std::sync::atomic::AtomicU64,
     cleanup: AtomicUsize,
 }
 
@@ -58,6 +60,7 @@ impl MockRunner {
             invalid: AtomicBool::new(false),
             over_first: hold == Some(Turn::Shorten),
             host_refused: AtomicBool::new(false),
+            window: std::sync::atomic::AtomicU64::new(400_000),
             cleanup: AtomicUsize::new(0),
         };
         let runner = Self(Arc::new(trace));
@@ -278,7 +281,7 @@ impl Router for MockRunner {
             format!("decision-{id}"),
             route,
             runner,
-            400_000,
+            self.0.window.load(Ordering::SeqCst),
             32_000,
             u64::MAX,
             "mock",
@@ -793,4 +796,488 @@ async fn a_move_parks_without_waiting_for_the_stretch_and_drops_its_result() {
     let saved = rows(&module, &owner);
     assert_eq!(saved.len(), 2);
     assert!(saved.iter().all(|row| !row.has_text() && row.attempts == 0));
+}
+
+fn is_quiet(module: &Module<MockRunner>, owner: &SessionRef) -> bool {
+    matches!(
+        module.inner.workers.lock().unwrap().get(owner),
+        Some(Slot::Quiet(_))
+    )
+}
+
+fn is_running(module: &Module<MockRunner>, owner: &SessionRef) -> bool {
+    matches!(
+        module.inner.workers.lock().unwrap().get(owner),
+        Some(Slot::Running(_))
+    )
+}
+
+/// Keep a session active, as its owner's requests would, while `minutes`
+/// minutes pass: one worker job every four minutes moves its quiet time.
+async fn stay_active(module: &Module<MockRunner>, owner: &SessionRef, minutes: u64) {
+    for minute in 1..=minutes {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        if minute % 4 == 0 {
+            module.barrier(owner).unwrap().await.unwrap();
+        }
+    }
+}
+
+/// A write the runner never delivers (an account refusal with no other
+/// account, no route, a host refusal) is retried. The retries are not
+/// session activity, so the idle session is still freed after its quiet
+/// time like any other idle session.
+#[tokio::test(start_paused = true)]
+async fn undelivered_retries_do_not_keep_an_idle_session_open() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let owner = key("runner", "pinned");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 2);
+    f.runner.0.host_refused.store(true, Ordering::SeqCst);
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    spin_until(|| rows(&module, &owner)[0].next_attempt_at.is_some()).await;
+    module.search_idle(&owner).await.unwrap();
+    module.flush_app_snapshots().await;
+    // One hour with nothing but the retries.
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    let sends = f.runner.sends().len();
+    assert!(
+        is_quiet(&module, &owner),
+        "after one idle hour the worker is still running; {sends} stretch sends so far"
+    );
+    // The five-minute retry ran once before the quiet time freed the
+    // session, and its timer went with the session.
+    assert_eq!(sends, 2);
+}
+
+/// Control for the test above: the same session with a deliverable write
+/// goes quiet once its texts are written.
+#[tokio::test(start_paused = true)]
+async fn a_written_session_goes_quiet() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let owner = key("runner", "control");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 2);
+    setup(&module, &owner);
+    f.runner.wait_for(2).await;
+    spin_until(|| rows(&module, &owner).iter().all(HistoryStretch::has_text)).await;
+    module.search_idle(&owner).await.unwrap();
+    module.flush_app_snapshots().await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(is_quiet(&module, &owner));
+}
+
+/// A write still in flight when the session's quiet time ends. The run
+/// limit (20 minutes) is longer than the quiet time (10 minutes). The reply
+/// the model was paid for is stored, the session is freed after it, and no
+/// write of the next stretch starts after the quiet time.
+#[tokio::test(start_paused = true)]
+async fn a_write_in_flight_at_the_quiet_time_is_still_stored() {
+    let f = Fixture::new(Some(Turn::Stretch));
+    let module = f.module();
+    let owner = key("runner", "slow");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 2);
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    module.search_idle(&owner).await.unwrap();
+    module.flush_app_snapshots().await;
+    tokio::time::sleep(QUIET_AFTER + Duration::from_secs(5)).await;
+    let freed_mid_write = is_quiet(&module, &owner);
+    // The model now answers.
+    f.runner.0.release.add_permits(1);
+    for _ in 0..2000 {
+        tokio::task::yield_now().await;
+    }
+    let stored = rows(&module, &owner)[0].has_text();
+    assert!(
+        stored,
+        "freed while the write was in flight: {freed_mid_write}; reply stored: {stored}; attempts {}",
+        rows(&module, &owner)[0].attempts
+    );
+    assert!(!freed_mid_write);
+    spin_until(|| is_quiet(&module, &owner)).await;
+    assert_eq!(f.runner.sends(), [Turn::Stretch]);
+    assert!(!rows(&module, &owner)[1].has_text());
+}
+
+/// Past its quiet time, a session that waits for a write in flight, and
+/// then for a counted run it cannot be freed during, waits for those
+/// events: its loop does not spin on a quiet time that is already past.
+/// The write's own 20-minute run limit ends the first wait.
+#[tokio::test(start_paused = true)]
+async fn a_session_held_past_its_quiet_time_does_not_spin() {
+    let f = Fixture::new(Some(Turn::Stretch));
+    let module = f.module();
+    let owner = key("runner", "held");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 2);
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    module.flush_app_snapshots().await;
+    let passes = || module.inner.worker_passes.load(Ordering::Relaxed);
+    // A counted run keeps the session from being freed once the write ends.
+    let run = module.inner.runs.start(&owner);
+    let before = passes();
+    // Advance in steps rather than sleeping: a spinning worker would keep
+    // the paused clock from advancing on its own and hang the test.
+    for _ in 0..15 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(is_running(&module, &owner));
+    assert_eq!(rows(&module, &owner)[0].attempts, 0);
+    for _ in 0..45 {
+        tokio::time::advance(Duration::from_secs(60)).await;
+        tokio::task::yield_now().await;
+    }
+    // The write met its run limit after an accepted send: one failed
+    // attempt, stored.
+    spin_until(|| rows(&module, &owner)[0].attempts == 1).await;
+    let during = passes() - before;
+    assert!(during < 40, "{during} worker loop passes in an idle hour");
+    assert_eq!(f.runner.sends(), [Turn::Stretch]);
+    assert!(is_running(&module, &owner));
+    drop(run);
+    tokio::time::sleep(QUIET_AFTER + Duration::from_secs(1)).await;
+    assert!(is_quiet(&module, &owner));
+    assert_eq!(f.runner.sends(), [Turn::Stretch]);
+}
+
+/// A write that never reaches a model is retried after 5 minutes, then 10,
+/// 20, 40 and 60, and stays at 60 while that lasts. The first delivered
+/// send resets the wait.
+#[tokio::test(start_paused = true)]
+async fn undelivered_retries_back_off_to_an_hour_and_a_delivered_send_resets_them() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let owner = key("runner", "backoff");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 1);
+    f.runner.0.host_refused.store(true, Ordering::SeqCst);
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    spin_until(|| rows(&module, &owner)[0].next_attempt_at.is_some()).await;
+    let first = rows(&module, &owner)[0].next_attempt_at.unwrap();
+    assert_eq!(first - module.inner.stretch_clock.now(), 5 * 60_000);
+    let mut stored = vec![first];
+    for sends in 2..=8 {
+        if sends == 7 {
+            // Delivered, but the reply is unusable: a failed attempt.
+            f.runner.0.host_refused.store(false, Ordering::SeqCst);
+            f.runner.0.invalid.store(true, Ordering::SeqCst);
+        } else if sends == 8 {
+            f.runner.0.host_refused.store(true, Ordering::SeqCst);
+        }
+        while f.runner.sends().len() < sends {
+            stay_active(&module, &owner, 1).await;
+            module.barrier(&owner).unwrap().await.unwrap();
+        }
+        let previous = *stored.last().unwrap();
+        spin_until(|| rows(&module, &owner)[0].next_attempt_at > Some(previous)).await;
+        stored.push(rows(&module, &owner)[0].next_attempt_at.unwrap());
+    }
+    // Each retry runs when the previous wait ends, so the stored times are
+    // apart by each wait in turn.
+    let minutes: Vec<_> = stored.windows(2).map(|w| (w[1] - w[0]) / 60_000).collect();
+    assert_eq!(minutes, [10, 20, 40, 60, 60, 5, 5]);
+    assert_eq!(rows(&module, &owner)[0].attempts, 1);
+    assert_eq!(f.runner.sends().len(), 8);
+}
+
+/// A prompt over the window of every route is not a passing condition:
+/// it counts as a failed attempt and takes the stored backoff.
+#[tokio::test(start_paused = true)]
+async fn a_prompt_over_every_window_is_a_failed_attempt() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let owner = key("runner", "too-long");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 1);
+    f.runner.0.window.store(2_000, Ordering::SeqCst);
+    setup(&module, &owner);
+    spin_until(|| {
+        rows(&module, &owner)
+            .first()
+            .is_some_and(|row| row.attempts == 1)
+    })
+    .await;
+    let first = rows(&module, &owner)[0].next_attempt_at.unwrap();
+    assert_eq!(first - module.inner.stretch_clock.now(), 5 * 60_000);
+    stay_active(&module, &owner, 6).await;
+    spin_until(|| rows(&module, &owner)[0].attempts == 2).await;
+    let second = rows(&module, &owner)[0].next_attempt_at.unwrap();
+    assert_eq!((second - first) / 60_000, 10);
+    assert!(f.runner.sends().is_empty());
+}
+
+/// A save the store refuses because the stretch changed during the write
+/// asks for nothing at once: the next check comes from the usual triggers.
+#[tokio::test(start_paused = true)]
+async fn a_refused_save_asks_for_no_write_at_once() {
+    let f = Fixture::new(Some(Turn::Stretch));
+    let module = f.module();
+    let owner = key("runner", "recut");
+    let db = module.inner.db.as_ref().unwrap();
+    seed_history(db, &owner, 1);
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    // The stretch is cut again over other input while its text is written.
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE history_stretches SET input_fingerprint = 'changed'",
+            [],
+        )
+        .unwrap()
+    });
+    f.runner.0.release.add_permits(1);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(f.runner.sends(), [Turn::Stretch]);
+    let row = rows(&module, &owner).remove(0);
+    assert!(!row.has_text());
+    assert_eq!((row.attempts, row.next_attempt_at), (0, None));
+}
+
+/// A row with a one-line form but no longer form has no text the renderer
+/// can print. The writer picks it and the save takes its result, so it is
+/// written once instead of being sent again and again.
+#[tokio::test(start_paused = true)]
+async fn a_row_with_only_a_one_line_form_is_written_once() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let owner = key("runner", "one-line");
+    let db = module.inner.db.as_ref().unwrap();
+    seed_history(db, &owner, 1);
+    crate::summary::stretch::cut_history_stretches(db, &owner.harness, &owner.session, 1).unwrap();
+    db.with_connection(|conn| {
+        conn.execute("UPDATE history_stretches SET p4 = 'Line'", [])
+            .unwrap()
+    });
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(f.runner.sends(), [Turn::Stretch]);
+    let row = rows(&module, &owner).remove(0);
+    assert!(row.has_text());
+    assert_eq!(row.forms[3].as_deref(), Some("Work."));
+}
+
+fn ready<T, W>(admission: queue::Admission<T, W>) -> T {
+    match admission {
+        queue::Admission::Ready(value) => value,
+        queue::Admission::Wait(_) => panic!("nothing else holds the key or the permits"),
+    }
+}
+
+fn direct_settings() -> Settings {
+    Settings {
+        history_budget_percentage: 0.00002,
+        memory_enabled: false,
+        ..Settings::default()
+    }
+}
+
+/// A session of its own, with two closed stretches stored, for tests that
+/// drive the stretch worker's `handle` directly instead of through the
+/// session's worker.
+fn direct_session(module: &Module<MockRunner>, owner: &SessionRef, summarizer: bool) -> Session {
+    let db = module.inner.db.as_ref().unwrap();
+    seed_history(db, owner, 2);
+    crate::summary::stretch::cut_history_stretches(db, &owner.harness, &owner.session, 1).unwrap();
+    let route = Route {
+        session: owner.clone(),
+        project: None,
+        workdir: None,
+        agent_id: None,
+    };
+    let request = SetupRequest::new(
+        "head",
+        ModelRef::new("test", "model"),
+        100_000,
+        0,
+        rules(),
+        vec![],
+        1,
+    );
+    let mut features = crate::preset::features("head").unwrap();
+    features.summarizer = summarizer;
+    let session = Session::new(&route, &request, features, module.inner.db.clone());
+    assert_eq!(session.supports_stretch_writes(), summarizer);
+    session
+}
+
+fn text() -> crate::summary::stretch::write::child::WriteOutcome {
+    use crate::summary::stretch::write::child::{Text, WriteOutcome};
+    WriteOutcome::Written(Text {
+        forms: ["Longest", "Lighter", "Short", "Line"].map(|form| Some(form.to_owned())),
+        form_tokens: [Some(4), Some(3), Some(2), Some(1)],
+        model: "test/model".into(),
+    })
+}
+
+fn due(module: &Module<MockRunner>, owner: &SessionRef) -> Result<schedule::Checked, String> {
+    Ok(schedule::Checked::Due {
+        stretch: Box::new(rows(module, owner).remove(0)),
+        input: "## 1-10 · importance 10 · Earlier changes\nWork.".into(),
+    })
+}
+
+/// An ordinary run or its second turn, counted for the session, holds a
+/// write both at its check and again just before the model call.
+#[tokio::test]
+async fn a_counted_ordinary_run_holds_the_check_and_the_call() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let owner = key("runner", "counted");
+    let settings = direct_settings();
+    let mut session = direct_session(&module, &owner, true);
+    assert!(session.stretch_write_admitted(&settings));
+    let mut worker = stretch_worker::Worker::default();
+    let run = module.inner.runs.start(&owner);
+    let event = stretch_worker::Event::Check(None);
+    worker.handle(&module.inner, &mut session, &settings, event);
+    assert_eq!(worker.phase_name(), "blocked");
+    assert!(!module.inner.stretch_queue.holds(&owner));
+    // A run counted after the check: the fresh check before the call holds.
+    let lease = ready(module.inner.stretch_queue.key(&owner));
+    let plan = session.stretch_plan(&settings);
+    let event = stretch_worker::Event::prepared(lease, plan, due(&module, &owner));
+    worker.handle(&module.inner, &mut session, &settings, event);
+    assert_eq!(worker.phase_name(), "blocked");
+    assert!(!module.inner.stretch_queue.holds(&owner));
+    // Control: without the counted run the same write starts.
+    drop(run);
+    let lease = ready(module.inner.stretch_queue.key(&owner));
+    let plan = session.stretch_plan(&settings);
+    let event = stretch_worker::Event::prepared(lease, plan, due(&module, &owner));
+    worker.handle(&module.inner, &mut session, &settings, event);
+    assert_eq!(worker.phase_name(), "running");
+    f.runner.wait_for(1).await;
+}
+
+/// A check prepared under another model, history budget or set of
+/// summaries is not sent: the worker checks again instead.
+#[tokio::test]
+async fn a_check_prepared_under_an_old_plan_is_checked_again() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let owner = key("runner", "stale-plan");
+    let settings = direct_settings();
+    let mut session = direct_session(&module, &owner, true);
+    let mut worker = stretch_worker::Worker::default();
+    for change in ["model", "budget", "revision"] {
+        let mut plan = session.stretch_plan(&settings);
+        match change {
+            "model" => plan.model = "test/other".into(),
+            "budget" => plan.budget += 1,
+            _ => plan.summaries.replace(Vec::new()),
+        }
+        assert_ne!(
+            plan.summaries.revision() == session.stretch_plan(&settings).summaries.revision(),
+            change == "revision",
+            "the revision differs only in its own case"
+        );
+        let lease = ready(module.inner.stretch_queue.key(&owner));
+        let event = stretch_worker::Event::prepared(lease, plan, due(&module, &owner));
+        worker.handle(&module.inner, &mut session, &settings, event);
+        assert_eq!(worker.phase_name(), "requested", "{change}");
+        assert!(!module.inner.stretch_queue.holds(&owner), "{change}");
+    }
+    assert!(f.runner.sends().is_empty());
+}
+
+/// Once the module stops, the worker starts no stretch work.
+#[tokio::test]
+async fn a_stopped_module_starts_no_stretch_check() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let owner = key("runner", "stopped");
+    let settings = direct_settings();
+    let mut session = direct_session(&module, &owner, true);
+    let inner = Arc::clone(&module.inner);
+    drop(module);
+    let mut worker = stretch_worker::Worker::default();
+    worker.handle(
+        &inner,
+        &mut session,
+        &settings,
+        stretch_worker::Event::Check(None),
+    );
+    assert_eq!(worker.phase_name(), "idle");
+    assert!(!inner.stretch_queue.holds(&owner));
+}
+
+/// A finished text the model was paid for is stored even when the session
+/// no longer writes texts.
+#[tokio::test]
+async fn a_finished_text_is_stored_after_the_session_stops_writing() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let owner = key("runner", "no-longer");
+    let settings = direct_settings();
+    let mut session = direct_session(&module, &owner, false);
+    let mut worker = stretch_worker::Worker::default();
+    let lease = ready(module.inner.stretch_queue.key(&owner));
+    let permit = ready(module.inner.stretch_queue.permit());
+    let stretch = rows(&module, &owner).remove(0);
+    let event = stretch_worker::Event::completed(lease, permit, stretch, text());
+    worker.handle(&module.inner, &mut session, &settings, event);
+    assert!(rows(&module, &owner)[0].has_text());
+    assert!(!module.inner.stretch_queue.holds(&owner));
+}
+
+/// A save that fails with a storage error is tried again each second, up
+/// to three times. One that never succeeds gives the text up and checks
+/// again after five minutes.
+#[tokio::test(start_paused = true)]
+async fn a_failed_save_is_tried_again_each_second_then_waits_five_minutes() {
+    for heals in [true, false] {
+        let f = Fixture::new(None);
+        let module = f.module();
+        let owner = key("runner", "store-fails");
+        let settings = direct_settings();
+        let mut session = direct_session(&module, &owner, true);
+        let db = module.inner.db.as_ref().unwrap();
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER refuse_saves BEFORE UPDATE ON history_stretches
+                 BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;",
+            )
+            .unwrap()
+        });
+        let mut worker = stretch_worker::Worker::default();
+        let lease = ready(module.inner.stretch_queue.key(&owner));
+        let permit = ready(module.inner.stretch_queue.permit());
+        let stretch = rows(&module, &owner).remove(0);
+        let started = tokio::time::Instant::now();
+        let event = stretch_worker::Event::completed(lease, permit, stretch, text());
+        worker.handle(&module.inner, &mut session, &settings, event);
+        assert_eq!(worker.phase_name(), "saving");
+        // The key stays held while the result waits to be saved.
+        assert!(module.inner.stretch_queue.holds(&owner));
+        if heals {
+            db.with_connection(|conn| conn.execute_batch("DROP TRIGGER refuse_saves").unwrap());
+        }
+        let mut retries = 0;
+        while worker.phase_name() == "saving" {
+            let event = worker.next().await;
+            retries += 1;
+            assert!(matches!(event, stretch_worker::Event::Completed(_)));
+            assert_eq!(started.elapsed(), Duration::from_secs(retries));
+            worker.handle(&module.inner, &mut session, &settings, event);
+        }
+        assert!(!module.inner.stretch_queue.holds(&owner));
+        if heals {
+            assert_eq!(retries, 1);
+            assert!(rows(&module, &owner)[0].has_text());
+            assert_eq!(worker.phase_name(), "requested");
+        } else {
+            assert_eq!(retries, 3);
+            assert!(!rows(&module, &owner)[0].has_text());
+            assert_eq!(worker.phase_name(), "timer");
+            let event = worker.next().await;
+            assert!(matches!(event, stretch_worker::Event::Check(None)));
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_secs(3) + Duration::from_secs(5 * 60)
+            );
+        }
+    }
 }

@@ -150,6 +150,10 @@ struct Inner<C> {
     session_folders: Mutex<HashMap<SessionRef, String>>,
     /// Whether the watch on Entorhinal's change markers is up.
     entorhinal_watch: Arc<crate::entorhinal_changes::WatchState>,
+    /// Passes of every session worker's loop, so a test can show an idle
+    /// worker does not spin.
+    #[cfg(test)]
+    worker_passes: AtomicUsize,
 }
 
 enum Job {
@@ -401,6 +405,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 attribution_events: std::sync::OnceLock::new(),
                 session_folders: Mutex::new(HashMap::new()),
                 entorhinal_watch: Arc::default(),
+                #[cfg(test)]
+                worker_passes: AtomicUsize::new(0),
             }),
             stretch_lifetime: Some(Arc::new(stretch_lifetime)),
         };
@@ -1747,7 +1753,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // jobs it waited behind.
             let mut jobs_run = crate::tool_timing::WorkerJobs::default();
             let mut idle_since = None;
+            // When the worker last ran out of jobs other than stretch-text
+            // work: writing a text is not session activity, so it never
+            // moves the quiet time.
+            let mut quiet_from = None;
             loop {
+                #[cfg(test)]
+                inner.worker_passes.fetch_add(1, Ordering::Relaxed);
                 if session.as_mut().is_some_and(Session::take_stretch_check) {
                     stretches.request();
                 }
@@ -1763,7 +1775,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         } else {
                             QUIET_AFTER
                         };
-                        let quiet_at = now + quiet_after;
+                        let quiet_at = *quiet_from.get_or_insert(now) + quiet_after;
+                        // Past the quiet time, a text write still in flight
+                        // holds the session until it ends and is stored; the
+                        // write's own run limit bounds that. Wait for its end
+                        // or for a job, never for a time already past.
+                        let finishing_write = quiet_at <= now && stretches.in_flight();
                         // Biased, so a job that is waiting always runs before
                         // the session is freed.
                         tokio::select! {
@@ -1773,7 +1790,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 None => break,
                             },
                             event = stretches.next() => Job::Stretch(event),
-                            () = tokio::time::sleep_until(quiet_at) => {
+                            () = tokio::time::sleep_until(quiet_at), if !finishing_write => {
+                                // No further text write starts once the
+                                // quiet time has passed.
+                                stretches.go_quiet();
+                                if stretches.in_flight() {
+                                    continue;
+                                }
                                 if retry_save && held.is_empty() && unread.is_empty() {
                                     retry_save = !retry_checkpoint(inner.store.as_deref(), session.as_ref(), &mut saved);
                                 }
@@ -1800,13 +1823,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     break;
                                 }
                                 // Not now: try again after another quiet time.
+                                quiet_from = Some(tokio::time::Instant::now());
                                 continue;
                             }
                         }
                     }
                 };
                 let mut job = job;
-                if !matches!(job, Job::RunEnded | Job::StretchOrdinaryEnded) {
+                if !matches!(job, Job::Stretch(_)) {
+                    quiet_from = None;
+                    stretches.wake();
+                }
+                if !matches!(
+                    job,
+                    Job::RunEnded | Job::StretchOrdinaryEnded | Job::Stretch(_)
+                ) {
                     idle_since = None;
                 }
                 let taken = std::time::Instant::now();

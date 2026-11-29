@@ -241,3 +241,68 @@ fn undated_writer_selects_the_stretch_that_a_dated_fold_waits_to_print() {
     assert_eq!(base.printed_stretches[0].stretch_index, 1);
     assert!(base.m0.contains("## 1-10 · 1970-01-01"), "{}", base.m0);
 }
+
+fn spent_drain(session: &mut Session) {
+    session.drain.spent = 500_000;
+    session.drain.window_started_at = 1;
+    session.drain.latch_since = 1;
+    session.drain.failure_at = 1;
+}
+
+/// At the execute threshold a write waits even when no ordinary run can
+/// start there (here the drain is spent), so it never competes with the
+/// request the session is about to send.
+#[test]
+fn the_execute_threshold_holds_a_stretch_when_no_ordinary_run_can_start() {
+    let settings = Settings::default();
+    let threshold = (settings.execute_threshold_percentage * 1_000.0) as u64;
+    let mut at = fixture(threshold, true);
+    spent_drain(&mut at);
+    assert!(!at.automatic_summary_startable(&settings));
+    assert!(!at.stretch_write_admitted(&settings));
+    // Control: the same session just under the threshold is admitted.
+    let mut below = fixture(threshold - 1_000, true);
+    spent_drain(&mut below);
+    assert!(below.stretch_write_admitted(&settings));
+}
+
+/// The probe asks the drain on a copy. The real drain's latch is ended by
+/// the request path's own check below the threshold, never by the probe.
+#[test]
+fn the_probe_leaves_the_drain_latch_to_the_request_path() {
+    let settings = Settings::default();
+    let mut session = fixture(1_000, false);
+    session.drain.latch_since = 5;
+    let before = session.drain.clone();
+    assert!(session.stretch_write_admitted(&settings));
+    assert_eq!(session.drain, before);
+    assert!(session.summary_due(&settings).is_none());
+    assert_eq!(session.drain.latch_since, 0);
+}
+
+/// The probe reads the wait for new history after a run that made no
+/// progress without changing it: it neither forgets the wait nor spends
+/// the one retry the force band allows.
+#[test]
+fn the_probe_leaves_the_no_progress_wait_unchanged() {
+    let settings = Settings::default();
+    let threshold = (settings.execute_threshold_percentage * 1_000.0) as u64;
+    // Newer history than the run that made no progress: the request path
+    // would forget the wait.
+    let mut newer = fixture(threshold - 1_000, true);
+    newer.no_progress = Some(("m1".into(), false));
+    assert!(!newer.stretch_write_admitted(&settings));
+    assert_eq!(newer.no_progress, Some(("m1".into(), false)));
+    // The same history in the force band: the request path would spend its
+    // one retry. The probe is asked directly, since a write never asks at
+    // that usage.
+    let force = (crate::pass::force_band(&settings) * 1_000.0) as u64 + 1_000;
+    let mut same = fixture(force, true);
+    let newest = crate::neutral::last_request_entry(same.index.entries())
+        .unwrap()
+        .mid
+        .clone();
+    same.no_progress = Some((newest.clone(), false));
+    assert!(same.plan_automatic_summary(&settings, true).is_some());
+    assert_eq!(same.no_progress, Some((newest, false)));
+}

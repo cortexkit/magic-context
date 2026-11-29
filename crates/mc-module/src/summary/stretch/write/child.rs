@@ -43,6 +43,7 @@ pub(crate) struct Text {
 pub(crate) enum WriteOutcome {
     Written(Text),
     /// Charge one attempt for the full fallback sequence, not one per model.
+    /// A prompt over the window of every route offered is charged too.
     FailedAttempt,
     /// No first send was confirmed delivered or showed model usage.
     NotAnAttempt,
@@ -83,6 +84,11 @@ pub(crate) async fn run<C: RunnerClient + Router>(
     let mut next = None;
     let mut selections_left = 1 + MAX_FALLBACKS;
     let mut accepted_send = false;
+    // A prompt over the window on every route it was offered is not a
+    // passing condition: count it as a failed attempt so that it takes the
+    // stored backoff instead of retrying soon as an undelivered write.
+    let mut over_window = false;
+    let mut fits_a_route = false;
     let mut reason = "no_route";
     while Instant::now() < deadline && (next.is_some() || selections_left > 0) {
         let select = reselect.exclusions(routing::summary_select(
@@ -136,6 +142,7 @@ pub(crate) async fn run<C: RunnerClient + Router>(
         };
         let mut usage = Vec::new();
         let initial = if window.admits(first.how.output_tokens, prompts.system, &prompt) {
+            fits_a_route = true;
             attempt_first_turn(
                 client,
                 &first,
@@ -146,6 +153,7 @@ pub(crate) async fn run<C: RunnerClient + Router>(
             )
             .await
         } else {
+            over_window = true;
             Err(Failure::NotSent("prompt_over_window".into()))
         };
         let (raw, child) = match initial {
@@ -262,10 +270,11 @@ pub(crate) async fn run<C: RunnerClient + Router>(
             }
         }
     }
+    let attempted = accepted_send || (over_window && !fits_a_route);
     if let Some(record) = &telemetry {
-        record.stretch_ended(accepted_send, reason);
+        record.stretch_ended(attempted, reason);
     }
-    if accepted_send {
+    if attempted {
         WriteOutcome::FailedAttempt
     } else {
         WriteOutcome::NotAnAttempt

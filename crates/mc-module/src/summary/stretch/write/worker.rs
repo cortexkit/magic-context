@@ -1,6 +1,11 @@
 //! Stretch work belonging to one active session worker. Foreground jobs only
 //! mark work; selection and model calls run beside the worker, with a fresh
 //! admission check before the model call.
+//!
+//! Writing a text is not session activity: once the session's quiet time has
+//! passed ([`Worker::go_quiet`]) no new write starts, a write already in
+//! flight is waited for and stored, and any check still wanted is made when
+//! the session is active again ([`Worker::wake`]).
 
 use super::*;
 use crate::summary::stretch::write::{
@@ -13,11 +18,27 @@ use crate::summary::stretch::HistoryStretch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+/// How often a save that failed with a storage error is tried again, and
+/// how long apart, before the result is given up and written again later.
+const SAVE_RETRIES: u8 = 3;
+const SAVE_RETRY_DELAY: Duration = Duration::from_secs(1);
+/// The wait before the next check after a result could not be saved at all.
+const SAVE_FAILED_RETRY: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Default)]
 pub(super) struct Worker {
     phase: Phase,
     tasks: JoinSet<Event>,
     check_again: bool,
+    /// The session's quiet time has passed: no new write starts.
+    quiet: bool,
+    /// A check was wanted while `quiet`; it is made when the session is
+    /// active again, as a resumed session's first check is.
+    deferred: bool,
+    /// Writes in a row that never reached a model; their retry wait doubles
+    /// with each one. Kept in memory only, so a new worker starts again at
+    /// the first wait.
+    undelivered: u32,
 }
 
 #[derive(Default)]
@@ -30,6 +51,8 @@ enum Phase {
     Permit(oneshot::Receiver<Permit>),
     Timer(Instant),
     Running,
+    /// A finished write whose save failed, tried again at the instant.
+    Saving(Instant, Box<Completed>),
     Handling,
     Parked,
 }
@@ -55,15 +78,60 @@ pub(super) struct Completed {
     permit: Permit,
     stretch: Box<HistoryStretch>,
     outcome: child::WriteOutcome,
+    /// Saves of this result that already failed with a storage error.
+    failed_saves: u8,
 }
 
 impl Worker {
     pub(super) fn request(&mut self) {
         match self.phase {
+            Phase::Parked => {}
+            _ if self.quiet => self.deferred = true,
             Phase::Idle | Phase::Blocked | Phase::Timer(_) => self.phase = Phase::Requested,
-            Phase::Running | Phase::Handling => self.check_again = true,
-            Phase::Requested | Phase::Key(_) | Phase::Permit(_) | Phase::Parked => {}
+            Phase::Running | Phase::Saving(..) | Phase::Handling => self.check_again = true,
+            Phase::Requested | Phase::Key(_) | Phase::Permit(_) => {}
         }
+    }
+
+    /// A write is being prepared, written or saved. Only this keeps a
+    /// session whose quiet time has passed from being freed.
+    pub(super) fn in_flight(&self) -> bool {
+        matches!(self.phase, Phase::Running | Phase::Saving(..))
+    }
+
+    /// The session's quiet time has passed. A pending check, a wait for the
+    /// key or a permit and the retry timer are dropped: the retry is read
+    /// from the store when the session is active again. A write in flight
+    /// goes on and is stored, but starts no other.
+    pub(super) fn go_quiet(&mut self) {
+        self.quiet = true;
+        if !self.in_flight() && !matches!(self.phase, Phase::Idle | Phase::Parked) {
+            self.phase = Phase::Idle;
+            self.deferred = true;
+        }
+    }
+
+    /// The session has a job again: make the check its quiet time held back.
+    pub(super) fn wake(&mut self) {
+        if std::mem::take(&mut self.quiet) && std::mem::take(&mut self.deferred) {
+            self.request();
+        }
+    }
+
+    /// Wait until `at` for the next check, unless the session went quiet.
+    fn retry_at(&mut self, at: Instant) {
+        if self.quiet {
+            self.deferred = true;
+        } else {
+            self.phase = Phase::Timer(at);
+        }
+    }
+
+    /// The wait before retrying a write that never reached a model: five
+    /// minutes, doubling with each such write in a row, up to an hour.
+    fn undelivered_retry_ms(&self) -> i64 {
+        let doubled = store::FIRST_UNDELIVERED_RETRY_MS << self.undelivered.min(4);
+        doubled.min(store::MAX_UNDELIVERED_RETRY_MS)
     }
 
     pub(super) fn pause_for_move(&mut self) {
@@ -110,6 +178,13 @@ impl Worker {
                 Some(Ok(event)) => event,
                 _ => Event::Abandoned,
             },
+            Phase::Saving(at, _) => {
+                tokio::time::sleep_until(*at).await;
+                match std::mem::take(&mut self.phase) {
+                    Phase::Saving(_, completed) => Event::Completed(completed),
+                    _ => unreachable!("the phase is not changed while it is awaited"),
+                }
+            }
             Phase::Idle | Phase::Blocked | Phase::Handling | Phase::Parked => {
                 std::future::pending().await
             }
@@ -130,7 +205,14 @@ impl Worker {
             return;
         }
         let Some(db) = inner.db.as_ref() else { return };
+        // A result the model was paid for is stored even when the session
+        // no longer writes texts; nothing else runs for such a session.
         if !matches!(&event, Event::Completed(_)) && !session.supports_stretch_writes() {
+            return;
+        }
+        // Past the quiet time only a write already in flight is finished.
+        if self.quiet && matches!(&event, Event::Check(_) | Event::Prepared(_)) {
+            self.deferred = true;
             return;
         }
         let owner = session.key();
@@ -198,7 +280,7 @@ impl Worker {
                         if self.check_again {
                             self.request();
                         } else {
-                            self.phase = Phase::Timer(inner.stretch_clock.deadline(at));
+                            self.retry_at(inner.stretch_clock.deadline(at));
                         }
                     }
                     Err(_) => {
@@ -242,37 +324,126 @@ impl Worker {
                                 _ = live.changed() => return Event::Abandoned,
                                 outcome = child::run(client.as_ref(), &db, &request, telemetry) => outcome,
                             };
-                            Event::Completed(Box::new(Completed { lease, permit, stretch, outcome }))
+                            Event::Completed(Box::new(Completed {
+                                lease,
+                                permit,
+                                stretch,
+                                outcome,
+                                failed_saves: 0,
+                            }))
                         });
                     }
                 }
             }
             Event::Completed(completed) => {
-                let Completed {
-                    lease,
-                    permit,
-                    stretch,
-                    outcome,
-                } = *completed;
-                let saved = store::commit(
+                let saved = store::save(
                     db,
                     &owner.harness,
                     &owner.session,
-                    &stretch,
-                    &outcome,
+                    &completed.stretch,
+                    &completed.outcome,
                     inner.stretch_clock.now(),
+                    self.undelivered_retry_ms(),
                 );
-                drop(lease);
-                drop(permit);
-                match saved {
-                    Ok(_) => self.request(),
-                    // Do not resend in a loop if the store cannot record a result.
-                    Err(_) => {
-                        tracing::debug!(session = %owner.session, "ck-mc: history stretch result could not be stored")
+                let saved = match saved {
+                    Ok(saved) => saved,
+                    Err(_) if completed.failed_saves < SAVE_RETRIES => {
+                        // A busy or briefly failing store: keep the paid
+                        // result, with its key and permit, and try again.
+                        let mut completed = completed;
+                        completed.failed_saves += 1;
+                        self.phase = Phase::Saving(Instant::now() + SAVE_RETRY_DELAY, completed);
+                        return;
                     }
+                    Err(error) => {
+                        // The text is lost and written again later. Waiting
+                        // keeps a store that keeps failing from costing a
+                        // model call on every check.
+                        tracing::error!(
+                            session = %owner.session,
+                            stretch_index = completed.stretch.stretch_index,
+                            %error,
+                            "ck-mc: history stretch result could not be stored"
+                        );
+                        self.retry_at(Instant::now() + SAVE_FAILED_RETRY);
+                        return;
+                    }
+                };
+                let Completed {
+                    lease,
+                    permit,
+                    outcome,
+                    ..
+                } = *completed;
+                // Release the session key and the module's write permit
+                // before asking for the next check.
+                drop((lease, permit));
+                if matches!(outcome, child::WriteOutcome::NotAnAttempt) {
+                    self.undelivered = self.undelivered.saturating_add(1);
+                } else {
+                    self.undelivered = 0;
+                }
+                // A saved result asks for the next stretch. A refused one
+                // (the stretch was cut again or written meanwhile) asks for
+                // nothing: a check asked for during the write still runs, and
+                // later ones come from the usual triggers, never in a loop.
+                if saved || self.check_again {
+                    self.request();
                 }
             }
             Event::Abandoned => {}
         }
+    }
+}
+
+#[cfg(test)]
+impl Worker {
+    /// The phase's name, for tests that drive [`Worker::handle`] directly.
+    pub(super) fn phase_name(&self) -> &'static str {
+        match self.phase {
+            Phase::Idle => "idle",
+            Phase::Blocked => "blocked",
+            Phase::Requested => "requested",
+            Phase::Key(_) => "key",
+            Phase::Permit(_) => "permit",
+            Phase::Timer(_) => "timer",
+            Phase::Running => "running",
+            Phase::Saving(..) => "saving",
+            Phase::Handling => "handling",
+            Phase::Parked => "parked",
+        }
+    }
+}
+
+#[cfg(test)]
+impl Event {
+    pub(super) fn prepared(
+        lease: Lease,
+        plan: schedule::Plan,
+        result: Result<Checked, String>,
+    ) -> Self {
+        Self::Prepared(Box::new(Prepared {
+            lease,
+            permit: None,
+            budget: plan.budget,
+            revision: plan.summaries.revision(),
+            model: plan.model,
+            result,
+        }))
+    }
+
+    pub(super) fn completed(
+        lease: Lease,
+        permit: Permit,
+        stretch: HistoryStretch,
+        outcome: child::WriteOutcome,
+    ) -> Self {
+        Self::Completed(Box::new(Completed {
+            lease,
+            permit,
+            stretch: Box::new(stretch),
+            outcome,
+            failed_saves: 0,
+        }))
     }
 }

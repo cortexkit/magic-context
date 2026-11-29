@@ -39,6 +39,8 @@ struct Seen {
 struct Client {
     db: Arc<ContextDb>,
     routes: usize,
+    /// The context window every route reports.
+    window: u64,
     sends: Mutex<Vec<Seen>>,
     reports: Mutex<Vec<ReportRequest>>,
     answers: Mutex<VecDeque<Answer>>,
@@ -135,7 +137,7 @@ impl Router for Client {
                     format!("decision-{i}"),
                     route,
                     runner,
-                    400_000,
+                    self.window,
                     32_000,
                     u64::MAX,
                     "test",
@@ -158,11 +160,20 @@ async fn write(
     routes: usize,
     answers: impl IntoIterator<Item = Answer>,
 ) -> (WriteOutcome, Client, tempfile::TempDir) {
+    write_in(400_000, routes, answers).await
+}
+
+async fn write_in(
+    window: u64,
+    routes: usize,
+    answers: impl IntoIterator<Item = Answer>,
+) -> (WriteOutcome, Client, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
     let client = Arc::new(Client {
         db: Arc::clone(&db),
         routes,
+        window,
         answers: Mutex::new(answers.into_iter().collect()),
         sends: Mutex::new(Vec::new()),
         reports: Mutex::new(Vec::new()),
@@ -501,4 +512,20 @@ async fn transient_error_retries_the_first_model_without_a_fallback() {
     );
     assert_ne!(sends[0].child, sends[1].child);
     assert_eq!(run_record(&client).3.get("recovered"), None);
+}
+
+/// A prompt over the window of every route it was offered will not fit
+/// the next time either: it is one failed attempt, not an undelivered write.
+#[tokio::test(start_paused = true)]
+async fn a_prompt_over_every_window_is_one_failed_attempt() {
+    for routes in [1, 2] {
+        let (outcome, client, _dir) = write_in(100, routes, []).await;
+        assert!(matches!(outcome, WriteOutcome::FailedAttempt), "{routes}");
+        assert!(client.sends.lock().unwrap().is_empty());
+        let (_, status, reason, _) = run_record(&client);
+        assert_eq!(
+            (status.as_str(), reason.as_deref()),
+            ("failed", Some("prompt_over_window"))
+        );
+    }
 }
