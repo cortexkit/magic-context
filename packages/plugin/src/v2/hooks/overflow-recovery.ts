@@ -1,11 +1,21 @@
-import { detectOverflow } from "../../features/magic-context/overflow-detection";
+import {
+    detectOverflow,
+    isProviderRateLimit,
+} from "../../features/magic-context/overflow-detection";
 import {
     type ContextDatabase,
     getOverflowState,
     recordDetectedContextLimit,
     recordOverflowDetected,
 } from "../../features/magic-context/storage";
+import { resolveOpenCodeOverflowLimit } from "../../hooks/magic-context/event-resolvers";
+import {
+    holdOverflowResendHint,
+    noteServedRecoveryForOverflowHint,
+    PROVIDER_OVERFLOW_NOTICE,
+} from "../../hooks/magic-context/provider-overflow-notice";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
+import { pushLiveNotification } from "../../shared/rpc-notifications";
 import { hiddenTerminalError } from "./hidden-terminal-error";
 
 type Model = { providerID: string; id: string };
@@ -15,33 +25,27 @@ interface PrimaryRequest {
     observed: boolean;
 }
 
-function isRateLimit(error: unknown): boolean {
-    const pending = [error];
-    const seen = new Set<unknown>();
-    for (let i = 0; pending.length && i < 16; i++) {
-        const value = pending.shift();
-        if (seen.has(value)) continue;
-        seen.add(value);
-        if (typeof value === "string") {
-            try {
-                pending.push(JSON.parse(value));
-            } catch {
-                /* Plain messages have no structured status. */
-            }
-        } else if (value && typeof value === "object") {
-            const p = value as Record<string, unknown>;
-            if (
-                p.status === 429 ||
-                p.statusCode === 429 ||
-                [p.type, p.name, p.code, p._tag].some(
-                    (tag) => typeof tag === "string" && /rate[_ .-]?limit|throttl/i.test(tag),
-                )
-            )
-                return true;
-            pending.push(p.data, p.error, p.cause);
+/** Terminal events may arrive without a context pass; check the host's parent link before notifying. */
+export function notifyV2ProviderOverflow(
+    sessionID: string,
+    openReader: () => { isSubagent(id: string): boolean | null; close(): void },
+): void {
+    try {
+        const reader = openReader();
+        try {
+            if (reader.isSubagent(sessionID) !== false) return;
+        } finally {
+            reader.close();
         }
+    } catch {
+        return;
     }
-    return false;
+    if (holdOverflowResendHint(sessionID)) return;
+    pushLiveNotification(
+        "toast",
+        { message: PROVIDER_OVERFLOW_NOTICE, variant: "error" },
+        sessionID,
+    );
 }
 
 /** Match each error report to the request that failed, not a later model selection. */
@@ -54,6 +58,7 @@ export class V2OverflowRecovery {
             compactionOff: boolean;
             isHidden: (sessionID: string) => boolean;
             onInputTokens?: (sessionID: string, inputTokens: number, limit: number) => void;
+            onOverflow?: (sessionID: string) => void;
         },
     ) {}
 
@@ -82,6 +87,7 @@ export class V2OverflowRecovery {
 
     forget(sessionID: string): void {
         this.requests.delete(sessionID);
+        noteServedRecoveryForOverflowHint(sessionID);
     }
 
     observeTerminal(
@@ -112,7 +118,8 @@ export class V2OverflowRecovery {
             event.type === "session.step.failed" ? event.data?.error : hiddenTerminalError(event);
         if (error === undefined) return;
         const prior = this.requests.get(sessionID);
-        if (prior?.observed || isRateLimit(error) || !detectOverflow(error).isOverflow) return;
+        if (prior?.observed || isProviderRateLimit(error) || !detectOverflow(error).isOverflow)
+            return;
         const messageID = event.data?.assistantMessageID;
         const step = readStep(sessionID, messageID);
         if (!step) return;
@@ -158,18 +165,24 @@ export class V2OverflowRecovery {
                 input.assistantMessageID !== request.assistantMessageID)
         )
             return;
-        if (input.status === 429 || isRateLimit(input.error)) return;
+        if (input.status === 429 || isProviderRateLimit(input.error)) return;
         const detection = detectOverflow(input.error);
         if (!detection.isOverflow) return;
         const db = this.deps.database();
         if (!db) return;
         const modelKey = `${input.model.providerID}/${input.model.id}`;
+        const reportedLimit = resolveOpenCodeOverflowLimit(
+            detection,
+            input.model.providerID,
+            input.model.id,
+            { db, sessionID: input.sessionID },
+        );
         if (this.deps.compactionOff) {
-            if (detection.reportedLimit)
+            if (reportedLimit)
                 recordDetectedContextLimit(
                     db,
                     input.sessionID,
-                    detection.reportedLimit,
+                    reportedLimit,
                     modelKey,
                     detection.reportedLimitProvenance,
                 );
@@ -177,7 +190,7 @@ export class V2OverflowRecovery {
             recordOverflowDetected(
                 db,
                 input.sessionID,
-                detection.reportedLimit,
+                reportedLimit,
                 modelKey,
                 "provider_overflow",
                 detection.reportedLimitProvenance,
@@ -186,6 +199,7 @@ export class V2OverflowRecovery {
         }
         // If the durable write fails, another error report must be able to retry it.
         request.observed = true;
+        if (!this.deps.compactionOff) this.deps.onOverflow?.(input.sessionID);
         if (!this.deps.compactionOff && detection.reportedInputTokens)
             this.deps.onInputTokens?.(
                 input.sessionID,

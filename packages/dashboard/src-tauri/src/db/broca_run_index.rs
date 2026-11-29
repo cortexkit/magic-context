@@ -124,7 +124,7 @@ impl BrocaRunIndex {
             )?;
             loop {
                 let mut count = 0;
-                let mut rows = statement.query(params![self.export_seq, PAGE_SIZE])?;
+                let mut rows = statement.query(params![self.export_seq, PAGE_SIZE as i64])?;
                 while let Some(row) = rows.next()? {
                     self.export_seq = row.get(0)?;
                     stats.rows_read += 1;

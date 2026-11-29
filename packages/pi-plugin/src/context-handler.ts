@@ -222,7 +222,11 @@ import {
 	readExecuteReclaimState,
 } from "@magic-context/core/hooks/magic-context/execute-reclaim";
 import { foldExecutesThisPass } from "@magic-context/core/hooks/magic-context/fold-execution-gate";
-import { isHistorianDrainBudgetSpent } from "@magic-context/core/hooks/magic-context/historian-drain-gate";
+import {
+	type HistorianDrainSkipReporter,
+	isHistorianDrainBudgetSpent,
+	reportProviderRecoveryDrainSkip,
+} from "@magic-context/core/hooks/magic-context/historian-drain-gate";
 import {
 	describeHistorianJoinRefusal,
 	type HistorianRunProgress,
@@ -265,6 +269,7 @@ import {
 	resolveBoundaryContext,
 	resolveProtectedTailBoundary,
 } from "@magic-context/core/hooks/magic-context/protected-tail-boundary";
+import { noteServedRecoveryForOverflowHint } from "@magic-context/core/hooks/magic-context/provider-overflow-notice";
 import {
 	readRawSessionMessages,
 	setRawMessageProvider,
@@ -6424,6 +6429,9 @@ export function registerPiContextHandler(
 				getPiPassTagSnapshotView(options.db, sessionId);
 			}
 			let historianEvaluatedThisPass = false;
+			const reportDrainSkip = pipelineArgs.providerOverflowRecovery
+				? reportProviderRecoveryDrainSkip(sessionId)
+				: undefined;
 			// A subagent has no summarizer (ARCHITECTURE.md, Session modes).
 			const historian = sessionMeta.isSubagent ? undefined : options.historian;
 			const scheduleHistorian = (
@@ -6470,6 +6478,8 @@ export function registerPiContextHandler(
 								inputTokens: usageInputTokens,
 							},
 							minimumPercentage: usagePercentage,
+							providerRecovery: pipelineArgs.providerOverflowRecovery,
+							reportDrainSkip,
 							liveIsRawBranchEstimate: piLiveUsageIsRawBranchEstimate,
 							historianStateSnapshot: historianStateForPass,
 							publishedHistoryRide,
@@ -7399,6 +7409,8 @@ export function registerPiContextHandler(
 											inputTokens: usageInputTokens,
 										},
 										minimumPercentage: 95,
+										providerRecovery: pipelineArgs.providerOverflowRecovery,
+										reportDrainSkip,
 										publishedHistoryRide: false,
 										signedThinkingHeld: result.strictThinkingKept,
 										historianStateSnapshot: loadPiHistorianStateSnapshot(
@@ -7939,6 +7951,13 @@ export function registerPiContextHandler(
 						sessionId,
 						ctxReduceCallable,
 					),
+				);
+			// Pi can send while its background summarizer is still running. The
+			// request cannot say whether enough older history remains for a retry.
+			if (!budget.sideTurn)
+				noteServedRecoveryForOverflowHint(
+					sessionId,
+					pipelineArgs.providerOverflowRecovery ? "after-recovery" : undefined,
 				);
 			return { messages: outputMessages } as {
 				messages: typeof event.messages;
@@ -8551,7 +8570,7 @@ function findPiHistorianJoinDeadline(
 	return undefined;
 }
 
-function sendPiIgnoredNotification(
+export function sendPiIgnoredNotification(
 	ctx: ExtensionContext,
 	message: string,
 ): void {
@@ -8594,6 +8613,8 @@ function spawnPiHistorianRun(args: {
 	currentContextLimit: number;
 	fallbackModelId?: string;
 	recoveryTriggerReason?: PiHistorianDeps["recoveryTriggerReason"];
+	providerRecovery?: boolean;
+	reportDrainSkip?: HistorianDrainSkipReporter;
 }): void {
 	const {
 		pi,
@@ -8682,6 +8703,8 @@ function spawnPiHistorianRun(args: {
 						return isSaneLimit(window) ? window : undefined;
 					},
 					boundarySnapshot: runBoundary,
+					providerRecovery: args.providerRecovery,
+					reportDrainSkip: args.reportDrainSkip,
 					refreshBoundarySnapshot,
 					currentContextLimit,
 					historianTimeoutMs: historian.timeoutMs,
@@ -8869,6 +8892,8 @@ function maybeFireHistorian(args: {
 		| ReturnType<NonNullable<ExtensionContext["getContextUsage"]>>
 		| undefined;
 	minimumPercentage: number;
+	providerRecovery?: boolean;
+	reportDrainSkip?: HistorianDrainSkipReporter;
 	historianStateSnapshot: PiHistorianStateSnapshot;
 	publishedHistoryRide: boolean;
 	primaryExecute?: boolean;
@@ -9081,6 +9106,10 @@ function maybeFireHistorian(args: {
 			contextLimit: boundaryContextLimit,
 			executeThresholdPercentage: triggerInputs.executeThresholdPercentage,
 			usagePercentage: usage.percentage,
+			recoveryUsagePercentage: args.providerRecovery
+				? usage.percentage
+				: undefined,
+			reportSkip: args.reportDrainSkip,
 		})
 	) {
 		if (sessionMeta.compartmentInProgress) {
@@ -9180,6 +9209,8 @@ function maybeFireHistorian(args: {
 				provider,
 				unregister,
 				boundarySnapshot: snapshot,
+				providerRecovery: args.providerRecovery,
+				reportDrainSkip: args.reportDrainSkip,
 				recoveryTriggerReason: "history_retirement",
 				refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
 				currentContextLimit: boundaryContextLimit,
@@ -9217,6 +9248,8 @@ function maybeFireHistorian(args: {
 					provider,
 					unregister,
 					boundarySnapshot: prepareRecoveryBoundary,
+					providerRecovery: args.providerRecovery,
+					reportDrainSkip: args.reportDrainSkip,
 					recoveryTriggerReason: "startup_recovery",
 					refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
 					currentContextLimit: boundaryContextLimit,
@@ -9267,6 +9300,8 @@ function maybeFireHistorian(args: {
 			},
 			args.eligiblePendingDropTagIds,
 			args.primaryExecute === true,
+			args.providerRecovery ? usage.percentage : undefined,
+			args.reportDrainSkip,
 		);
 
 		if (!trigger.shouldFire) {
@@ -9351,6 +9386,8 @@ function maybeFireHistorian(args: {
 					resolveRunnablePiBoundarySnapshot(),
 				triggerBoundarySnapshot: trigger.boundarySnapshot,
 			}),
+			providerRecovery: args.providerRecovery,
+			reportDrainSkip: args.reportDrainSkip,
 			refreshBoundarySnapshot: resolveRunnablePiBoundarySnapshot,
 			currentContextLimit: boundaryContextLimit,
 			fallbackModelId: modelKey,
@@ -15220,6 +15257,7 @@ export function clearContextHandlerSession(
 	db?: ContextDatabase,
 ): void {
 	if (db) clearHostTokenBreakdownMemo(db, sessionId);
+	noteServedRecoveryForOverflowHint(sessionId);
 	// Pi left the session (shutdown, switch, or the tracked-session cap).
 	dropServedRecord(sessionId, "session_cleared");
 	cancelPiTagSnapshotSession(sessionId);

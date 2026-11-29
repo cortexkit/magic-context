@@ -89,6 +89,7 @@ import { replayCavemanCompression } from "./caveman-cleanup";
 import { commitCompactionModeRecord, reconcileCompactionMode } from "./compaction-off-transition";
 import { getActiveCompartmentRun, startCompartmentAgent } from "./compartment-runner";
 import {
+    BLOCK_UNTIL_DONE_PERCENTAGE,
     buildTriggerInMemoryTail,
     checkCompartmentTrigger,
     getProactiveCompartmentTriggerPercentage,
@@ -131,7 +132,10 @@ import {
     type FinalWireTokenEstimate,
 } from "./final-wire-token-estimate";
 import type { ForeignTextParts } from "./foreign-text-parts";
-import { isHistorianDrainBudgetSpent } from "./historian-drain-gate";
+import {
+    isHistorianDrainBudgetSpent,
+    reportProviderRecoveryDrainSkip,
+} from "./historian-drain-gate";
 import { readHistorianFailureStreak } from "./historian-failure-report";
 import {
     forgetHistoryBoundaryRecovery,
@@ -232,6 +236,7 @@ import {
     recordHighPressureNoEligibleHead,
     resolveOpenCodeProtectedTailBoundary,
 } from "./protected-tail-boundary";
+import { noteServedRecoveryForOverflowHint } from "./provider-overflow-notice";
 import { noteTransformPassForExactOrdinalReads } from "./raw-exact-ordinal-read";
 import { prepareRawSessionOrdinals, readRawSessionMessages } from "./read-session-chunk";
 import { findLastAssistantModelFromOpenCodeDb } from "./read-session-db";
@@ -2272,6 +2277,17 @@ export function createTransform(deps: TransformDeps) {
                 : null;
         const boundaryUsageForProtectedTail = persistedUsageFreshForBoundary ?? contextUsageEarly;
         const boundaryUsageSource = persistedUsageFreshForBoundary ? "persisted" : "live";
+        // A provider rejection proves emergency pressure even when the last
+        // measured request was small. Only quota admission uses that proof;
+        // the boundary still protects history according to the stored usage.
+        const drainBudgetUsagePercentage =
+            emergencyRecoveryArmed && emergencyRecoveryOrigin === "provider_overflow"
+                ? Math.max(BLOCK_UNTIL_DONE_PERCENTAGE, contextUsageEarly.percentage)
+                : undefined;
+        const reportDrainSkip =
+            drainBudgetUsagePercentage === undefined
+                ? undefined
+                : reportProviderRecoveryDrainSkip(sessionId);
 
         // A cold-pass usage reset must not hide the last matched usable window.
         // For catalog-absent models, rendering against the 60K default here would
@@ -2535,6 +2551,8 @@ export function createTransform(deps: TransformDeps) {
                     contextLimit: boundaryContextLimit,
                     executeThresholdPercentage: boundaryExecuteThreshold,
                     usagePercentage: boundaryUsageForProtectedTail.percentage,
+                    recoveryUsagePercentage: drainBudgetUsagePercentage,
+                    reportSkip: reportDrainSkip,
                 })
             )
                 return false;
@@ -2592,6 +2610,8 @@ export function createTransform(deps: TransformDeps) {
                     historianChunkTokens:
                         historianRun?.chunkTokens ?? deps.getHistorianChunkTokens?.() ?? 20_000,
                     boundarySnapshot: boundarySnapshot ?? undefined,
+                    drainBudgetUsagePercentage,
+                    reportDrainSkip,
                     recoveryTriggerReason: emergencyRecoveryArmed
                         ? "overflow_recovery"
                         : urgent
@@ -2915,6 +2935,8 @@ export function createTransform(deps: TransformDeps) {
                     },
                     pendingDropEligibility.read(sessionId, dropProjectionKey()),
                     schedulerDecision === "execute",
+                    drainBudgetUsagePercentage,
+                    reportDrainSkip,
                 );
                 if (triggerResult.shouldFire) {
                     sessionLog(
@@ -3453,6 +3475,8 @@ export function createTransform(deps: TransformDeps) {
             boundaryContextLimit,
             boundaryExecuteThresholdPercentage: boundaryExecuteThreshold,
             boundaryUsage: boundaryUsageForProtectedTail,
+            drainBudgetUsagePercentage,
+            reportDrainSkip,
             boundaryUsageSource,
             preResolvedBoundarySnapshot: triggerBoundarySnapshot,
             projectRecoveryRequest,
@@ -5432,6 +5456,17 @@ export function createTransform(deps: TransformDeps) {
         passReturned = true;
         afterCapture(sessionId, "pass permission report", () =>
             deps.onPassPermission?.(sessionId, postTransformResult.prefixMutationPermitted),
+        );
+        const exhaustedOnRecovery =
+            drainBudgetUsagePercentage !== undefined &&
+            (compartmentPhase.recoveryChainExhausted ||
+                (compartmentPhase.recoveryHistoryExhausted &&
+                    !compartmentPhase.awaitedCompartmentRun &&
+                    !compartmentPhase.compartmentInProgress &&
+                    postTransformResult.emergencyReclaimedTokens <= 0));
+        noteServedRecoveryForOverflowHint(
+            sessionId,
+            exhaustedOnRecovery ? "history-exhausted" : undefined,
         );
     };
 

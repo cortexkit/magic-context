@@ -26,9 +26,14 @@ export default {
         await context.session.hook("context", (draft: any) => { hook.apply(draft); });
         let agentsReady: Promise<void> | undefined;
         const executor = await createV2HiddenCompletionExecutor(
-            { ...context.session, removeSession: nativeSessionRemove(context.session) },
+            {
+                ...context.session,
+                createHolder: (input) => context.session.create(input),
+                removeSession: nativeSessionRemove(context.session),
+            },
             {
                 db, projectIdentity: directory, directory, hook,
+                hostVersion: context.app?.version,
                 ensureAgent: () => (agentsReady ??= context.agent.reload()),
                 openReader: () => new V2StoreReader(gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest")),
             },

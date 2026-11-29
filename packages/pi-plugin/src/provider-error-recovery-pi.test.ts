@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { createHash } from "node:crypto";
+import { updateSessionMeta } from "@magic-context/core/features/magic-context/storage";
 import {
 	clearThinkingBindingRecoveryIf,
 	getMergedReasoningStrippedIds,
@@ -103,6 +104,107 @@ function multiAssistantCompletedMessages(): unknown[] {
 }
 
 describe("Pi provider failure recovery", () => {
+	it.each([
+		["200k window", 200_000, 168_000, 0, 168_000],
+		["1M window", 1_000_000, 968_000, 350_000, 318_000],
+		["400k window", 400_000, 368_000, 350_000, 318_000],
+	])("only lowers the Pi window from a cold-request message: %s", (_name, contextWindow, before, stored, after) => {
+		const database = db();
+		const sessionId = "pi-cold-request";
+		const model = {
+			provider: "openai",
+			id: "mock-model",
+			contextWindow,
+			maxTokens: 32_000,
+		};
+		const currentUsableWindow = () =>
+			resolvePiUsableContextLimit({
+				model,
+				detectedContextLimit: getOverflowState(
+					database,
+					sessionId,
+					"openai/mock-model",
+				).detectedContextLimit,
+			});
+		expect(currentUsableWindow()).toBe(before);
+		const result = handlePiProviderFailure({
+			db: database,
+			sessionId,
+			message: {
+				role: "assistant",
+				provider: "openai",
+				model: "mock-model",
+				errorMessage:
+					"This request adds about 383,000 new tokens to the session at once (limit 350,000 per request). Please shorten the new context or split it across several requests.",
+			},
+			resolveCurrentUsableWindow: currentUsableWindow,
+		});
+		expect(result).toMatchObject({ kind: "overflow", source: "magic-context" });
+		expect(
+			getOverflowState(database, sessionId, "openai/mock-model"),
+		).toMatchObject({
+			needsEmergencyRecovery: true,
+			detectedContextLimit: stored,
+			detectedContextLimitProvenance: stored ? "prompt_only" : "unknown",
+		});
+		expect(currentUsableWindow()).toBe(after);
+		expect(
+			database
+				.prepare(
+					"SELECT last_input_tokens FROM session_meta WHERE session_id = ?",
+				)
+				.get(sessionId),
+		).toMatchObject({ last_input_tokens: 0 });
+	});
+
+	it("shows the overflow hint only for recovery armed on a primary session", () => {
+		const database = db();
+		const notices: string[] = [];
+		const overflow = "This model's maximum context length is 60000 tokens.";
+		const attempt = (
+			sessionId: string,
+			errorMessage: string,
+			hostOverflow = false,
+			hasUI = true,
+			compactionOff = false,
+		) => {
+			const notification = hasUI
+				? { notifyOverflow: (text: string) => notices.push(text) }
+				: {};
+			return handlePiProviderFailure({
+				db: database,
+				sessionId,
+				message: { role: "assistant", errorMessage },
+				hostOverflowCheck: () => hostOverflow,
+				compactionOff,
+				...notification,
+			});
+		};
+		expect(attempt("pi-hint-provider", overflow)).toMatchObject({
+			kind: "overflow",
+			source: "magic-context",
+		});
+		expect(
+			attempt("pi-hint-host", "Host-specific overflow", true),
+		).toMatchObject({ kind: "overflow", source: "host" });
+		expect(
+			getOverflowState(database, "pi-hint-host").needsEmergencyRecovery,
+		).toBe(true);
+		updateSessionMeta(database, "pi-hint-child", { isSubagent: true });
+		attempt("pi-hint-child", overflow);
+		attempt("pi-hint-headless", overflow, false, false);
+		attempt("pi-hint-off", overflow, false, true, true);
+		attempt("pi-hint-other", "Provider unavailable");
+		attempt(
+			"pi-hint-rate",
+			JSON.stringify({ statusCode: 429, message: overflow }),
+		);
+		expect(notices).toEqual(
+			Array(2).fill(
+				"The provider rejected this request as too large. Send your message again; Magic Context makes room first.",
+			),
+		);
+	});
 	it("replays completed-turn content identities after an index shift at the recorded phase", () => {
 		const database = db();
 		const sessionId = "pi-proactive-unmapped-completed";

@@ -302,6 +302,8 @@ interface ReaderConnection {
     ordinalSequences: Map<string, number[]>;
     /** Whether this database has OpenCode's `session_part` table (2.2.2 and later). */
     partTable?: boolean;
+    /** Whether this database has OpenCode's media `blob` table (2.3 and later). */
+    blobTable?: boolean;
 }
 
 function connect(path: string, identity = ""): ReaderConnection {
@@ -589,6 +591,38 @@ export class V2StoreReader {
             };
         });
     }
+    /**
+     * The bytes of an attachment OpenCode stored in its media `blob` table, base64-encoded
+     * the way the host's own history loader encodes them. With `experimental.media_blob`
+     * (OpenCode 2.3 and later) a message row keeps only `uri: "media:<hash>"` for an
+     * attachment, and the host reads the bytes back by hash before it renders the row.
+     *
+     * Returns null when the table has no row for the hash, and undefined when this
+     * database has no blob table at all (OpenCode 2.0 and 2.1, which never write such a
+     * reference). Whether the table exists is checked once per connection; the row itself
+     * is read from this store on every call, so the answer is always what the host would
+     * read now. Read errors propagate: a store that cannot be read fails the pass like any
+     * other read of it.
+     */
+    mediaBlob(hash: string): string | null | undefined {
+        this.connection.blobTable ??= Boolean(
+            this.prepare(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'blob'",
+            ).get(),
+        );
+        if (!this.connection.blobTable) return undefined;
+        const row = this.prepare("SELECT data FROM blob WHERE hash = ?").get(hash) as
+            | { data: unknown }
+            | null
+            | undefined;
+        if (!row) return null;
+        if (!(row.data instanceof Uint8Array))
+            throw new Error(`media blob ${hash} is not stored as bytes`);
+        return Buffer.from(row.data.buffer, row.data.byteOffset, row.data.byteLength).toString(
+            "base64",
+        );
+    }
+
     close(): void {
         if (this.closed) return;
         this.closed = true;

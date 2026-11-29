@@ -1,5 +1,6 @@
 import { Database as BunDatabase } from "bun:sqlite";
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
+import { join } from "node:path";
 import {
     LKG_SLOT_CHUNKS_DDL,
     LKG_SLOTS_DDL,
@@ -9,6 +10,7 @@ import {
     setRustMarkerAdmissionFence,
 } from "../../features/magic-context/storage-replay-document";
 import type { Database } from "../../shared/sqlite";
+import { createTestTempDir } from "../../shared/test-temp-dir";
 import {
     clearPersistedLkgSlot,
     drainStaleLkgSlots,
@@ -18,8 +20,8 @@ import {
 } from "./lkg-persist";
 import type { LkgSlot } from "./lkg-slot";
 
-function fixture(): { db: Database; raw: BunDatabase } {
-    const raw = new BunDatabase(":memory:");
+function fixture(path = ":memory:"): { db: Database; raw: BunDatabase } {
+    const raw = new BunDatabase(path);
     raw.exec(`${LKG_SLOTS_DDL} ${LKG_SLOT_CHUNKS_DDL}
         CREATE TABLE session_meta (session_id TEXT PRIMARY KEY, trailing_blank_decisions TEXT DEFAULT '');
         CREATE TABLE session_projects (session_id TEXT, updated_at INTEGER);`);
@@ -41,24 +43,106 @@ describe("LKG durable write discipline", () => {
         const { db, raw } = fixture();
         try {
             expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            const failure = new Error("metadata preparation failed");
             let serializations = 0;
             const digests = [...slot.inputContentDigests];
             Object.defineProperty(digests, "toJSON", {
                 value: () => {
-                    if (++serializations === 2) throw new Error("metadata preparation failed");
-                    return [...digests];
+                    serializations++;
+                    throw failure;
                 },
             });
             let published = false;
-            expect(
-                saveLkgSlotToDb(db, "ses", { ...slot, inputContentDigests: digests }, () => {
+            const replacement = {
+                ...slot,
+                jsonPrefix: '[{"text":"two"}]',
+                inputContentDigests: digests,
+            };
+            expect(() =>
+                saveLkgSlotToDb(db, "ses", replacement, () => {
                     published = true;
                 }),
-            ).toBe(false);
-            expect(serializations).toBe(2);
+            ).toThrow(failure);
+            expect(serializations).toBe(1);
             expect(published).toBe(false);
             expect(raw.inTransaction).toBe(false);
-            expect(loadPersistedLkgSlot(db, "ses")?.jsonPrefix).toBe(slot.jsonPrefix);
+            expect(loadPersistedLkgSlot(db, "ses")).toEqual(slot);
+        } finally {
+            raw.close();
+        }
+    });
+
+    it("propagates a marker admission read error on an unchanged save", () => {
+        const { db, raw } = fixture();
+        const sessionId = "ses-fence-read-error";
+        try {
+            expect(saveLkgSlotToDb(db, sessionId, slot)).toBe(true);
+            raw.query("INSERT INTO session_meta VALUES (?, ?)").run(sessionId, "{}");
+            setRustMarkerAdmissionFence(db, sessionId, true);
+            raw.query(
+                "UPDATE session_meta SET trailing_blank_decisions = ? WHERE session_id = ?",
+            ).run("{", sessionId);
+            expect(() => saveLkgSlotToDb(db, sessionId, slot)).toThrow("malformed JSON");
+            expect(raw.inTransaction).toBe(false);
+        } finally {
+            raw.query(
+                "UPDATE session_meta SET trailing_blank_decisions = ? WHERE session_id = ?",
+            ).run("{}", sessionId);
+            setRustMarkerAdmissionFence(db, sessionId, false);
+            raw.close();
+        }
+    });
+
+    const fingerprintCases: [string, Partial<LkgSlot>][] = [
+        ["input ids in the Pi envelope", { inputIdSeq: ["other", "m2"] }],
+        ["Pi output ownership", { piOutputEntryIds: ["m1"] }],
+        ["input digests", { inputContentDigests: ["other", "digest-2"] }],
+        ["input signatures", { inputContentSignatures: ["other", "signature-2"] }],
+        ["model", { modelKey: "other" }],
+        ["provider", { providerKey: "other" }],
+    ];
+    it.each(fingerprintCases)("rewrites the slot after a change to %s", (_, change) => {
+        const { db, raw } = fixture();
+        const original: LkgSlot = {
+            ...slot,
+            inputIdSeq: ["m1", "m2"],
+            inputContentDigests: ["digest", "digest-2"],
+            inputContentSignatures: ["signature", "signature-2"],
+            lastInputMessageId: "m2",
+            piOutputEntryIds: ["m2"],
+        };
+        const changed = { ...original, ...change };
+        try {
+            expect(saveLkgSlotToDb(db, "ses", original)).toBe(true);
+            expect(loadPersistedLkgSlot(db, "ses")).toEqual(original);
+            expect(saveLkgSlotToDb(db, "ses", changed)).toBe(true);
+            expect(loadPersistedLkgSlot(db, "ses")).toEqual(changed);
+        } finally {
+            raw.close();
+        }
+    });
+
+    it("serializes the incoming and stored digests once each on an unchanged save", () => {
+        const { db, raw } = fixture();
+        try {
+            expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            const changes = raw.query("SELECT total_changes() AS count");
+            const before = changes.get();
+            const stringify = spyOn(JSON, "stringify");
+            try {
+                expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+                const digests = stringify.mock.calls.flatMap(([value]) => {
+                    if (!Array.isArray(value)) return [];
+                    const values = value[0] === "digest" ? [value] : value;
+                    return values.filter((entry) => Array.isArray(entry) && entry[0] === "digest");
+                });
+                const incoming = digests.filter((value) => value === slot.inputContentDigests);
+                expect(incoming).toHaveLength(1);
+                expect(digests.length - incoming.length).toBe(1);
+            } finally {
+                stringify.mockRestore();
+            }
+            expect(changes.get()).toEqual(before);
         } finally {
             raw.close();
         }
@@ -118,6 +202,30 @@ describe("LKG durable write discipline", () => {
             expect(loadPersistedLkgSlot(db, "ses")?.jsonPrefix).toBe(changed.jsonPrefix);
         } finally {
             raw.close();
+        }
+    });
+
+    it("rewrites the stored row if another connection changes it between identical saves", () => {
+        const { dir, cleanup } = createTestTempDir("mc-lkg-external-write-");
+        const path = join(dir, "context.db");
+        const { db, raw } = fixture(path);
+        const writer = new BunDatabase(path);
+        try {
+            expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            expect(
+                writer
+                    .query("UPDATE lkg_slots SET input_content_digests = ? WHERE session_id = ?")
+                    .run('["external-digest"]', "ses").changes,
+            ).toBe(1);
+            expect(loadPersistedLkgSlot(db, "ses")?.inputContentDigests).toEqual([
+                "external-digest",
+            ]);
+            expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            expect(loadPersistedLkgSlot(db, "ses")?.inputContentDigests).toEqual(["digest"]);
+        } finally {
+            writer.close();
+            raw.close();
+            cleanup();
         }
     });
 

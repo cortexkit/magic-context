@@ -225,6 +225,129 @@ describe("overflow-detection / detectOverflow", () => {
         });
     });
 
+    test.each([
+        [
+            "At about 356,000 tokens, this request is too large to start a new session (limit 350,000). Please shorten the context or split it across several requests.",
+            356_000,
+        ],
+        [
+            "This request adds about 383,000 new tokens to the session at once (limit 350,000 per request). Please shorten the new context or split it across several requests.",
+            undefined,
+        ],
+    ])("detects the cold-request wording and reads its input-only limit: %s", (message, input) => {
+        expect(detectOverflow({ status: 400, message })).toMatchObject({
+            isOverflow: true,
+            reportedLimit: 350_000,
+            reportedLimitProvenance: "prompt_only",
+            reportedInputTokens: input,
+        });
+        expect(parseReportedLimit(message)).toEqual({ value: 350_000, provenance: "prompt_only" });
+        expect(parseReportedInputTokens(message)).toBe(input);
+    });
+
+    test("does not accept malformed or unrelated cold-request limits", () => {
+        expect(
+            parseReportedLimit("too large to start a new session (limit 350,00)"),
+        ).toBeUndefined();
+        expect(parseReportedLimit("attachment too large (limit 350,000)")).toBeUndefined();
+    });
+
+    // JSON escapes keep these cases independent of the plain-text code match.
+    const codeBody = String.raw`{"error":{"message":"Refused","code":"cold\u005frequest_too_large"}}`;
+    test.each([
+        ["top-level code", { code: "cold_request_too_large", message: "Refused" }],
+        ["nested error code", { error: { code: "cold_request_too_large", message: "Refused" } }],
+        ["OpenCode 2 HTTP body", codeBody],
+        ["OpenCode 2 terminal response body", { message: "Refused", response: { body: codeBody } }],
+        [
+            "OpenCode 1 event response body",
+            { name: "ContextOverflowError", data: { message: "Refused", responseBody: codeBody } },
+        ],
+        ["plain-text code", "cold_request_too_large: Refused"],
+    ])("recognises the %s without another overflow signal", (_name, error) => {
+        expect(detectOverflow(error).isOverflow).toBe(true);
+    });
+
+    test.each([
+        ["cause", { message: "Refused", cause: { code: "cold_request_too_large" } }],
+        ["direct body", { message: "Refused", body: codeBody }],
+        ["direct responseBody", { message: "Refused", responseBody: codeBody }],
+        ["direct data code", { message: "Refused", data: { code: "cold_request_too_large" } }],
+        [
+            "nested response wrapper",
+            { message: "Refused", response: { body: JSON.stringify({ body: codeBody }) } },
+        ],
+        [
+            "request content",
+            { message: "Refused", requestBodyValues: { code: "cold_request_too_large" } },
+        ],
+    ])("does not look for structured refusal codes under %s", (_name, error) => {
+        expect(detectOverflow(error).isOverflow).toBe(false);
+    });
+
+    const groqTpm =
+        "Request too large for model `llama-3.3-70b-versatile` on tokens per minute (TPM): Limit 12000, Requested 23000, please reduce your message size and try again.";
+    const groqBody = JSON.stringify({
+        error: { message: groqTpm, type: "tokens", code: "rate_limit_exceeded" },
+    });
+
+    test.each([
+        ["upload", { status: 413, message: "File exceeds the 10 MB upload limit" }],
+        ["image", { status: 413, message: "Image exceeds 5 MB maximum" }],
+        ["empty message with status", { status: 413, message: "" }],
+        ["empty HTTP body", ""],
+        [
+            "Anthropic request bytes",
+            '{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}',
+        ],
+        [
+            "OpenCode 1 Groq rate limit",
+            {
+                name: "APIError",
+                data: {
+                    message: groqTpm,
+                    statusCode: 413,
+                    isRetryable: false,
+                    responseBody: groqBody,
+                },
+            },
+        ],
+        ["Groq HTTP body", groqBody],
+        ["error cause", new Error("upload failed", { cause: { status: 413 } })],
+        [
+            "tool argument",
+            {
+                message: "fetch failed",
+                requestBodyValues: {
+                    messages: [
+                        {
+                            role: "assistant",
+                            content: [{ type: "tool_use", input: { url: "x", status: 413 } }],
+                        },
+                    ],
+                },
+            },
+        ],
+        ["inner status", { status: 500, message: "upstream error", cause: { status: 413 } }],
+        ["bodyless Pi status text", "413 status code (no body)"],
+    ])("does not classify %s as context overflow", (_name, error) => {
+        expect(detectOverflow(error).isOverflow).toBe(false);
+    });
+
+    test("keeps message-only 413 recognition narrow", () => {
+        expect(detectOverflow("HTTP 413: prompt rejected").isOverflow).toBe(true);
+        expect(detectOverflow("<title>413 Request Entity Too Large</title>").isOverflow).toBe(true);
+        expect(
+            detectOverflow({
+                name: "APIError",
+                data: { statusCode: 413, message: "Payload Too Large" },
+            }).isOverflow,
+        ).toBe(true);
+        expect(detectOverflow("HTTP 413: forbidden").isOverflow).toBe(false);
+        expect(detectOverflow("Attachment too large to display").isOverflow).toBe(false);
+        expect(detectOverflow("not_cold_request_too_large: refused").isOverflow).toBe(false);
+    });
+
     test("detects LiteLLM overflow class and input-length wording independently", () => {
         expect(
             detectOverflow("litellm.ContextWindowExceededError: request rejected"),

@@ -8,11 +8,15 @@ import type { PluginContext } from "../../plugin/types";
 import { clearModelsDevCache, refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
 import { recordPromptSessionError } from "../../shared/prompt-async-transport";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
+import { COMPARTMENT_AGENT_SYSTEM_PROMPT } from "./compartment-prompt";
 import {
     resolveHiddenCompletionExecutor,
     runValidatedHistorianPass,
 } from "./compartment-runner-historian";
 import type { HiddenCompletionExecutor } from "./compartment-runner-types";
+import { calibrationForModelKey, providerMass } from "./decision-calibration";
+import { PRODUCER_WINDOW_REFUSAL_MARGIN } from "./producer-window-guard";
+import { estimateTokens } from "./read-session-formatting";
 
 const tempDirs: string[] = [];
 const originalXdgDataHome = process.env.XDG_DATA_HOME;
@@ -398,7 +402,7 @@ test("a failed historian repair passes its repair prompt to fallback models", as
     expect(result.compartments?.[0]?.content).toContain("Fallback repaired this.");
 });
 
-test("32k historian reaches the provider without a configured output cap and surfaces its assistant error", async () => {
+test("32k historian admits only the request that fits its advertised output reserve", async () => {
     const directory = createTestTempDirFromPath(join(tmpdir(), "mc-historian-assistant-error-"));
     tempDirs.push(directory);
     process.env.XDG_DATA_HOME = directory;
@@ -418,15 +422,27 @@ test("32k historian reaches the provider without a configured output cap and sur
         },
         parts: [],
     };
+    const create = mock(async () => ({ data: { id: "child-provider-error" } }));
     const client = {
         session: {
-            create: async () => ({ data: { id: "child-provider-error" } }),
+            create,
             prompt: async () => ({ data: assistant }),
             messages: async () => ({ data: [assistant] }),
             delete: async () => ({}),
         },
     } as unknown as PluginContext["client"];
 
+    const prompt = "Messages 1-1:\n1: U: preserve this";
+    const context = 32_000;
+    const input = providerMass(
+        { system: estimateTokens(COMPARTMENT_AGENT_SYSTEM_PROMPT), prose: estimateTokens(prompt) },
+        calibrationForModelKey("google/fixture-model"),
+        true,
+    );
+    // Put the same prompt on both sides of the admission limit by changing only the catalog reserve.
+    const edgeReserve = context - Math.ceil(input / (1 - PRODUCER_WINDOW_REFUSAL_MARGIN));
+    const headroom = 16;
+    expect(edgeReserve).toBeGreaterThan(headroom);
     await refreshModelLimitsFromApi({
         config: {
             providers: async () => ({
@@ -435,11 +451,12 @@ test("32k historian reaches the provider without a configured output cap and sur
                         {
                             id: "google",
                             models: {
-                                // Unknown calibration doubles the estimate: the system prompt and
-                                // the tiny chunk cost about 30,220 tokens. This reserve leaves a
-                                // 30,266-token input limit, barely enough. Keep the fixture near the
-                                // 32k boundary to catch the old implicit 32,768-token output cap.
-                                "fixture-model": { limit: { context: 32_000, output: 800 } },
+                                "fixture-model": {
+                                    limit: { context, output: edgeReserve - headroom },
+                                },
+                                "fixture-tight-model": {
+                                    limit: { context, output: edgeReserve + headroom },
+                                },
                             },
                         },
                     ],
@@ -447,23 +464,31 @@ test("32k historian reaches the provider without a configured output cap and sur
             }),
         },
     });
-    const result = await runValidatedHistorianPass({
-        model: "google/fixture-model",
-        client,
-        db,
-        parentSessionId: "parent-provider-error",
-        sessionDirectory: directory,
-        prompt: "Messages 1-1:\n1: U: preserve this",
-        chunk: {
-            startIndex: 1,
-            endIndex: 1,
-            lines: [{ ordinal: 1, messageId: "message-1" }],
-        },
-        priorCompartments: [],
-        sequenceOffset: 0,
-        dumpLabelBase: "provider-error",
-    });
+    const run = (model: string) =>
+        runValidatedHistorianPass({
+            model,
+            client,
+            db,
+            parentSessionId: "parent-provider-error",
+            sessionDirectory: directory,
+            prompt,
+            chunk: {
+                startIndex: 1,
+                endIndex: 1,
+                lines: [{ ordinal: 1, messageId: "message-1" }],
+            },
+            priorCompartments: [],
+            sequenceOffset: 0,
+            dumpLabelBase: "provider-error",
+        });
 
+    const refused = await run("google/fixture-tight-model");
+    expect(refused.ok).toBe(false);
+    expect(refused.error).toContain("producer_prompt_exceeds_window");
+    expect(create).not.toHaveBeenCalled();
+
+    const result = await run("google/fixture-model");
+    expect(create).toHaveBeenCalledTimes(1);
     expect(result.ok).toBe(false);
     expect(result.error).toContain("ProviderAuthError");
     expect(result.error).toContain("Antigravity authorization refused the hidden child session");

@@ -1,0 +1,45 @@
+{
+  "facts": [
+    "[at_compartment=1] Fact of summary 1.",
+    "[at_compartment=2] Fact of summary 2.",
+    "[at_compartment=3] Fact of summary 3.",
+    "[at_compartment=0] Fact anchored to zero.",
+    "[at_compartment=9] Fact anchored past the last summary.",
+    "[at_compartment=unknown] Fact with an unknown anchor.",
+    "Bare fact without an anchor."
+  ],
+  "cases": [
+    {
+      "name": "ordinary one summary with lookahead",
+      "compartments": [[1, 2]],
+      "chunkEnd": 6,
+      "forceKeep": false,
+      "storedEnds": [2],
+      "storedFacts": [
+        "Fact of summary 1.",
+        "Fact of summary 2.",
+        "Fact of summary 3.",
+        "Fact anchored to zero.",
+        "Fact anchored past the last summary.",
+        "Fact with an unknown anchor.",
+        "Bare fact without an anchor."
+      ]
+    },
+    {
+      "name": "three summaries with the last discarded",
+      "compartments": [[1, 2], [3, 4], [5, 6]],
+      "chunkEnd": 6,
+      "forceKeep": false,
+      "storedEnds": [2, 4],
+      "storedFacts": ["Fact of summary 1.", "Fact of summary 2."]
+    },
+    {
+      "name": "three summaries with a forced final keep",
+      "compartments": [[1, 2], [3, 4], [5, 6]],
+      "chunkEnd": 6,
+      "forceKeep": true,
+      "storedEnds": [2, 4, 6],
+      "storedFacts": ["Fact of summary 1.", "Fact of summary 2."]
+    }
+  ]
+}

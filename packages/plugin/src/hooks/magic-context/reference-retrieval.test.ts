@@ -12,6 +12,20 @@ import {
 } from "./reference-retrieval";
 import { REFERENCE_SEEDS } from "./reference-seeds.generated";
 
+it("teaches the fact anchor format in every historian reference seed", () => {
+    let factCount = 0;
+    for (const { block } of REFERENCE_SEEDS) {
+        const events = block.match(/<events>([\s\S]*?)<\/events>/)?.[1] ?? "";
+        const anchor = events.match(/\bat_compartment="(\d+)"/)?.[1] ?? "1";
+        const facts = block.match(/<facts>([\s\S]*?)<\/facts>/)?.[1] ?? "";
+        for (const [bullet] of facts.matchAll(/^\s*\*\s*.+$/gm)) {
+            factCount++;
+            expect(bullet.trimStart()).toStartWith(`* [at_compartment=${anchor}] `);
+        }
+    }
+    expect(factCount).toBeGreaterThan(0);
+});
+
 function makeCompartment(over: Partial<Compartment> & { sequence: number }): Compartment {
     return {
         id: over.sequence,

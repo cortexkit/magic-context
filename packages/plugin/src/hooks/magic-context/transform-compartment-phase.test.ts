@@ -807,6 +807,7 @@ describe("runCompartmentPhase - recovery keeps summarizing until the request fit
         behaviors: RunBehavior[],
         tokens: number[],
         boundaryOverrides: Partial<ProtectedTailBoundarySnapshot> = {},
+        quotaWitness?: "phase" | "chain" | "history-remains",
     ) {
         createOpenCodeDb(
             sessionId,
@@ -873,21 +874,32 @@ describe("runCompartmentPhase - recovery keeps summarizing until the request fit
         }));
         // The run the pass first joins publishes the first chunk.
         let finishFirst!: () => void;
-        const first = registerActiveCompartmentRun(
-            sessionId,
-            new Promise<void>((resolve) => {
-                finishFirst = resolve;
-            }),
-        );
-        publish(first);
+        if (quotaWitness !== "phase") {
+            const first = registerActiveCompartmentRun(
+                sessionId,
+                new Promise<void>((resolve) => {
+                    finishFirst = resolve;
+                }),
+            );
+            publish(first);
+        }
+        if (quotaWitness) {
+            getOrCreateSessionMeta(db, sessionId);
+            db.prepare(
+                "UPDATE session_meta SET protected_tail_drain_window_started_at = ?, protected_tail_drain_tokens = ? WHERE session_id = ?",
+            ).run(Date.now(), 500_000, sessionId);
+        }
         const args = (historianTimeoutMs: number) => ({
             canRunCompartments: true,
             fullFeatureMode: true,
-            sessionMeta: { compartmentInProgress: true },
+            sessionMeta: { compartmentInProgress: quotaWitness !== "phase" },
             contextUsage: { percentage: 97 },
             boundaryContextLimit: 10_000,
             boundaryExecuteThresholdPercentage: 65,
-            boundaryUsage: { percentage: 97, inputTokens: 9_700 },
+            boundaryUsage: quotaWitness
+                ? { percentage: 61.5, inputTokens: 6_150 }
+                : { percentage: 97, inputTokens: 9_700 },
+            drainBudgetUsagePercentage: quotaWitness ? 95 : undefined,
             boundaryUsageSource: "live" as const,
             db,
             sessionId,
@@ -907,11 +919,13 @@ describe("runCompartmentPhase - recovery keeps summarizing until the request fit
             deferredHistoryRefreshSessions: new Set([sessionId]),
             projectRecoveryRequest,
             resolveRecoveryBoundary,
+            preResolvedBoundarySnapshot:
+                quotaWitness === "phase" ? resolveRecoveryBoundary() : undefined,
         });
         return {
             run(historianTimeoutMs = 600_000) {
                 const pass = runCompartmentPhase(args(historianTimeoutMs));
-                finishFirst();
+                finishFirst?.();
                 return pass;
             },
             started,
@@ -922,6 +936,51 @@ describe("runCompartmentPhase - recovery keeps summarizing until the request fit
             },
         };
     }
+
+    it("the phase gate admits an initial recovery run despite the spent stored-reading budget", async () => {
+        const harness = recoveryHarness("recovery-phase-quota", ["nothing"], [9_000], {}, "phase");
+        try {
+            const result = await harness.run();
+            expect(harness.started).toEqual([1]);
+            expect(result.awaitedCompartmentRun).toBe(true);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it("the chain check admits another recovery run despite the spent stored-reading budget", async () => {
+        const harness = recoveryHarness(
+            "recovery-chain-quota",
+            ["publish"],
+            [30_000, 9_000],
+            {},
+            "chain",
+        );
+        try {
+            const result = await harness.run();
+            expect(harness.started).toEqual([3]);
+            expect(result.chainedRecoveryRuns).toBe(1);
+        } finally {
+            harness.cleanup();
+        }
+    });
+
+    it("the post-join check counts older history as still eligible despite the spent stored-reading budget", async () => {
+        const harness = recoveryHarness(
+            "recovery-remaining-quota",
+            [],
+            [9_000],
+            {},
+            "history-remains",
+        );
+        try {
+            const result = await harness.run();
+            expect(harness.started).toEqual([]);
+            expect(result.recoveryHistoryRemains).toBe(true);
+        } finally {
+            harness.cleanup();
+        }
+    });
 
     it("starts the historian on the next chunk until the request fits, then folds once", async () => {
         const sessionId = "ses-recovery-chain-fits";

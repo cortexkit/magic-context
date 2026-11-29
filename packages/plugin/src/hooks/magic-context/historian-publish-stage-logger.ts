@@ -1,5 +1,22 @@
 import { sessionLog } from "../../shared/logger";
 
+export function logWeakTailFactPromotion(
+    sessionId: string,
+    promotion: {
+        reason:
+            | "discarded_last"
+            | "unserved_final_compartment"
+            | "weak_lookahead_final_compartment";
+        emitted: number;
+        stored: number;
+    },
+): void {
+    sessionLog(
+        sessionId,
+        `historian weak-tail fact promotion: reason=${promotion.reason} facts_stored=${promotion.stored} facts_not_stored=${promotion.emitted - promotion.stored}`,
+    );
+}
+
 export function startHistorianPublishStage(
     sessionId: string,
     stage: string,

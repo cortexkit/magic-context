@@ -117,9 +117,12 @@ const HISTORIAN_CATEGORIES: ReadonlySet<string> = new Set(V2_MEMORY_CATEGORIES);
 // `[at_compartment=N messages=A-B] text`, `[at_compartment=unknown] text`. Only
 // ASCII space and tab separate its parts, and the text after it may hold any
 // character, so JavaScript and Rust classify the same input the same way.
-// Mirrors `side_channel_anchor_regex` in crates/mc-module/src/historian_validate.rs.
+// Older replies may also use parentheses, quoted fields, or `origin_compartment`.
 const FACT_ANCHOR_PREFIX_REGEX =
     /^[ \t]*[[(][ \t]*(?:at_compartment|origin_compartment)[ \t]*=[ \t]*"?([0-9]+|unknown)"?(?:[ \t]+messages[ \t]*=[ \t]*"?([0-9]+(?:[ \t]*-[ \t]*[0-9]+)?(?:[ \t]*,[ \t]*[0-9]+(?:[ \t]*-[ \t]*[0-9]+)?)*)"?)?[ \t]*[\])][ \t]*([\s\S]+)$/;
+const FACT_ANCHOR_GROUP_REGEX = /^\[[ \t]*at_compartment[ \t]*=[^\]\r\n]*\]/i;
+const FACT_ANCHOR_VALUE_REGEX =
+    /^\[[ \t]*at_compartment[ \t]*=[ \t]*([0-9]+)(?:[ \t]+messages[ \t]*=[ \t]*([0-9]+(?:[ \t]*-[ \t]*[0-9]+)?(?:[ \t]*,[ \t]*[0-9]+(?:[ \t]*-[ \t]*[0-9]+)?)*)[ \t]*)?[ \t]*\]$/i;
 // Whitespace trimmed from fact text: Unicode White_Space without U+0085 (that is,
 // JavaScript's `trim` set without U+FEFF). U+0085 and U+FEFF stay ordinary text, as
 // in `is_fact_trim_char` in the Rust parser.
@@ -185,20 +188,32 @@ function factItems(block: string): string[] {
 }
 
 /**
- * Split a fact bullet's optional source-anchor prefix from its text. A bullet
- * without a prefix, or with `at_compartment=unknown`, has no anchor. The Rust
- * parser (`historian_validate::split_fact_anchor_prefix`) gives the same result.
+ * Strip leading anchor groups (plain, backticked, or bold). The first group
+ * alone decides the anchor, even if it is invalid. Keep parsed source ranges
+ * for turn-two evidence checks.
  */
 export function splitFactAnchorPrefix(text: string): {
     content: string;
     anchor?: ParsedFactAnchor;
 } {
-    const match = text.match(FACT_ANCHOR_PREFIX_REGEX);
-    if (!match) return { content: trimFactText(text) };
-    const content = trimFactText(match[3]);
-    // An index or range past 2^53 rejects the whole anchor, as in Rust.
+    let content = trimFactText(text);
+    let firstGroup: string | undefined;
+    while (content) {
+        const wrapper = content.startsWith("`") ? "`" : content.startsWith("**") ? "**" : "";
+        const group = content.slice(wrapper.length).match(FACT_ANCHOR_GROUP_REGEX)?.[0];
+        if (group === undefined || !content.startsWith(wrapper, wrapper.length + group.length))
+            break;
+        firstGroup ??= group;
+        content = trimFactText(content.slice(2 * wrapper.length + group.length));
+    }
+    const match = firstGroup
+        ? (firstGroup.match(FACT_ANCHOR_VALUE_REGEX) ??
+          `${firstGroup} _`.match(FACT_ANCHOR_PREFIX_REGEX))
+        : content.match(FACT_ANCHOR_PREFIX_REGEX);
+    if (!match) return { content };
+    if (!firstGroup) content = trimFactText(match[3]);
     const compartmentIndex = parseOrdinal(match[1]);
-    if (compartmentIndex === undefined) return { content };
+    if (compartmentIndex === undefined || compartmentIndex === 0) return { content };
     if (match[2] === undefined) return { content, anchor: { compartmentIndex } };
     const parts = match[2].split(",");
     if (parts.length > 3) return { content };

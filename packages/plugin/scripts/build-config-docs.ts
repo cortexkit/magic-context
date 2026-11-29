@@ -212,12 +212,25 @@ Project config may only set \`"rerank": {"provider": "off"}\`. Project routing, 
     },
 ];
 
+function describeForReference(row: LeafRow): string {
+    if (row.path !== "execute_threshold_percentage") return row.description;
+    const formatDetails = row.description.indexOf(" Number or per-model object");
+    if (formatDetails === -1) {
+        throw new Error(
+            "Expected execute_threshold_percentage format details after its behavior description",
+        );
+    }
+    const note =
+        "A primary session rewrites the prompt by itself on an execute pass only when no summary can come and the queued drops are worth at least 2% of the usable window, or on the third execute pass in a row that held them.";
+    return `${row.description.slice(0, formatDetails)} ${note}${row.description.slice(formatDetails)}`;
+}
+
 function renderTable(rows: LeafRow[]): string {
     const header = "| Key | Type | Default | Description |\n|---|---|---|---|";
     const body = rows
         .map(
             (r) =>
-                 `| \`${r.path}\`${r.live ? " **Live**" : ""} | ${escapeCell(r.type)} | ${escapeCell(r.def)} | ${escapeCell(r.description)} |`,
+                 `| \`${r.path}\`${r.live ? " **Live**" : ""} | ${escapeCell(r.type)} | ${escapeCell(r.def)} | ${escapeCell(describeForReference(r))} |`,
         )
         .join("\n");
     return `${header}\n${body}`;

@@ -186,8 +186,8 @@ export function parsePersistedLkgSlot(row: unknown): LkgSlot | undefined {
 }
 
 /**
- * Fingerprint of the slot each session last saved through this handle, so an
- * unchanged slot skips the database entirely.
+ * Fingerprint of the last slot this connection saved for each session.
+ * The save can skip a write only if the stored slot has the same fingerprint.
  */
 const persistedFingerprints = new WeakMap<Database, Map<string, string>>();
 const PERSISTED_FINGERPRINT_MAX_SESSIONS = 1000;
@@ -244,10 +244,8 @@ export function lkgCertificateDigest(identity: LkgCertifiedIdentity): string {
         .digest("hex");
 }
 
-/** Serialize a slot's certified identity the same way `persistLkgSlot` stores it. */
-function certifiedIdentity(slot: LkgSlot, prefixHash: string): LkgCertifiedIdentity {
+function serializeSlotMetadata(slot: LkgSlot) {
     return {
-        prefixHash,
         inputIdSeq: JSON.stringify(
             slot.piOutputEntryIds
                 ? { version: 1, inputIds: slot.inputIdSeq, piOutputEntryIds: slot.piOutputEntryIds }
@@ -258,6 +256,18 @@ function certifiedIdentity(slot: LkgSlot, prefixHash: string): LkgCertifiedIdent
             ? JSON.stringify(slot.inputContentSignatures)
             : null,
         inputMoveDigests: slot.inputMoveDigests ? JSON.stringify(slot.inputMoveDigests) : null,
+    };
+}
+
+/** Bind the same metadata strings that `persistLkgSlot` stores. */
+function certifiedIdentity(
+    slot: LkgSlot,
+    prefixHash: string,
+    metadata = serializeSlotMetadata(slot),
+): LkgCertifiedIdentity {
+    return {
+        prefixHash,
+        ...metadata,
         lastInputMessageId: slot.lastInputMessageId,
         modelKey: slot.modelKey,
         providerKey: slot.providerKey,
@@ -488,26 +498,26 @@ export function certifyDispatchedLkgSlot(
     }
 }
 
-function slotFingerprint(slot: LkgSlot): string {
+function slotFingerprint(slot: LkgSlot, metadata = serializeSlotMetadata(slot)): string {
     // capturedAt is the time of this capture, not part of the served request.
-    // Keep all replay fences and metadata in the fingerprint so a changed slot
-    // always replaces the durable one. Hash without reading the existing row.
+    // JSON strings contain no `LF` characters. This lets `LF` divide the fields.
     return createHash("sha256")
         .update(
-            JSON.stringify([
-                slot.jsonPrefix,
-                slot.inputIdSeq,
-                slot.inputContentDigests,
-                slot.inputContentSignatures,
-                slot.piOutputEntryIds,
-                slot.lastInputMessageId,
-                slot.modelKey,
-                slot.providerKey,
-                slot.rowVersion,
-                slot.captureSequence,
-                slot.servedCaptureId,
-                slot.inputMoveDigests,
-            ]),
+            [
+                JSON.stringify([
+                    slot.jsonPrefix,
+                    slot.lastInputMessageId,
+                    slot.modelKey,
+                    slot.providerKey,
+                    slot.rowVersion,
+                    slot.captureSequence,
+                    slot.servedCaptureId,
+                ]),
+                metadata.inputIdSeq,
+                metadata.inputContentDigests,
+                metadata.inputContentSignatures ?? "null",
+                metadata.inputMoveDigests ?? "null",
+            ].join("\n"),
         )
         .digest("hex");
 }
@@ -557,7 +567,10 @@ function persistLkgSlot(
                 values === undefined ||
                 (Object.getPrototypeOf(values) === Array.prototype && !("toJSON" in values)),
         );
-    const fingerprint = plainPublication ? undefined : slotFingerprint(slot);
+    // Serialize the slot once before BEGIN. Serialization errors belong to the
+    // caller, not to the transaction's error handler.
+    const metadata = serializeSlotMetadata(slot);
+    const fingerprint = plainPublication ? undefined : slotFingerprint(slot, metadata);
     if (
         !force &&
         !publishMetadata &&
@@ -570,9 +583,7 @@ function persistLkgSlot(
     }
     const layout = layoutLkgPrefix(slot.jsonPrefix);
     try {
-        // Ownership arrays grow with the session. Serialize them before BEGIN so
-        // preparing a large saved request does not exclude another host's writer.
-        const identity = certifiedIdentity(slot, layout.hash);
+        const identity = certifiedIdentity(slot, layout.hash, metadata);
         const { inputIdSeq, inputContentDigests, inputContentSignatures } = identity;
         const certificateDigest =
             slot.servedCaptureId !== undefined ? lkgCertificateDigest(identity) : undefined;

@@ -1,7 +1,7 @@
 import { withContentLanguageDirective } from "../../agents/language-directive";
 import { renderUserFacingFailure } from "../../shared/user-facing-codes";
 import { removeUnsupportedCommitHashes } from "./compartment-commit-hashes";
-import { parseCompartmentOutput } from "./compartment-parser";
+import { type ParsedFact, parseCompartmentOutput } from "./compartment-parser";
 import { mapParsedCompartmentsToChunk } from "./compartment-runner-mapping";
 import type {
     StoredCompartmentRange,
@@ -124,6 +124,28 @@ export function shouldDiscardLastHistorianCompartment(
         lookaheadMargin <= HISTORIAN_BOUNDARY_HEALING_SLACK &&
         !boundarySplitsCompletedToolArc(previous.endMessage + 1, chunk.completedToolArcs)
     );
+}
+
+/** A weak tail may only publish facts that name a retained, non-provisional compartment. */
+export function retainAnchoredHistorianFacts<T extends ParsedFact>(
+    facts: T[],
+    trustedCount: number,
+): T[] {
+    return facts.filter(
+        ({ anchor }) =>
+            anchor !== undefined &&
+            anchor.compartmentIndex >= 1 &&
+            anchor.compartmentIndex <= trustedCount,
+    );
+}
+
+/** Keep the positions of selected facts in the original reply for candidate storage. */
+export function selectHistorianFactsForPublication(
+    facts: readonly ParsedFact[],
+    trustedCount: number | null,
+): Array<ParsedFact & { factIndex: number }> {
+    const indexed = facts.map((fact, factIndex) => ({ ...fact, factIndex }));
+    return trustedCount === null ? indexed : retainAnchoredHistorianFacts(indexed, trustedCount);
 }
 
 export function validateHistorianOutput(

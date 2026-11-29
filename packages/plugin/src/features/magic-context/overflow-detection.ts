@@ -25,10 +25,15 @@ import type { ContextLimitProvenance } from "../../shared/context-limit-provenan
 // as a shorter integer. A dot can group digits only before an explicit token unit.
 const TOKEN_COUNT = String.raw`(?<![\d+_-])(?:\d+(?:[,_ .\u202f]+\d+)*(?=\s*tokens?\b)|\d+(?:[,_ \u202f]+\d+)*)(?!\w|[,_\s.]+\d)`;
 const ESTIMATED_REQUEST = String.raw`\bthis request has an estimated\b`;
+const COLD_REQUEST_CODE = "cold_request_too_large";
+const COLD_START = String.raw`\btoo large to start a new session\b`;
+const COLD_BATCH = String.raw`\badds about ${TOKEN_COUNT} new tokens to the session at once\b`;
 
 function overflowPattern(strings: TemplateStringsArray, ...fragments: string[]): RegExp {
     return new RegExp(String.raw(strings, ...fragments), "i");
 }
+
+const COLD_REQUEST_LIMIT = overflowPattern`(?:${COLD_START}|${COLD_BATCH})\s*\(limit\s+(${TOKEN_COUNT})(?:\s+per request)?\s*\)`;
 
 /**
  * Regexes that match provider-reported context-overflow errors. Keep in sync
@@ -61,6 +66,9 @@ export const OVERFLOW_PATTERNS: ReadonlyArray<RegExp> = [
     /context size has been exceeded/i, // Lemonade / llama-cpp wrappers
     /prepared prompt exceeds engine max_context/i, // Matches local-engine errors phrased as “prepared prompt exceeds engine max_context”.
     /prompt exceeds (?:the )?.{0,32}\bmax_context\b/i, // Other local engines
+    overflowPattern`${COLD_START}`, // Hosted OpenAI-compatible gateways
+    overflowPattern`${COLD_BATCH}`,
+    overflowPattern`\b${COLD_REQUEST_CODE}\b`,
 ];
 
 /**
@@ -133,6 +141,11 @@ const LIMIT_EXTRACTION_PATTERNS: ReadonlyArray<LimitExtractionPattern> = [
         pattern: overflowPattern`\ballows a context of up to (${TOKEN_COUNT}) tokens?\b`,
         provenance: "combined",
     },
+    // Hosted OpenAI-compatible gateways report the cap on request input, not input plus output.
+    {
+        pattern: COLD_REQUEST_LIMIT,
+        provenance: "prompt_only",
+    },
     {
         pattern: overflowPattern`(?<!${ESTIMATED_REQUEST}\s+)\bup to (${TOKEN_COUNT}) tokens?\b`,
         provenance: "unknown",
@@ -189,7 +202,7 @@ const THINKING_BINDING_FAILING_PATH_PATTERN = /^\s*(messages\.\d+\.content\.\d+)
 const THINKING_BINDING_FIRST_CHANGED_PATTERN = /first at `?(messages\.\d+\.content\.\d+)`?/;
 
 export interface OverflowDetection {
-    /** True if the error message matches a known overflow pattern. */
+    /** True if the error carries a known overflow signal. */
     isOverflow: boolean;
     /** Provider-reported token count for the rejected input, when present. */
     reportedInputTokens?: number;
@@ -197,6 +210,8 @@ export interface OverflowDetection {
     reportedLimit?: number;
     /** Whether the number is a prompt-only ceiling or a combined context window. */
     reportedLimitProvenance?: ContextLimitProvenance;
+    /** A gateway's per-request cap cannot establish the model's capacity. */
+    coldRequestCap?: true;
     /** The pattern that matched, useful for logging/diagnostics. */
     matchedPattern?: string;
 }
@@ -254,6 +269,34 @@ function extractExplicitHttpStatus(error: unknown): number | undefined {
         }
     }
     return undefined;
+}
+
+function hasColdRequestEnvelopeCode(value: unknown): boolean {
+    if (!value || typeof value !== "object") return false;
+    const record = value as { code?: unknown; error?: { code?: unknown } };
+    return record.code === COLD_REQUEST_CODE || record.error?.code === COLD_REQUEST_CODE;
+}
+
+function hasColdRequestBodyCode(body: unknown): boolean {
+    if (typeof body !== "string" || !body.trimStart().startsWith("{")) return false;
+    try {
+        return hasColdRequestEnvelopeCode(JSON.parse(body));
+    } catch {
+        return false;
+    }
+}
+
+function hasColdRequestCode(error: unknown): boolean {
+    if (typeof error === "string") return hasColdRequestBodyCode(error);
+    if (!error || typeof error !== "object") return false;
+    const record = error as { response?: { body?: unknown }; data?: { responseBody?: unknown } };
+    // OpenCode 2 terminal errors and OpenCode 1 events keep their HTTP bodies
+    // at different paths. Do not search request data attached to an error.
+    return (
+        hasColdRequestEnvelopeCode(error) ||
+        hasColdRequestBodyCode(record.response?.body) ||
+        hasColdRequestBodyCode(record.data?.responseBody)
+    );
 }
 
 /**
@@ -366,28 +409,18 @@ export function isFable51ThinkingBindingModel(
  */
 export function detectOverflow(error: unknown): OverflowDetection {
     const message = extractErrorMessage(error);
-    if (!message) {
-        return { isOverflow: false };
-    }
 
-    // Also treat HTTP 413 status code as overflow (Cerebras, Mistral sometimes
-    // send this without a body).
+    // A 413 alone also covers non-context limits, such as image upload sizes.
     const hasStatus413 =
         /\b413\b/.test(message) && /(entity|payload|context|prompt)/i.test(message);
 
-    let matched: RegExp | undefined;
-    for (const pattern of OVERFLOW_PATTERNS) {
-        if (pattern.test(message)) {
-            matched = pattern;
-            break;
-        }
-    }
+    const matched = OVERFLOW_PATTERNS.find((pattern) => pattern.test(message));
 
-    if (!matched && !hasStatus413) {
+    if (!matched && !hasStatus413 && !hasColdRequestCode(error)) {
         return { isOverflow: false };
     }
 
-    const reportedLimit = parseReportedLimit(message);
+    const reportedLimit = matchReportedLimit(message);
     const reportedInputTokens = parseReportedInputTokens(message);
 
     return {
@@ -395,8 +428,51 @@ export function detectOverflow(error: unknown): OverflowDetection {
         reportedInputTokens,
         reportedLimit: reportedLimit?.value,
         reportedLimitProvenance: reportedLimit?.provenance,
+        ...(reportedLimit?.pattern === COLD_REQUEST_LIMIT ? { coldRequestCap: true } : {}),
         matchedPattern: matched?.source,
     };
+}
+
+/** A gateway cap can narrow a known input window but cannot prove a larger one. */
+export function overflowLimitToStore(
+    detection: OverflowDetection,
+    resolveCurrentUsableWindow: () => number | undefined,
+): number | undefined {
+    const limit = detection.reportedLimit;
+    if (limit === undefined || !detection.coldRequestCap) return limit;
+    const current = resolveCurrentUsableWindow();
+    return current !== undefined && Number.isFinite(current) && limit < current ? limit : undefined;
+}
+
+/** Provider retries may mention context in their error text without rejecting its size. */
+export function isProviderRateLimit(error: unknown): boolean {
+    const pending = [error];
+    const seen = new Set<unknown>();
+    for (let visited = 0; pending.length && visited < 16; ) {
+        const value = pending.shift();
+        if (value === undefined || value === null || value === "" || seen.has(value)) continue;
+        seen.add(value);
+        visited++;
+        if (typeof value === "string") {
+            try {
+                pending.push(JSON.parse(value));
+            } catch {
+                /* Plain messages have no structured status. */
+            }
+        } else if (value && typeof value === "object") {
+            const p = value as Record<string, unknown>;
+            if (
+                p.status === 429 ||
+                p.statusCode === 429 ||
+                [p.type, p.name, p.code, p._tag].some(
+                    (tag) => typeof tag === "string" && /rate[_ .-]?limit|throttl/i.test(tag),
+                )
+            )
+                return true;
+            pending.push(p.data, p.error, p.cause, p.responseBody);
+        }
+    }
+    return false;
 }
 
 const INPUT_EXTRACTION_PATTERNS = [
@@ -408,6 +484,8 @@ const INPUT_EXTRACTION_PATTERNS = [
     overflowPattern`\bthe input \((${TOKEN_COUNT}) tokens?\) is longer than the model's context length \(${TOKEN_COUNT} tokens?\)`,
     overflowPattern`\(\s*(${TOKEN_COUNT})\s+in the messages,\s*${TOKEN_COUNT}\s+in the completion\s*\)`,
     overflowPattern`${ESTIMATED_REQUEST}\s+(${TOKEN_COUNT})`,
+    // The cold-request wording that counts "new tokens" omits already-cached input.
+    overflowPattern`\bat about (${TOKEN_COUNT}) tokens?,\s*this request is ${COLD_START}`,
 ];
 
 /**
@@ -424,12 +502,19 @@ export function parseReportedInputTokens(message: string): number | undefined {
     return undefined;
 }
 
-export function parseReportedLimit(message: string): ReportedContextLimit | undefined {
+function matchReportedLimit(
+    message: string,
+): (ReportedContextLimit & { pattern: RegExp }) | undefined {
     if (!message) return undefined;
     for (const { pattern, provenance } of LIMIT_EXTRACTION_PATTERNS) {
         const value = parseTokenCount(message.match(pattern)?.[1]);
         if (value === null || value < MIN_PLAUSIBLE_LIMIT || value > MAX_PLAUSIBLE_LIMIT) continue;
-        return { value, provenance };
+        return { value, provenance, pattern };
     }
     return undefined;
+}
+
+export function parseReportedLimit(message: string): ReportedContextLimit | undefined {
+    const match = matchReportedLimit(message);
+    return match && { value: match.value, provenance: match.provenance };
 }

@@ -596,3 +596,63 @@ describe("parseCompartmentOutput — side channels are read outside compartment 
         expect(parsed.unprocessedFrom).toBe(3);
     });
 });
+it("strips leading fact anchor groups without attaching malformed indices", () => {
+    const inputs = [
+        "[at_compartment=1]",
+        "`[at_compartment=1]`",
+        "**[at_compartment=1]**",
+        "`[at_compartment=1]` Backticks.",
+        "**[at_compartment=2]** Bold.",
+        "[AT_COMPARTMENT=1] Upper case.",
+        "[at_compartment=0] Zero.",
+        "[at_compartment=-1] Negative.",
+        "[at_compartment=unknown] Unknown.",
+        "[at_compartment=1, messages=1] Comma.",
+        "[at_compartment=1 source=1] Unknown field.",
+        "[at_compartment=1 messages=1--2] Malformed range.",
+        "[at_compartment=2] `[at_compartment=1]` **[at_compartment=3]** First index wins.",
+        "[at_compartment=unknown] [at_compartment=1] First unknown wins.",
+        "at_compartment=1: Bare key.",
+        "[WIP] Unrelated brackets.",
+        "[at_compartment] No assignment.",
+    ];
+    const facts = parseCompartmentOutput(
+        `<facts><PROJECT_RULES>\n${inputs.map((line) => `* ${line}`).join("\n")}\n</PROJECT_RULES></facts>`,
+    ).facts;
+    expect(facts.map((fact) => [fact.content, fact.anchor?.compartmentIndex])).toEqual([
+        ["Backticks.", 1],
+        ["Bold.", 2],
+        ["Upper case.", 1],
+        ["Zero.", undefined],
+        ["Negative.", undefined],
+        ["Unknown.", undefined],
+        ["Comma.", undefined],
+        ["Unknown field.", undefined],
+        ["Malformed range.", undefined],
+        ["First index wins.", 2],
+        ["First unknown wins.", undefined],
+        ["at_compartment=1: Bare key.", undefined],
+        ["[WIP] Unrelated brackets.", undefined],
+        ["[at_compartment] No assignment.", undefined],
+    ]);
+});
+
+it("fact anchors require safe integers and at most three well-formed source ranges", () => {
+    const inputs = [
+        "[at_compartment=1 messages=2-3,4,5-6] Valid ranges.",
+        "[at_compartment=1 messages=1,2,3,4] Too many ranges.",
+        "[at_compartment=9007199254740992] Unsafe index.",
+        "[at_compartment=1 messages=9007199254740992] Unsafe range.",
+        "[at_compartment=9007199254740991] Highest safe index.",
+    ];
+    const facts = parseCompartmentOutput(
+        `<facts><PROJECT_RULES>\n${inputs.map((line) => `* ${line}`).join("\n")}\n</PROJECT_RULES></facts>`,
+    ).facts;
+    expect(facts.map((fact) => [fact.content, fact.anchor?.compartmentIndex])).toEqual([
+        ["Valid ranges.", 1],
+        ["Too many ranges.", undefined],
+        ["Unsafe index.", undefined],
+        ["Unsafe range.", undefined],
+        ["Highest safe index.", 9007199254740991],
+    ]);
+});

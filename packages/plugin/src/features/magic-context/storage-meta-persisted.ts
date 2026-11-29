@@ -202,6 +202,11 @@ export interface ProtectedTailDrainBudgetState {
     limitTokens: number;
 }
 
+export interface ProtectedTailDrainSkip {
+    reason: "budget-spent" | "failure-backoff";
+    nextEligibleAt: number;
+}
+
 export interface ProtectedTailDrainReserveResult {
     ok: boolean;
     reservedTokens: number;
@@ -209,6 +214,7 @@ export interface ProtectedTailDrainReserveResult {
     reservation: ProtectedTailDrainReservation | null;
     budgetState: ProtectedTailDrainBudgetState | null;
     skippedReason?: string;
+    drainSkip?: ProtectedTailDrainSkip;
 }
 
 /** Describe the internal limiter without implying that the model provider rejected a request. */
@@ -867,6 +873,22 @@ function drainFailureBackoffActive(meta: ProtectedTailMeta, now: number): boolea
     );
 }
 
+function describeDrainSkip(
+    meta: ProtectedTailMeta,
+    bypassSuspended: boolean,
+): ProtectedTailDrainSkip {
+    const resetAt = meta.protectedTailDrainWindowStartedAt + DRAIN_WINDOW_MS;
+    return bypassSuspended
+        ? {
+              reason: "failure-backoff",
+              nextEligibleAt: Math.min(
+                  resetAt,
+                  meta.historianDrainFailureAt + EMERGENCY_DRAIN_FAILURE_BACKOFF_MS,
+              ),
+          }
+        : { reason: "budget-spent", nextEligibleAt: resetAt };
+}
+
 /** Cheap admission check; the runner still reserves atomically before invoking a model. */
 export function getProtectedTailDrainBudgetSkip(args: {
     db: Database;
@@ -875,16 +897,24 @@ export function getProtectedTailDrainBudgetSkip(args: {
     usable: number;
     perRunCap: number;
     executeThresholdPercentage: number;
+    /**
+     * True on the pass that recovers from a provider's size rejection. That pass
+     * may run a summary although the budget is spent, and it leaves the stored
+     * catch-up latch, which follows measured usage, as it found it.
+     */
+    providerRecovery?: boolean;
     now?: number;
-}): (ProtectedTailDrainBudgetState & { nextEligibleAt: number }) | null {
+}): (ProtectedTailDrainBudgetState & ProtectedTailDrainSkip) | null {
     const now = args.now ?? Date.now();
     const meta = loadProtectedTailMeta(args.db, args.sessionId);
-    const latch = resolvedEmergencyDrainLatch(
-        meta,
-        args.usagePercentage,
-        args.executeThresholdPercentage,
-        now,
-    );
+    const latch = args.providerRecovery
+        ? meta.emergencyDrainActive
+        : resolvedEmergencyDrainLatch(
+              meta,
+              args.usagePercentage,
+              args.executeThresholdPercentage,
+              now,
+          );
     // Usage-driven catch-up transitions must survive even when admission skips the runner.
     // Only write a changed latch; admission must not charge tokens or reset the window.
     if (latch !== meta.emergencyDrainActive) {
@@ -902,17 +932,12 @@ export function getProtectedTailDrainBudgetSkip(args: {
         args.perRunCap,
     );
     if (meta.protectedTailDrainTokens < limitTokens) return null;
-    if (latch > 0 && !drainFailureBackoffActive(meta, now)) return null;
+    const bypassGranted = args.providerRecovery || latch > 0;
+    if (bypassGranted && !drainFailureBackoffActive(meta, now)) return null;
     return {
+        ...describeDrainSkip(meta, bypassGranted),
         windowStartedAt: startedAt,
         resetsAt: startedAt + DRAIN_WINDOW_MS,
-        nextEligibleAt:
-            latch > 0
-                ? Math.min(
-                      startedAt + DRAIN_WINDOW_MS,
-                      meta.historianDrainFailureAt + EMERGENCY_DRAIN_FAILURE_BACKOFF_MS,
-                  )
-                : startedAt + DRAIN_WINDOW_MS,
         resetInMs: startedAt + DRAIN_WINDOW_MS - now,
         spentTokens: meta.protectedTailDrainTokens,
         limitTokens,
@@ -929,6 +954,7 @@ export function reserveProtectedTailDrainTokens(args: {
     usable: number;
     perRunCap: number;
     executeThresholdPercentage: number;
+    providerRecovery?: boolean;
     now?: number;
 }): ProtectedTailDrainReserveResult {
     const now = args.now ?? Date.now();
@@ -973,16 +999,20 @@ export function reserveProtectedTailDrainTokens(args: {
                 meta = loadProtectedTailMeta(args.db, args.sessionId);
             }
 
-            // Drain catch-up latch lifecycle (usage-driven). Enter when the session
-            // reaches the derived force band; exit once usage falls back below
-            // the safe zone, or after a self-expiry backstop. Persisted unconditionally
-            // so the next pass sees the resolved state even when we skip below.
-            const latchActiveSince = resolvedEmergencyDrainLatch(
-                meta,
-                args.usagePercentage,
-                args.executeThresholdPercentage,
-                now,
-            );
+            // The catch-up latch follows measured usage. It is set when usage reaches
+            // the force band, and cleared when usage falls 10 points below the
+            // execute threshold or the latch is older than
+            // EMERGENCY_DRAIN_MAX_LATCH_MS. A pass that recovers from a provider's
+            // size rejection gets the same bypass for that pass only: it reads the
+            // stored latch and never writes it.
+            const latchActiveSince = args.providerRecovery
+                ? meta.emergencyDrainActive
+                : resolvedEmergencyDrainLatch(
+                      meta,
+                      args.usagePercentage,
+                      args.executeThresholdPercentage,
+                      now,
+                  );
             if (latchActiveSince !== meta.emergencyDrainActive) {
                 args.db
                     .prepare(
@@ -990,7 +1020,7 @@ export function reserveProtectedTailDrainTokens(args: {
                     )
                     .run(latchActiveSince, args.sessionId);
             }
-            const latchActive = latchActiveSince > 0;
+            const bypassGranted = args.providerRecovery || latchActiveSince > 0;
 
             const budget = protectedTailWindowBudget(
                 args.usagePercentage,
@@ -1005,7 +1035,7 @@ export function reserveProtectedTailDrainTokens(args: {
             // off. A future failure timestamp is ignored because it cannot represent a
             // recent failure after the wall clock moved backward.
             const inFailureBackoff = drainFailureBackoffActive(meta, now);
-            if (reserved <= 0 && latchActive && !inFailureBackoff) {
+            if (reserved <= 0 && bypassGranted && !inFailureBackoff) {
                 reserved = Math.min(requested, args.perRunCap);
                 bypass = true;
             }
@@ -1022,6 +1052,7 @@ export function reserveProtectedTailDrainTokens(args: {
                 result = {
                     ...result,
                     budgetState: budgetState(meta.protectedTailDrainTokens),
+                    drainSkip: describeDrainSkip(meta, bypassGranted && inFailureBackoff),
                 };
                 return;
             }

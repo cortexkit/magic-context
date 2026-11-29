@@ -99,6 +99,36 @@ function spend(sessionId: string, latch = 0) {
     ).run(Date.now(), latch, sessionId);
 }
 
+it("the trigger can inspect eligible history after a recovery quota override", () => {
+    const sessionId = "recovery-trigger-quota";
+    history(sessionId);
+    spend(sessionId);
+    const run = (recoveryUsage?: number) =>
+        checkCompartmentTrigger(
+            db,
+            sessionId,
+            getOrCreateSessionMeta(db, sessionId),
+            { percentage: 78, inputTokens: 156_000 },
+            78,
+            80,
+            1_000,
+            undefined,
+            undefined,
+            undefined,
+            200_000,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            false,
+            recoveryUsage,
+        );
+    expect(run().shouldFire).toBe(false);
+    expect(run(95).shouldFire).toBe(true);
+    expect(loadProtectedTailMeta(db, sessionId).emergencyDrainActive).toBe(0);
+});
+
 it("review regression: a skipped low-pressure pass must end emergency catch-up before pressure rises below force", () => {
     const sessionId = "review-latch-exit";
     history(sessionId);

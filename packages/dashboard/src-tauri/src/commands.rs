@@ -1078,7 +1078,7 @@ fn opencode_probe_dir_from(
         (dir.is_dir()
             && dir.parent().is_some()
             && opencode_probe_dir_outside(&dir, temp)
-            && appdir.map_or(true, |root| opencode_probe_dir_outside(&dir, root)))
+            && appdir.is_none_or(|root| opencode_probe_dir_outside(&dir, root)))
         .then_some(dir)
     };
 

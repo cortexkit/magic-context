@@ -411,6 +411,10 @@ Facts capture stable properties of the project that survive past any single comp
 - One fact bullet = exactly one rule/default/constraint/decision/name.
 - If a new fact contradicts a `<project_memory>` entry, emit the new fact as you observe it. **Do not write "X was Y but now Z" framing — the dreamer handles contradiction resolution.** Your job is to report what is true in this chunk; the dreamer reconciles.
 
+Prefix every <facts> bullet with the compartment it came from: `* [at_compartment=N] Fact text`.
+- N is the 1-based index of the compartment above that the fact came from (the same convention as events).
+- When you can't tell which compartment, write `* [at_compartment=unknown] Fact text`. Never guess.
+
 ### The 5 categories
 
 Each statement maps to exactly one category. If a statement seems to fit two categories, you have not understood it sharply enough — re-read it and pick the category that captures the durable signal.
@@ -752,19 +756,19 @@ Closing tags must match their opening tier tag (e.g. `<p1>...</p1>`, never `<p1>
 </compartments>
 <facts>
 <PROJECT_RULES>
-* Fact text
+* [at_compartment=N] Fact text
 </PROJECT_RULES>
 <ARCHITECTURE>
-* Fact text
+* [at_compartment=N] Fact text
 </ARCHITECTURE>
 <CONSTRAINTS>
-* Fact text
+* [at_compartment=N] Fact text
 </CONSTRAINTS>
 <CONFIG_VALUES>
-* Fact text
+* [at_compartment=N] Fact text
 </CONFIG_VALUES>
 <NAMING>
-* Fact text
+* [at_compartment=N] Fact text
 </NAMING>
 </facts>
 <events>

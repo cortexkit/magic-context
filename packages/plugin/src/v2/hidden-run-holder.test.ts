@@ -62,9 +62,11 @@ test.each([
     ["2.3.2", true],
     ["2.4.2", true],
     ["2.3.0", false],
-    ["2.5.0-beta.1", false],
-    ["0.0.0-dev-20358", false],
-    [undefined, false],
+    ["2.5.0-beta.1", true],
+    ["0.0.0-dev-1367", true],
+    ["0.0.0-dev-20358", true],
+    ["", true],
+    [undefined, true],
 ] as const)("quiet hidden runs for version %p", (version, quiet) => {
     expect(supportsQuietHiddenChildren(version)).toBe(quiet);
 });

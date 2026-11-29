@@ -7,7 +7,13 @@ import { hostMediaAsset } from "./host-media";
 type Part = Record<string, unknown>;
 interface Attachment {
     mime: string;
-    data: string;
+    /**
+     * Base64 payload. Absent on a row OpenCode 2.3+ wrote with `experimental.media_blob`:
+     * such a row keeps only `uri: "media:<sha256>"` and the bytes live in the host's blob
+     * table, which the host reads back before it renders its own history.
+     */
+    data?: unknown;
+    uri?: string;
     name?: string;
     description?: string;
     source: { type: string; uri?: string };
@@ -25,20 +31,147 @@ export interface RestoreMedia {
     asset(data: string, mediaType: string): object | string;
     /** Called once per attachment replaced by the note. */
     unavailable(detail: { rowID: string; name?: string; mediaType: string; reason: string }): void;
+    /**
+     * The payload behind a blob-backed attachment (`uri: "media:<hash>"`), read from the
+     * host's own store (`V2StoreReader.mediaBlob`): base64, null when the host has no blob
+     * for the hash, undefined when the store has no blob table. Without it a blob-backed
+     * attachment becomes the note. A read that throws is not caught here: the store could
+     * not be read, which is not the same as the host having no such attachment, so the
+     * error fails the restore like any other failed read of the host's store.
+     */
+    blob?(hash: string): string | null | undefined;
 }
 
 /** The host's own assets, with no report when one cannot be built. */
 export const HOST_RESTORE_MEDIA: RestoreMedia = { asset: hostMediaAsset, unavailable: () => {} };
+
+/** The host's own assets, with blob-backed payloads read through `reader`. */
+export function readerRestoreMedia(
+    reader: { mediaBlob(hash: string): string | null | undefined },
+    unavailable: RestoreMedia["unavailable"] = () => {},
+): RestoreMedia {
+    return { asset: hostMediaAsset, unavailable, blob: (hash) => reader.mediaBlob(hash) };
+}
 
 /** Depends only on the stored row, so a replay of the same row produces the same bytes. */
 export function unavailableAttachmentNote(name: string | undefined, mediaType: string): string {
     return `[Attachment ${name ? `"${name}" ` : ""}(${mediaType}) is not available in this restored history]`;
 }
 
+/** The text OpenCode itself puts in place of a blob-backed attachment whose blob is gone. */
+export function hostMissingMediaText(mediaType: string, name: string | undefined): string {
+    return `[media unavailable: ${name === undefined ? mediaType : `${name} (${mediaType})`}]`;
+}
+
+type Payload = Attachment & { data: string };
+const BLOB_HASH = /^[0-9a-f]{64}$/;
+
+/**
+ * What reading a `media:<sha256>` reference gave. Tagged, so no stored field can be
+ * mistaken for the outcome: `found` with the base64 bytes, `missing` when the host has no
+ * blob for the hash (the host then renders its own stand-in), or `unavailable` with the
+ * reason they cannot be had without reading anything (no reader, no blob table, a
+ * malformed hash). Errors from the read itself propagate; see `RestoreMedia.blob`.
+ */
+type BlobRead =
+    | { kind: "found"; data: string }
+    | { kind: "missing" }
+    | { kind: "unavailable"; reason: string };
+
+function readBlob(uri: string, media: RestoreMedia): BlobRead {
+    const hash = uri.slice("media:".length);
+    if (!BLOB_HASH.test(hash))
+        return { kind: "unavailable", reason: "malformed media blob reference" };
+    if (!media.blob)
+        return { kind: "unavailable", reason: "payload is stored in the host's media blob table" };
+    const data = media.blob(hash);
+    if (data === undefined)
+        return { kind: "unavailable", reason: "the host's store has no media blob table" };
+    return data === null ? { kind: "missing" } : { kind: "found", data };
+}
+
+/**
+ * The attachment with its payload, as the host has it when it renders the row, or why
+ * the payload cannot be had. The attachment is wrapped rather than returned as is: a
+ * stored attachment may carry any extra field, and none of them may be read as the
+ * outcome.
+ *
+ * With `experimental.media_blob` (OpenCode 2.3 and later) a row keeps only
+ * `uri: "media:<sha256>"`. Before rendering its own history the host reads each such
+ * blob by hash and turns the attachment back into the inline form: the `uri` key is
+ * dropped and `data` is the base64 of the stored bytes. When no blob has that hash it
+ * substitutes a text/plain attachment holding `[media unavailable: ...]`. Doing the
+ * same here gives a restored row the same request bytes as the host's own rendering.
+ */
+function withPayload(
+    file: Attachment,
+    media: RestoreMedia,
+): { kind: "payload"; file: Payload } | { kind: "unavailable"; reason: string } {
+    if (typeof file.data === "string") return { kind: "payload", file: file as Payload };
+    if (!file.uri?.startsWith("media:"))
+        return { kind: "unavailable", reason: "attachment has no payload" };
+    const read = readBlob(file.uri, media);
+    if (read.kind === "unavailable") return read;
+    const { uri: _uri, ...inline } = file;
+    if (read.kind === "found") return { kind: "payload", file: { ...inline, data: read.data } };
+    return {
+        kind: "payload",
+        file: {
+            ...inline,
+            data: Buffer.from(hostMissingMediaText(file.mime, file.name)).toString("base64"),
+            mime: "text/plain",
+        },
+    };
+}
+
+const isBlobFile = (entry: unknown): entry is Part & { uri: string } =>
+    typeof entry === "object" &&
+    entry !== null &&
+    (entry as Part).type === "file" &&
+    typeof (entry as Part).uri === "string" &&
+    ((entry as Part).uri as string).startsWith("media:");
+
+/**
+ * A tool result's content as the host has it when it renders the row. With
+ * `experimental.media_blob` a file in a tool result (an image the read tool returned) is
+ * stored as `uri: "media:<sha256>"`; before rendering, the host turns it back into a
+ * `data:` URI of the stored bytes, or into a text entry `[media unavailable: ...]` when no
+ * blob has that hash. Passed through unchanged, the reference reached the provider as an
+ * image whose base64 payload was the reference itself. Content of any other shape is
+ * passed through as it always was.
+ */
+function toolContentWithPayloads(content: Part[], rowID: string, media: RestoreMedia): Part[] {
+    if (!Array.isArray(content) || !content.some(isBlobFile)) return content;
+    return content.map((entry): Part => {
+        if (!isBlobFile(entry)) return entry;
+        const mime = String(entry.mime);
+        const name = typeof entry.name === "string" ? entry.name : undefined;
+        const read = readBlob(entry.uri, media);
+        if (read.kind === "missing")
+            return { type: "text", text: hostMissingMediaText(mime, name) };
+        if (read.kind === "found") return { ...entry, uri: `data:${mime};base64,${read.data}` };
+        media.unavailable({ rowID, name, mediaType: mime, reason: read.reason });
+        return { type: "text", text: unavailableAttachmentNote(name, mime) };
+    });
+}
 const imageMimes = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 function attachmentParts(files: Attachment[], rowID: string, media: RestoreMedia): Part[] {
     const seen = new Map<string, Set<string>>();
-    return files.flatMap((file): Part[] => {
+    return files.flatMap((stored): Part[] => {
+        const result = withPayload(stored, media);
+        if (result.kind === "unavailable") {
+            // Without its bytes the attachment cannot be rendered at all: handing the host
+            // an asset with no payload fails every later request of the session while the
+            // host prepares it. The note keeps the rest of the row usable.
+            media.unavailable({
+                rowID,
+                name: stored.name,
+                mediaType: stored.mime,
+                reason: result.reason,
+            });
+            return [{ type: "text", text: unavailableAttachmentNote(stored.name, stored.mime) }];
+        }
+        const file = result.file;
         if (imageMimes.has(file.mime) && file.source.type === "inline" && file.mention?.text) {
             const key = JSON.stringify([
                 file.mime,
@@ -47,8 +180,11 @@ function attachmentParts(files: Attachment[], rowID: string, media: RestoreMedia
                 file.mention.text,
             ]);
             const payloads = seen.get(key) ?? new Set<string>();
-            if (payloads.has(file.data)) return [];
-            payloads.add(file.data);
+            // A blob is addressed by the hash of its bytes, so two references to the same
+            // hash carry the same payload; comparing the reference avoids comparing bytes.
+            const payload = typeof stored.data === "string" ? stored.data : String(stored.uri);
+            if (payloads.has(payload)) return [];
+            payloads.add(payload);
             seen.set(key, payloads);
         }
         const uri = file.source.type === "uri" ? file.source.uri : undefined;
@@ -241,7 +377,7 @@ export function restoreRow(
             providerMetadata: toolReuse ? metadata(native) : undefined,
         });
         if (!completed) continue;
-        const toolContent = (state.content ?? []) as Part[];
+        const toolContent = toolContentWithPayloads((state.content ?? []) as Part[], row.id, media);
         const single = toolContent.length === 1 ? toolContent[0] : undefined;
         const result: Part = {
             type: "tool-result",

@@ -150,6 +150,12 @@ export function hostMediaFromEncoded(value: Part): object | string {
         if (typeof encoded.source.data !== "string") return "bytes media has no JSON codec payload";
         encoded.source.data = new Uint8Array(Buffer.from(encoded.source.data, "base64"));
     }
+    // An asset without its bytes fails the host's request preparation on every later
+    // turn ("undefined is not an object (evaluating 'e.source.data.length')"). A saved
+    // request or replay record written by an earlier build can hold one, from a restored
+    // OpenCode 2.3+ attachment whose bytes were in the host's blob table.
+    if (encoded.source.type === "base64" && typeof encoded.source.data !== "string")
+        return "base64 media has no payload";
     if (!["bytes", "base64", "url", "ref"].includes(String(encoded.source.type)))
         return "unknown Media.Asset source";
     let first = "no Media.Asset seen in this process";

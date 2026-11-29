@@ -772,6 +772,7 @@ export function createMagicContextHook(deps: MagicContextDeps) {
         promptSurfaceRuntime: deps.promptSurfaceRuntime,
     });
     const eventHandler = createEventHandler({
+        getLiveModel: (sessionId) => liveModelBySession.get(sessionId),
         sampleCacheTtlConfig: () => deps.sampleHistorianConfig?.() ?? deps.config,
         contextUsageMap,
         compactionHandler: deps.compactionHandler,

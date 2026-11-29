@@ -70,7 +70,7 @@ test("checks for a lost budget again before admitting a child returned by create
         async ({ sessionID }) => {
             removed.push(sessionID);
         },
-        { db, hook, generation: "test", keepSubagents: false, log() {} },
+        { db, hook, generation: "test", hostVersion: "2.3.0", keepSubagents: false, log() {} },
     );
     try {
         await expect(
@@ -94,6 +94,8 @@ async function setup(
         removeError?: unknown;
         keepSubagents?: boolean;
         stuck?: boolean;
+        hostVersion?: string;
+        withoutHolder?: boolean;
         rewriteQuietChild?: (
             child: Awaited<ReturnType<HiddenChildHost["create"]>>,
         ) => Awaited<ReturnType<HiddenChildHost["create"]>>;
@@ -103,6 +105,7 @@ async function setup(
     db.exec("CREATE TABLE schema_migrations_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     const hook = new HiddenChildHook();
     const creates: Array<Parameters<HiddenChildHost["create"]>[0]> = [];
+    const holders: Array<Parameters<NonNullable<HiddenChildHost["createHolder"]>>[0]> = [];
     const reads: string[] = [];
     const removed: string[] = [];
     const legacyRemovals: string[] = [];
@@ -116,16 +119,18 @@ async function setup(
     const host: HiddenChildHost = {
         async create(input) {
             creates.push(structuredClone(input));
-            if (options.rewriteQuietChild && input.id) {
-                return options.rewriteQuietChild({
+            if (input.id) {
+                const child = {
                     id: input.id,
                     parentID: input.parentID,
                     location: { directory: holderDirectory },
-                });
+                };
+                return options.rewriteQuietChild?.(child) ?? child;
             }
             return { id: `child-${++nextID}` };
         },
         async createHolder(input) {
+            holders.push(input);
             holderDirectory = input.location.directory;
             return input;
         },
@@ -184,6 +189,7 @@ async function setup(
             removed.push(input.sessionID);
         },
     };
+    if (options.withoutHolder) delete host.createHolder;
     const executor = await createV2HiddenCompletionExecutor(host, {
         db,
         projectIdentity: "/project",
@@ -195,7 +201,7 @@ async function setup(
             latestIdle: () => undefined,
         }),
         generation: "native-generation",
-        hostVersion: options.rewriteQuietChild ? "2.4.2" : undefined,
+        hostVersion: options.hostVersion ?? (options.rewriteQuietChild ? "2.4.2" : "2.3.0"),
         removalTimeoutMs: 20,
         ...(options.keepSubagents ? { keepSubagents: true } : {}),
         log: (message) => {
@@ -238,6 +244,7 @@ async function setup(
         db,
         hook,
         creates,
+        holders,
         reads,
         removed,
         legacyRemovals,
@@ -259,6 +266,45 @@ async function setup(
 }
 
 describe("OpenCode 2 quiet-child admission", () => {
+    test("a development host creates the run under its background holder", async () => {
+        const { dir, cleanup } = createTestTempDir("oc2-dev-child-placement-");
+        const state = await setup({ hostVersion: "0.0.0-dev-1367" });
+        try {
+            const run = await state.runOnce({ ...historian, directory: dir });
+            expect(run.settled).toBe(true);
+            expect(state.holders).toHaveLength(1);
+            const holder = state.holders[0]!;
+            expect(holder.id).toStartWith("ses_mc_bg_");
+            expect(holder.metadata.magic_context).toBe("background-holder");
+            expect(state.creates).toHaveLength(1);
+            expect(state.creates[0]).toMatchObject({ id: run.childID, parentID: holder.id });
+            expect(run.childID).toStartWith("ses_aut_");
+        } finally {
+            state.db.close();
+            cleanup();
+        }
+    });
+
+    test("runs unparented and logs once across executors without a holder API", async () => {
+        const options = { hostVersion: "0.0.0-dev-1367", withoutHolder: true };
+        const first = await setup(options);
+        const second = await setup(options);
+        try {
+            for (const state of [first, second]) {
+                expect(await state.runOnce(historian)).toMatchObject({ settled: true });
+                expect(state.creates).toHaveLength(1);
+                expect(state.creates[0]?.parentID).toBeUndefined();
+                expect(state.creates[0]?.location).toEqual({ directory: historian.directory });
+            }
+            expect([...first.logs, ...second.logs]).toEqual([
+                "[magic-context] OpenCode 2 background holder API is unavailable; background runs will be unparented",
+            ]);
+        } finally {
+            first.db.close();
+            second.db.close();
+        }
+    });
+
     type Reply = Awaited<ReturnType<HiddenChildHost["create"]>>;
     for (const [reason, rewriteQuietChild] of [
         ["wrong parent", (child: Reply) => ({ ...child, parentID: "ses_wrong" })],
@@ -377,10 +423,9 @@ describe("OpenCode 2 hidden children on a host with session.remove", () => {
         }
     });
 
-    // OpenCode 2.3 reports every idle of a parented session to its parent and wakes it, so a
-    // child under the user's session would start a turn there after each run (issue 913).
+    // OpenCode 2.3.0 wakes the parent of a finished child, so each run must stay unparented.
     test("each historian and dreamer run gets a root child in the run's directory, removed when it ends", async () => {
-        const state = await setup();
+        const state = await setup({ hostVersion: "2.3.0" });
         try {
             const first = await state.runOnce(historian);
             const second = await state.runOnce(historian);
@@ -403,6 +448,7 @@ describe("OpenCode 2 hidden children on a host with session.remove", () => {
                 [false, "/project", "historian"],
                 [false, "/project", "dreamer"],
             ]);
+            expect(state.holders).toEqual([]);
             // Removal has finished by the time close() returns.
             expect(state.removed).toEqual(["child-1", "child-2", "child-3"]);
             expect(state.legacyRemovals).toEqual([]);
@@ -507,6 +553,7 @@ describe("durable native hidden-child cleanup", () => {
                 db,
                 hook,
                 generation: "test",
+                hostVersion: "2.3.0",
                 keepSubagents: options.keepSubagents === true,
                 log: (line) => logs.push(line),
             },

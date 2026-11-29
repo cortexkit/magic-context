@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, mock } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,9 +8,48 @@ import {
     openDatabase,
 } from "../../features/magic-context/storage";
 import { clearEmergencyRecovery } from "../../features/magic-context/storage-meta-persisted";
-import { resolveTrustedContextLimit } from "../../hooks/magic-context/event-resolvers";
+import {
+    resolveContextWindowGeometry,
+    resolveTrustedContextLimit,
+} from "../../hooks/magic-context/event-resolvers";
+import { clearModelsDevCache, refreshModelLimitsFromApi } from "../../shared/models-dev-cache";
+import { registerNotificationSink } from "../../shared/rpc-notifications";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
-import { V2OverflowRecovery } from "./overflow-recovery";
+import { notifyV2ProviderOverflow, V2OverflowRecovery } from "./overflow-recovery";
+
+it("the overflow hint requires a primary host row and closes the reader even when lookup fails", () => {
+    const sessionID = "ses-v2-provider-overflow-notice";
+    const toasts: unknown[] = [];
+    const detach = registerNotificationSink({
+        sessionId: sessionID,
+        protocol: 2,
+        send: (notice) => toasts.push(notice.payload.message),
+    });
+    const close = mock(() => {});
+    try {
+        for (const isSubagent of [
+            () => true,
+            () => null,
+            () => {
+                throw new Error("unreadable row");
+            },
+        ]) {
+            notifyV2ProviderOverflow(sessionID, () => ({ isSubagent, close }));
+        }
+        notifyV2ProviderOverflow(sessionID, () => {
+            throw new Error("unreadable store");
+        });
+        expect(toasts).toEqual([]);
+        expect(close).toHaveBeenCalledTimes(3);
+        notifyV2ProviderOverflow(sessionID, () => ({ isSubagent: () => false, close }));
+        expect(close).toHaveBeenCalledTimes(4);
+        expect(toasts).toEqual([
+            "The provider rejected this request as too large. Send your message again; Magic Context makes room first.",
+        ]);
+    } finally {
+        detach();
+    }
+});
 
 const originalHome = process.env.XDG_DATA_HOME;
 const roots: string[] = [];
@@ -39,11 +78,13 @@ function setup(compactionOff = false) {
     if (!db) throw new Error("test database unavailable");
     const hidden = new Set<string>();
     const usage: number[] = [];
+    const notified: string[] = [];
     const recovery = new V2OverflowRecovery({
         database: () => db,
         compactionOff,
         isHidden: (id) => hidden.has(id),
         onInputTokens: (_id, tokens) => usage.push(tokens),
+        onOverflow: (id) => notified.push(id),
     });
     getOrCreateSessionMeta(db, "ses");
     db.exec("CREATE TEMP TABLE arm_count (value INTEGER); INSERT INTO arm_count VALUES (0)");
@@ -59,7 +100,7 @@ function setup(compactionOff = false) {
     const arms = () => (db.prepare("SELECT value FROM arm_count").get() as { value: number }).value;
     const begin = (assistantMessageID = "step", selected = model) =>
         recovery.begin({ sessionID: "ses", kind: "primary", model: selected, assistantMessageID });
-    return { db, recovery, hidden, usage, state, arms, begin };
+    return { db, recovery, hidden, usage, notified, state, arms, begin };
 }
 
 it("arms once across HTTP, step, execution and compatible session error observations", () => {
@@ -81,10 +122,86 @@ it("arms once across HTTP, step, execution and compatible session error observat
     );
     f.recovery.observeTerminal({ type: "session.error", data: { sessionID: "ses", error } }, read);
     expect(f.arms()).toBe(1);
+    expect(f.notified).toEqual(["ses"]);
     expect(f.state()).toMatchObject({ needs_emergency_recovery: 1, detected_context_limit: 0 });
     f.begin("next-step");
     f.recovery.observe({ sessionID: "ses", model, error });
     expect(f.arms()).toBe(2);
+    expect(f.notified).toEqual(["ses", "ses"]);
+});
+
+it.each([
+    ["an empty body", ""],
+    ["a file upload", "File exceeds the 10 MB upload limit"],
+    [
+        "an Anthropic byte-size refusal",
+        '{"type":"error","error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}',
+    ],
+])("does not arm from the HTTP hook's 413 with %s", (_name, body) => {
+    const f = setup();
+    f.begin();
+    f.recovery.observe({ sessionID: "ses", model, status: 413, error: body });
+    expect(f.arms()).toBe(0);
+    expect(f.state()).toMatchObject({ needs_emergency_recovery: 0, detected_context_limit: 0 });
+});
+
+it.each([
+    ["small", { context: 200_000, output: 32_000 }, 168_000, 0],
+    ["large", { context: 1_000_000, output: 32_000 }, 968_000, 350_000],
+    ["declared input", { context: 400_000, input: 272_000, output: 32_000 }, 272_000, 0],
+    ["equal", { context: 382_000, output: 32_000 }, 350_000, 0],
+])("learns a cold cap only below the current OpenCode 2 input window: %s", async (_name, limit, before, stored) => {
+    clearModelsDevCache();
+    try {
+        await refreshModelLimitsFromApi({
+            config: {
+                providers: async () => ({
+                    data: {
+                        providers: [
+                            {
+                                id: model.providerID,
+                                models: { [model.id]: { limit } },
+                            },
+                        ],
+                    },
+                }),
+            },
+        } as Parameters<typeof refreshModelLimitsFromApi>[0]);
+        const f = setup();
+        const context = { db: f.db, sessionID: "ses" };
+        expect(resolveContextWindowGeometry(model.providerID, model.id, context)?.usableSoft).toBe(
+            before,
+        );
+        f.begin();
+        f.recovery.observe({
+            sessionID: "ses",
+            model,
+            status: 413,
+            error: "At about 356,000 tokens, this request is too large to start a new session (limit 350,000).",
+        });
+        expect(f.state()).toMatchObject({
+            needs_emergency_recovery: 1,
+            detected_context_limit: stored,
+        });
+        expect(resolveContextWindowGeometry(model.providerID, model.id, context)?.usableSoft).toBe(
+            stored || before,
+        );
+        if (stored) {
+            f.begin("second-refusal");
+            f.recovery.observe({
+                sessionID: "ses",
+                model,
+                status: 413,
+                error: "At about 406,000 tokens, this request is too large to start a new session (limit 400,000).",
+            });
+            expect(f.state()).toMatchObject({
+                needs_emergency_recovery: 1,
+                detected_context_limit: stored,
+            });
+        }
+    } finally {
+        clearModelsDevCache();
+    }
 });
 
 it.each([

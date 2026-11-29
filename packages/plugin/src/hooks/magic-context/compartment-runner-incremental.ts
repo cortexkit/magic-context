@@ -26,7 +26,6 @@ import {
     allocateTurnOneSend,
     blocksSentToHistorian,
     commitTurnOnePublication,
-    publishedFacts,
     readTurnOneFailureCount,
     recordTurnOneCounter,
     selectTurnOneExecution,
@@ -98,11 +97,13 @@ import {
     buildHistorianWindowTooSmallNotice,
     buildStoredCompartmentsInvalidNotice,
     HISTORIAN_BOUNDARY_HEALING_SLACK,
+    selectHistorianFactsForPublication,
     shouldDiscardLastHistorianCompartment,
     validateChunkCoverage,
     validateStoredCompartments,
 } from "./compartment-runner-validation";
 import { producerSourceLocalBudget } from "./derive-budgets";
+import { resolveHistorianDrainBudgetGeometry } from "./historian-drain-gate";
 import {
     clearRepeatedHistorianFailureWarning,
     takeRepeatedHistorianFailureWarning,
@@ -119,6 +120,7 @@ import {
 } from "./historian-prompt-fit";
 import {
     finishHistorianPublishStage,
+    logWeakTailFactPromotion,
     startHistorianPublishStage,
 } from "./historian-publish-stage-logger";
 import { openCodeTurnOneAuthorization, scheduleHistorianTurnTwo } from "./historian-turn-two-step";
@@ -920,7 +922,6 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             );
         }
 
-        const perRunCap = selectPerRunCap(boundarySnapshot);
         if (
             !deps.forceDrainQuota &&
             shouldWaitForNewHistorianHistory(boundarySnapshot, {
@@ -935,12 +936,21 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             );
             return;
         }
-        const usable = Math.max(
-            1,
-            Math.round(
-                (boundarySnapshot.contextLimit * boundarySnapshot.executeThresholdPercentage) / 100,
-            ),
-        );
+        const usagePercentage = deps.drainBudgetUsagePercentage ?? boundarySnapshot.usagePercentage;
+        const { usable, perRunCap } =
+            deps.drainBudgetUsagePercentage === undefined
+                ? {
+                      usable: Math.max(
+                          1,
+                          Math.round(
+                              (boundarySnapshot.contextLimit *
+                                  boundarySnapshot.executeThresholdPercentage) /
+                                  100,
+                          ),
+                      ),
+                      perRunCap: selectPerRunCap(boundarySnapshot),
+                  }
+                : resolveHistorianDrainBudgetGeometry({ ...boundarySnapshot, usagePercentage });
         const reserve = deps.forceDrainQuota
             ? { ok: true as const, reservation: null }
             : reserveProtectedTailDrainTokens({
@@ -948,13 +958,15 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
                   sessionId,
                   runId: crypto.randomUUID(),
                   trueRawTokens: boundarySnapshot.summaryRemovedEligibleTokens,
-                  usagePercentage: boundarySnapshot.usagePercentage,
+                  usagePercentage,
+                  providerRecovery: deps.drainBudgetUsagePercentage !== undefined,
                   usable,
                   perRunCap,
                   executeThresholdPercentage: boundarySnapshot.executeThresholdPercentage,
               });
         if (!reserve.ok) {
-            sessionLog(sessionId, describeProtectedTailDrainBudgetSkip(reserve));
+            if (deps.reportDrainSkip && reserve.drainSkip) deps.reportDrainSkip(reserve.drainSkip);
+            else sessionLog(sessionId, describeProtectedTailDrainBudgetSkip(reserve));
             telemetry.status = "noop";
             telemetry.failureReason = "internal protected-tail drain budget spent";
             return;
@@ -1368,21 +1380,21 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // memory ownership stays with the session decision used to build the prompt.
         const promotionDirectory = sessionDirectory || deps.directory;
 
-        // Unanchored promotion (facts/observations/primers) is skipped in two
-        // distinct weak-boundary cases:
-        //  - discard-last: the provisional tail compartment was dropped, and facts
-        //    are unanchored so persisted-range facts cannot be separated from
-        //    discarded-tail facts; a reworded re-emission next run would double up.
-        //  - forced final keep: a wrapup's actual final chunk persists its
-        //    weak-lookahead tail for coverage, but nothing durable is extracted
-        //    from a boundary the discard-last heuristic would have distrusted.
-        // A wrapup caller may request final weak-lookahead preservation, but the
-        // runner is authoritative: a token-capped chunk (`chunk.hasMore`) still has
-        // more raw history after it, so it must use normal discard-last healing and
-        // promotion.
+        // An unanchored fact could come from the provisional tail, so only facts
+        // anchored to earlier kept compartments are safe to promote on a weak tail.
+        // Observations and primers still skip the entire weak-tail reply.
         const discardedLast = persistedCompartments.length < emittedCompartments.length;
         const weakLookaheadFinalCompartment = forceKeepLastCompartmentForChunk;
         const skipUnanchoredPromotion = discardedLast || weakLookaheadFinalCompartment;
+        const facts = validatedPass.facts;
+        const keptFacts: TurnOneFact[] = selectHistorianFactsForPublication(
+            facts,
+            !skipUnanchoredPromotion
+                ? null
+                : weakLookaheadFinalCompartment
+                  ? Math.min(persistedCompartments.length, emittedCompartments.length - 1)
+                  : persistedCompartments.length,
+        );
 
         // Issue #44: gate promotion behind both `memory.enabled` and
         // `memory.auto_promote`. Without this, historian unconditionally
@@ -1413,17 +1425,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             }
             return true;
         });
-        const unanchoredPromotionSkipReason = discardedLast
+        const weakTailReason = telemetry.discardedLast
             ? "discarded_last"
-            : weakLookaheadFinalCompartment
-              ? "weak_lookahead_final_compartment"
-              : null;
-        if (unanchoredPromotionSkipReason) {
-            sessionLog(
-                sessionId,
-                `historian unanchored promotion skipped: reason=${unanchoredPromotionSkipReason} facts=${validatedPass.facts?.length ?? 0} user_observations=${validatedPass.userObservations?.length ?? 0} primers=${validatedPass.primerCandidates?.length ?? 0} events_publishable=${publishableEvents.length}/${validatedPass.events?.length ?? 0}`,
-            );
-        }
+            : discardedLast
+              ? "unserved_final_compartment"
+              : weakLookaheadFinalCompartment
+                ? "weak_lookahead_final_compartment"
+                : null;
         let promotedFactRefs: Array<{ memoryId: number; content: string }> = [];
         let promotedFactCount = 0;
         let publishedEventCount = 0;
@@ -1533,7 +1541,7 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             persistedIds = durableRows.map((c) => c.id);
             // The historian emits only this chunk's facts. This transaction also commits
             // turn one's publication, once: the activity ledger counts the new
-            // compartments, and the reply's published facts (see `keepPublishedFact`:
+            // compartments, and the reply's selected facts (
             // one tied to a discarded or weak final compartment is dropped and comes
             // back when the next run re-derives those lines) go to one of three places.
             // - `enabled` lane: every published fact becomes a candidate with its
@@ -1546,12 +1554,6 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
             //   publication floor (`recordProtectedTailPublicationFloor`), so a crash
             //   cannot advance past facts that never became memories.
             const memoryAuthorityHere = tsOwnsMemory(db, publicationProjectPath);
-            const keptFacts: TurnOneFact[] = publishedFacts(
-                validatedPass.facts ?? [],
-                persistedCompartments.length,
-                discardedLast,
-                weakLookaheadFinalCompartment ? emittedCompartments.length : null,
-            );
             const candidateFacts =
                 turnOneLane === "enabled"
                     ? memoryEnabled
@@ -1747,6 +1749,13 @@ export async function runCompartmentAgent(deps: HiddenCompartmentRunnerDeps): Pr
         // render time with no LLM pass.
         updateSessionMeta(db, sessionId, { compartmentInProgress: false });
         completedSuccessfully = true;
+        if (weakTailReason) {
+            logWeakTailFactPromotion(sessionId, {
+                reason: weakTailReason,
+                emitted: facts.length,
+                stored: promotedFactCount,
+            });
+        }
 
         // historian_runs telemetry — full success metrics (recorded in finally).
         {

@@ -18,7 +18,11 @@ import {
 import { classifyLocalEmbeddingFailure, type EmbeddingFailure } from "./embedding-failure";
 import { getEmbeddingProviderIdentity } from "./embedding-identity";
 import type { EmbeddingProvider, EmbeddingPurpose } from "./embedding-provider";
-import { EmbeddingWorkerClient, type EmbeddingWorkerReply } from "./embedding-worker-client";
+import {
+    EmbeddingRequestAbortedError,
+    EmbeddingWorkerClient,
+    type EmbeddingWorkerReply,
+} from "./embedding-worker-client";
 import {
     getCachedLocalEmbeddingPooling,
     type LocalEmbeddingPoolingMetadata,
@@ -1161,7 +1165,10 @@ export class LocalEmbeddingProvider implements EmbeddingProvider {
                 this.recordWorkerReply(reply);
                 return reply.vectors ?? texts.map(() => null);
             } catch (error) {
-                this.recordWorkerFailure(error);
+                // A worker failure may settle the request before the caller aborts.
+                if (!(signal?.aborted && error instanceof EmbeddingRequestAbortedError)) {
+                    this.recordWorkerFailure(error);
+                }
                 return texts.map(() => null);
             }
         }

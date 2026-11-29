@@ -175,6 +175,7 @@ import {
 	type PiHistorianOptions,
 	recordPiLiveModel,
 	registerPiContextHandler,
+	sendPiIgnoredNotification,
 	signalPiDeferredHistoryRefresh,
 	signalPiDeferredMaterialization,
 	signalPiSystemHashChange,
@@ -3182,6 +3183,22 @@ async function startPiMagicContextRuntime(
 				message: event.message,
 				compactionOff,
 				hostOverflowCheck,
+				resolveCurrentUsableWindow: (provider, model) => {
+					const selected = ctx.model;
+					if (selected?.provider !== provider || selected.id !== model)
+						return undefined;
+					return resolvePiPressureContextLimit({
+						db,
+						sessionId,
+						model: selected,
+						piContextWindow:
+							ctx.getContextUsage?.()?.contextWindow ?? selected.contextWindow,
+						piContextWindowSource: "catalog",
+					});
+				},
+				notifyOverflow: ctx.hasUI
+					? (text) => sendPiIgnoredNotification(ctx, text)
+					: undefined,
 			});
 			if (recovery.kind === "overflow") {
 				log(

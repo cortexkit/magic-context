@@ -4,6 +4,38 @@
     "header": "CI push workflows run the manifest-derived TypeScript suites. Direct CI commands are recorded by runs_in; files that do not run in CI carry an exclusion reason. The Rust hermetic lane is retired (rust_lane: \"retired\"): transform_mode no longer selects the full-array Rust transform, so no entry has a rust invocation and scripts/run-rust-hermetic-e2e.sh exits 0 with no files selected. The independent rust-dashboard CI job tests the dashboard backend and its database schema compatibility using packages/dashboard/src-tauri/Cargo.lock; it does not revive the retired transform lane. Cargo.lock pins the Rust dependency versions and git revisions. CI mc-module daemon tests and push/release builders use the locked subconscious source to build ck-subc; the scheduled CI builder intentionally probes default-branch HEAD as drift, while test shards consume its prebuilt artifact.",
     "entries": [
         {
+            "path": "tests/cold-request-overflow.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 1 learns the input cap from two OpenAI-compatible HTTP 413 bodies and rewrites the next request under it. PID lsof verifies private stores.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["opencode"]
+        },
+        {
+            "path": "tests/opencode2/cold-request-overflow.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 2 learns the input cap from two OpenAI-compatible HTTP 413 bodies and rewrites the next request under it. The cap applies only to the affected session and model. PID lsof verifies private stores.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE", "OC2-S1"],
+            "hosts": ["opencode2"]
+        },
+        {
+            "path": "tests/repeat-rejection.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 1 provider rejects the oversized tool step, then rejects smaller recovery requests at a lower gateway limit. The scoped live RPC hint is shown only for the first rejection; PID lsof proves throwaway stores.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["opencode"]
+        },
+        {
+            "path": "tests/provider-overflow-drain-budget.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "Real OpenCode 1 provider size rejection with an exhausted historian budget and no bypass; the next turn summarizes, removes the oversized tool result, and fits the mock window. A second arm starts below the bypass exit line. PID lsof proves throwaway stores.",
+            "contract_refs": ["FOLD-UNDER-PRESSURE"],
+            "hosts": ["opencode"]
+        },
+        {
             "path": "tests/dreamer-budget-finalize-oc1.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
@@ -852,6 +884,35 @@
             "behavior": true
         },
         {
+            "path": "tests/historian-kept-facts.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "Real OpenCode 1 and OpenCode 2 publish only the first two facts from a three-compartment mock reply when the final compartment is discarded; host PID lsof proves throwaway store containment.",
+            "contract_refs": [
+                "S2-MIGRATION"
+            ],
+            "hosts": [
+                "opencode",
+                "opencode2"
+            ],
+            "divergences": [
+                {
+                    "host": "pi",
+                    "reason": "Pi shares the parser and fact selection and exercises its own historian publication at unit level.",
+                    "contract_ref": "packages/pi-plugin/src/pi-historian-runner.test.ts"
+                },
+                {
+                    "host": "omp",
+                    "reason": "OMP uses the same historian runner as Pi, whose unit test exercises publication after discarding the last summary.",
+                    "contract_ref": "packages/pi-plugin/src/pi-historian-runner.test.ts"
+                }
+            ],
+            "behavior": true
+        },
+        {
             "path": "tests/subagent-temperature-hosts.test.ts",
             "tier": "ts-only",
             "invocation": {
@@ -1227,6 +1288,21 @@
                 "rust": false
             },
             "rationale": "An image restored from before an OpenCode 2 compaction checkpoint must remain a host Media.Asset even after a restart whose first draft starts with a reasoning-effort system message. From OpenCode 2.3 the system message class has no media member, so that first message cannot determine the host's media representation.",
+            "contract_refs": [
+                "OC2-S1"
+            ],
+            "hosts": [
+                "opencode2"
+            ]
+        },
+        {
+            "path": "tests/opencode2/media-blob-restore.test.ts",
+            "tier": "ts-only",
+            "invocation": {
+                "ts": true,
+                "rust": false
+            },
+            "rationale": "With experimental.media_blob (OpenCode 2.3+) a stored row keeps only a media:<sha256> reference for an attachment or a tool-result image. Restored from before a host compaction checkpoint, each must reach the provider exactly as the host rendered the same row before the fold (the image itself, the host's own [media unavailable] text when the blob is gone, an empty image, text file or folder as the host renders it), in the same process and after a restart, instead of an asset without a payload that fails every later prompt. A restored row keeps its rendering while its replay record is retained; once the record is rebuilt (here after a restart) a deleted blob reads as the host's stand-in. On 2.0 and 2.1 the same steps keep inline rows working. An env-gated arm (MC_E2E_RELEASED_PLUGIN) proves a session the released plugin left stuck recovers. PID lsof verifies private stores.",
             "contract_refs": [
                 "OC2-S1"
             ],

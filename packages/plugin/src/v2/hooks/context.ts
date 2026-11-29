@@ -191,7 +191,7 @@ import { renderUserFacingFailure, userFacingFailureCode } from "../../shared/use
 import { CTX_NOTE_DESCRIPTION, withoutSmartNoteText } from "../../tools/ctx-note/constants";
 import { CTX_NOTE_LIGHT_DESCRIPTION } from "../../tools/light-descriptions";
 import { applyJsonSchemaParameterDescriptions } from "../../tools/parameter-descriptions";
-import { hostMediaAsset, rememberHostMedia } from "../fold/host-media";
+import { rememberHostMedia } from "../fold/host-media";
 import { HostFoldIdle } from "../fold/idle";
 import {
     reclaimInstructionRows,
@@ -219,7 +219,7 @@ import {
 } from "../fold/owner";
 import { hasUnsummarizedBlocks } from "../fold/partial-boundary";
 import { HostFoldPolicy } from "../fold/policy";
-import { restoreRow } from "../fold/restore";
+import { readerRestoreMedia, restoreRow } from "../fold/restore";
 import {
     CHECKPOINT_NOTE,
     hasFoldSummary,
@@ -272,7 +272,7 @@ import {
     modelLimitCacheWarm,
     warmModelLimitCacheFromCatalog,
 } from "./model-limit-cache";
-import { V2OverflowRecovery } from "./overflow-recovery";
+import { notifyV2ProviderOverflow, V2OverflowRecovery } from "./overflow-recovery";
 import { adaptPayload, HEAD_IDS } from "./payload";
 import { interruptBeforeProvider, V2ContextRefusal } from "./refusal";
 import { RestoredRowCache } from "./restore-rows";
@@ -1424,6 +1424,7 @@ async function setupContext(
         database: () => db ?? null,
         compactionOff,
         isHidden: (sessionID) => hiddenChildHook.owns(sessionID),
+        onOverflow: (sessionID) => notifyV2ProviderOverflow(sessionID, openStoreReader),
         onInputTokens: (sessionID, inputTokens, limit) =>
             usage.set(sessionID, {
                 usage: { inputTokens, percentage: limit > 0 ? (inputTokens / limit) * 100 : 100 },
@@ -2844,14 +2845,16 @@ async function setupContext(
             .filter((row) => !retiredInstructions(row))
             .filter((row) => !present.has(row.id))
             .flatMap((row) =>
-                restoreRow(row, draft.model, {
-                    asset: hostMediaAsset,
-                    unavailable: (detail) =>
+                restoreRow(
+                    row,
+                    draft.model,
+                    readerRestoreMedia(reader, (detail) =>
                         sessionLog(
                             draft.sessionID,
                             `v2 restore: attachment replaced by a note row=${detail.rowID} name=${JSON.stringify(detail.name ?? null)} mediaType=${detail.mediaType} reason=${JSON.stringify(detail.reason)}`,
                         ),
-                }),
+                    ),
+                ),
             );
         return [
             // Instruction rows the history boundary covers come first,

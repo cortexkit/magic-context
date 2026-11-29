@@ -70,7 +70,6 @@ import {
 	commitTurnOnePublication,
 	HISTORIAN_FORMAT_INSTRUCTION,
 	parseEnabledTurnOne,
-	publishedFacts,
 	readTurnOneFailureCount,
 	recordTurnOneCounter,
 	registerTurnOneChild,
@@ -131,6 +130,7 @@ import {
 	buildHistorianRepairPrompt,
 	buildHistorianWindowTooSmallNotice,
 	HISTORIAN_BOUNDARY_HEALING_SLACK,
+	selectHistorianFactsForPublication,
 	shouldDiscardLastHistorianCompartment,
 	validateChunkCoverage,
 	validateHistorianOutput,
@@ -156,6 +156,7 @@ import {
 	fitHistorianPrompt,
 	PRODUCER_PROMPT_FIT_FAILURE_PATTERN,
 } from "@magic-context/core/hooks/magic-context/historian-prompt-fit";
+import { logWeakTailFactPromotion } from "@magic-context/core/hooks/magic-context/historian-publish-stage-logger";
 import { readTurnTwoExcerpt } from "@magic-context/core/hooks/magic-context/historian-turn-two-step";
 import { onNoteTrigger } from "@magic-context/core/hooks/magic-context/note-nudger";
 import { persistFilteredNoise } from "@magic-context/core/hooks/magic-context/persist-filtered-noise";
@@ -562,6 +563,8 @@ export interface PiHistorianDeps {
 	) => void | Promise<void>;
 	/** Manual wrapup bypasses the pressure-window quota but keeps no-progress protection. */
 	forceDrainQuota?: boolean;
+	providerRecovery?: boolean;
+	reportDrainSkip?: import("@magic-context/core/hooks/magic-context/historian-drain-gate").HistorianDrainSkipReporter;
 	/** Persist the final weak-lookahead compartment for coverage while skipping promotion. */
 	forceKeepLastCompartment?: boolean;
 	/**
@@ -1119,13 +1122,17 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 						runId: crypto.randomUUID(),
 						trueRawTokens: boundarySnapshot.summaryRemovedEligibleTokens,
 						usagePercentage: boundarySnapshot.usagePercentage,
+						providerRecovery: deps.providerRecovery,
 						usable,
 						perRunCap,
 						executeThresholdPercentage:
 							boundarySnapshot.executeThresholdPercentage,
 					});
 			if (!reserve.ok) {
-				sessionLog(sessionId, describeProtectedTailDrainBudgetSkip(reserve));
+				if (deps.reportDrainSkip && reserve.drainSkip)
+					deps.reportDrainSkip(reserve.drainSkip);
+				else
+					sessionLog(sessionId, describeProtectedTailDrainBudgetSkip(reserve));
 				telemetry.status = "noop";
 				telemetry.failureReason = "internal protected-tail drain budget spent";
 				return;
@@ -1939,11 +1946,19 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			// skips unanchored promotion.
 			const discardedLast = newCompartments.length < emittedCompartments.length;
 			const weakLookaheadFinalCompartment = forceKeepLastCompartmentForChunk;
-			// discard-last runs must also skip unanchored promotion: facts cannot be
-			// attributed to the persisted range, and a reworded re-emission next run
-			// would double-store.
+			// Unanchored facts might come from the provisional tail; only facts
+			// anchored to earlier kept compartments can be promoted on a weak tail.
 			const skipUnanchoredPromotion =
 				discardedLast || weakLookaheadFinalCompartment;
+			const facts = validatedPass.facts;
+			const keptFacts: TurnOneFact[] = selectHistorianFactsForPublication(
+				facts,
+				!skipUnanchoredPromotion
+					? null
+					: weakLookaheadFinalCompartment
+						? Math.min(newCompartments.length, emittedCompartments.length - 1)
+						: newCompartments.length,
+			);
 
 			// Writing facts as memories requires the memory feature AND auto_promote
 			// (parity with OpenCode). History embedding below is NOT gated here: it
@@ -1963,17 +1978,11 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 					return false;
 				return true;
 			});
-			const unanchoredPromotionSkipReason = discardedLast
+			const weakTailReason = discardedLast
 				? "discarded_last"
 				: weakLookaheadFinalCompartment
 					? "weak_lookahead_final_compartment"
 					: null;
-			if (unanchoredPromotionSkipReason) {
-				sessionLog(
-					sessionId,
-					`historian unanchored promotion skipped: reason=${unanchoredPromotionSkipReason} facts=${validatedPass.facts?.length ?? 0} user_observations=${validatedPass.userObservations?.length ?? 0} primers=${validatedPass.primerCandidates?.length ?? 0} events_publishable=${publishableEvents.length}/${validatedPass.events?.length ?? 0}`,
-				);
-			}
 			let promotedFactRefs: Array<{ memoryId: number; content: string }> = [];
 			let promotedFactCount = 0;
 			let publishedEventCount = 0;
@@ -2031,7 +2040,7 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				// The historian emits only this chunk's facts. As in the OpenCode runner,
 				// this transaction also commits turn one's publication, once: the
 				// activity ledger counts the new compartments, and the reply's published
-				// facts (see `keepPublishedFact`: one tied to a discarded or weak final
+				// facts (one tied to a discarded or weak final
 				// compartment is dropped and comes back when the next run re-derives
 				// those lines) go to one of three places.
 				// - `enabled` lane: every published fact becomes a candidate with its
@@ -2046,12 +2055,6 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 				const memoryAuthorityHere = projectPath
 					? tsOwnsMemory(db, projectPath)
 					: false;
-				const keptFacts: TurnOneFact[] = publishedFacts(
-					validatedPass.facts ?? [],
-					newCompartments.length,
-					discardedLast,
-					weakLookaheadFinalCompartment ? emittedCompartments.length : null,
-				);
 				const candidateFacts =
 					turnOneLane === "enabled"
 						? projectMemoryEnabled
@@ -2188,6 +2191,13 @@ export async function runPiHistorian(deps: PiHistorianDeps): Promise<void> {
 			// and must never leave a committed publish marked failed or unsignaled.
 			onPublished?.();
 			completedSuccessfully = true;
+			if (weakTailReason) {
+				logWeakTailFactPromotion(sessionId, {
+					reason: weakTailReason,
+					emitted: facts.length,
+					stored: promotedFactCount,
+				});
+			}
 
 			sessionLog(
 				sessionId,

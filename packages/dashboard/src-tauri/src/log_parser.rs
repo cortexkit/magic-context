@@ -372,7 +372,7 @@ fn trailing_token(input: &str, end: usize) -> Option<(usize, &str)> {
                 while slash_start > 0 && bytes[slash_start - 1] == b'\\' {
                     slash_start -= 1;
                 }
-                if (index - 1 - slash_start) % 2 == 0 {
+                if (index - 1 - slash_start).is_multiple_of(2) {
                     quoted = !quoted;
                 }
                 index = slash_start;

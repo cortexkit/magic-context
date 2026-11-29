@@ -1,5 +1,5 @@
 import { promptAsyncAndWaitForIdle } from "../../shared/prompt-async-transport";
-import { drainNotifications } from "../../shared/rpc-notifications";
+import { drainNotifications, registerNotificationSink } from "../../shared/rpc-notifications";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 /// <reference types="bun-types" />
 
@@ -2036,6 +2036,77 @@ describe("createEventHandler — compaction-off overflow gating (issue #266 S3)"
     const OVERFLOW_ERROR =
         "This model's maximum context length is 120000 tokens. Please reduce the length of the messages.";
 
+    it.each([
+        ["small", { context: 200_000, output: 32_000 }, 0],
+        ["large", { context: 1_000_000, output: 32_000 }, 350_000],
+        ["declared input", { context: 400_000, input: 272_000, output: 32_000 }, 0],
+    ])("only learns a smaller cold cap from either OpenCode 1 event: %s", async (_name, limit, stored) => {
+        useTempDataHome("cold-cap-event-");
+        await refreshModelLimitsFromApi({
+            config: {
+                providers: async () => ({
+                    data: {
+                        providers: [
+                            {
+                                id: "gw",
+                                models: { current: { limit } },
+                            },
+                        ],
+                    },
+                }),
+            },
+        } as Parameters<typeof refreshModelLimitsFromApi>[0]);
+        const deps = createDeps(new Map());
+        const error = {
+            name: "ContextOverflowError",
+            data: {
+                message:
+                    "At about 356,000 tokens, this request is too large to start a new session (limit 350,000).",
+            },
+        };
+        const handler = createEventHandler({
+            ...deps,
+            getLiveModel: (id) =>
+                id === "ses-error" ? { providerID: "gw", modelID: "current" } : undefined,
+        });
+        try {
+            await handler({
+                event: { type: "session.error", properties: { sessionID: "ses-error", error } },
+            });
+            await handler({
+                event: { type: "session.error", properties: { sessionID: "unrouted", error } },
+            });
+            expect(getOverflowState(deps.db, "unrouted")).toMatchObject({
+                needsEmergencyRecovery: true,
+                detectedContextLimit: 0,
+            });
+            await handler({
+                event: {
+                    type: "message.updated",
+                    properties: {
+                        info: {
+                            id: "msg-error",
+                            sessionID: "ses-message",
+                            role: "assistant",
+                            providerID: "gw",
+                            modelID: "current",
+                            error,
+                        },
+                    },
+                },
+            });
+            for (const id of ["ses-error", "ses-message"]) {
+                expect(getOverflowState(deps.db, id)).toMatchObject({
+                    needsEmergencyRecovery: true,
+                    detectedContextLimit: stored,
+                    detectedContextLimitProvenance: stored ? "prompt_only" : "unknown",
+                });
+            }
+        } finally {
+            clearModelsDevCache();
+        }
+    });
+
     function readOverflowState(sessionId: string): {
         needsEmergencyRecovery: number;
         detectedContextLimit: number;
@@ -2068,6 +2139,143 @@ describe("createEventHandler — compaction-off overflow gating (issue #266 S3)"
         const state = readOverflowState("ses-on");
         expect(state.needsEmergencyRecovery).toBe(1);
         expect(state.detectedContextLimit).toBe(120000);
+    });
+
+    it.each([
+        "message.updated",
+        "session.error",
+    ])("shows a resend hint from %s when that is the only rejection event", async (eventType) => {
+        useTempDataHome("context-event-overflow-single-carrier-");
+        const handler = createEventHandler(createDeps(new Map()));
+        const sessionID = `ses-notice-only-${eventType}`;
+        const toasts: unknown[] = [];
+        const detach = registerNotificationSink({
+            sessionId: sessionID,
+            protocol: 2,
+            send: (notice) => toasts.push(notice.payload.message),
+        });
+        const assistant = (error?: string) =>
+            handler({
+                event: {
+                    type: "message.updated",
+                    properties: { info: { id: "msg-001", role: "assistant", sessionID, error } },
+                },
+            });
+        try {
+            if (eventType === "message.updated") await assistant(OVERFLOW_ERROR);
+            else {
+                await assistant();
+                await handler({
+                    event: {
+                        type: "session.error",
+                        properties: { sessionID, error: OVERFLOW_ERROR },
+                    },
+                });
+            }
+            expect(toasts).toEqual([
+                "The provider rejected this request as too large. Send your message again; Magic Context makes room first.",
+            ]);
+        } finally {
+            detach();
+        }
+    });
+
+    it("skips the resend hint when a registered internal child has no parent metadata yet", async () => {
+        useTempDataHome("context-event-overflow-hidden-carrier-");
+        const sessionID = "ses-notice-hidden-no-meta";
+        const deps = createDeps(new Map());
+        const handler = createEventHandler({
+            ...deps,
+            internalChildSessions: new Set([sessionID]),
+        });
+        const send = mock(() => {});
+        const detach = registerNotificationSink({ sessionId: sessionID, protocol: 2, send });
+        try {
+            await handler({
+                event: {
+                    type: "message.updated",
+                    properties: {
+                        info: {
+                            id: "msg-001",
+                            role: "assistant",
+                            sessionID,
+                            error: OVERFLOW_ERROR,
+                        },
+                    },
+                },
+            });
+            expect(getOrCreateSessionMeta(deps.db, sessionID).isSubagent).toBe(false);
+            expect(send).not.toHaveBeenCalled();
+        } finally {
+            detach();
+        }
+    });
+
+    it("shows a live resend hint once per provider rejection, to its primary terminal only", async () => {
+        useTempDataHome("context-event-overflow-hint-");
+        const handler = createEventHandler({
+            ...createDeps(new Map()),
+            internalChildSessions: new Set(),
+        });
+        const hint =
+            "The provider rejected this request as too large. Send your message again; Magic Context makes room first.";
+        const primary = "ses-overflow-notice-primary";
+        const child = "ses-overflow-notice-child";
+        const hidden = "ses-overflow-notice-hidden";
+        const live: unknown[] = [];
+        const other: unknown[] = [];
+        const detach = [primary, child, hidden].map((sessionId) =>
+            registerNotificationSink({
+                sessionId,
+                protocol: 2,
+                send: (notice) =>
+                    (sessionId === primary ? live : other).push(notice.payload.message),
+            }),
+        );
+        const message = (sessionID: string, id: string, error?: unknown) =>
+            handler({
+                event: {
+                    type: "message.updated",
+                    properties: { info: { role: "assistant", sessionID, id, error } },
+                },
+            });
+        const sessionError = (sessionID: string, error: unknown) =>
+            handler({
+                event: { type: "session.error", properties: { sessionID, error } },
+            });
+        const create = (id: string, title: string) =>
+            handler({
+                event: {
+                    type: "session.created",
+                    properties: { info: { id, parentID: primary, title } },
+                },
+            });
+        try {
+            await message(primary, "msg-001");
+            await sessionError(primary, OVERFLOW_ERROR);
+            await message(primary, "msg-001", OVERFLOW_ERROR);
+            expect(live).toEqual([hint]);
+
+            await message(primary, "msg-002", OVERFLOW_ERROR);
+            await sessionError(primary, OVERFLOW_ERROR);
+            expect(live).toEqual([hint, hint]);
+
+            await message(primary, "msg-003", { statusCode: 429, message: OVERFLOW_ERROR });
+            await message(primary, "msg-004", { statusCode: 503, message: "Service unavailable" });
+            await create(child, "Task child");
+            await create(hidden, "magic-context-historian");
+            await message(child, "msg-005", OVERFLOW_ERROR);
+            await message(hidden, "msg-006", OVERFLOW_ERROR);
+            expect(live).toEqual([hint, hint]);
+            expect(other).toEqual([]);
+            expect(
+                drainNotifications(0, primary, { sessionOnly: true }).some(
+                    ({ payload }) => payload.message === hint,
+                ),
+            ).toBe(false);
+        } finally {
+            for (const unregister of detach) unregister();
+        }
     });
 
     it("uses model identity carried by session.error instead of a prior session model", async () => {

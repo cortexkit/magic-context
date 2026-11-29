@@ -43,6 +43,8 @@ type Row = {
     /** The model an assistant row was answered by, when not the fixture's first model. */
     model?: string;
     metadata?: Record<string, unknown>;
+    /** A user row's stored attachments (`files`), exactly as the host stores them. */
+    files?: unknown[];
     /** A completed tool call this assistant row made, rendered as the host renders tool steps. */
     tool?: { name: string; input: Record<string, unknown>; output: string };
     /** The model's reasoning for this assistant row, stored before its text. */
@@ -223,6 +225,7 @@ export async function oc2ContextFixture(
                   text: row.text,
                   time: { created: row.created },
                   ...(row.metadata ? { metadata: row.metadata } : {}),
+                  ...(row.files ? { files: row.files } : {}),
               };
     const persist = () => {
         raw.prepare(

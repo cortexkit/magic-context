@@ -41,15 +41,23 @@ export default {
             hiddenHook.apply(draft);
         });
         let agentsReady: Promise<void> | undefined;
-        const executor = await createV2HiddenCompletionExecutor({ ...context.session, removeSession: nativeSessionRemove(context.session) }, {
-            db: hiddenDb,
-            projectIdentity: context.location.directory,
-            directory: context.location.directory,
-            hook: hiddenHook,
-            ensureAgent: () => (agentsReady ??= context.agent.reload()),
-            openReader: () => new V2StoreReader(gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest")),
-            generation: "s3-proof-generation",
-        });
+        const executor = await createV2HiddenCompletionExecutor(
+            {
+                ...context.session,
+                createHolder: (input) => context.session.create(input),
+                removeSession: nativeSessionRemove(context.session),
+            },
+            {
+                db: hiddenDb,
+                projectIdentity: context.location.directory,
+                directory: context.location.directory,
+                hook: hiddenHook,
+                hostVersion: context.app?.version,
+                ensureAgent: () => (agentsReady ??= context.agent.reload()),
+                openReader: () => new V2StoreReader(gaDatabasePath(getDataDir(), process.env.OPENCODE_CHANNEL ?? "latest")),
+                generation: "s3-proof-generation",
+            },
+        );
         await context.session.hook("generate", async (draft: any) => {
             const command = text(draft);
             if (command === calibrationPrompt && calibrationSystem) { draft.system = structuredClone(calibrationSystem); return; }

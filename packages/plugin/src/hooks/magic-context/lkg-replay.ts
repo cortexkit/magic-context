@@ -345,6 +345,14 @@ function outputMessageIsPostAnchor(
     return linkedIndex === undefined ? null : linkedIndex > anchorIndex;
 }
 
+function canCountWithoutToJSON(value: object): boolean {
+    try {
+        return !("toJSON" in value);
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Build the replay prefix and serialize it once. The returned `jsonPrefix` is
  * the exact artifact stored in the last-known-good replay entry; callers must
@@ -434,6 +442,7 @@ export function buildLkgPrefix(
         .map((message) => message.contentDigest?.() ?? null);
     if (inputContentDigests.some((digest) => digest === null)) return null;
     const prefix: MessageLike[] = [];
+    let canCountFromArray = canCountWithoutToJSON(prefix);
     for (const message of output) {
         const postAnchor = completeOutput
             ? false
@@ -454,7 +463,11 @@ export function buildLkgPrefix(
         // same request; tool metadata such as workspace diagnostics made the
         // snapshot hundreds of MiB, too large to keep, and serializing it cost
         // every pass.
-        if (!postAnchor) prefix.push(providerVisibleMessage(message));
+        if (!postAnchor) {
+            const visible = providerVisibleMessage(message);
+            canCountFromArray &&= canCountWithoutToJSON(visible);
+            prefix.push(visible);
+        }
     }
     let jsonPrefix: string;
     try {
@@ -463,16 +476,16 @@ export function buildLkgPrefix(
     } catch {
         return null;
     }
+    // Code can add a root hook after the first check. The hook can remove itself before this check.
+    // The array count is a fast path. The parsed JSON gives the correct count.
+    canCountFromArray &&= canCountWithoutToJSON(prefix);
     return {
         anchorIndex,
         anchorMessageId,
         inputIdSeq: validIds.slice(0, anchorIndex + 1),
         inputContentDigests: inputContentDigests as string[],
         jsonPrefix,
-        // This is the array just serialized, not the number of input messages:
-        // synthesis and drops can change the output length. A custom array
-        // serializer must still be counted from its actual serialized value.
-        prefixMessageCount: "toJSON" in prefix ? undefined : prefix.length,
+        prefixMessageCount: canCountFromArray ? prefix.length : undefined,
     };
 }
 
