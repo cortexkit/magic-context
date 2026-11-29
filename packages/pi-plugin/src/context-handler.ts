@@ -234,6 +234,7 @@ import {
 	invalidateCleanLkgRecoveryFence,
 	LkgRecoveryFenceError,
 } from "@magic-context/core/hooks/magic-context/lkg-recovery-fence";
+import type { LkgSlot } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import {
 	markNoteNudgeDelivered,
 	observeNoteNudgeServe,
@@ -414,6 +415,7 @@ import {
 import { adaptPiAppendCompaction } from "./pi-append-compaction";
 import {
 	PI_CONTEXT_BUDGET,
+	PI_LATE_LKG_RECOVERY,
 	PiContextDeadlineError,
 	PiHistorianJoinDeadlineError,
 } from "./pi-context-budget";
@@ -7603,6 +7605,7 @@ export function registerPiContextHandler(
 				// refused output would stay saved as the last good request. Statements
 				// after it are guarded or run through afterCapture; only the outcome
 				// clock's own checks may still end the invocation.
+				let committedSlot: LkgSlot | undefined;
 				try {
 					// Preserve unreadable or newer-version session replay JSON rather than
 					// overwrite state this build cannot interpret. The transformed request can still be served.
@@ -7614,6 +7617,9 @@ export function registerPiContextHandler(
 								...(result.servedTagNumbers ?? []),
 							]),
 						assertCurrentPass: budget.assertOutcome,
+						onCommitted: (slot) => {
+							committedSlot = slot;
+						},
 						hostEnvelopeSignature,
 						snapshot: lkgPassSnapshot,
 						outputMessages,
@@ -7635,9 +7641,23 @@ export function registerPiContextHandler(
 					// Publication failure cannot admit an expired, cancelled or superseded context invocation.
 					if (error instanceof LkgRecoveryFenceError)
 						throw new PiServedIdentityError(error);
+					const savedTooLate =
+						error instanceof PiContextDeadlineError &&
+						budget.remainingOutcome() === 0
+							? committedSlot
+							: undefined;
+					if (savedTooLate) {
+						budget.recovery = PI_LATE_LKG_RECOVERY;
+						sessionLog(
+							sessionId,
+							`LKG/served publication: ${PI_LATE_LKG_RECOVERY}; elapsed=${Math.round(budget.elapsed())}ms`,
+						);
+					}
 					try {
-						invalidateCleanLkgRecoveryFence(sessionId, () =>
-							loadPersistedLkgSlot(options.db, sessionId),
+						// Commit evidence identifies the generation; it does not certify replay.
+						invalidateCleanLkgRecoveryFence(
+							sessionId,
+							() => savedTooLate ?? loadPersistedLkgSlot(options.db, sessionId),
 						);
 					} catch (fenceError) {
 						throw new PiServedIdentityError(fenceError);

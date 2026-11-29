@@ -25,6 +25,8 @@ export const PI_CONTEXT_BUDGET = {
 	searchMs: 3_000,
 } as const;
 
+export const PI_LATE_LKG_RECOVERY = "request saved; too late to hand over";
+
 export class PiContextDeadlineError extends Error {}
 
 /**
