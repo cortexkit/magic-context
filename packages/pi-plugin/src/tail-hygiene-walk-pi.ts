@@ -1130,13 +1130,14 @@ export function refreshPiTailHygieneBaseline(
 	const rawMeasured = measurePiTailHygiene(input);
 	input.assertWork?.();
 	const hygieneUnitsVersion = input.hygieneUnitsVersion ?? 1;
-	// A failed measurement invalidates totals, not their calibration. Keep the
-	// saved ratios unless the durable units changed while the baseline was stale.
+	const unitsMatch =
+		input.previous?.hygieneUnitsVersion === hygieneUnitsVersion;
+	// A cache bust always freezes the current calibration for the new cycle.
+	// A defer keeps the saved ratios unless accounting failed and the units changed.
 	const frozenCalibration =
 		input.previous &&
-		(input.rebuildBaseline
-			? input.previous.hygieneUnitsVersion === hygieneUnitsVersion
-			: !input.cacheBusting)
+		!input.cacheBusting &&
+		(!input.rebuildBaseline || unitsMatch)
 			? {
 					toolsRatio: input.previous.toolsRatio,
 					proseRatio: input.previous.proseRatio,

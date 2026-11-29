@@ -23,6 +23,7 @@ import * as logger from "@magic-context/core/shared/logger";
 import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
+	signalPiPendingMaterialization,
 } from "./context-handler";
 import { setPiTransformTimingObserver } from "./context-perf-hooks";
 import {
@@ -396,30 +397,36 @@ test("after a skip the first measured defer re-arms Channel 2 without comparing 
 	}
 });
 
+function persistCalibration(
+	db: ReturnType<typeof createTestDb>,
+	sessionId: string,
+	toolsRatio: number,
+	proseRatio: number,
+) {
+	db.prepare(
+		`UPDATE session_meta SET deferred_execute_state = json_set(COALESCE(deferred_execute_state, '{}'), '$.magicContextTokenizerCalibration.active', json(?)) WHERE session_id = ?`,
+	).run(
+		JSON.stringify({
+			revision: `fixture-${toolsRatio}`,
+			providerId: "fixture",
+			modelId: "fixture",
+			systemRatio: 1,
+			toolsRatio,
+			proseRatio,
+			source: "seed",
+		}),
+		sessionId,
+	);
+}
+
 test("a defer after skipped accounting re-freezes with the previous ratios when the units match", async () => {
 	const sessionId = "pi-accounting-frozen-ratios";
 	const f = fixture(sessionId);
 	const input = prose(41);
-	function persistCalibration(toolsRatio: number, proseRatio: number) {
-		f.db
-			.prepare(
-				`UPDATE session_meta SET deferred_execute_state = json_set(COALESCE(deferred_execute_state, '{}'), '$.magicContextTokenizerCalibration.active', json(?)) WHERE session_id = ?`,
-			)
-			.run(
-				JSON.stringify({
-					revision: `fixture-${toolsRatio}`,
-					providerId: "fixture",
-					modelId: "fixture",
-					systemRatio: 1,
-					toolsRatio,
-					proseRatio,
-					source: "seed",
-				}),
-				sessionId,
-			);
-	}
 	try {
-		await f.serve(input, "fast", () => persistCalibration(2, 3));
+		await f.serve(input, "fast", () =>
+			persistCalibration(f.db, sessionId, 2, 3),
+		);
 		const bytes = await f.serve(input);
 		const previous = getPiChannel1Baseline(sessionId);
 		if (!previous) throw new Error("missing prior measurement");
@@ -428,7 +435,7 @@ test("a defer after skipped accounting re-freezes with the previous ratios when 
 			toolsRatio: 2,
 			proseRatio: 3,
 		});
-		persistCalibration(4, 5);
+		persistCalibration(f.db, sessionId, 4, 5);
 		expect(await f.serve(input, "entry")).toBe(bytes);
 		expect(getPiChannel1Baseline(sessionId)?.evaluable).toBe(false);
 		expect(await f.serve(input)).toBe(bytes);
@@ -443,6 +450,49 @@ test("a defer after skipped accounting re-freezes with the previous ratios when 
 		expect(measured?.toolsRatio).toBe(2);
 		expect(measured?.proseRatio).toBe(3);
 		expect(measured?.baselineT).toBe(previous.baselineT);
+	} finally {
+		f.clean();
+	}
+});
+
+test("a cache bust after skipped accounting adopts the current ratios even when the units match", async () => {
+	const sessionId = "pi-accounting-bust-after-skip";
+	const f = fixture(sessionId);
+	const input = reclaimableToolHistory();
+	try {
+		const bytes = await f.serve(input, "fast", () =>
+			persistCalibration(f.db, sessionId, 2, 3),
+		);
+		const previous = getPiChannel1Baseline(sessionId);
+		if (!previous) throw new Error("missing prior measurement");
+		expect(previous).toMatchObject({
+			hygieneUnitsVersion: 2,
+			toolsRatio: 2,
+			proseRatio: 3,
+		});
+		expect(await f.serve(input, "entry")).toBe(bytes);
+		expect(previous.evaluable).toBe(false);
+
+		const oldOutput = getTagsBySession(f.db, sessionId).find(
+			(row) => row.type === "tool" && row.messageId === "call-0",
+		);
+		if (!oldOutput) throw new Error("missing reclaimable tool output");
+		queuePendingOp(f.db, sessionId, oldOutput.tagNumber, "drop");
+		signalPiPendingMaterialization(sessionId);
+		const rebuilt = await f.serve(input, "fast", () => {
+			// Supply the calibration chosen by the new cache cycle before accounting.
+			persistCalibration(f.db, sessionId, 4, 5);
+		});
+		expect(rebuilt).not.toBe(bytes);
+		const refresh = f.refresh.mock.calls.at(-1)?.[0];
+		expect(refresh?.cacheBusting).toBe(true);
+		expect(refresh?.rebuildBaseline).toBe(true);
+		expect(refresh?.hygieneUnitsVersion).toBe(2);
+		const measured = getPiChannel1Baseline(sessionId);
+		expect(measured?.baselineGeneration).toBe(previous.baselineGeneration + 1);
+		expect(measured?.hygieneUnitsVersion).toBe(2);
+		expect(measured?.toolsRatio).toBe(4);
+		expect(measured?.proseRatio).toBe(5);
 	} finally {
 		f.clean();
 	}
