@@ -1409,6 +1409,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_sqlite_has_wal_reset_fix() {
+        let conn = Connection::open_in_memory().expect("open temporary SQLite database");
+        let version: String = conn
+            .query_row("SELECT sqlite_version()", [], |row| row.get(0))
+            .expect("read bundled SQLite version");
+        println!("Bundled SQLite: {version}");
+        let parts: Vec<u32> = version
+            .split('.')
+            .map(|part| part.parse().expect("numeric SQLite version component"))
+            .collect();
+        assert!(
+            parts.as_slice() >= &[3, 51, 3],
+            "SQLite {version} predates the WAL-reset fix required by this build (3.51.3)"
+        );
+    }
+
+    #[test]
     #[ignore = "explicit offline backup only; never opens a live store"]
     fn offline_copy_version_three_migration_preserves_every_session() {
         use sha2::{Digest, Sha256};
