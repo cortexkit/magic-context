@@ -1,7 +1,6 @@
 import { getLastCompartmentEndMessageId } from "../../features/magic-context/compartment-storage";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { readSessionMeta } from "../../features/magic-context/storage-meta-session";
-import { type ContextEvent, isContextRevert } from "../hooks/context-event-types";
 import { HEAD_IDS } from "../hooks/payload";
 import type { SessionContext, V2Context, V2Message } from "../hooks/types";
 import {
@@ -240,11 +239,12 @@ export class NativeFoldReplay {
         this.sources.set(sessionID, source);
         this.account(sessionID);
     }
-    onEvent(event: ContextEvent): void {
+    onEvent(event: { type?: string; data?: { sessionID?: string; to?: string } }): void {
         const sessionID = event.data?.sessionID;
         if (
             sessionID &&
-            (isContextRevert(event.type) || event.type === "session.message.content.updated")
+            (event.type?.startsWith("session.revert.") ||
+                event.type === "session.message.content.updated")
         )
             this.invalidate(sessionID);
     }

@@ -1,4 +1,5 @@
-import { isRecord } from "../../shared/record-type-guard";
+// The type check gives an error if you compare a ContextEvent type with an unlisted name.
+// This check does not apply to helpers that use { type: string } or to prefix checks.
 
 export const OUTPUT_DELTA_TYPES = [
     "session.text.delta",
@@ -35,32 +36,11 @@ export const CONTEXT_EVENT_TYPES = [
     TOOL_INPUT_STARTED,
 ] as const;
 
-// The v2 host does not publish these names. Keep support for older event producers.
-const UNSUBSCRIBED_TYPES = ["session.error", "session.revert.started"] as const;
-type ContextEventType = (typeof CONTEXT_EVENT_TYPES)[number] | (typeof UNSUBSCRIBED_TYPES)[number];
+type ContextEvent = { type: (typeof CONTEXT_EVENT_TYPES)[number] };
+const requestedTypes: ReadonlySet<string | undefined> = new Set(CONTEXT_EVENT_TYPES);
 
-export interface ContextEvent {
-    type: ContextEventType;
-    data?: {
-        sessionID?: string;
-        assistantMessageID?: string;
-        error?: unknown;
-        revert?: { messageID?: unknown };
-        to?: string;
-        delta?: unknown;
-        text?: unknown;
-    };
-}
-
-const dispatchableTypes: ReadonlySet<unknown> = new Set([
-    ...CONTEXT_EVENT_TYPES,
-    ...UNSUBSCRIBED_TYPES,
-]);
-
-export function isContextEvent(value: unknown): value is ContextEvent {
-    return isRecord(value) && dispatchableTypes.has(value.type);
-}
-
-export function isContextRevert(type: ContextEventType): boolean {
-    return type === "session.revert.started" || REVERT_TYPES.some((name) => name === type);
+export function isRequestedContextEventType(
+    type: string | undefined,
+): type is ContextEvent["type"] {
+    return requestedTypes.has(type);
 }

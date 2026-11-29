@@ -16,7 +16,7 @@ import {
 } from "../../hooks/magic-context/provider-overflow-notice";
 import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { pushLiveNotification } from "../../shared/rpc-notifications";
-import { type ContextEvent, OVERFLOW_SUBSCRIPTION_TYPES } from "./context-event-types";
+import { OVERFLOW_SUBSCRIPTION_TYPES } from "./context-event-types";
 import { hiddenTerminalError } from "./hidden-terminal-error";
 
 type Model = { providerID: string; id: string };
@@ -92,7 +92,10 @@ export class V2OverflowRecovery {
     }
 
     observeTerminal(
-        event: ContextEvent,
+        event: {
+            type?: string;
+            data?: { sessionID?: string; assistantMessageID?: string; error?: unknown };
+        },
         readStep: (
             sessionID: string,
             messageID?: string,

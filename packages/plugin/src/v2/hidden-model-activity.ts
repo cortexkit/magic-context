@@ -1,6 +1,5 @@
 import { isRecord } from "../shared/record-type-guard";
 import {
-    type ContextEvent,
     OUTPUT_DELTA_TYPES,
     OUTPUT_END_TYPES,
     TOOL_INPUT_STARTED,
@@ -17,16 +16,17 @@ export class HiddenModelActivity {
         };
     }
 
-    observe(event: ContextEvent): void {
+    observe(event: unknown): void {
         if (!isRecord(event) || !isRecord(event.data)) return;
         const { sessionID, delta, text } = event.data;
         if (typeof sessionID !== "string") return;
+        const type = String(event.type);
         const streamed =
-            OUTPUT_DELTA_TYPES.some((name) => name === event.type) &&
+            OUTPUT_DELTA_TYPES.some((name) => name === type) &&
             typeof delta === "string" &&
             delta.length > 0;
         const ended =
-            OUTPUT_END_TYPES.some((name) => name === event.type) &&
+            OUTPUT_END_TYPES.some((name) => name === type) &&
             typeof text === "string" &&
             text.length > 0;
         if (streamed || ended || event.type === TOOL_INPUT_STARTED) {

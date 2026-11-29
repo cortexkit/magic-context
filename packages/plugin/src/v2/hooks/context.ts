@@ -249,7 +249,7 @@ import {
     syntheticCandidates,
 } from "./channel2";
 import { registerV2Commands } from "./commands";
-import { CONTEXT_EVENT_TYPES, isContextEvent, isContextRevert } from "./context-event-types";
+import { CONTEXT_EVENT_TYPES, isRequestedContextEventType } from "./context-event-types";
 import { stripCopiedTagNotation } from "./copied-tag-notation";
 import { DeletedSessionTombstones } from "./deleted-session-tombstones";
 import { resolveManualDreamTask, runManualDreamNow } from "./dream-manual";
@@ -2131,19 +2131,30 @@ async function setupContext(
         while (!usageController.signal.aborted) {
             const subscribedAt = Date.now();
             try {
-                for await (const event of context.event.subscribe({
+                for await (const value of context.event.subscribe({
                     signal: usageController.signal,
                     types: CONTEXT_EVENT_TYPES,
                 })) {
                     if (usageController.signal.aborted) break;
-                    // OpenCode 2.0.22 and 2.1.0 ignore the subscription types.
-                    if (!isContextEvent(event)) continue;
+                    const event = value as {
+                        type?: string;
+                        data?: {
+                            sessionID?: string;
+                            assistantMessageID?: string;
+                            error?: unknown;
+                            revert?: { messageID?: unknown };
+                            to?: string;
+                        };
+                    };
                     try {
                         hiddenModelActivity.observe(event);
+                        const type = isRequestedContextEventType(event.type)
+                            ? event.type
+                            : undefined;
                         // A provider or model reload can change the limit for the same
                         // model key. Drop the one-time catalog reads so the next pass
                         // re-reads the live limit.
-                        if (event.type === "provider.updated" || event.type === "model.updated") {
+                        if (type === "provider.updated" || type === "model.updated") {
                             queriedModels.clear();
                             continue;
                         }
@@ -2163,18 +2174,18 @@ async function setupContext(
                                 reader.close();
                             }
                         });
-                        if (event.type === "session.revert.staged" && db) {
+                        if (type === "session.revert.staged" && db) {
                             revertMessageCleanup.captureStageProof(
                                 sessionID,
                                 event.data.revert?.messageID,
                             );
                         }
-                        if (event.type === "session.revert.cleared") {
+                        if (type === "session.revert.cleared") {
                             revertMessageCleanup.discardStageProof(sessionID);
                         }
-                        if (event.type === "session.deleted")
+                        if (type === "session.deleted")
                             revertMessageCleanup.forgetSession(sessionID);
-                        if (event.type === "session.revert.committed") {
+                        if (type === "session.revert.committed") {
                             dropServedRecord(sessionID, "host_edit");
                             if (db) {
                                 // Rebuild the search index after the host deletes stored rows;
@@ -2209,15 +2220,15 @@ async function setupContext(
                             }
                         }
                         if (
-                            event.type === "session.execution.started" ||
-                            event.type === "session.execution.interrupted"
+                            type === "session.execution.started" ||
+                            type === "session.execution.interrupted"
                         ) {
                             hostFoldIdle?.active(sessionID);
                             continue;
                         }
                         if (
-                            isContextRevert(event.type) ||
-                            event.type === "session.message.content.updated"
+                            event.type?.startsWith("session.revert.") ||
+                            type === "session.message.content.updated"
                         ) {
                             nativeFoldReplay?.onEvent(event);
                             restoredRows.forget(sessionID);
@@ -2225,9 +2236,9 @@ async function setupContext(
                             generateReplay.forget(sessionID);
                         }
                         if (
-                            event.type === "session.step.started" ||
-                            event.type === "session.step.ended" ||
-                            event.type === "session.step.failed"
+                            type === "session.step.started" ||
+                            type === "session.step.ended" ||
+                            type === "session.step.failed"
                         ) {
                             const messageID = event.data.assistantMessageID;
                             if (typeof messageID === "string")
@@ -2237,7 +2248,7 @@ async function setupContext(
                         // binding 400 or a refusal of the latest turn's thinking
                         // may reach this loop only that way.
                         if (
-                            event.type === "session.step.failed" &&
+                            type === "session.step.failed" &&
                             !armLatestThinkingFromEvent(sessionID, event.data.error)
                         )
                             armBindingRecoveryFromEvent(
@@ -2245,20 +2256,21 @@ async function setupContext(
                                 event.data.error,
                                 "session.step.failed",
                             );
+                        const terminalType = event.type === "session.error" ? event.type : type;
                         if (
-                            event.type === "session.error" ||
-                            event.type === "session.execution.failed"
+                            terminalType === "session.error" ||
+                            terminalType === "session.execution.failed"
                         ) {
                             hostFoldIdle?.active(sessionID);
                             const error = hiddenTerminalError(event);
                             if (error !== undefined) hiddenSessionErrors.set(sessionID, error);
                             if (error !== undefined && db && !compactionOff) {
                                 if (!armLatestThinkingFromEvent(sessionID, error))
-                                    armBindingRecoveryFromEvent(sessionID, error, event.type);
+                                    armBindingRecoveryFromEvent(sessionID, error, terminalType);
                             }
                             continue;
                         }
-                        if (event.type === "session.deleted") {
+                        if (type === "session.deleted") {
                             recoveredInstructions.delete(sessionID);
                             overflowRecovery.forget(sessionID);
                             hostFoldIdle?.active(sessionID);
@@ -2316,7 +2328,7 @@ async function setupContext(
                                 );
                             continue;
                         }
-                        if (event.type !== "session.execution.succeeded") continue;
+                        if (type !== "session.execution.succeeded") continue;
                         const model = liveModels.get(sessionID);
                         if (model) {
                             await recordUsage({
@@ -2338,7 +2350,7 @@ async function setupContext(
                         }
                     } catch (error) {
                         log(
-                            `[magic-context] v2 event handler failed (type=${event.type}, session=${event.data?.sessionID ?? "none"})`,
+                            `[magic-context] v2 event handler failed (type=${event.type ?? "unknown"}, session=${event.data?.sessionID ?? "none"})`,
                             error,
                         );
                     }
