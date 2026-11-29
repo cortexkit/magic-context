@@ -133,6 +133,164 @@ function measuredBand(u: number, t: number): string {
 	return channel1.fire ? channel1.level : "quiet";
 }
 
+describe("Pi tail hygiene work cutoff", () => {
+	function attributionFixture() {
+		const tools = Array.from({ length: 300 }, (_, index) =>
+			toolMass(`owner-${index}`, `output ${index}`, index + 1),
+		);
+		const messages = tools.flatMap((tool) => tool.messages);
+		const active = tools.map((tool) => tool.tag);
+		const dropped = active.map(
+			(row): TagEntry => ({ ...row, status: "dropped" }),
+		);
+		return {
+			input: {
+				messages,
+				stableId: withStableIds(
+					messages,
+					tools.flatMap((tool) => tool.ids),
+				),
+				protectedTagNumbers: new Set<number>(),
+			},
+			active,
+			dropped,
+		};
+	}
+
+	it("abandoning attribution updates cannot leave a partially updated cache entry", () => {
+		const { input, active, dropped } = attributionFixture();
+		const measure = (
+			tags: readonly TagEntry[],
+			tagCacheKey: object,
+			assertWork?: () => void,
+		) => measurePiTailHygiene({ ...input, tags, tagCacheKey, assertWork });
+		const cold = measure(active, {});
+		expect(cold.u).toBeGreaterThan(0);
+		// Warm both projections so counting checkpoints and the trials take the
+		// same route into the attribution delta.
+		measure(dropped, {});
+		let checkpoints = 0;
+		const completeKey = {};
+		measure(active, completeKey);
+		measure(dropped, completeKey, () => {
+			checkpoints++;
+		});
+		expect(checkpoints).toBeGreaterThan(10);
+
+		const abandoned = new Error("work budget exhausted");
+		// Sweep the interruptions so the fixture does not depend on which visit in
+		// the walk happens to hit the polling interval during an in-place update.
+		for (let stop = 1; stop <= checkpoints; stop++) {
+			const key = {};
+			measure(active, key);
+			let checks = 0;
+			expect(() => {
+				measure(dropped, key, () => {
+					if (++checks === stop) throw abandoned;
+				});
+			}).toThrow(abandoned);
+			const replay = measure(active, key);
+			expect(replay.u).toBe(cold.u);
+			expect(
+				replay.parts.every(
+					(part, index) => part.tagStatus === cold.parts[index]?.tagStatus,
+				),
+			).toBe(true);
+		}
+	});
+
+	it("a fast pass after successful attribution updates still hits the cache", () => {
+		const { input, active, dropped } = attributionFixture();
+		let reads = 0;
+		const watch = (row: TagEntry) =>
+			new Proxy(row, {
+				get(target, property, receiver) {
+					if (property === "tagNumber") reads++;
+					return Reflect.get(target, property, receiver);
+				},
+			});
+		const key = {};
+		const tags = dropped.map(watch);
+		const assertWork = () => {};
+		measurePiTailHygiene({
+			...input,
+			tags: active.map(watch),
+			tagCacheKey: key,
+			assertWork,
+		});
+		measurePiTailHygiene({ ...input, tags, tagCacheKey: key, assertWork });
+		reads = 0;
+		const warm = measurePiTailHygiene({
+			...input,
+			tags,
+			tagCacheKey: key,
+			assertWork,
+		});
+		const warmReads = reads;
+		reads = 0;
+		const cold = measurePiTailHygiene({
+			...input,
+			tags,
+			tagCacheKey: {},
+			assertWork,
+		});
+		expect(warmReads).toBeLessThan(reads);
+		expect(warm).toEqual(cold);
+	});
+
+	for (const phase of [
+		"scale measured parts",
+		"count the appended delta",
+	] as const) {
+		it(`can abandon refresh while it must ${phase}`, () => {
+			const input = {
+				messages: Array.from({ length: 600 }, (_, index) =>
+					textMessage("user", `user ${index}`),
+				),
+				tags: [],
+				protectedTagNumbers: new Set<number>(),
+			};
+			const previous = refreshPiTailHygieneBaseline({
+				...input,
+				messages: input.messages.slice(0, 3),
+				cacheBusting: true,
+			});
+			let expired = false;
+			const abandoned = new Error("work budget exhausted");
+			const assertWork = () => {
+				if (expired) throw abandoned;
+			};
+			// Advance only after the raw walk. Calibration is read just before the
+			// scaling loop; the saved parts are first read just before the delta loop.
+			const refresh =
+				phase === "scale measured parts"
+					? {
+							cacheBusting: true,
+							calibration: {
+								get toolsRatio() {
+									expired = true;
+									return 1;
+								},
+								proseRatio: 1,
+							},
+						}
+					: {
+							cacheBusting: false,
+							previous: {
+								...previous,
+								get baselineParts() {
+									expired = true;
+									return previous.baselineParts;
+								},
+							},
+						};
+			expect(() => {
+				refreshPiTailHygieneBaseline({ ...input, ...refresh, assertWork });
+			}).toThrow(abandoned);
+		});
+	}
+});
+
 describe("Pi rendered-tail hygiene walk", () => {
 	it("calibrates the Fable tool-only hygiene floors and reminder figures", () => {
 		const tokenizer = spyOn(

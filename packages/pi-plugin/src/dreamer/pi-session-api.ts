@@ -370,13 +370,20 @@ export async function resolvePiCodingAgentModule(
 export async function loadDefaultPiSessionApi(
 	loaders?: ModuleLoader[],
 ): Promise<PiSessionApi> {
-	const mod = (await resolvePiCodingAgentModule(loaders)) as {
+	let mod: {
 		SessionManager?: {
 			listAll?: (sessionDir?: string) => unknown[] | Promise<unknown[]>;
 		};
 		loadEntriesFromFile?: (filePath: string) => unknown[] | Promise<unknown[]>;
 		parseSessionEntries?: (content: string) => unknown[];
 	};
+	try {
+		mod = (await resolvePiCodingAgentModule(loaders)) as typeof mod;
+	} catch (error) {
+		// A standalone executable can own the session files without exposing an SDK.
+		const { createFilePiSessionApi } = await import("./pi-session-history");
+		return createFilePiSessionApi(error);
+	}
 	const listSessions = mod.SessionManager?.listAll;
 	if (typeof listSessions !== "function") {
 		throw new Error(

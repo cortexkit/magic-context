@@ -1,4 +1,3 @@
-import { join } from "node:path";
 import { PRIMER_SEED_CAP_TOKENS } from "@magic-context/core/features/magic-context/dreamer/primer-seed";
 import type { RawMessageProvider } from "@magic-context/core/hooks/magic-context/read-session-chunk";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
@@ -13,7 +12,7 @@ import {
 	asyncSessionHeaders,
 	lines,
 } from "./bounded-session-reader";
-import { resolvePiCodingAgentModule } from "./pi-session-api";
+import { defaultPiSessionHeaders } from "./pi-session-history";
 
 export interface PiPrimerRawProviderDeps {
 	/** An explicit session directory, as accepted by SessionManager.listAll. */
@@ -141,19 +140,11 @@ export function createPiPrimerRawProviderFactory(
 ): (sessionId: string) => Promise<RawMessageProvider | null> {
 	return async (sessionId) => {
 		try {
-			let directory = deps.sessionDir;
-			if (!directory) {
-				const mod = (await resolvePiCodingAgentModule()) as {
-					getAgentDir?: () => string;
-				};
-				if (!mod.getAgentDir) return null;
-				directory = join(mod.getAgentDir(), "sessions");
-			}
+			const headers = deps.sessionDir
+				? asyncSessionHeaders(deps.sessionDir, false)
+				: defaultPiSessionHeaders();
 			let path: string | null = null;
-			for await (const header of asyncSessionHeaders(
-				directory,
-				!deps.sessionDir,
-			)) {
+			for await (const header of headers) {
 				if (header.id === sessionId) {
 					path = header.path;
 					break;

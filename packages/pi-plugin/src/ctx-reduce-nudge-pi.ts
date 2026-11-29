@@ -47,7 +47,10 @@ import type { Database } from "@magic-context/core/shared/sqlite";
 
 import { measurePiToolResultDelta } from "./tail-hygiene-walk-pi";
 
-export type Channel1State = SharedChannel1State;
+export type Channel1State = SharedChannel1State & {
+	/** Measure from scratch after accounting fails; the saved totals may use obsolete units. */
+	rebuildAfterAccountingFailure?: true;
+};
 
 // Per-session Channel 1 metric baseline. Written at the end of each pipeline
 // pass (post-drop), read in the `tool_result` handler. Only a session that can
