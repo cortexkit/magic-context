@@ -236,16 +236,16 @@ function persistLkgSlot(
     slot: LkgSlot,
     publishMetadata?: () => void,
 ): boolean {
+    // Prepare metadata before BEGIN so a different connection can get the write lock.
+    // Callers must receive errors that occur before the write.
+    const metadata = serializeSlotMetadata(slot);
+    const fingerprint = slotFingerprint(slot, metadata);
+    if (!publishMetadata && persistedFingerprints.get(db)?.get(sessionId) === fingerprint) {
+        const durable = loadPersistedLkgSlot(db, sessionId);
+        if (durable && slotFingerprint(durable) === fingerprint) return true;
+    }
+    const layout = layoutLkgPrefix(slot.jsonPrefix);
     try {
-        // Ownership arrays grow with the session. Serialize them before BEGIN so
-        // preparing a large saved request does not exclude another host's writer.
-        const metadata = serializeSlotMetadata(slot);
-        const fingerprint = slotFingerprint(slot, metadata);
-        if (!publishMetadata && persistedFingerprints.get(db)?.get(sessionId) === fingerprint) {
-            const durable = loadPersistedLkgSlot(db, sessionId);
-            if (durable && slotFingerprint(durable) === fingerprint) return true;
-        }
-        const layout = layoutLkgPrefix(slot.jsonPrefix);
         db.transaction(() => {
             const storedHashes = new Map<unknown, unknown>();
             for (const row of db
