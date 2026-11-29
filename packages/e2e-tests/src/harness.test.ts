@@ -1,10 +1,14 @@
 import { describe, expect, it } from "bun:test";
 import { TestHarness } from "./harness";
 
-function harnessReturning(data: unknown): TestHarness {
+function harnessReturning(
+  data: unknown,
+  prompt = async () => ({ data }),
+  withPromptDiagnostics = (run: () => Promise<unknown>) => run(),
+): TestHarness {
   return Object.assign(Object.create(TestHarness.prototype), {
-    clientInstance: { session: { prompt: async () => ({ data }) } },
-    opencodeInstance: { stdout: () => "", stderr: () => "" },
+    clientInstance: { session: { prompt } },
+    opencodeInstance: { stdout: () => "", stderr: () => "", withPromptDiagnostics },
     spawnOptions: {},
     expectMagicContext: false,
   });
@@ -23,6 +27,19 @@ describe("OpenCode prompt completion", () => {
       parts: [],
     });
     await expect(h.sendPrompt("session", "hello", { timeoutMs: 100 })).rejects.toThrow("404");
+  });
+
+  it("preserves a transport rejection while diagnostics outlast the prompt watchdog", async () => {
+    const failure = new Error("prompt transport closed");
+    const h = harnessReturning(undefined, async () => { throw failure; }, async (prompt) => {
+      try {
+        return await prompt();
+      } catch (error) {
+        await Bun.sleep(20);
+        throw error;
+      }
+    });
+    await expect(h.sendPrompt("session", "hello", { timeoutMs: 1 })).rejects.toBe(failure);
   });
 
   it("returns a successful assistant response unchanged", async () => {

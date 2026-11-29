@@ -24,7 +24,9 @@ import { dirname, join, resolve } from "node:path";
 import { hostExtractCache } from '../host-extract-cache';
 import { seedModelsCatalog } from "../models-catalog";
 import { prepareContextDatabase } from "../prepare-context-db";
+import type { MockProvider } from "../mock-provider/server";
 import { assertMockEndpoint, assertMockProviders, pinMockAgents } from "../mock-routing";
+import { withOpenCode1PromptDiagnostics } from "../opencode2-runner/opencode1-prompt-diagnostics";
 import {
     buildHermeticBinaries,
     detectRustModePrereqs,
@@ -77,6 +79,7 @@ export interface SpawnedOpencode {
     kill: (options?: { root?: "keep" | "remove" }) => Promise<void>;
     stdout: () => string;
     stderr: () => string;
+    withPromptDiagnostics: <T>(prompt: () => Promise<T>, mock: MockProvider) => Promise<T>;
     /** The hermetic Rust stack is provisioned only when MC_E2E_MODE is set to "rust"; this property exposes it when available. */
     rustStack?: HermeticSubcStack;
 }
@@ -884,6 +887,11 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
             env,
             stdout: () => stdoutBuf,
             stderr: () => stderrBuf,
+            withPromptDiagnostics: (prompt, mock) => withOpenCode1PromptDiagnostics(prompt, {
+                child, url, stdout: () => stdoutBuf, stderr: () => stderrBuf,
+                hostLogDirectory: join(env.dataDir, "opencode", "log"),
+                pluginLogPath,
+            }, mock),
             rustStack: resources?.stack,
             kill: async (options?: { root?: "keep" | "remove" }) => {
                 try {

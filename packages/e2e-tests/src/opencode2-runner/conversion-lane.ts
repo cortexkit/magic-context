@@ -24,8 +24,6 @@ import {
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
-	readFileSync,
-	readdirSync,
 	realpathSync,
 	statSync,
 	writeFileSync,
@@ -36,7 +34,7 @@ import { pinMockAgents } from "../mock-routing";
 import type { MockProvider, MockResponse } from "../mock-provider/server";
 import { waitForReady } from "../opencode-runner/spawn";
 import { prepareContextDatabase } from "../prepare-context-db";
-import { describeOpenCode1Host, withOpenCode1PromptDiagnostics } from "./opencode1-prompt-diagnostics";
+import { withOpenCode1PromptDiagnostics } from "./opencode1-prompt-diagnostics";
 import { isolateStoreDirectories } from "./store-directories";
 import { assertWriteFenceUnchanged, snapshotWriteFence } from "./write-fence";
 import {
@@ -233,23 +231,6 @@ export interface SpawnedOpenCode1 {
 
 const liveGroups = new Set<number>();
 
-function logTail(path: string): string {
-	try {
-		return `${path}:\n${readFileSync(path, "utf8").slice(-20_000)}`;
-	} catch (error) {
-		return `${path}: (unavailable: ${error})`;
-	}
-}
-
-function latestHostLogTail(directory: string): string {
-	try {
-		const latest = readdirSync(directory).filter((name) => name.endsWith(".log")).sort().at(-1);
-		return latest ? logTail(join(directory, latest)) : `${directory}: (no host log)`;
-	} catch (error) {
-		return `${directory}: (unavailable: ${error})`;
-	}
-}
-
 function killGroup(pid: number): void {
 	try {
 		process.kill(-pid, "SIGKILL");
@@ -436,13 +417,11 @@ export async function spawnOpencode1(
 			stdout: () => stdout,
 			stderr: () => stderr,
 			withPromptDiagnostics: (prompt) =>
-				withOpenCode1PromptDiagnostics(prompt, () =>
-					[
-						describeOpenCode1Host(`${logLabel} ${url}`, child, stdout, stderr),
-						latestHostLogTail(join(fixture.env.XDG_DATA_HOME!, "opencode", "log")),
-						logTail(pluginLogPath),
-					].join("\n"),
-				),
+				withOpenCode1PromptDiagnostics(prompt, {
+					child, url, label: logLabel, stdout: () => stdout, stderr: () => stderr,
+					hostLogDirectory: join(fixture.env.XDG_DATA_HOME!, "opencode", "log"),
+					pluginLogPath,
+				}, options.mock),
 			stop,
 		};
 	} catch (error) {
