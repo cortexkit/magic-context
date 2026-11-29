@@ -178,10 +178,19 @@ async fn relayed_app_reads_follow_the_caller_on_both_surfaces() {
     }
 
     // Spelling a remote harness does not change a Direct route's privileges.
-    let direct = bound_caller(&handler, bind(internal(), Principal::Direct, DESKTOP)).await;
+    let direct = bound_caller(
+        &handler,
+        operator_app_tests::with_desktop_stamp(bind(internal(), Principal::Direct, DESKTOP)),
+    )
+    .await;
     let request = json!({"method": "dreamer.docs_proposal", "params": {"project": PROJECT}});
     assert!(reply(&handler, &direct, &request).await["result"]["proposal"].is_null());
-    let direct = app_admission(&bind(management(), Principal::Direct, DESKTOP)).unwrap();
+    let direct = app_admission(&operator_app_tests::with_desktop_stamp(bind(
+        management(),
+        Principal::Direct,
+        DESKTOP,
+    )))
+    .unwrap();
     assert_unknown_method(&handler, &direct, "context.head").await;
 }
 
