@@ -225,6 +225,34 @@ impl RunnerClient for MockRunner {
         self.0.cleanup.fetch_add(1, Ordering::SeqCst);
         Ok(true)
     }
+
+    async fn entorhinal_call(
+        &self,
+        _: &SessionRef,
+        body: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        if request["method"] != "agent.session_for_ref" {
+            return None;
+        }
+        let name = request["params"]["ref"].as_str().unwrap();
+        let binding = serde_json::json!({"result": {
+            "agent_id": "agent_0000000000000101", "ref_kind": "pi-session",
+            "ref": name, "harness": "pi", "session_id": name, "project_root": null,
+            "incarnation": "0123456789abcdef", "runner": "thalamus-harness"
+        }});
+        Some(Ok(serde_json::to_vec(&binding).unwrap()))
+    }
+
+    async fn door_call(
+        &self,
+        method: &str,
+        _: Value,
+        _: Duration,
+    ) -> Result<Value, crate::client::DoorRefusal> {
+        assert_eq!(method, "session.offsets");
+        Ok(serde_json::json!({"durableOffset": 0, "cloudOffset": 0}))
+    }
 }
 
 impl Router for MockRunner {
@@ -408,7 +436,7 @@ impl Fixture {
     }
 
     fn module(&self) -> Module<MockRunner> {
-        Module::new(
+        Module::with_journal(
             self.runner.clone(),
             Settings {
                 history_budget_percentage: 0.00002,
@@ -417,6 +445,8 @@ impl Fixture {
             },
             Some(ContextDb::open(&self.db).unwrap()),
             Some(Store::open(&self.state).unwrap()),
+            Arc::new(crate::agent_data::Journal::in_memory()),
+            true,
         )
     }
 }
@@ -726,4 +756,41 @@ async fn an_owner_refused_by_the_stored_key_checks_on_release_without_publicatio
     spin_until(|| rows(&module, &b)[0].has_text()).await;
     assert_eq!(f.runner.0.sends.lock().unwrap()[0].0.runner, b.runner);
     assert!(f.runner.0.offered.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_move_parks_without_waiting_for_the_stretch_and_drops_its_result() {
+    let f = Fixture::new(Some(Turn::Stretch));
+    let module = f.module();
+    let owner = SessionRef::new("thalamus-harness", "pi", "moving");
+    let db = module.inner.db.as_ref().unwrap();
+    seed_history(db, &owner, 2);
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    assert!(module.inner.stretch_queue.holds(&owner));
+    assert!(rows(&module, &owner).iter().all(|row| !row.has_text()));
+    let prepare = serde_json::json!({
+        "method": "agent_data.prepare", "params": {
+            "cutId":"0123456789abcdef0123456789abcdef",
+            "refs":[{"ref_kind":"pi-session","ref":"moving"}]
+        }
+    });
+    let result = module
+        .agent_data(
+            "reserved:entorhinal",
+            &serde_json::to_vec(&prepare).unwrap(),
+        )
+        .await
+        .expect("the stretch does not make the move busy");
+    let result: Value = serde_json::from_slice(&result).unwrap();
+    assert_eq!(result["items"][0]["ref"], "moving");
+    assert!(module.inner.journal.gate().check(&owner).is_err());
+    f.runner.0.release.add_permits(1);
+    spin_until(|| !module.inner.stretch_queue.holds(&owner)).await;
+    module.barrier(&owner).unwrap().await.unwrap();
+    assert_eq!(f.runner.sends(), [Turn::Stretch]);
+    assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 0);
+    let saved = rows(&module, &owner);
+    assert_eq!(saved.len(), 2);
+    assert!(saved.iter().all(|row| !row.has_text() && row.attempts == 0));
 }

@@ -31,6 +31,7 @@ enum Phase {
     Timer(Instant),
     Running,
     Handling,
+    Parked,
 }
 
 pub(super) enum Event {
@@ -61,7 +62,24 @@ impl Worker {
         match self.phase {
             Phase::Idle | Phase::Blocked | Phase::Timer(_) => self.phase = Phase::Requested,
             Phase::Running | Phase::Handling => self.check_again = true,
-            Phase::Requested | Phase::Key(_) | Phase::Permit(_) => {}
+            Phase::Requested | Phase::Key(_) | Phase::Permit(_) | Phase::Parked => {}
+        }
+    }
+
+    pub(super) fn pause_for_move(&mut self) {
+        if !matches!(self.phase, Phase::Idle | Phase::Parked) {
+            // Stretch texts are not carried in an agent move. Abandon the
+            // child without touching the runner or committing its result.
+            *self = Self {
+                phase: Phase::Parked,
+                ..Self::default()
+            };
+        }
+    }
+
+    pub(super) fn resume_from_move(&mut self) {
+        if matches!(self.phase, Phase::Parked) {
+            self.phase = Phase::Requested;
         }
     }
 
@@ -92,7 +110,9 @@ impl Worker {
                 Some(Ok(event)) => event,
                 _ => Event::Abandoned,
             },
-            Phase::Idle | Phase::Blocked | Phase::Handling => std::future::pending().await,
+            Phase::Idle | Phase::Blocked | Phase::Handling | Phase::Parked => {
+                std::future::pending().await
+            }
         };
         self.phase = Phase::Handling;
         event

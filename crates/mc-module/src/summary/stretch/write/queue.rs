@@ -45,6 +45,7 @@ impl Queue {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn holds(&self, owner: &SessionRef) -> bool {
         self.0
             .lock()

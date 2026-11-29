@@ -1807,6 +1807,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     timing.mark_at("queue", taken);
                 }
                 let mut job = match inner.journal.gate().check(&held_key) {
+                    Err(_) if matches!(&job, Job::Stretch(_) | Job::StretchOrdinaryEnded) => {
+                        stretches.pause_for_move();
+                        continue;
+                    }
                     Err(gated) => match hold(job, &gated, &mut held, &held_key) {
                         Some(job) => job,
                         None => continue,
@@ -2011,7 +2015,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         stretches.ordinary_changed();
                         continue;
                     }
-                    Job::Resume => continue,
+                    Job::Resume => {
+                        if inner.journal.gate().check(&held_key).is_ok() {
+                            stretches.resume_from_move();
+                        }
+                        continue;
+                    }
                     Job::RunEnded => {
                         // A later session job clears this flag, even if both
                         // jobs were queued while the worker was blocked.
@@ -2081,8 +2090,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     Job::Park { at, until } => {
                         // Wait only for a `prepare` still waiting for us; one
                         // that gave up dropped its end of `until` too.
-                        if at.send(view_unconfirmed(session.as_ref())).is_ok() {
+                        let unconfirmed = view_unconfirmed(session.as_ref());
+                        if at.send(unconfirmed).is_ok() {
+                            if !unconfirmed && !inner.runs.running(&held_key) {
+                                stretches.pause_for_move();
+                            }
                             let _ = until.await;
+                            if inner.journal.gate().check(&held_key).is_ok() {
+                                stretches.resume_from_move();
+                            }
                         }
                         continue;
                     }
@@ -2469,7 +2485,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> crate::agent_data::Host f
     }
 
     fn historian_running(&self, session: &SessionRef) -> bool {
-        self.inner.runs.running(session) || self.inner.stretch_queue.holds(session)
+        self.inner.runs.running(session)
     }
 
     async fn probe(&self, session: &SessionRef, budget: Duration) -> crate::agent_data::Probe {
@@ -2591,8 +2607,6 @@ fn hold(
         | Job::Notice(_)
         | Job::RunEnded
         | Job::SummaryFinished(..)
-        | Job::Stretch(_)
-        | Job::StretchOrdinaryEnded
         | Job::AccountWait(_)
         | Job::Workspace { .. } => {
             if held.is_empty() {
@@ -2607,6 +2621,7 @@ fn hold(
             held.push_back(job);
             None
         }
+        Job::Stretch(_) | Job::StretchOrdinaryEnded => None,
         Job::Ride(_, reply) => {
             let _ = reply.send(None);
             None
