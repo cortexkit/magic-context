@@ -204,6 +204,14 @@ forEachHost(import.meta.url, "short context accumulating overflow", (host) => {
             // inspect `turnErrors` in the log above to see which turn(s) overflowed
             // or timed out.
             expect(turnErrors).toEqual([]);
+            // On this line the first OMP historian run starts a capability probe
+            // child before the historian child, so its request can reach the mock
+            // after the last turn ends. Wait for it rather than sampling at the
+            // instant the turns finish.
+            await h.waitFor(() => h.mock.requests().some((r) => isHistorian(r.body)), {
+                timeoutMs: 20_000,
+                label: "a historian request to reach the mock",
+            }).catch(() => undefined);
             expect(h.mock.requests().filter((r) => isHistorian(r.body)).length).toBeGreaterThan(0);
             h.assertHistorianRequestsUseMock();
 
