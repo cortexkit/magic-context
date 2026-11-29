@@ -52,8 +52,9 @@ pub struct Categories(Arc<View>);
 struct View {
     list: Vec<Category>,
     /// Names the profile no longer writes memories under but still knows
-    /// (the keys of its `retention.legacy_ttl_ms`), by name. Memories filed
-    /// under them before stay readable.
+    /// (the keys of its `retention.legacy_ttl_ms` that are not one of its
+    /// fact categories), by name. Memories filed under them before stay
+    /// readable.
     older: Vec<String>,
     /// Why the session may not write memories, when its profile choice was
     /// refused. The list is then the bundled coding profile's, because that
@@ -95,10 +96,23 @@ impl Categories {
             .collect();
         // Stable, so categories that share a position keep the profile's order.
         list.sort_by_key(|category| category.order);
-        // A JSON object's keys come back sorted, so this order is by name.
+        // A JSON object's keys come back sorted, so this order is by name. A
+        // name the profile declares as a fact category is that category, not
+        // also an older name: listing it twice would show its memories twice
+        // wherever memories are grouped by category.
         let older = retention["legacy_ttl_ms"]
             .as_object()
-            .map(|names| names.keys().cloned().collect())
+            .map(|names| {
+                names
+                    .keys()
+                    .filter(|name| {
+                        !list.iter().any(|category: &Category| {
+                            category.stream == Stream::Fact && category.tag == **name
+                        })
+                    })
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         Self(Arc::new(View {
             list,

@@ -580,6 +580,33 @@ mod tests {
     use super::*;
     use std::collections::HashSet;
 
+    /// A tag a profile declares as a fact category and also lists among its
+    /// older names is one group: its memories are shown once, and the lines
+    /// the summarizer's budget trims from are not doubled.
+    #[test]
+    fn a_tag_declared_and_listed_as_older_is_one_group() {
+        let mut profile = crate::memory_profile::desk_tests::desk();
+        profile.body["retention"]["legacy_ttl_ms"] =
+            serde_json::json!({"PEOPLE": 42, "WORKFLOW_RULES": 57});
+        let categories = Categories::of_profile(&profile);
+        assert_eq!(categories.older().collect::<Vec<_>>(), ["WORKFLOW_RULES"]);
+        let memory = |id: i64, tag: &str| StoredMemory {
+            id,
+            category: tag.into(),
+            content: format!("Memory {id} under {tag}."),
+            ..StoredMemory::default()
+        };
+        let memories = [memory(1, "PEOPLE"), memory(2, "WORKFLOW_RULES")];
+        let text = render_historian_memory_block(&memories, &categories);
+        assert_eq!(text.matches("<PEOPLE>").count(), 1, "{text}");
+        assert_eq!(text.matches("Memory 1 under PEOPLE.").count(), 1, "{text}");
+        let ordered: Vec<i64> = order_historian_memories(&memories, &categories)
+            .iter()
+            .map(|memory| memory.id)
+            .collect();
+        assert_eq!(ordered, [1, 2]);
+    }
+
     #[derive(Deserialize)]
     struct SeedCase {
         label: String,
