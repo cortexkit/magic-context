@@ -1972,8 +1972,10 @@ fn send_error(error: &crate::client::ClientError) -> String {
     }
 }
 
-/// A long provider cooldown is a reason to move on to another model, not
-/// to make the current route wait. Missing or invalid hints leave no floor.
+/// The least wait the runner asked for before a retry, or `None` when it
+/// asked for more than 30 seconds: a long provider cooldown is a reason to
+/// move on to another model, not to make this route wait. A missing or
+/// invalid hint is a floor of zero, so the retry waits the ordinary backoff.
 fn retry_floor(hint: Option<f64>) -> Option<Duration> {
     let seconds = hint
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
