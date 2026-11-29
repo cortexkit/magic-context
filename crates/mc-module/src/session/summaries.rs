@@ -281,6 +281,8 @@ impl Session {
             .as_ref()
             .is_none_or(|baseline| sequence <= baseline.through_sequence)
         {
+            // The first-fill latch belongs to the baseline. A replacement
+            // must wait for the whole due run again, even if some texts survive.
             self.baseline = None;
         }
         self.head_stale |= shown;

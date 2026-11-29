@@ -151,13 +151,17 @@ fn sanitize_compartment_title(title: &str) -> String {
 }
 
 pub(super) fn compartment_heading(c: &DecayRenderCompartment) -> String {
-    let date_range = format_date_range(c.start_date.as_deref(), c.end_date.as_deref());
-    let date_segment = if date_range.is_empty() {
+    let days = heading_days(c.start_date.as_deref(), c.end_date.as_deref());
+    format_heading(c.start_message, c.end_message, &c.title, &days)
+}
+
+pub(super) fn heading_days(start: Option<&str>, end: Option<&str>) -> String {
+    let date_range = format_date_range(start, end);
+    if date_range.is_empty() {
         String::new()
     } else {
         format!(" · {date_range}")
-    };
-    format_heading(c.start_message, c.end_message, &c.title, &date_segment)
+    }
 }
 
 fn format_heading(start: i64, end: i64, title: &str, date_segment: &str) -> String {
@@ -176,6 +180,10 @@ fn guard_compartment_body(body: &str) -> String {
     } else {
         guarded
     }
+}
+
+pub(super) fn history_body(body: &str) -> String {
+    guard_compartment_body(&escape_xml_content(body))
 }
 
 /// Borrow the stored or renderer-owned text under the same body rules.
@@ -335,10 +343,7 @@ fn render_with_body(heading: String, body: SummaryBody<'_>, tier: u8) -> String 
     if body.is_empty() {
         return heading;
     }
-    format!(
-        "{heading}\n{}",
-        guard_compartment_body(&escape_xml_content(&body))
-    )
+    format!("{heading}\n{}", history_body(&body))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

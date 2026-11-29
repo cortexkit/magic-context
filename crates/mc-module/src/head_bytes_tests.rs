@@ -506,3 +506,213 @@ fn a_baseline_with_group_counts_replays_byte_identical_until_a_fold() {
     assert!(!new_m0.contains(" summaries\n- "));
     assert!(folded["view"].is_string());
 }
+
+/// Captured on the integration revision immediately before the stretch store
+/// (f5c471da89). Vary pressure enough to cover no history, title groups and
+/// full bodies, rather than only comparing two executions of the same renderer.
+#[test]
+fn no_text_history_matches_the_integration_bytes_at_six_budgets() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    let (mut session, mut settings) = head(dir.path());
+    for sequence in 4..=24 {
+        add_summary(
+            &session,
+            sequence,
+            &"We chose a parser that preserves malformed source and reports it without guessing. "
+                .repeat(2 + sequence as usize % 5),
+        );
+    }
+    execute(
+        &session,
+        "UPDATE compartments SET importance=95 WHERE sequence=1",
+    );
+    session.load_summaries();
+    let mut blocks = Vec::new();
+    for budget_share in [0.00004, 0.0004, 0.001, 0.0025, 0.006, 0.04] {
+        session.index = crate::index::Index::starting_at(1);
+        session.index.extend((1..=100).map(|n| {
+            let mut entry = text(n, &format!("m{n}"));
+            entry.written_at = 1_772_323_200_000 + (n / 32) * 86_400_000 + n;
+            entry
+        }));
+        settings.history_budget_percentage = budget_share;
+        session.fold_due = true;
+        record("no-text fold", &mut session, &settings, &store, dir.path());
+        let m0 = &session.baseline.as_ref().unwrap().m0;
+        let block = crate::summary::render::extract_m0_block(m0, "session-history").unwrap();
+        blocks.push(block);
+    }
+    if let Some(path) = std::env::var_os("MC_NO_STRETCH_TEXT_BYTES_OUT") {
+        std::fs::write(path, serde_json::to_string_pretty(&blocks).unwrap() + "\n").unwrap();
+        return;
+    }
+    let expected: Vec<String> = serde_json::from_str(include_str!(
+        "summary/stretch/print/no-text-history-f5c471da89.json"
+    ))
+    .unwrap();
+    assert_eq!(blocks, expected);
+}
+
+fn add_history_stretches(session: &Session, first: usize, last: usize) {
+    session
+        .db
+        .as_ref()
+        .unwrap()
+        .with_connection(|conn| {
+            for index in first..=last {
+                conn.execute(
+                    "INSERT INTO history_stretches (session_id, harness, stretch_index,
+                    first_sequence, last_sequence, first_message, last_message, members,
+                    input_tokens, input_fingerprint, created_at)
+                 VALUES ('s1', 'mock', ?1, ?1, ?1, 4 * ?1 - 3, 4 * ?1, 1, 35000, 'test', 1)",
+                    [index],
+                )
+                .map_err(|error| error.to_string())?;
+            }
+            Ok::<_, String>(())
+        })
+        .unwrap();
+}
+
+fn stretch_session(dir: &std::path::Path) -> (Session, Settings) {
+    let (mut session, mut settings) = head(dir);
+    settings.memory_enabled = false;
+    settings.history_budget_percentage = 0.008;
+    for sequence in 4..=144 {
+        add_summary(&session, sequence, "Recent work earns the history budget.");
+    }
+    execute(
+        &session,
+        "UPDATE compartments SET importance=1 WHERE sequence<=28;
+         UPDATE compartments SET importance=95 WHERE sequence=1;
+         UPDATE compartments SET importance=80 WHERE sequence>28;",
+    );
+    session.load_summaries();
+    session.index = crate::index::Index::starting_at(1);
+    session
+        .index
+        .extend((1..=580).map(|n| text(n, &format!("m{n}"))));
+    (session, settings)
+}
+
+fn fold_test_head(session: &mut Session, settings: &Settings) -> Arc<Baseline> {
+    session.fold_due = true;
+    session.render_head(settings);
+    let folded = session.next_baseline.take().unwrap();
+    session.baseline = Some(folded.clone());
+    session.fold_due = false;
+    folded
+}
+
+fn printed_head_texts(baseline: &Baseline) -> usize {
+    baseline.m0.matches("Stretch narrative").count()
+}
+
+#[test]
+fn stretch_first_fill_revert_and_restart_follow_the_frozen_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    let (mut session, settings) = stretch_session(dir.path());
+    add_history_stretches(&session, 1, 27);
+    let without = fold_test_head(&mut session, &settings);
+    execute(&session, "UPDATE history_stretches SET p2='Fuller Stretch narrative', p4='Stretch narrative' WHERE stretch_index <= 26");
+    assert_eq!(fold_test_head(&mut session, &settings).m0, without.m0);
+    execute(&session, "UPDATE history_stretches SET p2='Fuller Stretch narrative', p4='Stretch narrative' WHERE stretch_index = 27");
+    let filled = fold_test_head(&mut session, &settings);
+    assert_eq!(printed_head_texts(&filled), 27);
+    assert!(!filled.m0.contains("## 1-4 · Work 1"));
+    assert!(filled.printed_once);
+    assert_eq!(filled.printed_stretches.len(), 27);
+    assert!(filled
+        .summary_items
+        .iter()
+        .all(|item| { item.compartment_id.parse::<i64>().unwrap() > 27 }));
+
+    add_history_stretches(&session, 28, 28);
+    let extended = fold_test_head(&mut session, &settings);
+    assert_eq!(printed_head_texts(&extended), 27);
+    assert_eq!(extended.m0, filled.m0);
+    store.save(&session.key, &session.durable()).unwrap();
+    let (mut restarted, _, _, _, _) = fixture();
+    restarted.db = session.db.clone();
+    restarted.project = session.project.clone();
+    restarted.features.summarizer = true;
+    restarted.load_summaries();
+    restarted.restore(store.load(&session.key).unwrap());
+    restarted.index.extend(session.index.entries().to_vec());
+    restarted.index_ready = true;
+    assert_eq!(restarted.baseline.as_ref().unwrap(), &extended);
+    assert_eq!(fold_test_head(&mut restarted, &settings), extended);
+
+    // All stretch rows survive this revert, including the one still waiting for text.
+    session.forget_summaries_from(573);
+    assert!(session.baseline.is_none());
+    assert_eq!(
+        printed_head_texts(&fold_test_head(&mut session, &settings)),
+        0
+    );
+    execute(&session, "UPDATE history_stretches SET p2='Fuller Stretch narrative', p4='Stretch narrative' WHERE stretch_index = 28");
+    assert_eq!(
+        printed_head_texts(&fold_test_head(&mut session, &settings)),
+        28
+    );
+    execute(&session, "UPDATE history_stretches SET p2=NULL, p4=NULL");
+    let cleared = fold_test_head(&mut session, &settings);
+    assert_eq!(printed_head_texts(&cleared), 0);
+    assert!(!cleared.printed_once);
+    assert!(cleared.printed_stretches.is_empty());
+}
+
+#[test]
+fn a_stretch_read_error_keeps_the_applied_head_and_its_baseline() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    let (mut session, settings) = stretch_session(dir.path());
+    add_history_stretches(&session, 1, 27);
+    execute(
+        &session,
+        "UPDATE history_stretches SET p2='Fuller Stretch narrative', p4='Stretch narrative'",
+    );
+    record("first fold", &mut session, &settings, &store, dir.path());
+    let held = session.baseline.clone();
+    assert!(held.as_ref().unwrap().printed_once);
+    let expected: Vec<_> = session
+        .latest
+        .as_ref()
+        .unwrap()
+        .edits
+        .iter()
+        .filter(|edit| crate::summary::head::is_head(&edit.op))
+        .map(|edit| edit.op.clone())
+        .collect();
+    assert!(!expected.is_empty());
+    execute(&session, "DROP TABLE history_stretches");
+    session.render_flushed_head_for_test(&settings);
+    let delta = session.next_baseline.take().unwrap();
+    assert!(delta.printed_once);
+    assert!(Arc::ptr_eq(
+        &delta.printed_stretches,
+        &held.as_ref().unwrap().printed_stretches,
+    ));
+    session.fold_due = true;
+    assert_eq!(session.render_head(&settings), expected);
+    assert!(session.next_baseline.is_none());
+    assert_eq!(session.baseline, held);
+}
+
+#[test]
+fn a_head_without_a_context_db_handle_still_folds_its_held_summaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut attached, mut settings) = head(dir.path());
+    settings.memory_enabled = false;
+    let (mut detached, _, _, _, _) = fixture();
+    detached.features.summarizer = true;
+    detached.project = attached.project.clone();
+    detached.summaries.replace(attached.summary_rows().unwrap());
+    detached.index.extend(attached.index.entries().to_vec());
+    assert!(detached.db.is_none());
+    let expected = fold_test_head(&mut attached, &settings);
+    assert!(expected.m0.contains("Work 3"));
+    assert_eq!(fold_test_head(&mut detached, &settings), expected);
+}

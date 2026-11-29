@@ -20,9 +20,9 @@ use cortexkit_role_compaction::read::Role;
 use cortexkit_role_compaction::view::{EditOp, InsertAt, InsertedImage, InsertedMessage};
 use serde::{Deserialize, Serialize};
 
-use super::render::{
-    render_compartment_at_tier, render_history_counted, DecayRenderCompartment, HistoryCounts,
-};
+use super::render::{render_compartment_at_tier, DecayRenderCompartment, HistoryCounts};
+pub use super::stretch::print::PrintedStretch;
+use super::stretch::print::{self, Run};
 use crate::context_db::StoredCompartment;
 use crate::head_memories::{self, Row};
 use crate::memory;
@@ -111,6 +111,12 @@ pub struct Baseline {
     /// Older baselines have no attribution until the next head rebuild.
     #[serde(default)]
     pub summary_items: SummaryItems,
+    /// The stretches actually printed in the frozen history block.
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub printed_stretches: Arc<[PrintedStretch]>,
+    /// Whether a fold has printed stretch text since the last reset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub printed_once: bool,
     /// The highest summary sequence in `m[0]`.
     pub through_sequence: i64,
     /// The highest memory id that existed at the fold. Only read for a
@@ -420,19 +426,30 @@ impl Baseline {
     }
 }
 
-/// The `<session-history>` block within `budget` local tokens. The render
-/// fits the joined summaries to the budget, or leaves them out, but the
-/// wrapper adds a little, so a block more than 5% over
-/// is rendered again against a budget 15% tighter, at most three times (the
-/// plugin's `decayPressureMultiplier` loop in `materializeM0`). A budget of
-/// zero or less means the window is unknown and is replaced by
-/// [`super::line::HISTORY_BUDGET_WHEN_WINDOW_UNKNOWN`] here too.
+/// The history block without attempt metadata.
+#[cfg(test)]
 pub(super) fn fit_history(
     budget: f64,
     render: impl Fn(f64) -> String,
     estimate: impl Fn(&str) -> usize,
 ) -> String {
-    let budget = super::line::effective_budget(budget);
+    fit_history_attempts(
+        super::line::effective_budget(budget),
+        |budget| (render(budget), ()),
+        estimate,
+    )
+    .0
+}
+
+/// Wrap history at the effective local budget. The wrapper adds a little, so
+/// a block more than 5% over is rendered again against a budget 15% tighter,
+/// at most three times (the plugin's `decayPressureMultiplier` loop). Return
+/// the metadata of the same attempt as the block.
+pub(super) fn fit_history_attempts<T>(
+    budget: f64,
+    mut render: impl FnMut(f64) -> (String, T),
+    estimate: impl Fn(&str) -> usize,
+) -> (String, T) {
     let wrap = |history: String| {
         if history.is_empty() {
             HISTORY_EMPTY.to_owned()
@@ -441,14 +458,18 @@ pub(super) fn fit_history(
         }
     };
     let mut multiplier = 1.0;
-    let mut block = wrap(render(budget));
+    let mut attempt = |budget| {
+        let (text, metadata) = render(budget);
+        (wrap(text), metadata)
+    };
+    let mut fitted = attempt(budget);
     let mut attempts = 0;
-    while estimate(&block) as f64 > budget * 1.05 && attempts < 3 {
+    while estimate(&fitted.0) as f64 > budget * 1.05 && attempts < 3 {
         multiplier *= 1.15;
-        block = wrap(render(budget / multiplier));
+        fitted = attempt(budget / multiplier);
         attempts += 1;
     }
-    block
+    fitted
 }
 
 /// Render a new baseline from everything current: a fold. `mural` is the
@@ -472,31 +493,19 @@ pub(crate) fn fold_with_counts(
     mural: Option<&str>,
     counts: &HistoryCounts,
 ) -> Baseline {
+    let run = Run::without_stretches(inputs.history_local_budget_tokens as f64);
+    fold_with_run(inputs, shown, mural, counts, run)
+}
+
+pub(crate) fn fold_with_run(
+    inputs: &Inputs,
+    shown: &HashSet<i64>,
+    mural: Option<&str>,
+    counts: &HistoryCounts,
+    run: Run<'_>,
+) -> Baseline {
     let _timing = crate::notice_cost_timing::span("head.fold");
-    let estimate = |text: &str| inputs.counter.count(text) as usize;
-    let summaries: Vec<_> = inputs
-        .summaries
-        .iter()
-        .map(DecayRenderCompartment::from)
-        .collect();
-    let known = std::cell::RefCell::new(counts.known(inputs.counter, inputs.summaries));
-    let rendered_items = std::cell::RefCell::new(Vec::new());
-    let history = fit_history(
-        inputs.history_local_budget_tokens as f64,
-        |budget| {
-            let rendered = render_history_counted(
-                &summaries,
-                budget,
-                estimate,
-                &mut known.borrow_mut(),
-                super::line::Options::default(),
-            );
-            *rendered_items.borrow_mut() = rendered.items;
-            rendered.text
-        },
-        estimate,
-    );
-    counts.keep(inputs.counter, inputs.summaries, known.into_inner());
+    let history = print::render_fold(inputs.summaries, inputs.counter, counts, run);
     let blocks = head_memories::render(inputs.rows, shown);
     let mut sections = Vec::new();
     if !inputs.docs.is_empty() {
@@ -505,7 +514,7 @@ pub(crate) fn fold_with_counts(
     if !blocks.user_profile.is_empty() {
         sections.push(blocks.user_profile);
     }
-    sections.push(history);
+    sections.push(history.block);
     for block in [blocks.workspace, blocks.project] {
         if !block.is_empty() {
             sections.push(block);
@@ -517,8 +526,8 @@ pub(crate) fn fold_with_counts(
     let shown_rows = || inputs.rows.iter().filter(|row| shown.contains(&row.id));
     Baseline {
         summary_items: SummaryItems::new(
-            rendered_items
-                .into_inner()
+            history
+                .summary_items
                 .into_iter()
                 .map(|(i, tier, tokens)| SummaryItem {
                     compartment_id: inputs.summaries[i].sequence.to_string(),
@@ -527,6 +536,8 @@ pub(crate) fn fold_with_counts(
                 })
                 .collect(),
         ),
+        printed_stretches: history.printed_stretches.into(),
+        printed_once: history.printed_once,
         through_sequence: inputs
             .summaries
             .last()

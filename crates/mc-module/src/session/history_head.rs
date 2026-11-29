@@ -1,6 +1,7 @@
 //! The history head (`m[0]`/`m[1]`) and the mural it carries.
 
 use super::*;
+use crate::summary::stretch::print::Run;
 use cortexkit_role_compaction::read::Role;
 
 impl Session {
@@ -197,7 +198,13 @@ impl Session {
         // A fold draws the mural afresh; between folds `m[0]` keeps the one
         // it was folded with, as in the plugin.
         let mut drawn: Option<Option<crate::mural::Mural>> = None;
-        let mut folded = |inputs: &head::Inputs| {
+        let mut folded = |summaries: &mut [StoredCompartment]| -> Result<Baseline, String> {
+            let stretches = self
+                .summary_store()
+                .map(|(db, harness, session)| db.history_stretches(harness, session))
+                .transpose()?
+                .unwrap_or_default();
+            self.date_summaries(summaries);
             let docs = self
                 .project
                 .as_ref()
@@ -207,8 +214,17 @@ impl Session {
                 .unwrap_or_default();
             let inputs = head::Inputs {
                 docs: &docs,
-                ..*inputs
+                summaries,
+                ..fold_inputs
             };
+            let run = Run::new(
+                &stretches,
+                summaries,
+                inputs.history_local_budget_tokens as f64,
+                inputs.counter,
+                self.summaries.undated_counts(),
+                self.baseline.as_ref().is_some_and(|base| base.printed_once),
+            );
             let chosen = head::chosen_at_fold(&inputs);
             let mural = drawn.get_or_insert_with(|| {
                 self.draw_mural(
@@ -218,14 +234,15 @@ impl Session {
                     &chosen.left_out(inputs.rows),
                 )
             });
-            let mut base = head::fold_with_counts(
+            let mut base = head::fold_with_run(
                 &inputs,
                 &chosen.shown,
                 mural.as_ref().map(|mural| mural.content_hash.as_str()),
                 self.summaries.counts(),
+                run,
             );
             base.shape = Some(shape.clone());
-            base
+            Ok(base)
         };
         let mut fresh_fold = true;
         let mut base = match (&self.baseline, self.fold_due && !flush) {
@@ -234,13 +251,12 @@ impl Session {
                 baseline.as_ref().clone()
             }
             _ => match self.summary_rows() {
-                Ok(mut summaries) => {
-                    self.date_summaries(&mut summaries);
-                    folded(&head::Inputs {
-                        summaries: &summaries,
-                        ..fold_inputs
-                    })
-                }
+                Ok(mut summaries) => match folded(&mut summaries) {
+                    Ok(base) => base,
+                    Err(error) => {
+                        return self.head_as_shown(&format!("reading history stretches: {error}"))
+                    }
+                },
                 Err(unread) => return self.head_as_shown_for(unread),
             },
         };
@@ -285,13 +301,14 @@ impl Session {
                 Ok(summaries) => summaries,
                 Err(unread) => return self.head_as_shown_for(unread),
             };
-            self.date_summaries(&mut summaries);
-            base = folded(&head::Inputs {
-                summaries: &summaries,
-                ..fold_inputs
-            });
+            base = match folded(&mut summaries) {
+                Ok(base) => base,
+                Err(error) => {
+                    return self.head_as_shown(&format!("reading history stretches: {error}"))
+                }
+            };
             fresh_fold = true;
-            // A fresh fold shows every summary in `m[0]`, so none is newer.
+            // A fold covers every current summary, so none is newer.
             let newer = match HeadSummaries::for_base(
                 &mut head_summaries,
                 &base,
