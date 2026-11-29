@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createTestTempDirFromPath } from "./test-temp-dir";
@@ -47,6 +47,15 @@ type BufferedWriteScenarioResult = {
     afterFlush: string;
 };
 
+type AsyncScenarioResult = {
+    submitted: number;
+    synchronousAppends: number;
+    submittedBeforeCompletion: number;
+    swallowedWrites: number;
+    content: string;
+    predecessor: string;
+};
+
 const loggerScenario = `
 import fs from "node:fs";
 import * as path from "node:path";
@@ -62,6 +71,34 @@ if (!root || !loggerModuleUrl || !scenario) {
 const logPath = path.join(root, "nested", "magic-context.log");
 process.env.MAGIC_CONTEXT_LOG_PATH = logPath;
 let statCalls = 0;
+const appends = [];
+let synchronousAppends = 0;
+let fireTimer;
+if (scenario.startsWith("async-")) {
+    globalThis.setTimeout = (callback, delay) => {
+        if (delay !== 500) throw new Error("unexpected log flush delay: " + delay);
+        fireTimer = callback;
+        return callback;
+    };
+    globalThis.clearTimeout = () => { fireTimer = undefined; };
+    mock.module("node:fs", () => ({
+        ...fs,
+        appendFile: (file, data, options, callback) => {
+            appends.push({
+                land: () => fs.appendFileSync(file, data, options),
+                confirm: () => callback(null),
+                fail: () => callback(new Error("injected asynchronous append failure")),
+            });
+        },
+        appendFileSync: (...args) => {
+            synchronousAppends++;
+            if (scenario === "async-exit-race" && synchronousAppends === 1) {
+                appends[0]?.land();
+            }
+            return fs.appendFileSync(...args);
+        },
+    }));
+}
 if (scenario === "retry") {
     let attempts = 0;
     mock.module("node:fs", () => ({
@@ -84,7 +121,44 @@ if (scenario === "hot-path") {
 
 const logger = await import(loggerModuleUrl);
 
-if (scenario === "sync-write") {
+if (scenario.startsWith("async-")) {
+    logger.writeForwardedLogLine("first batch\\n");
+    fireTimer();
+    if (scenario === "async-timed") {
+        appends[0]?.land();
+        appends[0]?.confirm();
+        console.log(JSON.stringify({ submitted: appends.length, synchronousAppends }));
+    } else if (scenario === "async-ordering") {
+        logger.writeForwardedLogLine("second batch\\n");
+        fireTimer();
+        const submittedBeforeCompletion = appends.length;
+        appends[0]?.land();
+        appends[0]?.confirm();
+        appends[1]?.land();
+        appends[1]?.confirm();
+        console.log(JSON.stringify({ submittedBeforeCompletion, submitted: appends.length }));
+    } else if (scenario === "async-retry") {
+        appends[0]?.fail();
+        logger.writeForwardedLogLine("second batch\\n");
+        fireTimer();
+        appends[1]?.land();
+        appends[1]?.confirm();
+        const swallowedWrites = logger.getLoggerDiagnostics().swallowedWriteCount;
+        console.log(JSON.stringify({ swallowedWrites, submitted: appends.length }));
+    } else {
+        if (scenario === "async-exit-landed" || scenario === "async-exit-rotated") {
+            appends[0]?.land();
+            if (scenario === "async-exit-rotated") {
+                fs.copyFileSync(logPath, logPath + ".1");
+                fs.truncateSync(logPath, 0);
+            }
+            fs.appendFileSync(logPath, "other process\\n");
+        }
+        logger.writeForwardedLogLine("second batch\\n");
+        fs.writeSync(1, JSON.stringify({ submitted: appends.length }) + "\\n");
+        process.exit(0);
+    }
+} else if (scenario === "sync-write") {
     logger.log("synchronous log line");
     const afterLog = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
     logger.writeForwardedLogLine("forwarded worker line\\n");
@@ -232,7 +306,14 @@ async function runLoggerScenario<T>(
         | "hot-path"
         | "retry"
         | "bounded"
-        | "oversized",
+        | "oversized"
+        | "async-timed"
+        | "async-ordering"
+        | "async-retry"
+        | "async-exit-absent"
+        | "async-exit-landed"
+        | "async-exit-rotated"
+        | "async-exit-race",
 ): Promise<T> {
     const root = createTestTempDirFromPath(path.join(os.tmpdir(), "magic-context-logger-test-"));
     scenarioRoots.push(root);
@@ -257,6 +338,15 @@ async function runLoggerScenario<T>(
         new Response(child.stderr).text(),
     ]);
     expect(exitCode, stderr).toBe(0);
+    if (scenario.startsWith("async-")) {
+        const logPath = path.join(root, "nested", "magic-context.log");
+        return {
+            ...JSON.parse(stdout.trim()),
+            content: readFileSync(logPath, "utf8"),
+            predecessor:
+                scenario === "async-exit-rotated" ? readFileSync(`${logPath}.1`, "utf8") : "",
+        } as T;
+    }
     return JSON.parse(stdout.trim()) as T;
 }
 
@@ -275,6 +365,86 @@ describe("logger", () => {
 
         expect(result.beforeFlush).toBe("");
         expect(result.afterFlush).toContain("buffered log line");
+    });
+
+    test("writes a timed batch without a synchronous append", async () => {
+        const result = await runLoggerScenario<AsyncScenarioResult>("async-timed");
+        expect(result.synchronousAppends).toBe(0);
+        expect(result.submitted).toBe(1);
+        expect(result.content).toBe("first batch\n");
+    });
+
+    test("preserves batch order when a second timer expires before the first append completes", async () => {
+        const result = await runLoggerScenario<AsyncScenarioResult>("async-ordering");
+        expect(result.submittedBeforeCompletion).toBe(1);
+        expect(result.submitted).toBe(2);
+        expect(result.content).toBe("first batch\nsecond batch\n");
+    });
+
+    test("retries a failed asynchronous batch before the lines that follow it", async () => {
+        const result = await runLoggerScenario<AsyncScenarioResult>("async-retry");
+        expect(result.swallowedWrites).toBe(1);
+        expect(result.submitted).toBe(2);
+        expect(result.content).toBe("first batch\nsecond batch\n");
+    });
+
+    test.each(["absent", "landed", "rotated"] as const)(
+        "writes each unconfirmed line once on exit when the first batch is %s",
+        async (state) => {
+            const result = await runLoggerScenario<AsyncScenarioResult>(`async-exit-${state}`);
+            expect(result.submitted).toBe(1);
+            if (state === "rotated") {
+                expect(result.predecessor).toBe("first batch\n");
+                expect(result.content).toBe("other process\nsecond batch\n");
+            } else if (state === "landed") {
+                expect(result.content).toBe("first batch\nother process\nsecond batch\n");
+            } else {
+                expect(result.content).toBe("first batch\nsecond batch\n");
+            }
+        },
+    );
+
+    test("prefers a duplicate to loss if the pending append lands during exit replay", async () => {
+        const result = await runLoggerScenario<AsyncScenarioResult>("async-exit-race");
+        expect(result.submitted).toBe(1);
+        expect(result.content).toBe("first batch\nfirst batch\nsecond batch\n");
+    });
+
+    test("writes a timed batch on Node", async () => {
+        const root = createTestTempDirFromPath(path.join(os.tmpdir(), "magic-context-logger-node-"));
+        scenarioRoots.push(root);
+        const build = await Bun.build({
+            entrypoints: [path.join(import.meta.dir, "logger.ts")],
+            target: "node",
+            format: "esm",
+            define: { "process.env.NODE_ENV": '"production"' },
+        });
+        expect(build.success).toBe(true);
+        const module = path.join(root, "logger.mjs");
+        writeFileSync(module, await build.outputs[0].text());
+        const logPath = path.join(root, "node.log");
+        const child = Bun.spawn({
+            cmd: [
+                "node",
+                "--input-type=module",
+                "--eval",
+                `import { pathToFileURL } from "node:url";
+                 const { log } = await import(pathToFileURL(process.argv[1]));
+                 log("timed Node log line");`,
+                module,
+            ],
+            windowsHide: true,
+            env: {
+                ...process.env,
+                NODE_ENV: "production",
+                MAGIC_CONTEXT_LOG_PATH: logPath,
+                MAGIC_CONTEXT_LOG_SYNC: "",
+            },
+            stderr: "pipe",
+        });
+        const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+        expect(exit, stderr).toBe(0);
+        expect(readFileSync(logPath, "utf8")).toMatch(/timed Node log line\n$/);
     });
 
     test("retries the whole buffered batch after a transient append failure", async () => {
