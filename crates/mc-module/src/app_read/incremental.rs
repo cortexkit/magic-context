@@ -4,6 +4,7 @@
 use super::*;
 use crate::app_read::row::{Kind, Origin, PartOrigin, PartState, Row, Size, Source, Typed};
 use crate::app_read::{Breakdown, BreakdownSummaries, Header, IndexRow, Update};
+use crate::summary::head::{PrintedStretch, SummaryItems};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Token-weighted provenance, in increasing order of uncertainty. Keeping it
@@ -124,10 +125,12 @@ pub(crate) struct Projection {
     replacements: BTreeMap<lanes::PartKey, Replacement>,
     head: [u64; 4],
     head_slots: HashMap<String, HeadSlot>,
-    /// The breakdown's summary items, and the baseline items they were made
-    /// from: they are made again only for a baseline with other items.
-    head_items: Arc<BreakdownSummaries>,
-    head_items_from: Option<crate::summary::head::SummaryItems>,
+    /// Breakdown attribution and the saved lists it describes. A stretch
+    /// change can update attribution without replacing the summary list.
+    head_summaries: Arc<BreakdownSummaries>,
+    head_summaries_from: Option<SummaryItems>,
+    head_stretches: Arc<[Value]>,
+    head_stretches_from: Option<Arc<[PrintedStretch]>>,
     base: u64,
     initialized: bool,
     header: Option<Arc<Header>>,
@@ -194,8 +197,10 @@ impl Default for Projection {
             replacements: BTreeMap::new(),
             head: [0; 4],
             head_slots: HashMap::new(),
-            head_items: Default::default(),
-            head_items_from: None,
+            head_summaries: Default::default(),
+            head_summaries_from: None,
+            head_stretches: Default::default(),
+            head_stretches_from: None,
             base: 0,
             initialized: false,
             render_dirty: false,
@@ -221,6 +226,52 @@ impl Default for Projection {
     }
 }
 impl Projection {
+    fn refresh_head_items(&mut self, source: Option<&Baseline>) {
+        let summaries = source.map(|baseline| &baseline.summary_items);
+        let same = match (&self.head_summaries_from, summaries) {
+            (Some(from), Some(items)) => from.same(items),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.head_summaries = Arc::new(BreakdownSummaries::new(
+                summaries
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|item| {
+                                json!({
+                                    "item":"summary", "compartment_id":item.compartment_id,
+                                    "tier":item.tier, "tokens":item.tokens, "source":"counted"
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ));
+            self.head_summaries_from = summaries.cloned();
+        }
+
+        let stretches = source.map(|baseline| &baseline.printed_stretches);
+        let same = match (&self.head_stretches_from, stretches) {
+            (Some(from), Some(items)) => Arc::ptr_eq(from, items),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            self.head_stretches = stretches.map_or_else(Arc::default, |items| {
+                items.iter().map(|stretch| {
+                    json!({
+                        "item":"stretch", "stretch_index":stretch.stretch_index,
+                        "first_message":stretch.first_message, "last_message":stretch.last_message,
+                        "level":stretch.level, "tokens":stretch.tokens, "source":"counted"
+                    })
+                }).collect()
+            });
+            self.head_stretches_from = stretches.cloned();
+        }
+    }
+
     pub(crate) fn render_changed(&mut self) {
         self.render_dirty = true;
     }
@@ -597,36 +648,6 @@ impl Session {
             // head composer counts it against its budgets.
             let (head, rebuilt) = head_counts(view, &mut p.head_slots, counter);
             p.head = head;
-            let source = self
-                .unconfirmed
-                .first()
-                .map_or(self.baseline.as_ref(), |pending| {
-                    pending.before.baseline.as_ref()
-                })
-                .map(|baseline| &baseline.summary_items);
-            let made = match (&p.head_items_from, source) {
-                (Some(from), Some(items)) => from.same(items),
-                (None, None) => true,
-                _ => false,
-            };
-            if !made {
-                p.head_items = Arc::new(BreakdownSummaries::new(
-                    source
-                        .map(|items| {
-                            items
-                                .iter()
-                                .map(|item| {
-                                    json!({
-                                        "item":"summary", "compartment_id":item.compartment_id,
-                                        "tier":item.tier, "tokens":item.tokens, "source":"counted"
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                ));
-                p.head_items_from = source.cloned();
-            }
             #[cfg(test)]
             {
                 p.head_rebuilds = rebuilt;
@@ -703,6 +724,15 @@ impl Session {
                 p.rebuilt_rows += 1;
             }
         }
+        // Attribute only the applied baseline, even if a newer record is pending.
+        let baseline = self
+            .unconfirmed
+            .first()
+            .map_or(self.baseline.as_deref(), |pending| {
+                pending.before.baseline.as_deref()
+            });
+        p.refresh_head_items(baseline);
+        let memory_count = baseline.map_or(0, |b| b.seen.len());
         let usage = p.usages.last_key_value().map(|(_, usage)| usage);
         let at = usage.map(|usage| usage.at_ms);
         let provider = self.conditions.last_prompt_tokens.or_else(|| {
@@ -710,13 +740,6 @@ impl Session {
             // stale request, so it doesn't stand in for the stored reading.
             usage.and_then(|u| u.prompt).filter(|_| !self.reading_stale)
         });
-        let memory_count = self
-            .unconfirmed
-            .first()
-            .map_or(self.baseline.as_ref(), |pending| {
-                pending.before.baseline.as_ref()
-            })
-            .map_or(0, |b| b.seen.len());
         let surface = |name, counted: Option<cortexkit_role_compaction::tokens::SurfaceTokens>| {
             counted.map_or(PartTokens::unknown(name), |counted| PartTokens {
                 part: name,
@@ -792,10 +815,11 @@ impl Session {
         {
             items.push(json!({"item":item,"tokens":tokens,"source":"counted"}));
         }
+        items.extend(p.head_stretches.iter().cloned());
         // The summary items follow these, shared from one list rather than
         // copied into each update ([`Breakdown`]).
         breakdown["items"] = json!(items);
-        let mut summaries = p.head_items.clone();
+        let mut summaries = p.head_summaries.clone();
         if self.tools_only || self.suspended {
             breakdown["total"] = Value::Null;
             breakdown["context_window"] = Value::Null;

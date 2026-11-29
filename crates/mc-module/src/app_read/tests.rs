@@ -970,6 +970,59 @@ fn samples_v23() {
     check_tagged_samples(&testdata, "v23", samples);
 }
 
+#[test]
+fn samples_v24() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v23"));
+    let update = crate::session::Session::app_sample_stretch_update();
+    let key = update.key.clone();
+    let mut replica = replica(None);
+    replica.update(update);
+
+    let params = json!({"session":key});
+    let head = replica.read("context.head", &params).unwrap();
+    let history = head["messages"][0]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["kind"] == "history")
+        .unwrap();
+    assert_eq!(history["items"][0]["kind"], "stretch");
+    let section = json!({"session":key,"view":head["as_of"]["view"],"slot":"baseline","section":history["index"]});
+    let mut add = |name: &str, method, params, mut result: Value| {
+        if let Some(as_of_ms) = result.get_mut("as_of_ms") {
+            *as_of_ms = json!(1_700_000_000_000_u64);
+        }
+        let sample = json!({"name":name,"request":{"method":method,"params":params},"response":{"result":result}});
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
+        assert!(bytes.len() < REPLY_BUDGET, "{name}");
+        assert!(samples.insert(format!("{name}.json"), bytes).is_none());
+    };
+    add("head-stretches", "context.head", params, head);
+    let method = "context.head_section";
+    let result = replica.read(method, &section).unwrap();
+    let text = result["text"].as_str().unwrap();
+    assert!(text.starts_with("<session-history>"));
+    assert!(text.contains("## 1-14"));
+    add("head-section-stretches", method, section, result);
+
+    let method = "session_data.read";
+    let params = json!({"session":key,"section":"token_breakdown"});
+    let result = replica.read(method, &params).unwrap();
+    let row = &result["row"];
+    let items = row["items"].as_array().unwrap();
+    assert_eq!(items.last().unwrap()["item"], "summary");
+    assert!(items.iter().any(|item| item["item"] == "stretch"));
+    let breakdown = Breakdown::from_value(row.clone());
+    assert_eq!(breakdown.to_value(), *row);
+    assert_eq!(
+        serde_json::to_vec(&breakdown).unwrap(),
+        serde_json::to_vec(row).unwrap()
+    );
+    add("token-breakdown-stretches", method, params, result);
+    check_tagged_samples(&testdata, "v24", samples);
+}
+
 fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_to_string(root.join("SHA256SUMS"))
         .unwrap()

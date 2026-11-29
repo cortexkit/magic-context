@@ -1647,4 +1647,8 @@ mod tests {
     mod reasoning_tests {
         include!("reasoning_tests.rs");
     }
+
+    mod stretch_tests {
+        include!("stretch_tests.rs");
+    }
 }

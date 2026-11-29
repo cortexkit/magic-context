@@ -280,22 +280,30 @@ fn message(slot: &Slot, head: &Head, counter: Counter) -> Result<Value, Refusal>
             }
             "history" => {
                 if let Some(baseline) = &head.baseline {
-                    let items = baseline
-                        .summary_items
-                        .iter()
-                        .filter(|item| {
-                            let in_baseline = item
-                                .compartment_id
-                                .parse::<i64>()
-                                .is_ok_and(|id| id <= baseline.through_sequence);
-                            in_baseline != delta
-                        })
-                        .collect::<Vec<_>>();
+                    let mut items = Vec::new();
+                    if !delta {
+                        // A stored text can change or disappear while these bytes replay.
+                        // Only the attribution saved with the baseline describes them.
+                        items.extend(baseline.printed_stretches.iter().map(|stretch| {
+                            json!({
+                                "kind":"stretch", "stretch_index":stretch.stretch_index,
+                                "first_message":stretch.first_message, "last_message":stretch.last_message,
+                                "level":stretch.level, "tokens":stretch.tokens
+                            })
+                        }));
+                    }
+                    items.extend(baseline.summary_items.iter().filter_map(|item| {
+                        let in_baseline = item
+                            .compartment_id
+                            .parse::<i64>()
+                            .is_ok_and(|id| id <= baseline.through_sequence);
+                        (in_baseline != delta).then(|| json!(item))
+                    }));
                     let empty = baseline.through_sequence == -1
                         || baseline.through_sequence == 0
                             && text == crate::summary::head::HISTORY_EMPTY;
                     if !items.is_empty() || !delta && empty {
-                        section["items"] = json!(items);
+                        section["items"] = Value::Array(items);
                     }
                 }
             }
