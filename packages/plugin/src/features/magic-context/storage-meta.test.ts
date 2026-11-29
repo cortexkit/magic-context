@@ -10,9 +10,11 @@ function createMockDb() {
     const executions: { sql: string; inTransaction: boolean }[] = [];
     const prepare = mock((sql: string) => ({
         all: mock((..._args: unknown[]) => []),
-        // No row: reads see a database whose one-time FTS rowid-map backfill
-        // has not finished yet.
-        get: mock((..._args: unknown[]) => undefined),
+        // Include the Rust-owned stretch table, but leave the one-time FTS
+        // rowid-map backfill unfinished.
+        get: mock((..._args: unknown[]) =>
+            sql.includes("FROM sqlite_schema") ? { 1: 1 } : undefined,
+        ),
         run: mock((..._args: unknown[]) => {
             executions.push({ sql, inTransaction });
             return { changes: 1 };

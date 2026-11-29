@@ -11,6 +11,7 @@ pub(crate) fn packages() -> &'static [Package] {
 }
 
 fn build_packages() -> Vec<Package> {
+    super::history_settings();
     vec![
         Package::decode(include_bytes!("../../profiles/memory-base/ck.json"), BTreeMap::from([
             ("prompts/categories/boundaries.historian.md".into(), include_bytes!("../../profiles/memory-base/prompts/categories/boundaries.historian.md").to_vec()),

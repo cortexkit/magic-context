@@ -1,0 +1,15 @@
+{
+  "external": [],
+  "items": [
+    {
+      "digest": "c697f5f60a5b02419073e97e31a7efe2d10b69671750af9dd9664fac86a65821",
+      "endOffset": 2286,
+      "format": "mc-agent-data-session/1+context.db/113",
+      "frozen": true,
+      "ref": "sample-head",
+      "ref_kind": "pi-session",
+      "sessionRef": "b074c071d6d442497c87adc482ade789",
+      "stream": "reserved:magic-context"
+    }
+  ]
+}

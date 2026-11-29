@@ -1,0 +1,8 @@
+{
+  "target_tokens": 35000,
+  "threshold": 0.30,
+  "title_weight": 0.5,
+  "share": 0.10,
+  "asked": [2800, 1200, 400, 120],
+  "accepted": [3000, 1300, 450, 140]
+}

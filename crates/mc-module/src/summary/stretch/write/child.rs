@@ -1,0 +1,352 @@
+use cortexkit_role_compaction::read::{SessionRef, StepUsage};
+use cortexkit_role_llm_runner::cache::Ttl;
+use cortexkit_role_routing::report::Outcome;
+use tokio::time::{timeout_at, Instant};
+
+use crate::attribution::{Attribution, Purpose};
+use crate::client::{Child, RunnerClient};
+use crate::context_db::ContextDb;
+use crate::routing::{self, Router};
+use crate::search::background::HistorianWriter;
+use crate::summary::account_wait::{Reselect, SendKind};
+use crate::summary::fit::{ContinuationWindow, Window};
+use crate::summary::prompts::StretchPrompts;
+use crate::summary::run::{
+    attempt_first_turn, send_reply, settle_route, CallError, Failure, FirstTurn, Model,
+    ObservedSend, MAX_FALLBACKS, MAX_OUTPUT_TOKENS, RUN_TIMEOUT,
+};
+use crate::summary::telemetry::{Pass, Record};
+
+use super::super::HistoryStretch;
+use super::reply::{self, Forms};
+
+pub(crate) struct Request<'a> {
+    pub owner: &'a SessionRef,
+    pub child_harness: Option<&'a str>,
+    pub project_root: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub agent_id: Option<&'a str>,
+    pub keep_subagents: bool,
+    pub stretch: &'a HistoryStretch,
+    /// Exact writer input for this row's fingerprint.
+    pub input: &'a str,
+}
+
+#[derive(Debug)]
+pub(crate) struct Text {
+    pub forms: Forms,
+    pub form_tokens: [Option<u64>; 4],
+    pub model: String,
+}
+
+#[derive(Debug)]
+pub(crate) enum WriteOutcome {
+    Written(Text),
+    /// Charge one attempt for the full fallback sequence, not one per model.
+    /// A prompt over the window of every route offered is charged too.
+    FailedAttempt,
+    /// No first send was confirmed delivered or showed model usage.
+    NotAnAttempt,
+}
+
+const INVALID_REPLY: &str = "invalid_stretch_reply";
+const UNUSABLE_FORMS: &str = "unusable_stretch_forms";
+
+/// Ask the historian for one text. The caller picks the stretch and its
+/// input, checks that the write is not stale and stores the result; this
+/// function picks the model and falls back to others. No send record is
+/// kept, so a write that a restart interrupts is not resumed: the caller
+/// starts it again.
+pub(crate) async fn run<C: RunnerClient + Router>(
+    client: &C,
+    db: &ContextDb,
+    job: &Request<'_>,
+    writer: Option<HistorianWriter>,
+) -> WriteOutcome {
+    let deadline = Instant::now() + RUN_TIMEOUT;
+    let telemetry = writer
+        .map(|writer| Record::start_stretch(writer, job.owner.clone(), job.stretch.stretch_index));
+    if let Some(record) = &telemetry {
+        record.chunk(
+            job.stretch.first_message as u64,
+            job.stretch.last_message as u64,
+            job.stretch.members,
+            job.input,
+        );
+    }
+    let prompts = StretchPrompts::bundled();
+    let prompt = prompts.first(job.input);
+    let purpose = Purpose::summary(job.owner, job.agent_id, job.project);
+    let child_harness = job.child_harness.unwrap_or(&job.owner.harness);
+    let mut reselect = Reselect::default();
+    let mut tried = Vec::new();
+    let mut send_errors = Vec::new();
+    let mut next = None;
+    let mut selections_left = 1 + MAX_FALLBACKS;
+    let mut accepted_send = false;
+    // A prompt over the window on every route it was offered is not a
+    // passing condition: count it as a failed attempt so that it takes the
+    // stored backoff instead of retrying soon as an undelivered write.
+    let mut over_window = false;
+    let mut fits_a_route = false;
+    let mut reason = "no_route";
+    while Instant::now() < deadline && (next.is_some() || selections_left > 0) {
+        let select = reselect.exclusions(routing::summary_select(
+            &job.owner.runner,
+            child_harness,
+            &tried,
+        ));
+        let answer = if let Some(answer) = next.take() {
+            answer
+        } else {
+            selections_left -= 1;
+            match timeout_at(deadline, client.select(select.clone())).await {
+                Ok(Ok(answer)) => answer,
+                Ok(Err(_)) | Err(_) => break,
+            }
+        };
+        let route = answer.route.route_key();
+        let model = routing::model_of(&answer);
+        let window = Window {
+            counter: crate::count::Counter::for_model(Some(&route)),
+            context_window: answer.context_window,
+        };
+        let label = format!(
+            "stretch:{}:{}",
+            job.stretch.stretch_index, answer.decision_id
+        );
+        let first = FirstTurn {
+            owner: job.owner,
+            child_harness,
+            project_root: job.project_root,
+            label: &label,
+            how: Model {
+                model: &model,
+                decision_id: &answer.decision_id,
+                output_tokens: window
+                    .output_tokens(MAX_OUTPUT_TOKENS)
+                    .min(answer.max_output_tokens),
+                system: prompts.system,
+                deadline,
+                continuation: false,
+                creates_child: true,
+                keep_child: job.keep_subagents,
+                send: SendKind::TurnOne,
+                cache_ttl: Ttl::Short,
+                plan: None,
+                attribution: Some(Attribution {
+                    db,
+                    purpose: &purpose,
+                }),
+            },
+        };
+        let mut usage = Vec::new();
+        let initial = if window.admits(first.how.output_tokens, prompts.system, &prompt) {
+            fits_a_route = true;
+            attempt_first_turn(
+                client,
+                &first,
+                &prompt,
+                &mut usage,
+                telemetry.as_ref().map(|record| (record, Pass::Stretch)),
+                Some(&mut accepted_send),
+            )
+            .await
+        } else {
+            over_window = true;
+            Err(Failure::NotSent("prompt_over_window".into()))
+        };
+        let (raw, child) = match initial {
+            Ok(reply) => reply,
+            Err(failure) => {
+                settle_route(
+                    client,
+                    &answer.decision_id,
+                    deadline,
+                    failure.routing_outcome(!usage.is_empty()),
+                    &usage,
+                )
+                .await;
+                // Preserve a previous model failure if a subsequent decision
+                // did not reach a model at all.
+                let class = failure_class(&failure);
+                log_failure(job, &route, class, [None; 4]);
+                if !accepted_send
+                    || matches!(&failure, Failure::Failed(_) | Failure::PaidThenWait { .. })
+                {
+                    reason = class;
+                }
+                match failure {
+                    Failure::NotSent(_) => tried.push(route),
+                    Failure::Failed(_) => {
+                        send_errors.push(route.clone());
+                        tried.push(route);
+                    }
+                    Failure::AccountWait(wait) | Failure::PaidThenWait { wait, .. } => {
+                        send_errors.push(route);
+                        next = reselect
+                            .after_refusal(client, select, &answer, wait, deadline)
+                            .await
+                            .ok();
+                        if next.is_none() {
+                            break;
+                        }
+                    }
+                    Failure::NeverRan(_) | Failure::HostRefused(_) | Failure::Uncertain(_) => break,
+                }
+                continue;
+            }
+        };
+        let (forms, over) =
+            match reply::parse(&raw, job.stretch.first_message, job.stretch.last_message) {
+                Err(_) => (Err(INVALID_REPLY), [None; 4]),
+                Ok(initial) => {
+                    let over = initial.over_lengths();
+                    let rewritten = if let Some(over) = initial.over_instruction() {
+                        let instruction = prompts.shorten(&over);
+                        let continuation = ContinuationWindow {
+                            window,
+                            system_tokens: window.counter.count(prompts.system),
+                            history_tokens: window
+                                .counter
+                                .count(&prompt)
+                                .saturating_add(window.counter.count(&raw)),
+                        };
+                        if continuation.admits(first.how.output_tokens, &instruction) {
+                            shorten(
+                                client,
+                                &child,
+                                &first.how,
+                                &instruction,
+                                &mut usage,
+                                telemetry.as_ref(),
+                            )
+                            .await
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    (
+                        initial
+                            .finish(rewritten.as_deref())
+                            .map_err(|_| UNUSABLE_FORMS),
+                        over,
+                    )
+                }
+            };
+        let reported = if forms.is_ok() {
+            Outcome::Completed
+        } else {
+            Outcome::Failed
+        };
+        settle_route(client, &answer.decision_id, deadline, reported, &usage).await;
+        match forms {
+            Ok(forms) => {
+                if let Some(record) = &telemetry {
+                    record.stretch_succeeded(
+                        &forms,
+                        send_errors.iter().any(|failed| *failed != route),
+                    );
+                }
+                let form_tokens = forms.each_ref().map(|form| {
+                    form.as_deref()
+                        .map(|body| mc_tokenizer::estimate_tokens(body) as u64)
+                });
+                return WriteOutcome::Written(Text {
+                    forms,
+                    form_tokens,
+                    model: route,
+                });
+            }
+            Err(class) => {
+                if let Some(record) = &telemetry {
+                    record.stretch_reply_failed(&route, class, over);
+                }
+                log_failure(job, &route, class, over);
+                reason = class;
+                tried.push(route);
+            }
+        }
+    }
+    let attempted = accepted_send || (over_window && !fits_a_route);
+    if let Some(record) = &telemetry {
+        record.stretch_ended(attempted, reason);
+    }
+    if attempted {
+        WriteOutcome::FailedAttempt
+    } else {
+        WriteOutcome::NotAnAttempt
+    }
+}
+
+async fn shorten<C: RunnerClient>(
+    client: &C,
+    child: &Child,
+    first: &Model<'_>,
+    prompt: &str,
+    usage: &mut Vec<(String, StepUsage)>,
+    telemetry: Option<&Record>,
+) -> Option<String> {
+    let send_id = format!("{}:shorten", child.session.session);
+    let how = Model {
+        continuation: true,
+        creates_child: false,
+        attribution: None,
+        send: SendKind::TurnTwo,
+        ..*first
+    };
+    let mut spent = None;
+    let mut observed = ObservedSend::default();
+    let result = send_reply(
+        client,
+        child,
+        &send_id,
+        prompt,
+        &how,
+        &mut spent,
+        Some(&mut observed),
+    )
+    .await;
+    if let Some(record) = telemetry {
+        record.observed(
+            Pass::StretchShorten,
+            how.model,
+            observed,
+            spent.is_some(),
+            result.as_ref().err().map(CallError::telemetry_class),
+        );
+    }
+    if let Some(spent) = spent {
+        usage.push((send_id, spent));
+    }
+    result.ok()
+}
+
+fn failure_class(failure: &Failure) -> &'static str {
+    match failure {
+        Failure::NotSent(_) => "prompt_over_window",
+        Failure::Failed(_) | Failure::PaidThenWait { .. } => "send_failed",
+        Failure::AccountWait(_) => "account_wait",
+        Failure::NeverRan(_) => "never_ran",
+        Failure::HostRefused(_) => "host_refused",
+        Failure::Uncertain(_) => "unconfirmed",
+    }
+}
+
+fn log_failure(
+    job: &Request<'_>,
+    model: &str,
+    cause: &'static str,
+    over_form_chars: [Option<usize>; 4],
+) {
+    tracing::info!(
+        session = %job.owner.session,
+        stretch_index = job.stretch.stretch_index,
+        model,
+        cause,
+        ?over_form_chars,
+        "ck-mc: stretch model did not produce usable text"
+    );
+}

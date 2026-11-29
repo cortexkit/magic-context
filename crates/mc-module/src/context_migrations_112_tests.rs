@@ -105,8 +105,7 @@ fn migration_112_adds_replication_drops_the_engram_sync_and_keeps_every_row() {
     ];
     let kept: Vec<Vec<String>> = tables.iter().map(|table| rows(&conn, table)).collect();
 
-    assert_eq!(upgrade(&mut conn, 111).unwrap(), 112);
-    assert_eq!(SCHEMA_VERSION, 112);
+    assert_eq!(upgrade_through(&mut conn, 111, 112).unwrap(), 112);
 
     let after = objects(&conn);
     let added: Vec<String> = after

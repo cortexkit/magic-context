@@ -1,0 +1,428 @@
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use crate::context_db::{ContextDb, CONTEXT_BUSY_TIMEOUT};
+use crate::summary::validate::ValidatedCompartment;
+
+use super::cut::cut_with;
+use super::{cut_history_stretches, fingerprint, writer_input};
+
+const HARNESS: &str = "opencode";
+const SESSION: &str = "cut";
+
+fn row(sequence: u64, body: &str) -> ValidatedCompartment {
+    ValidatedCompartment {
+        sequence,
+        start_message: 10 * sequence,
+        end_message: 10 * sequence + 9,
+        title: "Title".into(),
+        content: "Full form".into(),
+        p1: Some("Full form".into()),
+        p2: Some(body.into()),
+        importance: Some(75),
+        start_message_id: String::new(),
+        end_message_id: String::new(),
+        p3: None,
+        p4: None,
+        episode_type: None,
+    }
+}
+
+fn store() -> (tempfile::TempDir, ContextDb) {
+    let temp = tempfile::tempdir().unwrap();
+    let db = ContextDb::create(&temp.path().join("context.db")).unwrap();
+    (temp, db)
+}
+
+fn append(db: &ContextDb, rows: &[ValidatedCompartment]) {
+    db.append_compartments(HARNESS, SESSION, rows, 1).unwrap();
+}
+
+fn cut(db: &ContextDb, target: u64, now: i64) {
+    cut_with(db, HARNESS, SESSION, target, now, |s| {
+        mc_tokenizer::estimate_tokens(s) as u64
+    })
+    .unwrap();
+}
+
+#[test]
+fn stale_discard_does_not_delete_a_recut_row() {
+    let (_temp, db) = store();
+    append(&db, &[row(1, "Original input"), row(2, "Closer")]);
+    cut(&db, 1, 2);
+    let stale = db.history_stretches(HARNESS, SESSION).unwrap().remove(0);
+    db.with_connection(|conn| {
+        conn.execute_batch("UPDATE compartments SET p2 = 'New input' WHERE sequence = 1;")
+            .unwrap();
+    });
+    assert!(!stale.matches_input(&db.compartments(HARNESS, SESSION).unwrap()));
+
+    // A concurrent repair lands after the guard has captured the old cut,
+    // before it can acquire its write transaction to discard it.
+    db.with_connection(|conn| conn.execute_batch("DELETE FROM history_stretches").unwrap());
+    cut(&db, 1, 3);
+    let recut = db.history_stretches(HARNESS, SESSION).unwrap();
+    assert_eq!(recut[0].stretch_index, stale.stretch_index);
+    assert_ne!(recut[0].input_fingerprint, stale.input_fingerprint);
+    assert!(!db
+        .discard_stale_history_stretches(HARNESS, SESSION, &stale)
+        .unwrap());
+    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), recut);
+}
+
+#[test]
+fn stale_discard_rechecks_input_repaired_before_the_delete() {
+    let (_temp, db) = store();
+    append(&db, &[row(1, "Original input"), row(2, "Closer")]);
+    cut(&db, 1, 2);
+    db.with_connection(|conn| {
+        conn.execute_batch("UPDATE compartments SET p2 = 'Changed input' WHERE sequence = 1;")
+            .unwrap();
+    });
+    let stale = db.history_stretches(HARNESS, SESSION).unwrap().remove(0);
+    assert!(!stale.matches_input(&db.compartments(HARNESS, SESSION).unwrap()));
+    db.with_connection(|conn| {
+        conn.execute_batch("UPDATE compartments SET p2 = 'Original input' WHERE sequence = 1;")
+            .unwrap();
+    });
+    assert!(!db
+        .discard_stale_history_stretches(HARNESS, SESSION, &stale)
+        .unwrap());
+    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), [stale]);
+}
+
+#[test]
+fn joined_writer_input_decides_borders_and_saved_counts() {
+    let (_temp, db) = store();
+    let first = "## 10-19 · importance 75 · Title\nalpha";
+    let second = "## 20-29 · importance 75 · Title\nbeta";
+    let third = "## 30-39 · importance 75 · Title\ngamma";
+    let joined = format!("{first}\n\n{second}");
+    let sum = mc_tokenizer::estimate_tokens(first) + mc_tokenizer::estimate_tokens(second);
+    let joined_tokens = mc_tokenizer::estimate_tokens(&joined);
+    assert!(joined_tokens > sum);
+    append(&db, &[row(1, "alpha"), row(2, "beta"), row(3, "gamma")]);
+    cut(&db, sum as u64, 2);
+    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    assert_eq!(saved.len(), 2);
+    for (i, expected) in [first, second].into_iter().enumerate() {
+        let n = i as i64 + 1;
+        let stretch = &saved[i];
+        assert_eq!(stretch.stretch_index, n);
+        assert_eq!((stretch.first_sequence, stretch.last_sequence), (n, n));
+        assert_eq!(
+            (stretch.first_message, stretch.last_message),
+            (10 * n, 10 * n + 9)
+        );
+        assert_eq!(stretch.members, 1);
+        assert_eq!(
+            stretch.input_tokens,
+            mc_tokenizer::estimate_tokens(expected) as u64
+        );
+        assert_eq!(
+            stretch.input_fingerprint,
+            format!("{:x}", Sha256::digest(expected))
+        );
+    }
+    assert_eq!(
+        writer_input(&db.compartments(HARNESS, SESSION).unwrap()),
+        format!("{joined}\n\n{third}")
+    );
+}
+
+#[test]
+fn exact_candidate_and_oversized_summary_close_only_with_lookahead() {
+    let (_temp, db) = store();
+    let target = mc_tokenizer::estimate_tokens("## 10-19 · importance 75 · Title\nalpha") as u64;
+    append(&db, &[row(1, "alpha")]);
+    cut(&db, target, 2);
+    assert!(db.history_stretches(HARNESS, SESSION).unwrap().is_empty());
+    append(&db, &[row(2, &"oversized ".repeat(300))]);
+    cut(&db, target, 3);
+    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].input_tokens, target);
+    assert_eq!(saved[0].created_at, 3);
+    db.with_connection(|conn| {
+        conn.execute("UPDATE history_stretches SET p4 = 'kept', attempts = 7", [])
+            .unwrap();
+    });
+    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    cut(&db, target, 4);
+    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), saved);
+    append(&db, &[row(3, "tail")]);
+    cut(&db, target, 5);
+    let extended = db.history_stretches(HARNESS, SESSION).unwrap();
+    assert_eq!(&extended[..1], &saved);
+    assert_eq!(extended.len(), 2);
+    assert_eq!(
+        (extended[1].first_sequence, extended[1].last_sequence),
+        (2, 2)
+    );
+    assert!(extended[1].input_tokens > target);
+}
+
+#[test]
+fn the_bundled_target_does_not_close_on_an_empty_summary() {
+    let (_temp, db) = store();
+    let large = row(1, &"word ".repeat(36_000));
+    let empty = ValidatedCompartment {
+        title: String::new(),
+        content: String::new(),
+        p1: None,
+        p2: None,
+        ..row(2, "")
+    };
+    append(&db, &[large, empty]);
+    cut_history_stretches(&db, HARNESS, SESSION, 2).unwrap();
+    assert!(db.history_stretches(HARNESS, SESSION).unwrap().is_empty());
+    append(&db, &[row(3, "closer")]);
+    cut_history_stretches(&db, HARNESS, SESSION, 3).unwrap();
+    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        (
+            saved[0].first_sequence,
+            saved[0].last_sequence,
+            saved[0].members
+        ),
+        (1, 1, 1)
+    );
+    assert!(saved[0].input_tokens > crate::memory_profile::history_settings().target_tokens);
+    assert!(!saved[0].has_text());
+}
+
+#[test]
+fn lighter_input_uses_legacy_renderer_and_skips_no_content() {
+    let (_temp, db) = store();
+    let flat = format!("  {}z  ", "x".repeat(1200));
+    let legacy = ValidatedCompartment {
+        content: flat.clone(),
+        ..row(1, "not the legacy body")
+    };
+    let empty = ValidatedCompartment {
+        title: String::new(),
+        content: String::new(),
+        p1: None,
+        p2: None,
+        ..row(2, "")
+    };
+    let untiered = ValidatedCompartment {
+        content: flat,
+        p1: Some(String::new()),
+        ..row(3, "not the untiered body")
+    };
+    append(
+        &db,
+        &[
+            legacy,
+            empty,
+            untiered,
+            row(4, "   <raw>&   "),
+            row(5, "tail"),
+        ],
+    );
+    db.with_connection(|conn| {
+        conn.execute("UPDATE compartments SET legacy = 1 WHERE sequence = 1", [])
+            .unwrap();
+        conn.execute("UPDATE compartments SET legacy = 0 WHERE sequence = 3", [])
+            .unwrap();
+    });
+    let truncated = format!("{}…", "x".repeat(1200));
+    let expected = format!("## 10-19 · importance 75 · Title\n{truncated}\n\n## 30-39 · importance 75 · Title\n{truncated}\n\n## 40-49 · importance 75 · Title\n<raw>&");
+    let rows = db.compartments(HARNESS, SESSION).unwrap();
+    assert_eq!(writer_input(&rows[..4]), expected);
+    let target = mc_tokenizer::estimate_tokens(&expected) as u64;
+    cut(&db, target, 2);
+    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        (
+            saved[0].first_sequence,
+            saved[0].last_sequence,
+            saved[0].members
+        ),
+        (1, 4, 3)
+    );
+    assert_eq!(saved[0].input_tokens, target);
+    assert_eq!(saved[0].input_fingerprint, fingerprint(&expected));
+}
+
+#[test]
+fn concurrent_append_does_not_wait_for_the_first_cut_to_count() {
+    let (_temp, db) = store();
+    let rows: Vec<_> = (1..=4_000).map(|i| row(i, "generated history")).collect();
+    append(&db, &rows);
+    let (counting, counting_started) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel();
+    let (finished, appended) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let db = &db;
+        let cutter = scope.spawn(move || {
+            let mut first = true;
+            cut_with(db, HARNESS, SESSION, 200, 2, |input| {
+                if std::mem::take(&mut first) {
+                    counting.send(()).unwrap();
+                    resumed.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                input.len() as u64
+            })
+            .unwrap();
+        });
+        counting_started
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        scope.spawn(move || {
+            let start = Instant::now();
+            let result = db.append_compartments(HARNESS, SESSION, &[row(4_001, "new")], 3);
+            let _ = finished.send((result, start.elapsed()));
+        });
+        let result = appended.recv_timeout(CONTEXT_BUSY_TIMEOUT);
+        resume.send(()).unwrap();
+        let (ok, elapsed) = result.expect("append waited for the cutter's counter");
+        ok.unwrap();
+        assert!(elapsed < CONTEXT_BUSY_TIMEOUT);
+        cutter.join().unwrap();
+    });
+    assert_eq!(db.compartments(HARNESS, SESSION).unwrap().len(), 4_001);
+}
+
+#[test]
+fn changed_member_and_deleted_or_smaller_closer_stop_stale_cut() {
+    for change in ["member", "deleted", "smaller", "revert"] {
+        let (_temp, db) = store();
+        append(&db, &[row(1, "alpha"), row(2, &"large ".repeat(100))]);
+        let mut first = true;
+        cut_with(&db, HARNESS, SESSION, 120, 2, |input| {
+            if std::mem::take(&mut first) {
+                match change {
+                    "member" => db.with_connection(|conn| {
+                        conn.execute(
+                            "UPDATE compartments SET p2 = 'changed' WHERE sequence = 1",
+                            [],
+                        )
+                        .unwrap();
+                    }),
+                    "deleted" => db.with_connection(|conn| {
+                        conn.execute("DELETE FROM compartments WHERE sequence = 2", [])
+                            .unwrap();
+                    }),
+                    "smaller" => db.with_connection(|conn| {
+                        conn.execute(
+                            "UPDATE compartments SET p2 = 'small' WHERE sequence = 2",
+                            [],
+                        )
+                        .unwrap();
+                    }),
+                    "revert" => db.delete_compartments_from(HARNESS, SESSION, 1).unwrap(),
+                    _ => unreachable!(),
+                }
+            }
+            input.len() as u64
+        })
+        .unwrap();
+        assert!(
+            db.history_stretches(HARNESS, SESSION).unwrap().is_empty(),
+            "{change}"
+        );
+        match change {
+            "deleted" => append(&db, &[row(2, &"new closer ".repeat(100))]),
+            "smaller" => append(&db, &[row(3, &"new closer ".repeat(100))]),
+            "revert" => append(
+                &db,
+                &[row(1, "new member"), row(2, &"new closer ".repeat(100))],
+            ),
+            _ => {}
+        }
+        cut_with(&db, HARNESS, SESSION, 120, 3, |input| input.len() as u64).unwrap();
+        let stretches = db.history_stretches(HARNESS, SESSION).unwrap();
+        assert_eq!(stretches.len(), 1, "{change}");
+        let members = if change == "smaller" { 2 } else { 1 };
+        let rows = db.compartments(HARNESS, SESSION).unwrap();
+        assert_eq!(
+            (stretches[0].first_sequence, stretches[0].last_sequence),
+            (1, members as i64)
+        );
+        assert_eq!(
+            stretches[0].input_fingerprint,
+            fingerprint(&writer_input(&rows[..members]))
+        );
+    }
+}
+
+#[test]
+fn cut_stops_if_another_cutter_advanced_the_stored_border() {
+    let (_temp, db) = store();
+    append(&db, &[row(1, "alpha"), row(2, "beta"), row(3, "gamma")]);
+    let mut first = true;
+    cut_with(&db, HARNESS, SESSION, 50, 2, |input| {
+        if std::mem::take(&mut first) {
+            cut_with(&db, HARNESS, SESSION, 100, 3, |input| input.len() as u64).unwrap();
+        }
+        input.len() as u64
+    })
+    .unwrap();
+    let saved = db.history_stretches(HARNESS, SESSION).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        (
+            saved[0].first_sequence,
+            saved[0].last_sequence,
+            saved[0].created_at
+        ),
+        (1, 2, 3)
+    );
+}
+
+#[test]
+fn fingerprint_guard_deletes_only_the_mismatching_suffix_and_recut_works() {
+    let (_temp, db) = store();
+    append(&db, &(1..=5).map(|i| row(i, "body")).collect::<Vec<_>>());
+    let target = 16;
+    cut(&db, target, 2);
+    let old = db.history_stretches(HARNESS, SESSION).unwrap();
+    assert_eq!(old.len(), 4);
+    assert!(!db
+        .guard_history_stretch_fingerprints(HARNESS, SESSION)
+        .unwrap());
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE compartments SET p2 = 'revised' WHERE sequence = 2",
+            [],
+        )
+        .unwrap();
+        // A write SQL statement accepts this value, but the summary reader cannot decode it.
+        conn.execute(
+            "UPDATE compartments SET title = x'ff' WHERE sequence = 4",
+            [],
+        )
+        .unwrap();
+    });
+    assert!(db
+        .guard_history_stretch_fingerprints(HARNESS, SESSION)
+        .is_err());
+    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), old);
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE compartments SET title = 'Title' WHERE sequence = 4",
+            [],
+        )
+        .unwrap();
+    });
+    assert!(db
+        .guard_history_stretch_fingerprints(HARNESS, SESSION)
+        .unwrap());
+    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), &old[..1]);
+    cut(&db, target, 3);
+    let new = db.history_stretches(HARNESS, SESSION).unwrap();
+    assert_eq!(new.len(), 4);
+    assert_eq!(new[0], old[0]);
+    assert_ne!(new[1].input_fingerprint, old[1].input_fingerprint);
+    assert_eq!(new[2].input_fingerprint, old[2].input_fingerprint);
+    assert_eq!(new[2].created_at, 3);
+    assert!(!db
+        .guard_history_stretch_fingerprints(HARNESS, SESSION)
+        .unwrap());
+}

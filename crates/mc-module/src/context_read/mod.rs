@@ -342,6 +342,7 @@ struct Snapshot {
     /// user profile is not part of a bias pack.
     memories: Vec<crate::head_memories::Row>,
     summaries: Vec<StoredCompartment>,
+    shown_summaries: Option<Vec<head::SummaryItem>>,
 }
 
 fn known(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<bool> {
@@ -381,6 +382,7 @@ fn newest_summaries(
     harness: &str,
     session: &str,
     count: u64,
+    stretched_through: Option<i64>,
 ) -> rusqlite::Result<Vec<StoredCompartment>> {
     let limit = crate::store::bind_unsigned(count)?;
     let mut statement = conn.prepare(
@@ -389,13 +391,14 @@ fn newest_summaries(
                 importance, episode_type, legacy, created_at
            FROM compartments
           WHERE session_id = ?1 AND harness = ?2
+            AND (?4 IS NULL OR end_message > ?4)
             AND (title <> '' OR content <> '' OR COALESCE(p1, '') <> ''
                  OR COALESCE(p2, '') <> '' OR COALESCE(p3, '') <> '' OR COALESCE(p4, '') <> '')
           ORDER BY sequence DESC
           LIMIT ?3",
     )?;
     let mut rows = statement
-        .query_map(params![session, harness, limit], |row| {
+        .query_map(params![session, harness, limit, stretched_through], |row| {
             Ok(StoredCompartment {
                 sequence: row.get(0)?,
                 start_message: row.get(1)?,
@@ -461,6 +464,8 @@ impl Reader {
         });
         let mut held = false;
         let mut workspace_id: Option<String> = None;
+        let mut shown_summaries = None;
+        let mut stretched_through = None;
         let (mut model, mut usable): (Option<String>, u64) = tx.query_row(
             "SELECT COALESCE(NULLIF(last_observed_model_key,''),NULLIF(cached_m0_model_key,'')), MAX(0, CASE WHEN detected_context_limit > 0 THEN detected_context_limit ELSE last_usage_context_limit END) FROM session_meta WHERE harness=?1 AND session_id=?2",
             params![harness, session], |row| Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?)),
@@ -468,25 +473,55 @@ impl Reader {
         if let Some(path) = &self.store {
             let mut store = open(path)?;
             let store_tx = store.transaction().map_err(|_| unavailable())?;
-            let mut statement = store_tx.prepare("SELECT json_extract(state,'$.compaction[1]') FROM sessions WHERE harness=?1 AND session=?2").map_err(|_| unavailable())?;
+            // Read the attribution saved with the applied head. A pending view
+            // has not replaced it, and the writer can change rows between folds.
+            let mut statement = store_tx.prepare(
+                "SELECT json_extract(state,'$.compaction[1]'),
+                        CASE WHEN ?3 THEN json_extract(state, applied || '.summary_items') END,
+                        CASE WHEN ?4 THEN json_extract(state, applied || '.printed_stretches[#-1].last_message') END
+                   FROM (SELECT state, CASE WHEN json_array_length(state,'$.unconfirmed') > 0
+                                             THEN '$.unconfirmed[0].before.baseline'
+                                             ELSE '$.baseline' END AS applied
+                           FROM sessions WHERE harness=?1 AND session=?2)",
+            ).map_err(|_| unavailable())?;
             let rows = statement
-                .query_map(params![harness, session], |row| {
-                    row.get::<_, Option<String>>(0)
-                })
+                .query_map(
+                    params![
+                        harness,
+                        session,
+                        purpose.is_none() && newest.is_none(),
+                        purpose.is_none() && newest.is_some()
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                        ))
+                    },
+                )
                 .map_err(|_| unavailable())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| unavailable())?;
             if rows.len() > 1 {
                 return Err(unavailable());
             }
-            if let Some(Some(text)) = rows.first() {
-                let conditions: Conditions =
-                    serde_json::from_str(text).map_err(|_| unavailable())?;
-                model = Some(format!(
-                    "{}/{}",
-                    conditions.model.provider, conditions.model.model
-                ));
-                usable = crate::pass::usable_window(&conditions);
+            if let Some((conditions, items, through)) = rows.first() {
+                if let Some(text) = conditions {
+                    let conditions: Conditions =
+                        serde_json::from_str(text).map_err(|_| unavailable())?;
+                    model = Some(format!(
+                        "{}/{}",
+                        conditions.model.provider, conditions.model.model
+                    ));
+                    usable = crate::pass::usable_window(&conditions);
+                }
+                shown_summaries = items
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| unavailable())?;
+                stretched_through = *through;
             }
             held = !rows.is_empty();
             drop(statement);
@@ -524,6 +559,7 @@ impl Reader {
             usable,
             memories: Vec::new(),
             summaries: Vec::new(),
+            shown_summaries,
         };
         match purpose {
             Some("bias") => {
@@ -547,7 +583,8 @@ impl Reader {
             None => {
                 snapshot.summaries = match newest {
                     Some(count) => {
-                        newest_summaries(&tx, harness, session, count).map_err(|_| unavailable())?
+                        newest_summaries(&tx, harness, session, count, stretched_through)
+                            .map_err(|_| unavailable())?
                     }
                     None => ContextDb::read_compartments(&tx, harness, session)
                         .map_err(|_| unavailable())?,
@@ -562,14 +599,13 @@ impl Reader {
     /// Memories are the ones the agent's head would choose within `budget`, by the head's
     /// own selection and block costs, including category tags and source labels; raw item
     /// token counts can therefore sum to less than the requested budget.
-    /// Summaries use the recorded model context window, or age/importance decay without
-    /// budget pressure when a plugin has never recorded a context limit.
+    /// Summaries use the saved head's attribution. Without a saved head, they use the
+    /// recorded model context window, or the default budget if the limit is unknown.
     /// Plugin-only sessions have no directory, so project-file history percentage
     /// overrides cannot apply; user and model settings still do.
     ///
-    /// With `newest`, summaries are not folded: the newest ones read are each
-    /// shown at tier 1, the full text the history head gives a summary
-    /// published since its baseline was last rebuilt.
+    /// With `newest`, return the latest summary rows not replaced by a stretch,
+    /// all at tier 1, including any published since the last head update.
     fn query(
         &self,
         harness: &str,
@@ -615,7 +651,7 @@ impl Reader {
                 json!({"id": row.id, "category": row.tag, "text": row.content, "tokens": counter.count(&row.content)})
             }).collect());
         } else {
-            let folded = newest.is_none().then(|| {
+            let folded = (newest.is_none() && snapshot.shown_summaries.is_none()).then(|| {
                 let history_budget =
                     (snapshot.usable as f64 * settings.execute_threshold_percentage / 100.0
                         * settings.history_budget_percentage) as u64;
@@ -639,28 +675,35 @@ impl Reader {
             });
             // Index the source rows once, and pair only the rendered items
             // reached before the requested budget is full.
-            let by_sequence = folded.as_ref().map(|_| {
+            let items = snapshot.shown_summaries.as_deref().or_else(|| {
+                folded
+                    .as_ref()
+                    .map(|baseline| baseline.summary_items.as_ref())
+            });
+            let by_sequence = items.map(|_| {
                 snapshot
                     .summaries
                     .iter()
                     .map(|summary| (summary.sequence, summary))
                     .collect::<HashMap<_, _>>()
             });
-            let items = folded
-                .as_ref()
-                .map(|baseline| baseline.summary_items.as_ref());
-            let count = items.map_or(snapshot.summaries.len(), <[_]>::len);
+            let count = items.map_or(snapshot.summaries.len(), |items| items.len());
             let mut used = 0;
             let mut summaries = Vec::new();
             for index in (0..count).rev() {
                 let (summary, tier) =
                     if let Some((items, by_sequence)) = items.zip(by_sequence.as_ref()) {
                         let item = &items[index];
-                        let id = item
+                        let Some(summary) = item
                             .compartment_id
                             .parse()
-                            .expect("rendered summary sequence");
-                        (by_sequence[&id], item.tier)
+                            .ok()
+                            .and_then(|id| by_sequence.get(&id))
+                        else {
+                            // A source row may have been removed since the head was saved.
+                            continue;
+                        };
+                        (*summary, item.tier)
                     } else {
                         (&snapshot.summaries[index], 1)
                     };

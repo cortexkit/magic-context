@@ -100,6 +100,7 @@ impl Session {
             refused_once: BTreeSet::new(),
             transcript_retry: None,
             summarizing: false,
+            stretch_check_pending: false,
             pending_publication: None,
             account_wait: None,
             run_start: None,

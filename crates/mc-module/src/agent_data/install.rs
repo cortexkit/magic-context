@@ -127,16 +127,18 @@ pub(crate) fn steps(
         .map_err(|error| error.to_string())?;
     for table in MOVED.iter().rev() {
         if table.name == "compartments" {
-            // Rows of other tables that hang off the summaries about to go.
-            for other in NOT_MOVED
-                .iter()
-                .filter(|other| other.install == Install::DeletedWithCompartments)
-            {
+            // Clear rows derived from the receiver's old summaries before replacing them.
+            for other in NOT_MOVED {
+                let scope = match other.install {
+                    Install::DeletedWithCompartments => Scope::Compartment,
+                    Install::DeletedForSession => Scope::Session(""),
+                    Install::Untouched(_) => continue,
+                };
                 deletes(
                     conn,
                     &mut steps,
                     other.name,
-                    &scope_sql(Scope::Compartment),
+                    &scope_sql(scope),
                     &[session, harness],
                 )?;
             }

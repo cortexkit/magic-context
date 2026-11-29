@@ -467,6 +467,43 @@ fn install(conn: &mut Connection, encoded: &snapshot::Encoded, cut: &str) {
 }
 
 #[test]
+fn an_install_clears_receiver_stretches_without_carrying_source_stretches() {
+    fn add_stretch(conn: &Connection, session: &str, harness: &str, index: i64) {
+        conn.execute(
+            "INSERT INTO history_stretches (session_id, harness, stretch_index, first_sequence,
+                 last_sequence, first_message, last_message, members, input_tokens,
+                 input_fingerprint, created_at, p1, p4)
+             VALUES (?1, ?2, ?3, 1, 1, 1, 12, 1, 100, 'abc', 0, 'long', 'short')",
+            params![session, harness, index],
+        )
+        .unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = store(dir.path(), "source.db");
+    seed(&source);
+    let before = read(&mut source);
+    add_stretch(&source, SESSION, HARNESS, 1);
+    let encoded = read(&mut source);
+    assert_eq!(encoded.bytes, before.bytes);
+
+    let mut receiver = store(dir.path(), "receiver.db");
+    add_stretch(&receiver, SESSION, HARNESS, 1);
+    add_stretch(&receiver, SESSION, HARNESS, 2);
+    add_stretch(&receiver, SESSION, "opencode", 1);
+    add_stretch(&receiver, "s2", HARNESS, 1);
+    install(&mut receiver, &encoded, "cut-1");
+    let remaining = receiver
+        .prepare("SELECT session_id || '/' || harness FROM history_stretches ORDER BY 1")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(remaining, ["s1/opencode", "s2/pi"]);
+}
+
+#[test]
 fn an_install_writes_rows_that_encode_to_the_same_body() {
     let dir = tempfile::tempdir().unwrap();
     let mut source = store(dir.path(), "source.db");

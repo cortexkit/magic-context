@@ -21,6 +21,8 @@ use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use crate::summary::two_pass::turn_one;
 use crate::summary::validate::ValidatedCompartment;
 
+pub use crate::context_migrations::{check_rollback_context_113, rollback_context_113};
+
 const STORAGE_SOURCE: &str =
     include_str!("../../../packages/plugin/src/features/magic-context/storage-db.ts");
 const MIGRATION_SOURCE: &str =
@@ -195,12 +197,12 @@ fn shared_body(content: String, p1: Option<String>) -> (Arc<str>, Option<Arc<str
 }
 
 /// The columns [`compartment_row`] reads, in its order.
-const COMPARTMENT_COLUMNS: &str =
+pub(crate) const COMPARTMENT_COLUMNS: &str =
     "sequence, start_message, end_message, COALESCE(start_message_id, ''),
         COALESCE(end_message_id, ''), title, content, p1, p2, p3, p4,
         importance, episode_type, legacy, created_at";
 
-fn compartment_row(row: &rusqlite::Row) -> rusqlite::Result<StoredCompartment> {
+pub(crate) fn compartment_row(row: &rusqlite::Row) -> rusqlite::Result<StoredCompartment> {
     let (content, p1) = shared_body(row.get(6)?, row.get(7)?);
     Ok(StoredCompartment {
         sequence: row.get(0)?,
@@ -1140,7 +1142,7 @@ impl ContextDb {
     }
 
     /// Delete a session's summaries from `sequence` on, after a revert removed
-    /// messages they cover.
+    /// messages they cover. Discard any stretches that covered those summaries.
     pub fn delete_compartments_from(
         &self,
         harness: &str,
@@ -1159,6 +1161,10 @@ impl ContextDb {
             )?;
             tx.execute(
                 "DELETE FROM compartments WHERE session_id = ?1 AND harness = ?2 AND sequence >= ?3",
+                params![session, harness, sequence],
+            )?;
+            tx.execute(
+                "DELETE FROM history_stretches WHERE session_id = ?1 AND harness = ?2 AND last_sequence >= ?3",
                 params![session, harness, sequence],
             )?;
             tx.commit()
@@ -1193,6 +1199,82 @@ impl ContextDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn revert_deletes_only_stretches_at_or_after_the_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create(&dir.path().join("context.db")).unwrap();
+        seed_revert(&db);
+        db.delete_compartments_from("pi", "s1", 4).unwrap();
+        let (summaries, stretches) = revert_rows(&db);
+        assert_eq!(summaries, ["s1/pi/3", "s2/pi/4"]);
+        assert_eq!(stretches, ["s1/opencode/4", "s1/pi/3", "s2/pi/4"]);
+    }
+
+    #[test]
+    fn revert_stretch_delete_failure_rolls_back_summary_and_event_deletes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create(&dir.path().join("context.db")).unwrap();
+        seed_revert(&db);
+        let before = revert_rows(&db);
+        db.with_connection(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_stretch_delete BEFORE DELETE ON history_stretches
+             WHEN NOT EXISTS (SELECT 1 FROM compartments
+                  WHERE session_id = 's1' AND harness = 'pi' AND sequence >= 4)
+             BEGIN SELECT RAISE(ABORT, 'injected after summary delete'); END;",
+            )
+        })
+        .unwrap();
+
+        let error = db.delete_compartments_from("pi", "s1", 4).unwrap_err();
+        assert!(error.contains("injected after summary delete"), "{error}");
+        assert_eq!(revert_rows(&db), before);
+        assert_eq!(
+            db.with_connection(|conn| {
+                conn.query_row(
+            "SELECT count(*) FROM compartment_events WHERE session_id = 's1' AND harness = 'pi'",
+            [], |row| row.get::<_, i64>(0),
+        )
+            })
+            .unwrap(),
+            1
+        );
+    }
+
+    fn seed_revert(db: &ContextDb) {
+        db.with_connection(|conn| conn.execute_batch(
+            "INSERT INTO compartments (id, session_id, harness, sequence, start_message, end_message,
+                                       title, content, created_at) VALUES
+                 (1, 's1', 'pi', 3, 1, 3, 'a', 'old', 0),
+                 (2, 's1', 'pi', 4, 4, 4, 'b', 'cut', 0),
+                 (3, 's1', 'pi', 5, 5, 5, 'c', 'new', 0),
+                 (4, 's2', 'pi', 4, 4, 4, 'd', 'other session', 0);
+             INSERT INTO compartment_events (session_id, harness, compartment_id, kind, created_at)
+                  VALUES ('s1', 'pi', 2, 'decision', 0);
+             INSERT INTO history_stretches (session_id, harness, stretch_index, first_sequence,
+                   last_sequence, first_message, last_message, members, input_tokens, input_fingerprint,
+                   created_at) VALUES ('s1', 'pi', 1, 1, 3, 1, 3, 3, 100, 'a', 0),
+                   ('s1', 'pi', 2, 4, 4, 4, 4, 1, 100, 'b', 0),
+                   ('s1', 'pi', 3, 5, 5, 5, 5, 1, 100, 'c', 0),
+                   ('s1', 'opencode', 1, 4, 4, 4, 4, 1, 100, 'd', 0),
+                   ('s2', 'pi', 1, 4, 4, 4, 4, 1, 100, 'e', 0);",
+        )).unwrap();
+    }
+
+    fn revert_rows(db: &ContextDb) -> (Vec<String>, Vec<String>) {
+        db.with_connection(|conn| {
+            let rows = |sql: &str| {
+                conn.prepare(sql).unwrap()
+                    .query_map([], |row| row.get::<_, String>(0)).unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+            };
+            (
+                rows("SELECT session_id || '/' || harness || '/' || sequence FROM compartments ORDER BY 1"),
+                rows("SELECT session_id || '/' || harness || '/' || last_sequence FROM history_stretches ORDER BY 1"),
+            )
+        })
+    }
 
     /// A run's events and its first primer candidate land with its
     /// summaries; an event names the summary it belongs to by stored id.

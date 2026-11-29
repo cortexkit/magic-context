@@ -13,6 +13,38 @@ pub(super) struct PendingPublication {
 
 const PUBLICATION_BACKOFF_MS: [u64; 2] = [50, 150];
 
+#[path = "../summary/stretch/write/owner.rs"]
+mod stretch_owner;
+
+struct AutomaticPlan {
+    quota: crate::summary::drain::Usage,
+    force: bool,
+    from: u64,
+    until: u64,
+    reason: trigger::Reason,
+    prompt: Option<(u64, String)>,
+    taken_mark: Option<(u64, String)>,
+}
+
+fn automatic_range(
+    protected_tail: u64,
+    lift_floor: bool,
+    pressure: &trigger::Pressure,
+    bounded: impl Fn(u64, bool) -> u64,
+    decide: &mut impl FnMut(u64) -> Option<trigger::Reason>,
+) -> (u64, Option<trigger::Reason>) {
+    let mut until = bounded(protected_tail, pressure.force || lift_floor);
+    let mut reason = decide(until);
+    if reason.is_none() && pressure.force {
+        // Too little to read in the force band: keep only half the tail,
+        // or a quarter from 95%, as the plugin does.
+        let scale = if pressure.usage >= 95.0 { 0.25 } else { 0.5 };
+        until = bounded((protected_tail as f64 * scale) as u64, true);
+        reason = decide(until);
+    }
+    (until, reason)
+}
+
 impl Session {
     /// Retain the unindexed evaluator as an oracle for differential and cost
     /// tests. Ordinary builds have no runtime switch for trigger evaluation.
@@ -48,6 +80,84 @@ impl Session {
         if self.wrapup_target.is_some() {
             return self.wrapup_summary_due(settings);
         }
+        let AutomaticPlan {
+            quota,
+            force,
+            from,
+            mut until,
+            reason,
+            prompt,
+            taken_mark,
+        } = self.plan_automatic_summary(settings, false)?;
+        let usage = quota.percentage;
+        let lift_floor = taken_mark.is_some();
+        let Some(admitted) = self.account_wait_admits(usage) else {
+            // The floor's lift is for the run after the wait.
+            if lift_floor {
+                self.floor_pending_for = taken_mark;
+            }
+            return None;
+        };
+        let requested: u64 = self
+            .index
+            .entries()
+            .iter()
+            .filter(|entry| entry.ordinal >= from && entry.ordinal < until)
+            .map(entry_removed_tokens)
+            .sum();
+        let Some(reservation) = self.drain.reserve(&quota, requested) else {
+            tracing::info!(
+                session = %self.key.session,
+                spent_tokens = %self.drain.spent,
+                "ck-mc: session: summary skipped: drain budget spent"
+            );
+            return None;
+        };
+        // A partially funded run may read only as much history as the drain
+        // granted. It still keeps the first message that is present, even if
+        // that message alone is larger, and even when earlier ordinals are
+        // gone from the transcript.
+        if reservation.tokens < requested {
+            let entries = self.index.entries();
+            let first = entries.partition_point(|entry| entry.ordinal < from);
+            until = trigger::cap_run(
+                &entries[first..],
+                entry_removed_tokens,
+                entries[first].ordinal,
+                until,
+                reservation.tokens,
+            );
+        }
+        self.reservation = Some(reservation);
+        self.note_account_run(admitted, usage);
+        self.run_start = Some(RunStart {
+            lift: lift_floor.then(|| SpentLift {
+                mark: taken_mark,
+                lifted_before: self.floor_lifted_for.clone(),
+            }),
+            emergency: usage >= 95.0,
+        });
+        // The lift is spent only by a run that actually starts.
+        if lift_floor {
+            self.floor_lifted_for = prompt.map(|(_, mid)| mid);
+        }
+        let mut request = self.begin_summary(settings, from, until, force, false);
+        request.trigger = Some(match reason {
+            trigger::Reason::Proactive => "proactive",
+            trigger::Reason::CommitClusters => "commit_clusters",
+            trigger::Reason::TailSize => "tail_size",
+            trigger::Reason::Force => "force",
+        });
+        Some(request)
+    }
+
+    /// Choose the same automatic range for an ordinary run and a stretch
+    /// eligibility check. The latter only warms the transcript count caches.
+    fn plan_automatic_summary(
+        &mut self,
+        settings: &Settings,
+        probe: bool,
+    ) -> Option<AutomaticPlan> {
         let threshold = settings.execute_threshold_percentage;
         let usage = pass::usage(&self.pressure()).unwrap_or(0.0) * 100.0;
         let legacy = self.legacy_summary_scan();
@@ -81,12 +191,12 @@ impl Session {
         // mark: the mark waits for a reading under the current view. A late
         // statement brought no reading, so its pass leaves the mark too.
         let reading_new = !self.reading_stale && !self.statement_late;
-        if (usage < threshold && reading_new)
+        let clear_floor = (usage < threshold && reading_new)
             || self
                 .floor_pending_for
                 .as_ref()
-                .is_some_and(|mark| Some(mark) != prompt.as_ref())
-        {
+                .is_some_and(|mark| Some(mark) != prompt.as_ref());
+        if clear_floor && !probe {
             self.floor_pending_for = None;
         }
         if !self.features.summarizer || self.summarizing {
@@ -122,7 +232,12 @@ impl Session {
                 );
             }
         };
-        if self.drain.exhausted(&quota) {
+        let exhausted = if probe {
+            self.drain.clone().exhausted(&quota)
+        } else {
+            self.drain.exhausted(&quota)
+        };
+        if exhausted {
             held(format_args!(
                 "the drain quota is spent ({} tokens this window)",
                 self.drain.spent
@@ -209,29 +324,25 @@ impl Session {
         // shrunk cannot re-arm the same mark on this evaluation. A pass after
         // a stale reading leaves the mark for the next current one, since
         // lifting the floor is for a pass at the threshold.
-        let taken_mark = if reading_new {
+        let taken_mark = if reading_new && probe {
+            (!clear_floor)
+                .then(|| self.floor_pending_for.clone())
+                .flatten()
+        } else if reading_new {
             self.floor_pending_for.take()
         } else {
             None
         };
         let lift_floor = taken_mark.is_some();
-        let mut until = bounded(tail, force || lift_floor);
-        let mut decision = decide(until);
-        if decision.is_none() && force {
-            // Too little to read in the force band: the protected tail shrinks
-            // to a half, or a quarter from 95% (the plugin's emergency tail
-            // scale).
-            let scale = if usage >= 95.0 { 0.25 } else { 0.5 };
-            until = bounded((tail as f64 * scale) as u64, true);
-            decision = decide(until);
-        }
+        let (until, decision) = automatic_range(tail, lift_floor, &pressure, bounded, &mut decide);
         if decision.is_none() {
             let prompt_ordinal = prompt.as_ref().map(|(ordinal, _)| *ordinal);
             // At the threshold, a long turn's history after the person's
             // newest prompt cannot be summarized while that prompt stays raw.
             // Mark only when lifting that floor exposes a meaningful head;
             // the next notice may lift it once, while queued work waits for it.
-            if !force
+            if !probe
+                && !force
                 && !lift_floor
                 && usage >= threshold
                 && prompt.is_some()
@@ -256,70 +367,26 @@ impl Session {
             ));
             return None;
         }
-        if self.waits_for_new_history(force) {
+        let waits_for_history = if probe {
+            self.same_no_progress_history(force)
+        } else {
+            self.waits_for_new_history(force)
+        };
+        if waits_for_history {
             held(format_args!(
                 "the last run made no progress; waiting for new history"
             ));
             return None;
         }
-        let Some(admitted) = self.account_wait_admits(usage) else {
-            // The floor's lift is for the run after the wait.
-            if lift_floor {
-                self.floor_pending_for = taken_mark;
-            }
-            return None;
-        };
-        let requested: u64 = self
-            .index
-            .entries()
-            .iter()
-            .filter(|entry| entry.ordinal >= from && entry.ordinal < until)
-            .map(entry_removed_tokens)
-            .sum();
-        let Some(reservation) = self.drain.reserve(&quota, requested) else {
-            tracing::info!(
-                session = %self.key.session,
-                spent_tokens = %self.drain.spent,
-                "ck-mc: session: summary skipped: drain budget spent"
-            );
-            return None;
-        };
-        // A partially funded run may read only as much history as the drain
-        // granted. It still keeps the first message that is present, even if
-        // that message alone is larger, and even when earlier ordinals are
-        // gone from the transcript.
-        if reservation.tokens < requested {
-            let entries = self.index.entries();
-            let first = entries.partition_point(|entry| entry.ordinal < from);
-            until = trigger::cap_run(
-                &entries[first..],
-                entry_removed_tokens,
-                entries[first].ordinal,
-                until,
-                reservation.tokens,
-            );
-        }
-        self.reservation = Some(reservation);
-        self.note_account_run(admitted, usage);
-        self.run_start = Some(RunStart {
-            lift: lift_floor.then(|| SpentLift {
-                mark: taken_mark,
-                lifted_before: self.floor_lifted_for.clone(),
-            }),
-            emergency: usage >= 95.0,
-        });
-        // The lift is spent only by a run that actually starts.
-        if lift_floor {
-            self.floor_lifted_for = prompt.map(|(_, mid)| mid);
-        }
-        let mut request = self.begin_summary(settings, from, until, force, false);
-        request.trigger = decision.map(|reason| match reason {
-            trigger::Reason::Proactive => "proactive",
-            trigger::Reason::CommitClusters => "commit_clusters",
-            trigger::Reason::TailSize => "tail_size",
-            trigger::Reason::Force => "force",
-        });
-        Some(request)
+        Some(AutomaticPlan {
+            quota,
+            force,
+            from,
+            until,
+            reason: decision?,
+            prompt,
+            taken_mark,
+        })
     }
 
     /// Manual and automatic summaries share their request, routing and publication path.
@@ -443,6 +510,14 @@ impl Session {
             // since the measured request make the drops look sufficient.
             let fixed = (projected * window / 100.0 - remaining).max(0.0);
             projected + (self.notes.fixed_part(fixed) - fixed) / window * 100.0
+        })
+    }
+
+    fn same_no_progress_history(&self, force: bool) -> bool {
+        self.no_progress.as_ref().is_some_and(|(newest, retried)| {
+            (!force || *retried)
+                && crate::neutral::last_request_entry(self.index.entries())
+                    .is_some_and(|entry| entry.mid == *newest)
         })
     }
 
@@ -959,6 +1034,7 @@ impl Session {
             telemetry,
             ..
         } = summarized;
+        self.note_stretch_check();
         self.no_progress = None;
         self.app_projection.summaries_dirty = true;
         self.summaries

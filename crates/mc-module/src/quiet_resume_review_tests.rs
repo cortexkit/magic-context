@@ -26,8 +26,10 @@ fn hide_summaries(db: &ContextDb, hidden: bool) {
 /// saved state is rebuilt from `context.db`; the resume does neither.)
 #[tokio::test]
 async fn quiet_review_a_failed_summary_read_on_resume_loses_no_history() {
-    let (mut kept, kept_client, _kept_app, settings) = settled("quiet-review-kept").await;
-    let (freed, client, _app, _) = settled("quiet-review-freed").await;
+    let mut kept_dir = scratch_dir("quiet-review-kept");
+    let mut freed_dir = scratch_dir("quiet-review-freed");
+    let (mut kept, kept_client, _kept_app, settings) = settled(&mut kept_dir).await;
+    let (freed, client, _app, _) = settled(&mut freed_dir).await;
     let db = Arc::clone(freed.db.as_ref().unwrap());
     let Ok(carry) = Box::new(freed).quiet_carry() else {
         panic!("a session with nothing in flight is quiet");
@@ -82,12 +84,12 @@ async fn quiet_review_a_failed_summary_read_on_resume_loses_no_history() {
 /// between the refusal and the retry lets the retry go unblamed too.
 #[tokio::test]
 async fn quiet_review_a_freed_session_keeps_the_bound_on_an_immediate_retry() {
+    let mut dir = scratch_dir("quiet-review-retry");
     let (mut session, client, settings) = refusal_fixture();
     // A store, so the apps' decisions are saved and the session can be freed.
-    let dir = scratch("quiet-review-retry");
-    let store = Arc::new(crate::store::Store::open(&dir.join("sessions.db")).unwrap());
+    let store = Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
     session.set_store(Some(Arc::clone(&store)));
-    let app = crate::app_read::AppRead::new(Some(store.path.clone()), None);
+    let app = dir.app_reader(&store, false);
     // The first view drops only the old outputs; the model's drops come later.
     session.queued.clear();
     let (view, _) = session.build(&settings, None, false, None);
@@ -165,7 +167,6 @@ async fn quiet_review_a_freed_session_keeps_the_bound_on_an_immediate_retry() {
         "drops blamed for the refused retry (the never-freed session held the bound {:?})",
         kept.transcript_retry
     );
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A head with 3,000 summaries in `context.db` and 300,000 entries after
@@ -178,19 +179,17 @@ struct LargeHead {
     /// publishes to.
     #[cfg_attr(not(feature = "heap-profile"), allow(dead_code))]
     app: crate::app_read::AppRead,
-    dir: std::path::PathBuf,
     /// The transcript after the cut as compact JSON, in bytes.
     after_cut_bytes: usize,
     /// How long the Setup that read the whole transcript took.
     setup_ms: u128,
 }
 
-async fn large_head(label: &str) -> LargeHead {
+async fn large_head(dir: &mut ScratchDir) -> LargeHead {
     const SUMMARIES: u64 = 3_000;
     const AFTER_CUT: u64 = 300_000;
     let (mut session, client, route, mut setup, settings) = fixture();
-    let dir = scratch(label);
-    let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     let content = "Reworked the parser's error recovery so that a missing brace no longer \
         swallows the rest of the file; added tests for nested blocks, trailing commas and \
         unterminated strings; the lexer now reports the column of the first bad byte. \
@@ -222,9 +221,9 @@ async fn large_head(label: &str) -> LargeHead {
         tx.commit().unwrap();
     });
     session.db = Some(Arc::new(db));
-    let store = Arc::new(crate::store::Store::open(&dir.join("sessions.db")).unwrap());
+    let store = Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
     session.set_store(Some(Arc::clone(&store)));
-    let app = crate::app_read::AppRead::new(Some(store.path.clone()), None);
+    let app = dir.app_reader(&store, false);
     session.load_summaries();
     assert_eq!(session.summaries.len() as u64, SUMMARIES);
     let entry = |ordinal: u64| {
@@ -290,7 +289,6 @@ async fn large_head(label: &str) -> LargeHead {
         session,
         client,
         app,
-        dir,
         after_cut_bytes,
         setup_ms,
     }
@@ -304,14 +302,14 @@ async fn large_head(label: &str) -> LargeHead {
 #[tokio::test]
 #[ignore = "a measurement, run on request with --release --ignored --nocapture"]
 async fn quiet_review_resume_time_for_a_large_head() {
+    let mut dir = scratch_dir("quiet-review-large-head");
     let LargeHead {
         session,
         client,
-        dir,
         after_cut_bytes,
         setup_ms,
         ..
-    } = large_head("quiet-review-large-head").await;
+    } = large_head(&mut dir).await;
     let cut = session.cut;
     let indexed = session.index.entries().len();
 
@@ -344,8 +342,6 @@ async fn quiet_review_resume_time_for_a_large_head() {
         after_cut_bytes >> 20,
         after_cut_bytes.div_ceil(1 << 20)
     );
-    drop(resumed);
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// dhat as the allocator, so a measurement can read the bytes held live.
@@ -375,13 +371,13 @@ async fn quiet_review_large_head_parts() {
     }
 
     // Times first, without the profiler, which slows every allocation.
+    let mut dir = scratch_dir("quiet-review-parts-time");
     let LargeHead {
         mut session,
         client,
         app,
-        dir,
         ..
-    } = large_head("quiet-review-parts-time").await;
+    } = large_head(&mut dir).await;
     let step = std::time::Instant::now();
     session.publish_app(&app, false);
     let publish_kept = ms(step);
@@ -432,7 +428,8 @@ async fn quiet_review_large_head_parts() {
     }
     let prime = ms(step);
     drop(session);
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(app);
+    drop(dir);
     eprintln!(
         "large head restore, ms: as delivered (summaries and decisions from the stores, no \
          runner read) {restore:.1}; first app publish after the restore {publish_rebuilt:.1} \
@@ -445,9 +442,10 @@ async fn quiet_review_large_head_parts() {
     // Bytes, with the profiler.
     let _profiler = dhat::Profiler::builder().testing().build();
     let live = || dhat::HeapStats::get().curr_bytes as i64;
+    let mut bytes_dir = scratch_dir("quiet-review-parts-bytes");
     let LargeHead {
         mut session, app, ..
-    } = large_head("quiet-review-parts-bytes").await;
+    } = large_head(&mut bytes_dir).await;
     let key = session.key().clone();
     // A read goes through the apps' replica after every update sent before
     // it, so the replica no longer holds rows a dropped part shares.
@@ -540,7 +538,8 @@ async fn quiet_review_large_head_parts() {
     let rest = before - live();
 
     // What the carry of the same head holds, part by part.
-    let LargeHead { session, app, .. } = large_head("quiet-review-parts-carry").await;
+    let mut carry_dir = scratch_dir("quiet-review-parts-carry");
+    let LargeHead { session, app, .. } = large_head(&mut carry_dir).await;
     sync(&app).await;
     let before = live();
     let Ok(carry) = Box::new(session).quiet_carry() else {

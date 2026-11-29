@@ -46,9 +46,9 @@ const TEMPERATURE: f64 = 0.1;
 /// of it thinking: Gemini 3.8 Flash on high used 36,111 tokens reasoning and
 /// 5,797 writing for a 180-message chunk, so a 32,000 cap cut the summary off
 /// before it began.
-const MAX_OUTPUT_TOKENS: u64 = 65_536;
+pub(super) const MAX_OUTPUT_TOKENS: u64 = 65_536;
 /// How long a run may take before it counts as failed.
-const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+pub(super) const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const CLEANUP_GRACE: Duration = Duration::from_secs(5);
 const TIMED_OUT: &str = "the run did not finish in time";
 /// What a child session's id adds to its parent's: each summarizer attempt
@@ -203,7 +203,7 @@ const CHUNK_MIN_TOKENS: u64 = 8_000;
 const CHUNK_MAX_TOKENS: u64 = 50_000;
 /// After the first model routing picks fails, this many others are tried,
 /// each excluding the ones before it (the plugin's fallback models).
-const MAX_FALLBACKS: usize = 2;
+pub(super) const MAX_FALLBACKS: usize = 2;
 
 /// The model a summary runs on, as routing picked it.
 struct Target {
@@ -401,28 +401,13 @@ async fn run_inner<C: RunnerClient + Router>(
             telemetry,
         )
         .await;
-        let reported = match &outcome {
-            Ok(_) => Outcome::Completed,
-            // The prompt never went out: this model's window cannot hold it.
-            Err(Failure::NotSent(_)) => Outcome::Cancelled,
-            // An unavailable account or a person-owned wait says nothing
-            // against the route, even if the run had already started.
-            Err(Failure::AccountWait(_) | Failure::NeverRan(_) | Failure::HostRefused(_)) => {
-                Outcome::Cancelled
-            }
-            Err(Failure::Uncertain(_)) if usage.is_empty() => Outcome::Cancelled,
-            Err(Failure::Failed(_) | Failure::Uncertain(_) | Failure::PaidThenWait { .. }) => {
-                Outcome::Failed
-            }
-        };
-        // Give the active route one bounded settlement even at expiry.
-        let report_deadline =
-            (deadline + 3 * CLEANUP_GRACE).min(tokio::time::Instant::now() + CLEANUP_GRACE);
-        let _ = tokio::time::timeout_at(
-            report_deadline,
-            routing::report_runs(client, &answer.decision_id, reported, &usage),
-        )
-        .await;
+        let reported = outcome
+            .as_ref()
+            .err()
+            .map_or(Outcome::Completed, |failure| {
+                failure.routing_outcome(!usage.is_empty())
+            });
+        settle_route(client, &answer.decision_id, deadline, reported, &usage).await;
         let (wait, failed_on_route) = match outcome {
             Ok(result) => return Ok(result),
             Err(Failure::AccountWait(wait)) => (wait, None),
@@ -569,7 +554,7 @@ impl From<&str> for SummaryError {
 }
 
 /// Why one model did not produce a summary.
-enum Failure {
+pub(super) enum Failure {
     /// Nothing was sent to the model.
     NotSent(String),
     /// The model was asked and did not give a valid summary.
@@ -584,6 +569,37 @@ enum Failure {
         error: String,
         wait: AccountWait,
     },
+}
+
+impl Failure {
+    pub(super) fn routing_outcome(&self, has_usage: bool) -> Outcome {
+        match self {
+            // An unavailable account, a person-owned wait or a prompt that
+            // never reached its host says nothing against the route.
+            Self::NotSent(_) | Self::AccountWait(_) | Self::NeverRan(_) | Self::HostRefused(_) => {
+                Outcome::Cancelled
+            }
+            Self::Uncertain(_) if !has_usage => Outcome::Cancelled,
+            Self::Failed(_) | Self::Uncertain(_) | Self::PaidThenWait { .. } => Outcome::Failed,
+        }
+    }
+}
+
+pub(super) async fn settle_route<C: Router>(
+    client: &C,
+    decision_id: &str,
+    deadline: tokio::time::Instant,
+    outcome: Outcome,
+    usage: &[(String, StepUsage)],
+) {
+    // Give the active route one bounded settlement even at expiry.
+    let report_deadline =
+        (deadline + 3 * CLEANUP_GRACE).min(tokio::time::Instant::now() + CLEANUP_GRACE);
+    let _ = tokio::time::timeout_at(
+        report_deadline,
+        routing::report_runs(client, decision_id, outcome, usage),
+    )
+    .await;
 }
 
 impl From<SummaryError> for Failure {
@@ -615,6 +631,27 @@ struct Call<'a> {
     keep_child: bool,
     /// Where the children this model is asked in are attributed.
     attribution: Option<crate::attribution::Attribution<'a>>,
+}
+
+impl Call<'_> {
+    fn first_model(&self) -> Model<'_> {
+        Model {
+            model: &self.target.model,
+            decision_id: &self.target.decision_id,
+            output_tokens: self.target.output_tokens,
+            system: self.system,
+            deadline: self.deadline,
+            continuation: false,
+            creates_child: true,
+            keep_child: self.keep_child,
+            send: SendKind::TurnOne,
+            // The second turn follows within seconds and reuses the cache this
+            // send writes.
+            cache_ttl: cortexkit_role_llm_runner::cache::Ttl::Short,
+            plan: None,
+            attribution: self.attribution,
+        }
+    }
 }
 
 /// Where a run keeps the plugin's send and publication records.
@@ -778,7 +815,7 @@ async fn summarize_on<C: RunnerClient>(
                             carrier: records.carrier,
                             chunk: (chunk.validation.start_index, chunk.validation.end_index),
                             model: target.model_json(),
-                            child: &child_name(job, &label, 0),
+                            child: &child_name(&job.session.session, &label, 0),
                         },
                         now_ms(),
                     )
@@ -851,11 +888,11 @@ async fn summarize_on<C: RunnerClient>(
 }
 
 /// The child session of attempt `retry` of the call `label` names.
-fn child_name(job: &Request, label: &str, retry: usize) -> String {
+fn child_name(parent: &str, label: &str, retry: usize) -> String {
     if retry == 0 {
-        format!("{}:{CHILD}:{label}", job.session.session)
+        format!("{parent}:{CHILD}:{label}")
     } else {
-        format!("{}:{CHILD}:{label}:retry{retry}", job.session.session)
+        format!("{parent}:{CHILD}:{label}:retry{retry}")
     }
 }
 
@@ -872,18 +909,53 @@ pub(crate) fn now_ms() -> i64 {
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
-/// One summarizer call in the child `label` names, with retries for
-/// transient provider errors. Returns the reply's text and the child that
-/// answered.
+pub(super) struct FirstTurn<'a> {
+    pub owner: &'a SessionRef,
+    pub child_harness: &'a str,
+    pub project_root: Option<&'a str>,
+    pub label: &'a str,
+    pub how: Model<'a>,
+}
+
 async fn attempt<C: RunnerClient>(
     client: &C,
     job: &Request,
     label: &str,
     prompt: &str,
-    call_on: &Call<'_>,
+    call: &Call<'_>,
     usage: &mut Vec<(String, StepUsage)>,
     telemetry: Option<&super::telemetry::Record>,
 ) -> Result<(String, Child), Failure> {
+    let first = FirstTurn {
+        owner: &job.session,
+        child_harness: call.child_harness,
+        project_root: job.project_root.as_deref(),
+        label,
+        how: call.first_model(),
+    };
+    attempt_first_turn(
+        client,
+        &first,
+        prompt,
+        usage,
+        telemetry.map(|record| (record, super::telemetry::Pass::One)),
+        None,
+    )
+    .await
+}
+
+/// One summarizer call in the child `label` names, with retries for
+/// transient provider errors. Returns the reply's text and the child that
+/// answered.
+pub(super) async fn attempt_first_turn<C: RunnerClient>(
+    client: &C,
+    first: &FirstTurn<'_>,
+    prompt: &str,
+    usage: &mut Vec<(String, StepUsage)>,
+    telemetry: Option<(&super::telemetry::Record, super::telemetry::Pass)>,
+    mut accepted_send: Option<&mut bool>,
+) -> Result<(String, Child), Failure> {
+    let how = &first.how;
     let mut retry = 0;
     let mut paid_failure = None;
     let wait_after_retry = |paid: Option<String>, wait, never_ran| match paid {
@@ -892,39 +964,55 @@ async fn attempt<C: RunnerClient>(
         None => Failure::AccountWait(wait),
     };
     loop {
-        if tokio::time::Instant::now() >= call_on.deadline {
+        if tokio::time::Instant::now() >= how.deadline {
             return Err(Failure::Failed(
                 paid_failure.unwrap_or_else(|| TIMED_OUT.into()),
             ));
         }
         let child = Child {
             session: SessionRef::new(
-                job.session.runner.clone(),
-                call_on.child_harness,
-                child_name(job, label, retry),
+                first.owner.runner.clone(),
+                first.child_harness,
+                child_name(&first.owner.session, first.label, retry),
             ),
-            project_root: job.project_root.clone(),
+            project_root: first.project_root.map(str::to_owned),
         };
         // The first send to a child is identified by the child itself, so a
         // retry after a lost answer finds the run already started.
         let send_id = child.session.session.clone();
         let mut spent = None;
-        let mut observed = telemetry.map(|_| ObservedSend::default());
-        let result = call(
+        let mut observed =
+            (telemetry.is_some() || accepted_send.is_some()).then(ObservedSend::default);
+        let result = send_reply(
             client,
             &child,
             &send_id,
             prompt,
-            call_on,
+            how,
             &mut spent,
             observed.as_mut(),
         )
         .await;
         let paid = spent.is_some();
-        if let Some((telemetry, observed)) = telemetry.zip(observed) {
+        if let Some((accepted, observed)) = accepted_send.as_deref_mut().zip(observed.as_ref()) {
+            // A receipt for a send that never reached the host is not an
+            // attempt. Uncertain sends count only with evidence of usage.
+            *accepted |= paid
+                || (observed.accepted
+                    && !observed.never_delivered
+                    && !matches!(
+                        result,
+                        Err(CallError::Summary(
+                            SummaryError::AccountWait(_)
+                                | SummaryError::NeverRan(_)
+                                | SummaryError::Uncertain(_)
+                        ) | CallError::HostRefused(_))
+                    ));
+        }
+        if let Some(((telemetry, pass), observed)) = telemetry.zip(observed) {
             telemetry.observed(
-                super::telemetry::Pass::One,
-                &call_on.target.model,
+                pass,
+                how.model,
                 observed,
                 paid,
                 result.as_ref().err().map(CallError::telemetry_class),
@@ -942,7 +1030,7 @@ async fn attempt<C: RunnerClient>(
         match result {
             Ok(text) => return Ok((text, child)),
             Err(CallError::RetryAt { next_ms, error }) => {
-                let remaining = call_on
+                let remaining = how
                     .deadline
                     .saturating_duration_since(tokio::time::Instant::now());
                 let floor = Duration::from_millis(next_ms.saturating_sub(now_ms().max(0) as u64));
@@ -964,7 +1052,7 @@ async fn attempt<C: RunnerClient>(
                 retry += 1;
             }
             Err(CallError::Summary(error)) if retry < MAX_RETRIES && error.retryable() => {
-                let remaining = call_on
+                let remaining = how
                     .deadline
                     .saturating_duration_since(tokio::time::Instant::now());
                 let delay = backoff(retry);
@@ -981,7 +1069,7 @@ async fn attempt<C: RunnerClient>(
             Err(CallError::Summary(SummaryError::NeverRan(wait)))
                 if retry < MAX_RETRIES && wait.code == "handover_failed" =>
             {
-                let remaining = call_on
+                let remaining = how
                     .deadline
                     .saturating_duration_since(tokio::time::Instant::now());
                 let delay = backoff(retry);
@@ -1019,6 +1107,25 @@ async fn attempt<C: RunnerClient>(
 
 /// Send one summarizer call in `child` and wait for its reply. A reply cut
 /// off at its output limit is incomplete even when it parses.
+pub(super) async fn send_reply<C: RunnerClient>(
+    client: &C,
+    child: &Child,
+    send_id: &str,
+    prompt: &str,
+    how: &Model<'_>,
+    usage: &mut Option<StepUsage>,
+    observed: Option<&mut ObservedSend>,
+) -> Result<String, CallError> {
+    let reply = send_and_wait_inner(client, child, send_id, prompt, how, usage, observed)
+        .await?
+        .completed()?;
+    if reply.length_capped {
+        return Err(CallError::Summary("the reply hit its output limit".into()));
+    }
+    Ok(reply.text)
+}
+
+#[cfg(test)]
 async fn call<C: RunnerClient>(
     client: &C,
     child: &Child,
@@ -1028,30 +1135,16 @@ async fn call<C: RunnerClient>(
     usage: &mut Option<StepUsage>,
     observed: Option<&mut ObservedSend>,
 ) -> Result<String, CallError> {
-    let target = call_on.target;
-    let how = Model {
-        model: &target.model,
-        decision_id: &target.decision_id,
-        output_tokens: target.output_tokens,
-        system: call_on.system,
-        deadline: call_on.deadline,
-        continuation: false,
-        creates_child: true,
-        keep_child: call_on.keep_child,
-        send: SendKind::TurnOne,
-        // The second turn follows within seconds and reuses the cache this
-        // send writes.
-        cache_ttl: cortexkit_role_llm_runner::cache::Ttl::Short,
-        plan: None,
-        attribution: call_on.attribution,
-    };
-    let reply = send_and_wait_inner(client, child, send_id, prompt, &how, usage, observed)
-        .await?
-        .completed()?;
-    if reply.length_capped {
-        return Err(CallError::Summary("the reply hit its output limit".into()));
-    }
-    Ok(reply.text)
+    send_reply(
+        client,
+        child,
+        send_id,
+        prompt,
+        &call_on.first_model(),
+        usage,
+        observed,
+    )
+    .await
 }
 
 /// How a call in a summarizer child is made: the model routing picked and
@@ -1137,14 +1230,14 @@ impl Ended {
 /// Retry timing stays typed until the first-turn retry loop consumes it.
 /// Direct sends (turn two and fact checks) have no transient retry loop.
 #[derive(Debug)]
-enum CallError {
+pub(super) enum CallError {
     Summary(SummaryError),
     HostRefused(SummaryError),
     RetryAt { next_ms: u64, error: String },
 }
 
 impl CallError {
-    fn telemetry_class(&self) -> &'static str {
+    pub(super) fn telemetry_class(&self) -> &'static str {
         match self {
             Self::Summary(error) => super::telemetry::summary_error_class(error),
             Self::HostRefused(_) => "host_refused",

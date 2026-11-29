@@ -1,0 +1,47 @@
+use std::sync::LazyLock;
+
+const SYSTEM: &str = include_str!("stretch-prompts/system.md");
+const FIRST: &str = include_str!("stretch-prompts/first-message.md");
+const SHORTEN: &str = include_str!("stretch-prompts/shorten.md");
+
+/// The base profile's stretch prompts are bundled privately by ck-mc, not
+/// read from installed memory profile packages.
+#[allow(dead_code)] // The background writer will use these once it is wired in.
+pub(crate) fn stretch_prompts() -> (&'static str, &'static str, &'static str) {
+    static USER: LazyLock<(String, String)> = LazyLock::new(|| {
+        (
+            FIRST.replace("{{ summaries }}", "⟦summaries⟧"),
+            SHORTEN.replace("{{ over }}", "⟦over⟧"),
+        )
+    });
+    (SYSTEM, &USER.0, &USER.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stretch_prompts_match_the_reviewed_bytes_except_placeholders() {
+        let (system, first, shorten) = stretch_prompts();
+        assert!(first.contains("⟦summaries⟧"));
+        assert!(shorten.contains("⟦over⟧"));
+        // Deliberate prompt changes update their pinned hashes in the same commit.
+        for (text, hash) in [
+            (
+                system.to_owned(),
+                "941597eec050b2929179a52cddf72c1c5bbca6f2f90aa28d8383935d34712ae4",
+            ),
+            (
+                first.replace("⟦summaries⟧", "{{ summaries }}"),
+                "452d7492abaffe0d81632eadd680200c89cab04cd021b4f2f6183e3d63bd1a1d",
+            ),
+            (
+                shorten.replace("⟦over⟧", "{{ over }}"),
+                "79c7154584c8c8927eccf004443661654e81fd09919d235cc12c9b092507140f",
+            ),
+        ] {
+            assert_eq!(super::super::sha256(text.as_bytes()), hash);
+        }
+    }
+}

@@ -11,6 +11,9 @@ import {
     serializeReplayDocument,
 } from "../src/features/magic-context/storage-replay-document";
 import { splitSessionMetaPayloads } from "../src/features/magic-context/migration-v103-session-payloads";
+import { runMigrations } from "../src/features/magic-context/migrations";
+import { advanceSessionActivity, readSessionActivity } from "../src/features/magic-context/session-activity";
+import { initializeDatabase } from "../src/features/magic-context/storage-db";
 import {
     SESSION_RENDER_CACHE_COLUMNS,
     sessionRenderCacheSelect,
@@ -735,6 +738,32 @@ describe("clone-session", () => {
         expect((context.prepare("SELECT COUNT(*) AS count FROM compartments WHERE session_id = ?").get(clone.plan.destinationSessionId) as { count: number }).count).toBe(0);
         opencode.close();
         context.close();
+    });
+
+    it("fully clears a clone on a complete store without the Rust stretch table", () => {
+        const fixture = makeFixture();
+        const clone = cloneSession({
+            sessionId: fixture.sourceSessionId,
+            opencodeDbPath: fixture.opencodePath,
+            contextDbPath: fixture.contextPath,
+        });
+        const contextDbPath = `${fixture.contextPath}.complete`;
+        const db = new Database(contextDbPath);
+        try {
+            initializeDatabase(db);
+            runMigrations(db);
+            const sessionId = clone.plan.destinationSessionId;
+            advanceSessionActivity(db, sessionId, 123);
+            expect(readSessionActivity(db, sessionId)).toBe(123);
+            expect(db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'history_stretches'").get()).toBeNull();
+
+            deleteClonedSession({ sessionId, opencodeDbPath: fixture.opencodePath, contextDbPath });
+
+            // Only full cleanup removes activity from the key/value table.
+            expect(readSessionActivity(db, sessionId)).toBeUndefined();
+        } finally {
+            db.close();
+        }
     });
 
     it("copies the values context migration 103 moved out of session_meta the same way on both layouts", () => {

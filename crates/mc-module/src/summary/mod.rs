@@ -20,6 +20,8 @@ pub mod render;
 #[cfg(test)]
 pub(crate) mod render_before_line;
 pub mod run;
+pub(crate) mod stretch;
+pub use stretch::lab as history_lab;
 pub(crate) mod telemetry;
 pub mod trigger;
 pub mod two_pass;

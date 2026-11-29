@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::context_db::{ContextDb, StoredCompartment};
-use crate::summary::render::HistoryCounts;
+use crate::summary::render::{HistoryCounts, UndatedHistoryCounts};
 
 /// What the session keeps of every summary: where it sits in the transcript
 /// and what decisions about it read, without its text.
@@ -72,6 +72,7 @@ pub struct Summaries {
     /// The token counts of the history pieces the session's folds counted,
     /// shared with every clone: they describe summaries, not one list.
     counts: Arc<HistoryCounts>,
+    undated_counts: Arc<UndatedHistoryCounts>,
 }
 
 impl Summaries {
@@ -84,6 +85,12 @@ impl Summaries {
         &self.counts
     }
 
+    /// Undated piece counts shared by the fold and the background stretch check.
+    #[allow(dead_code)] // Used when stretch printing and writing are enabled.
+    pub(crate) fn undated_counts(&self) -> &UndatedHistoryCounts {
+        &self.undated_counts
+    }
+
     /// Every summary's row, all held until [`Summaries::release_through`].
     pub(crate) fn replace(&mut self, list: Vec<StoredCompartment>) {
         self.index = Arc::new(list.iter().map(SummaryIndex::from).collect());
@@ -92,11 +99,13 @@ impl Summaries {
             .map(|row| (row.sequence, Arc::new(row)))
             .collect();
         let index = &self.index;
-        self.counts.retain(|sequence| {
+        let exists = |sequence| {
             index
                 .binary_search_by_key(&sequence, |entry| entry.sequence)
                 .is_ok()
-        });
+        };
+        self.counts.retain(exists);
+        self.undated_counts.retain(exists);
         self.revision += 1;
     }
 
@@ -110,6 +119,7 @@ impl Summaries {
             // same sequence.
             let kept = self.index.last().map_or(i64::MIN, |entry| entry.sequence);
             self.counts.retain(|sequence| sequence <= kept);
+            self.undated_counts.retain(|sequence| sequence <= kept);
         }
         self.revision += 1;
     }

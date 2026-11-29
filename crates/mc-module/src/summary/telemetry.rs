@@ -38,8 +38,20 @@ pub(crate) struct Finished {
     requests: Vec<Invocation>,
     not_sent: usize,
     unconfirmed: usize,
+    stretch_chars: Option<[usize; 4]>,
+    stretch_index: Option<i64>,
+    stretch_failures: Vec<StretchFailure>,
+    run_kind: &'static str,
+    recovered: bool,
     status: &'static str,
     reason: Option<&'static str>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct StretchFailure {
+    model: String,
+    cause: &'static str,
+    over_form_chars: [Option<usize>; 4],
 }
 
 #[derive(Debug)]
@@ -89,6 +101,10 @@ pub(crate) enum Pass {
     One,
     Two,
     FactCheck,
+    #[allow(dead_code)] // Used by the background stretch writer.
+    Stretch,
+    #[allow(dead_code)]
+    StretchShorten,
 }
 
 impl Pass {
@@ -97,7 +113,13 @@ impl Pass {
             Self::One => "turn_one",
             Self::Two => "turn_two",
             Self::FactCheck => "fact_check",
+            Self::Stretch => "stretch",
+            Self::StretchShorten => "stretch-shorten",
         }
+    }
+
+    fn starts_child(self) -> bool {
+        matches!(self, Self::One | Self::Stretch)
     }
 }
 
@@ -106,6 +128,36 @@ impl Record {
         writer: HistorianWriter,
         owner: SessionRef,
         trigger: Option<&'static str>,
+    ) -> Self {
+        Self::start_run(
+            writer,
+            owner,
+            trigger,
+            "incremental",
+            "publication_abandoned",
+            None,
+        )
+    }
+
+    #[allow(dead_code)] // Used by the background stretch writer.
+    pub(crate) fn start_stretch(writer: HistorianWriter, owner: SessionRef, index: i64) -> Self {
+        Self::start_run(
+            writer,
+            owner,
+            None,
+            "stretch",
+            "stretch_abandoned",
+            Some(index),
+        )
+    }
+
+    fn start_run(
+        writer: HistorianWriter,
+        owner: SessionRef,
+        trigger: Option<&'static str>,
+        run_kind: &'static str,
+        abandoned: &'static str,
+        stretch_index: Option<i64>,
     ) -> Self {
         Self(Arc::new(Mutex::new(Pending {
             writer,
@@ -121,8 +173,13 @@ impl Record {
                 requests: Vec::new(),
                 not_sent: 0,
                 unconfirmed: 0,
+                stretch_chars: None,
+                stretch_index,
+                stretch_failures: Vec::new(),
+                run_kind,
+                recovered: false,
                 status: "failed",
-                reason: Some("publication_abandoned"),
+                reason: Some(abandoned),
             })),
         })))
     }
@@ -182,6 +239,47 @@ impl Record {
             if let Some(request) = run.requests.last_mut() {
                 request.error = Some("invalid_turn_one_reply");
             }
+        });
+    }
+
+    #[allow(dead_code)] // Used by the background stretch writer.
+    pub(crate) fn stretch_reply_failed(
+        &self,
+        model: &str,
+        cause: &'static str,
+        over_form_chars: [Option<usize>; 4],
+    ) {
+        self.update(|run| {
+            run.stretch_failures.push(StretchFailure {
+                model: model.to_owned(),
+                cause,
+                over_form_chars,
+            });
+            if let Some(request) = run.requests.last_mut() {
+                request.error.get_or_insert(cause);
+            }
+        });
+    }
+
+    #[allow(dead_code)] // Used by the background stretch writer.
+    pub(crate) fn stretch_succeeded(&self, forms: &[Option<String>; 4], recovered: bool) {
+        self.update(|run| {
+            run.status = "success";
+            run.reason = None;
+            run.recovered = recovered;
+            run.stretch_chars = Some(
+                forms
+                    .each_ref()
+                    .map(|form| form.as_deref().map_or(0, |body| body.chars().count())),
+            );
+        });
+    }
+
+    #[allow(dead_code)] // Used by the background stretch writer.
+    pub(crate) fn stretch_ended(&self, attempted: bool, reason: &'static str) {
+        self.update(|run| {
+            run.status = if attempted { "failed" } else { "noop" };
+            run.reason = Some(reason);
         });
     }
 
@@ -353,9 +451,9 @@ impl Finished {
                     if request.error.is_none() { "completed" } else { "failed" },
                     count(usage.and_then(|u| u.input_tokens)), count(usage.and_then(|u| u.output_tokens)),
                     count(usage.and_then(|u| u.cached_input_tokens)), count(usage.and_then(|u| u.cache_write_tokens)),
-                    request.error, (request.pass != Pass::One).then_some(turn_one).flatten()],
+                    request.error, (!request.pass.starts_child()).then_some(turn_one).flatten()],
             )?;
-            if request.pass == Pass::One {
+            if request.pass.starts_child() {
                 turn_one = Some(tx.last_insert_rowid());
             }
         }
@@ -366,7 +464,9 @@ impl Finished {
         counters["events_published"] = json!(output.map_or(0, |o| o.events));
         counters["chunk_chars"] = json!(chunk.map_or(0, |c| c.chars));
         counters["chunk_messages"] = json!(chunk.map_or(0, |c| c.messages));
-        counters["tier_chars"] = json!(output.map_or([0; 4], |o| o.tier_chars));
+        counters["tier_chars"] = json!(self
+            .stretch_chars
+            .unwrap_or_else(|| output.map_or([0; 4], |o| o.tier_chars)));
         counters["duration_ms"] = json!(self.duration_ms);
         counters["requests"] = json!(self.requests.len());
         if let Some(trigger) = self.trigger {
@@ -378,6 +478,15 @@ impl Finished {
         if self.unconfirmed != 0 {
             counters["unconfirmed"] = json!(self.unconfirmed);
         }
+        if self.recovered {
+            counters["recovered"] = json!(true);
+        }
+        if let Some(index) = self.stretch_index {
+            counters["stretch_index"] = json!(index);
+        }
+        if !self.stretch_failures.is_empty() {
+            counters["model_failures"] = json!(self.stretch_failures);
+        }
         // Match the TypeScript historian's 512-character cap. These labels
         // are fixed ASCII classes, not runner or provider error text.
         let reason = self.reason.map(|text| &text[..text.len().min(512)]);
@@ -387,8 +496,8 @@ impl Finished {
                 compartments_produced, compartment_id_min, compartment_id_max, facts_emitted,
                 facts_by_category_json, events_emitted, importance_min, importance_max, importance_avg,
                 discarded_last, legacy, created_at)
-             VALUES (?1, ?2, ?3, 'incremental', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
-                ?15, ?16, ?17, ?18, ?19, ?20)",
+             VALUES (?1, ?2, ?3, ?21, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                 ?15, ?16, ?17, ?18, ?19, ?20)",
             params![self.owner.session, self.owner.harness, turn_one, self.status, reason,
                 chunk.map(|c| integer(c.first)), chunk.map(|c| integer(c.last)), self.reply.next.map(integer),
                 crate::store::bind_unsigned(output.map_or(0, |o| o.count))?, output.and_then(|o| o.first_id), output.and_then(|o| o.last_id),
@@ -396,7 +505,7 @@ impl Finished {
                 output.and_then(|o| o.importance_min).map(crate::store::bind_unsigned).transpose()?,
                 output.and_then(|o| o.importance_max).map(crate::store::bind_unsigned).transpose()?,
                 output.and_then(|o| o.importance_avg), self.reply.discarded_last, output.is_some_and(|o| o.legacy),
-                self.ended_at],
+                self.ended_at, self.run_kind],
         )?;
         tx.commit()
     }

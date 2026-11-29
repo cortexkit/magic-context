@@ -561,6 +561,8 @@ pub enum Install {
     /// The install's connection leaves foreign keys off, as every
     /// `context.db` connection does, so no cascade would.
     DeletedWithCompartments,
+    /// The install deletes rows keyed directly by the moved session and harness.
+    DeletedForSession,
 }
 
 const HOST_STATE: &str =
@@ -633,6 +635,11 @@ pub const NOT_MOVED: &[NotMoved] = &[
         name: "historian_runs",
         reason: TELEMETRY,
         install: Install::Untouched(NO_MOVED_ROWS),
+    },
+    NotMoved {
+        name: "history_stretches",
+        reason: "the receiver cuts its installed summaries into stretches and writes its own texts",
+        install: Install::DeletedForSession,
     },
     NotMoved {
         name: "host_runner_entries",

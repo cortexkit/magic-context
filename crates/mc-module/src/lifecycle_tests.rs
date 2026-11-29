@@ -811,9 +811,9 @@ async fn lifecycle_a_transcript_shorter_than_the_saved_cut_can_grow_again() {
 
 #[tokio::test]
 async fn lifecycle_a_second_shrink_below_the_cut_stops_catchup() {
+    let dir = scratch_dir("shrinking-cut");
     let (mut session, client, _, _, settings) = fixture();
-    let dir = scratch("shrinking-cut");
-    with_summary(&mut session, &dir, "b");
+    with_summary(&mut session, dir.path(), "b");
     session.cut = Some(20);
     session.pending_keep = Some(BTreeSet::from([("a".into(), "p".into())]));
     for newest in [Some(cursor(&text(5, "m5"))), None] {
@@ -833,8 +833,6 @@ async fn lifecycle_a_second_shrink_below_the_cut_stops_catchup() {
     );
     assert!(client.offered.lock().unwrap().is_empty());
     assert_eq!(client.reads.lock().unwrap().len(), 2);
-    drop(session);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn scratch(label: &str) -> std::path::PathBuf {
@@ -854,6 +852,51 @@ fn scratch(label: &str) -> std::path::PathBuf {
     path
 }
 
+// Declare this before store handles so the directory outlives them on every exit path.
+struct ScratchDir {
+    dir: tempfile::TempDir,
+    reader_exit: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl ScratchDir {
+    fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+
+    fn app_reader(
+        &mut self,
+        store: &crate::store::Store,
+        read_context: bool,
+    ) -> crate::app_read::AppRead {
+        let context = read_context.then(|| self.path().join("context.db"));
+        let app = crate::app_read::AppRead::new(Some(store.path.clone()), context);
+        self.reader_exit = Some(app.observe_exit());
+        app
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        // The app reader closes its SQLite connections on a background thread.
+        if let Some(exit) = &self.reader_exit {
+            let _ = exit.recv();
+        }
+    }
+}
+
+fn scratch_dir(label: &str) -> ScratchDir {
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("lifecycle-{label}-"))
+        .tempdir_in(scratch)
+        .unwrap();
+    ScratchDir {
+        dir,
+        reader_exit: None,
+    }
+}
+
 fn with_summary(session: &mut Session, dir: &std::path::Path, end: &str) {
     let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
     db.with_connection(|conn| {
@@ -866,9 +909,9 @@ fn with_summary(session: &mut Session, dir: &std::path::Path, end: &str) {
 
 #[tokio::test]
 async fn lifecycle_setup_reconciles_a_revert_acknowledged_before_a_crash() {
+    let dir = scratch_dir("lost-revert");
     let (mut session, client, route, mut request, settings) = fixture();
-    let dir = scratch("lost-revert");
-    with_summary(&mut session, &dir, "removed");
+    with_summary(&mut session, dir.path(), "removed");
     session.index.extend(vec![text(1, "a"), text(2, "removed")]);
     let (view, _) = session.build(&settings, None, false, None);
     session.accept(view.unwrap());
@@ -894,15 +937,13 @@ async fn lifecycle_setup_reconciles_a_revert_acknowledged_before_a_crash() {
         .unwrap()
         .is_empty());
     assert!(restored.head_stale);
-    drop((session, restored));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 async fn lifecycle_setup_preserves_legacy_summaries_without_endpoint_metadata() {
+    let dir = scratch_dir("legacy-summary");
     let (mut session, client, route, mut request, settings) = fixture();
-    let dir = scratch("legacy-summary");
-    with_summary(&mut session, &dir, "");
+    with_summary(&mut session, dir.path(), "");
     *client.entries.lock().unwrap() = vec![text(1, "a")];
     request.newest = Some(cursor(&text(1, "a")));
     session
@@ -913,15 +954,13 @@ async fn lifecycle_setup_preserves_legacy_summaries_without_endpoint_metadata() 
         1,
         "missing legacy endpoint metadata is not evidence of a revert"
     );
-    drop(session);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
 async fn lifecycle_a_delayed_revert_preserves_summaries_of_the_replacement_branch() {
+    let dir = scratch_dir("stale-revert");
     let (mut session, client, _, _, settings) = fixture();
-    let dir = scratch("stale-revert");
-    with_summary(&mut session, &dir, "replacement");
+    with_summary(&mut session, dir.path(), "replacement");
     *client.entries.lock().unwrap() = vec![text(1, "a"), text(2, "replacement")];
     session.index.extend(client.entries.lock().unwrap().clone());
     let mut request = notice(
@@ -944,8 +983,6 @@ async fn lifecycle_a_delayed_revert_preserves_summaries_of_the_replacement_branc
             .len(),
         1
     );
-    drop(session);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -985,11 +1022,12 @@ fn lifecycle_rolling_back_an_earlier_view_restores_a_later_head_retry() {
 
 #[tokio::test]
 async fn lifecycle_failed_write_ahead_save_never_hands_over_a_view() {
+    let dir = scratch_dir("write-ahead");
     let (mut session, client, _, _, settings) = fixture();
-    let dir = scratch("write-ahead");
-    let store = crate::store::Store::open(&dir.join("sessions.db")).unwrap();
+    let path = dir.path().join("sessions.db");
+    let store = crate::store::Store::open(&path).unwrap();
     session.set_store(Some(Arc::new(store)));
-    rusqlite::Connection::open(dir.join("sessions.db"))
+    rusqlite::Connection::open(path)
         .unwrap()
         .execute("DROP TABLE sessions", [])
         .unwrap();
@@ -1002,15 +1040,14 @@ async fn lifecycle_failed_write_ahead_save_never_hands_over_a_view() {
         "view escaped a failed durable save"
     );
     assert!(session.head_stale);
-    drop(session);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn lifecycle_store_save_reports_failure_and_never_waits_on_a_writer() {
-    let dir = scratch("locks");
-    let store = crate::store::Store::open(&dir.join("sessions.db")).unwrap();
-    let blocker = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+    let dir = scratch_dir("locks");
+    let path = dir.path().join("sessions.db");
+    let store = crate::store::Store::open(&path).unwrap();
+    let blocker = rusqlite::Connection::open(path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
     let (session, _, _, _, _) = fixture();
     let start = std::time::Instant::now();
@@ -1024,14 +1061,12 @@ fn lifecycle_store_save_reports_failure_and_never_waits_on_a_writer() {
         "save swallowed its error: {result}"
     );
     blocker.execute_batch("ROLLBACK").unwrap();
-    drop((blocker, store));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn lifecycle_context_writes_wait_briefly_for_an_external_writer() {
-    let dir = scratch("context-locks");
-    let path = dir.join("context.db");
+    let dir = scratch_dir("context-locks");
+    let path = dir.path().join("context.db");
     let db = ContextDb::create_for_tests(&path).unwrap();
     let blocker = rusqlite::Connection::open(&path).unwrap();
     blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -1058,8 +1093,6 @@ fn lifecycle_context_writes_wait_briefly_for_an_external_writer() {
             .execute_batch("BEGIN IMMEDIATE; ROLLBACK")
             .map_err(|error| error.to_string()))
         .is_ok());
-    drop((blocker, db));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -1117,9 +1150,9 @@ async fn lifecycle_refused_automatic_drops_are_not_offered_on_every_pass() {
 
 #[tokio::test]
 async fn lifecycle_revert_removes_summary_rows_and_raw_search_rows() {
+    let dir = scratch_dir("search-revert");
     let (mut session, client, _, _, settings) = fixture();
-    let dir = scratch("search-revert");
-    with_summary(&mut session, &dir, "removed");
+    with_summary(&mut session, dir.path(), "removed");
     session.index.extend(vec![text(1, "a"), text(2, "removed")]);
     session.db.as_ref().unwrap().with_connection(|conn| {
         crate::search::messages::index(conn, "mock", "s1", session.index.entries()).unwrap()
@@ -1134,7 +1167,7 @@ async fn lifecycle_revert_removes_summary_rows_and_raw_search_rows() {
     // runs on the independent indexer and is fenced only for this assertion.
     let search = crate::search::background::Background::new(
         Arc::new(client),
-        dir.join("context.db"),
+        dir.path().join("context.db"),
         session.db.as_ref().unwrap().message_index.clone(),
     );
     let key = session.key().clone();
@@ -1144,8 +1177,6 @@ async fn lifecycle_revert_removes_summary_rows_and_raw_search_rows() {
     assert!(db.compartments("mock", "s1").unwrap().is_empty());
     let removed: u64 = db.with_connection(|conn| conn.query_row("SELECT COUNT(*) FROM message_history_source WHERE session_id = 's1' AND message_id = 'removed'", [], |row| crate::store::read_unsigned(row, 0))).unwrap();
     assert_eq!(removed, 0);
-    drop((search, session));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1238,8 +1269,8 @@ fn lifecycle_the_index_keeps_compact_sizes_tags_and_full_checksums() {
 
 #[test]
 fn a_restarted_session_serves_the_same_mural_image_from_the_store() {
-    let dir = scratch("mural-restart");
-    let store = Arc::new(crate::store::Store::open(&dir.join("sessions.db")).unwrap());
+    let dir = scratch_dir("mural-restart");
+    let store = Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
     let (mut session, _, _, _, _) = fixture();
     session.set_store(Some(store.clone()));
     session.keep_mural(crate::mural::Mural {
@@ -1257,8 +1288,6 @@ fn a_restarted_session_serves_the_same_mural_image_from_the_store() {
     assert_eq!(restarted.mural_png("layout-1"), Some(before));
     // A mural the store doesn't hold is left out, not invented.
     assert_eq!(restarted.mural_png("layout-2"), None);
-    drop((session, restarted));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test]
@@ -1308,9 +1337,9 @@ async fn lifecycle_restored_state_ahead_of_context_db_moves_the_cut_back() {
     // A backup can pair a fresh sessions.db with an older context.db. Here the
     // saved state cuts through message d, behind a summary context.db no
     // longer has.
+    let dir = scratch_dir("store-ahead");
     let (mut session, client, route, mut request, settings) = fixture();
-    let dir = scratch("store-ahead");
-    let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     db.with_connection(|conn| {
         conn.execute_batch(
             "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, p1, created_at, harness)
@@ -1374,9 +1403,6 @@ async fn lifecycle_restored_state_ahead_of_context_db_moves_the_cut_back() {
         })
     });
     assert_eq!(cut.as_deref(), Some("b"), "{offered:?}");
-    drop(offered);
-    drop((session, restored));
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A summary that reaches the newest message with parts doesn't cut it, even
@@ -1386,9 +1412,9 @@ async fn lifecycle_restored_state_ahead_of_context_db_moves_the_cut_back() {
 /// every history view was refused.
 #[tokio::test]
 async fn lifecycle_the_cut_stops_before_the_message_the_request_ends_on() {
+    let dir = scratch_dir("cut-final-turn");
     let (mut session, _, _, _, settings) = fixture();
-    let dir = scratch("cut-final-turn");
-    let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     db.with_connection(|conn| {
         conn.execute_batch(
             "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, p1, created_at, harness)
@@ -1417,8 +1443,6 @@ async fn lifecycle_the_cut_stops_before_the_message_the_request_ends_on() {
         _ => None,
     });
     assert_eq!(cut.as_deref(), Some("c"), "{view:?}");
-    drop(session);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Two old outputs outside the protected tail, both picked by the age sweep.
@@ -2280,12 +2304,10 @@ fn thalamus_length_refusal_v1_rides_get_a_view() {
 
 /// A head session with two summaries, a store and the apps' projection, set
 /// up under a statement epoch, whose runner applies the view a notice built
-/// and handed over: a session with nothing in flight. Built the same way for
-/// every `label`, so two of them are alike.
-async fn settled(label: &str) -> (Session, Client, crate::app_read::AppRead, Settings) {
+/// and handed over: a session with nothing in flight.
+async fn settled(dir: &mut ScratchDir) -> (Session, Client, crate::app_read::AppRead, Settings) {
     let (mut session, client, route, mut setup, settings) = fixture();
-    let dir = scratch(label);
-    let db = ContextDb::create_for_tests(&dir.join("context.db")).unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
     db.with_connection(|conn| {
         conn.execute_batch(
             "INSERT INTO compartments (session_id, sequence, start_message, end_message, start_message_id, end_message_id, title, content, p1, created_at, harness)
@@ -2296,9 +2318,9 @@ async fn settled(label: &str) -> (Session, Client, crate::app_read::AppRead, Set
     })
     .unwrap();
     session.db = Some(Arc::new(db));
-    let store = Arc::new(crate::store::Store::open(&dir.join("sessions.db")).unwrap());
+    let store = Arc::new(crate::store::Store::open(&dir.path().join("sessions.db")).unwrap());
     session.set_store(Some(Arc::clone(&store)));
-    let app = crate::app_read::AppRead::new(Some(store.path.clone()), Some(dir.join("context.db")));
+    let app = dir.app_reader(&store, true);
     session.load_summaries();
     *client.entries.lock().unwrap() = vec![
         text(1, "a"),
@@ -2413,8 +2435,10 @@ fn assert_same_session(kept: &mut Session, resumed: &mut Session, step: &str) {
 
 #[tokio::test]
 async fn lifecycle_a_session_freed_while_quiet_answers_its_next_notices_as_one_never_freed() {
-    let (mut kept, kept_client, kept_app, settings) = settled("quiet-kept").await;
-    let (freed, client, app, _) = settled("quiet-freed").await;
+    let mut kept_dir = scratch_dir("quiet-kept");
+    let mut freed_dir = scratch_dir("quiet-freed");
+    let (mut kept, kept_client, kept_app, settings) = settled(&mut kept_dir).await;
+    let (freed, client, app, _) = settled(&mut freed_dir).await;
     let Ok(carry) = Box::new(freed).quiet_carry() else {
         panic!("a session with nothing in flight is quiet");
     };
@@ -2486,7 +2510,8 @@ async fn lifecycle_a_quiet_session_is_freed_whatever_a_failed_read_or_refusal_le
         }),
     ];
     for (number, (case, leave)) in cases.into_iter().enumerate() {
-        let (mut session, client, _app, _) = settled(&format!("quiet-left-{number}")).await;
+        let mut dir = scratch_dir(&format!("quiet-left-{number}"));
+        let (mut session, client, _app, _) = settled(&mut dir).await;
         leave(&mut session);
         let left = (
             session.index_ready,

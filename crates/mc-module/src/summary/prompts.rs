@@ -89,6 +89,35 @@ fn fill(template: &str, values: &[(&str, &str)]) -> String {
     out
 }
 
+/// The stretch child uses the same base system text in both turns. Its
+/// messages substitute either the exact stretch input or the over-limit list.
+#[allow(dead_code)] // Used by the background stretch writer.
+pub(crate) struct StretchPrompts {
+    pub system: &'static str,
+    first: &'static str,
+    shorten: &'static str,
+}
+
+#[allow(dead_code)]
+impl StretchPrompts {
+    pub(crate) fn bundled() -> Self {
+        let (system, first, shorten) = crate::memory_profile::stretch_prompts();
+        Self {
+            system,
+            first,
+            shorten,
+        }
+    }
+
+    pub(crate) fn first(&self, input: &str) -> String {
+        fill(self.first, &[("summaries", input)])
+    }
+
+    pub(crate) fn shorten(&self, over: &str) -> String {
+        fill(self.shorten, &[("over", over)])
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct SummaryPrompts {
     /// The profile digest the texts were rendered from.

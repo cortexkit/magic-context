@@ -1,0 +1,312 @@
+use super::*;
+use crate::summary::account_wait::{self, AccountWait, SendKind};
+use cortexkit_role_compaction::{
+    part::Part,
+    read::{Entry, Role},
+    rules::{EditCost, ProviderRules, SignedParts},
+    setup::ModelRef,
+};
+
+fn fixture(tokens: u64, long_history: bool) -> Session {
+    let route = Route {
+        session: SessionRef::new("runner", "harness", "planning"),
+        project: None,
+        workdir: None,
+        agent_id: None,
+    };
+    let request = SetupRequest::new(
+        "head",
+        ModelRef::new("test", "model"),
+        100_000,
+        0,
+        ProviderRules::new(SignedParts::None, EditCost::Suffix),
+        Vec::new(),
+        0,
+    );
+    let mut session = Session::new(
+        &route,
+        &request,
+        crate::preset::features("head").unwrap(),
+        None,
+    );
+    session.conditions.last_prompt_tokens = Some(tokens);
+    let text =
+        "An account of earlier changes and other work. ".repeat(if long_history { 150 } else { 1 });
+    session.index.extend_counted(
+        (1..=60).map(|ordinal| {
+            Entry::new(
+                ordinal,
+                format!("m{ordinal}"),
+                if ordinal == 60 {
+                    Role::User
+                } else {
+                    Role::Assistant
+                },
+                ordinal,
+                vec![Part::new(
+                    "p",
+                    PartBody::Text {
+                        text: text.clone().into(),
+                    },
+                )],
+            )
+        }),
+        Some("test/model"),
+    );
+    session.floor_pending_for = Some((60, "m60".into()));
+    session
+}
+
+fn account_wait() -> AccountWait {
+    let now = account_wait::now_ms();
+    AccountWait {
+        code: "concurrency_full".into(),
+        at_ms: now,
+        until_ms: now + 60_000,
+        refusal: None,
+        send: SendKind::TurnOne,
+    }
+}
+
+fn pending() -> Box<PendingPublication> {
+    Box::new(PendingPublication {
+        result: run::Summarized {
+            validated: Default::default(),
+            telemetry: None,
+            source: Default::default(),
+            publication: None,
+            continuation: None,
+        },
+        recall: Default::default(),
+        error: String::new(),
+        previous_through: None,
+    })
+}
+
+fn snapshot(session: &Session) -> serde_json::Value {
+    serde_json::json!({
+        "drain": session.drain,
+        "running": session.summarizing,
+        "publication": session.has_pending_publication(),
+        "floor_pending": session.floor_pending_for,
+        "floor_lifted": session.floor_lifted_for,
+        "account": format!("{:?}", session.account_wait),
+        "last_served": session.last_served_ms,
+        "reservation": format!("{:?}", session.reservation),
+        "run_start": session.run_start.is_some(),
+        "no_progress": session.no_progress,
+    })
+}
+
+#[test]
+fn stretch_probe_agrees_with_ordinary_automatic_admission_and_leaves_state_unchanged() {
+    let settings = Settings::default();
+    let threshold = (settings.execute_threshold_percentage * 1_000.0) as u64;
+    for (case, tokens, long, ordinarily_starts, stretch_admitted) in [
+        ("low and short", 1_000, false, false, true),
+        (
+            "below threshold but ordinary due",
+            threshold - 1_000,
+            true,
+            true,
+            false,
+        ),
+        ("at threshold", threshold, true, true, false),
+        ("already running", 1_000, false, false, false),
+        ("waiting to publish", 1_000, false, false, false),
+        ("account gate closed", threshold - 1_000, true, false, false),
+        ("drain spent", threshold - 1_000, true, false, true),
+    ] {
+        let mut session = fixture(tokens, long);
+        match case {
+            "already running" => session.summarizing = true,
+            "waiting to publish" => session.pending_publication = Some(pending()),
+            "account gate closed" => session.account_refused(account_wait()),
+            "drain spent" => {
+                session.drain.spent = 500_000;
+                session.drain.window_started_at = 1;
+                session.drain.latch_since = 1;
+                session.drain.failure_at = 1;
+            }
+            _ => {}
+        }
+        let before = snapshot(&session);
+        assert_eq!(
+            session.automatic_summary_startable(&settings),
+            ordinarily_starts,
+            "{case}"
+        );
+        assert_eq!(
+            session.stretch_write_admitted(&settings),
+            stretch_admitted,
+            "{case}"
+        );
+        assert_eq!(snapshot(&session), before, "{case}");
+        assert_eq!(
+            session.summary_due(&settings).is_some(),
+            ordinarily_starts,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_account_gate_holds_a_stretch_without_being_changed_by_it() {
+    let settings = Settings::default();
+    let mut session = fixture(1_000, false);
+    let wait = account_wait();
+    session.account_refused(wait);
+    let before = session.account_wait.clone();
+    assert!(!session.stretch_write_admitted(&settings));
+    assert_eq!(session.account_wait, before);
+    session.account_wait.as_mut().unwrap().refusal.until_ms = 0;
+    let admitted = session
+        .account_wait_admits(1.0)
+        .expect("ordinary account wait expired");
+    session.note_account_run(admitted, 1.0);
+    assert!(session.account_wait.is_none());
+    assert!(session.stretch_write_admitted(&settings));
+    assert!(session.account_wait.is_none());
+}
+
+#[test]
+fn undated_writer_selects_the_stretch_that_a_dated_fold_waits_to_print() {
+    use crate::summary::stretch::write::{child, schedule, store};
+    use crate::summary::validate::ValidatedCompartment;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+    let mut session = fixture(1_000, false);
+    session.db = Some(db.clone());
+    let body = "Detailed records of changes and reviews. ".repeat(8_000);
+    let seeds = [
+        // A title longer than the history budget: the history shows no part
+        // of this summary, dated or not, so its stretch is due.
+        (1, "The first set of changes ".repeat(1_000), body),
+        (2, "Recent summary".into(), "Recent assignment.".into()),
+    ]
+    .map(|(sequence, title, text)| ValidatedCompartment {
+        sequence,
+        start_message: 10 * sequence - 9,
+        end_message: 10 * sequence,
+        start_message_id: format!("m{}", 10 * sequence - 9),
+        end_message_id: format!("m{}", 10 * sequence),
+        title,
+        content: text.clone(),
+        importance: Some(10),
+        p1: Some(text.clone()),
+        p2: Some(text),
+        p3: None,
+        p4: None,
+        episode_type: None,
+    });
+    let owner = session.key.clone();
+    db.append_compartments(&owner.harness, &owner.session, &seeds, 1)
+        .unwrap();
+    crate::summary::stretch::cut_history_stretches(&db, &owner.harness, &owner.session, 1).unwrap();
+    session.load_summaries();
+    let settings = Settings {
+        // About 3,250 tokens of history: a tenth of it is well over twice
+        // what one unwritten stretch is priced at.
+        history_budget_percentage: 0.05,
+        memory_enabled: false,
+        ..Settings::default()
+    };
+    let mut dated = session.summary_rows().unwrap();
+    assert!(dated
+        .iter()
+        .all(|row| row.start_date.is_none() && row.end_date.is_none()));
+    session.date_summaries(&mut dated);
+    assert!(dated
+        .iter()
+        .all(|row| row.start_date.is_some() && row.end_date.is_some()));
+    session.render_head(&settings);
+    assert!(session.take_stretch_check());
+    assert!(!session.next_baseline.as_ref().unwrap().printed_once);
+    let checked = schedule::check(&db, &owner, &session.stretch_plan(&settings), 1).unwrap();
+    let schedule::Checked::Due { stretch, .. } = checked else {
+        panic!("the undated writer owes the first stretch")
+    };
+    assert_eq!((stretch.first_sequence, stretch.last_sequence), (1, 1));
+    let written = child::WriteOutcome::Written(child::Text {
+        forms: [
+            Some("Earlier work.".into()),
+            None,
+            None,
+            Some("Work.".into()),
+        ],
+        form_tokens: [Some(3), None, None, Some(2)],
+        model: "test/model".into(),
+    });
+    assert!(store::commit(&db, &owner.harness, &owner.session, &stretch, &written, 2).unwrap());
+    session.render_head(&settings);
+    let base = session.next_baseline.as_ref().unwrap();
+    assert!(base.printed_once);
+    assert_eq!(base.printed_stretches[0].stretch_index, 1);
+    assert!(base.m0.contains("## 1-10 · 1970-01-01"), "{}", base.m0);
+}
+
+fn spent_drain(session: &mut Session) {
+    session.drain.spent = 500_000;
+    session.drain.window_started_at = 1;
+    session.drain.latch_since = 1;
+    session.drain.failure_at = 1;
+}
+
+/// At the execute threshold a write waits even when no ordinary run can
+/// start there (here the drain is spent), so it never competes with the
+/// request the session is about to send.
+#[test]
+fn the_execute_threshold_holds_a_stretch_when_no_ordinary_run_can_start() {
+    let settings = Settings::default();
+    let threshold = (settings.execute_threshold_percentage * 1_000.0) as u64;
+    let mut at = fixture(threshold, true);
+    spent_drain(&mut at);
+    assert!(!at.automatic_summary_startable(&settings));
+    assert!(!at.stretch_write_admitted(&settings));
+    // Control: the same session just under the threshold is admitted.
+    let mut below = fixture(threshold - 1_000, true);
+    spent_drain(&mut below);
+    assert!(below.stretch_write_admitted(&settings));
+}
+
+/// The probe asks the drain on a copy. The real drain's latch is ended by
+/// the request path's own check below the threshold, never by the probe.
+#[test]
+fn the_probe_leaves_the_drain_latch_to_the_request_path() {
+    let settings = Settings::default();
+    let mut session = fixture(1_000, false);
+    session.drain.latch_since = 5;
+    let before = session.drain.clone();
+    assert!(session.stretch_write_admitted(&settings));
+    assert_eq!(session.drain, before);
+    assert!(session.summary_due(&settings).is_none());
+    assert_eq!(session.drain.latch_since, 0);
+}
+
+/// The probe reads the wait for new history after a run that made no
+/// progress without changing it: it neither forgets the wait nor spends
+/// the one retry the force band allows.
+#[test]
+fn the_probe_leaves_the_no_progress_wait_unchanged() {
+    let settings = Settings::default();
+    let threshold = (settings.execute_threshold_percentage * 1_000.0) as u64;
+    // Newer history than the run that made no progress: the request path
+    // would forget the wait.
+    let mut newer = fixture(threshold - 1_000, true);
+    newer.no_progress = Some(("m1".into(), false));
+    assert!(!newer.stretch_write_admitted(&settings));
+    assert_eq!(newer.no_progress, Some(("m1".into(), false)));
+    // The same history in the force band: the request path would spend its
+    // one retry. The probe is asked directly, since a write never asks at
+    // that usage.
+    let force = (crate::pass::force_band(&settings) * 1_000.0) as u64 + 1_000;
+    let mut same = fixture(force, true);
+    let newest = crate::neutral::last_request_entry(same.index.entries())
+        .unwrap()
+        .mid
+        .clone();
+    same.no_progress = Some((newest.clone(), false));
+    assert!(same.plan_automatic_summary(&settings, true).is_some());
+    assert_eq!(same.no_progress, Some((newest, false)));
+}

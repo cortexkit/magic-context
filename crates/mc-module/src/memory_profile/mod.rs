@@ -8,20 +8,24 @@
 
 mod bundled;
 mod frames;
+mod history;
 mod load;
 mod render;
 mod resolve;
 mod schema;
+mod stretch_prompts;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 pub(crate) use frames::FRAMES;
+pub(crate) use history::history_settings;
 pub(crate) use load::{load_chain, Package, Profile};
 pub(crate) use render::render;
 pub(crate) use resolve::{prompt_profile, resolve};
 pub use resolve::{MemoryContext, ProfilePin};
+pub(crate) use stretch_prompts::stretch_prompts;
 
 /// The bundled software profile: the only one ck-mc installs.
 #[allow(dead_code)] // For the history head's workspace-level memories, not built yet.

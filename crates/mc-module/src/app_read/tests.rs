@@ -981,6 +981,111 @@ fn samples_v23() {
     check_tagged_samples(&testdata, "v23", samples);
 }
 
+#[test]
+fn samples_v24() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v23"));
+    let update = crate::session::Session::app_sample_stretch_update();
+    let key = update.key.clone();
+    let mut replica = replica(None);
+    replica.update(update);
+
+    let params = json!({"session":key});
+    let head = replica.read("context.head", &params).unwrap();
+    let history = head["messages"][0]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|section| section["kind"] == "history")
+        .unwrap();
+    assert_eq!(history["items"][0]["kind"], "stretch");
+    let section = json!({"session":key,"view":head["as_of"]["view"],"slot":"baseline","section":history["index"]});
+    let mut add = |name: &str, method, params, mut result: Value| {
+        if let Some(as_of_ms) = result.get_mut("as_of_ms") {
+            *as_of_ms = json!(1_700_000_000_000_u64);
+        }
+        let sample = json!({"name":name,"request":{"method":method,"params":params},"response":{"result":result}});
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
+        assert!(bytes.len() < REPLY_BUDGET, "{name}");
+        assert!(samples.insert(format!("{name}.json"), bytes).is_none());
+    };
+    add("head-stretches", "context.head", params, head);
+    let method = "context.head_section";
+    let result = replica.read(method, &section).unwrap();
+    let text = result["text"].as_str().unwrap();
+    assert!(text.starts_with("<session-history>"));
+    assert!(text.contains("## 1-14"));
+    add("head-section-stretches", method, section, result);
+
+    let method = "session_data.read";
+    let params = json!({"session":key,"section":"token_breakdown"});
+    let result = replica.read(method, &params).unwrap();
+    let row = &result["row"];
+    let items = row["items"].as_array().unwrap();
+    assert_eq!(items.last().unwrap()["item"], "summary");
+    assert!(items.iter().any(|item| item["item"] == "stretch"));
+    let breakdown = Breakdown::from_value(row.clone());
+    assert_eq!(breakdown.to_value(), *row);
+    assert_eq!(
+        serde_json::to_vec(&breakdown).unwrap(),
+        serde_json::to_vec(row).unwrap()
+    );
+    add("token-breakdown-stretches", method, params, result);
+
+    let (update, conn) = crate::session::Session::app_sample_not_sent();
+    let key = update.key.clone();
+    replica.context = Some(conn);
+    replica.update(update);
+
+    let method = "context.states";
+    let params = json!({"session":key,"message_ids":["completed-reply","cut-reply"]});
+    let result = replica.read(method, &params).unwrap();
+    let ordinary = result["messages"][0]["items"].as_array().unwrap();
+    assert_eq!(ordinary.len(), 1);
+    assert!(ordinary[0].get("not_sent").is_none());
+    let ordinary_tokens = ordinary[0]["tokens"].as_u64().unwrap();
+    assert!(ordinary_tokens > 0);
+    let omitted = result["messages"][1]["items"].as_array().unwrap();
+    assert_eq!(omitted.len(), 2);
+    for (item, kind) in omitted.iter().zip(["tool", "text"]) {
+        assert_eq!(item["kind"], kind);
+        assert_eq!(item["not_sent"], true, "cut reply's {kind} item");
+        assert_eq!(item["tokens"], 0);
+    }
+    add("states-not-sent", method, params, result);
+
+    let method = "session_data.read";
+    let params = json!({"session":key,"section":"token_breakdown"});
+    let result = replica.read(method, &params).unwrap();
+    let parts = result["row"]["parts"].as_array().unwrap();
+    let tokens = |name: &str| {
+        parts.iter().find(|part| part["part"] == name).unwrap()["tokens"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(tokens("history_raw"), ordinary_tokens);
+    assert_eq!(tokens("tool_calls_results"), 0);
+    add("token-breakdown-not-sent", method, params, result);
+
+    let method = "context.search";
+    let params = json!({"query":"file","scope":{"session":key},"sources":["message"]});
+    let result = replica.read(method, &params).unwrap();
+    let hits = result["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["message_id"], "cut-reply");
+    // The search index puts the label in front of each part the model never
+    // received, so the snippet carries it; a hit has no separate flag,
+    // because one message can hold both sent and unsent text.
+    assert_eq!(
+        hits[0]["snippet"],
+        "(not sent to the model)\nI will read the file."
+    );
+    assert!(hits[0].get("not_sent").is_none());
+    add("search-not-sent", method, params, result);
+
+    check_tagged_samples(&testdata, "v24", samples);
+}
+
 fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_to_string(root.join("SHA256SUMS"))
         .unwrap()
