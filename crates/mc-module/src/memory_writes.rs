@@ -21,37 +21,6 @@ use serde_json::{json, Map, Value};
 
 use crate::memory_levels::Owner;
 
-/// The categories a memory row may hold; history refuses a snapshot outside them.
-const KNOWN_CATEGORIES: [&str; 12] = [
-    "PROJECT_RULES",
-    "ARCHITECTURE",
-    "CONFIG_VALUES",
-    "ARCHITECTURE_DECISIONS",
-    "CONSTRAINTS",
-    "CONFIG_DEFAULTS",
-    "NAMING",
-    "USER_PREFERENCES",
-    "USER_DIRECTIVES",
-    "ENVIRONMENT",
-    "WORKFLOW_RULES",
-    "KNOWN_ISSUES",
-];
-
-/// Tags the bundled memory profile files memories about the person under,
-/// and the tag of the user memories the 0.50 migration moved to the global
-/// level. Rows under these tags are global, workspace or agent memories; the
-/// person edits them from the apps, so their history must record them too.
-const PROFILE_TAGS: [&str; 8] = [
-    "COMMUNICATION",
-    "PREFERENCES",
-    "BOUNDARIES",
-    "WORKING_STYLE",
-    "IDENTITY",
-    "ENGINEERING_PRACTICE",
-    "DEV_ENVIRONMENT",
-    crate::context_migrations::USER_MEMORY_TAG,
-];
-
 #[path = "memory_writes_person.rs"]
 pub(crate) mod person;
 
@@ -392,10 +361,9 @@ pub(crate) fn history_snapshot(conn: &Connection, id: i64) -> rusqlite::Result<O
     }
     let valid = snapshot["id"].as_i64() > Some(0)
         && snapshot["revision"].as_i64() > Some(0)
-        && {
-            let tag = snapshot["category"].as_str().unwrap_or("");
-            KNOWN_CATEGORIES.contains(&tag) || PROFILE_TAGS.contains(&tag)
-        }
+        // A row may be filed under any profile's tag or an older name, so
+        // only the tag's form is checked, not which profile declares it.
+        && crate::memory_profile::is_category_tag(snapshot["category"].as_str().unwrap_or(""))
         && ["active", "permanent", "archived"].contains(&snapshot["status"].as_str().unwrap_or(""))
         && ["project", "ecosystem", "universe"].contains(&snapshot["scope"].as_str().unwrap_or(""))
         && [Some(0), Some(1)].contains(&snapshot["shareable"].as_i64());
@@ -1244,3 +1212,7 @@ impl From<rusqlite::Error> for MutationError {
         MutationError::Store(error.to_string())
     }
 }
+
+#[cfg(test)]
+#[path = "memory_writes_snapshot_tests.rs"]
+mod snapshot_tests;

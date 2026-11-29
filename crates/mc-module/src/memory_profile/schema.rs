@@ -11,9 +11,24 @@ pub(crate) const SCHEMA_JSON: &str =
 
 /// Validate the frozen schema without network references or implicit coercion.
 pub(super) fn validate(body: &Value) -> Result<()> {
-    static SCHEMA: LazyLock<Value> = LazyLock::new(parse_schema);
-    let schema = &*SCHEMA;
+    let schema = schema();
     check(schema, body, schema, "body").map_err(|detail| refuse("profile_schema_invalid", detail))
+}
+
+/// Whether `tag` is a well-formed category tag: what the profile schema
+/// allows as a category's `tag`. Any profile's tag, and any older name, has
+/// this form, so a memory row under it can be told from a corrupt one
+/// without knowing which profile wrote it.
+pub(crate) fn is_category_tag(tag: &str) -> bool {
+    schema()["$defs"]["categoryTag"]["pattern"]
+        .as_str()
+        .and_then(|pattern| pattern_regex(pattern).ok())
+        .is_some_and(|pattern| pattern.is_match(tag))
+}
+
+fn schema() -> &'static Value {
+    static SCHEMA: LazyLock<Value> = LazyLock::new(parse_schema);
+    &SCHEMA
 }
 
 /// The bundled schema, parsed once and kept: every package in a chain is
