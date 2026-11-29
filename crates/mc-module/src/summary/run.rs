@@ -645,6 +645,8 @@ impl Call<'_> {
             creates_child: true,
             keep_child: self.keep_child,
             send: SendKind::TurnOne,
+            // The second turn follows within seconds and reuses the cache this
+            // send writes.
             cache_ttl: cortexkit_role_llm_runner::cache::Ttl::Short,
             plan: None,
             attribution: self.attribution,

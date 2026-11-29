@@ -51,9 +51,11 @@ pub(crate) enum WriteOutcome {
 const INVALID_REPLY: &str = "invalid_stretch_reply";
 const UNUSABLE_FORMS: &str = "unusable_stretch_forms";
 
-/// Ask the historian for one text. The caller owns selection, stale-write
-/// checks and persistence. In particular no ordinary send record is made:
-/// neither these first turns nor their continuations can be recovered.
+/// Ask the historian for one text. The caller picks the stretch and its
+/// input, checks that the write is not stale and stores the result; this
+/// function picks the model and falls back to others. No send record is
+/// kept, so a write that a restart interrupts is not resumed: the caller
+/// starts it again.
 pub(crate) async fn run<C: RunnerClient + Router>(
     client: &C,
     db: &ContextDb,
