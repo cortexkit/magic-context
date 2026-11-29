@@ -49,8 +49,7 @@ test("binds existing OpenCode 2 sessions to their project from session_v2", asyn
     runMigrations(db);
 
     const result = await runV2SessionProjectBackfill(db, () => new V2StoreReader(storePath));
-    // A session without a directory leaves the pass open for a later retry.
-    expect(result.status).toBe("retry_pending");
+    expect(result.status).toBe("completed");
     expect(result.backfilledSessions).toBe(2);
     expect(result.skippedEmptyDirectories).toBe(1);
     const rows = db
@@ -86,4 +85,37 @@ test("OpenCode 2 backfill never binds Windows home spellings", async () => {
     expect(result.backfilledSessions).toBe(0);
     expect(result.skippedEmptyDirectories).toBe(2);
     expect(db.prepare("SELECT * FROM session_projects").all()).toEqual([]);
+});
+
+test("OpenCode 2 home opt-in starts a new pass after completion", async () => {
+    setHarness("opencode2");
+    const home = tempDir("v2-backfill-home-");
+    __setProjectIdentityTestHooks({ homeDirectory: () => home });
+    const db = new Database(":memory:");
+    cleanup.unshift(() => db.close());
+    initializeDatabase(db);
+    runMigrations(db);
+    const openStoreReader = () => ({
+        sessionDirectoryPage: () => [{ sessionId: "ses_home", directory: home }],
+        close: () => {},
+    });
+
+    // A store can already have a completed legacy key when a user opts in.
+    await runV2SessionProjectBackfill(db, () => ({
+        sessionDirectoryPage: () => [],
+        close: () => {},
+    }));
+    expect((await runV2SessionProjectBackfill(db, openStoreReader)).status).toBe(
+        "already_completed",
+    );
+    expect(await runV2SessionProjectBackfill(db, openStoreReader, true)).toMatchObject({
+        status: "completed",
+        backfilledSessions: 1,
+    });
+    expect(db.prepare("SELECT session_id, harness FROM session_projects").all()).toEqual([
+        { session_id: "ses_home", harness: "opencode2" },
+    ]);
+    expect((await runV2SessionProjectBackfill(db, openStoreReader, true)).status).toBe(
+        "already_completed",
+    );
 });
