@@ -6,6 +6,11 @@
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+    assertExampleFactAnchorCount,
+    withoutExampleFactAnchors,
+    withoutPromptExampleFactAnchors,
+} from "./historian-seed-parity";
 
 const pluginDir = join(import.meta.dir, "..");
 const resolve = (m: string) => Bun.resolveSync(m, pluginDir);
@@ -379,12 +384,13 @@ const seedCaseSpecs: SeedCaseSpec[] = [
     { label: "flat fallback count above band guard", session_id: "fallback", chunk_start: 12345, count: 25 },
 ];
 
+assertExampleFactAnchorCount();
 const seedCases: SeedCase[] = seedCaseSpecs.map((spec) => {
     const seeds = selectSeeds(spec.session_id, spec.chunk_start, spec.count);
     return {
         ...spec,
         selected_indices: selectedSeedIndices(spec.session_id, spec.chunk_start, spec.count),
-        seed_examples: renderSeedExamplesBlock(seeds),
+        seed_examples: withoutExampleFactAnchors(renderSeedExamplesBlock(seeds)),
     };
 });
 
@@ -408,10 +414,10 @@ const promptCases: PromptCase[] = promptCaseSpecs.map((spec) => {
     return {
         ...spec,
         selected_seed_indices: selectedSeedIndices(spec.session_id, spec.chunk_start, 3),
-        seed_examples: refs.seedExamples,
+        seed_examples: withoutExampleFactAnchors(refs.seedExamples),
         session_references: refs.sessionReferences,
         project_memory: projectMemory,
-        prompt,
+        prompt: withoutPromptExampleFactAnchors(prompt, refs.seedExamples),
     };
 });
 
@@ -460,7 +466,7 @@ const referenceCases = referenceSpecs.map((spec, caseIndex) => {
     const selected = selectSessionReferences(session_compartments.map(toTsCompartment), seeds, session_id, chunk_start);
     return {
         label: spec.label, session_id, chunk_start, session_compartments,
-        seed_examples: renderSeedExamplesBlock(seeds),
+        seed_examples: withoutExampleFactAnchors(renderSeedExamplesBlock(seeds)),
         selected_starts: selected.map((c) => c.startMessage),
         windows: Array.from({ length: 8 }, (_, window) => ({ window, block: renderSessionReferencesBlock(selected, window) })),
     };

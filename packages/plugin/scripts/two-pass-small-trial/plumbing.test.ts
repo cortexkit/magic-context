@@ -24,7 +24,7 @@ import { type RawExport, withRawInput } from "./input";
 import { mockCases } from "./mock";
 import { request, requestHash, turnOne, turnTwo } from "./prompts";
 
-test("one-pass request bytes match the pre-change golden", () => {
+test("one-pass request bytes match the fact-attribution golden", () => {
     const user = buildCompartmentAgentPrompt({
         seedExamples: "",
         sessionReferences: "",
@@ -39,7 +39,7 @@ test("one-pass request bytes match the pre-change golden", () => {
                 { role: "user", content: user },
             ]),
         ),
-    ).toBe("56cc35946017d1e2a051a4323164117379e68010e1f70c471fb374b0297da413");
+    ).toBe("bc06424284a058e5f77f8456f2fce240a8193e45679b3348c161bf508916cd81");
     const messages = [1, 2, 3].map((ordinal) => ({
         id: `m${ordinal}`,
         ordinal,
@@ -66,7 +66,7 @@ test("one-pass request bytes match the pre-change golden", () => {
                 { role: "user", content: mixed },
             ]),
         ),
-    ).toBe("732de11e7723047f6416373d51175b6e6fde229c20a3c9a1f8f6bc140fabaa10");
+    ).toBe("3485cb60282282a7689f897a3c3904f08f4ede3ef5069b8eaf2eb0890833dfc6");
 });
 
 test("dedicated source files render without changing user-authored text", () => {

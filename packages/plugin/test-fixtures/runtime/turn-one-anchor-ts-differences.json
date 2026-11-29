@@ -1,0 +1,1299 @@
+{
+  "lines": [
+    [
+      17,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": 3,
+        "range": [
+          12,
+          7
+        ],
+        "resolved": null
+      }
+    ],
+    [
+      22,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": 1,
+        "range": [
+          12,
+          4
+        ],
+        "resolved": null
+      }
+    ],
+    [
+      33,
+      {
+        "content": "",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      36,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      68,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      76,
+      {
+        "content": "",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      87,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": 2,
+        "range": [
+          5,
+          5
+        ],
+        "resolved": null
+      }
+    ],
+    [
+      90,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      95,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": 2,
+        "range": [
+          2,
+          9
+        ],
+        "resolved": null
+      }
+    ],
+    [
+      97,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      103,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      110,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      111,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      114,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      115,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": 1,
+        "range": [
+          1,
+          1
+        ],
+        "resolved": {
+          "compartment": 1,
+          "blocks": [
+            [
+              1,
+              1
+            ]
+          ]
+        }
+      }
+    ],
+    [
+      119,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      125,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      130,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      131,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      133,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      140,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      146,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      151,
+      {
+        "content": "﻿starts with a byte-order mark",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      153,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      157,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      166,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      193,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      196,
+      {
+        "content": "ends with nel",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      199,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      205,
+      {
+        "content": "bracket text",
+        "compartment": 1,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      207,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      210,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": 2,
+        "range": [
+          10,
+          10
+        ],
+        "resolved": null
+      }
+    ],
+    [
+      235,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      238,
+      {
+        "content": "[origin_compartment=3]",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      242,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      254,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      275,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      276,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      287,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      291,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      307,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      313,
+      {
+        "content": "[origin_compartment=3 messages=7-7]",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      318,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      320,
+      {
+        "content": "Route uploads through the gateway.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      324,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      328,
+      {
+        "content": "",
+        "compartment": 2,
+        "range": [
+          4,
+          4
+        ],
+        "resolved": null
+      }
+    ],
+    [
+      335,
+      {
+        "content": "[origin_compartment=\"2\"]",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      347,
+      {
+        "content": "",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      348,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      350,
+      {
+        "content": "x",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      359,
+      {
+        "content": "&lt;escaped&gt; &amp; text",
+        "compartment": 1,
+        "range": [
+          4,
+          4
+        ],
+        "resolved": {
+          "compartment": 1,
+          "blocks": [
+            [
+              4,
+              4
+            ]
+          ]
+        }
+      }
+    ],
+    [
+      364,
+      {
+        "content": "﻿starts with a byte-order mark",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      382,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": 3,
+        "range": [
+          5,
+          5
+        ],
+        "resolved": null
+      }
+    ],
+    [
+      406,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      410,
+      {
+        "content": "",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      412,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      422,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": 3,
+        "range": [
+          11,
+          7
+        ],
+        "resolved": null
+      }
+    ],
+    [
+      423,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      425,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      429,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      449,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      451,
+      {
+        "content": "(at_compartment=1 messages=2]",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      460,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      488,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      495,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ],
+    [
+      498,
+      {
+        "content": "Uploads are capped at 64 KiB.",
+        "compartment": null,
+        "range": null,
+        "resolved": null
+      }
+    ]
+  ],
+  "documents": [
+    [
+      2,
+      [
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            2,
+            2
+          ]
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "﻿starts with a byte-order mark",
+          "compartment": 1,
+          "range": [
+            7,
+            8
+          ]
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ],
+    [
+      7,
+      [
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            3,
+            5
+          ]
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 2,
+          "range": [
+            12,
+            12
+          ]
+        }
+      ]
+    ],
+    [
+      8,
+      [
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 3,
+          "range": [
+            8,
+            10
+          ]
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "﻿Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            5,
+            0
+          ]
+        }
+      ]
+    ],
+    [
+      12,
+      [
+        {
+          "category": "NAMING",
+          "content": "{at_compartment=2] Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ],
+    [
+      13,
+      [
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "NAMING",
+          "content": "<escaped> & text",
+          "compartment": 2,
+          "range": [
+            2,
+            2
+          ]
+        }
+      ]
+    ],
+    [
+      17,
+      [
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ],
+    [
+      24,
+      [
+        {
+          "category": "NAMING",
+          "content": "ends with nel",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ],
+    [
+      25,
+      [
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 3,
+          "range": [
+            8,
+            6
+          ]
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 2,
+          "range": [
+            12,
+            12
+          ]
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            6,
+            12
+          ]
+        }
+      ]
+    ],
+    [
+      26,
+      [
+        {
+          "category": "CONSTRAINTS",
+          "content": "Route uploads through the gateway.",
+          "compartment": 3,
+          "range": [
+            11,
+            6
+          ]
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ],
+    [
+      27,
+      [
+        {
+          "category": "PROJECT_RULES",
+          "content": "﻿[at_compartment=3 messages=5-7] Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "﻿starts with a byte-order mark",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "x",
+          "compartment": 3,
+          "range": [
+            9,
+            8
+          ]
+        }
+      ]
+    ],
+    [
+      30,
+      [
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ],
+    [
+      35,
+      [
+        {
+          "category": "CONSTRAINTS",
+          "content": "Route uploads through the gateway.",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ],
+    [
+      37,
+      [
+        {
+          "category": "NAMING",
+          "content": "at_compartment=2 messages=3-12] Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "NAMING",
+          "content": "text after a line separator",
+          "compartment": 2,
+          "range": [
+            6,
+            6
+          ]
+        }
+      ]
+    ],
+    [
+      42,
+      [
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 3,
+          "range": [
+            9,
+            10
+          ]
+        },
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            4,
+            5
+          ]
+        }
+      ]
+    ],
+    [
+      48,
+      [
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            12,
+            11
+          ]
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            9,
+            9
+          ]
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 3,
+          "range": [
+            0,
+            4
+          ]
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 3,
+          "range": [
+            4,
+            2
+          ]
+        }
+      ]
+    ],
+    [
+      64,
+      [
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            9,
+            3
+          ]
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 3,
+          "range": [
+            4,
+            4
+          ]
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            5,
+            5
+          ]
+        }
+      ]
+    ],
+    [
+      66,
+      [
+        {
+          "category": "NAMING",
+          "content": "[origin_compartment=unknown messages=\"5-4\"] Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            3,
+            3
+          ]
+        },
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ],
+    [
+      68,
+      [
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            6,
+            5
+          ]
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 2,
+          "range": [
+            2,
+            2
+          ]
+        }
+      ]
+    ],
+    [
+      76,
+      [
+        {
+          "category": "CONSTRAINTS",
+          "content": "a\rcarriage return",
+          "compartment": 1,
+          "range": [
+            6,
+            1
+          ]
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "﻿starts with a byte-order mark",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ],
+    [
+      82,
+      [
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 3,
+          "range": [
+            3,
+            12
+          ]
+        },
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 2,
+          "range": null
+        },
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ],
+    [
+      88,
+      [
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 3,
+          "range": [
+            12,
+            12
+          ]
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "a\rcarriage return",
+          "compartment": 2,
+          "range": [
+            8,
+            3
+          ]
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 1,
+          "range": [
+            4,
+            1
+          ]
+        }
+      ]
+    ],
+    [
+      90,
+      [
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 3,
+          "range": [
+            8,
+            11
+          ]
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 2,
+          "range": [
+            8,
+            9
+          ]
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 2,
+          "range": [
+            4,
+            4
+          ]
+        }
+      ]
+    ],
+    [
+      95,
+      [
+        {
+          "category": "CONSTRAINTS",
+          "content": "﻿starts with a byte-order mark",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Route uploads through the gateway.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "CONSTRAINTS",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 3,
+          "range": null
+        }
+      ]
+    ],
+    [
+      98,
+      [
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 3,
+          "range": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "[origin_compartment=\"01\" messages=3-1 Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "PROJECT_RULES",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ],
+    [
+      99,
+      [
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": null,
+          "range": null
+        },
+        {
+          "category": "NAMING",
+          "content": "Uploads are capped at 64 KiB.",
+          "compartment": 2,
+          "range": [
+            2,
+            2
+          ]
+        },
+        {
+          "category": "NAMING",
+          "content": "[nested] bracket text",
+          "compartment": null,
+          "range": null
+        }
+      ]
+    ]
+  ]
+}

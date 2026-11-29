@@ -303,17 +303,29 @@ console.log("committed " + committed);
 });
 
 describe("turn-one anchor fuzz corpus shared with the Rust validator", () => {
-    test("the committed corpus is what the TypeScript parser and resolver produce today", async () => {
+    test("the parser matches the runner corpus with the pinned TypeScript anchor differences", async () => {
         const generator = (await import(
             resolve(
                 import.meta.dir,
                 "../../../../test-fixtures/runtime/gen-turn-one-anchor-fuzz.ts",
             )
-        )) as {
-            generateCorpus: () => Promise<unknown>;
-            CORPUS_PATH: string;
-        };
-        const committed = JSON.parse(readFileSync(generator.CORPUS_PATH, "utf8"));
+        )) as typeof import("../../../../test-fixtures/runtime/gen-turn-one-anchor-fuzz");
+        const committed = JSON.parse(readFileSync(generator.CORPUS_PATH, "utf8")) as Awaited<
+            ReturnType<typeof generator.generateCorpus>
+        >;
+        // The runner's parser is unchanged. Patch only the pinned result of
+        // each reply that the plugin now interprets differently.
+        const differences = JSON.parse(
+            readFileSync(generator.TYPESCRIPT_DIFFERENCES_PATH, "utf8"),
+        ) as import("../../../../test-fixtures/runtime/gen-turn-one-anchor-fuzz").TypeScriptAnchorDifferences;
+        for (const [index, result] of differences.lines) {
+            expect(result).not.toEqual(committed.lines[index].ts);
+            committed.lines[index].ts = result;
+        }
+        for (const [index, result] of differences.documents) {
+            expect(result).not.toEqual(committed.documents[index].ts);
+            committed.documents[index].ts = result;
+        }
         expect(await generator.generateCorpus()).toEqual(committed);
     });
 });

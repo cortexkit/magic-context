@@ -24,6 +24,7 @@
  * The corpus is printed to stdout; importing the helper never writes the shared fixture.
  */
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 export const FUZZ_SEED = 0x5e5f00d;
 export const LINE_CASES = 500;
@@ -273,7 +274,26 @@ export const CORPUS_PATH = join(
     "turn-one-anchor-fuzz.json",
 );
 
+export interface TypeScriptAnchorDifferences {
+    lines: Array<[number, LineCase["ts"]]>;
+    documents: Array<[number, DocumentCase["ts"]]>;
+}
+
+export const TYPESCRIPT_DIFFERENCES_PATH = join(import.meta.dir, "turn-one-anchor-ts-differences.json");
+
 if (import.meta.main) {
     const corpus = await generateCorpus();
-    process.stdout.write(`${JSON.stringify(corpus)}\n`);
+    if (process.argv.includes("--typescript-differences")) {
+        const runner = await Bun.file(CORPUS_PATH).json() as typeof corpus;
+        const output: TypeScriptAnchorDifferences = { lines: [], documents: [] };
+        for (const [i, row] of corpus.lines.entries()) {
+            if (!isDeepStrictEqual(row.ts, runner.lines[i].ts)) output.lines.push([i, row.ts]);
+        }
+        for (const [i, row] of corpus.documents.entries()) {
+            if (!isDeepStrictEqual(row.ts, runner.documents[i].ts)) output.documents.push([i, row.ts]);
+        }
+        await Bun.write(TYPESCRIPT_DIFFERENCES_PATH, `${JSON.stringify(output, null, 2)}\n`);
+    } else {
+        process.stdout.write(`${JSON.stringify(corpus)}\n`);
+    }
 }

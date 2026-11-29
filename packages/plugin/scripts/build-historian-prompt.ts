@@ -5,8 +5,10 @@
  * The Markdown source renders XML and combined output contracts. TypeScript
  * constants keep these assets available in bundles without runtime file reads.
  *
- * Regenerate the plugin and current Rust copies together:
+ * Regenerate the plugin copies:
  *   bun packages/plugin/scripts/build-historian-prompt.ts
+ * The runner owns its prompt separately; regenerating the plugin must not
+ * rewrite the runner's prompt goldens.
  * Changing either system or tool-definition bytes requires a new validation epoch:
  * revalidate the affected profile against the new exact bytes before enabling it.
  */
@@ -64,13 +66,6 @@ export const COMPARTMENT_AGENT_COMBINED_SYSTEM_PROMPT = \`${escape(renderHistori
 `;
 
 writeFileSync(OUT, out, "utf-8");
-const rustRoot = resolve(here, "../../../crates/mc-module/testdata");
-for (const [format, file] of [
-  ["xml", "historian-system-prompt.txt"],
-  ["combined", "historian-system-prompt-combined.txt"],
-] as const) {
-  writeFileSync(resolve(rustRoot, file), renderHistorianSystemPrompt(raw, format), "utf-8");
-}
 console.log(
   `build-historian-prompt: emitted ${raw.length} chars → ${OUT}`,
 );

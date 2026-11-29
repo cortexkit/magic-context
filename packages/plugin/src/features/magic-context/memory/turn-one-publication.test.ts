@@ -296,12 +296,21 @@ describe("turn-one anchor goldens shared with the Rust validator", () => {
         test(golden.name, () => {
             const { content, anchor } = splitFactAnchorPrefix(golden.line);
             expect(content).toBe(golden.expect.content);
-            expect(anchor?.compartmentIndex ?? null).toBe(golden.expect.compartment);
+            // The plugin strips a zero index as an unknown anchor. The runner
+            // still parses zero and rejects it when resolving the fact.
+            const zeroIndex = golden.name === "zero index";
+            if (zeroIndex) {
+                expect(golden.expect.compartment).toBe(0);
+                expect(golden.expect.range).toEqual([10, 10]);
+            }
+            expect(anchor?.compartmentIndex ?? null).toBe(
+                zeroIndex ? null : golden.expect.compartment,
+            );
             expect(
                 anchor?.startOrdinal === undefined || anchor.endOrdinal === undefined
                     ? null
                     : [anchor.startOrdinal, anchor.endOrdinal],
-            ).toEqual(golden.expect.range);
+            ).toEqual(zeroIndex ? null : golden.expect.range);
             const blocks = (golden.blocks ?? goldens.blocks).map(([start, end]) => ({
                 startOrdinal: start,
                 endOrdinal: end,

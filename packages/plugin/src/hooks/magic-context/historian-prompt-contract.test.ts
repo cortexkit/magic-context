@@ -27,7 +27,12 @@ const xml = renderHistorianSystemPrompt(source, "xml");
 const combined = renderHistorianSystemPrompt(source, "combined");
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 
-test("generated XML and combined artifacts are byte-identical across TypeScript and Rust", () => {
+const factAttribution =
+    "Prefix every <facts> bullet with the compartment it came from: `* [at_compartment=N] Fact text`.\n" +
+    "- N is the 1-based index of the compartment above that the fact came from (the same convention as events).\n" +
+    "- When you can't tell which compartment, write `* [at_compartment=unknown] Fact text`. Never guess.\n\n";
+
+test("XML and combined prompt artifacts match Rust outside the TypeScript fact-attribution instructions", () => {
     for (const [rendered, generated, artifact, enabled] of [
         [xml, COMPARTMENT_AGENT_SYSTEM_PROMPT, "historian-system-prompt.txt", false],
         [
@@ -38,11 +43,17 @@ test("generated XML and combined artifacts are byte-identical across TypeScript 
         ],
     ] as const) {
         expect(Buffer.from(generated)).toEqual(Buffer.from(rendered));
+        expect(generated.split(factAttribution)).toHaveLength(2);
+        const schemaBullet = "\n* [at_compartment=N] Fact text\n";
+        expect(generated.split(schemaBullet)).toHaveLength(6);
+        const shared = generated
+            .replace(factAttribution, "")
+            .replaceAll(schemaBullet, "\n* Fact text\n");
         expect(
             readFileSync(
                 new URL(`../../../../../crates/mc-module/testdata/${artifact}`, import.meta.url),
             ),
-        ).toEqual(Buffer.from(generated));
+        ).toEqual(Buffer.from(shared));
         expect(historianSystemPrompt(enabled)).toBe(enabled ? TWO_PASS_SYSTEM : generated);
     }
     expect(hash(COMPARTMENT_AGENT_SYSTEM_PROMPT)).not.toBe(
@@ -111,11 +122,11 @@ test("a proposed decay class stays a free string with no taxonomy", () => {
         ]);
 });
 
-test("dormant historian preserves the placed-window one-pass system bytes", () => {
-    // Pin the existing XML contract independently of the generator: enabling a new
-    // optional lane must not silently change the prompt of sessions that stay off.
+test("dormant historian's fact-attribution XML system bytes are pinned", () => {
+    // Pin the XML contract independently of the generator so it cannot drift
+    // when the optional two-pass prompt changes.
     expect(hash(historianSystemPrompt(false))).toBe(
-        "d213934f626467319c2ba0330edee491f2e86d11cfde4cf5d18e7f0739e3f11b",
+        "ce17011adfd826c7d89d19564caf15869921c99cbd33b2a636d616218550075b",
     );
     expect(hash(xml)).toBe(hash(historianSystemPrompt(false)));
 });

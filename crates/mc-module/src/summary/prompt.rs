@@ -906,6 +906,45 @@ mod tests {
 
     #[test]
     fn historian_prompt_golden_matches_typescript_reference() {
+        // The plugin annotates its examples, but the runner still serves the
+        // original bytes. Compare the complete corpus, not just the sampled
+        // examples in the shared user-prompt golden below.
+        let source = include_str!(
+            "../../../../packages/plugin/src/hooks/magic-context/reference-seeds.source.xml"
+        );
+        let marker = regex::Regex::new(r"(?m)^<!-- seed #[0-9]+ \|[^\n]*-->[ \t]*$").unwrap();
+        let anchor = regex::Regex::new(r"^\[at_compartment=[1-9][0-9]*\] ").unwrap();
+        let blocks: Vec<_> = marker.split(source).skip(1).map(str::trim).collect();
+        let corpus = reference_seeds();
+        assert_eq!(blocks.len(), corpus.len());
+        let mut removed = 0;
+        for (block, seed) in blocks.into_iter().zip(corpus) {
+            let mut in_facts = false;
+            let mut normalized = String::with_capacity(block.len());
+            for (line_number, line) in block.split('\n').enumerate() {
+                if line_number != 0 {
+                    normalized.push('\n');
+                }
+                match line {
+                    "<facts>" => in_facts = true,
+                    "</facts>" => in_facts = false,
+                    _ => {}
+                }
+                if let Some(bullet) = line.strip_prefix("* ").filter(|_| in_facts) {
+                    let prefix = anchor
+                        .find(bullet)
+                        .expect("plain historian seed fact anchor");
+                    normalized.push_str("* ");
+                    normalized.push_str(&bullet[prefix.end()..]);
+                    removed += 1;
+                } else {
+                    normalized.push_str(line);
+                }
+            }
+            assert_eq!(normalized, seed.block, "seed differs outside fact anchors");
+        }
+        assert_eq!(removed, 123, "TypeScript example fact anchors");
+
         let raw = include_str!("../../testdata/historian-prompt-golden.json");
         let golden: GoldenFile =
             serde_json::from_str(raw).expect("parse historian-prompt-golden.json");
