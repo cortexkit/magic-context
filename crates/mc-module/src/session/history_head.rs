@@ -153,6 +153,7 @@ impl Session {
             .head_classes
             .get_or_insert_with(|| crate::head_memories::classes_for(self.memory_context.as_ref()))
             .clone();
+        let categories = self.memory_categories();
         let model_key = format!(
             "{}/{}",
             self.conditions.model.provider, self.conditions.model.model
@@ -169,6 +170,7 @@ impl Session {
             docs: "",
             rows: &rows,
             classes: &classes,
+            categories: &categories,
             now_ms: now,
             gone: &[],
             history_budget_tokens,
@@ -506,6 +508,17 @@ impl Session {
         });
         for (row, (start, end)) in rows.iter_mut().zip(days) {
             (row.start_date, row.end_date) = (start, end);
+        }
+    }
+
+    /// The categories of the session's memory profile, which order the
+    /// head's memory groups: those its writes check against, or the bundled
+    /// coding profile's for a session without a memory context.
+    fn memory_categories(&self) -> crate::memory_categories::Categories {
+        match (&self.authority, &self.memory_context) {
+            (Some(authority), _) => authority.categories.clone(),
+            (None, Some(context)) => crate::memory_categories::Categories::of_context(context),
+            (None, None) => crate::memory_categories::Categories::bundled().clone(),
         }
     }
 

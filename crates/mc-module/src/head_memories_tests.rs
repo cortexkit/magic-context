@@ -54,7 +54,7 @@ fn a_fold_renders_each_level_in_its_own_block() {
         row(6, "project", "NAMING", "not shown"),
     ];
     let shown: HashSet<i64> = [1, 2, 3, 4, 5].into();
-    let blocks = render(&rows, &shown);
+    let blocks = render(&rows, &shown, Categories::bundled());
     // Profile lines in the order they were learned, not by id.
     assert_eq!(
         blocks.user_profile,
@@ -68,7 +68,7 @@ fn a_fold_renders_each_level_in_its_own_block() {
         blocks.project,
         "<project-memory>\n<PROJECT_RULES>\n#4: never push while CI is red\n</PROJECT_RULES>\n<NAMING>\n#3: snake case\n</NAMING>\n</project-memory>"
     );
-    let none = render(&rows, &HashSet::new());
+    let none = render(&rows, &HashSet::new(), Categories::bundled());
     assert!(none.user_profile.is_empty() && none.workspace.is_empty() && none.project.is_empty());
 }
 
@@ -222,6 +222,7 @@ fn head_inputs(rows: &[Row]) -> crate::summary::head::Inputs<'_> {
         docs: "",
         rows,
         classes: &NO_CLASSES,
+        categories: crate::memory_categories::Categories::bundled(),
         now_ms: 0,
         gone: &[],
         history_budget_tokens: 60_000,

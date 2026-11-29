@@ -238,6 +238,7 @@ fn inputs(memories: &[mc_module::head_memories::Row]) -> head::Inputs<'_> {
         docs: "",
         rows: memories,
         classes: &NO_CLASSES,
+        categories: mc_module::memory_categories::Categories::bundled(),
         now_ms: 0,
         gone: &[],
         history_budget_tokens: 100_000,

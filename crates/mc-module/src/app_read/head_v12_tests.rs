@@ -209,6 +209,7 @@ fn utf8_state() -> ReadState {
             docs: &docs.rendered_block,
             rows: &memories,
             classes: &std::collections::HashMap::new(),
+            categories: crate::memory_categories::Categories::bundled(),
             now_ms: 0,
             gone: &[],
             history_budget_tokens: 10000,

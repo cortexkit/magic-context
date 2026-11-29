@@ -661,6 +661,7 @@ impl Reader {
                     docs: "",
                     rows: &[],
                     classes: &HashMap::new(),
+                    categories: crate::memory_categories::Categories::bundled(),
                     now_ms: 0,
                     gone: &[],
                     history_budget_tokens: history_budget,

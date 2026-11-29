@@ -7,6 +7,7 @@
 //! the order of the groups in the prompt, the mural and a new memory's
 //! expiry. No category name belongs in the code that asks.
 
+use std::cmp::Ordering;
 use std::sync::LazyLock;
 
 use serde_json::Value;
@@ -177,6 +178,29 @@ impl Categories {
     /// for a tag the profile does not declare.
     pub fn position(&self, tag: &str) -> Option<usize> {
         self.list.iter().position(|category| category.tag == tag)
+    }
+
+    /// The order of two tags' groups where the prompt lists memories by
+    /// category. Only the profile's fact categories are ranked, in the
+    /// profile's order; every other tag comes after them, by name. Other tags
+    /// are those the profile files no facts under: an older name, another
+    /// profile's tag, and the profile's own categories about the user, which
+    /// a workspace memory may carry.
+    ///
+    /// The full list can't rank them all: a profile's categories about the
+    /// user come from the base profile, which numbers its order from 0 just
+    /// as the profile that extends it numbers its facts from 0, so the two
+    /// interleave. Putting the categories about the user after the facts by
+    /// name is where the head has always shown them, so a coding head keeps
+    /// its bytes. The summarizer's memory block ranks the same facts.
+    pub fn group_order(&self, left: &str, right: &str) -> Ordering {
+        let rank = |tag: &str| self.facts().position(|category| category.tag == tag);
+        match (rank(left), rank(right)) {
+            (Some(left_rank), Some(right_rank)) => left_rank.cmp(&right_rank),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => left.cmp(right),
+        }
     }
 }
 

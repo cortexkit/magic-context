@@ -45,6 +45,9 @@ pub struct Inputs<'a> {
     pub rows: &'a [Row],
     /// Each category id's decay class in the session's memory profile.
     pub classes: &'a std::collections::HashMap<String, String>,
+    /// The categories of the session's memory profile, which order the
+    /// groups of its memory blocks.
+    pub categories: &'a crate::memory_categories::Categories,
     /// When `m[0]` is rendered: drifting memories lose weight with the time
     /// since they were last met again.
     pub now_ms: i64,
@@ -506,7 +509,7 @@ pub(crate) fn fold_with_run(
 ) -> Baseline {
     let _timing = crate::notice_cost_timing::span("head.fold");
     let history = print::render_fold(inputs.summaries, inputs.counter, counts, run);
-    let blocks = head_memories::render(inputs.rows, shown);
+    let blocks = head_memories::render(inputs.rows, shown, inputs.categories);
     let mut sections = Vec::new();
     if !inputs.docs.is_empty() {
         sections.push(inputs.docs.to_owned());
@@ -1246,6 +1249,7 @@ mod tests {
             docs: "",
             rows,
             classes: &NO_CLASSES,
+            categories: crate::memory_categories::Categories::bundled(),
             now_ms: 0,
             gone: &[],
             history_budget_tokens: 60_000,

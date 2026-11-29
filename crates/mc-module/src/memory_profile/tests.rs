@@ -85,7 +85,13 @@ fn bundled_packages_load_and_base_cannot_be_an_agent() {
     facts.sort_by_key(|c| c["render_order"].as_i64().unwrap());
     assert_eq!(
         facts.iter().map(|c| text(c, "tag")).collect::<Vec<_>>(),
-        crate::memory::CATEGORY_ORDER
+        [
+            "PROJECT_RULES",
+            "ARCHITECTURE",
+            "CONSTRAINTS",
+            "CONFIG_VALUES",
+            "NAMING"
+        ]
     );
 }
 

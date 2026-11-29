@@ -52,10 +52,13 @@ fn normalize_categories(raw: Option<String>) -> Vec<String> {
     let Ok(mut categories) = serde_json::from_str::<Vec<String>>(&raw) else {
         return Vec::new();
     };
-    if categories
-        .iter()
-        .any(|category| !crate::memory::CATEGORY_ORDER.contains(&category.as_str()))
-    {
+    // The 0.49 dashboard shared only its five categories, the bundled coding
+    // profile's fact categories; a list naming any other tag shares nothing.
+    if categories.iter().any(|category| {
+        crate::memory_categories::Categories::bundled()
+            .fact(category)
+            .is_none()
+    }) {
         return Vec::new();
     }
     categories.sort();

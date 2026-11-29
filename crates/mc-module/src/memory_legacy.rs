@@ -17,22 +17,12 @@ fn escape_attr(text: &str) -> String {
 }
 
 fn render_order(left: &StoredMemory, right: &StoredMemory) -> Ordering {
-    let rank = |memory: &StoredMemory| {
-        crate::memory::CATEGORY_ORDER
-            .iter()
-            .position(|category| *category == memory.category)
-    };
-    match (rank(left), rank(right)) {
-        (Some(left_rank), Some(right_rank)) => {
-            left_rank.cmp(&right_rank).then(left.id.cmp(&right.id))
-        }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => left
-            .category
-            .cmp(&right.category)
-            .then(left.id.cmp(&right.id)),
-    }
+    // The 0.49 plugin ordered the five coding categories first and every
+    // other tag after them by name, which is the bundled coding profile's
+    // group order.
+    crate::memory_categories::Categories::bundled()
+        .group_order(&left.category, &right.category)
+        .then(left.id.cmp(&right.id))
 }
 
 /// Permanent memories first, then importance, then the latest time a memory
