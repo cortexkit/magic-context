@@ -8,8 +8,10 @@ use super::child::{Text, WriteOutcome};
 
 const FIRST_RETRY_MS: i64 = 5 * 60 * 1_000;
 const MAX_RETRY_MS: i64 = 6 * 60 * 60 * 1_000;
-/// A write that never reached a model (no account, no route, the runner
-/// refused it, an unconfirmed send) is not a failed attempt. Its retry waits
+/// A write that never reached a model for a passing reason (no account, no
+/// route, the runner refused it, an unconfirmed send) is not a failed
+/// attempt. A prompt over the window of every route is the exception: it is
+/// charged as a failed attempt. An uncharged write's retry waits
 /// this long at first and doubles while the writer keeps failing to deliver,
 /// up to [`MAX_UNDELIVERED_RETRY_MS`], so an outage does not cost a
 /// selection and a send every five minutes for hours.
