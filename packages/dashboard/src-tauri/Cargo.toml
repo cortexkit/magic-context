@@ -18,7 +18,7 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["macos-private-api", "tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 notify = { version = "6", features = ["macos_fsevent"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
