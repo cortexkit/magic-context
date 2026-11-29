@@ -54,6 +54,7 @@ type AsyncScenarioResult = {
     swallowedWrites: number;
     content: string;
     predecessor: string;
+    contentAfterFlush: string;
 };
 
 const loggerScenario = `
@@ -137,6 +138,15 @@ if (scenario.startsWith("async-")) {
         appends[1]?.land();
         appends[1]?.confirm();
         console.log(JSON.stringify({ submittedBeforeCompletion, submitted: appends.length }));
+    } else if (scenario === "async-explicit" || scenario === "async-explicit-pending-only") {
+        if (scenario === "async-explicit") logger.writeForwardedLogLine("second batch\\n");
+        queueMicrotask(() => queueMicrotask(() => {
+            appends[0].land();
+            appends[0].confirm();
+        }));
+        await logger.flushLogger();
+        const contentAfterFlush = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+        console.log(JSON.stringify({ contentAfterFlush }));
     } else if (scenario === "async-retry") {
         appends[0]?.fail();
         logger.writeForwardedLogLine("second batch\\n");
@@ -309,6 +319,8 @@ async function runLoggerScenario<T>(
         | "oversized"
         | "async-timed"
         | "async-ordering"
+        | "async-explicit"
+        | "async-explicit-pending-only"
         | "async-retry"
         | "async-exit-absent"
         | "async-exit-landed"
@@ -386,6 +398,17 @@ describe("logger", () => {
         expect(result.swallowedWrites).toBe(1);
         expect(result.submitted).toBe(2);
         expect(result.content).toBe("first batch\nsecond batch\n");
+    });
+
+    test("awaits the pending append and buffered lines before an explicit flush returns", async () => {
+        const result = await runLoggerScenario<AsyncScenarioResult>("async-explicit");
+        expect(result.contentAfterFlush).toBe("first batch\nsecond batch\n");
+        expect(result.content).toBe(result.contentAfterFlush);
+    });
+
+    test("awaits the pending append even when the buffer is empty", async () => {
+        const result = await runLoggerScenario<AsyncScenarioResult>("async-explicit-pending-only");
+        expect(result.contentAfterFlush).toBe("first batch\n");
     });
 
     test.each([
