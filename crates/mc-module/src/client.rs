@@ -9,6 +9,7 @@ use cortexkit_role_compaction::read::{ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest, RunStatus, RunStatusRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_llm_runner::tool_calls::{ToolCallsPage, ToolCallsRequest};
 
 /// A child session of ck-mc's own on a session's runner, where a summarizer
 /// run happens. The route to it is opened under ck-mc's child scope for the
@@ -234,6 +235,18 @@ pub trait RunnerClient: Send + Sync + 'static {
         child: &Child,
         request: RunResultRequest,
     ) -> impl Future<Output = Result<RunResult, ClientError>> + Send;
+    /// Whether the child's runner advertises per-run tool outcomes.
+    fn child_tool_calls_available(&self, _child: &Child) -> impl Future<Output = bool> + Send {
+        async { false }
+    }
+    /// `run.tool_calls` under the same child scope as `run.result`.
+    fn child_tool_calls(
+        &self,
+        _child: &Child,
+        _request: ToolCallsRequest,
+    ) -> impl Future<Output = Result<ToolCallsPage, ClientError>> + Send {
+        async { Err(ClientError::new("run.tool_calls unavailable")) }
+    }
     /// `run.status` on the child's route, to read an account pause's resume time.
     /// An older runner or an unavailable read leaves the run error's timing in use.
     fn child_status(

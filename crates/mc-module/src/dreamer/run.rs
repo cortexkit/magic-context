@@ -45,6 +45,8 @@ use crate::summary::run::{
     SummaryError, MAX_RETRIES,
 };
 
+mod tool_evidence;
+
 /// How long one task run may take, retries and fallbacks included.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 /// After the first model routing picks fails, this many others are tried.
@@ -126,6 +128,8 @@ pub struct TaskReply {
     /// The model steps the child's run took, when the runner reported them.
     /// A run that took more than one step made at least one tool call.
     pub steps: Option<u64>,
+    /// The runner confirmed a non-error tool result for this primer investigation.
+    pub has_tool_result: bool,
 }
 
 /// Why a run ended without a usable reply.
@@ -537,6 +541,7 @@ async fn run_inner<C: RunnerClient + Router>(
                         child: child_id,
                         usage: used,
                         steps: ended.reply.steps,
+                        has_tool_result: false,
                     });
                 }
                 Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)) => {
@@ -646,6 +651,7 @@ async fn run_inner<C: RunnerClient + Router>(
                         steps: capped_steps
                             .zip(last.steps)
                             .map(|(capped, last)| capped + last),
+                        has_tool_result: false,
                     };
                     return match usable {
                         Ok(()) => {
@@ -666,11 +672,11 @@ async fn run_inner<C: RunnerClient + Router>(
                 }
                 // Any other task takes a run stopped at its step limit as
                 // the failure it always was.
-                (Ok(ended), _) => ended.completed(),
+                (Ok(ended), _) => ended.completed_with_id(),
                 (Err(error), _) => Err(error),
             };
             match sent {
-                Ok(reply) if reply.length_capped => {
+                Ok((reply, _)) if reply.length_capped => {
                     unusable_reply = true;
                     break Err(AttemptError::Failed {
                         error: format!(
@@ -680,8 +686,11 @@ async fn run_inner<C: RunnerClient + Router>(
                         request_specific: false,
                     });
                 }
-                Ok(reply) => match task.accepts(&reply.text) {
+                Ok((reply, run_id)) => match task.accepts(&reply.text) {
                     Ok(()) => {
+                        let has_tool_result = job.demand.kind
+                            == super::tasks::refresh_primers::KIND
+                            && tool_evidence::confirmed(client, &child, &run_id, deadline).await;
                         break Ok(TaskReply {
                             text: reply.text,
                             model: model.clone(),
@@ -689,7 +698,8 @@ async fn run_inner<C: RunnerClient + Router>(
                             child: child.session.session,
                             usage,
                             steps: reply.steps,
-                        })
+                            has_tool_result,
+                        });
                     }
                     Err(problem) => {
                         unusable_reply = true;

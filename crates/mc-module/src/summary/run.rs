@@ -1206,6 +1206,8 @@ pub(crate) struct Reply {
 /// The run a send started, as it ended: completed with its reply, or
 /// stopped at its step limit.
 pub(crate) struct Ended {
+    /// The runner's id for the send, usable for another read on this child.
+    run_id: String,
     /// The completed run's reply. For a run stopped at its step limit, the
     /// final message it left, which answers nothing, and the steps it took.
     pub reply: Reply,
@@ -1222,8 +1224,13 @@ impl Ended {
     /// The reply of a run that completed. A run stopped at its step limit
     /// is the failure every caller saw before such runs were told apart.
     pub(crate) fn completed(self) -> Result<Reply, SummaryError> {
-        self.failure
-            .map_or(Ok(self.reply), |error| Err(SummaryError::RunFailed(error)))
+        self.completed_with_id().map(|(reply, _)| reply)
+    }
+
+    pub(crate) fn completed_with_id(self) -> Result<(Reply, String), SummaryError> {
+        self.failure.map_or(Ok((self.reply, self.run_id)), |error| {
+            Err(SummaryError::RunFailed(error))
+        })
     }
 }
 
@@ -1669,6 +1676,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
         }
         if result.state == states::MAX_STEPS {
             return Ok(Ended {
+                run_id,
                 reply: Reply {
                     length_capped: false,
                     steps: result.usage.as_ref().map(|usage| usage.steps),
@@ -1684,6 +1692,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
         return Err(SummaryError::RunFailed(failure).into());
     }
     Ok(Ended {
+        run_id,
         reply: Reply {
             length_capped: result.finish == Some(Finish::Length),
             steps: result.usage.as_ref().map(|usage| usage.steps),

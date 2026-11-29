@@ -12,8 +12,8 @@
 //! gives it ([`crate::dreamer::run`]), oriented by the summary of the work in
 //! which the question last came up, and answers `{"answer": "..."}`.
 //!
-//! The stored answer stays when the run made no tool call (an answer that
-//! read no code is a paraphrase of the orientation), when the answer is
+//! The stored answer stays when the runner reports no successful tool result
+//! (the answer has no new evidence beyond the orientation), when the answer is
 //! empty, or when it is longer than [`MAX_ANSWER`]. A written answer is
 //! guarded by the primer's state as the run read it, so a primer changed
 //! meanwhile is not overwritten.
@@ -391,16 +391,12 @@ impl RefreshBatch {
 
     /// Why the stored answer stays for `reply`'s `answer`, or `None` when
     /// the answer is written.
-    fn refusal(&self, answer: &str, steps: Option<u64>) -> Option<String> {
+    fn refusal(&self, answer: &str, has_tool_result: bool) -> Option<String> {
         if !self.allowed {
             return Some(format!("the task's declaration does not allow {ACTION}"));
         }
-        match steps {
-            None => {
-                return Some("the runner reported no step count, so no tool call is proven".into())
-            }
-            Some(steps) if steps <= 1 => return Some("the run made no tool call".into()),
-            Some(_) => {}
+        if !has_tool_result {
+            return Some("the run returned no confirmed successful tool result".into());
         }
         if answer.is_empty() {
             return Some("the answer is empty".into());
@@ -414,13 +410,12 @@ impl RefreshBatch {
         None
     }
 
-    /// Write `answer` from a run of `steps` model steps when it passes, as
-    /// of `now`, guarded by the primer's state as the run read it.
+    /// Write the grounded answer, guarded by the primer's state as the run read it.
     pub(crate) fn write(
         &self,
         tx: &Transaction<'_>,
         answer: &str,
-        steps: Option<u64>,
+        has_tool_result: bool,
         now: i64,
     ) -> rusqlite::Result<Applied> {
         let mut applied = Applied {
@@ -428,7 +423,7 @@ impl RefreshBatch {
             ..Applied::default()
         };
         let label = format!("primer {}", self.primer.id);
-        if let Some(reason) = self.refusal(answer, steps) {
+        if let Some(reason) = self.refusal(answer, has_tool_result) {
             applied
                 .dropped
                 .push(format!("{label}: {reason}; the stored answer stays"));
@@ -475,7 +470,7 @@ impl TaskInput for RefreshBatch {
 impl Batch for RefreshBatch {
     fn apply(&self, tx: &Transaction<'_>, reply: &TaskReply, _run: i64) -> Result<Applied, String> {
         let answer = parse_answer(&reply.text)?;
-        self.write(tx, &answer, reply.steps, now_ms())
+        self.write(tx, &answer, reply.has_tool_result, now_ms())
             .map_err(|error| format!("writing primer {}'s answer: {error}", self.primer.id))
     }
 }

@@ -96,10 +96,16 @@ impl Store {
         self.with_context(|context| RefreshPrimers.plan_batches(context).unwrap())
     }
 
-    fn write(&self, batch: &RefreshBatch, answer: &str, steps: Option<u64>, now: i64) -> Applied {
+    fn write(
+        &self,
+        batch: &RefreshBatch,
+        answer: &str,
+        has_tool_result: bool,
+        now: i64,
+    ) -> Applied {
         self.db.with_connection(|conn| {
             let tx = conn.transaction().unwrap();
-            let applied = batch.write(&tx, answer, steps, now).unwrap();
+            let applied = batch.write(&tx, answer, has_tool_result, now).unwrap();
             tx.commit().unwrap();
             applied
         })
@@ -294,7 +300,7 @@ fn the_answer_is_read_from_the_object_with_or_without_a_fence() {
 }
 
 #[test]
-fn the_stored_answer_stays_without_a_tool_call_or_an_answer_and_when_too_long() {
+fn the_stored_answer_stays_without_a_tool_result_or_an_answer_and_when_too_long() {
     let store = store();
     store
         .db
@@ -305,8 +311,8 @@ fn the_stored_answer_stays_without_a_tool_call_or_an_answer_and_when_too_long() 
         message: String::new(),
         allowed: true,
     };
-    let kept = |steps: Option<u64>, answer: &str, reason: &str| {
-        let applied = store.write(&batch, answer, steps, 900);
+    let kept = |has_tool_result: bool, answer: &str, reason: &str| {
+        let applied = store.write(&batch, answer, has_tool_result, 900);
         assert_eq!(
             (applied.proposed, applied.applied, applied.dropped.clone()),
             (
@@ -318,23 +324,18 @@ fn the_stored_answer_stays_without_a_tool_call_or_an_answer_and_when_too_long() 
         assert_eq!(store.stored(1), ("It works.".into(), Some(200), 200));
     };
     kept(
-        Some(1),
+        false,
         "It works differently now.",
-        "the run made no tool call",
+        "the run returned no confirmed successful tool result",
     );
-    kept(
-        None,
-        "It works differently now.",
-        "the runner reported no step count, so no tool call is proven",
-    );
-    kept(Some(4), "", "the answer is empty");
+    kept(true, "", "the answer is empty");
     let refused = RefreshBatch {
         allowed: false,
         primer: primer(1),
         system: String::new(),
         message: String::new(),
     };
-    let applied = store.write(&refused, "It works differently now.", Some(4), 900);
+    let applied = store.write(&refused, "It works differently now.", true, 900);
     assert_eq!(
         applied.dropped,
         vec![
@@ -343,11 +344,11 @@ fn the_stored_answer_stays_without_a_tool_call_or_an_answer_and_when_too_long() 
         ]
     );
     kept(
-        Some(4),
+        true,
         &"x".repeat(MAX_ANSWER + 1),
         "the answer is longer than 20000 characters (20001)",
     );
-    let applied = store.write(&batch, "It works differently now.", Some(4), 900);
+    let applied = store.write(&batch, "It works differently now.", true, 900);
     assert_eq!((applied.applied, applied.dropped.len()), (1, 0));
     assert_eq!(
         store.stored(1),
@@ -369,7 +370,7 @@ fn a_primer_changed_after_the_run_read_it_is_not_overwritten() {
         message: String::new(),
         allowed: true,
     };
-    let applied = store.write(&batch, "A new answer.", Some(3), 900);
+    let applied = store.write(&batch, "A new answer.", true, 900);
     assert_eq!(
         applied.dropped,
         vec!["primer 1: it changed after the run read it".to_owned()]
@@ -378,7 +379,7 @@ fn a_primer_changed_after_the_run_read_it_is_not_overwritten() {
 }
 
 #[test]
-fn an_accepted_reply_holds_a_json_object_and_apply_uses_the_runs_steps() {
+fn an_accepted_reply_holds_a_json_object_and_apply_uses_the_runs_tool_evidence() {
     let store = store();
     store
         .db
@@ -391,24 +392,25 @@ fn an_accepted_reply_holds_a_json_object_and_apply_uses_the_runs_steps() {
     };
     assert!(batch.accepts("I could not read the code.").is_err());
     assert!(batch.accepts("{\"answer\": \"\"}").is_ok());
-    let reply = |steps: Option<u64>| TaskReply {
+    let reply = |has_tool_result: bool| TaskReply {
         text: "{\"answer\": \"Read from the code.\"}".into(),
         model: ModelRef::new("p", "m"),
         runner: "r".into(),
         child: "mc-dream:3.0:0.0".into(),
         usage: None,
-        steps,
+        steps: None,
+        has_tool_result,
     };
     let applied = store.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
-        let applied = batch.apply(&tx, &reply(Some(1)), 3).unwrap();
+        let applied = batch.apply(&tx, &reply(false), 3).unwrap();
         tx.commit().unwrap();
         applied
     });
     assert_eq!(applied.applied, 0);
     let applied = store.db.with_connection(|conn| {
         let tx = conn.transaction().unwrap();
-        let applied = batch.apply(&tx, &reply(Some(5)), 3).unwrap();
+        let applied = batch.apply(&tx, &reply(true), 3).unwrap();
         tx.commit().unwrap();
         applied
     });
@@ -417,6 +419,9 @@ fn an_accepted_reply_holds_a_json_object_and_apply_uses_the_runs_steps() {
 }
 
 // --- A whole run ---
+
+#[path = "refresh_evidence_tests.rs"]
+mod evidence;
 
 #[test]
 fn a_run_promotes_first_then_refreshes_what_it_promoted() {
@@ -510,7 +515,7 @@ fn a_refreshed_answer_queues_one_outbox_row_for_the_primer() {
         mark_sent(conn);
         state(conn)
     });
-    let applied = store.write(&batch, "It works differently now.", Some(4), 900);
+    let applied = store.write(&batch, "It works differently now.", true, 900);
     assert_eq!(applied.applied, 1);
     let changed = store
         .db

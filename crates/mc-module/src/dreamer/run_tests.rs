@@ -18,6 +18,7 @@ use crate::client::ClientError;
 use crate::routing::DREAM_DEMANDS;
 use crate::runner_capabilities::SessionRetention;
 use crate::summary::run::send_and_wait;
+use cortexkit_role_llm_runner::tool_calls::{ToolCallsPage, ToolCallsRequest};
 
 /// How the runner ends one run.
 #[derive(Clone)]
@@ -87,6 +88,10 @@ pub(crate) struct Client {
     pub(crate) send_replies: Mutex<VecDeque<SendReply>>,
     pub(crate) send_errors: Mutex<VecDeque<ClientError>>,
     run_reads: Mutex<Vec<String>>,
+    pub(crate) tool_calls_available: bool,
+    pub(crate) tool_calls_pending: bool,
+    pub(crate) tool_calls_requests: Mutex<Vec<(Child, ToolCallsRequest)>>,
+    pub(crate) tool_calls_pages: Mutex<VecDeque<Result<ToolCallsPage, ClientError>>>,
     pub(crate) status: Option<RunStatus>,
     pub(crate) cancels: Mutex<Vec<(String, String, tokio::time::Instant)>>,
     pub(crate) route_script: Mutex<VecDeque<Result<&'static str, routing::RouteError>>>,
@@ -144,6 +149,10 @@ impl Client {
             send_replies: Mutex::default(),
             send_errors: Mutex::default(),
             run_reads: Mutex::default(),
+            tool_calls_available: false,
+            tool_calls_pending: false,
+            tool_calls_requests: Mutex::default(),
+            tool_calls_pages: Mutex::default(),
             status: None,
             cancels: Mutex::default(),
             route_script: Mutex::default(),
@@ -182,6 +191,28 @@ impl Client {
 }
 
 impl RunnerClient for Client {
+    async fn child_tool_calls_available(&self, _: &Child) -> bool {
+        self.tool_calls_available
+    }
+
+    async fn child_tool_calls(
+        &self,
+        child: &Child,
+        request: ToolCallsRequest,
+    ) -> Result<ToolCallsPage, ClientError> {
+        self.tool_calls_requests
+            .lock()
+            .unwrap()
+            .push((child.clone(), request));
+        if self.tool_calls_pending {
+            std::future::pending::<()>().await;
+        }
+        self.tool_calls_pages
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("a scripted page")
+    }
     async fn entorhinal_call(
         &self,
         _: &SessionRef,
@@ -494,7 +525,7 @@ impl RunnerClient for Client {
     }
 }
 
-fn completed(text: &str, finish: Option<Finish>) -> RunResult {
+pub(crate) fn completed(text: &str, finish: Option<Finish>) -> RunResult {
     let mut result = RunResult::new("run", states::COMPLETED);
     result.finish = finish;
     result.final_message = Some(FinalMessage {
@@ -1151,7 +1182,7 @@ impl TaskInput for CappedTask {
 }
 
 /// A client whose runners all take plans, with AFT's reader tools.
-fn reading_client(routes: &[&'static str], ends: &[Ends]) -> Client {
+pub(crate) fn reading_client(routes: &[&'static str], ends: &[Ends]) -> Client {
     let mut client = Client::new(routes, ends);
     client.plans = vec!["ra", "rb", "rc"];
     client.catalog = Ok(vec![("read", &["code.read/v1"])]);

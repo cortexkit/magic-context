@@ -177,6 +177,7 @@ fn reply(text: &str) -> TaskReply {
         child: "mc-dream:7:0.0".into(),
         usage: None,
         steps: None,
+        has_tool_result: false,
     }
 }
 

@@ -938,6 +938,7 @@ fn a_reply_is_not_applied_once_the_lock_passed_to_another_writer() {
         child: "c".into(),
         usage: None,
         steps: None,
+        has_tool_result: false,
     };
     assert_eq!(
         apply(
@@ -1294,6 +1295,7 @@ fn a_batch_the_dreamer_applies_names_its_run_in_the_outbox() {
         child: "c".into(),
         usage: None,
         steps: None,
+        has_tool_result: false,
     };
     let applied = super::apply(
         &db,

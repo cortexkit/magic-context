@@ -162,6 +162,18 @@ impl RunnerCapabilities {
             .contains(cortexkit_role_llm_runner::capabilities::RUN_CANCEL)
     }
 
+    pub async fn run_tool_calls(
+        &self,
+        runner: &str,
+        connection_epoch: u64,
+        describe: impl Future<Output = Result<Value, ClientError>>,
+    ) -> bool {
+        self.declared(runner, connection_epoch, describe)
+            .await
+            .capabilities
+            .contains(cortexkit_role_llm_runner::capabilities::RUN_TOOL_CALLS)
+    }
+
     pub async fn retract(
         &self,
         runner: &str,

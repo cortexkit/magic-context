@@ -1018,6 +1018,33 @@ impl RunnerClient for SubcRunnerClient {
         self.child_call(child, ops::RUN_RESULT, &request).await
     }
 
+    async fn child_tool_calls_available(&self, child: &Child) -> bool {
+        let epoch = match self.consumer().await {
+            Ok(consumer) => consumer.current_epoch(),
+            Err(_) => 0,
+        };
+        self.child_capabilities()
+            .run_tool_calls(
+                &child.session.runner,
+                epoch,
+                self.child_call(child, "role.describe", &json!({})),
+            )
+            .await
+    }
+
+    async fn child_tool_calls(
+        &self,
+        child: &Child,
+        request: cortexkit_role_llm_runner::tool_calls::ToolCallsRequest,
+    ) -> Result<cortexkit_role_llm_runner::tool_calls::ToolCallsPage, ClientError> {
+        self.child_call(
+            child,
+            cortexkit_role_llm_runner::ops::RUN_TOOL_CALLS,
+            &request,
+        )
+        .await
+    }
+
     async fn child_status(
         &self,
         child: &Child,

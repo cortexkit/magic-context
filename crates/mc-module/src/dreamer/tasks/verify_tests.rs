@@ -228,6 +228,7 @@ impl Fixture {
             child: "child".into(),
             usage: None,
             steps: None,
+            has_tool_result: false,
         };
         self.db.with_connection(|conn| {
             let tx = conn.transaction().unwrap();
