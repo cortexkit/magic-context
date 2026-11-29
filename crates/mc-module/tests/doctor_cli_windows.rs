@@ -110,6 +110,22 @@ fn windows_doctor_reads_the_context_ledger_without_offering_or_applying_a_fix() 
     let refusal = decode_document(&args, &output, FixOutput::decode);
     assert_eq!(refusal.result(), FixResult::Refused);
     assert_eq!(refusal.code(), Some("unknown_finding"));
+    assert_eq!(fs::read(&path).unwrap(), before, "doctor changed the store");
+    assert_eq!(
+        fs::read_dir(&data).unwrap().count(),
+        1,
+        "doctor created a database sidecar or another file"
+    );
+}
+
+#[test]
+fn windows_doctor_reports_no_findings_and_creates_no_files_in_an_empty_data_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("data % # 雪");
+    let data = home.join("cortexkit").join("magic-context");
+    fs::create_dir_all(&data).unwrap();
+
+    // Manifest dispatch exercises startup without reading the data folder.
     let args = ["manifest"];
     let output = doctor_output(&home, temp.path(), &args);
     if !output.status.success() || output.stdout != mc_module::doctor::MANIFEST.as_bytes() {
@@ -119,10 +135,16 @@ fn windows_doctor_reads_the_context_ledger_without_offering_or_applying_a_fix() 
             "manifest bytes differ or the process failed",
         );
     }
-    assert_eq!(fs::read(&path).unwrap(), before, "doctor changed the store");
+    for mode in [Mode::Quick, Mode::Full] {
+        let report = check(&home, temp.path(), mode);
+        assert!(
+            report.findings().is_empty(),
+            "{mode:?} doctor must not report findings for an empty data folder: {report:?}"
+        );
+    }
     assert_eq!(
         fs::read_dir(&data).unwrap().count(),
-        1,
-        "doctor created a database sidecar or another file"
+        0,
+        "doctor must not initialize a store or create other files"
     );
 }
