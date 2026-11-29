@@ -180,7 +180,9 @@ fn undated_writer_selects_the_stretch_that_a_dated_fold_waits_to_print() {
     session.db = Some(db.clone());
     let body = "Detailed records of changes and reviews. ".repeat(8_000);
     let seeds = [
-        (1, "The first set of changes ".repeat(35), body),
+        // A title longer than the history budget: the history shows no part
+        // of this summary, dated or not, so its stretch is due.
+        (1, "The first set of changes ".repeat(1_000), body),
         (2, "Recent summary".into(), "Recent assignment.".into()),
     ]
     .map(|(sequence, title, text)| ValidatedCompartment {
@@ -204,7 +206,9 @@ fn undated_writer_selects_the_stretch_that_a_dated_fold_waits_to_print() {
     crate::summary::stretch::cut_history_stretches(&db, &owner.harness, &owner.session, 1).unwrap();
     session.load_summaries();
     let settings = Settings {
-        history_budget_percentage: 0.0005,
+        // About 3,250 tokens of history: a tenth of it is well over twice
+        // what one unwritten stretch is priced at.
+        history_budget_percentage: 0.05,
         memory_enabled: false,
         ..Settings::default()
     };

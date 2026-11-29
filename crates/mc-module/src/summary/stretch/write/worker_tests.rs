@@ -336,6 +336,22 @@ fn set_entries(runner: &MockRunner, count: u64, repetitions: usize) {
         .collect();
 }
 
+/// The history's share of the window at the execute threshold in these
+/// fixtures: about 8,100 tokens of history. A tenth of that is what the
+/// printed stretch texts may use, well over twice what the three unwritten
+/// stretches a fixture holds at most are priced at (a heading, its days and
+/// a one-line text each).
+const HISTORY_SHARE: f64 = 0.125;
+
+/// A title longer than the whole history budget, so the history shows none
+/// of the seeded summaries, not even as a title, and every closed stretch
+/// over them is due for a text.
+fn long_title() -> String {
+    let title = "Earlier changes ".repeat(8_000);
+    assert!(mc_tokenizer::estimate_tokens(&title) > 10_000);
+    title
+}
+
 fn seed_history(db: &ContextDb, session: &SessionRef, closed: usize) {
     let big = "original background and follow-up notes ".repeat(8_000);
     assert!(mc_tokenizer::estimate_tokens(&big) > 35_000);
@@ -356,7 +372,7 @@ fn summary(sequence: u64, text: &str) -> ValidatedCompartment {
         end_message,
         start_message_id: format!("m{start_message}"),
         end_message_id: format!("m{end_message}"),
-        title: "Earlier changes".into(),
+        title: long_title(),
         content: text.into(),
         importance: Some(10),
         p1: Some(text.into()),
@@ -442,7 +458,7 @@ impl Fixture {
         Module::with_journal(
             self.runner.clone(),
             Settings {
-                history_budget_percentage: 0.00002,
+                history_budget_percentage: HISTORY_SHARE,
                 memory_enabled: false,
                 ..Settings::default()
             },
@@ -1068,7 +1084,7 @@ fn ready<T, W>(admission: queue::Admission<T, W>) -> T {
 
 fn direct_settings() -> Settings {
     Settings {
-        history_budget_percentage: 0.00002,
+        history_budget_percentage: HISTORY_SHARE,
         memory_enabled: false,
         ..Settings::default()
     }
