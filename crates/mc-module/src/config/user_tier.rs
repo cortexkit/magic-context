@@ -45,6 +45,11 @@ impl UserTier {
         self.0
     }
 
+    #[cfg(feature = "managed-settings")]
+    pub(super) fn remove_unknown_nightly_tasks(&mut self, ignored: impl FnMut(&str)) {
+        super::nightly_tasks::remove_unknown(&mut self.0, ignored);
+    }
+
     /// Settings in the managed shape, translated member by member. A value
     /// that is not in the managed shape passes through as it is, so a file
     /// still in the 0.49 shape reads as before.

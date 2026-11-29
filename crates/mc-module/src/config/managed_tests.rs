@@ -72,6 +72,31 @@ fn refusal(view: ConfigAvailability) -> ConfigState {
 }
 
 #[test]
+fn unknown_nightly_task_names_are_logged_once_for_a_delivered_view() {
+    let home = home(&file_at_80());
+    let loader = Loader::with_user_path(home.user.clone()).managed(&home.data);
+    let logs = crate::test_log::capture();
+    for generation in [1, 2] {
+        // Review rejects unknown names in a proposal. Exercise the module's
+        // load path when a view containing one is delivered anyway.
+        let mut delivered = view(json!({}), generation);
+        delivered.effective["dreamer"]["tasks"]["Refresh-Primers"] = json!({
+            "schedule": "{env:MC_TEST_SECRET} {file:private.txt} {vault:private-key}"
+        });
+        loader.config_apply(&delivered).unwrap();
+    }
+    let text = logs.text();
+    assert_eq!(
+        logs.count("unknown nightly task setting dreamer.tasks.Refresh-Primers; ignored"),
+        1,
+        "{text}"
+    );
+    for token in ["MC_TEST_SECRET", "private.txt", "private-key"] {
+        assert!(!text.contains(token), "{text}");
+    }
+}
+
+#[test]
 fn a_saved_view_is_served_at_once_until_this_runs_view_arrives() {
     let home = home(&file_at_80());
     let first = Loader::with_user_path(home.user.clone()).managed(&home.data);

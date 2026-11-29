@@ -49,6 +49,7 @@ pub mod edit;
 mod jsonc;
 #[cfg(feature = "managed-settings")]
 pub mod managed;
+mod nightly_tasks;
 #[cfg(any(test, feature = "managed-settings"))]
 pub(crate) mod review;
 mod user_tier;
@@ -619,6 +620,7 @@ fn setting_notes(value: &Value, user: bool) -> Vec<String> {
     if user {
         notes.extend(crate::search::rerank::module_note(value, "rerank"));
         notes.extend(crate::search::rerank::module_note(value, "embedding"));
+        notes.extend(nightly_tasks::notes(value));
     }
     notes
 }
@@ -1362,6 +1364,18 @@ fn expand_user_with(
     home: Option<&Path>,
     env_value: &dyn Fn(&str) -> Option<String>,
 ) -> Value {
+    // The file reader already reports unknown task names. Drop the values
+    // before interpolation so an ignored setting never reads a secret.
+    nightly_tasks::remove_unknown(&mut value, |_| {});
+    expand_user_value(value, user_path, home, env_value)
+}
+
+fn expand_user_value(
+    mut value: Value,
+    user_path: &Path,
+    home: Option<&Path>,
+    env_value: &dyn Fn(&str) -> Option<String>,
+) -> Value {
     match &mut value {
         Value::String(text) if text.contains('{') => {
             let env = regex::Regex::new(r"\{env:([^}]*)\}").expect("env pattern");
@@ -1383,12 +1397,12 @@ fn expand_user_with(
         }
         Value::Object(map) => {
             for entry in map.values_mut() {
-                *entry = expand_user_with(entry.take(), user_path, home, env_value);
+                *entry = expand_user_value(entry.take(), user_path, home, env_value);
             }
         }
         Value::Array(list) => {
             for entry in list {
-                *entry = expand_user_with(entry.take(), user_path, home, env_value);
+                *entry = expand_user_value(entry.take(), user_path, home, env_value);
             }
         }
         _ => {}

@@ -139,7 +139,7 @@ fn equivalent_files_resolve_to_the_same_settings_in_both_builds() {
 fn dreamer(user: &Value) -> Option<(u64, Option<std::collections::BTreeSet<String>>, Vec<String>)> {
     super::dreamer_settings(Some(user)).map(|settings| {
         let schedules =
-            super::convert::TASK_KINDS
+            super::nightly_tasks::TASK_KINDS
                 .iter()
                 .map(|kind| {
                     settings.schedules.get(*kind).cloned().unwrap_or_else(|| {

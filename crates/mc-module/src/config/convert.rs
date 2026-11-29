@@ -21,27 +21,12 @@
 use serde_json::{json, Map, Value};
 
 use super::edit::{child, Edit};
+use super::nightly_tasks::TASK_KINDS;
 
 /// The pattern a per-model key matches: `default`, a model name, or
 /// `provider/model`, where the model part may hold further slashes, `@` and
 /// `:` (OpenRouter, Vertex and local model names do).
 pub(crate) const MODEL_KEY_PATTERN: &str = r"^(default|[^\s/]+(/\S+)?)$";
-
-/// The dreamer tasks ck-mc runs, the keys `dreamer.tasks` holds.
-pub(crate) const TASK_KINDS: [&str; 12] = [
-    "classify-memories",
-    "compress-cues",
-    "curate",
-    "curate-workspace",
-    "lift-workspace",
-    "maintain-docs",
-    "map-memories",
-    "reflect-events",
-    "refresh-primers",
-    "review-user-memories",
-    "verify",
-    "verify-broad",
-];
 
 /// Keys the 0.49 plugin read from the same file, by pointer, that ck-mc has
 /// no use for. The list only shapes the note; every key outside the schema is

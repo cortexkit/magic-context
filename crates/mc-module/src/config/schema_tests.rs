@@ -395,7 +395,7 @@ fn the_dreamer_tasks_are_the_tasks_ck_mc_runs_with_their_default_schedules() {
         .iter()
         .map(|task| task.kind())
         .collect();
-    let listed: BTreeSet<&str> = super::convert::TASK_KINDS.into_iter().collect();
+    let listed: BTreeSet<&str> = super::nightly_tasks::TASK_KINDS.into_iter().collect();
     assert_eq!(registered, listed);
     let tasks = schema_value()
         .pointer("/properties/dreamer/properties/tasks/properties")
@@ -510,7 +510,7 @@ fn the_schema_defaults_are_the_readers_defaults() {
     let default = crate::dreamer::engine::Settings::default();
     assert_eq!(dreamer.budget_tokens, default.budget_tokens);
     assert_eq!(dreamer.projects, default.projects);
-    for kind in super::convert::TASK_KINDS {
+    for kind in super::nightly_tasks::TASK_KINDS {
         assert_eq!(
             dreamer.schedules.get(kind).map(String::as_str),
             Some(crate::dreamer::engine::default_schedule(kind)),

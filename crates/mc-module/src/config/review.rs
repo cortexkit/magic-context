@@ -238,7 +238,7 @@ pub(crate) fn checks(effective: &Value, user_path: &Path) -> Vec<(String, String
             problems.push(("/clock_note".to_owned(), why));
         }
     }
-    for kind in super::convert::TASK_KINDS {
+    for kind in super::nightly_tasks::TASK_KINDS {
         let pointer = format!("/dreamer/tasks/{kind}/schedule");
         if let Some(schedule) = text(&pointer) {
             let schedule = schedule.trim();

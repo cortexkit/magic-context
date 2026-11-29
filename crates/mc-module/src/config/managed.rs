@@ -25,7 +25,7 @@
 //! once ([`super::convert::convert_0_49`]), keeping its comments and saving
 //! the old bytes in the data folder.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -119,16 +119,21 @@ pub struct Managed {
     /// that runs without one.
     wait: bool,
     logged: AtomicBool,
+    warned_nightly_tasks: Mutex<HashSet<String>>,
 }
 
 impl Managed {
     fn new(view_path: PathBuf, wait: bool) -> Self {
+        let mut warned_nightly_tasks = HashSet::new();
         let state = match load_view(&view_path) {
-            Ok(Some((tier, generation))) => State::View {
-                tier,
-                generation,
-                delivered: false,
-            },
+            Ok(Some((mut tier, generation))) => {
+                Self::ignore_unknown_nightly_tasks(&mut tier, &mut warned_nightly_tasks);
+                State::View {
+                    tier,
+                    generation,
+                    delivered: false,
+                }
+            }
             Ok(None) => State::Waiting { since: None },
             Err(why) => {
                 tracing::warn!(
@@ -150,7 +155,17 @@ impl Managed {
             view_path,
             wait,
             logged: AtomicBool::new(false),
+            warned_nightly_tasks: Mutex::new(warned_nightly_tasks),
         }
+    }
+
+    fn ignore_unknown_nightly_tasks(tier: &mut UserTier, warned: &mut HashSet<String>) {
+        tier.remove_unknown_nightly_tasks(|kind| {
+            if warned.insert(kind.to_owned()) {
+                let warning = super::nightly_tasks::note(kind);
+                tracing::info!(%warning, "ck-mc: configuration warning");
+            }
+        });
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -267,7 +282,7 @@ impl Managed {
     /// from it. When it can't be saved, nothing changes and the reason is
     /// the daemon's to hear.
     fn apply(&self, view: &ConfigView) -> Result<UserTier, Vec<String>> {
-        let tier = UserTier::from_view(&view.effective, &view.sources);
+        let mut tier = UserTier::from_view(&view.effective, &view.sources);
         let record = json!({
             "format": 1,
             "generation": view.generation,
@@ -281,6 +296,13 @@ impl Managed {
                 self.view_path.display()
             )]
         })?;
+        Self::ignore_unknown_nightly_tasks(
+            &mut tier,
+            &mut self
+                .warned_nightly_tasks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         self.set_state(
             &mut self.lock(),
             State::View {

@@ -1052,6 +1052,54 @@ fn an_unusable_clock_note_is_named_in_the_log_once_per_value() {
 }
 
 #[test]
+fn unknown_nightly_task_names_are_logged_once_at_user_file_load() {
+    let root = tempfile::tempdir().unwrap();
+    let user = root.path().join("user.jsonc");
+    let loader = Loader::with_user_path(user.clone());
+    let mut warnings = Vec::new();
+    for tick in [1, 2] {
+        rewrite_config(
+            &user,
+            r#"{"dreamer":{"disable":true,"tasks":{
+                "Refresh-Primers":{"schedule":"{env:MC_TEST_SECRET}"},
+                "typo.{vault:leave-key-as-written}":{"schedule":"{file:private.txt}"},
+                "refresh-primers":{"schedule":""}
+            }}}"#,
+            tick,
+        );
+        loader.read_with_warning(&user, &mut |warning| warnings.push(warning));
+    }
+    assert_eq!(
+        warnings,
+        ["Refresh-Primers", "typo.{vault:leave-key-as-written}"].map(|key| format!(
+            "{}: unknown nightly task setting dreamer.tasks.{key}; ignored",
+            user.display()
+        ))
+    );
+}
+
+#[test]
+fn unknown_nightly_task_values_do_not_resolve_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    let user = root.path().join("user.jsonc");
+    fs::write(root.path().join("private.txt"), "file-canary").unwrap();
+    let raw = json!({"dreamer": {"tasks": {
+        "typo": {"schedule": "{env:UNKNOWN_SCHEDULE} {file:private.txt} {vault:unknown}"},
+        "refresh-primers": {"schedule": "{env:KNOWN_SCHEDULE}"}
+    }}});
+    let tier = expand_user_with(raw, &user, None, &|name| {
+        assert_eq!(name, "KNOWN_SCHEDULE", "expanded an ignored task's value");
+        Some("0 1 * * *".to_owned())
+    });
+
+    assert!(tier.pointer("/dreamer/tasks/typo").is_none());
+    assert_eq!(
+        tier["dreamer"]["tasks"]["refresh-primers"]["schedule"],
+        "0 1 * * *"
+    );
+}
+
+#[test]
 fn a_malformed_rerank_module_is_named_in_the_log_once_and_the_default_applies() {
     use crate::search::rerank::Reranker;
     let root = temp_config("rerank-module-log");
