@@ -1374,21 +1374,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             .store
                             .as_ref()
                             .and_then(|store| store.memory_context(&session));
-                        match crate::memory_profile::prompt_profile(context.as_ref()) {
-                            Ok(profile) => engine.see_project(
-                                &db,
-                                &project,
-                                &root,
-                                Arc::new(profile),
-                                &settings,
-                                now,
-                            ),
-                            Err(refusal) => tracing::warn!(
-                                %project,
-                                ?refusal,
-                                "ck-mc: dreamer: the project's memory profile could not load"
-                            ),
-                        }
+                        engine.see_project_context(
+                            &db,
+                            &project,
+                            &root,
+                            context.as_ref(),
+                            &settings,
+                            now,
+                        );
                         engine.see_workspace(
                             &project,
                             context

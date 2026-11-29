@@ -884,6 +884,13 @@ async fn summarize_on<C: RunnerClient>(
             Failure::Failed(format!("invalid turn-one reply: {error}"))
         })?;
     super::hashes::sanitize(&mut validated.compartments, &hashes);
+    if !job.memory_enabled {
+        // The request asked for no observations, but a reply can carry them
+        // anyway. With memory admissions off (memory switched off, or the
+        // session's memory pack refused) the session stores nothing about
+        // the person either, so they go before anything is published.
+        validated.user_observations.clear();
+    }
     let publication = send
         .clone()
         .zip(records)

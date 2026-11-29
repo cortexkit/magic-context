@@ -71,9 +71,89 @@ impl RunnerClient for Desk {
         body: Vec<u8>,
     ) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
         let request: Value = serde_json::from_slice(&body).unwrap();
+        if request["method"] == "context.session" {
+            return session_reply(self.domain).map(|reply| Ok(serde_json::to_vec(&reply).unwrap()));
+        }
         (request["method"] == "context.project")
             .then(|| Ok(serde_json::to_vec(&desk_tests::project_reply(self.domain)).unwrap()))
     }
+}
+
+/// The four ways a session's memory pack can be refused: the state, a domain
+/// no profile serves whose agent's pins give that state, and the sentence a
+/// refused write starts with.
+pub(crate) const REFUSED: [(&str, &str, &str); 4] = [
+    (
+        "unresolved",
+        "@test/domain-refused-unresolved",
+        "This project's category has no memory pack on this computer",
+    ),
+    (
+        "conflict",
+        "@test/domain-refused-conflict",
+        "More than one memory pack claims this session",
+    ),
+    (
+        "blocked",
+        "@test/domain-refused-blocked",
+        "This session's memory pack is blocked",
+    ),
+    (
+        "unavailable",
+        "@test/domain-refused-unavailable",
+        "This session's memory pack is not on this computer",
+    ),
+];
+
+/// The agent a refused session works for: its pins are what Entorhinal's
+/// `context.session` answers.
+const AGENT: &str = "agent_0000000000000002";
+
+/// Entorhinal's recorded `context.session` reply for an agent pinned to a
+/// pack, changed so that a project of one of the [`REFUSED`] domains gets
+/// that refusal: no pin, two pins naming different packs, a revoked pin,
+/// or a pin to a pack this computer doesn't have. `None` for any other
+/// domain, as if the agent had no session context.
+fn session_reply(domain: &str) -> Option<Value> {
+    let state = REFUSED.iter().find(|(_, refused, _)| *refused == domain)?.0;
+    let records: Vec<Value> = serde_json::from_str(include_str!(
+        "../testdata/entorhinal-memory-context-v1/context-session.json"
+    ))
+    .unwrap();
+    let mut reply = records
+        .into_iter()
+        .map(|record| record["reply"].clone())
+        .find(|reply| {
+            reply["result"]["pins"]
+                .as_array()
+                .is_some_and(|pins| !pins.is_empty())
+                && reply["result"]["pins"][0]["status"].is_null()
+        })
+        .unwrap();
+    let mut other = reply["result"]["pins"][0].clone();
+    other["name"] = json!("@example/memory-other");
+    match state {
+        "unresolved" => reply["result"]["pins"] = json!([]),
+        "conflict" => reply["result"]["pins"].as_array_mut().unwrap().push(other),
+        "blocked" => {
+            reply["result"]["pins"][0]["status"] = json!({"blocked": true, "state": "revoked"})
+        }
+        _ => {}
+    }
+    Some(reply)
+}
+
+/// The memory context Setup reads from Entorhinal for a session of `domain`
+/// that works for [`AGENT`], as the module reads it.
+pub(crate) async fn context_read_for(domain: &'static str) -> crate::memory_profile::MemoryContext {
+    desk_tests::desk();
+    crate::memory_context::read(
+        &Desk { domain },
+        &SessionRef::new("runner", "mock", "refused"),
+        "/refused",
+        Some(AGENT),
+    )
+    .await
 }
 
 impl Router for Desk {
@@ -214,6 +294,86 @@ async fn ctx_memory_in_a_domain_no_profile_serves_saves_nothing_and_says_why() {
         "Error: This project's category has no memory pack on this computer; memory was not saved."
     );
     assert!(filed(&dir).is_empty());
+}
+
+/// Every refused pack choice read through Entorhinal refuses a write with its
+/// own sentence, even under a coding category the bundled fallback has.
+#[tokio::test]
+async fn ctx_memory_in_each_refused_state_saves_nothing_and_says_why() {
+    for (state, domain, reason) in REFUSED {
+        let (dir, module, mut route) = module(domain);
+        route.agent_id = Some(AGENT.into());
+        let refused = ctx_memory(
+            &module,
+            &route,
+            json!({"action": "write", "category": "ARCHITECTURE", "content": "The desk has two drawers."}),
+        )
+        .await;
+        assert_eq!(
+            refused,
+            format!("Error: {reason}; memory was not saved."),
+            "{state}"
+        );
+        assert!(filed(&dir).is_empty(), "{state}");
+    }
+}
+
+/// A stored memory context from before the frozen tag-to-id lookup was
+/// kept has no `category_ids`. When its pack choice was refused, a write
+/// is still refused: it never falls back to the bundled coding categories.
+#[tokio::test]
+async fn a_stored_refused_context_without_its_id_lookup_still_saves_nothing() {
+    for (state, domain, reason) in REFUSED {
+        let mut context = context_read_for(domain).await;
+        assert_eq!(context.profile.state, state);
+        context.category_ids = None;
+        let (dir, _, route) = module(domain);
+        let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+        store.keep_memory_context(&route.session, context);
+        assert_eq!(
+            store
+                .memory_context(&route.session)
+                .map(|stored| stored.category_ids),
+            Some(None),
+            "{state}"
+        );
+        let module = Module::new(
+            Desk { domain },
+            crate::pass::Settings::default(),
+            Some(ContextDb::open(&dir.path().join("context.db")).unwrap()),
+            Some(store),
+        );
+        let refused = ctx_memory(
+            &module,
+            &route,
+            json!({"action": "write", "category": "ARCHITECTURE", "content": "The desk has two drawers."}),
+        )
+        .await;
+        assert_eq!(
+            refused,
+            format!("Error: {reason}; memory was not saved."),
+            "{state}"
+        );
+        assert!(filed(&dir).is_empty(), "{state}");
+    }
+}
+
+/// Run a first turn for `job` whose reply also carries a fact block and an
+/// observation about the person, whatever the request asked for.
+pub(crate) async fn first_turn_with_observation(
+    db: &ContextDb,
+    job: &crate::summary::run::Request,
+) -> crate::summary::run::Summarized {
+    let client = Summarizer {
+        runner: account_wait_send_tests::Client::new(account_wait_send_tests::Answer::RefuseSend),
+        facts: "<facts><ARCHITECTURE>\n* [at_compartment=1 messages=MESSAGES] The desk has two drawers.\n</ARCHITECTURE></facts>\n<user_observations><COMMUNICATION>\n* (origin_compartment=1) The person asks for progress every Friday.\n</COMMUNICATION></user_observations>",
+        prompts: Mutex::new(Vec::new()),
+        systems: Mutex::new(Vec::new()),
+    };
+    crate::summary::run::run(&client, Some(db), job)
+        .await
+        .expect("the run succeeds")
+        .expect("the run has messages to summarize")
 }
 
 /// A runner that answers the summarizer's first turn with a summary of

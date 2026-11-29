@@ -25,8 +25,11 @@ pub struct OriginProfile {
 }
 
 /// What a session's writes record about who wrote a memory, taken from its
-/// memory context once. `None` when the context has no category map: an old
-/// or degraded context, whose writes stay unplaced rather than guessed.
+/// memory context once. `None` when the context has no frozen tag-to-id
+/// lookup (`category_ids`): an old or degraded context, whose writes stay
+/// unplaced rather than guessed. A refused profile choice always gives an
+/// authority, so its writes are refused whatever shape its stored context
+/// has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Authority {
     pub project_id: Option<String>,
@@ -50,7 +53,16 @@ pub struct Authority {
 
 impl Authority {
     pub(crate) fn from_context(context: &MemoryContext) -> Option<Self> {
-        let category_ids = context.category_ids.clone()?;
+        let categories = Categories::of_context(context);
+        let category_ids = match context.category_ids.clone() {
+            Some(ids) => ids,
+            // Without an authority a write takes the bundled coding
+            // profile's categories, which a refused choice must never give.
+            // An empty lookup files nothing; the refusal stops the write
+            // before it is needed.
+            None if categories.refused().is_some() => BTreeMap::new(),
+            None => return None,
+        };
         let pin = &context.profile;
         let state = pin.state.clone();
         // Only a chosen profile names the writer; a refused choice does not.
@@ -63,7 +75,6 @@ impl Authority {
                 })
             })
             .flatten();
-        let categories = Categories::of_context(context);
         Some(Self {
             project_id: context.project_id.clone(),
             workspace_id: context.workspace_id.clone(),
@@ -407,8 +418,16 @@ mod tests {
         context.profile.state = "conflict".into();
         let authority = Authority::from_context(&context).unwrap();
         assert!(authority.profile.is_none());
-        // A context without a category map leaves writes unplaced.
+        // Without a frozen tag-to-id lookup a refused choice still gives an
+        // authority, so its writes are refused instead of falling back to
+        // the bundled coding categories.
         context.category_ids = None;
+        let refused = Authority::from_context(&context).unwrap();
+        assert!(refused.categories.refused().is_some());
+        assert!(refused.profile.is_none());
+        // A context whose choice was not refused, without the lookup,
+        // leaves writes unplaced.
+        context.profile.state = "resolved".into();
         assert!(Authority::from_context(&context).is_none());
     }
 }

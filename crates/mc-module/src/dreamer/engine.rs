@@ -173,6 +173,14 @@ pub struct Engine {
     /// runs for, and the workspaces whose shared memories get a schedule
     /// ([`Task::workspace`]). A project in no workspace has no entry.
     workspaces: Mutex<HashMap<String, String>>,
+    /// Projects seen in this process whose memory pack was refused, with the
+    /// sentence that says why. A project's pack is what declares its nightly
+    /// tasks and their texts; with the pack refused nothing says which tasks
+    /// the project has, and running the bundled coding pack's tasks instead
+    /// would silently replace the pack it asked for. Such a project runs no
+    /// nightly task, and carries neither the person's tasks nor a
+    /// workspace's.
+    refused: Mutex<HashMap<String, String>>,
     /// Owners with a run in progress in this process.
     running: Mutex<HashSet<OwnerKey>>,
     /// Workspaces whose schedules a round is checking with Entorhinal.
@@ -208,6 +216,7 @@ impl Engine {
             projects: Mutex::default(),
             global: Mutex::default(),
             workspaces: Mutex::default(),
+            refused: Mutex::default(),
             running: Mutex::default(),
             checking: Mutex::default(),
             embedding: None,
@@ -527,6 +536,81 @@ impl Engine {
         {
             *carrier = None;
         }
+        drop(carrier);
+        self.refused
+            .lock()
+            .expect("dreamer refused projects")
+            .retain(|project, _| settings.runs_for(project));
+    }
+
+    /// Learn `project` from the memory context of one of its sessions
+    /// (`None` when it has none stored): with the pack the context chose, or
+    /// the bundled coding pack when it chose none, as its prompts render;
+    /// or, when the context's pack choice was refused, as a project that
+    /// runs no nightly task ([`Self::see_refused_project`]).
+    pub fn see_project_context(
+        &self,
+        db: &ContextDb,
+        project: &str,
+        root: &str,
+        context: Option<&crate::memory_profile::MemoryContext>,
+        settings: &Settings,
+        now: i64,
+    ) {
+        if let Some(reason) = context.and_then(crate::memory_categories::refusal) {
+            self.see_refused_project(project, reason);
+            return;
+        }
+        match crate::memory_profile::prompt_profile(context) {
+            Ok(profile) => self.see_project(db, project, root, Arc::new(profile), settings, now),
+            Err(refusal) => tracing::warn!(
+                %project,
+                ?refusal,
+                "ck-mc: dreamer: the project's memory profile could not load"
+            ),
+        }
+    }
+
+    /// Learn that `project`'s memory pack was refused, `reason` saying why.
+    /// Until a session of it has a pack again it runs no nightly task: the
+    /// engine forgets it as a project it runs tasks for, the person's tasks
+    /// it carried move to the next project that declares them, and each of
+    /// its schedules that comes due is skipped with the reason. Its
+    /// schedules stay in the store and run again once it has a pack.
+    pub fn see_refused_project(&self, project: &str, reason: &str) {
+        self.projects
+            .lock()
+            .expect("dreamer projects")
+            .remove(project);
+        self.refused
+            .lock()
+            .expect("dreamer refused projects")
+            .insert(project.to_owned(), reason.to_owned());
+        let carries = self
+            .global
+            .lock()
+            .expect("dreamer global owner")
+            .as_ref()
+            .is_some_and(|(carrier, _)| carrier == project);
+        if !carries {
+            return;
+        }
+        let next = {
+            let projects = self.projects.lock().expect("dreamer projects");
+            let mut eligible: Vec<(&String, &Project)> = projects
+                .iter()
+                .filter(|(_, seen)| {
+                    self.declarations(&seen.profile)
+                        .into_iter()
+                        .any(|declaration| self.is_global(declaration))
+                })
+                .collect();
+            eligible.sort_by(|a, b| a.0.cmp(b.0));
+            eligible
+                .first()
+                .map(|(id, seen)| ((*id).clone(), (*seen).clone()))
+        };
+        *self.global.lock().expect("dreamer global owner") = next;
     }
 
     /// Learn `project` from a session set up for it, and schedule its tasks.
@@ -548,6 +632,12 @@ impl Engine {
             profile,
             settings: settings.clone(),
         };
+        // A project whose pack arrives is no longer refused; its schedules
+        // run again from their next slots.
+        self.refused
+            .lock()
+            .expect("dreamer refused projects")
+            .remove(project);
         let unchanged = self
             .projects
             .lock()
@@ -634,7 +724,24 @@ impl Engine {
                 return;
             }
         };
+        let refused = self
+            .refused
+            .lock()
+            .expect("dreamer refused projects")
+            .clone();
+        // Due schedules skipped this round because their project's pack was
+        // refused, by project; and the person's, when every project seen in
+        // this process has its pack refused.
+        let mut skipped: std::collections::BTreeMap<String, Vec<store::Due>> =
+            std::collections::BTreeMap::new();
         for due in due {
+            if due.owner.level == "project" && refused.contains_key(&due.owner.owner_id) {
+                skipped
+                    .entry(due.owner.owner_id.clone())
+                    .or_default()
+                    .push(due);
+                continue;
+            }
             let carrier = match due.owner.level.as_str() {
                 "project" => self
                     .projects
@@ -654,6 +761,15 @@ impl Engine {
                 _ => None,
             };
             let Some(Project { root, profile, .. }) = carrier else {
+                // The person's tasks have no project to run with when every
+                // project seen has its pack refused: the slot is skipped,
+                // not kept due, so they don't all start at once later.
+                if due.owner.level == "global"
+                    && !refused.is_empty()
+                    && self.projects.lock().expect("dreamer projects").is_empty()
+                {
+                    skipped.entry(String::new()).or_default().push(due);
+                }
                 continue;
             };
             if !self
@@ -674,8 +790,66 @@ impl Engine {
                 engine.running.lock().expect("dreamer runs").remove(&owner);
             });
         }
+        self.skip_refused(db, &refused, skipped, now);
         self.start_once(db, client, settings, now);
         self.schedule_workspaces(db, client, settings, now);
+    }
+
+    /// Skip each due schedule in `skipped` (by project; the person's under
+    /// the empty name) the way a run that can't start here is skipped: its
+    /// schedule records the reason and moves to its next slot. One line is
+    /// logged for each project.
+    fn skip_refused(
+        &self,
+        db: &ContextDb,
+        refused: &HashMap<String, String>,
+        skipped: std::collections::BTreeMap<String, Vec<store::Due>>,
+        now: i64,
+    ) {
+        for (project, dues) in skipped {
+            let reason = match refused.get(&project) {
+                Some(reason) => {
+                    format!("{reason}; the project runs no nightly task without its memory pack")
+                }
+                None => "every project on this computer has its memory pack refused; the person's tasks run with a project that has one".to_owned(),
+            };
+            let settled = db.with_connection(|conn| {
+                dues.iter().try_for_each(|due| {
+                    store::settle(
+                        conn,
+                        &due.owner,
+                        &due.task,
+                        &Settled::Skipped {
+                            reason: reason.clone(),
+                        },
+                        None,
+                        now,
+                    )
+                })
+            });
+            let tasks: Vec<&str> = dues.iter().map(|due| due.task.as_str()).collect();
+            let whose = if project.is_empty() {
+                "(the person's)"
+            } else {
+                project.as_str()
+            };
+            match settled {
+                Ok(()) => tracing::info!(
+                    project = %whose,
+                    tasks = ?tasks,
+                    %reason,
+                    "ck-mc: dreamer: skipped the due tasks of a project whose memory pack was refused"
+                ),
+                Err(error) => tracing::warn!(
+                    project = %whose,
+                    %error,
+                    "ck-mc: dreamer: recording skipped tasks failed"
+                ),
+            }
+            if let Some(due) = dues.first() {
+                tell(db, &due.owner);
+            }
+        }
     }
 
     /// Give each workspace a project seen in this process is in a schedule
@@ -2273,3 +2447,7 @@ mod workspace_tests;
 #[cfg(test)]
 #[path = "engine_lease_tests.rs"]
 mod lease_tests;
+
+#[cfg(test)]
+#[path = "engine_refused_tests.rs"]
+mod refused_tests;

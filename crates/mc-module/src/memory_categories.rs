@@ -98,13 +98,7 @@ impl Categories {
 
     /// The categories of a session with this memory context.
     pub(crate) fn of_context(context: &MemoryContext) -> Self {
-        let refused = match context.profile.state.as_str() {
-            "unresolved" => Some("This project's category has no memory pack on this computer"),
-            "conflict" => Some("More than one memory pack claims this session"),
-            "blocked" => Some("This session's memory pack is blocked"),
-            "unavailable" => Some("This session's memory pack is not on this computer"),
-            _ => None,
-        };
+        let refused = refusal(context);
         let mut categories = match crate::memory_profile::prompt_profile(Some(context)) {
             Ok(profile) => Self::of_profile(&profile),
             Err(refusal) => {
@@ -216,6 +210,18 @@ impl Categories {
             left,
             right,
         )
+    }
+}
+
+/// Why a session with `context` may not write memories, as the start of a
+/// sentence, when its memory pack choice was refused.
+pub(crate) fn refusal(context: &MemoryContext) -> Option<&'static str> {
+    match context.profile.state.as_str() {
+        "unresolved" => Some("This project's category has no memory pack on this computer"),
+        "conflict" => Some("More than one memory pack claims this session"),
+        "blocked" => Some("This session's memory pack is blocked"),
+        "unavailable" => Some("This session's memory pack is not on this computer"),
+        _ => None,
     }
 }
 
