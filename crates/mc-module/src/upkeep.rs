@@ -235,9 +235,10 @@ async fn embed_memories(db: &ContextDb, project: Option<&str>, provider: &Provid
         let mut statement = conn.prepare(
             "SELECT m.id, m.content, m.normalized_hash FROM memories m \
              LEFT JOIN memory_embeddings me ON m.id = me.memory_id AND me.model_id = ?1 \
-             WHERE ((m.level = 'project' AND m.owner_id = ?2 AND m.status = 'active')
-                  OR (?2 IS NULL AND m.level = 'workspace' AND m.status IN ('active', 'permanent')))
-               AND me.memory_id IS NULL LIMIT ?3",
+             WHERE ((m.level = 'project' AND m.owner_id = ?2)
+                    OR (?2 IS NULL AND m.level = 'workspace'))
+                AND m.status IN ('active', 'permanent')
+                AND me.memory_id IS NULL ORDER BY m.id LIMIT ?3",
         )?;
         let rows = statement
             .query_map(params![model_id, project, MEMORY_BATCH as i64], |row| {
@@ -1163,6 +1164,50 @@ mod tests {
             ),
             0
         );
+    }
+
+    #[tokio::test]
+    async fn upkeep_batches_active_and_permanent_project_memories_in_id_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = database(dir.path());
+        let (url, requests, inputs) = endpoint().await;
+        let provider = Provider::for_test(&url, "mock-embed");
+        add_memory(&db, PROJECT, "An archived rule.", "archived");
+        add_memory(&db, "pj-other", "Another project's rule.", "permanent");
+        let ids: Vec<_> = (0..=MEMORY_BATCH)
+            .map(|index| {
+                let status = if index % 2 == 0 {
+                    "permanent"
+                } else {
+                    "active"
+                };
+                add_memory(&db, PROJECT, &format!("Rule {index}."), status)
+            })
+            .collect();
+        let plan = Plan {
+            memory: true,
+            embedding: Some(provider.clone()),
+            git: None,
+        };
+        let embedded_ids = || {
+            db.with_connection(|conn| {
+                conn.prepare("SELECT memory_id FROM memory_embeddings WHERE model_id = ?1 ORDER BY memory_id")
+                    .unwrap()
+                    .query_map([provider.model_id()], |row| row.get::<_, i64>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            })
+        };
+        let run = || run_project(&db, PROJECT, dir.path(), &plan, &|| 1_000);
+
+        assert_eq!(run().await.memories_embedded, MEMORY_BATCH);
+        assert_eq!(embedded_ids(), ids[..MEMORY_BATCH]);
+        assert_eq!(run().await.memories_embedded, 1);
+        assert_eq!(embedded_ids(), ids);
+        assert_eq!(run().await.memories_embedded, 0);
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(inputs.load(Ordering::SeqCst), MEMORY_BATCH + 1);
     }
 
     #[tokio::test]
