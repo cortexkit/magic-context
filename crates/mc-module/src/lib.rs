@@ -69,7 +69,6 @@ pub(crate) mod context_migrations;
 pub mod context_read;
 pub mod count;
 pub(crate) mod docs_proposals;
-#[cfg(unix)]
 pub mod doctor;
 pub(crate) mod dreamer;
 pub mod embedding;

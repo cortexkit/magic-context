@@ -79,13 +79,7 @@ fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
         });
     }
     if command.as_deref() == Some(std::ffi::OsStr::new("doctor")) {
-        #[cfg(unix)]
         return Ok(mc_module::doctor::run(&args.collect::<Vec<_>>()));
-        #[cfg(not(unix))]
-        {
-            eprintln!("ck-mc doctor is not available on this platform yet.");
-            return Ok(ExitCode::from(2));
-        }
     }
     run_module_cli().map(|()| ExitCode::SUCCESS)
 }
