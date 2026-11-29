@@ -1349,7 +1349,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	>({
 		deadlineMs: PI_BOOT_DEADLINE_MS,
 		openStorage,
-		startRuntime: (db) => startPiMagicContextRuntime(pi, db, dbPath),
+		startRuntime: (db) =>
+			startPiMagicContextRuntime(
+				pi,
+				db,
+				dbPath,
+				bootConfig.config.allow_home_project,
+			),
 		unavailableReason,
 		deadlineReason: {
 			kind: "storage_failure",
@@ -1404,6 +1410,7 @@ async function startPiMagicContextRuntime(
 	pi: ExtensionAPI,
 	database: ContextDatabase,
 	dbPath: string,
+	allowHomeProject: boolean,
 ): Promise<void> {
 	const db = database;
 
@@ -1458,6 +1465,7 @@ async function startPiMagicContextRuntime(
 										) + 1;
 							return sessions.slice(offset, offset + limit);
 						},
+						{ allowHomeProject },
 					);
 					const api = await loadDefaultPiSessionApi();
 					const paths = new Map<string, string>();
