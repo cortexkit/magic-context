@@ -195,28 +195,35 @@ pub fn is_meaningful_user_text(text: &str) -> bool {
 /// injected reminders and task notifications; assistant text loses task
 /// notifications and reminders. Parts are joined with ` / `.
 pub fn indexable_content(user: bool, texts: &[&str]) -> String {
-    let texts: Vec<&str> = texts
-        .iter()
-        .map(|text| text.trim())
-        .filter(|text| !text.is_empty())
-        .collect();
-    if user && !texts.iter().any(|text| is_meaningful_user_text(text)) {
-        return String::new();
-    }
+    indexable_fragments(user, texts)
+        .map(|(_, text)| text)
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// Clean each part while keeping its position in the stored message.
+pub(super) fn indexable_fragments<'a>(
+    user: bool,
+    texts: &'a [&str],
+) -> impl Iterator<Item = (usize, String)> + 'a {
+    let indexable = !user || texts.iter().any(|text| is_meaningful_user_text(text));
     texts
         .iter()
-        .map(|text| {
+        .enumerate()
+        .filter_map(move |(position, text)| {
+            let text = text.trim();
+            if !indexable || text.is_empty() {
+                return None;
+            }
             let text = remove_task_notifications(text);
             let text = if user {
                 clean_user_text(&text)
             } else {
                 remove_system_reminders(&text)
             };
-            collapse_whitespace(&text)
+            let text = collapse_whitespace(&text);
+            (!text.is_empty()).then_some((position, text))
         })
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join(" / ")
 }
 
 /// Every whitespace-separated token as a quoted FTS5 string, so `-`, `:`
@@ -350,7 +357,7 @@ pub fn hint_keyword_relevance(query: &str, content: &str) -> f64 {
 }
 
 /// The UTF-16 slice `[start, end)` of `units`, as text.
-fn utf16_slice(units: &[u16], start: usize, end: usize) -> String {
+pub(super) fn utf16_slice(units: &[u16], start: usize, end: usize) -> String {
     let start = start.min(units.len());
     let end = end.clamp(start, units.len());
     String::from_utf16_lossy(&units[start..end])
@@ -362,21 +369,31 @@ fn utf16_slice(units: &[u16], start: usize, end: usize) -> String {
 pub fn matched_snippet(content: &str, query: &str, cap: usize) -> String {
     let text = clean_search_text(content);
     let units: Vec<u16> = text.encode_utf16().collect();
+    let Some(start) = snippet_start(&text, &units, query, cap) else {
+        return String::new();
+    };
+    format!(
+        "{}{}{}",
+        if start > 0 { "…" } else { "" },
+        utf16_slice(&units, start, start + cap).trim(),
+        if start + cap < units.len() { "…" } else { "" }
+    )
+}
+
+pub(super) fn snippet_start(text: &str, units: &[u16], query: &str, cap: usize) -> Option<usize> {
     let needles: HashSet<String> = terms(query).into_iter().collect();
     // Each matching word's start, in UTF-16 code units.
     let matches: Vec<usize> = word_regex()
-        .find_iter(&text)
+        .find_iter(text)
         .filter(|found| needles.contains(&found.as_str().to_lowercase()))
         .map(|found| utf16_len(&text[..found.start()]))
         .collect();
-    let Some(&first) = matches.first() else {
-        return String::new();
-    };
+    let &first = matches.first()?;
     let mut best_start = first;
     let mut best_coverage = -1.0;
     for &index in &matches {
         let start = index.saturating_sub(cap / 5);
-        let coverage = keyword_relevance(query, &utf16_slice(&units, start, start + cap));
+        let coverage = keyword_relevance(query, &utf16_slice(units, start, start + cap));
         if coverage > best_coverage {
             best_start = start;
             best_coverage = coverage;
@@ -393,17 +410,7 @@ pub fn matched_snippet(content: &str, query: &str, cap: usize) -> String {
             }
         }
     }
-    let passage = utf16_slice(&units, best_start, best_start + cap);
-    format!(
-        "{}{}{}",
-        if best_start > 0 { "…" } else { "" },
-        passage.trim(),
-        if best_start + cap < units.len() {
-            "…"
-        } else {
-            ""
-        }
-    )
+    Some(best_start)
 }
 
 /// Whitespace collapsed, and at most [`PREVIEW_LIMIT`] UTF-16 code units,

@@ -256,7 +256,7 @@ async fn history_references_stay_short_from_prompt_to_saved_verdict() {
         }
         let mut verdict = verdict(7, "Spring cleaning");
         verdict["evidence"] =
-            json!([{"kind":"history","ref":citation,"quote":"sharedterm early summary"}]);
+            json!([{"kind":"history","ref":citation,"shows":"sharedterm early summary"}]);
         let client = fixture.run(spec, Ends::LabTools(vec![
             json!({"name":"history_search", "arguments":{"query":"sharedterm","include_agent":true}}),
             json!({"name":"history_read", "arguments":{"ref":format!("  {reference}\n")}}),
@@ -485,6 +485,51 @@ fn answer(results: &[Value], index: usize) -> &str {
 }
 
 #[tokio::test]
+async fn submit_accepts_shows_as_evidence_and_serves_it_in_the_schema() {
+    let fixture = Fixture::new();
+    let lab =
+        Arc::new(Lab::load(fixture.start(&fixture.spec_value()).await.unwrap(), None).unwrap());
+    let mut entry = verdict(7, "Still current");
+    entry["evidence"] = json!([{
+        "kind":"file", "ref":"src/example.rs:12", "shows":"The pass reads the saved boundary."
+    }]);
+    lab.clone()
+        .tool("submit", json!({"verdicts":[entry]}))
+        .await
+        .unwrap();
+    assert_eq!(fixture.output("verdicts.json"), json!([entry]));
+
+    let schema = &lab
+        .tools()
+        .iter()
+        .find(|tool| tool["name"] == "submit")
+        .unwrap()["input_schema"];
+    let evidence = &schema["properties"]["verdicts"]["items"]["properties"]["evidence"]["items"];
+    assert_eq!(evidence["required"], json!(["kind", "ref", "shows"]));
+    assert_eq!(evidence["additionalProperties"], false);
+    assert!(evidence["properties"].get("quote").is_none());
+    assert_eq!(
+        evidence["properties"]["shows"]["description"],
+        "One sentence saying what the cited source shows."
+    );
+}
+
+#[tokio::test]
+async fn submit_refuses_quote_as_an_unknown_evidence_field() {
+    let fixture = Fixture::new();
+    let lab =
+        Arc::new(Lab::load(fixture.start(&fixture.spec_value()).await.unwrap(), None).unwrap());
+    let mut entry = verdict(7, "Old evidence format");
+    entry["evidence"] = json!([{"kind":"file", "ref":"src/example.rs:12", "quote":"Old format"}]);
+    let error = lab
+        .tool("submit", json!({"verdicts":[entry]}))
+        .await
+        .unwrap_err();
+    assert!(error.contains("unknown field `quote`"), "{error}");
+    assert_eq!(fixture.output("verdicts.json"), json!([]));
+}
+
+#[tokio::test]
 async fn submit_requires_integer_confidence_from_one_to_one_hundred() {
     let fixture = Fixture::new();
     let spec = fixture.spec_value();
@@ -565,6 +610,37 @@ async fn submit_requires_bounded_reasoning_for_removals_but_not_keep_and_refuses
 }
 
 #[tokio::test]
+async fn submit_accepts_not_found_evidence_with_a_free_text_ref() {
+    let fixture = Fixture::new();
+    let lab =
+        Arc::new(Lab::load(fixture.start(&fixture.spec_value()).await.unwrap(), None).unwrap());
+    let schema = &lab
+        .tools()
+        .iter()
+        .find(|tool| tool["name"] == "submit")
+        .unwrap()["input_schema"];
+    let properties =
+        &schema["properties"]["verdicts"]["items"]["properties"]["evidence"]["items"]["properties"];
+    let mut entry = removal(7, "retire");
+    reasoning(&mut entry);
+    entry["evidence"] = json!([{
+        "kind":"not_found", "ref":"Searched the 0.50 checkout for write_snapshot.",
+        "shows":"There is no remaining call to write_snapshot."
+    }]);
+    lab.clone()
+        .tool("submit", json!({"verdicts":[entry]}))
+        .await
+        .unwrap();
+    assert_eq!(fixture.output("verdicts.json"), json!([entry]));
+    assert_eq!(
+        properties["kind"]["enum"],
+        json!(["file", "commit", "memory", "history", "doc", "not_found"])
+    );
+    assert_eq!(properties["kind"]["description"], "Type of source being cited. Use not_found when the proof is that something does not exist.");
+    assert_eq!(properties["ref"]["description"], "Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as history:s2:165002-165159, using the ref you were shown after `history:`. For not_found, the search you ran and where you ran it.");
+}
+
+#[tokio::test]
 async fn submit_confirmation_off_preserves_the_reply_and_file_shape() {
     let fixture = Fixture::new();
     let mut retire = removal(7, "retire");
@@ -614,7 +690,7 @@ async fn submit_record_challenges_include_bounded_origins_and_newest_summaries_a
         "Newer decision",
         ("sharedterm from the frozen fixture", ""),
     );
-    for id in [10, 11] {
+    for id in [10, 11, 12] {
         conn.execute("INSERT INTO memories (id,level,owner_id,category,origin_category,content,normalized_hash,first_seen_at,created_at,updated_at,last_seen_at)
                       VALUES (?1,'project','p','swe:architecture','ARCHITECTURE','sharedterm',?1,1,1,1,1)", [id]).unwrap();
     }
@@ -624,7 +700,7 @@ async fn submit_record_challenges_include_bounded_origins_and_newest_summaries_a
     spec["confirm_record_removals"] = json!(true);
     let mut retire = removal(7, "retire");
     let mut merge = removal(2, "merge");
-    merge["into"] = json!(7);
+    merge["into"] = json!(12);
     merge["new_text"] = json!("First merge wording");
     let mut repeated = removal(10, "end");
     let mut pending = removal(11, "retire");
@@ -705,4 +781,41 @@ async fn submit_record_challenges_include_bounded_origins_and_newest_summaries_a
     assert_eq!(states, ["confirmed", "changed", "repeated", "unconfirmed"]);
     assert_eq!(saved[1]["new_text"], "Different merge wording");
     assert_eq!(fixture.output("run.json")["missing_ids"], json!([11]));
+}
+
+#[tokio::test]
+async fn submit_record_merge_resent_without_text_is_unchanged() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec_value();
+    spec["confirm_record_removals"] = json!(true);
+    let mut merge = removal(7, "merge");
+    merge["into"] = json!(2);
+    reasoning(&mut merge);
+    let mut confirmed = merge.clone();
+    confirmed["confirmed"] = json!(true);
+    let client = fixture
+        .run(
+            spec,
+            Ends::LabTools(vec![
+                submit(&[merge.clone()]),
+                submit(&[merge]),
+                submit(&[confirmed]),
+            ]),
+        )
+        .await;
+
+    let replies = client.lab_tool_results.lock().unwrap();
+    assert!(
+        answer(&replies, 0).contains("### Memory 7: confirmation evidence"),
+        "{}",
+        answer(&replies, 0)
+    );
+    assert_eq!(answer(&replies, 1), "recorded 1; 2 of 2 still open; missing ids: 7, 2\nMemory 7 is unconfirmed. Send the same verdict with `confirmed: true`, or send a different verdict.");
+    assert_eq!(
+        answer(&replies, 2),
+        "recorded 1; 1 of 2 still open; missing ids: 2"
+    );
+    let saved = fixture.output("verdicts.json");
+    assert_eq!(saved[0]["confirmation"], "confirmed");
+    assert!(saved[0].get("new_text").is_none());
 }

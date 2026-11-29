@@ -140,10 +140,12 @@ fn recovered_part(
     part: &cortexkit_role_compaction::part::Part,
     preview: Option<crate::count::Counter>,
 ) -> Option<String> {
+    use crate::neutral::OMITTED_PART_LABEL;
+
     let omitted = !crate::neutral::carries_part(part);
     let label = |text| {
         if omitted {
-            format!("(not sent to the model)\n{text}")
+            format!("{OMITTED_PART_LABEL}\n{text}")
         } else {
             text
         }
@@ -155,7 +157,7 @@ fn recovered_part(
     let rendered = match rendered {
         Some(rendered) => rendered,
         // Recovery does not expose reasoning text, even when it was unsent.
-        None if omitted => return Some("(not sent to the model)".into()),
+        None if omitted => return Some(OMITTED_PART_LABEL.into()),
         None => return None,
     };
     if let Some((_, words)) =

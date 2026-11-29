@@ -6,6 +6,7 @@ use cortexkit_role_tool_provider::catalog::{CatalogAnswer, CatalogTool};
 use rusqlite::params;
 
 use super::*;
+use crate::child_scopes::tests::{WORK_NEW, WORK_OLD, WORK_ORDINARY};
 use crate::context_db::ContextDb;
 use crate::dreamer::run::tests::{Client, Ends};
 
@@ -54,7 +55,13 @@ impl Fixture {
         let out = root.join("out");
         let spec = root.join("spec.json");
         let live = temp.path().join("live-context.db");
-        let frozen = temp.path().join("frozen ?#%.db");
+        // Exercise URI escaping with characters the host filesystem permits.
+        let frozen_name = if cfg!(windows) {
+            "frozen #%.db"
+        } else {
+            "frozen ?#%.db"
+        };
+        let frozen = temp.path().join(frozen_name);
         fs::create_dir_all(&persona).unwrap();
         fs::create_dir_all(&checkout).unwrap();
         fs::write(persona.join("PERSONA.md"), SYSTEM).unwrap();
@@ -415,21 +422,46 @@ fn every_lab_tool_property_has_a_description() {
     }
 }
 
-#[test]
-fn lab_search_descriptions_warn_against_keyword_stacks() {
-    let tools = all_lab_tool_definitions();
-    for (name, example) in [
-        ("history_search", r#"- Not: "nightly build publish stop""#),
-        ("memory_search", r#"- Not: "release tag re-cut retry""#),
+#[tokio::test]
+async fn lab_serves_search_descriptions_as_full_sentence_questions() {
+    let fixture = Fixture::new();
+    let lab = fixture.search_lab(None).await;
+    for (name, description, query_description) in [
+        (
+            "history_search",
+            r#"Search the project's history: summaries of past work, the person's own messages, and commits, each in its own group with dates.
+
+Retrieval matches by meaning as well as by words, so write `query` as the question you want answered, in a full sentence; a bare keyword stack finds less.
+- "why did we stop publishing nightly builds?"  (a decision and its reasons)
+- "when was the `retry_limit` setting renamed, and what is it called now?"  (a later change to something a memory names)
+- "what did the person decide about squash merges?"  (a ruling)
+- Not: "nightly build publish stop"
+
+`from` and `to` bound the dates. `order: newest` returns the most recent matches first; use it to learn what was done last about a subject. Each summary hit has a `ref`; `history_read` shows that summary in full."#,
+            "The question you want answered, as a full sentence.",
+        ),
+        (
+            "memory_search",
+            r##"Find other project memories about the same subject, or look memories up by id.
+
+Retrieval matches by meaning as well as by words, so write `query` as the question you want answered, in a full sentence; a bare keyword stack finds less.
+- "which memories say how a release tag is cut again after a failed publish?"
+- Not: "release tag re-cut retry"
+A query that is only memory ids ("#123" or "12, 34") returns those memories.
+
+Returns active matches first, then archived matches marked as archived, with each memory's category, creation date, importance and text. Does not return messages, summaries or commits."##,
+            "The question you want answered, as a full sentence; or memory ids.",
+        ),
     ] {
-        let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
-        assert!(
-            tool["description"]
-                .as_str()
-                .unwrap()
-                .lines()
-                .any(|line| line == example),
-            "{name} needs its keyword-stack counter-example"
+        let tool = lab
+            .tools()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap();
+        assert_eq!(tool["description"], description, "{name}");
+        assert_eq!(
+            tool["input_schema"]["properties"]["query"]["description"], query_description,
+            "{name}.query"
         );
     }
 }
@@ -489,7 +521,7 @@ async fn lab_without_sidekick_keeps_its_send_and_request_bytes() {
         pins,
         [
             "d783f1e07f770e8c2cadcffddb512a7e81650db0dd661083b80121152caccbce",
-            "d11f7d9b9f9f961da5b65eac78275f5ddbfab14a164ccb94bcb6aa418d1f46cd",
+            "2e0df5d51d68391b954795578ba5aa324f7cabd1af50eb7a8e4f8eacbf2e8ff9",
         ]
     );
 }
@@ -796,7 +828,7 @@ async fn panicking_sidekick_lab_is_omitted_from_the_next_scope_sync() {
     let scopes = Arc::new(ChildScopes::new(crate::MODULE_ID));
     let publisher = Arc::new(Recorder::default());
     scopes.set_publisher(publisher.clone());
-    scopes.for_child("/work/old").await.unwrap();
+    scopes.for_child(WORK_OLD).await.unwrap();
     let mut spec = fixture.spec_value();
     spec["tools"] = json!(["sidekick"]);
     let start = fixture.start(&spec).await.unwrap();
@@ -817,7 +849,7 @@ async fn panicking_sidekick_lab_is_omitted_from_the_next_scope_sync() {
             .iter()
             .any(|record| record.kind == ScopeKind::Worker));
     }
-    scopes.for_child("/work/new").await.unwrap();
+    scopes.for_child(WORK_NEW).await.unwrap();
     let syncs = publisher.syncs.lock().unwrap();
     assert_eq!(syncs.len(), 3);
     let remaining = &syncs[2].1;
@@ -829,7 +861,7 @@ async fn panicking_sidekick_lab_is_omitted_from_the_next_scope_sync() {
             .iter()
             .map(|record| record.workdir.as_deref().unwrap())
             .collect::<Vec<_>>(),
-        ["/work/new", "/work/old"]
+        [WORK_NEW, WORK_OLD]
     );
 }
 
@@ -842,7 +874,7 @@ async fn sidekick_lab_deadline_republishes_without_the_unacknowledged_worker() {
     let scopes = Arc::new(ChildScopes::new(crate::MODULE_ID));
     let recorder = Arc::new(Recorder::default());
     scopes.set_publisher(recorder.clone());
-    scopes.for_child("/work/ordinary").await.unwrap();
+    scopes.for_child(WORK_ORDINARY).await.unwrap();
     recorder.stall_workers.store(true, Ordering::Relaxed);
     let mut spec = fixture.spec_value();
     spec["tools"] = json!(["sidekick"]);
@@ -2077,6 +2109,83 @@ async fn lab_review_merge_requires_an_active_project_destination_outside_or_insi
 }
 
 #[tokio::test]
+async fn lab_review_merge_into_the_set_requires_omitting_new_text() {
+    let fixture = Fixture::new();
+    let lab =
+        Arc::new(Lab::load(fixture.start(&fixture.spec_value()).await.unwrap(), None).unwrap());
+    let merge = json!({"id":7,"verdict":"merge","confidence":80,"into":2,"life":"long","proof":"none","evidence":[],"note":"duplicate","reasoning":"The survivor already says the same thing."});
+    for text in [json!("updated"), Value::Null] {
+        let mut with_text = merge.clone();
+        with_text["new_text"] = text;
+        let error = lab
+            .clone()
+            .tool("submit", json!({"verdicts":[with_text]}))
+            .await
+            .unwrap_err();
+        assert_eq!(error, "verdicts[0] (id 7): the surviving memory is in your set; leave new_text out of the merge and change the survivor's text with its own verdict");
+        assert_eq!(fixture.output("verdicts.json"), json!([]));
+    }
+    lab.clone()
+        .tool("submit", json!({"verdicts":[merge]}))
+        .await
+        .unwrap();
+    assert_eq!(fixture.output("verdicts.json"), json!([merge]));
+
+    let schema = &lab
+        .tools()
+        .iter()
+        .find(|tool| tool["name"] == "submit")
+        .unwrap()["input_schema"];
+    let properties = &schema["properties"]["verdicts"]["items"]["properties"];
+    assert_eq!(
+        properties["into"]["description"],
+        "Surviving memory ID, for merge only. The survivor keeps its own text."
+    );
+    assert_eq!(properties["new_text"]["description"], "Revised text, for shorten and rewrite. For merge, only when the surviving memory is outside your set and its text must change; otherwise leave it out and the survivor keeps its text.");
+}
+
+#[tokio::test]
+async fn lab_review_merge_into_an_outside_memory_accepts_optional_nonblank_text() {
+    let fixture = Fixture::new();
+    let mut spec = fixture.spec_value();
+    spec["memory_ids"] = json!([7]);
+    let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+    let merge = json!({"id":7,"verdict":"merge","confidence":80,"into":2,"life":"long","proof":"none","evidence":[],"note":"duplicate","reasoning":"The survivor already says the same thing."});
+    lab.clone()
+        .tool("submit", json!({"verdicts":[merge]}))
+        .await
+        .unwrap();
+    assert_eq!(fixture.output("verdicts.json"), json!([merge]));
+
+    let mut revised = merge;
+    revised["new_text"] = json!("Updated survivor text");
+    lab.clone()
+        .tool("submit", json!({"verdicts":[revised]}))
+        .await
+        .unwrap();
+    assert_eq!(fixture.output("verdicts.json"), json!([revised]));
+
+    let mut blank = revised.clone();
+    blank["new_text"] = json!(" \t");
+    let error = lab
+        .clone()
+        .tool("submit", json!({"verdicts":[blank]}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        "verdicts[0] (id 7): new_text must not be blank when given"
+    );
+    let mut null = revised.clone();
+    null["new_text"] = Value::Null;
+    assert!(lab
+        .tool("submit", json!({"verdicts":[null]}))
+        .await
+        .is_err());
+    assert_eq!(fixture.output("verdicts.json"), json!([revised]));
+}
+
+#[tokio::test]
 async fn lab_review_submit_saves_valid_verdicts_and_accepts_only_the_retry() {
     let fixture = Fixture::new();
     let clean = Fixture::new();
@@ -2141,7 +2250,7 @@ async fn lab_review_invalid_submit_changes_no_entries_on_disk() {
     blank_text["verdict"] = json!("rewrite");
     blank_text["new_text"] = json!(" ");
     let mut missing_ref = verdict(7, "bad citation");
-    missing_ref["evidence"] = json!([{"kind":"file", "quote":"without reference"}]);
+    missing_ref["evidence"] = json!([{"kind":"file", "shows":"without reference"}]);
     let client = fixture
         .run(
             fixture.spec_value(),

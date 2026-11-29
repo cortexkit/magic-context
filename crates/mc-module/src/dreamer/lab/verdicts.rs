@@ -59,7 +59,7 @@ pub(super) fn submit(
                         return Err("confirmed must be a boolean".into());
                     }
                 }
-                entry.check(ids)?;
+                entry.check(ids, item.get("new_text").is_some())?;
                 if let Some(target) = entry.into {
                     if !active(target)? {
                         return Err(format!(
@@ -239,7 +239,7 @@ fn confidence<'de, D: Deserializer<'de>>(de: D) -> Result<u64, D::Error> {
 }
 
 impl Entry {
-    fn check(&self, ids: &[i64]) -> Result<(), String> {
+    fn check(&self, ids: &[i64], new_text_given: bool) -> Result<(), String> {
         if !ids.contains(&self.id) {
             return Err(format!("memory {} is outside the set", self.id));
         }
@@ -251,20 +251,27 @@ impl Entry {
             (_, None) => {}
             _ => return Err("into is only allowed for merge".into()),
         }
-        let needs_text = matches!(
-            self.verdict,
-            Verdict::Shorten | Verdict::Rewrite | Verdict::Merge
-        );
-        if needs_text
-            && !self
-                .new_text
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-        {
-            return Err("new_text must not be blank for shorten, rewrite or merge".into());
-        }
-        if !needs_text && self.new_text.is_some() {
-            return Err("new_text is only allowed for shorten, rewrite or merge".into());
+        let text = self.new_text.as_deref();
+        match self.verdict {
+            Verdict::Shorten | Verdict::Rewrite
+                if text.is_none_or(|text| text.trim().is_empty()) =>
+            {
+                return Err("new_text must not be blank for shorten, rewrite or merge".into());
+            }
+            Verdict::Merge if new_text_given => {
+                if self.into.is_some_and(|id| ids.contains(&id)) {
+                    return Err("the surviving memory is in your set; leave new_text out of the merge and change the survivor's text with its own verdict".into());
+                }
+                let text = text.ok_or("new_text must be a string")?;
+                if text.trim().is_empty() {
+                    return Err("new_text must not be blank when given".into());
+                }
+            }
+            Verdict::Shorten | Verdict::Rewrite | Verdict::Merge => {}
+            _ if text.is_some() => {
+                return Err("new_text is only allowed for shorten, rewrite or merge".into());
+            }
+            _ => {}
         }
         if self.note.contains(['\n', '\r']) {
             return Err("note must be one line".into());
@@ -331,8 +338,8 @@ struct Evidence {
     _kind: Kind,
     #[serde(rename = "ref")]
     _reference: String,
-    #[serde(rename = "quote")]
-    _quote: String,
+    #[serde(rename = "shows")]
+    _shows: String,
 }
 
 #[derive(Deserialize)]
@@ -343,6 +350,7 @@ enum Kind {
     Memory,
     History,
     Doc,
+    NotFound,
 }
 
 pub(super) fn schema(confirm_record_removals: bool, labelled_history: bool) -> Value {
@@ -360,16 +368,16 @@ pub(super) fn schema(confirm_record_removals: bool, labelled_history: bool) -> V
                 "id":{"type":"integer","description":"Numeric ID of the lab memory being reviewed."},
                 "verdict":{"type":"string","enum":["keep","shorten","rewrite","merge","end","retire","unsure"],"description":"Decision for the memory, from the listed choices."},
                 "confidence":{"type":"integer","minimum":1,"maximum":100,"description":"How sure you are that this verdict is right."},
-                "into":{"type":"integer","description":"Surviving memory ID, for merge only."},
-                "new_text":{"type":"string","description":"Revised text, for shorten, rewrite and merge only."},
+                "into":{"type":"integer","description":"Surviving memory ID, for merge only. The survivor keeps its own text."},
+                "new_text":{"type":"string","description":"Revised text, for shorten and rewrite. For merge, only when the surviving memory is outside your set and its text must change; otherwise leave it out and the survivor keeps its text."},
                 "life":{"type":"string","enum":["short","long"],"description":"Expected useful life of the memory, either short or long."},
                 "proof":{"type":"string","enum":["code","record","outside","none"],"description":"Type of proof for the decision, from the listed choices."},
                 "evidence":{"type":"array","description":"List of evidence objects citing what supports the decision.","items":{
-                    "type":"object","additionalProperties":false,"required":["kind","ref","quote"],
+                    "type":"object","additionalProperties":false,"required":["kind","ref","shows"],
                     "properties":{
-                        "kind":{"type":"string","enum":["file","commit","memory","history","doc"],"description":"Type of source being cited, from the listed choices."},
-                        "ref":{"type":"string","description":format!("Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as {history}, using the ref you were shown after `history:`.")},
-                        "quote":{"type":"string","description":"Excerpt from the cited source that supports the decision."}
+                        "kind":{"type":"string","enum":["file","commit","memory","history","doc","not_found"],"description":"Type of source being cited. Use not_found when the proof is that something does not exist."},
+                        "ref":{"type":"string","description":format!("Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as {history}, using the ref you were shown after `history:`. For not_found, the search you ran and where you ran it.")},
+                        "shows":{"type":"string","description":"One sentence saying what the cited source shows."}
                     }
                 }},
                 "note":{"type":"string","description":"One-line note summarizing the decision."},

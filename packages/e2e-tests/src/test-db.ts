@@ -10,8 +10,17 @@ type SqliteHandle = { exec(sql: string): unknown };
 // SQLite adapters have different option types; infer them from the supplied constructor.
 type SqliteConstructor = new (path: string, options?: any) => SqliteHandle;
 
+/** Bun's SQLite handle whose `close()` finalizes every statement and closes now; see `openTestDb`. */
+const TestDatabase: typeof Database | undefined = NativeDatabase
+	? class TestDatabase extends NativeDatabase {
+			override close(): void {
+				super.close(true);
+			}
+		}
+	: undefined;
+
 /**
- * Open a SQLite handle for an e2e test with a non-zero `busy_timeout` always set.
+ * Open a SQLite handle for an e2e test with a bounded `busy_timeout` and synchronous disposal.
  *
  * The e2e suite runs many files in parallel against a per-test shared
  * `context.db` while the plugin under test writes to the same file. A handle
@@ -24,16 +33,27 @@ type SqliteConstructor = new (path: string, options?: any) => SqliteHandle;
  * Pass an adapter's constructor as the third argument to retain its connection
  * tracking and transaction behavior while applying the same timeout policy.
  *
- * Every test that opens a DB directly (reader or writer) must use this helper
- * unless it immediately sets its own longer timeout. The test-db guard checks
- * each constructor so a bare `new Database(...)` cannot reintroduce the flake.
+ * Closing finalizes one-shot `prepare()` statements as well as cached queries.
+ * Otherwise Bun can defer the native close until garbage collection. The
+ * store uses SQLite's write-ahead log, and the last connection to close
+ * folds that log back into the database under an exclusive lock. If that
+ * late close is the last connection, it can take the lock just as a
+ * restarted host opens the store, before the host sets its busy timeout.
+ *
+ * Open test readers and writers here, or set a timeout of at least five seconds
+ * before the handle's first use. For a deliberately fail-fast connection, put
+ * `// sqlite-busy-timeout: no-wait -- <reason>` directly above the open.
  */
 export function openTestDb<C extends SqliteConstructor = typeof Database>(
 	path: string,
 	options?: ConstructorParameters<C>[1],
 	constructor?: C,
 ): InstanceType<C> {
-	const OpenDatabase = constructor ?? NativeDatabase;
+	// Bun's own handle gets the synchronous close; another adapter keeps its own.
+	const OpenDatabase =
+		constructor === undefined || (constructor as unknown) === NativeDatabase
+			? TestDatabase
+			: constructor;
 	if (!OpenDatabase)
 		throw new Error("Node test connections must supply a SQLite adapter");
 	const db =

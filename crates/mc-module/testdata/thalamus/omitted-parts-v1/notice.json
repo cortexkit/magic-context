@@ -1,0 +1,82 @@
+{
+  "harness": "opencode2",
+  "method": "compaction.notice",
+  "params": {
+    "conditions": {
+      "context_window": 32768,
+      "model": {
+        "model": "probe",
+        "provider": "probe"
+      },
+      "output_reserve": 1024,
+      "rules": {
+        "history_edit_cost": "suffix",
+        "signed_parts": "none"
+      },
+      "system_tokens": {
+        "count": 6,
+        "exact": false
+      },
+      "tools_tokens": {
+        "count": 207,
+        "exact": false
+      }
+    },
+    "entries": [
+      {
+        "digest": "85b1472a47eca4ae46b87985a6f0de65f040cd6059f34e4e1d71e85157a9bc69",
+        "mid": "msg_223188add001A4uJEU0LOVlzS0",
+        "ordinal": 2,
+        "parts": [
+          {
+            "call_id": "call_unrun",
+            "digest": "d04667a27a755290ea0467bb9932c84ea08fad591fa7563d8c336ec3d9bab340",
+            "id": "1",
+            "input": {},
+            "kind": "tool",
+            "name": "bash",
+            "omitted": true,
+            "output_bytes": 32,
+            "status": "error"
+          }
+        ],
+        "role": "assistant",
+        "written_at": 1795885140789
+      },
+      {
+        "digest": "f9d628a2cf70d4b8cd0cdd33a0ef4db20697abe3623a1abe6163eb2c57c972b9",
+        "mid": "msg_22318963c001j4T3S1n56KoKd4",
+        "ordinal": 3,
+        "parts": [
+          {
+            "digest": "18a16e0e2df9903c776eee0eb18c2b7753af4560ea06038296ebb2793a9067d3",
+            "id": "text",
+            "kind": "text",
+            "tag": 2,
+            "text": "Continue with the example.",
+            "tokens": {
+              "count": 8
+            }
+          }
+        ],
+        "role": "user",
+        "written_at": 1795885143778
+      }
+    ],
+    "events": [
+      {
+        "event": "transcript_changed",
+        "from_ordinal": 2
+      }
+    ],
+    "newest": {
+      "digest": "f9d628a2cf70d4b8cd0cdd33a0ef4db20697abe3623a1abe6163eb2c57c972b9",
+      "mid": "msg_22318963c001j4T3S1n56KoKd4",
+      "ordinal": 3
+    },
+    "seq": 2,
+    "token_family": "o200k/1",
+    "token_family_exact": false
+  },
+  "session": "ses_omittedparts"
+}

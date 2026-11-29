@@ -288,6 +288,7 @@ fn head_bytes_match_the_build_before_summary_attribution_was_shared() {
 
     if let Some(path) = std::env::var_os("MC_HEAD_BYTES_OUT") {
         std::fs::write(path, serde_json::to_string_pretty(&states).unwrap()).unwrap();
+        drop((session, restored, store));
         std::fs::remove_dir_all(dir).unwrap();
         return;
     }
@@ -325,6 +326,7 @@ fn head_bytes_match_the_build_before_summary_attribution_was_shared() {
         .query_row("SELECT state FROM sessions", [], |row| row.get(0))
         .unwrap();
     assert_eq!(saved, last["state"].as_str().unwrap());
+    drop((session, restored, store, earlier));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -412,7 +414,7 @@ fn a_baseline_from_the_decay_curve_build_replays_byte_identical_until_a_fold() {
     restored.fold_due = true;
     record("fold", &mut restored, &settings, &store, &dir);
     assert_ne!(history(&restored.baseline.as_ref().unwrap().m0), block);
-    drop(restored);
+    drop((restored, session, store));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

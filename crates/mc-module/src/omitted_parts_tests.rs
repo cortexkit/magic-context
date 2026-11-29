@@ -374,7 +374,10 @@ fn historian_cached_window_rewinds_before_first_visible_block_on_replacement() {
         Role::User,
         vec![line("replacement", 2, "A new question from the person.")],
     );
-    let counter = crate::count::Counter::for_model(None);
+    // The exact-count path uses cached block boundaries. The fallback can
+    // re-read the block's text and recover a row even when its role was lost.
+    let counter = crate::count::Counter::for_model(Some("anthropic/claude-opus-5-5"));
+    assert!(counter.family().is_some());
     let mut window = Window::default();
     let mut counts = chunk::CountCache::default();
     window.sync(&entries, 1, None, 1, counter, &mut counts);
@@ -504,8 +507,10 @@ async fn check_settlement(elide_suffix: bool) {
         .contains("2 tags stamped"));
     assert_eq!(session.queued, queued);
     assert!(session.app.stamps.contains_key(&running));
+    assert!(app_bucket(&session.app_snapshot(), "tool_calls_results") > 0);
     session.pending_keep = Some(queued);
     client.reads.lock().unwrap().clear();
+    let _ = session.search_mark();
     *client.entries.lock().unwrap() = std::iter::once(prefix)
         .chain(after.entries.clone())
         .collect();
@@ -513,6 +518,7 @@ async fn check_settlement(elide_suffix: bool) {
         after.entries.clear();
     }
     session.notice(&client, &settings, after).await;
+    assert_eq!(session.search_mark().from, Some(2));
     {
         let reads = client.reads.lock().unwrap();
         if elide_suffix {
@@ -554,6 +560,7 @@ async fn check_settlement(elide_suffix: bool) {
     assert!(!costs.contains_key(&running));
     assert!(costs[&later] > 0);
     let snapshot = session.app_snapshot();
+    assert_eq!(app_bucket(&snapshot, "tool_calls_results"), 0);
     let row = &snapshot.messages["reply"].row;
     assert_eq!(row["parts"]["stamped"], 0);
     assert_eq!(row["items"][1]["not_sent"], true);
@@ -670,10 +677,22 @@ async fn published_omitted_part_refusal_blames_only_the_named_part() {
     ] {
         let (mut session, client, _, _, _) = fixture();
         session.queued.extend([target.clone(), other.clone()]);
-        session.next_covered = vec![target.clone()];
+        session.next_covered = vec![target.clone(), other.clone()];
+        let mut edits = request.view.edits.clone();
+        edits.push(cortexkit_role_compaction::view::Edit::new(
+            request.view.version,
+            EditOp::Drop {
+                mid: other.0.clone(),
+                part: Some(other.1.clone()),
+            },
+        ));
         *client.refuse.lock().unwrap() = true;
         *client.refusal.lock().unwrap() = Some(refusal);
-        assert!(!session.publish(&client, request.view.clone()).await);
+        assert!(
+            !session
+                .publish(&client, View::seal(request.view.version, edits))
+                .await
+        );
         assert!(session.latest.is_none());
         assert_eq!(
             session.queued,
@@ -1428,4 +1447,374 @@ fn semantic_tail_weight(entry: &Entry) -> u64 {
         3 => 1_000,
         _ => 5,
     }
+}
+
+async fn held_running_call() -> (Session, Client, Settings, NoticeRequest) {
+    let (mut before, mut after) = settlement_vector();
+    let (mut session, client, route, mut setup, settings) = fixture();
+    let prefix = text(1, "prefix");
+    *client.entries.lock().unwrap() = vec![prefix.clone()];
+    setup.newest = Some(cursor(&prefix));
+    let features = session.features;
+    session
+        .setup(&client, &settings, &route, &setup, features)
+        .await;
+    before.conditions = session.conditions.clone();
+    after.conditions = before.conditions.clone();
+    client
+        .entries
+        .lock()
+        .unwrap()
+        .extend(before.entries.clone());
+    session.notice(&client, &settings, before).await;
+    *client.entries.lock().unwrap() = std::iter::once(prefix)
+        .chain(after.entries.clone())
+        .collect();
+    (session, client, settings, after)
+}
+
+#[tokio::test]
+async fn settlement_clears_older_offers_coverage_and_waiting_drops_before_refusal() {
+    let (mut session, client, settings, after) = held_running_call().await;
+    let running = ("reply".to_owned(), "pending".to_owned());
+    let later = ("queued".to_owned(), "queued-text".to_owned());
+    session.queued.extend([running.clone(), later.clone()]);
+    session.app.stamps.insert(running.clone(), 12);
+    session.app.stamps.insert(later.clone(), 13);
+    // A rollback is driven by its saved bookkeeping, not by scanning the view.
+    let view = View::seal(1, vec![]);
+    session.next_covered = vec![running.clone(), later.clone()];
+    session.accept(view.clone());
+    session.notice(&client, &settings, after).await;
+
+    let pending = session
+        .unconfirmed
+        .first()
+        .expect("the older offer is unsettled");
+    assert_eq!(pending.covered.as_slice(), std::slice::from_ref(&later));
+    assert_eq!(pending.before.queued, BTreeSet::from([later.clone()]));
+    // Check the refusal path itself, before a subsequent notice can prune the queue again.
+    session.settle_unconfirmed(
+        None,
+        &[(
+            view.version,
+            ViewRefusal::UnknownPart {
+                mid: later.0.clone(),
+                part: later.1.clone(),
+            },
+        )],
+    );
+    assert!(session.unconfirmed.is_empty());
+    assert_eq!(session.queued, BTreeSet::from([later]));
+    assert!(!session.app.stamps.contains_key(&running));
+    let reply = &session.app_snapshot().messages["reply"].row;
+    assert_eq!(reply["parts"]["stamped"], 0);
+    assert_eq!(reply["items"][1]["state"], "live");
+    assert_eq!(reply["items"][1]["not_sent"], true);
+}
+
+#[tokio::test]
+async fn settlement_forgets_the_calls_refusal_penalty_and_cached_output() {
+    let (mut session, client, settings, after) = held_running_call().await;
+    let running = ("reply".to_owned(), "pending".to_owned());
+    let later = ("queued".to_owned(), "queued-text".to_owned());
+    for key in [&running, &later] {
+        session.refused_once.insert(key.clone());
+        session
+            .image_outputs
+            .insert(key.clone(), "Cached output".into());
+    }
+    session.notice(&client, &settings, after).await;
+    assert_eq!(session.refused_once, BTreeSet::from([later.clone()]));
+    assert_eq!(session.image_outputs.keys().collect::<Vec<_>>(), [&later]);
+}
+
+#[tokio::test]
+async fn a_waiting_view_is_not_reoffered_after_its_target_is_known_omitted() {
+    let (mut session, client, settings, after) = held_running_call().await;
+    session.notice(&client, &settings, after).await;
+    let view = View::seal(
+        1,
+        vec![cortexkit_role_compaction::view::Edit::new(
+            1,
+            EditOp::Drop {
+                mid: "reply".into(),
+                part: Some("pending".into()),
+            },
+        )],
+    );
+    session.accept(view);
+    session
+        .offer_unconfirmed_again(&client, StatedView::Now(None))
+        .await;
+    assert!(client.offered.lock().unwrap().is_empty());
+    assert!(session.latest.is_none());
+}
+
+#[test]
+fn a_prefix_ride_does_not_add_a_drop_for_an_omitted_part() {
+    use crate::view_builder::{next_view_with_riders, RideDrops, ValidationCache, ViewPolicy};
+    let entries = [
+        row(
+            1,
+            Role::Assistant,
+            vec![omit(call("omitted", 0, "read", ToolStatus::Error))],
+        ),
+        text(2, "Later"),
+    ];
+    let rules = ProviderRules::new(SignedParts::None, EditCost::Suffix);
+    let changes = next_view_with_riders(
+        None,
+        &entries,
+        vec![],
+        ViewPolicy {
+            force: false,
+            rules: &rules,
+            version: 1,
+            built_through: None,
+            new_signed: None,
+            signed_floor: None,
+        },
+        |_| false,
+        &mut ValidationCache::default(),
+        RideDrops {
+            parts: &[("m1".into(), "omitted".into())],
+            prefix_changes: true,
+        },
+    );
+    assert_eq!(changes, Ok(None));
+}
+
+#[tokio::test]
+async fn setup_prunes_marks_restored_before_a_settlement_while_offline() {
+    let (mut original, _, _, _, _) = fixture();
+    let running = ("reply".to_owned(), "pending".to_owned());
+    let later = ("queued".to_owned(), "queued-text".to_owned());
+    original.queued.extend([running.clone(), later.clone()]);
+    original.app.stamps.insert(running.clone(), 12);
+    original.app.stamps.insert(later.clone(), 13);
+    let (mut resumed, client, route, mut setup, settings) = fixture();
+    resumed.restore(original.durable());
+    let (_, after) = settlement_vector();
+    *client.entries.lock().unwrap() = std::iter::once(text(1, "prefix"))
+        .chain(after.entries)
+        .collect();
+    setup.newest = after.newest;
+    let features = resumed.features;
+    resumed
+        .setup(&client, &settings, &route, &setup, features)
+        .await;
+    // Setup can be followed by an app read without any notice to prune this key.
+    assert_eq!(resumed.queued, BTreeSet::from([later.clone()]));
+    assert!(!resumed.app.stamps.contains_key(&running));
+    assert!(resumed.app.stamps.contains_key(&later));
+}
+
+fn session_ending_in_an_unsent_reply() -> (Session, Client, Settings) {
+    let (mut session, client, _, _, settings) = fixture();
+    session.index.extend([
+        text(1, "visible"),
+        row(
+            2,
+            Role::Assistant,
+            vec![omit(line("cut", 0, "Unsent reply"))],
+        ),
+    ]);
+    (session, client, settings)
+}
+
+#[tokio::test]
+async fn a_no_progress_wait_records_the_last_carried_entry() {
+    let (mut session, client, settings) = session_ending_in_an_unsent_reply();
+    session
+        .summary_finished(&client, &settings, Ok(None), 100)
+        .await;
+    assert_eq!(session.no_progress, Some(("visible".into(), false)));
+    session.index.extend([row(
+        3,
+        Role::Assistant,
+        vec![omit(line("another", 0, "Also unsent"))],
+    )]);
+    assert!(session.waits_for_new_history(false));
+}
+
+fn closing_account_wait() -> crate::summary::account_wait::AccountWait {
+    use crate::summary::account_wait::{AccountWait, SendKind};
+    AccountWait {
+        code: "account_limit_exhausted".into(),
+        until_ms: i64::MAX,
+        at_ms: crate::summary::account_wait::now_ms(),
+        send: SendKind::TurnOne,
+        refusal: None,
+    }
+}
+
+#[test]
+fn an_unsent_reply_does_not_earn_another_emergency_try_during_an_account_wait() {
+    let (mut session, _, _) = session_ending_in_an_unsent_reply();
+    session.account_refused(closing_account_wait());
+    session.account_wait.as_mut().unwrap().emergency_at = Some("visible".into());
+    assert!(session.account_wait_admits(95.0).is_none());
+    session.index.extend([text(3, "new visible prompt")]);
+    assert!(
+        matches!(session.account_wait_admits(95.0), Some(AccountAdmit::Emergency(Some(mid))) if mid == "new visible prompt")
+    );
+}
+
+#[tokio::test]
+async fn an_unrun_summary_uses_the_last_carried_entry_for_its_emergency_try() {
+    let (mut session, client, settings) = session_ending_in_an_unsent_reply();
+    session.run_start = Some(RunStart {
+        lift: None,
+        emergency: true,
+    });
+    session
+        .summary_finished(
+            &client,
+            &settings,
+            Err(run::SummaryError::AccountWait(closing_account_wait())),
+            100,
+        )
+        .await;
+    assert_eq!(
+        session.account_wait.unwrap().emergency_at.as_deref(),
+        Some("visible")
+    );
+}
+
+#[tokio::test]
+async fn a_paid_summary_uses_the_last_carried_entry_for_its_emergency_try() {
+    let (mut session, client, settings) = session_ending_in_an_unsent_reply();
+    session.run_start = Some(RunStart {
+        lift: None,
+        emergency: true,
+    });
+    session
+        .summary_finished(
+            &client,
+            &settings,
+            Err(run::SummaryError::PaidThenWait {
+                error: "the paid summary could not finish".into(),
+                wait: closing_account_wait(),
+            }),
+            100,
+        )
+        .await;
+    assert_eq!(
+        session.account_wait.unwrap().emergency_at.as_deref(),
+        Some("visible")
+    );
+}
+
+#[tokio::test]
+async fn settlement_discards_a_held_summary_of_the_previous_transcript() {
+    for settled in [false, true] {
+        let (mut session, client, settings, after) = held_running_call().await;
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(
+            ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap(),
+        );
+        session.db = Some(db.clone());
+        let covered = session.index.entries().to_vec();
+        let before_store = || {
+            db.with_connection(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM compartments", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            })
+            .unwrap()
+        };
+        let compartment = serde_json::from_value(json!({
+            "sequence": 0, "start_message": 2, "end_message": 3,
+            "start_message_id": "reply", "end_message_id": "queued",
+            "title": "Earlier work", "content": "The read ran.", "p1": "Earlier work."
+        }))
+        .unwrap();
+        session.summarizing = true;
+        let result = run::Summarized {
+            telemetry: None,
+            validated: crate::summary::validate::ValidatedChunk {
+                compartments: vec![compartment],
+                ..Default::default()
+            },
+            source: run::PublicationSource::new(2, 4, &covered),
+            publication: None,
+            continuation: None,
+        };
+        // Keep the completed run held when its first validation read is unavailable.
+        client
+            .pages
+            .lock()
+            .unwrap()
+            .push_back(Err(crate::client::ClientError::new("read unavailable")));
+        session
+            .summary_finished(&client, &settings, Ok(Some(result)), 100)
+            .await;
+        assert!(session.has_pending_publication());
+        assert_eq!(before_store(), 0);
+        if settled {
+            session.notice(&client, &settings, after).await;
+        } else {
+            *client.entries.lock().unwrap() = covered;
+        }
+        session.retry_summary_publication(&client, 200).await;
+        assert!(!session.has_pending_publication());
+        assert_eq!(before_store(), i64::from(!settled));
+        assert_eq!(session.summaries.len(), usize::from(!settled));
+    }
+}
+
+fn app_bucket(snapshot: &crate::app_read::Rendered, name: &str) -> u64 {
+    let breakdown = snapshot.breakdown.to_value();
+    breakdown["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["part"] == name)
+        .and_then(|part| part["tokens"].as_u64())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn omitted_reasoning_is_unweighed_and_recovers_only_its_label() {
+    use cortexkit_role_compaction::tokens::ReasoningTokens;
+    let reasoning = |id, size| {
+        Part::new(
+            id,
+            PartBody::Reasoning {
+                text: None,
+                text_bytes: Some(size),
+            },
+        )
+    };
+    let (mut session, client, _, _, settings) = fixture();
+    let mut reply = row(
+        1,
+        Role::Assistant,
+        vec![
+            omit(reasoning("unsent", 32_000)),
+            reasoning("carried", 4_000),
+        ],
+    );
+    reply.reasoning_tokens = Some(ReasoningTokens::new(1_001, true));
+    *client.entries.lock().unwrap() = vec![reply.clone()];
+    session.index.extend_counted([reply], Some("claude-v5/1"));
+    session.index_ready = true;
+    let snapshot = session.app_snapshot();
+    let items = &snapshot.messages["m1"].row["items"];
+    assert_eq!(items[0]["tokens"], 0);
+    assert_eq!(items[0]["not_sent"], true);
+    assert_eq!(items[1]["tokens"], 1_001);
+    assert!(items[1].get("not_sent").is_none());
+    assert_eq!(app_bucket(&snapshot, "reasoning"), 1_001);
+    assert_eq!(app_bucket(&snapshot, "history_raw"), 0);
+    assert_eq!(app_bucket(&snapshot, "tool_calls_results"), 0);
+    let recovered = session
+        .tool(&client, &settings, "ctx_expand", &json!({"message":1}))
+        .await
+        .unwrap();
+    assert_eq!(
+        recovered,
+        "[1] A (assistant) — full recovery:\n\n(not sent to the model)"
+    );
 }

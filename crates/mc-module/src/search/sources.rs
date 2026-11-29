@@ -1064,6 +1064,11 @@ pub(super) fn search_chunks_in_project(
     )
 }
 
+#[cfg(not(test))]
+type ChunkBlob = Vec<u8>;
+#[cfg(test)]
+use chunk_tests::CountedBlob as ChunkBlob;
+
 fn search_chunks_scoped(
     conn: &Connection,
     session: ChunkSession<'_>,
@@ -1083,10 +1088,10 @@ fn search_chunks_scoped(
         i64,
         Option<i64>,
         Option<i64>,
-        Vec<u8>,
+        ChunkBlob,
         (i64, i64),
     );
-    let read = || -> rusqlite::Result<Vec<Row>> {
+    let read = || -> rusqlite::Result<BTreeMap<i64, ChunkHit>> {
         let mut statement = conn.prepare_cached(
             "SELECT e.compartment_id, c.title, c.start_message, c.end_message,
                     start_map.message_time_ms, end_map.message_time_ms, e.vector, e.start_ordinal, e.end_ordinal
@@ -1109,7 +1114,7 @@ fn search_chunks_scoped(
                 semantic.chunk_model_id,
                 session.check_harness
             ],
-            |row| {
+            |row| -> rusqlite::Result<Row> {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
@@ -1122,44 +1127,48 @@ fn search_chunks_scoped(
                 ))
             },
         )?;
-        rows.collect()
-    };
-    let mut best: BTreeMap<i64, ChunkHit> = BTreeMap::new();
-    for (id, title, start, end, start_time, end_time, blob, window) in read().unwrap_or_default() {
-        if end > cutoff {
-            continue;
-        }
-        if let Some(dates) = dates {
-            match (start_time, end_time) {
-                (Some(start_time), Some(end_time))
-                    if start_time <= dates.to && end_time >= dates.from => {}
-                _ => continue,
+        // A session's vector blobs can total hundreds of megabytes. Score each
+        // row as SQLite reads it and keep only the best hit for each summary.
+        let mut best: BTreeMap<i64, ChunkHit> = BTreeMap::new();
+        for row in rows {
+            let (id, title, start, end, start_time, end_time, blob, window) = row?;
+            if end > cutoff {
+                continue;
+            }
+            if let Some(dates) = dates {
+                match (start_time, end_time) {
+                    (Some(start_time), Some(end_time))
+                        if start_time <= dates.to && end_time >= dates.from => {}
+                    _ => continue,
+                }
+            }
+            let Some(vector) = embedding::decode(blob.as_ref()) else {
+                continue;
+            };
+            let score = embedding::similarity(semantic.vector, &vector);
+            if score <= 0.0 {
+                continue;
+            }
+            if best.get(&id).is_none_or(|existing| score > existing.score) {
+                best.insert(
+                    id,
+                    ChunkHit {
+                        compartment_id: id,
+                        title,
+                        start,
+                        end,
+                        window,
+                        score,
+                        match_type: "semantic",
+                        snippet: None,
+                    },
+                );
             }
         }
-        let Some(vector) = embedding::decode(&blob) else {
-            continue;
-        };
-        let score = embedding::similarity(semantic.vector, &vector);
-        if score <= 0.0 {
-            continue;
-        }
-        if best.get(&id).is_none_or(|existing| score > existing.score) {
-            best.insert(
-                id,
-                ChunkHit {
-                    compartment_id: id,
-                    title,
-                    start,
-                    end,
-                    window,
-                    score,
-                    match_type: "semantic",
-                    snippet: None,
-                },
-            );
-        }
-    }
-    let mut hits: Vec<ChunkHit> = best.into_values().collect();
+        Ok(best)
+    };
+    // A failed read gives no hits, even if earlier rows scored successfully.
+    let mut hits: Vec<ChunkHit> = read().unwrap_or_default().into_values().collect();
     hits.sort_by(|left, right| {
         right
             .score
@@ -1192,3 +1201,7 @@ pub fn count_retrievals(conn: &mut Connection, ids: &[i64]) -> rusqlite::Result<
     }
     tx.commit()
 }
+
+#[cfg(test)]
+#[path = "sources_chunk_tests.rs"]
+mod chunk_tests;
