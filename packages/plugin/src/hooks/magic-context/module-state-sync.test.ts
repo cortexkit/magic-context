@@ -1037,7 +1037,7 @@ it("AFT warm inventory sends only boundary-owned seeds with one raw batch", asyn
         },
     });
     if (process.env.MC_STATE_SYNC_TIMING_FIXTURE === "1") {
-        flushLogger();
+        await flushLogger();
         console.log(
             readFileSync(getLogFilePath(), "utf8")
                 .split("\n")
@@ -1054,7 +1054,7 @@ it("AFT warm inventory sends only boundary-owned seeds with one raw batch", asyn
     expect(timing.tags).toBe(282);
     expect(timing.bytes).toBeLessThan(30000);
     if (process.env.MC_STATE_SYNC_TIMING_FIXTURE === "1") {
-        flushLogger();
+        await flushLogger();
         const line = readFileSync(getLogFilePath(), "utf8")
             .split("\n")
             .find((line) => line.includes("stage=rust.state_sync_detail"));

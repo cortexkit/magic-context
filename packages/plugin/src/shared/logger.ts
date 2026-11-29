@@ -27,7 +27,8 @@ interface AppendBatch {
 }
 
 let pendingAppend: AppendBatch | null = null;
-let followUpFlush: "sync" | "async" | null = null;
+let followUpFlush = false;
+let explicitFlushWaiters: Array<(written: boolean) => void> = [];
 
 function boundBuffer(): void {
     while (bufferedBytes > MAX_BUFFERED_BYTES && buffer.length > 0) {
@@ -194,19 +195,26 @@ function finishAppend(batch: AppendBatch, error: unknown): void {
     }
 
     const next = followUpFlush;
-    followUpFlush = null;
-    if (next) flush(next === "sync");
+    followUpFlush = false;
+    if (explicitFlushWaiters.length > 0) {
+        const waiters = explicitFlushWaiters;
+        explicitFlushWaiters = [];
+        const written = flush(true);
+        for (const resolve of waiters) resolve(written);
+    } else if (next) {
+        flush(false);
+    }
 }
 
-function flush(synchronous: boolean, allowRotation = true): void {
+function flush(synchronous: boolean, allowRotation = true): boolean {
     if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
     }
-    if (buffer.length === 0 && droppedLines === 0) return;
+    if (buffer.length === 0 && droppedLines === 0) return true;
     if (pendingAppend) {
-        if (synchronous || !followUpFlush) followUpFlush = synchronous ? "sync" : "async";
-        return;
+        followUpFlush = true;
+        return false;
     }
     const notice = droppedLines
         ? `[${new Date().toISOString()}] [magic-context][global] logger dropped ${droppedLines} ${droppedLines === 1 ? "line" : "lines"}: buffer exceeded ${MAX_BUFFERED_BYTES} bytes while writes were pending\n`
@@ -253,7 +261,9 @@ function flush(synchronous: boolean, allowRotation = true): void {
         }
     } catch (error) {
         recordFailedAppend(error);
+        return false;
     }
+    return true;
 }
 
 function tailContainsBatch(logFile: string, data: Buffer): boolean {
@@ -384,9 +394,10 @@ export function getLoggerDiagnostics(): LoggerDiagnostics {
     };
 }
 
-/** If an append is pending, flush after its callback. */
-export function flushLogger(): void {
-    flush(true);
+/** Wait for the current append, then write the buffer. Return false on a write error. */
+export async function flushLogger(): Promise<boolean> {
+    if (!pendingAppend) return flush(true);
+    return new Promise((resolve) => explicitFlushWaiters.push(resolve));
 }
 
 /**

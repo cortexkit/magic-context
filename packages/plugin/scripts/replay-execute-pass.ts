@@ -211,7 +211,7 @@ const transform = createTransform({
 console.error(`warming with a defer pass over ${messages.length} visible messages`);
 await transform({}, { messages: structuredClone(messages) });
 const logPath = process.env.MAGIC_CONTEXT_LOG_PATH ?? "";
-flushLogger();
+await flushLogger();
 const warmLogBytes = existsSync(logPath) ? readFileSync(logPath, "utf8").length : 0;
 hostCalls.length = 0;
 
@@ -255,7 +255,7 @@ const sha256 = createHash("sha256").update(JSON.stringify(output.messages)).dige
 const lsof = execFileSync("lsof", ["-nP", "-p", String(process.pid)], { encoding: "utf8" })
     .split("\n")
     .filter((line) => /\.db\b/.test(line));
-flushLogger();
+await flushLogger();
 const stages: Array<[string, number]> = [];
 for (const line of readFileSync(logPath, "utf8").slice(warmLogBytes).split("\n")) {
     if (!line.includes(sessionId)) continue;

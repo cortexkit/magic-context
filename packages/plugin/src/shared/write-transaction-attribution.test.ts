@@ -188,7 +188,7 @@ describe("write transaction attribution fences", () => {
                 timing.logSlowWriteTransaction(site, 1_000, 1_000, 2_100);
                 timing.logSlowWriteTransaction(site, 2_000, 1_000, 2_100);
             }
-            logger.flushLogger();
+            await logger.flushLogger();
         `;
         const child = Bun.spawn({
             windowsHide: true,

@@ -32,6 +32,7 @@ type RotationScenarioResult = {
 };
 
 type RetryScenarioResult = { content: string; failed: number };
+type ExplicitRetryScenarioResult = RetryScenarioResult & { firstWrite: boolean; retry: boolean };
 
 type HotPathScenarioResult = {
     statCalls: number;
@@ -183,23 +184,23 @@ if (scenario.startsWith("async-")) {
 } else if (scenario === "retry") {
     logger.log("first buffered line");
     logger.log("second buffered line");
-    logger.flushLogger();
+    const firstWrite = await logger.flushLogger();
     const failed = logger.getLoggerDiagnostics().swallowedWriteCount;
     logger.log("third buffered line");
-    logger.flushLogger();
-    console.log(JSON.stringify({ content: fs.readFileSync(logPath, "utf8"), failed }));
+    const retry = await logger.flushLogger();
+    console.log(JSON.stringify({ content: fs.readFileSync(logPath, "utf8"), failed, firstWrite, retry }));
 } else if (scenario === "oversized") {
     logger.log("x".repeat(2_000_000));
-    logger.flushLogger();
+    await logger.flushLogger();
     console.log(JSON.stringify({ content: fs.readFileSync(logPath, "utf8"), failed: logger.getLoggerDiagnostics().swallowedWriteCount }));
 } else if (scenario === "bounded") {
     const failedPath = path.join(root, "unwritable-target");
     fs.mkdirSync(failedPath);
     process.env.MAGIC_CONTEXT_LOG_PATH = failedPath;
     for (let i = 0; i < 100; i++) logger.log("line-" + i + "-" + "x".repeat(20_000));
-    logger.flushLogger();
+    await logger.flushLogger();
     process.env.MAGIC_CONTEXT_LOG_PATH = logPath;
-    logger.flushLogger();
+    await logger.flushLogger();
     console.log(JSON.stringify({ content: fs.readFileSync(logPath, "utf8"), failed: logger.getLoggerDiagnostics().swallowedWriteCount }));
 } else if (scenario === "rotation") {
     const maxLogBytes = 32 * 1024 * 1024;
@@ -209,7 +210,7 @@ if (scenario.startsWith("async-")) {
     fs.writeFileSync(logPath + ".1", "prior predecessor");
 
     logger.log("after first rotation");
-    logger.flushLogger();
+    await logger.flushLogger();
     const firstCurrent = fs.readFileSync(logPath, "utf8");
     const firstPredecessorFirstByte = fs.readFileSync(logPath + ".1")[0];
 
@@ -218,10 +219,10 @@ if (scenario.startsWith("async-")) {
     fs.writeFileSync(logPath, Buffer.alloc(maxLogBytes, "n"));
     process.env.MAGIC_CONTEXT_LOG_PATH = path.join(root, "alternate.log");
     logger.log("alternate path");
-    logger.flushLogger();
+    await logger.flushLogger();
     process.env.MAGIC_CONTEXT_LOG_PATH = logPath;
     logger.log("after second rotation");
-    logger.flushLogger();
+    await logger.flushLogger();
 
     const predecessorPath = logPath + ".1";
     console.log(JSON.stringify({
@@ -242,7 +243,7 @@ if (scenario.startsWith("async-")) {
     fs.chmodSync(logPath, 0o600);
     // This process now caches a size just under the bound.
     logger.log("cached size");
-    logger.flushLogger();
+    await logger.flushLogger();
 
     // Another process sharing the file rotates it: the full log becomes the
     // predecessor and the current file starts over.
@@ -251,7 +252,7 @@ if (scenario.startsWith("async-")) {
 
     // A line that crosses the bound only by this process's stale cached size.
     logger.log("x".repeat(400));
-    logger.flushLogger();
+    await logger.flushLogger();
     console.log(JSON.stringify({
         current: fs.readFileSync(logPath, "utf8"),
         predecessorFirstByte: fs.readFileSync(logPath + ".1")[0],
@@ -260,7 +261,7 @@ if (scenario.startsWith("async-")) {
 } else if (scenario === "hot-path") {
     for (let index = 0; index < 20; index++) {
         logger.log("hot-path-" + index);
-        logger.flushLogger();
+        await logger.flushLogger();
     }
     console.log(JSON.stringify({ statCalls }));
 } else {
@@ -269,14 +270,14 @@ if (scenario.startsWith("async-")) {
         "tokens.input=45000 api_key=sk-proj-abcdefghijklmnopqrstuvwxyzABCDEFGH",
         { authorization: "Bearer abcdefghijklmnop", totalInputTokens: 132000 },
     );
-    logger.flushLogger();
+    await logger.flushLogger();
     const healthyDiagnostics = logger.getLoggerDiagnostics();
 
     const logDirectory = path.dirname(logPath);
     if (scenario === "recovery") {
         fs.rmSync(logDirectory, { recursive: true, force: true });
         logger.log("second");
-        logger.flushLogger();
+        await logger.flushLogger();
     }
 
     // A directory used as the file target makes append fail deterministically on every platform.
@@ -284,7 +285,7 @@ if (scenario.startsWith("async-")) {
     fs.mkdirSync(failedPath, { recursive: true });
     process.env.MAGIC_CONTEXT_LOG_PATH = failedPath;
     logger.log("failed write");
-    logger.flushLogger();
+    await logger.flushLogger();
     const failedDiagnostics = logger.getLoggerDiagnostics();
 
     const content = fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
@@ -474,7 +475,9 @@ describe("logger", () => {
     });
 
     test("retries the whole buffered batch after a transient append failure", async () => {
-        const result = await runLoggerScenario<RetryScenarioResult>("retry");
+        const result = await runLoggerScenario<ExplicitRetryScenarioResult>("retry");
+        expect(result.firstWrite).toBe(false);
+        expect(result.retry).toBe(true);
         expect(result.failed).toBe(1);
         expect(result.content).toContain("first buffered line");
         expect(result.content).toContain("second buffered line");

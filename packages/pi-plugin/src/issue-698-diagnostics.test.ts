@@ -159,7 +159,7 @@ const changed = structuredClone(managed);
 changed[1].content[0].id = 'PRIVATE_ACTUAL_ID';
 emit('before_provider_request', { payload: { messages: changed } });
 emit('before_provider_request', { payload: { messages: changed } });
-flushLogger();
+await flushLogger();
 console.log(JSON.stringify({ path: getLogFilePath(), aborts, blocked, entries: entries.length }));
 `;
 

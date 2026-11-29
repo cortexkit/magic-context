@@ -552,7 +552,7 @@ async function main(): Promise<void> {
 				});
 			if (options.stepwise) console.log("PERF_DONE");
 		}
-		flushLogger();
+		await flushLogger();
 		const decisionLines = readFileSync(getLogFilePath())
 			.subarray(logStart)
 			.toString("utf8")

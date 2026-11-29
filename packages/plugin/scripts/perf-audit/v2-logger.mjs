@@ -18,11 +18,11 @@ process.env.MAGIC_CONTEXT_STORAGE_DIR = join(root, "mc");
 const { flushLogger, getLogFilePath, log } = await import("../../src/shared/logger");
 
 const lines = () => readFileSync(getLogFilePath(), "utf8").trimEnd().split("\n").length;
-function measure(label, expectedLines, run) {
-    run();
+async function measure(label, expectedLines, run) {
+    await run();
     const before = lines();
     const start = performance.now();
-    for (let i = 0; i < 100; i++) run();
+    for (let i = 0; i < 100; i++) await run();
     const elapsed = performance.now() - start;
     const written = lines() - before;
     assert.equal(written, expectedLines * 100, "The real logger did not write the measured lines");
@@ -33,19 +33,19 @@ function measure(label, expectedLines, run) {
 
 console.log(`bun=${Bun.version} platform=${process.platform} private log root=${root}`);
 try {
-    measure("V2-12 50 real log lines including synchronous buffer flush", 50, () => {
+    await measure("V2-12 50 real log lines including flush completion", 50, () => {
         for (let i = 0; i < 50; i++) log("[transform] timing /tmp/example 1.25 ms");
-        flushLogger();
+        return flushLogger();
     });
     const objects = Array.from({ length: 50 }, () => ({
         path: "/tmp/example",
         message: "safe diagnostic text",
     }));
-    measure("V2-12 50-object log payload including synchronous flush", 1, () => {
+    await measure("V2-12 50-object log payload including flush completion", 1, () => {
         log("[transform] timings", objects);
-        flushLogger();
+        return flushLogger();
     });
 } finally {
-    flushLogger();
+    await flushLogger();
     rmSync(root, { recursive: true, force: true });
 }

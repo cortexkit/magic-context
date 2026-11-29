@@ -199,6 +199,6 @@ try {
 } finally {
     resetLkgSlotsForTest();
     db.close();
-    flushLogger();
+    await flushLogger();
     rmSync(root, { recursive: true, force: true });
 }

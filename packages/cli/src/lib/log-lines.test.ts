@@ -257,7 +257,7 @@ describe("parseLogLine", () => {
                         "-e",
                         `const {sessionLog, flushLogger} = await import(${JSON.stringify(loggerPath)});
                      Date.prototype.toISOString = () => "2026-09-05T10:41:03.130Z";
-                     sessionLog("ses_opaque", ${JSON.stringify(body)}); flushLogger();`,
+                      sessionLog("ses_opaque", ${JSON.stringify(body)}); await flushLogger();`,
                     ],
                     {
                         windowsHide: true,

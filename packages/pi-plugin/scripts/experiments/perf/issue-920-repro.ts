@@ -224,9 +224,9 @@ async function runPass(entries: SessionEntry[]) {
 		error = caught instanceof Error ? caught.message : String(caught);
 	}
 	const handlerMs = performance.now() - started;
-	flushLogger();
+	await flushLogger();
 	await new Promise((r) => setTimeout(r, 200));
-	flushLogger();
+	await flushLogger();
 	const log = existsSync(logPath)
 		? readFileSync(logPath, "utf8").slice(logStart)
 		: "";

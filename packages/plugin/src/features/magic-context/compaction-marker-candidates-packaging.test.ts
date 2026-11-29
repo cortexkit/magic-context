@@ -51,7 +51,7 @@ it("a built bundle missing its marker worker logs once and visibly defers withou
             if(ready||readMarkerCandidateBasis(db,'s'))throw Error('missing worker must not certify candidates');
         }
         if((db.prepare('SELECT count(*) AS n FROM message').get()).n!==1)throw Error('missing worker deleted state');
-        flushLogger();db.close();console.log('visible deferral, retained 1 row');`,
+        await flushLogger();db.close();console.log('visible deferral, retained 1 row');`,
     );
     try {
         const worker = new URL("./compaction-marker-candidates-worker.ts", import.meta.url)

@@ -55,7 +55,7 @@ const scenario = `
     writer.exec("COMMIT");
     if (clockReads !== 2) throw new Error("fast unscoped transaction clock reads=" + clockReads);
 
-    logger.flushLogger();
+    await logger.flushLogger();
     writer.close();
     holder.close();
 `;

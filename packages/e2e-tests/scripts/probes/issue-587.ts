@@ -399,7 +399,7 @@ for (const version of ["v1", "v2"]) {
 				"INSERT INTO memories(id, project_path, category, content, normalized_hash, importance, first_seen_at, created_at, updated_at, last_seen_at) VALUES (1, ?, 'PROJECT_RULES', 'The fixture keeps its mapping in src/fact.ts.', 'fixture-587', 5, ?, ?, ?, ?)",
 			).run(work, Date.now(), Date.now(), Date.now(), Date.now());
 			acquireLease(db, "probe-holder", "probe-map");
-			flushLogger();
+			await flushLogger();
 			const logBaseline = existsSync(getLogFilePath())
 				? (await Bun.file(getLogFilePath()).text()).length
 				: 0;
@@ -426,7 +426,7 @@ for (const version of ["v1", "v2"]) {
 			assert.ok(
 				invocations.every((row) => !row.error?.includes("returned no output")),
 			);
-			flushLogger();
+			await flushLogger();
 			const log = (await Bun.file(getLogFilePath()).text()).slice(logBaseline);
 			assert.ok(
 				log.includes(unsupportedModelMessage) && log.includes("status=400"),
