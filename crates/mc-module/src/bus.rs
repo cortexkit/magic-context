@@ -69,6 +69,8 @@ use crate::context_db::ContextDb;
 use crate::docs_proposals::{self as proposals, Proposal};
 use crate::run_ends::{self, RunEnds};
 
+#[path = "bus_reachability.rs"]
+mod reachability;
 #[path = "bus_retirement.rs"]
 mod retirement;
 
@@ -812,9 +814,7 @@ pub(crate) fn box_of_account(account: &str) -> Result<String, String> {
 pub struct Bus {
     factory: Arc<dyn SessionFactory>,
     session: tokio::sync::Mutex<Option<BusSession>>,
-    /// Whether a session was opened and has not been discarded. The health
-    /// hook must not wait for a publisher holding the session across I/O.
-    connected: AtomicBool,
+    reachability: reachability::Reachability,
     /// Advances each time the session gets a new connection, opened or
     /// renewed. Readers and marker watches can follow the replacement.
     generation: AtomicU64,
@@ -862,26 +862,39 @@ impl Bus {
     /// The bus through ck-bus, reached over the daemon whose connection file
     /// is `path`. If built on the module runtime, open and renew its shared
     /// connection there so maintenance cannot stall its socket tasks.
-    pub fn through_ckbus(path: PathBuf) -> Self {
-        Self::with_factory(Arc::new(ProductionSessions {
-            path,
-            runtime: crate::dreamer::runtime::OnRuntime::try_current(),
-        }))
+    pub fn through_ckbus(path: PathBuf, started: tokio::time::Instant) -> Self {
+        Self::new(
+            Arc::new(ProductionSessions {
+                path,
+                runtime: crate::dreamer::runtime::OnRuntime::try_current(),
+            }),
+            started,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_factory(factory: Arc<dyn SessionFactory>) -> Self {
+        Self::new(factory, tokio::time::Instant::now())
+    }
+
+    fn new(factory: Arc<dyn SessionFactory>, started: tokio::time::Instant) -> Self {
         Self {
             factory,
             session: tokio::sync::Mutex::new(None),
-            connected: AtomicBool::new(false),
+            reachability: reachability::Reachability::new(started),
             generation: AtomicU64::new(0),
             current: tokio::sync::watch::channel(None).0,
             retirements: retirement::Retirements::new(),
         }
     }
 
+    pub(crate) fn health(&self) -> (bool, bool) {
+        self.reachability.health()
+    }
+
+    #[cfg(test)]
     pub(crate) fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Relaxed)
+        self.health().0
     }
 
     /// The open session: opened first when there is none, and renewed when
@@ -915,6 +928,7 @@ impl Bus {
                 connected = true;
             }
             if connected {
+                self.reachability.install(active.connection.as_ref());
                 let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
                 let continuity = match *self.current.borrow() {
                     Some(previous) if !opened => previous.continuity,
@@ -933,10 +947,7 @@ impl Bus {
         }
         .await;
         match ready {
-            Ok(()) => {
-                self.connected.store(true, Ordering::Relaxed);
-                Ok(SessionGuard(session, self))
-            }
+            Ok(()) => Ok(SessionGuard(session, self)),
             Err(error) => {
                 self.discard_session(&mut session);
                 Err(error)
@@ -959,13 +970,13 @@ impl Bus {
     }
 
     fn discard_session(&self, session: &mut Option<BusSession>) {
+        self.reachability.discard();
         if let Some(previous) = session.take() {
             self.current.send_replace(None);
             if let Some((connection, expires)) = retirement_of(&previous) {
                 self.retirements.park(connection, expires);
             }
         }
-        self.connected.store(false, Ordering::Relaxed);
     }
 
     /// This computer's box id, as ck-bus names it in the module's bus

@@ -59,6 +59,7 @@ impl fmt::Debug for CliPathRefusal {
 impl Error for CliPathRefusal {}
 
 fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
+    let started = tokio::time::Instant::now();
     let mut args = std::env::args_os().skip(1).peekable();
     let command = args.next();
     if command.as_deref() == Some(std::ffi::OsStr::new("lab"))
@@ -81,7 +82,7 @@ fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     if command.as_deref() == Some(std::ffi::OsStr::new("doctor")) {
         return Ok(mc_module::doctor::run(&args.collect::<Vec<_>>()));
     }
-    run_module_cli().map(|()| ExitCode::SUCCESS)
+    run_module_cli(started).map(|()| ExitCode::SUCCESS)
 }
 
 fn rollback_context_113(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
@@ -124,7 +125,7 @@ fn rollback_context_113(args: impl IntoIterator<Item = OsString>) -> Result<Stri
     }
 }
 
-fn run_module_cli() -> Result<(), Box<dyn Error + Send + Sync>> {
+fn run_module_cli(started: tokio::time::Instant) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Development tool: run an experiment in the already running module,
     // without starting a second module or opening a context store here.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("lab")) {
@@ -192,7 +193,7 @@ fn run_module_cli() -> Result<(), Box<dyn Error + Send + Sync>> {
         .enable_all()
         .build()?;
     let dreamer = build_dreamer_runtime()?;
-    let result = module.block_on(serve(dreamer.handle()));
+    let result = module.block_on(serve(dreamer.handle(), started));
     // Stop maintenance while the runtime that owns its lease watches and
     // transport is still alive. Unfinished runs are recovered on startup.
     drop(dreamer);
@@ -271,7 +272,10 @@ fn lab_run() -> Result<String, String> {
     })
 }
 
-async fn serve(dreamer: &tokio::runtime::Handle) -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn serve(
+    dreamer: &tokio::runtime::Handle,
+    started: tokio::time::Instant,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let connection_file = subc_arg().ok_or("missing --subc <connection-file>")?;
     let module_id = std::env::var(subc_protocol::SUBC_MODULE_ID_ENV)
         .ok()
@@ -328,7 +332,10 @@ async fn serve(dreamer: &tokio::runtime::Handle) -> Result<(), Box<dyn Error + S
     // whenever it issues a new credential. The dreamer announces docs proposals,
     // memory changes wake other modules, Entorhinal sends change markers, and
     // runners announce run ends on this connection.
-    let bus = Arc::new(mc_module::bus::Bus::through_ckbus(connection_file.clone()));
+    let bus = Arc::new(mc_module::bus::Bus::through_ckbus(
+        connection_file.clone(),
+        started,
+    ));
     // Register before any background work starts. Under a daemon that hands
     // ck-mc a registration channel, every outbound connection is bound with a
     // claim minted on this registration, so a connection opened before it

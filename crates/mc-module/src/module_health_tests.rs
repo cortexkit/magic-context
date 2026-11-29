@@ -99,9 +99,9 @@ async fn health_remains_healthy_while_a_statement_holds_the_setup_lock() {
         Some(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap()),
         Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
     );
-    let idle = module.health(false);
+    let idle = module.health(None);
     let statement = module.inner.set_up.lock().unwrap();
-    let busy = module.health(false);
+    let busy = module.health(None);
     drop(statement);
     assert_eq!(busy.status, HealthStatus::Ok);
     assert_eq!(

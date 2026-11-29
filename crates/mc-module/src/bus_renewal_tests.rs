@@ -27,9 +27,20 @@ struct LocalNats {
 
 impl LocalNats {
     async fn start() -> Option<Self> {
+        Self::start_on(-1).await
+    }
+
+    async fn start_on(port: i32) -> Option<Self> {
         let dir = tempfile::tempdir().unwrap();
         let child = match Command::new("nats-server")
-            .args(["-js", "-a", "127.0.0.1", "-p", "-1", "--ports_file_dir"])
+            .args([
+                "-js",
+                "-a",
+                "127.0.0.1",
+                "-p",
+                &port.to_string(),
+                "--ports_file_dir",
+            ])
             .arg(dir.path())
             .arg("-sd")
             .arg(dir.path().join("jetstream"))
@@ -220,6 +231,165 @@ async fn at_renewal(
     let (new, generation) = bus.session_with_generation().await.unwrap();
     drop(new);
     (state, generation)
+}
+
+fn health_fixture(bus: &Arc<Bus>) -> (tempfile::TempDir, crate::transport::Handler) {
+    use crate::{child_scopes::ChildScopes, module::Module, store::Store, transport};
+    let dir = tempfile::tempdir().unwrap();
+    let client = transport::SubcRunnerClient::new(
+        "unused-connection-file".into(),
+        Arc::new(ChildScopes::new(crate::MODULE_ID)),
+    );
+    let module = Module::new(
+        client,
+        crate::pass::Settings::default(),
+        Some(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap()),
+        Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
+    );
+    (dir, transport::Handler::new(module).with_bus(bus.clone()))
+}
+
+async fn assert_bus_health(handler: &crate::transport::Handler, connected: bool, degraded: bool) {
+    use subc_client_rs::{HealthStatus, ModuleHandler};
+    let report = handler.health().await;
+    assert_eq!(report.metrics.unwrap()["bus_connected"], connected);
+    assert_eq!(
+        report.detail.as_deref(),
+        degraded.then_some("bus_unreachable")
+    );
+    assert_eq!(
+        report.status,
+        if degraded {
+            HealthStatus::Degraded
+        } else {
+            HealthStatus::Ok
+        }
+    );
+}
+
+async fn stop_bus(server: LocalNats, bus: &Bus) -> u64 {
+    let (session, generation) = bus.session_with_generation().await.unwrap();
+    let mut state = session.connection.as_ref().unwrap().connection_state();
+    drop(session);
+    drop(server);
+    closed(&mut state).await;
+    tokio::task::yield_now().await;
+    generation
+}
+
+#[tokio::test]
+async fn bus_health_degrades_at_sixty_seconds_and_recovers_at_sixty_one() {
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let port = server.addr.port();
+    let bus = local_bus(server.addr);
+    let (_dir, handler) = health_fixture(&bus);
+    let generation = stop_bus(server, &bus).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    // An installed session still exists, even though its socket is down.
+    assert_bus_health(&handler, true, false).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_bus_health(&handler, true, true).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(bus.forget(generation).await);
+    tokio::time::resume();
+    let _server = LocalNats::start_on(port.into()).await.unwrap();
+    let _session = bus.session().await.unwrap();
+    assert_bus_health(&handler, true, false).await;
+}
+
+#[tokio::test]
+async fn bus_health_does_not_add_two_short_outages() {
+    let Some(mut server) = LocalNats::start().await else {
+        return;
+    };
+    let port = server.addr.port();
+    let bus = local_bus(server.addr);
+    let (_dir, handler) = health_fixture(&bus);
+    for _ in 0..2 {
+        let generation = stop_bus(server, &bus).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert_bus_health(&handler, true, false).await;
+        assert!(bus.forget(generation).await);
+        tokio::time::resume();
+        server = LocalNats::start_on(port.into()).await.unwrap();
+        drop(bus.session().await.unwrap());
+    }
+    assert_bus_health(&handler, true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn bus_health_degrades_at_sixty_seconds_without_a_first_connection() {
+    let started = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    let bus = Arc::new(Bus::through_ckbus("unused-connection-file".into(), started));
+    let (_dir, handler) = health_fixture(&bus);
+    tokio::time::advance(Duration::from_secs(19)).await;
+    assert_bus_health(&handler, false, false).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_bus_health(&handler, false, true).await;
+}
+
+#[tokio::test]
+async fn bus_health_ignores_a_planned_handoff_and_the_old_socket_close() {
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let bus = local_bus(server.addr);
+    let (_dir, handler) = health_fixture(&bus);
+    drop(bus.session().await.unwrap());
+    let (mut old, _) = at_renewal(&bus, server.addr).await;
+    bus.close_retiring().await;
+    closed(&mut old).await;
+    tokio::task::yield_now().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert_eq!(bus.reachability.recorded_outage_start(), None);
+    assert_bus_health(&handler, true, false).await;
+}
+
+#[tokio::test]
+async fn bus_health_starts_an_outage_on_failed_handoff() {
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let bus = local_bus(server.addr);
+    let (_dir, handler) = health_fixture(&bus);
+    drop(bus.session().await.unwrap());
+    // Port zero cannot be a listening endpoint, so this dial cannot succeed.
+    enter_renewal_window(&bus, ([127, 0, 0, 1], 0).into()).await;
+    assert!(bus.session().await.is_err());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_bus_health(&handler, false, false).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_bus_health(&handler, false, true).await;
+}
+
+#[tokio::test]
+async fn bus_health_keeps_the_outage_start_when_renewal_fails_during_it() {
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let addr = server.addr;
+    let bus = local_bus(addr);
+    let (_dir, handler) = health_fixture(&bus);
+    stop_bus(server, &bus).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    assert_bus_health(&handler, true, false).await;
+    enter_renewal_window(&bus, ([127, 0, 0, 1], 0).into()).await;
+    tokio::time::resume();
+    assert!(bus.session().await.is_err());
+    assert!(bus.session().await.is_err());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(19)).await;
+    assert_bus_health(&handler, false, false).await;
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_bus_health(&handler, false, true).await;
 }
 
 async fn closed(state: &mut watch::Receiver<NatsConnectionState>) {

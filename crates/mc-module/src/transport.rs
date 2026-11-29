@@ -2604,8 +2604,7 @@ fn refusal(error: ModuleError) -> Refusal {
 #[async_trait]
 impl ModuleHandler for Handler {
     async fn health(&self) -> subc_client_rs::HealthReport {
-        self.module
-            .health(self.bus.as_ref().is_some_and(|bus| bus.is_connected()))
+        self.module.health(self.bus.as_deref())
     }
 
     /// With managed settings, ck-mc declares its user settings to the

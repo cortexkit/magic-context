@@ -11,6 +11,7 @@ pub(crate) struct Health {
     pub(crate) session_count: usize,
     pub(crate) dreamer_enabled: bool,
     pub(crate) bus_connected: bool,
+    pub(crate) bus_unreachable: bool,
     pub(crate) settings_source: SettingsSource,
     #[cfg(feature = "memory-replica")]
     pub(crate) replica: Option<std::sync::Arc<crate::replica::health::Health>>,
@@ -24,6 +25,9 @@ impl Health {
         }
         if !self.sessions_open {
             reasons.push("sessions.db was not opened".into());
+        }
+        if self.bus_unreachable {
+            reasons.push("bus_unreachable".into());
         }
         #[cfg(feature = "managed-settings")]
         if self.settings_source == SettingsSource::Defaults {

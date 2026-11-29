@@ -420,7 +420,7 @@ async fn quiet_expiry_forgets_only_the_retired_sessions_setup_and_checkout() {
         f.module.setup(route.clone(), f.setup.clone()).unwrap();
         f.module.idle_foreground(&route.session).await.unwrap();
     }
-    let count = || f.module.health(false).metrics.unwrap()["session_count"].clone();
+    let count = || f.module.health(None).metrics.unwrap()["session_count"].clone();
     assert_eq!(count(), 2);
     f.wait_for_quiet().await;
     assert!(f.quiet());

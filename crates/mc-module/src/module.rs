@@ -436,13 +436,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         module
     }
 
-    pub(crate) fn health(&self, bus_connected: bool) -> subc_client_rs::HealthReport {
+    pub(crate) fn health(&self, bus: Option<&crate::bus::Bus>) -> subc_client_rs::HealthReport {
+        let (bus_connected, bus_unreachable) = bus.map(crate::bus::Bus::health).unwrap_or_default();
         crate::health::Health {
             context_open: self.inner.db.is_some(),
             sessions_open: self.inner.store.is_some(),
             session_count: self.inner.setup_count.load(Ordering::Relaxed),
             dreamer_enabled: self.inner.dreamer_enabled.load(Ordering::Relaxed),
             bus_connected,
+            bus_unreachable,
             settings_source: self.inner.config.settings_source(),
             #[cfg(feature = "memory-replica")]
             replica: self.inner.replica_health.get().cloned(),
