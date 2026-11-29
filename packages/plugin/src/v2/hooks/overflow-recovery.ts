@@ -18,6 +18,11 @@ import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { pushLiveNotification } from "../../shared/rpc-notifications";
 import { hiddenTerminalError } from "./hidden-terminal-error";
 
+export const OVERFLOW_SUBSCRIPTION_TYPES: readonly string[] = [
+    "session.step.failed",
+    "session.execution.failed",
+];
+
 type Model = { providerID: string; id: string };
 interface PrimaryRequest {
     model: Model;
@@ -107,9 +112,8 @@ export class V2OverflowRecovery {
             | undefined,
     ): void {
         if (
-            !["session.step.failed", "session.execution.failed", "session.error"].includes(
-                event.type ?? "",
-            )
+            event.type !== "session.error" &&
+            !OVERFLOW_SUBSCRIPTION_TYPES.includes(event.type ?? "")
         )
             return;
         const sessionID = event.data?.sessionID;

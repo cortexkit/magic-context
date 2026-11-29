@@ -232,7 +232,7 @@ import {
     settleWithin,
     type V2HiddenCompletionExecutor,
 } from "../hidden-completion";
-import { HiddenModelActivity } from "../hidden-model-activity";
+import { HIDDEN_ACTIVITY_SUBSCRIPTION_TYPES, HiddenModelActivity } from "../hidden-model-activity";
 import { V2MessageTimesCache } from "../message-times";
 import {
     gaDatabasePath,
@@ -265,7 +265,11 @@ import {
     modelLimitCacheWarm,
     warmModelLimitCacheFromCatalog,
 } from "./model-limit-cache";
-import { notifyV2ProviderOverflow, V2OverflowRecovery } from "./overflow-recovery";
+import {
+    notifyV2ProviderOverflow,
+    OVERFLOW_SUBSCRIPTION_TYPES,
+    V2OverflowRecovery,
+} from "./overflow-recovery";
 import { adaptPayload, HEAD_IDS } from "./payload";
 import { interruptBeforeProvider, V2ContextRefusal } from "./refusal";
 import { RestoredRowCache } from "./restore-rows";
@@ -299,6 +303,24 @@ import { createV2AutoEmbedSession, createV2TransformFeatureDeps } from "./transf
 import type { SessionContext, V2Context, V2Message } from "./types";
 import { persistV2UsageReading } from "./usage-persist";
 import { resolveUsageReading } from "./usage-reading";
+
+// OpenCode 2.0.22 and 2.1.0 ignore `types`, so keep the checks after receipt.
+// Keep legacy and internal names out of the list: the host warns about unknown names.
+const CONTEXT_EVENT_TYPES = [
+    "model.updated",
+    "provider.updated",
+    "session.deleted",
+    "session.execution.interrupted",
+    "session.execution.started",
+    "session.execution.succeeded",
+    "session.revert.cleared",
+    "session.revert.committed",
+    "session.revert.staged",
+    "session.step.ended",
+    "session.step.started",
+    ...OVERFLOW_SUBSCRIPTION_TYPES,
+    ...HIDDEN_ACTIVITY_SUBSCRIPTION_TYPES,
+];
 
 class V2LkgAdmissionReplay extends Error {}
 
@@ -2132,6 +2154,7 @@ async function setupContext(
             try {
                 for await (const value of context.event.subscribe({
                     signal: usageController.signal,
+                    types: CONTEXT_EVENT_TYPES,
                 })) {
                     if (usageController.signal.aborted) break;
                     const event = value as {

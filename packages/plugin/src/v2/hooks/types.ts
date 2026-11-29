@@ -86,7 +86,12 @@ export interface V2Context {
     agent: V2AgentDomain;
     /** Absent on hosts predating the command domain; registration is then skipped. */
     command?: V2CommandDomain;
-    event: { subscribe(options: { signal: AbortSignal }): AsyncIterable<unknown> };
+    event: {
+        subscribe(options: {
+            signal: AbortSignal;
+            types?: readonly string[];
+        }): AsyncIterable<unknown>;
+    };
     model: {
         list():
             | Promise<{
