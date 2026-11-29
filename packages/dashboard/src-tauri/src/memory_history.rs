@@ -218,11 +218,7 @@ pub fn snapshot(conn: &Connection, id: i64) -> Result<Option<Value>, String> {
     let mut statement = conn
         .prepare("SELECT * FROM memories WHERE id=?1")
         .map_err(storage)?;
-    let names = statement
-        .column_names()
-        .iter()
-        .map(|name| name.to_string())
-        .collect::<Vec<_>>();
+    let names = statement.column_names().map(str::to_owned).collect::<Vec<_>>();
     let raw = statement
         .query_row([id], |row| {
             let mut out = serde_json::Map::new();
@@ -319,14 +315,14 @@ pub fn read_decision(conn: &Connection, project: &str, key: &str) -> Result<Opti
     let Some(first) = records.first() else {
         return Ok(None);
     };
-    let total: usize = conn
+    let total: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM memory_history WHERE decision_key=?1",
             [key],
             |row| row.get(0),
         )
         .map_err(storage)?;
-    let foreign = total != records.len();
+    let foreign = usize::try_from(total) != Ok(records.len());
     let parse = |raw: Option<&String>| {
         raw.and_then(|s| serde_json::from_str::<Value>(s).ok())
             .unwrap_or(Value::Null)

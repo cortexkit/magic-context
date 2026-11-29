@@ -246,8 +246,7 @@ fn canonical_state(conn: &Connection) -> Value {
             .unwrap();
         let columns = statement
             .column_names()
-            .iter()
-            .map(|s| s.to_string())
+            .map(str::to_owned)
             .collect::<Vec<_>>();
         let rows = statement
             .query_map([], |row| {

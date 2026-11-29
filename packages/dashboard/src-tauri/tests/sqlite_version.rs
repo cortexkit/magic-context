@@ -1,7 +1,11 @@
 use rusqlite::Connection;
+#[path = "support/isolated_home.rs"]
+mod isolated_home;
+use isolated_home::isolated_home;
 
 #[test]
 fn bundled_sqlite_meets_wal_reset_fix_floor() {
+    isolated_home();
     let conn = Connection::open_in_memory().expect("open in-memory database");
     let version: String = conn
         .query_row("select sqlite_version()", [], |row| row.get(0))
