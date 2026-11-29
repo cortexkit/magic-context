@@ -1425,8 +1425,11 @@ export class NativeFoldReplay {
             if (this.options.protocol === 3)
                 this.report(draft.sessionID, `capture unavailable: ${String(error)}`);
         } finally {
-            this.account(draft.sessionID);
-            release();
+            try {
+                this.account(draft.sessionID);
+            } finally {
+                release();
+            }
         }
         if (replay) {
             await this.retainReplay(
@@ -1503,8 +1506,11 @@ export class NativeFoldReplay {
         try {
             return await this.supplyHeld(args);
         } finally {
-            this.account(args.draft.sessionID);
-            release();
+            try {
+                this.account(args.draft.sessionID);
+            } finally {
+                release();
+            }
         }
     }
     private async supplyHeld(args: SupplyArgs): Promise<boolean> {
@@ -1761,8 +1767,11 @@ export class NativeFoldReplay {
         try {
             result = await this.restoreHeld(sessionID, cut, model, options);
         } finally {
-            this.account(sessionID);
-            release();
+            try {
+                this.account(sessionID);
+            } finally {
+                release();
+            }
         }
         if (replay) {
             await this.retainReplay(sessionID, replay, model, cut.seq - 1);
