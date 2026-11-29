@@ -78,6 +78,8 @@ const FNV1A_32_OFFSET = 0x811c9dc5;
 const FNV1A_32_PRIME = 0x01000193;
 
 export interface PiTailHygieneWalkInput {
+	/** Throws if optional work must stop before a complete measurement. */
+	assertWork?: () => void;
 	messages: readonly unknown[];
 	/** Active request API, not the API recorded on an older assistant message. */
 	providerApi?: string;
@@ -351,7 +353,19 @@ function neighborhoodConsistent(input: {
 	);
 }
 
-function collectToolArcs(input: PiTailHygieneWalkInput): {
+// Count messages as well as parts: either dimension can dominate a request.
+// Read the monotonic clock only every 256 visits, not in each inner loop.
+function workCheckpoint(assertWork: () => void): () => void {
+	let visited = 0;
+	return () => {
+		if ((++visited & 255) === 0) assertWork();
+	};
+}
+
+function collectToolArcs(
+	input: PiTailHygieneWalkInput,
+	checkpoint?: () => void,
+): {
 	arcs: PiToolArc[];
 	arcByPart: ReadonlyMap<object, PiToolArc>;
 	messageIds: readonly string[];
@@ -359,20 +373,23 @@ function collectToolArcs(input: PiTailHygieneWalkInput): {
 	const arcs: PiToolArc[] = [];
 	const arcByPart = new Map<object, PiToolArc>();
 	const pendingByCall = new Map<string, PiToolArc[]>();
-	const messageIds = input.messages.map((message, index) =>
-		messageIdentity(message, index, input.stableId),
-	);
+	const messageIds = input.messages.map((message, index) => {
+		checkpoint?.();
+		return messageIdentity(message, index, input.stableId);
+	});
 
 	for (
 		let messageIndex = 0;
 		messageIndex < input.messages.length;
 		messageIndex += 1
 	) {
+		checkpoint?.();
 		const raw = input.messages[messageIndex];
 		if (!isRecord(raw)) continue;
 		const role = raw.role;
 		if (role === "assistant" && Array.isArray(raw.content)) {
 			for (let partIndex = 0; partIndex < raw.content.length; partIndex += 1) {
+				checkpoint?.();
 				const part = raw.content[partIndex];
 				if (!isRecord(part) || part.type !== "toolCall") continue;
 				if (typeof part.id !== "string" || part.id.length === 0) continue;
@@ -418,6 +435,7 @@ function collectToolArcs(input: PiTailHygieneWalkInput): {
 		if (!matched) arcs.push(arc);
 		if (!Array.isArray(raw.content)) continue;
 		for (const part of raw.content) {
+			checkpoint?.();
 			if (!isRecord(part)) continue;
 			arc.parts.push(part);
 			arcByPart.set(part, arc);
@@ -446,7 +464,10 @@ interface PiTagAttribution {
 
 const tagAttributions = new WeakMap<object, PiTagAttribution>();
 
-function tagAttribution(input: PiTailHygieneWalkInput): PiTagAttribution {
+function tagAttribution(
+	input: PiTailHygieneWalkInput,
+	checkpoint?: () => void,
+): PiTagAttribution {
 	const cacheable = input.tagCacheKey;
 	let cached = cacheable
 		? tagAttributions.get(input.tagCacheKey as object)
@@ -461,6 +482,7 @@ function tagAttribution(input: PiTailHygieneWalkInput): PiTagAttribution {
 		let oldIndex = 0;
 		let newIndex = 0;
 		while (oldIndex < cached.tags.length || newIndex < input.tags.length) {
+			checkpoint?.();
 			const old = cached.tags[oldIndex];
 			const next = input.tags[newIndex];
 			if (old && (!next || old.tagNumber < next.tagNumber)) {
@@ -485,7 +507,10 @@ function tagAttribution(input: PiTailHygieneWalkInput): PiTagAttribution {
 	if (!cached) {
 		removed.length = 0;
 		added.length = 0;
-		for (const tag of input.tags) added.push(tag);
+		for (const tag of input.tags) {
+			checkpoint?.();
+			added.push(tag);
+		}
 		cached = {
 			tags: input.tags,
 			messageTags: new Map(),
@@ -497,8 +522,13 @@ function tagAttribution(input: PiTailHygieneWalkInput): PiTagAttribution {
 			simple: true,
 		};
 	}
+	// The incremental maps below are mutated in place. An interrupted update
+	// must leave a cache miss, not maps that still claim to describe the old tags.
+	if (checkpoint && cacheable)
+		tagAttributions.delete(input.tagCacheKey as object);
 	const dirtyOwners = new Set<string>();
 	for (const tag of removed) {
+		checkpoint?.();
 		cached.tagsByNumber.delete(tag.tagNumber);
 		if (tag.type !== "tool") cached.messageTags.delete(tag.messageId);
 		else if (tag.toolOwnerMessageId !== null)
@@ -520,6 +550,7 @@ function tagAttribution(input: PiTailHygieneWalkInput): PiTagAttribution {
 		}
 	}
 	for (const tag of added) {
+		checkpoint?.();
 		if (cached.tagsByNumber.has(tag.tagNumber)) cached.simple = false;
 		cached.tagsByNumber.set(tag.tagNumber, tag);
 		if (tag.type === "tool") {
@@ -544,6 +575,7 @@ function tagAttribution(input: PiTailHygieneWalkInput): PiTagAttribution {
 		dirtyOwners.add(owner);
 	}
 	for (const owner of dirtyOwners) {
+		checkpoint?.();
 		const rows = cached.rowsByOwner.get(owner);
 		if (!rows?.size) {
 			cached.rowsByOwner.delete(owner);
@@ -553,6 +585,7 @@ function tagAttribution(input: PiTailHygieneWalkInput): PiTagAttribution {
 		let min = Infinity;
 		let max = -Infinity;
 		for (const row of rows) {
+			checkpoint?.();
 			min = Math.min(min, row.tagNumber);
 			max = Math.max(max, row.tagNumber);
 		}
@@ -562,7 +595,7 @@ function tagAttribution(input: PiTailHygieneWalkInput): PiTagAttribution {
 	// The incremental insertion order is not canonical; rebuild on the first
 	// transition to duplicate keys so the last canonical row still wins.
 	if (wasSimple && !cached.simple)
-		cached = tagAttribution({ ...input, tagCacheKey: undefined });
+		cached = tagAttribution({ ...input, tagCacheKey: undefined }, checkpoint);
 	cached.tags = input.tags;
 	if (cacheable) tagAttributions.set(input.tagCacheKey as object, cached);
 	return cached;
@@ -572,6 +605,7 @@ function attributeTags(
 	input: PiTailHygieneWalkInput,
 	arcs: readonly PiToolArc[],
 	messageIds: readonly string[],
+	checkpoint?: () => void,
 ): {
 	messageTags: ReadonlyMap<string, PiTagMetadata>;
 	tagsByNumber: ReadonlyMap<number, PiTagMetadata>;
@@ -582,24 +616,30 @@ function attributeTags(
 		exactToolTags,
 		orphanTagsByCall,
 		boundsByOwner,
-	} = tagAttribution({
-		...input,
-		tags: attributionProjection(input, arcs, messageIds),
-	});
+	} = tagAttribution(
+		{
+			...input,
+			tags: attributionProjection(input, arcs, messageIds, checkpoint),
+		},
+		checkpoint,
+	);
 	const messageIndexById = new Map<string, number>();
 	for (let index = 0; index < messageIds.length; index += 1) {
+		checkpoint?.();
 		const id = input.stableId?.(input.messages[index], index);
 		if (id) messageIndexById.set(id, index);
 	}
 	const boundsByMessageIndex = new Map<number, { min: number; max: number }>();
 
 	for (const [ownerId, index] of messageIndexById) {
+		checkpoint?.();
 		const bounds = boundsByOwner.get(ownerId);
 		if (bounds) boundsByMessageIndex.set(index, bounds);
 	}
 
 	const orphanCandidates = new Map<string, Map<string, PiToolArc[]>>();
 	for (const arc of arcs) {
+		checkpoint?.();
 		const exact = exactToolTags.get(`${arc.ownerId}\0${arc.callId}`);
 		if (exact) {
 			arc.tag = exact;
@@ -625,19 +665,25 @@ function attributeTags(
 		orphanCandidates.set(arc.callId, byOwner);
 	}
 	for (const [callId, byOwner] of orphanCandidates) {
+		checkpoint?.();
 		if (byOwner.size !== 1) continue;
 		const orphan = orphanTagsByCall.get(callId)?.[0];
 		if (!orphan) continue;
 		for (const ownerArcs of byOwner.values()) {
-			for (const arc of ownerArcs) arc.tag = orphan;
+			for (const arc of ownerArcs) {
+				checkpoint?.();
+				arc.tag = orphan;
+			}
 		}
 	}
 	// Pi writes the tag number into rendered tool-result text. This remains the
 	// authoritative attribution fallback when a late post-process cloned the
 	// message object and the real SessionEntry owner id is no longer ref-resolvable.
 	for (const arc of arcs) {
+		checkpoint?.();
 		if (arc.tag) continue;
 		for (const part of arc.parts) {
+			checkpoint?.();
 			if (part.type !== "text" || typeof part.text !== "string") continue;
 			const visible = parseVisibleTag(part.text, tagsByNumber);
 			if (visible?.type === "tool") {
@@ -670,11 +716,13 @@ function attributionProjection(
 	input: PiTailHygieneWalkInput,
 	arcs: readonly PiToolArc[],
 	messageIds: readonly string[],
+	checkpoint?: () => void,
 ): readonly PiTagMetadata[] {
 	const owners = new Set(messageIds);
 	const calls = new Set<string>();
 	const numbers = new Set<number>();
 	for (const arc of arcs) {
+		checkpoint?.();
 		owners.add(arc.ownerId);
 		calls.add(arc.callId);
 	}
@@ -685,15 +733,18 @@ function attributionProjection(
 		}
 	};
 	for (let index = 0; index < input.messages.length; index++) {
+		checkpoint?.();
 		const id = input.stableId?.(input.messages[index], index);
 		if (id) owners.add(id);
 		const message = input.messages[index];
 		if (!isRecord(message)) continue;
 		if (typeof message.content === "string") notePrefix(message.content);
 		else if (Array.isArray(message.content)) {
-			for (const part of message.content)
+			for (const part of message.content) {
+				checkpoint?.();
 				if (isRecord(part) && typeof part.text === "string")
 					notePrefix(part.text);
+			}
 		}
 	}
 	const cacheable = input.tagCacheKey !== undefined;
@@ -702,7 +753,10 @@ function attributionProjection(
 	// every walk so branch switches and in-place content edits cannot reuse an old
 	// projection just because the host reused its message objects.
 	const content = cacheable
-		? input.messages.map(safeStableStringify)
+		? input.messages.map((message) => {
+				checkpoint?.();
+				return safeStableStringify(message);
+			})
 		: undefined;
 	if (
 		cached &&
@@ -719,6 +773,7 @@ function attributionProjection(
 	)
 		return cached.projection;
 	const projection = input.tags.filter((tag) => {
+		checkpoint?.();
 		if (numbers.has(tag.tagNumber)) return true;
 		const owner = messageIdForTag(tag);
 		if (owner !== null && owners.has(owner)) return true;
@@ -783,9 +838,11 @@ function finalizeParts(
 	protectedTagNumbers: ReadonlySet<number>,
 	newestMessagePartStart: number,
 	protectedToolTags?: ReadonlySet<number>,
+	checkpoint?: () => void,
 ): TailHygieneMeasurement {
 	const visibleTags = new Map<number, PiTagMetadata>();
 	for (const part of drafts) {
+		checkpoint?.();
 		if (part.kind !== "excluded" && part.tag)
 			visibleTags.set(part.tag.tagNumber, part.tag);
 	}
@@ -797,6 +854,7 @@ function finalizeParts(
 	let u = 0;
 	let t = 0;
 	const parts = drafts.map((draft): TailHygienePartMeasurement => {
+		checkpoint?.();
 		const protectedPart = draft.tag
 			? protectedNumbers.has(draft.tag.tagNumber)
 			: false;
@@ -843,6 +901,7 @@ function finalizeParts(
 export function measurePiTailHygiene(
 	input: PiTailHygieneWalkInput,
 ): TailHygieneMeasurement & { realUserTurnCount: number } {
+	const checkpoint = input.assertWork && workCheckpoint(input.assertWork);
 	partJsonMemo.beginPass();
 	excludedViews = new WeakMap();
 	// Standalone walk/refresh callers can omit providerApi. The context handler
@@ -851,6 +910,7 @@ export function measurePiTailHygiene(
 	let providerApi = input.providerApi;
 	if (providerApi === undefined) {
 		for (let index = input.messages.length - 1; index >= 0; index--) {
+			checkpoint?.();
 			const message = input.messages[index];
 			if (
 				isRecord(message) &&
@@ -864,8 +924,13 @@ export function measurePiTailHygiene(
 	}
 	const excludedDraft = (key: string, value: unknown): DraftPart =>
 		excludedDraftForApi(key, value, providerApi);
-	const { arcs, arcByPart, messageIds } = collectToolArcs(input);
-	const { messageTags, tagsByNumber } = attributeTags(input, arcs, messageIds);
+	const { arcs, arcByPart, messageIds } = collectToolArcs(input, checkpoint);
+	const { messageTags, tagsByNumber } = attributeTags(
+		input,
+		arcs,
+		messageIds,
+		checkpoint,
+	);
 	const drafts: DraftPart[] = [];
 	let newestMessagePartStart = 0;
 	let realUserTurnCount = 0;
@@ -875,6 +940,7 @@ export function measurePiTailHygiene(
 		messageIndex < input.messages.length;
 		messageIndex += 1
 	) {
+		checkpoint?.();
 		const raw = input.messages[messageIndex];
 		if (messageIndex === input.messages.length - 1)
 			newestMessagePartStart = drafts.length;
@@ -919,6 +985,7 @@ export function measurePiTailHygiene(
 		}
 		let textOrdinal = 0;
 		for (let partIndex = 0; partIndex < raw.content.length; partIndex += 1) {
+			checkpoint?.();
 			const part = raw.content[partIndex];
 			const key = `${messageKey}\0${partIndex}`;
 			if (!isRecord(part)) {
@@ -1027,6 +1094,7 @@ export function measurePiTailHygiene(
 			input.protectedTagNumbers,
 			newestMessagePartStart,
 			input.protectedToolTags,
+			checkpoint,
 		),
 		realUserTurnCount,
 	};
@@ -1035,6 +1103,7 @@ export function measurePiTailHygiene(
 export function refreshPiTailHygieneBaseline(
 	input: PiTailHygieneWalkInput & {
 		cacheBusting: boolean;
+		rebuildBaseline?: boolean;
 		protectedTools?: Readonly<Record<string, number>>;
 		previous?: TailHygieneBaseline;
 		calibration?: { toolsRatio: number; proseRatio: number };
@@ -1042,6 +1111,9 @@ export function refreshPiTailHygieneBaseline(
 		now?: number;
 	},
 ): TailHygieneBaseline & { realUserTurnCount: number } {
+	input.assertWork?.();
+	const refreeze =
+		input.cacheBusting || input.rebuildBaseline || !input.previous;
 	const protectedToolsPolicy = adoptedProtectedToolsPolicy(
 		input.protectedTools,
 		input.previous?.protectedToolsPolicy,
@@ -1056,8 +1128,9 @@ export function refreshPiTailHygieneBaseline(
 		),
 	};
 	const rawMeasured = measurePiTailHygiene(input);
+	input.assertWork?.();
 	const frozenCalibration =
-		!input.cacheBusting && input.previous
+		!refreeze && input.previous
 			? {
 					toolsRatio: input.previous.toolsRatio,
 					proseRatio: input.previous.proseRatio,
@@ -1068,9 +1141,11 @@ export function refreshPiTailHygieneBaseline(
 					proseRatio: input.calibration?.proseRatio ?? 1,
 					hygieneUnitsVersion: input.hygieneUnitsVersion ?? 1,
 				};
+	const checkpoint = input.assertWork && workCheckpoint(input.assertWork);
 	const measured: TailHygieneMeasurement = {
 		...rawMeasured,
 		parts: rawMeasured.parts.map((part) => {
+			checkpoint?.();
 			const ratio =
 				part.kind === "toolInput" || part.kind === "toolOutput"
 					? frozenCalibration.toolsRatio
@@ -1106,7 +1181,7 @@ export function refreshPiTailHygieneBaseline(
 			},
 			measured,
 		);
-	if (input.cacheBusting || !input.previous) return refrozen();
+	if (refreeze || !input.previous) return refrozen();
 
 	const prefix = compareMeasuredTailPrefix(
 		input.previous.baselineParts,
@@ -1126,6 +1201,7 @@ export function refreshPiTailHygieneBaseline(
 		index < measured.parts.length;
 		index += 1
 	) {
+		checkpoint?.();
 		const part = measured.parts[index];
 		turnDeltaT += part.tokens;
 		// Tool-output tokens are not reclaimable while their parts are protected. As new

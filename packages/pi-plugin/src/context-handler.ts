@@ -6798,7 +6798,15 @@ export function registerPiContextHandler(
 				// totals. A cache-busting pass replaces the saved baseline; a deferred pass
 				// keeps it and adds newly appended content and changes in which tags are protected.
 				const tChannelAccounting = performance.now();
+				const workExpired = Symbol();
+				const assertAccountingWork = () => {
+					if (budget.remainingWork() === 0) throw workExpired;
+				};
+				let accountingStarted = false;
+				let accountingExpired = false;
 				try {
+					assertAccountingWork();
+					accountingStarted = true;
 					const sessionMetaForCh1 = sessionMeta;
 					// Both reminders read this baseline, so a session that cannot call
 					// ctx_reduce has none and is never reminded to.
@@ -6820,7 +6828,10 @@ export function registerPiContextHandler(
 							hygieneCalibration,
 						);
 						const previousBaseline = getPiChannel1Baseline(sessionId);
+						const rebuildBaseline =
+							previousBaseline?.rebuildAfterAccountingFailure;
 						const baseline = refreshPiTailHygieneBaseline({
+							assertWork: assertAccountingWork,
 							messages: outputMessages,
 							providerApi: ctx.model?.api,
 							tags,
@@ -6837,6 +6848,7 @@ export function registerPiContextHandler(
 							),
 							syntheticLeadingCount: result.syntheticLeadingCount,
 							cacheBusting: result.bustedThisPass,
+							rebuildBaseline,
 							previous: previousBaseline,
 							calibration:
 								hygieneUnitsVersion >= HYGIENE_PROVIDER_UNITS_VERSION
@@ -6844,6 +6856,9 @@ export function registerPiContextHandler(
 									: undefined,
 							hygieneUnitsVersion,
 						});
+						// Once grace and Channel 2 start using the measurement, finish their
+						// writes in the existing order; never abandon between them.
+						assertAccountingWork();
 						const effective = effectivePiTailHygiene(baseline);
 						// One line per invalidation event, not one per pass: the baseline
 						// only carries a mismatch on the pass that re-measured because of it.
@@ -6899,7 +6914,7 @@ export function registerPiContextHandler(
 									sessionId,
 									baseline: channelState,
 									rebuilding: result.bustedThisPass,
-									previous: previousBaseline,
+									previous: rebuildBaseline ? undefined : previousBaseline,
 								});
 							} catch (error) {
 								sessionLog(
@@ -6932,19 +6947,25 @@ export function registerPiContextHandler(
 					if (stale) {
 						stale.evaluable = false;
 						stale.generationInvalidated = true;
+						stale.rebuildAfterAccountingFailure = true;
 					}
+					accountingExpired = err === workExpired;
 					sessionLog(
 						sessionId,
-						`channel1 baseline / channel2 trigger failed: ${err instanceof Error ? err.message : String(err)}`,
+						accountingExpired
+							? `channelNudgeAccounting ${accountingStarted ? "abandoned" : "skipped"}: work budget exhausted elapsed=${Math.round(budget.elapsed())}ms`
+							: `channel1 baseline / channel2 trigger failed: ${err instanceof Error ? err.message : String(err)}`,
 					);
 				}
-				logTransformTiming(
-					sessionId,
-					"channelNudgeAccounting",
-					tChannelAccounting,
-				);
+				if (!accountingExpired)
+					logTransformTiming(
+						sessionId,
+						"channelNudgeAccounting",
+						tChannelAccounting,
+					);
 
-				// Work-metrics update runs on EVERY transform pass (not just
+				if (budget.remainingWork() === 0) return;
+				// Within the work budget, update metrics on every pass (not just
 				// execute passes). The Pi compute helper is pure-read on
 				// outputMessages; setSessionWorkMetrics is a pure write to
 				// session_meta (no tag state, no message[0] mutation, no
