@@ -55,7 +55,7 @@ function completed(id = "cut", seq = 10, sessionID = "s"): StoreRow<"compaction"
         data: { status: "completed", summary: SUMMARY },
     };
 }
-function fixture(storageOverride?: NativeFoldCache) {
+function fixture(storageOverride?: NativeFoldCache, identity = "fixture-host") {
     const db = storageOverride?.db ?? new Database(":memory:");
     if (!storageOverride) {
         initializeDatabase(db);
@@ -70,6 +70,7 @@ function fixture(storageOverride?: NativeFoldCache) {
     let reads = 0;
     const reader = {
         close() {},
+        hostIdentity: () => identity,
         latestCompaction: () => undefined,
         rowStampsThrough: (sid: string, through: number) =>
             rows
@@ -101,7 +102,11 @@ function fixture(storageOverride?: NativeFoldCache) {
     } as unknown as V2StoreReader;
     const replay = new NativeFoldReplay(storage, () => reader);
     const capture = async (messages = [user("u", "served user")]) => {
-        await replay.capture(draft([user(HEAD_IDS[0], SUMMARY), ...messages]), messages);
+        await replay.capture(
+            draft([user(HEAD_IDS[0], SUMMARY), ...messages]),
+            messages,
+            reader.hostIdentity(),
+        );
     };
     const supply = async (owner = replay, previousCut?: StoreRow<"compaction">) => {
         await owner.supply({ draft: draft(), reader, summary: SUMMARY, previousCut });
@@ -147,7 +152,7 @@ test("review: a native bytes-backed attachment remains replayable after a cut", 
     expect(media.inline()?.base64).toBe(PNG);
     await f.capture([native]);
     await f.supply();
-    const replayed = await f.replay.restore("s", completed(), "p/m");
+    const replayed = await f.replay.restore("s", completed(), "p/m", f.reader.hostIdentity());
     expect(JSON.stringify(replayed)).toBe(JSON.stringify([native]));
 });
 
@@ -162,7 +167,7 @@ test("review: replay retains native media provider bindings and info", async () 
     rememberHostMedia([new MediaMessage(native.content)]);
     await f.capture([native]);
     await f.supply();
-    const replayed = await f.replay.restore("s", completed(), "p/m");
+    const replayed = await f.replay.restore("s", completed(), "p/m", f.reader.hostIdentity());
     expect(JSON.stringify(replayed)).toBe(JSON.stringify([native]));
 });
 async function files() {
@@ -198,7 +203,7 @@ test("review: a trailing id-less system update is replayed exactly once", async 
     );
     await f.capture([user("u", "served user"), system("instruction update")]);
     await f.supply();
-    const replayed = await f.replay.restore("s", completed(), "p/m");
+    const replayed = await f.replay.restore("s", completed(), "p/m", f.reader.hostIdentity());
     expect(JSON.stringify(replayed)).toBe(
         JSON.stringify([
             user("u", "served user"),
@@ -227,14 +232,22 @@ test("review: the same session id in a different host store cannot inherit anoth
     const hostA = fixture(storage);
     await hostA.capture([user("u", "private host A conversation")]);
     await hostA.supply();
-    await hostA.replay.restore("s", completed(), "p/m");
+    await hostA.replay.restore("s", completed(), "p/m", hostA.reader.hostIdentity());
     // Two OpenCode installs can share the default Magic Context storage directory
     // while each has its own OpenCode database, and a cloned or imported session
     // keeps the same id in both. Host B gets its own cache over the same Magic
     // Context database. Its host-store rows never contain host A's captured text,
     // so seeing that text would mean host B replayed host A's conversation.
-    const hostB = new NativeFoldReplay(nativeFoldCache(storage.db), () => hostA.reader);
-    const replayed = await hostB.restore("s", completed(), "p/m");
+    // Host B has its own store file (a different identity) whose rows hold only
+    // its own text, and its own cache.
+    const hostB = fixture(nativeFoldCache(storage.db), "host-b-store");
+    expect(hostB.reader.hostIdentity()).not.toBe(hostA.reader.hostIdentity());
+    const replayed = await hostB.replay.restore(
+        "s",
+        completed(),
+        "p/m",
+        hostB.reader.hostIdentity(),
+    );
     expect(JSON.stringify(replayed ?? [])).not.toContain("private host A conversation");
 });
 
@@ -243,7 +256,7 @@ test("review: session deletion forgets durable native conversation bytes", async
     const f = fixture(storage);
     await f.capture();
     await f.supply();
-    await f.replay.restore("s", completed(), "p/m");
+    await f.replay.restore("s", completed(), "p/m", f.reader.hostIdentity());
     await f.replay.forget("s"); // The host's session.deleted event calls forget.
     const restarted = f.replay;
     expect({
@@ -262,7 +275,7 @@ test("review: capture freezes message-level metadata as well as content", async 
     await f.capture([native]);
     (native.metadata as { providerBinding: string }).providerBinding = "changed after capture";
     await f.supply();
-    const replayed = await f.replay.restore("s", completed(), "p/m");
+    const replayed = await f.replay.restore("s", completed(), "p/m", f.reader.hostIdentity());
     expect(replayed?.[0]?.metadata).toEqual({ providerBinding: "original" });
 });
 
@@ -284,14 +297,25 @@ test("review control: the seventeenth session recovers an evicted snapshot from 
         // rows through the host reader, so the host row must hold the captured text.
         f.rows[0]!.data = { text: `session ${i}` };
         readers.set(sid, f.reader);
-        await replay.capture(draft([user(HEAD_IDS[0], SUMMARY), ...native], sid), native);
+        await replay.capture(
+            draft([user(HEAD_IDS[0], SUMMARY), ...native], sid),
+            native,
+            f.reader.hostIdentity(),
+        );
         await replay.supply({ draft: draft([], sid), reader: f.reader, summary: SUMMARY });
-        await replay.restore(sid, completed("cut", 10, sid), "p/m");
+        await replay.restore(sid, completed("cut", 10, sid), "p/m", f.reader.hostIdentity());
     }
     expect(storage.tail("s0")).toBeUndefined();
-    expect(JSON.stringify(await replay.restore("s0", completed("cut", 10, "s0"), "p/m"))).toBe(
-        JSON.stringify([user("u", "session 0")]),
-    );
+    expect(
+        JSON.stringify(
+            await replay.restore(
+                "s0",
+                completed("cut", 10, "s0"),
+                "p/m",
+                readers.get("s0")!.hostIdentity(),
+            ),
+        ),
+    ).toBe(JSON.stringify([user("u", "session 0")]));
     expect(await replay.baseline("unrelated-session")).toBeUndefined();
 });
 

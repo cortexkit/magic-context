@@ -508,9 +508,9 @@ export async function oc2ContextFixture(
                             .get(session) as { bytes: Buffer | null }
                     )?.bytes?.toString("utf8") ??
                     "";
-                await old.capture(draft, inputDraft().messages);
                 const source = reader();
                 try {
+                    await old.capture(draft, inputDraft().messages, source.hostIdentity());
                     if (!(await old.supply({ draft, reader: source, summary })))
                         throw new Error("V2 producer declined");
                 } finally {
