@@ -401,6 +401,7 @@ const TEMPLATE_DATA = [
 "event message.updated: provider=\x01 model=\x01 hasUsageTokens=\x01 tokens.input=\x01 cache.read=\x01 cache.write=\x01 message.id=\x01 session.id=\x01\x020m,1m,6i,7s",
 "injecting legacy compartments without visible-prefix trimming because latest stored compartment has no end_message_id \x01",
 "Pi identity fold guards unreadable: tag identity duplicates are served unmerged and the stored row is left untouched: \x01",
+"[dreamer] maintain-docs: stored checkpoint was no longer a commit; restarted from the docs files' last commit, if any",
 "injecting legacy compartments without visible-prefix trimming because latest stored compartment has no end_message_id",
 "prefix trim: boundary \x01; pass=priced; no in-pass trim applied (Hidden completion accepts text-only calibrated prompts)",
 "Pi subagent \"\x01\" is dropping unavailable built-in \"\x01\". This source-inspection task cannot read local files without read.",

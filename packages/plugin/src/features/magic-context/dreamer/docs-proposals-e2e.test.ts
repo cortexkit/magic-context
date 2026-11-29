@@ -1,9 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DREAMER_DOCS_ALLOWED_TOOLS } from "../../../agents/dreamer";
+import * as logger from "../../../shared/logger";
 import { Database } from "../../../shared/sqlite";
 import { closeQuietly } from "../../../shared/sqlite-helpers";
 import { isolatedTestGitEnv } from "../../../shared/test-git-env";
@@ -25,25 +26,27 @@ afterEach(() => {
     if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture(architecture = "# Architecture\n\n## Core\nOld sentence.\n") {
+function fixture(architecture = "# Architecture\n\n## Core\nOld sentence.\n", trackDocs = true) {
     dir = createTestTempDirFromPath(join(tmpdir(), "mc-docs-e2e-"));
     const git = (...args: string[]) =>
-        execFileSync("git", args, {
-            windowsHide: true,
-            cwd: dir,
-            encoding: "utf8",
-            env: isolatedTestGitEnv(),
-        }).trim();
+        execFileSync(
+            "git",
+            ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args],
+            {
+                windowsHide: true,
+                cwd: dir,
+                encoding: "utf8",
+                env: isolatedTestGitEnv(),
+            },
+        ).trim();
     const file = join(dir, "ARCHITECTURE.md");
     writeFileSync(file, architecture);
     writeFileSync(join(dir, "STRUCTURE.md"), "# Structure\n\n## Layout\nLayout.\n");
     git("init", "-q");
-    git("config", "user.email", "test@example.com");
-    git("config", "user.name", "Test");
-    git("add", ".");
-    git("commit", "-qm", "base docs");
+    if (trackDocs) git("add", "ARCHITECTURE.md", "STRUCTURE.md");
+    git("commit", "--allow-empty", "-qm", "base docs");
     writeFileSync(join(dir, "src.ts"), "export const core = true;\n");
-    git("add", ".");
+    git("add", "src.ts");
     git("commit", "-qm", "core implementation");
     const before = readFileSync(file);
     const structureBefore = readFileSync(join(dir, "STRUCTURE.md"));
@@ -66,9 +69,14 @@ const fallback = { providerID: "test", modelID: "docs-fallback" };
 
 function retryFixture(
     outputs: string[],
-    options: { architecture?: string; docsMaxTokens?: number; onPrompt?: () => void } = {},
+    options: {
+        architecture?: string;
+        docsMaxTokens?: number;
+        onPrompt?: () => void;
+        trackDocs?: boolean;
+    } = {},
 ) {
-    const repo = fixture(options.architecture);
+    const repo = fixture(options.architecture, options.trackDocs);
     const models: unknown[] = [];
     const prompts: string[] = [];
     const client = {
@@ -206,6 +214,78 @@ test.each([
     expect(after.details).toEqual(["no corrections proposed"]);
     expect(prompts).toHaveLength(2);
     expect(prompts[1]).toContain("+export const core = false;");
+    expect(getTaskScheduleState(db, dir, "maintain-docs")?.taskStateJson).toBe(
+        JSON.stringify({ head: git("rev-parse", "HEAD") }),
+    );
+});
+
+test("maintain-docs replaces a missing checkpoint when the model proposes no corrections", async () => {
+    const { git, prompts, runManual } = retryFixture(["[]"]);
+    writeTaskStateJson(db, dir, "maintain-docs", JSON.stringify({ head: "a".repeat(40) }));
+    const logs = spyOn(logger, "log");
+    try {
+        const first = await runManual();
+        expect(first.failed).toEqual([]);
+        expect(first.details).toEqual(["no corrections proposed"]);
+        expect(prompts[0]).toContain("core implementation");
+        expect(getTaskScheduleState(db, dir, "maintain-docs")?.taskStateJson).toBe(
+            JSON.stringify({ head: git("rev-parse", "HEAD") }),
+        );
+        expect((await runManual()).details).toEqual(["no commits since last run"]);
+        expect(prompts).toHaveLength(1);
+        const recoveries = logs.mock.calls.filter(([message]) =>
+            message.startsWith("[dreamer] maintain-docs: stored checkpoint"),
+        );
+        expect(recoveries).toEqual([
+            [
+                "[dreamer] maintain-docs: stored checkpoint was no longer a commit; restarted from the docs files' last commit, if any",
+            ],
+        ]);
+    } finally {
+        logs.mockRestore();
+    }
+});
+
+test.each([
+    ["with no changes after the last docs commit", true],
+    ["when neither docs file has been committed", false],
+] as const)("maintain-docs advances an invalid checkpoint %s", async (_label, trackDocs) => {
+    const { git, prompts, runManual } = retryFixture([], { trackDocs });
+    if (trackDocs) git("reset", "--hard", "HEAD^");
+    writeTaskStateJson(db, dir, "maintain-docs", JSON.stringify({ head: "bad checkpoint" }));
+
+    const first = await runManual();
+    expect(first.failed).toEqual([]);
+    expect(first.ran).toEqual(["maintain-docs"]);
+    expect(getTaskScheduleState(db, dir, "maintain-docs")?.taskStateJson).toBe(
+        JSON.stringify({ head: git("rev-parse", "HEAD") }),
+    );
+    expect((await runManual()).details).toEqual(["no commits since last run"]);
+    expect(prompts).toHaveLength(0);
+});
+
+test("maintain-docs defers a recovered review from the last docs commit while a proposal is pending", async () => {
+    const { git, prompts, runManual } = retryFixture([proposal, "[]"], {
+        architecture: "# Architecture\n\n## Core\nOld description of `src.ts`.\n",
+    });
+    expect((await runManual()).ran).toEqual(["maintain-docs"]);
+    const [pending] = listPendingDocsProposals(dir);
+    const before = readFileSync(pending!);
+    const docsCommit = git("rev-parse", "HEAD^");
+    writeTaskStateJson(db, dir, "maintain-docs", JSON.stringify({ head: "a".repeat(40) }));
+
+    expect((await runManual()).details).toEqual(["pending proposal matches current docs"]);
+    expect(prompts).toHaveLength(1);
+    expect(listPendingDocsProposals(dir)).toEqual([pending]);
+    expect(readFileSync(pending!)).toEqual(before);
+    expect(getTaskScheduleState(db, dir, "maintain-docs")?.taskStateJson).toBe(
+        JSON.stringify({ head: docsCommit }),
+    );
+
+    rmSync(pending!);
+    expect((await runManual()).details).toEqual(["no corrections proposed"]);
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain("+export const core = true;");
     expect(getTaskScheduleState(db, dir, "maintain-docs")?.taskStateJson).toBe(
         JSON.stringify({ head: git("rev-parse", "HEAD") }),
     );
