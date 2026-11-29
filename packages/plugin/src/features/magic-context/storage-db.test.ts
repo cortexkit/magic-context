@@ -54,7 +54,11 @@ import {
     resolveDatabasePath,
 } from "./storage-db";
 import { clearSession } from "./storage-meta-session";
-import { SESSION_SCOPED_TABLES } from "./storage-session-tables";
+import {
+    deleteSessionScopedRows,
+    hasRequiredSessionScopedTables,
+    SESSION_SCOPED_TABLES,
+} from "./storage-session-tables";
 
 const tempDirs: string[] = [];
 const originalXdgDataHome = process.env.XDG_DATA_HOME;
@@ -479,6 +483,43 @@ describe("storage-db", () => {
             );
         });
 
+        it.each([
+            undefined,
+            "opencode",
+        ])("deletes stretch rows with harness scope %s", (harness) => {
+            useTempDataHome("storage-db-delete-stretches-");
+            const db = openDatabase();
+            // The Rust migration owns this table; plugin-only stores do not have it.
+            db.exec(`CREATE TABLE history_stretches (session_id TEXT NOT NULL, harness TEXT NOT NULL);
+                INSERT INTO history_stretches VALUES ('target', 'opencode'), ('target', 'pi'), ('other', 'opencode');`);
+            expect(db.transaction(() => deleteSessionScopedRows(db, ["target"], harness))()).toBe(
+                1,
+            );
+            expect(
+                db
+                    .prepare("SELECT harness FROM history_stretches WHERE session_id = 'target'")
+                    .all(),
+            ).toEqual(harness === undefined ? [] : [{ harness: "pi" }]);
+            expect(
+                db
+                    .prepare("SELECT harness FROM history_stretches WHERE session_id = 'other'")
+                    .all(),
+            ).toEqual([{ harness: "opencode" }]);
+        });
+
+        it("deletes session rows on an older store without the stretch table", () => {
+            useTempDataHome("storage-db-delete-without-stretches-");
+            const db = openDatabase();
+            db.exec("INSERT INTO session_meta (session_id, harness) VALUES ('target', 'pi')");
+            expect(
+                db.prepare("SELECT name FROM sqlite_schema WHERE name = 'history_stretches'").get(),
+            ).toBeNull();
+            expect(db.transaction(() => deleteSessionScopedRows(db, ["target"], "pi"))()).toBe(1);
+            expect(
+                db.prepare("SELECT session_id FROM session_meta WHERE session_id = 'target'").all(),
+            ).toEqual([]);
+        });
+
         it("keeps the shared session table list in lockstep with the live schema", () => {
             useTempDataHome("storage-db-session-table-list-");
             const db = openDatabase();
@@ -501,7 +542,13 @@ describe("storage-db", () => {
             // Every exact session_id column denotes session-owned rows. Durable
             // provenance that must survive session deletion uses explicit names
             // such as migration_pending.source_session_id instead.
-            expect(SESSION_SCOPED_TABLES.map((definition) => definition.table).sort()).toEqual(
+            const presentDefinitions = SESSION_SCOPED_TABLES.filter(
+                ({ table, optional }) => !optional || schemaTables.includes(table),
+            );
+            expect(hasRequiredSessionScopedTables((table) => schemaTables.includes(table))).toBe(
+                true,
+            );
+            expect(presentDefinitions.map((definition) => definition.table).sort()).toEqual(
                 schemaTables,
             );
 
@@ -514,7 +561,8 @@ describe("storage-db", () => {
                 return columns.some((column) => column.name === "harness");
             });
             expect(
-                SESSION_SCOPED_TABLES.filter((definition) => definition.harnessScoped === true)
+                presentDefinitions
+                    .filter((definition) => definition.harnessScoped === true)
                     .map((definition) => definition.table)
                     .sort(),
             ).toEqual(harnessScopedSchemaTables.sort());

@@ -122,6 +122,50 @@ fn fixture_db(fixture: &Fixture) -> ContextDb {
     db
 }
 
+fn pressured_fixture_db(fixture: &Fixture) -> ContextDb {
+    let db = fixture_db(fixture);
+    // Keep the old summaries below the visibility threshold at a budget
+    // whose stretch share can still admit their one-line text.
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE compartments SET content = ?1, p1 = ?1, p3 = ?2, p4 = ?2 WHERE sequence <= 5",
+            rusqlite::params![
+                "Detailed transcript. ".repeat(150),
+                "Condensed transcript. ".repeat(80)
+            ],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "DELETE FROM compartments WHERE sequence = 6;
+            UPDATE compartments SET p2 = 'The current work' WHERE sequence = 5;",
+        )
+        .unwrap();
+    });
+    let tail: Vec<_> = (6..=90)
+        .map(|sequence| {
+            let body =
+                format!("Recent work {sequence} includes a decision and a verification step.");
+            ValidatedCompartment {
+                sequence,
+                start_message: 10 * sequence,
+                end_message: 10 * sequence + 9,
+                title: format!("Recent work {sequence}"),
+                content: body.clone(),
+                p1: Some(body.clone()),
+                p2: Some(body.clone()),
+                p3: Some(body.clone()),
+                p4: Some(body),
+                importance: Some(95),
+                start_message_id: format!("start-{sequence}"),
+                end_message_id: format!("end-{sequence}"),
+                episode_type: None,
+            }
+        })
+        .collect();
+    db.append_compartments(HARNESS, SESSION, &tail, 1).unwrap();
+    db
+}
+
 fn reply(first: &str, last: &str) -> String {
     format!("=== P1 ===\n{first}\n=== P2 ===\nLighter narrative\n=== P3 ===\nCondensed narrative\n=== P4 ===\n{last}")
 }
@@ -157,9 +201,9 @@ fn expected_counts(fold: &FoldedHistory, eligible: usize) -> String {
 #[test]
 fn offline_cut_export_import_and_calibrated_folds() {
     let fixture = Fixture::new();
-    drop(fixture_db(&fixture));
+    drop(pressured_fixture_db(&fixture));
     let saved = fs::read(fixture.store.join("context.db")).unwrap();
-    let export = fixture.run("export", &["--export-inputs"]);
+    let export = fixture.run("export", &["--export-inputs", "--budget", "600"]);
     let cuts = read_json(&export, "stretches.json");
     let cuts = cuts.as_array().unwrap();
     assert_eq!(cuts.len(), 4, "the fifth summary is still open");
@@ -195,7 +239,10 @@ fn offline_cut_export_import_and_calibrated_folds() {
         &reply("Duplicate entry", "Must not replace"),
     ));
     fs::write(&texts, serde_json::to_vec(&entries).unwrap()).unwrap();
-    let out = fixture.run("import", &["--texts", texts.to_str().unwrap()]);
+    let out = fixture.run(
+        "import",
+        &["--texts", texts.to_str().unwrap(), "--budget", "600"],
+    );
     let reports = read_json(&out, "texts.json");
     for (i, reason) in ["fingerprint", "markers", "outside"]
         .into_iter()
@@ -240,7 +287,7 @@ fn offline_cut_export_import_and_calibrated_folds() {
             ..Default::default()
         })
         .collect();
-    for (budget, local) in [(73, 82), (6000, 6817)] {
+    for (budget, local) in [(73, 82), (600, 681), (6000, 6817)] {
         let plain = fs::read_to_string(out.join(format!("budget-{budget}-without.txt"))).unwrap();
         let with = fs::read_to_string(out.join(format!("budget-{budget}-with.txt"))).unwrap();
         let rendered = render_fold(
@@ -283,8 +330,11 @@ fn offline_cut_export_import_and_calibrated_folds() {
             }
         );
         assert_eq!(cells[5], with_expected.printed_tokens.to_string());
-        assert_eq!(cells[6], expected_counts(&rendered, 5));
-        assert_eq!(cells[7], expected_counts(&with_expected, 5 - printed.len()));
+        assert_eq!(cells[6], expected_counts(&rendered, 90));
+        assert_eq!(
+            cells[7],
+            expected_counts(&with_expected, 90 - printed.len())
+        );
         assert_eq!(
             cells[8],
             if with_expected.no_rest_budget {
@@ -293,13 +343,17 @@ fn offline_cut_export_import_and_calibrated_folds() {
                 "no"
             }
         );
-        if budget == 73 {
-            assert_ne!(plain, with);
-            assert!(with.contains("Short old history"), "{with}");
-            assert!(line.contains("1:P4"), "{line}");
+        if budget == 600 {
+            assert_ne!(plain, with, "{line}");
+            assert!(with.contains("Lighter narrative"), "{with}");
+            assert!(cells[4].starts_with("1:P2"), "{line}");
+        } else if budget == 73 {
+            assert_eq!(plain, with);
+            assert!(!with.contains("Short old history"), "{with}");
+            assert_eq!(&cells[3..=5], ["—", "—", "0"]);
         } else {
             assert_eq!(plain, with);
-            assert!(line.contains("5/0/0/0/0/0"), "{line}");
+            assert!(line.contains("90/0/0/0/0/0"), "{line}");
         }
     }
     drop(db);
@@ -309,7 +363,7 @@ fn offline_cut_export_import_and_calibrated_folds() {
 #[test]
 fn texts_file_replaces_copied_texts_only_when_given() {
     let fixture = Fixture::new();
-    let db = fixture_db(&fixture);
+    let db = pressured_fixture_db(&fixture);
     cut_history_stretches(&db, HARNESS, SESSION, 1).unwrap();
     for stretch in db.history_stretches(HARNESS, SESSION).unwrap() {
         assert!(write::store::commit(
@@ -318,7 +372,7 @@ fn texts_file_replaces_copied_texts_only_when_given() {
             SESSION,
             &stretch,
             &WriteOutcome::Written(Text {
-                forms: text(Some("Full original narrative"), "Copied original text"),
+                forms: [1, 2, 3, 4].map(|form| Some(format!("Copied original text P{form}"))),
                 form_tokens: [Some(3); 4],
                 model: "original/model".into(),
             }),
@@ -328,8 +382,8 @@ fn texts_file_replaces_copied_texts_only_when_given() {
     }
     drop(db);
     let saved = fs::read(fixture.store.join("context.db")).unwrap();
-    let output = fixture.run("as-copied", &[]);
-    let with = |dir: &Path| fs::read_to_string(dir.join("budget-73-with.txt")).unwrap();
+    let output = fixture.run("as-copied", &["--budget", "600"]);
+    let with = |dir: &Path| fs::read_to_string(dir.join("budget-600-with.txt")).unwrap();
     assert!(with(&output).contains("Copied original text"));
     assert_eq!(read_json(&output, "texts.json"), json!([]));
     let cuts = read_json(&output, "stretches.json");
@@ -349,7 +403,7 @@ fn texts_file_replaces_copied_texts_only_when_given() {
     let (ok, stdout, stderr) = fixture.invoke(
         &fixture.store,
         &output,
-        &["--texts", texts.to_str().unwrap()],
+        &["--texts", texts.to_str().unwrap(), "--budget", "600"],
     );
     assert!(ok, "{stderr}");
     assert!(stdout.contains("Copied texts cleared: 4"), "{stdout}");
@@ -362,9 +416,20 @@ fn texts_file_replaces_copied_texts_only_when_given() {
     assert_eq!(replaced[3]["form_tokens"], json!([null, null, null, null]));
     assert_eq!(
         with(&output),
-        fs::read_to_string(output.join("budget-73-without.txt")).unwrap(),
+        fs::read_to_string(output.join("budget-600-without.txt")).unwrap(),
         "first fill cannot use missing copied texts"
     );
+    let complete = cuts.as_array().unwrap().iter().map(|cut| {
+        entry(cut, "=== P1 ===\nReplacement text\n=== P2 ===\nReplacement text\n=== P3 ===\nReplacement text\n=== P4 ===\nReplacement text")
+    }).collect::<Vec<_>>();
+    fs::write(&texts, serde_json::to_vec(&complete).unwrap()).unwrap();
+    let output = fixture.run(
+        "complete-replacement",
+        &["--texts", texts.to_str().unwrap(), "--budget", "600"],
+    );
+    let replaced = with(&output);
+    assert!(replaced.contains("Replacement text"), "{replaced}");
+    assert!(!replaced.contains("Copied original text"), "{replaced}");
     assert_eq!(fs::read(fixture.store.join("context.db")).unwrap(), saved);
 }
 

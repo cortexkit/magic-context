@@ -28,6 +28,7 @@ use mc_module::transport::{manifest_for, Handler, SubcRunnerClient};
 const DEFAULT_MODULE_ID: &str = mc_module::MODULE_ID;
 const ROLLBACK_USAGE: &str = "Usage: ck-mc rollback-context-113 --db PATH [--check]\n\
                               Downgrade context.db from schema 113 to 112, dropping stretch texts that a 113 build will write again.\n\
+                              An older build can still replay a history block containing super summaries until that session's next full rebuild; the apps cannot name those texts until then.\n\
                               --check verifies the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it.\n\
                               Stop every program using the store before running this command.";
 
@@ -519,6 +520,14 @@ fn subc_arg() -> Option<PathBuf> {
 #[cfg(test)]
 mod rollback_tests {
     use super::*;
+
+    #[test]
+    fn rollback_help_explains_frozen_history_and_app_attribution() {
+        let output = rollback_context_113(["--help".into()]).unwrap();
+        assert!(output.contains("older build can still replay"), "{output}");
+        assert!(output.contains("next full rebuild"), "{output}");
+        assert!(output.contains("apps cannot name"), "{output}");
+    }
 
     #[test]
     fn rollback_check_on_113_does_not_change_the_store() {

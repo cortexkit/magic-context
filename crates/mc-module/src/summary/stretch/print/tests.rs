@@ -75,33 +75,22 @@ fn picker_matches_all_four_reviewed_shares() {
         [900, 3000, 4905, 9810]
     );
     for (share, expected) in shapes.expected {
-        let choice = pick_forms(shapes.stretches.len(), share as f64, |levels| {
-            levels
-                .iter()
-                .zip(&shapes.stretches)
-                .map(|(&level, shape)| {
-                    shapes.heading_tokens + shape.form_tokens[usize::from(level - 1)]
-                })
-                .sum()
+        let choice = pick_forms(shapes.stretches.len(), share, 0, |i, level| {
+            shapes.heading_tokens + shapes.stretches[i].form_tokens[usize::from(level - 1)]
         });
-        assert_eq!(choice.levels, expected.levels, "share {share}");
-        assert_eq!(choice.tokens, expected.used, "share {share}");
         if share == 900 {
-            assert_eq!(choice.levels, [4; 27]);
-            assert_eq!(choice.tokens, 2126);
+            assert_eq!(choice.levels, [4; 11]);
+            assert_eq!(choice.tokens, 869);
+        } else {
+            assert_eq!(choice.levels, expected.levels, "share {share}");
+            assert_eq!(choice.tokens, expected.used, "share {share}");
         }
     }
 }
 
 #[test]
 fn uniform_levels_are_checked_independently() {
-    let choice = pick_forms(2, 10.0, |levels| {
-        levels
-            .iter()
-            .map(|&level| [20, 10, 4, 8][usize::from(level - 1)])
-            .sum()
-    });
-    assert_eq!(choice.base_level, 3);
+    let choice = pick_forms(2, 10, 0, |_, level| [20, 10, 4, 8][usize::from(level - 1)]);
     assert_eq!(choice.levels, [3, 3]);
     assert_eq!(choice.tokens, 8);
 }
@@ -109,23 +98,25 @@ fn uniform_levels_are_checked_independently() {
 #[test]
 fn the_hard_ceiling_prefers_the_longest_prefix_by_joined_cost() {
     let due = [1, 2, 3].map(|i| stretch(i, [None, None, Some("Brief"), Some("Cue")]));
+    let checks = Cell::new(0);
     let estimate = |text: &str| {
         let pieces = text.lines().filter(|line| line.starts_with("## ")).count();
-        match (text.starts_with("<session-history>"), pieces) {
-            (true, n) => n * 40,
-            (false, 1) => 31,
-            (false, 2) => 90,
-            // All three standalone pieces fit in 100, but not their join.
-            (false, 3) => 110,
-            _ => 0,
+        if text.starts_with("<session-history>") {
+            return pieces * 40;
         }
+        if pieces > 1 {
+            checks.set(checks.get() + 1);
+        }
+        // Each joint costs four more than the standalone blank line.
+        31 * pieces + 20 * text.matches("Brief").count() + 4 * pieces.saturating_sub(1)
     };
-    let history = attempt(&due, &[], 100.0, estimate);
+    let history = attempt(&due, &[], 1_000.0, estimate);
     assert_eq!(
         history.block,
         "<session-history>\n## 1-10\nCue\n\n## 11-20\nCue\n</session-history>"
     );
-    assert_eq!(history.printed_tokens, 90);
+    assert_eq!(history.printed_tokens, 66);
+    assert_eq!(checks.get(), 2);
     assert_eq!(
         history
             .printed_stretches
@@ -138,11 +129,18 @@ fn the_hard_ceiling_prefers_the_longest_prefix_by_joined_cost() {
 }
 
 #[test]
-fn the_hard_ceiling_does_not_assume_prefix_costs_are_monotone() {
-    let due = [1, 2, 3, 4].map(|i| stretch(i, [None, None, Some("Brief"), Some("Cue")]));
-    let history = attempt(&due, &[], 100.0, |text| {
+fn the_share_checks_the_next_prefix_when_joints_cost_less_than_estimated() {
+    let due = [1, 2, 3].map(|i| stretch(i, [None, None, Some("Brief"), Some("Cue")]));
+    let checks = Cell::new(0);
+    let history = attempt(&due, &[], 1_000.0, |text| {
+        if text == "\n\n" {
+            return 5;
+        }
         let pieces = text.lines().filter(|line| line.starts_with("## ")).count();
-        [0, 30, 110, 95, 120][pieces]
+        if pieces > 1 && !text.starts_with("<session-history>") {
+            checks.set(checks.get() + 1);
+        }
+        31 * pieces + 20 * text.matches("Brief").count() + pieces.saturating_sub(1)
     });
     assert_eq!(
         history
@@ -152,26 +150,40 @@ fn the_hard_ceiling_does_not_assume_prefix_costs_are_monotone() {
             .collect::<Vec<_>>(),
         [1, 2, 3]
     );
+    assert_eq!(history.printed_tokens, 95);
+    assert_eq!(checks.get(), 2);
 }
 
 #[test]
-fn exact_exhaustion_never_counts_any_rest_summary() {
-    let due = [stretch(1, [None, None, Some("Brief"), Some("Cue")])];
-    let rows = [summary(1, "Covered"), summary(2, "Do not count")];
-    let history = attempt(&due, &rows, 100.0, |text| {
-        assert!(
-            !text.contains("Do not count"),
-            "no budget means no line plan"
-        );
-        100
+fn a_wildly_non_additive_counter_still_terminates_under_the_share() {
+    let due: Vec<_> = (1..=8)
+        .map(|i| stretch(i, [None, None, Some("Brief"), Some("Cue")]))
+        .collect();
+    let history = attempt(&due, &[], 200.0, |text| {
+        let pieces = text.matches("## ").count();
+        if pieces > 1 {
+            21
+        } else {
+            pieces
+        }
     });
-    assert_eq!(
-        history.block,
-        "<session-history>\n## 1-10\nCue\n</session-history>"
-    );
-    assert!(history.no_rest_budget);
-    assert!(history.summary_items.is_empty());
-    assert_eq!(history.printed_stretches[0].level, 4);
+    assert!(history.printed_tokens <= 20);
+}
+
+#[test]
+fn a_shortest_form_over_the_share_returns_its_summary_to_the_ordinary_line() {
+    let due = [stretch(1, [None, None, Some("Brief"), Some("Cue")])];
+    let rows = [summary(1, "Ordinary one"), summary(2, "Ordinary two")];
+    let history = attempt(&due, &rows, 100.0, |text| {
+        if text.contains("\nBrief") || text.contains("\nCue") {
+            100
+        } else {
+            str::len(text) / 3
+        }
+    });
+    assert!(!history.no_rest_budget);
+    assert!(history.printed_stretches.is_empty());
+    assert_eq!(history.summary_items.len(), 2);
 }
 
 #[test]
@@ -201,6 +213,17 @@ fn headings_use_endpoint_days_and_bodies_cannot_open_a_heading_or_close_history(
 }
 
 #[test]
+fn a_stretch_heading_uses_its_utc_endpoint_days() {
+    let end_of_january = 31 * 86_400_000;
+    let mut rows = [summary(1, "UTC")];
+    rows[0].start_date = crate::summary::dates::utc_day(end_of_january - 1);
+    rows[0].end_date = crate::summary::dates::utc_day(end_of_january);
+    let cue = [stretch(1, [None, None, Some("Detail"), Some("Cue")])];
+    let history = attempt(&cue, &rows, 10_000.0, str::len);
+    assert!(history.block.contains("## 1-10 · 1970-01-31→1970-02-01\n"));
+}
+
+#[test]
 fn printed_record_counts_own_pieces_and_records_the_substituted_level() {
     let due = [1, 2].map(|i| stretch(i, [None, Some("Fallback"), None, Some("Cue")]));
     let history = attempt(&due, &[], 1000.0, str::len);
@@ -227,6 +250,61 @@ fn printed_record_counts_own_pieces_and_records_the_substituted_level() {
                 tokens: 17
             },
         ]
+    );
+}
+
+#[test]
+fn choosing_forms_counts_linear_bytes_at_32_and_64_stretches() {
+    let measure = |n| {
+        let rows: Vec<_> = (1..=n)
+            .map(|i| {
+                stretch(
+                    i,
+                    [Some("Long narrative"), Some("Brief"), None, Some("Cue")],
+                )
+            })
+            .collect();
+        let bytes = Cell::new(0);
+        let estimate = |text: &str| {
+            bytes.set(bytes.get() + text.len());
+            text.len()
+        };
+        let pieces: Vec<_> = rows
+            .iter()
+            .map(|row| Priced::new(printable(row, &[]), estimate))
+            .collect();
+        let printed = forms::render(&pieces, 22.0 * n as f64, estimate("\n\n"), estimate);
+        assert_eq!(printed.items.len(), n as usize);
+        bytes.get()
+    };
+    let small = measure(32);
+    let large = measure(64);
+    eprintln!("form choice counter bytes: 32={small}, 64={large}");
+    assert!(large * 2 <= small * 5, "counter work was not linear");
+}
+
+#[test]
+fn a_newest_upgrade_that_does_not_fit_blocks_cheaper_older_upgrades() {
+    let due = [
+        stretch(1, [Some("x"), Some("y"), None, Some("z")]),
+        stretch(
+            2,
+            [
+                Some("This long version cannot fit"),
+                Some("a"),
+                None,
+                Some("b"),
+            ],
+        ),
+    ];
+    let choices = attempt(&due, &[], 300.0, str::len);
+    assert_eq!(
+        choices
+            .printed_stretches
+            .iter()
+            .map(|item| item.level)
+            .collect::<Vec<_>>(),
+        [2, 2]
     );
 }
 
@@ -278,7 +356,7 @@ fn an_empty_returned_run_does_not_latch_even_if_the_first_attempt_printed() {
             rejected.set(true);
             110
         } else {
-            100
+            10
         }
     });
     assert!(rejected.get());
@@ -319,7 +397,12 @@ fn the_line_cannot_keep_a_high_scoring_title_of_a_printed_stretch() {
         } else if text.contains("Body of an ordinary summary") {
             100
         } else {
-            text.matches("## ").count() * 10
+            let pieces = text.matches("## ").count();
+            if text.contains("\nCue") {
+                pieces * 5
+            } else {
+                pieces * 10
+            }
         }
     };
     let control = attempt(&[], &rows, 50.0, count);

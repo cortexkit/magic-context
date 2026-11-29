@@ -557,18 +557,20 @@ fn no_text_history_matches_the_integration_bytes_at_six_budgets() {
 }
 
 fn add_history_stretches(session: &Session, first: usize, last: usize) {
+    let summaries = session.summary_rows().unwrap();
     session
         .db
         .as_ref()
         .unwrap()
         .with_connection(|conn| {
             for index in first..=last {
+                let input = crate::summary::stretch::writer_input(&summaries[index - 1..index]);
                 conn.execute(
                     "INSERT INTO history_stretches (session_id, harness, stretch_index,
                     first_sequence, last_sequence, first_message, last_message, members,
                     input_tokens, input_fingerprint, created_at)
-                 VALUES ('s1', 'mock', ?1, ?1, ?1, 4 * ?1 - 3, 4 * ?1, 1, 35000, 'test', 1)",
-                    [i64::try_from(index).expect("fixture stretch index fits SQLite INTEGER")],
+                 VALUES ('s1', 'mock', ?1, ?1, ?1, 4 * ?1 - 3, 4 * ?1, 1, 35000, ?2, 1)",
+                    rusqlite::params![index as i64, crate::summary::stretch::fingerprint(&input)],
                 )
                 .map_err(|error| error.to_string())?;
             }
@@ -580,15 +582,19 @@ fn add_history_stretches(session: &Session, first: usize, last: usize) {
 fn stretch_session(dir: &std::path::Path) -> (Session, Settings) {
     let (mut session, mut settings) = head(dir);
     settings.memory_enabled = false;
-    settings.history_budget_percentage = 0.008;
+    settings.history_budget_percentage = 0.06;
     for sequence in 4..=144 {
-        add_summary(&session, sequence, "Recent work earns the history budget.");
+        add_summary(
+            &session,
+            sequence,
+            &"Recent work earns the history budget. ".repeat(16),
+        );
     }
     execute(
         &session,
         "UPDATE compartments SET importance=1 WHERE sequence<=28;
          UPDATE compartments SET importance=95 WHERE sequence=1;
-         UPDATE compartments SET importance=80 WHERE sequence>28;",
+         UPDATE compartments SET importance=80, p2=p1, p3=p1, p4=p1 WHERE sequence>28;",
     );
     session.load_summaries();
     session.index = crate::index::Index::starting_at(1);
@@ -612,28 +618,64 @@ fn printed_head_texts(baseline: &Baseline) -> usize {
 }
 
 #[test]
+fn a_full_fold_stops_before_the_first_stretch_with_changed_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, settings) = stretch_session(dir.path());
+    add_history_stretches(&session, 1, 3);
+    execute(&session, "UPDATE history_stretches SET p2='Stale narrative', p4='Stale cue' WHERE stretch_index >= 2;
+        UPDATE history_stretches SET p2='Valid narrative', p4='Valid cue' WHERE stretch_index = 1");
+    let first = fold_test_head(&mut session, &settings);
+    assert_eq!(first.printed_stretches.len(), 3);
+    assert!(first.m0.contains("Stale"));
+
+    execute(
+        &session,
+        "UPDATE compartments SET p2='Changed input', importance=95 WHERE sequence=2",
+    );
+    session.load_summaries();
+    let rebuilt = fold_test_head(&mut session, &settings);
+    assert!(
+        !rebuilt.m0.contains("Stale"),
+        "a fold printed text whose covered summary had changed"
+    );
+    assert_eq!(rebuilt.printed_stretches.len(), 1);
+    assert!(rebuilt.m0.contains("Valid"));
+    assert!(rebuilt
+        .summary_items
+        .iter()
+        .any(|item| item.compartment_id == "2"));
+    let stored = session
+        .db
+        .as_ref()
+        .unwrap()
+        .history_stretches("mock", "s1")
+        .unwrap();
+    assert_eq!(stored.len(), 3, "the fold must not delete stretch rows");
+}
+
+#[test]
 fn stretch_first_fill_revert_and_restart_follow_the_frozen_baseline() {
     let dir = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
     let (mut session, settings) = stretch_session(dir.path());
-    add_history_stretches(&session, 1, 27);
+    add_history_stretches(&session, 1, 3);
     let without = fold_test_head(&mut session, &settings);
-    execute(&session, "UPDATE history_stretches SET p2='Fuller Stretch narrative', p4='Stretch narrative' WHERE stretch_index <= 26");
+    execute(&session, "UPDATE history_stretches SET p2='Fuller Stretch narrative', p4='Stretch narrative' WHERE stretch_index <= 2");
     assert_eq!(fold_test_head(&mut session, &settings).m0, without.m0);
-    execute(&session, "UPDATE history_stretches SET p2='Fuller Stretch narrative', p4='Stretch narrative' WHERE stretch_index = 27");
+    execute(&session, "UPDATE history_stretches SET p2='Fuller Stretch narrative', p4='Stretch narrative' WHERE stretch_index = 3");
     let filled = fold_test_head(&mut session, &settings);
-    assert_eq!(printed_head_texts(&filled), 27);
+    assert_eq!(printed_head_texts(&filled), 3);
     assert!(!filled.m0.contains("## 1-4 · Work 1"));
     assert!(filled.printed_once);
-    assert_eq!(filled.printed_stretches.len(), 27);
+    assert_eq!(filled.printed_stretches.len(), 3);
     assert!(filled
         .summary_items
         .iter()
-        .all(|item| { item.compartment_id.parse::<i64>().unwrap() > 27 }));
+        .all(|item| { item.compartment_id.parse::<i64>().unwrap() > 3 }));
 
-    add_history_stretches(&session, 28, 28);
+    add_history_stretches(&session, 4, 4);
     let extended = fold_test_head(&mut session, &settings);
-    assert_eq!(printed_head_texts(&extended), 27);
+    assert_eq!(printed_head_texts(&extended), 3);
     assert_eq!(extended.m0, filled.m0);
     store.save(&session.key, &session.durable()).unwrap();
     let (mut restarted, _, _, _, _) = fixture();
@@ -654,10 +696,10 @@ fn stretch_first_fill_revert_and_restart_follow_the_frozen_baseline() {
         printed_head_texts(&fold_test_head(&mut session, &settings)),
         0
     );
-    execute(&session, "UPDATE history_stretches SET p2='Fuller Stretch narrative', p4='Stretch narrative' WHERE stretch_index = 28");
+    execute(&session, "UPDATE history_stretches SET p2='Fuller Stretch narrative', p4='Stretch narrative' WHERE stretch_index = 4");
     assert_eq!(
         printed_head_texts(&fold_test_head(&mut session, &settings)),
-        28
+        4
     );
     execute(&session, "UPDATE history_stretches SET p2=NULL, p4=NULL");
     let cleared = fold_test_head(&mut session, &settings);
@@ -671,7 +713,7 @@ fn a_stretch_read_error_keeps_the_applied_head_and_its_baseline() {
     let dir = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
     let (mut session, settings) = stretch_session(dir.path());
-    add_history_stretches(&session, 1, 27);
+    add_history_stretches(&session, 1, 3);
     execute(
         &session,
         "UPDATE history_stretches SET p2='Fuller Stretch narrative', p4='Stretch narrative'",

@@ -11,6 +11,10 @@ fn sql(session: &Session, statements: &str) {
 }
 
 fn folded_session(dir: &std::path::Path) -> (Session, Settings) {
+    folded_session_with_validity(dir, true)
+}
+
+fn folded_session_with_validity(dir: &std::path::Path, valid: bool) -> (Session, Settings) {
     let mut session = session();
     session.index_ready = true;
     session.db = Some(Arc::new(
@@ -41,14 +45,25 @@ fn folded_session(dir: &std::path::Path) -> (Session, Settings) {
          VALUES ('incremental', 'test', 1, 1, 14, 1, 14, 14, 35000, 'stale-input', 1,
            'The first stretch kept the request prefix stable.', 'Kept the prefix stable.');",
     );
+    if !valid {
+        sql(&session, "UPDATE compartments SET importance = 95 WHERE sequence = 1");
+    }
     session.load_summaries();
+    if valid {
+        let summaries = session.summary_rows().unwrap();
+        let input = crate::summary::stretch::writer_input(&summaries[..14]);
+        let fingerprint = crate::summary::stretch::fingerprint(&input);
+        session.db.as_ref().unwrap().with_connection(|conn| {
+            conn.execute("UPDATE history_stretches SET input_fingerprint = ?1", [fingerprint]).unwrap();
+        });
+    }
     session.fold_due = true;
     let ops = session.render_head(&settings);
     let view = session.seal_unchecked(ops);
     session.accept(view.clone());
     session.settle_unconfirmed(Some(&view.applied()), &[]);
     let baseline = session.baseline.as_ref().unwrap();
-    assert_eq!(baseline.printed_stretches.len(), 1);
+    assert_eq!(baseline.printed_stretches.len(), usize::from(valid));
     assert!(!baseline.summary_items.is_empty());
     (session, settings)
 }
@@ -129,12 +144,27 @@ fn app_read_head_replays_its_attribution_after_text_writes_and_fingerprint_delet
     );
     assert_eq!(read_head(&mut session), old);
 
+    sql(&session, "UPDATE compartments SET p2 = 'Corrected input' WHERE sequence = 1");
+
     let db = session.db.as_ref().unwrap();
     let harness = &session.key.harness;
     let id = &session.key.session;
     assert!(db.guard_history_stretch_fingerprints(harness, id).unwrap());
     assert!(db.history_stretches(harness, id).unwrap().is_empty());
     assert_eq!(read_head(&mut session), old);
+}
+
+#[test]
+fn app_reads_do_not_attribute_a_stretch_with_stale_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, _) = folded_session_with_validity(dir.path(), false);
+    let outline = read_head(&mut session);
+    let history = history_section(&outline, 0)["items"].as_array().unwrap();
+    assert!(history.iter().all(|item| item["kind"] != "stretch"));
+    assert!(history.iter().any(|item| item["compartment_id"] == "1"));
+    assert!(!session.baseline.as_ref().unwrap().m0.contains("Kept the prefix stable"));
+    let tokens = session.app_update().header.breakdown.to_value();
+    assert!(tokens["items"].as_array().unwrap().iter().all(|item| item["item"] != "stretch"));
 }
 
 #[test]

@@ -35,15 +35,30 @@ impl CountedAs {
 /// Unlike a full rebuild of history, selecting stretches ignores days.
 /// Keep its counts separate so it cannot evict the rebuild's dated counts.
 #[derive(Debug, Default)]
-pub(crate) struct UndatedHistoryCounts(HistoryCounts);
+pub(crate) struct UndatedHistoryCounts {
+    history: HistoryCounts,
+    day_allowances: std::sync::Mutex<Vec<(Option<cortexkit_tokens::Family>, u64)>>,
+}
 
 impl UndatedHistoryCounts {
+    pub(in crate::summary) fn day_allowance(&self, counter: crate::count::Counter) -> u64 {
+        let mut allowances = self.day_allowances.lock().expect("count cache");
+        let family = counter.family();
+        if let Some((_, tokens)) = allowances.iter().find(|(key, _)| *key == family) {
+            return *tokens;
+        }
+        let suffix = super::heading_days(Some("2026-01-01"), Some("2026-12-31"));
+        let tokens = counter.count(&suffix);
+        allowances.push((family, tokens));
+        tokens
+    }
+
     pub(in crate::summary) fn known<'a>(
         &self,
         counter: crate::count::Counter,
         summaries: &'a [StoredCompartment],
     ) -> Vec<UndatedSummary<'a>> {
-        let mut counts = self.0.lock();
+        let mut counts = self.history.lock();
         if counts.family != Some(counter.family()) {
             counts.entries.clear();
             counts.family = Some(counter.family());
@@ -76,7 +91,7 @@ impl UndatedHistoryCounts {
         counter: crate::count::Counter,
         summaries: Vec<UndatedSummary<'_>>,
     ) {
-        let mut counts = self.0.lock();
+        let mut counts = self.history.lock();
         if counts.family == Some(counter.family()) {
             for summary in summaries.into_iter().filter(|summary| summary.added_counts) {
                 counts
@@ -88,7 +103,7 @@ impl UndatedHistoryCounts {
 
     #[cfg(test)]
     pub(in crate::summary) fn piece_counts(&self, sequence: i64) -> PieceCounts {
-        self.0
+        self.history
             .lock()
             .entries
             .get(&sequence)
@@ -96,12 +111,12 @@ impl UndatedHistoryCounts {
     }
 
     pub(crate) fn retain(&self, keep: impl Fn(i64) -> bool) {
-        self.0.retain(keep);
+        self.history.retain(keep);
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        self.history.len()
     }
 }
 

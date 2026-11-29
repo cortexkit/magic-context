@@ -14,7 +14,7 @@ use crate::summary::render::{
 };
 
 mod forms;
-use forms::Printable;
+use forms::{Priced, Printable};
 
 #[cfg(test)]
 mod tests;
@@ -59,6 +59,19 @@ impl<'a> Run<'a> {
             budget: line::effective_budget(local_budget),
             printed_once: false,
         }
+    }
+
+    pub(crate) fn checked(mut self, summaries: &[StoredCompartment]) -> Self {
+        let matching = self
+            .due
+            .iter()
+            .take_while(|row| row.matches_input(summaries))
+            .count();
+        if matching < self.due.len() {
+            self.due = &self.due[..matching];
+            self.printed_once &= self.due.iter().any(HistoryStretch::has_text);
+        }
+        self
     }
 
     fn ready(&self) -> &[HistoryStretch] {
@@ -111,12 +124,13 @@ fn render_attempts(
     let ready: Vec<_> = run
         .ready()
         .iter()
-        .map(|stretch| printable(stretch, rows))
+        .map(|stretch| Priced::new(printable(stretch, rows), &estimate))
         .collect();
+    let joint = if ready.len() > 1 { estimate("\n\n") } else { 0 };
     let (block, (printed, summary_items, no_rest_budget)) = fit_history_attempts(
         run.budget,
         |budget| {
-            let mut printed = forms::render(&ready, budget, budget * share, &estimate);
+            let mut printed = forms::render(&ready, budget * share, joint, &estimate);
             let offset = printed.last_sequence.map_or(0, |through| {
                 rows.partition_point(|row| row.sequence <= through)
             });
@@ -160,12 +174,7 @@ fn printable<'a>(stretch: &'a HistoryStretch, rows: &[StoredCompartment]) -> Pri
     };
     let start = find(stretch.first_sequence).and_then(|row| row.start_date.as_deref());
     let end = find(stretch.last_sequence).and_then(|row| row.end_date.as_deref());
-    let heading = format!(
-        "## {}-{}{}",
-        stretch.first_message,
-        stretch.last_message,
-        heading_days(start, end)
-    );
+    let heading = format!("{}{}", undated_heading(stretch), heading_days(start, end));
     Printable {
         stretch,
         pieces: stretch.forms.each_ref().map(|form| {
@@ -173,4 +182,8 @@ fn printable<'a>(stretch: &'a HistoryStretch, rows: &[StoredCompartment]) -> Pri
                 .map(|body| format!("{heading}\n{}", history_body(body)))
         }),
     }
+}
+
+pub(super) fn undated_heading(stretch: &HistoryStretch) -> String {
+    format!("## {}-{}", stretch.first_message, stretch.last_message)
 }

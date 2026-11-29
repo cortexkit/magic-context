@@ -20,7 +20,7 @@ import {
     writeSessionMetaCollectionBytes,
 } from "../src/features/magic-context/storage-session-collections";
 import { installTagIdentityRevisionTrigger } from "../src/features/magic-context/storage-tag-identity-revision";
-import { SESSION_SCOPED_TABLES } from "../src/features/magic-context/storage-session-tables";
+import { hasRequiredSessionScopedTables } from "../src/features/magic-context/storage-session-tables";
 import {
     copySessionStateForClone,
     type CloneCompartmentRow,
@@ -1395,7 +1395,7 @@ function printPlan(plan: ClonePlan, dryRun: boolean): void {
 }
 
 function deleteContextDestination(db: Database, sessionId: string): void {
-    if (SESSION_SCOPED_TABLES.every(({ table }) => tableExists(db, table))) {
+    if (hasRequiredSessionScopedTables((table) => tableExists(db, table))) {
         clearSession(db, sessionId);
     }
     const tables = sessionScopedTables(db).reverse();

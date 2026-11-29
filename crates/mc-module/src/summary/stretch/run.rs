@@ -3,9 +3,10 @@ use crate::count::Counter;
 use crate::memory_profile::history_settings;
 use crate::summary::line::{self, Costs, Heading, Options, Plan};
 use crate::summary::render::{
-    line_joint, line_summary, UndatedHistoryCounts, UndatedSummary, Visibility,
+    history_body, line_joint, line_summary, UndatedHistoryCounts, UndatedSummary, Visibility,
 };
 
+use super::print::undated_heading;
 use super::HistoryStretch;
 
 /// The gapless prefix due for stretch texts. Both inputs are in sequence order;
@@ -22,12 +23,63 @@ pub(crate) fn history_run<'a>(
     }
     let settings = history_settings();
     let (_, visible) = undated_plan(summaries, budget, counter, cache);
-    &stretches[..prefix_len(
+    let visible_prefix = &stretches[..prefix_len(
         stretches,
         &visible,
         settings.threshold,
         settings.title_weight,
+    )];
+    &visible_prefix[..within_share(
+        visible_prefix,
+        stretches,
+        budget * settings.share,
+        counter,
+        cache,
     )]
+}
+
+fn within_share(
+    due: &[HistoryStretch],
+    session: &[HistoryStretch],
+    share: f64,
+    counter: Counter,
+    cache: &UndatedHistoryCounts,
+) -> usize {
+    if due.is_empty() {
+        return 0;
+    }
+    let written_body = |row: &HistoryStretch| {
+        row.has_text()
+            .then(|| history_body(row.forms[3].as_deref().expect("P4 when written")))
+    };
+    let (body_tokens, written) = session
+        .iter()
+        .filter_map(written_body)
+        .fold((0_u64, 0_u64), |(tokens, count), body| {
+            (tokens + counter.count(&body), count + 1)
+        });
+    let mean_body = if written == 0 {
+        40
+    } else {
+        body_tokens.div_ceil(written)
+    };
+    // The writer has no transcript dates. Both paths reserve the same space
+    // for days; the fold later checks the joined text with its actual headings.
+    let allowance = cache.day_allowance(counter);
+    let joint = counter.count("\n\n");
+    let mut used = 0;
+    due.iter()
+        .enumerate()
+        .take_while(|(i, row)| {
+            let heading = undated_heading(row);
+            let piece = written_body(row).map_or_else(
+                || counter.count(&heading) + mean_body,
+                |body| counter.count(&format!("{heading}\n{body}")),
+            );
+            used += piece + allowance + if *i == 0 { 0 } else { joint };
+            used as f64 <= share
+        })
+        .count()
 }
 
 /// Visibility in the line's first plan, without days, grouping or the

@@ -48,6 +48,52 @@ fn cut(db: &ContextDb, target: u64, now: i64) {
 }
 
 #[test]
+fn stale_discard_does_not_delete_a_recut_row() {
+    let (_temp, db) = store();
+    append(&db, &[row(1, "Original input"), row(2, "Closer")]);
+    cut(&db, 1, 2);
+    let stale = db.history_stretches(HARNESS, SESSION).unwrap().remove(0);
+    db.with_connection(|conn| {
+        conn.execute_batch("UPDATE compartments SET p2 = 'New input' WHERE sequence = 1;")
+            .unwrap();
+    });
+    assert!(!stale.matches_input(&db.compartments(HARNESS, SESSION).unwrap()));
+
+    // A concurrent repair lands after the guard has captured the old cut,
+    // before it can acquire its write transaction to discard it.
+    db.with_connection(|conn| conn.execute_batch("DELETE FROM history_stretches").unwrap());
+    cut(&db, 1, 3);
+    let recut = db.history_stretches(HARNESS, SESSION).unwrap();
+    assert_eq!(recut[0].stretch_index, stale.stretch_index);
+    assert_ne!(recut[0].input_fingerprint, stale.input_fingerprint);
+    assert!(!db
+        .discard_stale_history_stretches(HARNESS, SESSION, &stale)
+        .unwrap());
+    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), recut);
+}
+
+#[test]
+fn stale_discard_rechecks_input_repaired_before_the_delete() {
+    let (_temp, db) = store();
+    append(&db, &[row(1, "Original input"), row(2, "Closer")]);
+    cut(&db, 1, 2);
+    db.with_connection(|conn| {
+        conn.execute_batch("UPDATE compartments SET p2 = 'Changed input' WHERE sequence = 1;")
+            .unwrap();
+    });
+    let stale = db.history_stretches(HARNESS, SESSION).unwrap().remove(0);
+    assert!(!stale.matches_input(&db.compartments(HARNESS, SESSION).unwrap()));
+    db.with_connection(|conn| {
+        conn.execute_batch("UPDATE compartments SET p2 = 'Original input' WHERE sequence = 1;")
+            .unwrap();
+    });
+    assert!(!db
+        .discard_stale_history_stretches(HARNESS, SESSION, &stale)
+        .unwrap());
+    assert_eq!(db.history_stretches(HARNESS, SESSION).unwrap(), [stale]);
+}
+
+#[test]
 fn joined_writer_input_decides_borders_and_saved_counts() {
     let (_temp, db) = store();
     let first = "## 10-19 · importance 75 · Title\nalpha";

@@ -28,6 +28,14 @@ pub(crate) struct HistoryStretch {
 }
 
 impl HistoryStretch {
+    pub(crate) fn matches_input(&self, summaries: &[StoredCompartment]) -> bool {
+        let start = summaries.partition_point(|row| row.sequence < self.first_sequence);
+        let end = summaries.partition_point(|row| row.sequence <= self.last_sequence);
+        summaries
+            .get(start..end)
+            .is_some_and(|rows| fingerprint(&writer_input(rows)) == self.input_fingerprint)
+    }
+
     pub(crate) fn has_text(&self) -> bool {
         self.forms[3].is_some() && self.forms[..3].iter().any(Option::is_some)
     }
@@ -173,11 +181,9 @@ impl ContextDb {
                 last.last_sequence,
             )?;
             tx.commit()?;
-            let mismatch = stretches.iter().find(|stretch| {
-                let first = summaries.partition_point(|row| row.sequence < stretch.first_sequence);
-                let last = summaries.partition_point(|row| row.sequence <= stretch.last_sequence);
-                fingerprint(&writer_input(&summaries[first..last])) != stretch.input_fingerprint
-            });
+            let mismatch = stretches
+                .iter()
+                .find(|stretch| !stretch.matches_input(&summaries));
             match mismatch {
                 Some(stretch) => self.discard_stale_history_stretches(harness, session, stretch),
                 None => Ok(false),
@@ -186,7 +192,7 @@ impl ContextDb {
         check().map_err(|error| error.to_string())
     }
 
-    fn discard_stale_history_stretches(
+    pub(super) fn discard_stale_history_stretches(
         &self,
         harness: &str,
         session: &str,

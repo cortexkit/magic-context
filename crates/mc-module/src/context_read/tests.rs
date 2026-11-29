@@ -121,6 +121,66 @@ impl Fixture {
 }
 
 #[test]
+fn context_read_uses_frozen_summary_attribution_after_the_stretch_row_is_gone() {
+    let fixture = Fixture::new();
+    let key = SessionRef::new("test", "opencode", "plugin");
+    let baseline = head::Baseline {
+        m0: "<session-history>\n## 1-110\nFrozen narrative\n\n## 111-120 · Summary 11\nanchor fact\n</session-history>".into(),
+        through_sequence: 11,
+        summary_items: head::SummaryItems::new(vec![head::SummaryItem {
+            compartment_id: "11".into(),
+            tier: 3,
+            tokens: 13,
+        }]),
+        printed_stretches: vec![crate::summary::stretch::print::PrintedStretch {
+            stretch_index: 1,
+            first_message: 1,
+            last_message: 110,
+            level: 1,
+            tokens: 10,
+        }].into(),
+        ..Default::default()
+    };
+    crate::store::Store::open(fixture.reader.store.as_ref().unwrap())
+        .unwrap()
+        .save(
+            &key,
+            &crate::store::Durable {
+                baseline: Some(Arc::new(baseline)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // The current store has every original summary and no stretch row. The
+    // replayed block still shows the stretch and one ordinary summary.
+    let folded = fixture.read("context.summaries", params());
+    let items = folded["summaries"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "11");
+    assert!(items[0]["text"].as_str().unwrap().contains("anchor fact"));
+    let mut newest = params();
+    newest["newest"] = json!(3);
+    let newest = fixture.read("context.summaries", newest);
+    let items = newest["summaries"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "11");
+
+    // Offering a new view does not change the applied history until the runner confirms it.
+    Connection::open(fixture.reader.store.as_ref().unwrap())
+        .unwrap()
+        .execute_batch(
+            "UPDATE sessions SET state = json_set(state,
+                 '$.unconfirmed', json_array(json_object('before', json_object('baseline', json_extract(state, '$.baseline')))),
+                 '$.baseline.summary_items', json('[]'), '$.baseline.printed_stretches', json('[]'))",
+        )
+        .unwrap();
+    assert_eq!(fixture.read("context.summaries", params()), folded);
+    let mut pending = params();
+    pending["newest"] = json!(3);
+    assert_eq!(fixture.read("context.summaries", pending), newest);
+}
+
+#[test]
 #[ignore = "manual read-cost measurement"]
 fn folded_summary_read_cost() {
     let fixture = Fixture::new();

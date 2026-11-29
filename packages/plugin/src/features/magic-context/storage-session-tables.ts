@@ -18,6 +18,7 @@ import {
 export interface SessionScopedTableDefinition {
     readonly table: string;
     readonly harnessScoped?: true;
+    readonly optional?: true;
     readonly extraPredicate?: string;
 }
 
@@ -60,6 +61,7 @@ export const SESSION_SCOPED_TABLES: readonly SessionScopedTableDefinition[] = [
     },
     { table: "session_projects", harnessScoped: true },
     { table: "compartment_chunk_embeddings", harnessScoped: true },
+    { table: "history_stretches", harnessScoped: true, optional: true },
     { table: "compartments", harnessScoped: true },
     // A harness sweep can leave another harness's compartments for the same session.
     {
@@ -114,6 +116,10 @@ export const SESSION_SCOPED_TABLES: readonly SessionScopedTableDefinition[] = [
     { table: "memory_applied_rows", harnessScoped: true },
     { table: "memory_applied_snapshots", harnessScoped: true },
 ];
+
+export function hasRequiredSessionScopedTables(tableExists: (table: string) => boolean): boolean {
+    return SESSION_SCOPED_TABLES.every(({ table, optional }) => optional || tableExists(table));
+}
 
 export interface DeleteSessionScopedRowsOptions {
     /** The caller clears durable recovery files after COMMIT, outside the SQLite writer lock. */
@@ -182,7 +188,17 @@ export function deleteSessionScopedRows(
     // facts were just released, so nothing remains to reattach to it.
     closeTurnTwoChildrenOfSessions(deletableSessionIds);
     deleteUncommittedPublications(db, deletableSessionIds, harness);
-    const harnessTables = SESSION_SCOPED_TABLES.filter((definition) => definition.harnessScoped);
+    // Rust can create session-owned tables that plugin-only stores never have.
+    // The DELETE and both queries that refer to them must use the same list.
+    const tables = SESSION_SCOPED_TABLES.filter(
+        ({ table, optional }) =>
+            !optional ||
+            !!cleanupStatement(
+                db,
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?",
+            ).get(table),
+    );
+    const harnessTables = tables.filter((definition) => definition.harnessScoped);
     if (options.preserveTagRevisionTombstones) {
         // Context resets retain the producing harness next to the tag-change
         // counters so a later explicit deletion can retire only its own markers.
@@ -221,7 +237,7 @@ export function deleteSessionScopedRows(
         clearHostTokenBreakdownMemo(db, sessionId);
         deleteChunkEmbedBackoffForSession(db, sessionId);
     }
-    for (const definition of SESSION_SCOPED_TABLES) {
+    for (const definition of tables) {
         if (definition.table === "message_history_fts") {
             cleanupStatement(
                 db,

@@ -214,6 +214,8 @@ impl Session {
                 summaries,
                 ..fold_inputs
             };
+            // The writer may not have checked externally changed summaries yet.
+            // Validate the cut against the rows this fold will actually render.
             let run = Run::new(
                 &stretches,
                 summaries,
@@ -221,7 +223,8 @@ impl Session {
                 inputs.counter,
                 self.summaries.undated_counts(),
                 self.baseline.as_ref().is_some_and(|base| base.printed_once),
-            );
+            )
+            .checked(summaries);
             let chosen = head::chosen_at_fold(&inputs);
             let mural = drawn.get_or_insert_with(|| {
                 self.draw_mural(

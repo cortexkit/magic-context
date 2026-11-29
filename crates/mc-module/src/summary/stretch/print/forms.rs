@@ -2,29 +2,43 @@ use super::{HistoryStretch, PrintedStretch};
 
 pub(super) struct FormChoice {
     pub(super) levels: Vec<u8>,
-    pub(super) base_level: u8,
+    base_level: u8,
     pub(super) tokens: usize,
+    upgrades: Vec<usize>,
 }
 
-/// Try each uniform level on its own, then offer one step of extra detail
-/// to each stretch, newest first. Joined counts need not be monotone.
-pub(super) fn pick_forms(count: usize, share: f64, cost: impl Fn(&[u8]) -> usize) -> FormChoice {
-    let mut levels = vec![1; count];
+/// Try each uniform level on its own. Then offer one step of extra detail,
+/// newest first; after a refusal, no older stretch can take that step.
+pub(super) fn pick_forms(
+    count: usize,
+    share: usize,
+    joint: usize,
+    cost: impl Fn(usize, u8) -> usize,
+) -> FormChoice {
     let mut base_level = 1;
-    let mut tokens = cost(&levels);
-    while tokens as f64 > share && base_level < 4 {
+    let uniform =
+        |level| (0..count).map(|i| cost(i, level)).sum::<usize>() + joint * count.saturating_sub(1);
+    let mut tokens = uniform(base_level);
+    while tokens > share && base_level < 4 {
         base_level += 1;
-        levels.fill(base_level);
-        tokens = cost(&levels);
+        tokens = uniform(base_level);
     }
-    if base_level > 1 {
+    let mut levels = vec![base_level; count];
+    let mut upgrades = Vec::new();
+    if tokens > share {
+        // The shortest form can only shed coverage from the newest end.
+        while tokens > share {
+            let Some(level) = levels.pop() else { break };
+            tokens -= cost(levels.len(), level) + joint * usize::from(!levels.is_empty());
+        }
+    } else if base_level > 1 {
         for i in (0..count).rev() {
-            levels[i] = base_level - 1;
-            let candidate = cost(&levels);
-            if candidate as f64 > share {
-                levels[i] = base_level;
+            let candidate = tokens - cost(i, base_level) + cost(i, base_level - 1);
+            if candidate > share {
                 break;
             }
+            levels[i] = base_level - 1;
+            upgrades.push(i);
             tokens = candidate;
         }
     }
@@ -32,6 +46,7 @@ pub(super) fn pick_forms(count: usize, share: f64, cost: impl Fn(&[u8]) -> usize
         levels,
         base_level,
         tokens,
+        upgrades,
     }
 }
 
@@ -52,6 +67,28 @@ impl Printable<'_> {
     }
 }
 
+pub(super) struct Priced<'a> {
+    row: Printable<'a>,
+    costs: [Option<usize>; 4],
+}
+
+impl<'a> Priced<'a> {
+    pub(super) fn new(row: Printable<'a>, estimate: impl Fn(&str) -> usize) -> Self {
+        let costs = row
+            .pieces
+            .each_ref()
+            .map(|piece| piece.as_deref().map(&estimate));
+        Self { row, costs }
+    }
+
+    fn cost(&self, level: u8) -> usize {
+        self.costs[usize::from(level - 1)..]
+            .iter()
+            .find_map(|&cost| cost)
+            .expect("a printable stretch has P4")
+    }
+}
+
 pub(super) fn append_piece(block: &mut String, piece: &str) {
     if !piece.is_empty() {
         if !block.is_empty() {
@@ -61,10 +98,10 @@ pub(super) fn append_piece(block: &mut String, piece: &str) {
     }
 }
 
-fn joined(rows: &[Printable<'_>], levels: &[u8]) -> String {
+fn joined(rows: &[Priced<'_>], levels: &[u8]) -> String {
     let mut text = String::new();
     for (row, &level) in rows.iter().zip(levels) {
-        append_piece(&mut text, row.at(level).1);
+        append_piece(&mut text, row.row.at(level).1);
     }
     text
 }
@@ -78,51 +115,91 @@ pub(super) struct Printed {
 }
 
 pub(super) fn render(
-    rows: &[Printable<'_>],
-    budget: f64,
+    rows: &[Priced<'_>],
     share: f64,
+    joint: usize,
     estimate: impl Fn(&str) -> usize,
 ) -> Printed {
     if rows.is_empty() {
         return Printed::default();
     }
-    let cost = |levels: &[u8]| estimate(&joined(rows, levels));
-    let FormChoice {
-        mut levels,
-        base_level,
-        mut tokens,
-    } = pick_forms(rows.len(), share, cost);
-    // The shortest form may exceed the share; it is cut only when it exceeds
-    // the whole history budget. Stretch texts must cover an unbroken run from
-    // the first message of the session, so the newest stretches are the ones
-    // that go: their summaries are printed in the ordinary way after the run.
-    // Check prefixes from longest to shortest: summing pieces or assuming
-    // monotone joined counts can skip the longest prefix that actually fits.
-    while base_level == 4 && tokens as f64 > budget {
-        levels.pop();
-        if levels.is_empty() {
-            return Printed::default();
+    let share = share as usize;
+    let cost = |i: usize, level| rows[i].cost(level);
+    let mut choice = pick_forms(rows.len(), share, joint, cost);
+    let check = |levels: &[u8]| {
+        let text = joined(rows, levels);
+        let tokens = if text.is_empty() { 0 } else { estimate(&text) };
+        (text, tokens)
+    };
+    let (mut text, mut tokens) = check(&choice.levels);
+    if tokens > share {
+        let mut excess = tokens - share;
+        while excess > 0 {
+            let Some(saved) = remove_unit(&mut choice, joint, cost) else {
+                break;
+            };
+            excess = excess.saturating_sub(saved);
         }
-        tokens = cost(&levels);
+        (text, tokens) = check(&choice.levels);
+        // Only a counter far from additive needs this safety net. Each step
+        // removes an upgrade or a whole stretch, and an empty block always fits.
+        while tokens > share {
+            remove_unit(&mut choice, joint, cost);
+            (text, tokens) = check(&choice.levels);
+        }
+    } else if tokens < share {
+        // The estimate can be high at a joint. Try just the next step in
+        // coverage or detail, and keep it only if the real count fits.
+        let mut next = choice.levels.clone();
+        if next.len() < rows.len() {
+            next.push(4);
+        } else if choice.base_level > 1 && choice.upgrades.len() < next.len() {
+            let index = next.len() - choice.upgrades.len() - 1;
+            next[index] = choice.base_level - 1;
+        }
+        if next != choice.levels {
+            let (candidate, used) = check(&next);
+            if used <= share {
+                choice.levels = next;
+                (text, tokens) = (candidate, used);
+            }
+        }
     }
-    let rows = &rows[..levels.len()];
+    let rows = &rows[..choice.levels.len()];
     Printed {
-        text: joined(rows, &levels),
+        text,
         tokens,
         items: rows
             .iter()
-            .zip(levels)
+            .zip(choice.levels)
             .map(|(row, level)| {
-                let (level, piece) = row.at(level);
+                let (level, _) = row.row.at(level);
                 PrintedStretch {
-                    stretch_index: row.stretch.stretch_index,
-                    first_message: row.stretch.first_message,
-                    last_message: row.stretch.last_message,
+                    stretch_index: row.row.stretch.stretch_index,
+                    first_message: row.row.stretch.first_message,
+                    last_message: row.row.stretch.last_message,
                     level,
-                    tokens: estimate(piece) as u64,
+                    tokens: row.cost(level) as u64,
                 }
             })
             .collect(),
-        last_sequence: rows.last().map(|row| row.stretch.last_sequence),
+        last_sequence: rows.last().map(|row| row.row.stretch.last_sequence),
     }
+}
+
+fn remove_unit(
+    choice: &mut FormChoice,
+    joint: usize,
+    cost: impl Fn(usize, u8) -> usize,
+) -> Option<usize> {
+    let previous = choice.tokens;
+    if let Some(i) = choice.upgrades.pop() {
+        let old = std::mem::replace(&mut choice.levels[i], choice.base_level);
+        choice.tokens = choice.tokens - cost(i, old) + cost(i, choice.base_level);
+    } else {
+        let level = choice.levels.pop()?;
+        choice.tokens -=
+            cost(choice.levels.len(), level) + joint * usize::from(!choice.levels.is_empty());
+    }
+    Some(previous.saturating_sub(choice.tokens))
 }
