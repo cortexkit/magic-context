@@ -1848,12 +1848,19 @@ impl AppCaller {
         );
     }
 
-    fn allowed(&self) -> bool {
+    fn check_admission(&self, otherwise: impl FnOnce() -> Refusal) -> Result<(), Refusal> {
         if matches!(self.principal, Principal::Direct) {
-            crate::app_read::DEVELOPMENT_ADMITS_DIRECT
-        } else {
-            self.relayed_as("fed-phone:") || self.relayed_as("fed-app:")
+            if self.operator_app.as_deref() != Some("alfonso-desktop") {
+                return Err(Refusal::new(
+                    "operator_carrier_required",
+                    "This app build is not trusted on this computer; trust it with `ck app trust`.",
+                    None,
+                ));
+            }
+        } else if !(self.relayed_as("fed-phone:") || self.relayed_as("fed-app:")) {
+            return Err(otherwise());
         }
+        Ok(())
     }
 
     fn relayed_as(&self, prefix: &str) -> bool {
@@ -2041,9 +2048,7 @@ fn app_admission(request: &RouteBindRequest) -> Result<AppCaller, Refusal> {
             .map(|stamp| stamp.app.clone()),
         management,
     };
-    if !caller.allowed() {
-        return Err(refused());
-    }
+    caller.check_admission(refused)?;
     Ok(caller)
 }
 
@@ -2227,13 +2232,9 @@ impl Handler {
     }
 
     async fn app_dispatch(&self, body: &[u8], caller: &AppCaller) -> Result<AppAnswer, Refusal> {
-        if !caller.allowed() {
-            return Err(Refusal::new(
-                "not_permitted",
-                "App admission is no longer granted.",
-                None,
-            ));
-        }
+        caller.check_admission(|| {
+            Refusal::new("not_permitted", "App admission is no longer granted.", None)
+        })?;
         if body.len() > 64 * 1024 {
             return Err(Refusal::new(
                 "invalid_params",
@@ -3781,15 +3782,15 @@ mod app_read_tests {
             "mc-app-read".into(),
             "v1".into(),
         )]));
-        request
+        operator_app_tests::with_desktop_stamp(request)
     }
 
     #[test]
-    fn app_read_admits_development_direct_and_attested_apps_only() {
+    fn app_read_admits_stamped_direct_and_attested_apps_only() {
         let mut request = request();
         let direct = app_admission(&request).unwrap();
-        assert!(direct.allowed());
         assert_eq!(direct.quota(), "direct");
+        request.peer.operator_app = None;
         request.principal = Some(Principal::Reserved {
             module_id: "callosum".into(),
         });
@@ -3803,7 +3804,6 @@ mod app_read_tests {
             });
             request.identity = BindIdentity::new(harness, "app");
             let caller = app_admission(&request).unwrap();
-            assert!(caller.allowed());
             assert_eq!(caller.quota(), harness);
             for principal in [
                 None,
@@ -4094,6 +4094,44 @@ mod user_commands_tests {
         route(Principal::Direct)
             .with_call_mode(subc_client_rs::CallMode::Classic)
             .with_peer(subc_protocol::peer::RouteBindPeer::new().with_observed_peer(Some(peer)))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unstamped_same_user_lab_route_serves_no_app_read() {
+        let handler = handler();
+        let request = lab_owner_bind();
+        let channel = request.handle.channel;
+        assert!(request.peer.operator_app.is_none());
+        let decision = handler.on_bind(&request).await;
+        assert_eq!(
+            format!("{decision:?}"),
+            format!("{:?}", BindDecision::accept())
+        );
+        assert!(handler.local_lab_routes.lock().unwrap().contains(&channel));
+        assert!(!handler.context_bound.lock().unwrap().contains(&channel));
+        assert!(!handler.app_bound.lock().unwrap().contains_key(&channel));
+
+        for method in management_app_methods().chain([crate::app_read::docs::METHOD]) {
+            let body = serde_json::to_vec(&json!({"method":method, "params":{}})).unwrap();
+            // Follow the handler's dispatch order. The accepted lab route
+            // has no app, context or session binding for the fallback to use.
+            assert!(
+                handler.flow_request(channel, &body).await.is_none(),
+                "{method}"
+            );
+            assert!(
+                handler.attribution_read(channel, &body).is_none(),
+                "{method}"
+            );
+            assert!(handler.command(channel, &body).await.is_none(), "{method}");
+            assert!(
+                handler.agent_data(channel, &body).await.is_none(),
+                "{method}"
+            );
+            let refusal = handler.dispatch(channel, &body).await.unwrap_err();
+            assert_eq!(refusal.code, codes::ROUTE_UNBOUND, "{method}");
+        }
     }
 
     #[cfg(unix)]

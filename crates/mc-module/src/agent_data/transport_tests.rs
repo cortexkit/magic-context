@@ -181,12 +181,20 @@ async fn with_moves_on_only_entorhinal_binds_agent_data_and_its_requests_go_to_t
     assert!(format!("{:?}", handler.on_bind(&elsewhere).await).contains("caller_forbidden"));
     // The app reads are admitted as before.
     handler
-        .on_bind(&bind(7, crate::app_read::ROLE.0, Some(Principal::Direct)))
+        .on_bind(&operator_app_tests::with_desktop_stamp(bind(
+            7,
+            crate::app_read::ROLE.0,
+            Some(Principal::Direct),
+        )))
         .await;
     assert!(handler.app_bound.lock().unwrap().contains_key(&7));
     // A channel bound again for something else is no longer an agent-data route.
     handler
-        .on_bind(&bind(5, crate::app_read::ROLE.0, Some(Principal::Direct)))
+        .on_bind(&operator_app_tests::with_desktop_stamp(bind(
+            5,
+            crate::app_read::ROLE.0,
+            Some(Principal::Direct),
+        )))
         .await;
     assert!(handler.agent_data(5, &status()).await.is_none());
 }

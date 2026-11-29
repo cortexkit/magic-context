@@ -33,11 +33,6 @@ mod watch;
 pub(crate) use watch::Change;
 pub use watch::Subscription;
 
-/// Direct is deliberately admitted while the local operator apps are in
-/// development. Before release, replace this single admission with a check of
-/// the daemon's operator_app stamp identifying a person-operated app, not an
-/// agent or flow. Project or user configuration must not widen this authority.
-pub const DEVELOPMENT_ADMITS_DIRECT: bool = true;
 pub const ROLE: (&str, &str) = ("mc-app-read", "v1");
 pub(crate) const REPLY_BUDGET: usize = 512 * 1024;
 
