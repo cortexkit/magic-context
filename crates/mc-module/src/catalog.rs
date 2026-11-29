@@ -792,18 +792,29 @@ pub(crate) struct PinRefusal {
 }
 
 /// Schemas a tool had before this build changed it, which this build still
-/// honours: each is the current schema minus optional properties, so every
-/// call in the earlier shape is a valid call now and means what it meant then.
+/// honours: each is a narrower form of the current schema (it lacks optional
+/// properties, or limits a string to a fixed list), so every call in the
+/// earlier shape is a valid call now and means what it meant then.
 /// A session keeps the tool schema it was started with until its host
 /// restarts it, so without these a schema change would refuse every call
 /// such a session makes.
 ///
-/// - `ctx_memory` before 0.50, without the optional `level`: a write without
-///   a level goes to the project, as every write did then.
-const HONOURED_EARLIER: &[(&str, &str)] = &[(
-    "ctx_memory",
-    "de59b47f087c33bb84d20fe9eec0f5cdd5692089aa43e4bf19b72dcb53292cbc",
-)];
+/// - `ctx_memory` before 0.50: without the optional `level` (a write without
+///   a level goes to the project, as every write did then), and with
+///   `category` limited to the coding profile's five tags.
+/// - `ctx_memory` with `level` and that same fixed `category` list. The list
+///   left the schema when categories began to come from the session's memory
+///   profile; those five tags are still what a coding session writes under.
+const HONOURED_EARLIER: &[(&str, &str)] = &[
+    (
+        "ctx_memory",
+        "de59b47f087c33bb84d20fe9eec0f5cdd5692089aa43e4bf19b72dcb53292cbc",
+    ),
+    (
+        "ctx_memory",
+        "b3e2c4e45e8b1a30900ca47d892206945655b2f131c6977cbfe4cedb5b9d1e15",
+    ),
+];
 
 /// The schema digests this build renders for `tool`: on either surface, and
 /// for `ctx_note` with or without the smart-note fields.
@@ -924,25 +935,45 @@ mod pin_tests {
         }
     }
 
-    /// Each earlier schema must be the current one minus optional
-    /// properties, or a call in its shape could mean something else now.
+    /// Each earlier schema must be a narrower form of the current one, or a
+    /// call in its shape could mean something else now. Both earlier
+    /// `ctx_memory` schemas limit `category` to the coding profile's tags,
+    /// and the older one also lacks the optional `level`.
     #[test]
-    fn an_earlier_schema_is_the_current_one_without_its_new_optional_properties() {
+    fn an_earlier_schema_is_a_narrower_form_of_the_current_one() {
         let tool = definition().tool("ctx_memory").unwrap();
+        let mut seen = std::collections::BTreeSet::new();
         for surface in [Surface::Full, Surface::Light] {
             let mut schema = input_schema(tool, surface).unwrap();
             let required = schema["required"].as_array().cloned().unwrap_or_default();
             assert!(!required.contains(&json!("level")), "level stays optional");
-            schema["properties"]
-                .as_object_mut()
-                .unwrap()
-                .remove("level");
-            let digest = catalog::schema_digest(&schema).unwrap();
-            assert!(
-                HONOURED_EARLIER.contains(&("ctx_memory", digest.as_str())),
-                "{surface:?}: {digest}"
-            );
+            let category = &mut schema["properties"]["category"];
+            assert_eq!(category["type"], "string");
+            assert!(category.get("enum").is_none(), "any tag is a valid string");
+            category["enum"] = json!([
+                "PROJECT_RULES",
+                "ARCHITECTURE",
+                "CONSTRAINTS",
+                "CONFIG_VALUES",
+                "NAMING"
+            ]);
+            for without_level in [false, true] {
+                if without_level {
+                    schema["properties"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("level");
+                }
+                let digest = catalog::schema_digest(&schema).unwrap();
+                assert!(
+                    HONOURED_EARLIER.contains(&("ctx_memory", digest.as_str())),
+                    "{surface:?} without_level={without_level}: {digest}"
+                );
+                seen.insert(digest);
+            }
         }
+        // Nothing is honoured that this test did not derive.
+        assert_eq!(seen.len(), HONOURED_EARLIER.len());
     }
 
     /// The placement script compares these lines between builds, so every
@@ -966,9 +997,13 @@ mod pin_tests {
                 )));
             }
         }
-        assert!(report
-            .iter()
-            .any(|line| line.starts_with("ctx_memory ") && line.ends_with(" earlier")));
+        for (name, digest) in HONOURED_EARLIER {
+            let semantics = definition().tool(name).unwrap().semantics;
+            assert!(
+                report.contains(&format!("{name} {semantics} {digest} earlier")),
+                "{name} {digest}"
+            );
+        }
     }
 
     #[test]

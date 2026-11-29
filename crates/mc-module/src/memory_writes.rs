@@ -653,6 +653,15 @@ impl Writer<'_> {
         self.authority?.workspace_id.as_deref()
     }
 
+    /// The memory categories of the writer's session: its profile's, or the
+    /// bundled coding profile's for a session without a memory context.
+    pub fn categories(&self) -> &crate::memory_categories::Categories {
+        match self.authority {
+            Some(authority) => &authority.categories,
+            None => crate::memory_categories::Categories::bundled(),
+        }
+    }
+
     /// Whether the session's tools may read this memory by id or change it:
     /// a memory of its project, or of its workspace.
     pub fn owns(&self, memory: &MemoryRow) -> bool {

@@ -13,7 +13,7 @@ use rusqlite::{params, Connection};
 use serde_json::json;
 
 use super::run::{now_ms, ObservedSend, SummaryError};
-use super::validate::{ValidatedChunk, HISTORIAN_CATEGORIES};
+use super::validate::ValidatedChunk;
 use crate::search::background::HistorianWriter;
 
 #[derive(Clone, Debug)]
@@ -65,7 +65,7 @@ struct Chunk {
 #[derive(Debug, Default)]
 struct Reply {
     next: Option<u64>,
-    facts: BTreeMap<&'static str, usize>,
+    facts: BTreeMap<String, usize>,
     events: usize,
     discarded_last: bool,
 }
@@ -325,14 +325,9 @@ impl Record {
                 ..Reply::default()
             };
             for fact in &validated.facts {
-                // Only fixed category keys can reach SQLite, even if the parser
-                // someday accepts arbitrary category tags.
-                let category = HISTORIAN_CATEGORIES
-                    .iter()
-                    .copied()
-                    .find(|&name| name == fact.category)
-                    .unwrap_or("UNKNOWN");
-                *run.reply.facts.entry(category).or_default() += 1;
+                // The key is a tag of the session's profile: validation
+                // admits a fact under no other tag.
+                *run.reply.facts.entry(fact.category.clone()).or_default() += 1;
             }
         });
     }

@@ -1,6 +1,6 @@
 {
-  "generation": "2be86b7e95e919990ee02ba686242c248dccb890f23075206f7bfacd738d1312",
-  "catalog_digest": "2be86b7e95e919990ee02ba686242c248dccb890f23075206f7bfacd738d1312",
+  "generation": "7d85a665b857c64f57735035253e76b28f43a4100c8c5f6ab5b7a0c76c9ab38e",
+  "catalog_digest": "7d85a665b857c64f57735035253e76b28f43a4100c8c5f6ab5b7a0c76c9ab38e",
   "composition_digest": "4f419cf9a5a1a35380ef9ce2dbf1452e9e1f8f137218053ac076174a389df77e",
   "tools": [
     {
@@ -76,7 +76,7 @@
     },
     {
       "name": "ctx_memory",
-      "schema_digest": "b3e2c4e45e8b1a30900ca47d892206945655b2f131c6977cbfe4cedb5b9d1e15",
+      "schema_digest": "77a200eeb4cac7125e44be6d1e34e62f91c3ebc344ec5c60f51419c15bad6dfd",
       "semantics": 1,
       "result_ops": [
         "prepend",
@@ -106,13 +106,6 @@
           },
           "category": {
             "type": "string",
-            "enum": [
-              "PROJECT_RULES",
-              "ARCHITECTURE",
-              "CONSTRAINTS",
-              "CONFIG_VALUES",
-              "NAMING"
-            ],
             "description": "Send on every call: kind for write; current category for update/merge; any category for archive/get (ignored)."
           },
           "ids": {

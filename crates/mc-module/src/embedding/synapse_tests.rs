@@ -818,6 +818,7 @@ async fn user_provider_upkeep_refreshes_workspace_vectors_for_each_model_identit
             snapshot_digest: None,
             category_ids: [("CONSTRAINTS".into(), "swe:constraints".into())].into(),
             category_levels: [("swe:constraints".into(), vec!["workspace".into()])].into(),
+            categories: crate::memory_categories::Categories::bundled().clone(),
         };
         let who = Writer {
             harness: "mock",

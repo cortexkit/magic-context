@@ -170,14 +170,7 @@
             "type": "string"
           },
           "category": {
-            "type": "string",
-            "enum": [
-              "PROJECT_RULES",
-              "ARCHITECTURE",
-              "CONSTRAINTS",
-              "CONFIG_VALUES",
-              "NAMING"
-            ]
+            "type": "string"
           },
           "ids": {
             "type": "array",

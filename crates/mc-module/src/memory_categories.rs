@@ -1,0 +1,268 @@
+//! The memory categories of a session: what its memory profile declares.
+//!
+//! A profile defines its own categories (the coding profile's are project
+//! rules, architecture and so on; another profile's may be people or
+//! commitments). Every place that needs "which categories does this session
+//! have" asks here: the `ctx_memory` checks, the summarizer's fact blocks,
+//! the order of the groups in the prompt, the mural and a new memory's
+//! expiry. No category name belongs in the code that asks.
+
+use std::sync::LazyLock;
+
+use serde_json::Value;
+
+use crate::memory_profile::{MemoryContext, Profile};
+
+/// What a category's memories are about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stream {
+    /// A fact about the project and its world.
+    Fact,
+    /// An observation about the user.
+    User,
+}
+
+/// One category of a profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Category {
+    /// The name the agent and the summarizer write it under, and the heading
+    /// of its group in the prompt.
+    pub tag: String,
+    /// The profile's id for it, which a memory row stores.
+    pub id: String,
+    pub stream: Stream,
+    /// Position among the profile's categories wherever they are listed.
+    pub order: i64,
+    /// The levels a memory of this category may be filed at.
+    pub levels: Vec<String>,
+    /// How long a new memory of this category lives; `None` is for good.
+    pub ttl_ms: Option<i64>,
+    /// The colour of its banner on the mural.
+    pub rgb: Option<[u8; 3]>,
+}
+
+/// A session's categories, in the profile's order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Categories {
+    list: Vec<Category>,
+    /// Names the profile no longer writes memories under but still knows
+    /// (the keys of its `retention.legacy_ttl_ms`), by name. Memories filed
+    /// under them before stay readable.
+    older: Vec<String>,
+    /// Why the session may not write memories, when its profile choice was
+    /// refused. The list is then the bundled coding profile's, because that
+    /// is the profile the session's prompts render from and its existing
+    /// memories are still shown.
+    refused: Option<&'static str>,
+}
+
+impl Categories {
+    /// The categories `profile` declares.
+    pub(crate) fn of_profile(profile: &Profile) -> Self {
+        let retention = &profile.body["retention"];
+        let default_ttl = retention["default_ttl_ms"].as_i64();
+        let mut list: Vec<Category> = profile.body["categories"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|category| {
+                let id = category["id"].as_str()?;
+                Some(Category {
+                    tag: category["tag"].as_str()?.to_owned(),
+                    id: id.to_owned(),
+                    stream: match category["stream"].as_str()? {
+                        "fact" => Stream::Fact,
+                        _ => Stream::User,
+                    },
+                    order: category["render_order"].as_i64().unwrap_or(i64::MAX),
+                    levels: strings(&category["allowed_levels"]),
+                    ttl_ms: retention["category_ttl_ms"][id].as_i64().or(default_ttl),
+                    rgb: rgb(&category["mural_rgb"]),
+                })
+            })
+            .collect();
+        // Stable, so categories that share a position keep the profile's order.
+        list.sort_by_key(|category| category.order);
+        // A JSON object's keys come back sorted, so this order is by name.
+        let older = retention["legacy_ttl_ms"]
+            .as_object()
+            .map(|names| names.keys().cloned().collect())
+            .unwrap_or_default();
+        Self {
+            list,
+            older,
+            refused: None,
+        }
+    }
+
+    /// The categories of a session with this memory context.
+    pub(crate) fn of_context(context: &MemoryContext) -> Self {
+        let refused = match context.profile.state.as_str() {
+            "unresolved" => Some("This project's category has no memory pack on this computer"),
+            "conflict" => Some("More than one memory pack claims this session"),
+            "blocked" => Some("This session's memory pack is blocked"),
+            "unavailable" => Some("This session's memory pack is not on this computer"),
+            _ => None,
+        };
+        let mut categories = match crate::memory_profile::prompt_profile(Some(context)) {
+            Ok(profile) => Self::of_profile(&profile),
+            Err(refusal) => {
+                tracing::warn!(
+                    ?refusal,
+                    "ck-mc: the session's memory profile did not load; it has no categories"
+                );
+                Self {
+                    list: Vec::new(),
+                    older: Vec::new(),
+                    refused: None,
+                }
+            }
+        };
+        categories.refused = refused;
+        categories
+    }
+
+    /// The bundled coding profile's categories: what a session without a
+    /// memory context has, the same fallback its profile choice uses.
+    pub fn bundled() -> &'static Self {
+        static BUNDLED: LazyLock<Categories> =
+            LazyLock::new(|| match crate::memory_profile::prompt_profile(None) {
+                Ok(profile) => Categories::of_profile(&profile),
+                Err(refusal) => {
+                    tracing::error!(?refusal, "ck-mc: the bundled memory profile did not load");
+                    Categories {
+                        list: Vec::new(),
+                        older: Vec::new(),
+                        refused: None,
+                    }
+                }
+            });
+        &BUNDLED
+    }
+
+    /// Why this session may not write memories, as the start of a sentence.
+    pub fn refused(&self) -> Option<&'static str> {
+        self.refused
+    }
+
+    /// Every category, in the profile's order.
+    pub fn all(&self) -> impl Iterator<Item = &Category> {
+        self.list.iter()
+    }
+
+    /// The fact categories, in the profile's order.
+    pub fn facts(&self) -> impl Iterator<Item = &Category> {
+        self.list
+            .iter()
+            .filter(|category| category.stream == Stream::Fact)
+    }
+
+    /// The older names the profile still knows, by name.
+    pub fn older(&self) -> impl Iterator<Item = &str> {
+        self.older.iter().map(String::as_str)
+    }
+
+    /// The category written under `tag`.
+    pub fn get(&self, tag: &str) -> Option<&Category> {
+        self.list.iter().find(|category| category.tag == tag)
+    }
+
+    /// The fact category written under `tag`.
+    pub fn fact(&self, tag: &str) -> Option<&Category> {
+        self.get(tag)
+            .filter(|category| category.stream == Stream::Fact)
+    }
+
+    /// Where the group of `tag` comes among the profile's categories; `None`
+    /// for a tag the profile does not declare.
+    pub fn position(&self, tag: &str) -> Option<usize> {
+        self.list.iter().position(|category| category.tag == tag)
+    }
+}
+
+fn strings(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn rgb(value: &Value) -> Option<[u8; 3]> {
+    let parts = value.as_array()?;
+    let channel = |at: usize| u8::try_from(parts.get(at)?.as_u64()?).ok();
+    (parts.len() == 3).then_some(())?;
+    Some([channel(0)?, channel(1)?, channel(2)?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bundled_profile_lists_its_fact_categories_in_its_own_order() {
+        let categories = Categories::bundled();
+        let facts: Vec<&str> = categories.facts().map(|c| c.tag.as_str()).collect();
+        // The profile's own order, read from the package, not restated here.
+        let profile = crate::memory_profile::bundled_swe().unwrap();
+        let mut declared: Vec<(i64, &str)> = profile.body["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["stream"] == "fact")
+            .map(|c| {
+                (
+                    c["render_order"].as_i64().unwrap(),
+                    c["tag"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        declared.sort();
+        assert_eq!(
+            facts,
+            declared.iter().map(|(_, tag)| *tag).collect::<Vec<_>>()
+        );
+        assert!(!facts.is_empty());
+        assert_eq!(categories.refused(), None);
+    }
+
+    #[test]
+    fn a_fact_lookup_does_not_return_a_category_about_the_user() {
+        let categories = Categories::bundled();
+        let user = categories
+            .all()
+            .find(|c| c.stream == Stream::User)
+            .expect("the bundled profile has categories about the user");
+        assert!(categories.get(&user.tag).is_some());
+        assert!(categories.fact(&user.tag).is_none());
+        assert!(categories.get("NOT_A_CATEGORY").is_none());
+        assert_eq!(categories.position("NOT_A_CATEGORY"), None);
+    }
+
+    #[test]
+    fn a_category_carries_its_id_levels_and_colour_from_the_profile() {
+        let profile = crate::memory_profile::bundled_swe().unwrap();
+        let declared = profile.body["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["stream"] == "fact")
+            .unwrap();
+        let tag = declared["tag"].as_str().unwrap();
+        let category = Categories::bundled().fact(tag).unwrap().clone();
+        assert_eq!(category.id, declared["id"].as_str().unwrap());
+        assert_eq!(category.levels, strings(&declared["allowed_levels"]));
+        assert_eq!(category.rgb, rgb(&declared["mural_rgb"]));
+        assert!(category.rgb.is_some());
+    }
+
+    #[test]
+    fn a_colour_needs_three_channels_of_one_byte() {
+        assert_eq!(rgb(&serde_json::json!([1, 2, 3])), Some([1, 2, 3]));
+        assert_eq!(rgb(&serde_json::json!([1, 2])), None);
+        assert_eq!(rgb(&serde_json::json!([1, 2, 300])), None);
+        assert_eq!(rgb(&Value::Null), None);
+    }
+}

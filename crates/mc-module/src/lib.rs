@@ -90,6 +90,8 @@ pub mod lanes;
 /// Moving the 0.49 plugin's project rows to Entorhinal's project ids.
 pub(crate) mod legacy_projects;
 pub mod memory;
+/// The memory categories a session's profile declares.
+pub mod memory_categories;
 /// The bus wake sent after memories a history head can show changed.
 pub(crate) mod memory_changed;
 pub(crate) mod memory_context;

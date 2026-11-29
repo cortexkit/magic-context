@@ -292,7 +292,7 @@ fn a_global_write_is_passed_to_the_review_and_saves_no_memory() {
     let reply = call(
         &mut conn,
         &who,
-        &write(content, "USER_PREFERENCES", Some("global")),
+        &write(content, "PREFERENCES", Some("global")),
         Some(42),
     )
     .unwrap();
@@ -341,7 +341,7 @@ fn a_global_write_is_passed_to_the_review_and_saves_no_memory() {
         (
             observation.0,
             content.to_owned(),
-            "USER_PREFERENCES".to_owned(),
+            "PREFERENCES".to_owned(),
             "s1".to_owned(),
             Some(PROJECT_ID.to_owned()),
             Some(WORKSPACE.to_owned()),
@@ -524,7 +524,7 @@ fn edits_on_another_workspaces_or_a_global_memory_are_refused() {
     call(
         &mut conn,
         &who,
-        &write("Likes terse replies.", "USER_PREFERENCES", None),
+        &write("Likes terse replies.", "NAMING", None),
         None,
     )
     .unwrap();
@@ -538,7 +538,7 @@ fn edits_on_another_workspaces_or_a_global_memory_are_refused() {
         "Error: Memory with ID {global} is a global memory, and global memories are written only by the review that keeps the user profile."
     );
     for input in [
-        json!({"action": "update", "ids": [global], "content": "Likes long replies.", "category": "USER_PREFERENCES"}),
+        json!({"action": "update", "ids": [global], "content": "Likes long replies.", "category": "PREFERENCES"}),
         json!({"action": "archive", "ids": [global]}),
         json!({"action": "merge", "ids": [global, ours], "content": "Merged.", "category": "CONSTRAINTS"}),
     ] {

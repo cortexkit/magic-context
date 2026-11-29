@@ -859,6 +859,7 @@ async fn summarize_on<C: RunnerClient>(
                 &prior,
                 options,
                 send.as_ref(),
+                &call.prompts.categories,
             )
             .map_err(|error| error.message)
         })

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::memory_categories::Categories;
 use crate::memory_profile::MemoryContext;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +43,9 @@ pub struct Authority {
     /// render from: the chosen one, or the bundled coding profile when the
     /// context chose none.
     pub category_levels: BTreeMap<String, Vec<String>>,
+    /// The categories of that same profile, and whether the session may
+    /// write memories at all.
+    pub categories: Categories,
 }
 
 impl Authority {
@@ -59,6 +63,7 @@ impl Authority {
                 })
             })
             .flatten();
+        let categories = Categories::of_context(context);
         Some(Self {
             project_id: context.project_id.clone(),
             workspace_id: context.workspace_id.clone(),
@@ -66,7 +71,13 @@ impl Authority {
             state,
             snapshot_digest: context.snapshot_digest.clone(),
             category_ids,
-            category_levels: category_levels(context),
+            // A profile that can't be loaded declares no category, so no
+            // write beyond the project level is allowed.
+            category_levels: categories
+                .all()
+                .map(|category| (category.id.clone(), category.levels.clone()))
+                .collect(),
+            categories,
         })
     }
 
@@ -77,34 +88,6 @@ impl Authority {
             .get(category_id)
             .is_some_and(|levels| levels.iter().any(|allowed| allowed == level))
     }
-}
-
-/// Each category id's allowed levels in the profile a session with `context`
-/// renders from. A profile that can't be loaded declares none, so no write
-/// beyond the project level is allowed.
-fn category_levels(context: &MemoryContext) -> BTreeMap<String, Vec<String>> {
-    let profile = match crate::memory_profile::prompt_profile(Some(context)) {
-        Ok(profile) => profile,
-        Err(refusal) => {
-            tracing::warn!(?refusal, "ck-mc: memory writes see no allowed levels");
-            return BTreeMap::new();
-        }
-    };
-    profile.body["categories"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|category| {
-            let levels = category["allowed_levels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            Some((category["id"].as_str()?.to_owned(), levels))
-        })
-        .collect()
 }
 
 /// Who writes new memories, and from which messages.

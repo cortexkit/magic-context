@@ -14,23 +14,6 @@ use crate::summary::validate::{resolve_fact_anchor, FactCandidate};
 /// conversation (`HISTORIAN_FORMAT_INSTRUCTION`).
 pub const FORMAT_INSTRUCTION: &str = r#"Reply with exactly one JSON object with a result object. On turn one use {"result":{"step":"turn_one","xml":"the complete compartment XML"}}. On turn two use {"result":{"step":"turn_two","decisions":[],"scores":[]}} with the decisions and scores described in the system contract. Do not call tools."#;
 
-/// The categories a candidate may have: the five current ones and the older
-/// ones still promotable (`PROMOTABLE_CATEGORIES`).
-const PROMOTABLE: [&str; 12] = [
-    "PROJECT_RULES",
-    "ARCHITECTURE",
-    "CONSTRAINTS",
-    "CONFIG_VALUES",
-    "NAMING",
-    "ARCHITECTURE_DECISIONS",
-    "CONFIG_DEFAULTS",
-    "USER_PREFERENCES",
-    "USER_DIRECTIVES",
-    "ENVIRONMENT",
-    "WORKFLOW_RULES",
-    "KNOWN_ISSUES",
-];
-
 /// The summary XML of a first-turn reply: one JSON object whose `result`
 /// has `step: "turn_one"` and a string `xml`. Unknown fields are ignored;
 /// anything else is no reply (`parseEnabledTurnOne`).
@@ -311,7 +294,9 @@ pub fn commit(
         .map(|block| (block.start, block.end))
         .collect();
     for (index, fact) in publication.candidates.iter().enumerate() {
-        if fact.content.trim().is_empty() || !PROMOTABLE.contains(&fact.category.as_str()) {
+        // No category check here: validation admitted each fact under a
+        // fact category of the session's profile.
+        if fact.content.trim().is_empty() {
             committed.skipped_unpromotable += 1;
             continue;
         }

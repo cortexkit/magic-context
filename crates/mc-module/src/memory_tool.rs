@@ -16,23 +16,9 @@ use rusqlite::Connection;
 use serde_json::Value;
 
 use crate::app_read::Change;
+use crate::memory_categories::Categories;
 use crate::memory_writes::{self, MutationError, Operation, Refused, SaveLevel, Writer};
 
-/// Categories a write may name.
-const CATEGORIES: [&str; 12] = [
-    "PROJECT_RULES",
-    "ARCHITECTURE",
-    "CONSTRAINTS",
-    "CONFIG_VALUES",
-    "NAMING",
-    "ARCHITECTURE_DECISIONS",
-    "CONFIG_DEFAULTS",
-    "USER_PREFERENCES",
-    "USER_DIRECTIVES",
-    "ENVIRONMENT",
-    "WORKFLOW_RULES",
-    "KNOWN_ISSUES",
-];
 const GET_MAX_IDS: usize = 20;
 
 /// Why a global write saves nothing and a global memory can't be changed
@@ -57,6 +43,42 @@ fn level(input: &Value) -> Result<Level, String> {
         Some(other) => Err(format!(
             "Error: Unknown memory level '{other}'. Use project, workspace or global."
         )),
+    }
+}
+
+/// The refusal for a session whose memory profile was not chosen: it has no
+/// categories of its own to write under, and its memories are never filed
+/// under another profile's. `outcome` says what did not happen.
+fn no_profile(reason: &str, outcome: &str) -> String {
+    format!("Error: {reason}; {outcome}.")
+}
+
+/// The refusal for a category the session's profile does not have at this
+/// level. It names the ones it has, so the agent can pick one. `outcome`
+/// says what did not happen ("memory was not saved").
+fn unknown_category(
+    categories: &Categories,
+    category: &str,
+    level: Level,
+    outcome: &str,
+) -> String {
+    let valid: Vec<&str> = match level {
+        // A global write is an observation for the user-profile review,
+        // which also keeps the profile's categories about the user.
+        Level::Global => categories.all().map(|c| c.tag.as_str()).collect(),
+        _ => categories.facts().map(|c| c.tag.as_str()).collect(),
+    };
+    format!(
+        "Error: \"{category}\" is not one of this project's memory categories ({}); {outcome}.",
+        valid.join(", ")
+    )
+}
+
+/// Whether a write at `level` may name `category`.
+fn known_category(categories: &Categories, category: &str, level: Level) -> bool {
+    match level {
+        Level::Global => categories.get(category).is_some(),
+        _ => categories.fact(category).is_some(),
     }
 }
 
@@ -233,10 +255,20 @@ pub(crate) fn call(
                 .ok_or("Error: 'content' is required when action is 'write'.")?;
             let category = text(input, "category")
                 .ok_or("Error: 'category' is required when action is 'write'.")?;
-            if !CATEGORIES.contains(&category) {
-                return Err(format!("Error: Unknown memory category '{category}'."));
+            let level = level(input)?;
+            let categories = who.categories();
+            if let Some(reason) = categories.refused() {
+                return Err(no_profile(reason, "memory was not saved"));
             }
-            match level(input)? {
+            if !known_category(categories, category, level) {
+                return Err(unknown_category(
+                    categories,
+                    category,
+                    level,
+                    "memory was not saved",
+                ));
+            }
+            match level {
                 Level::Project => {
                     let receipt =
                         memory_writes::save(conn, who, category, content).map_err(store)?;
@@ -364,7 +396,19 @@ fn mutate(
     let store = |error: rusqlite::Error| error.to_string();
     let content = text(input, "content");
     let reason = text(input, "reason");
-    let category = text(input, "category").filter(|category| CATEGORIES.contains(category));
+    let profile = who.categories();
+    // The category the call names. An archive ignores it. An update or a
+    // merge files the memory under it when the session's profile has it;
+    // one the profile lacks is refused below unless it only repeats the
+    // memory's own category, which older memories may carry under a name no
+    // profile declares any more.
+    let named = text(input, "category").filter(|_| action != "archive");
+    let category = named.filter(|category| profile.fact(category).is_some());
+    if action != "archive" {
+        if let Some(reason) = profile.refused() {
+            return Err(no_profile(reason, "nothing was changed"));
+        }
+    }
     let requested = ids(input);
     let (operation, ids, verb) = match action {
         "update" => {
@@ -428,6 +472,16 @@ fn mutate(
         if let Some(category) = category {
             if memory.level == "workspace" && !workspace_allows(who, category) {
                 return Err(not_allowed_at_workspace(category));
+            }
+        }
+        if let Some(named) = named {
+            if category.is_none() && named != memory.category {
+                return Err(unknown_category(
+                    profile,
+                    named,
+                    Level::Project,
+                    "nothing was changed",
+                ));
             }
         }
         categories.insert(memory.category.clone());
@@ -496,6 +550,10 @@ fn mutate(
 #[cfg(test)]
 #[path = "memory_tool_level_tests.rs"]
 mod level_tests;
+
+#[cfg(test)]
+#[path = "memory_tool_category_tests.rs"]
+mod category_tests;
 
 #[cfg(test)]
 mod tests {
@@ -787,7 +845,11 @@ mod tests {
             authority: None,
             line: None,
         };
-        for category in CATEGORIES {
+        // Get and archive ignore the category argument, so any of the
+        // profile's tags must pass through them unchanged.
+        let tags: Vec<String> = who.categories().facts().map(|c| c.tag.clone()).collect();
+        assert!(!tags.is_empty());
+        for category in &tags {
             let content = format!("Placeholder arguments preserve the Rust fact for {category}.");
             let write = run(
                 &mut conn,
