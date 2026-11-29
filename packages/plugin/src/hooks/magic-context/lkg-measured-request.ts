@@ -113,6 +113,7 @@ export function currentLkgRequestIdentity(sessionId: string): LkgRequestIdentity
 export function noteCapturedLkgRequest(args: {
     sessionId: string;
     slot: LkgSlot;
+    prefixCount?: number;
     request?: LkgRequestIdentity;
     systemPromptTokens: number;
     agentName?: string;
@@ -125,7 +126,7 @@ export function noteCapturedLkgRequest(args: {
     captures.set(args.sessionId, {
         request,
         slot: identity(args.slot),
-        prefixCount: (JSON.parse(args.slot.jsonPrefix) as unknown[]).length,
+        prefixCount: args.prefixCount ?? (JSON.parse(args.slot.jsonPrefix) as unknown[]).length,
         envelope: envelope(
             request.modelKey,
             args.systemPromptTokens,
