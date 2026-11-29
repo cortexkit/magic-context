@@ -12,6 +12,11 @@
 //! frozen copy of the coding profile's old tag map and of the 0.49 settings'
 //! defaults, so it may name them. Any other file that keeps a name on
 //! purpose is listed, with the reason, in [`EXCEPTIONS`].
+//!
+//! The scan reads each string literal's value, escapes decoded, so a name
+//! spelled with escapes is found. It does not evaluate macros: a name
+//! assembled from pieces, such as `concat!("ARCHI", "TECTURE")` or
+//! `format!("{}{}", "NA", "MING")`, is not found.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -62,8 +67,10 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[(
 )];
 
 /// Each string literal of `source` (plain, raw and byte strings), with the
-/// line it starts on. Comments and character literals are skipped.
-fn string_literals(source: &str) -> Vec<(usize, &str)> {
+/// line it starts on, as the value it spells: escapes in a plain or byte
+/// string stand for what they encode, so `"\x4eAMING"` reads as the tag
+/// it spells. Comments and character literals are skipped.
+fn string_literals(source: &str) -> Vec<(usize, String)> {
     let bytes = source.as_bytes();
     let line = |at: usize| source[..at].bytes().filter(|&b| b == b'\n').count() + 1;
     let identifier =
@@ -103,7 +110,7 @@ fn string_literals(source: &str) -> Vec<(usize, &str)> {
             let close = format!("\"{}", "#".repeat(hashes));
             let body = &rest[open + 1..];
             let end = body.find(&close).unwrap_or(body.len());
-            literals.push((line(at), &body[..end]));
+            literals.push((line(at), body[..end].to_owned()));
             at += open + 1 + end + close.len();
         } else if rest.starts_with('"') || (!identifier(at) && rest.starts_with("b\"")) {
             let open = rest.find('"').unwrap();
@@ -114,13 +121,57 @@ fn string_literals(source: &str) -> Vec<(usize, &str)> {
                 end += if body_bytes[end] == b'\\' { 2 } else { 1 };
             }
             let end = end.min(body.len());
-            literals.push((line(at), &body[..end]));
+            literals.push((line(at), unescape(&body[..end])));
             at += open + 1 + end + 1;
         } else {
             at += rest.chars().next().map_or(1, char::len_utf8);
         }
     }
     literals
+}
+
+/// What the escapes of a plain or byte string's `body` stand for: `\n` and
+/// the other single-letter escapes, `\xNN`, `\u{...}`, and a line ending
+/// after a backslash, which drops the line break and the indentation after
+/// it.
+fn unescape(body: &str) -> String {
+    let mut value = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    let code = |digits: String| {
+        u32::from_str_radix(&digits, 16)
+            .ok()
+            .and_then(char::from_u32)
+    };
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            value.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => value.push('\n'),
+            Some('r') => value.push('\r'),
+            Some('t') => value.push('\t'),
+            Some('0') => value.push('\0'),
+            Some('x') => value.extend(code(chars.by_ref().take(2).collect())),
+            Some('u') if chars.peek() == Some(&'{') => {
+                chars.next();
+                let digits = chars
+                    .by_ref()
+                    .take_while(|c| *c != '}')
+                    .filter(|c| *c != '_')
+                    .collect();
+                value.extend(code(digits));
+            }
+            Some('\n') => {
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            Some(other) => value.push(other),
+            None => {}
+        }
+    }
+    value
 }
 
 /// The category names `text` spells as a tag or a coding category id:
@@ -199,7 +250,10 @@ fn every_rust_file(dir: &Path, files: &mut Vec<PathBuf>) {
 }
 
 /// The source files under `src` compiled only for tests: each module
-/// declared under `#[cfg(test)]`, and every module those declare in turn.
+/// declared under `#[cfg(test)]`, and every module those declare in turn,
+/// except a file a production module also declares (directly, or through
+/// other production modules from `lib.rs` or `main.rs`): that file is
+/// compiled for production too.
 fn test_only_files(src: &Path) -> BTreeSet<PathBuf> {
     let mut files = Vec::new();
     every_rust_file(src, &mut files);
@@ -225,10 +279,30 @@ fn test_only_files(src: &Path) -> BTreeSet<PathBuf> {
             .filter(|module| !test_only.contains(module))
             .collect();
         if more.is_empty() {
-            return test_only;
+            break;
         }
         test_only.extend(more);
     }
+    let mut production: BTreeSet<PathBuf> = ["lib.rs", "main.rs"]
+        .iter()
+        .map(|root| src.join(root))
+        .filter(|root| root.exists())
+        .collect();
+    loop {
+        let more: Vec<PathBuf> = declared
+            .iter()
+            .filter(|(file, _)| production.contains(file))
+            .flat_map(|(_, modules)| modules.iter())
+            .filter(|(module, test)| !test && !production.contains(module))
+            .map(|(module, _)| module.clone())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        production.extend(more);
+    }
+    test_only.retain(|file| !production.contains(file));
+    test_only
 }
 
 #[test]
@@ -251,7 +325,7 @@ fn no_category_name_is_written_in_the_modules_code() {
         }
         let source = production_source(&fs::read_to_string(&file).unwrap());
         for (line, literal) in string_literals(&source) {
-            for name in names_in(literal) {
+            for name in names_in(&literal) {
                 let excepted = EXCEPTIONS
                     .iter()
                     .any(|(path, kept, _)| relative == Path::new(path) && *kept == name);
@@ -309,7 +383,7 @@ fn the_scan_finds_a_name_in_every_kind_of_string_and_nowhere_else() {
     "####;
     let found: Vec<(usize, &str)> = string_literals(source)
         .into_iter()
-        .flat_map(|(line, literal)| names_in(literal).into_iter().map(move |name| (line, name)))
+        .flat_map(|(line, literal)| names_in(&literal).into_iter().map(move |name| (line, name)))
         .collect();
     assert_eq!(
         found,
@@ -321,5 +395,58 @@ fn the_scan_finds_a_name_in_every_kind_of_string_and_nowhere_else() {
             (11, "WORKFLOW_RULES"),
             (12, "CONFIG_DEFAULTS")
         ]
+    );
+}
+
+/// A name spelled with escapes is the name: each kind of escape that can
+/// spell a letter is decoded before the scan looks for names.
+#[test]
+fn a_name_spelled_with_escapes_is_found() {
+    let source = r#"
+        let hex = "\x4eAMING";
+        let unicode = "\u{43}ONSTRAINTS";
+        let bytes = b"KNOWN\x5fISSUES";
+        let continued = "a rule: \
+            WORKFLOW_RULES";
+        let line = "first\nARCHITECTURE";
+    "#;
+    let found: Vec<(usize, &str)> = string_literals(source)
+        .into_iter()
+        .flat_map(|(line, literal)| names_in(&literal).into_iter().map(move |name| (line, name)))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (2, "NAMING"),
+            (3, "CONSTRAINTS"),
+            (4, "KNOWN_ISSUES"),
+            (5, "WORKFLOW_RULES"),
+            (7, "ARCHITECTURE")
+        ]
+    );
+}
+
+/// A file a test-only module declares is left out only when no production
+/// module declares it too: a `#[path]` from production code compiles it
+/// for production as well.
+#[test]
+fn a_file_production_code_also_declares_is_scanned() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(
+        root.join("lib.rs"),
+        "#[cfg(test)]\nmod helper;\n#[path = \"helper/child.rs\"]\nmod production;\n",
+    )
+    .unwrap();
+    fs::write(root.join("helper.rs"), "mod child;\nmod only_test;\n").unwrap();
+    fs::create_dir(root.join("helper")).unwrap();
+    fs::write(root.join("helper/child.rs"), "const X: &str = \"\";\n").unwrap();
+    fs::write(root.join("helper/only_test.rs"), "const X: &str = \"\";\n").unwrap();
+    let skipped = test_only_files(root);
+    assert!(skipped.contains(&root.join("helper.rs")));
+    assert!(skipped.contains(&root.join("helper/only_test.rs")));
+    assert!(
+        !skipped.contains(&root.join("helper/child.rs")),
+        "{skipped:?}"
     );
 }
