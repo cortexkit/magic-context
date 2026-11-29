@@ -1,10 +1,12 @@
 import { Database as BunDatabase } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
+import { join } from "node:path";
 import {
     LKG_SLOT_CHUNKS_DDL,
     LKG_SLOTS_DDL,
 } from "../../features/magic-context/migration-v94-write-split";
 import type { Database } from "../../shared/sqlite";
+import { createTestTempDir } from "../../shared/test-temp-dir";
 import {
     clearPersistedLkgSlot,
     drainStaleLkgSlots,
@@ -14,8 +16,8 @@ import {
 } from "./lkg-persist";
 import type { LkgSlot } from "./lkg-slot";
 
-function fixture(): { db: Database; raw: BunDatabase } {
-    const raw = new BunDatabase(":memory:");
+function fixture(path = ":memory:"): { db: Database; raw: BunDatabase } {
+    const raw = new BunDatabase(path);
     raw.exec(`${LKG_SLOTS_DDL} ${LKG_SLOT_CHUNKS_DDL}
         CREATE TABLE session_meta (session_id TEXT PRIMARY KEY, trailing_blank_decisions TEXT DEFAULT '');
         CREATE TABLE session_projects (session_id TEXT, updated_at INTEGER);`);
@@ -41,8 +43,8 @@ describe("LKG durable write discipline", () => {
             const digests = [...slot.inputContentDigests];
             Object.defineProperty(digests, "toJSON", {
                 value: () => {
-                    if (++serializations === 2) throw new Error("metadata preparation failed");
-                    return [...digests];
+                    serializations++;
+                    throw new Error("metadata preparation failed");
                 },
             });
             let published = false;
@@ -51,7 +53,7 @@ describe("LKG durable write discipline", () => {
                     published = true;
                 }),
             ).toBe(false);
-            expect(serializations).toBe(2);
+            expect(serializations).toBe(1);
             expect(published).toBe(false);
             expect(raw.inTransaction).toBe(false);
             expect(loadPersistedLkgSlot(db, "ses")?.jsonPrefix).toBe(slot.jsonPrefix);
@@ -99,6 +101,30 @@ describe("LKG durable write discipline", () => {
             expect(loadPersistedLkgSlot(db, "ses")?.jsonPrefix).toBe(changed.jsonPrefix);
         } finally {
             raw.close();
+        }
+    });
+
+    it("rewrites the stored row if another connection changes it between identical saves", () => {
+        const { dir, cleanup } = createTestTempDir("mc-lkg-external-write-");
+        const path = join(dir, "context.db");
+        const { db, raw } = fixture(path);
+        const writer = new BunDatabase(path);
+        try {
+            expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            expect(
+                writer
+                    .query("UPDATE lkg_slots SET input_content_digests = ? WHERE session_id = ?")
+                    .run('["external-digest"]', "ses").changes,
+            ).toBe(1);
+            expect(loadPersistedLkgSlot(db, "ses")?.inputContentDigests).toEqual([
+                "external-digest",
+            ]);
+            expect(saveLkgSlotToDb(db, "ses", slot)).toBe(true);
+            expect(loadPersistedLkgSlot(db, "ses")?.inputContentDigests).toEqual(["digest"]);
+        } finally {
+            writer.close();
+            raw.close();
+            cleanup();
         }
     });
 
