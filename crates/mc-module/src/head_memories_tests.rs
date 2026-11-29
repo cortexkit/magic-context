@@ -372,10 +372,15 @@ fn review_the_mural_leaves_out_a_memory_the_head_hides_by_override() {
             )
         })
         .collect();
-    let drawn: Vec<i64> = crate::mural::entries(&memories, &cues, &chosen.left_out(&rows))
-        .iter()
-        .map(|entry| entry.id)
-        .collect();
+    let drawn: Vec<i64> = crate::mural::entries(
+        &memories,
+        &cues,
+        &chosen.left_out(&rows),
+        Categories::bundled(),
+    )
+    .iter()
+    .map(|entry| entry.id)
+    .collect();
     assert!(
         !drawn.contains(&1),
         "the mural draws memory 1, which memory 2 overrides: {drawn:?}"

@@ -194,13 +194,44 @@ impl Categories {
     /// name is where the head has always shown them, so a coding head keeps
     /// its bytes. The summarizer's memory block ranks the same facts.
     pub fn group_order(&self, left: &str, right: &str) -> Ordering {
-        let rank = |tag: &str| self.facts().position(|category| category.tag == tag);
-        match (rank(left), rank(right)) {
-            (Some(left_rank), Some(right_rank)) => left_rank.cmp(&right_rank),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => left.cmp(right),
-        }
+        ranked(
+            |tag| self.facts().position(|category| category.tag == tag),
+            left,
+            right,
+        )
+    }
+
+    /// The colour of the banner `tag`'s memories are drawn under on the
+    /// mural, when the profile gives its category one.
+    pub fn colour(&self, tag: &str) -> Option<[u8; 3]> {
+        self.get(tag)?.rgb
+    }
+
+    /// The order of two tags' banners on the mural: the profile's categories
+    /// that have a colour, in the profile's order, then every other tag by
+    /// name. A tag without a colour is drawn under one neutral banner colour,
+    /// so it comes after the profile's own banners.
+    pub fn banner_order(&self, left: &str, right: &str) -> Ordering {
+        ranked(
+            |tag| {
+                self.list
+                    .iter()
+                    .filter(|category| category.rgb.is_some())
+                    .position(|category| category.tag == tag)
+            },
+            left,
+            right,
+        )
+    }
+}
+
+/// Ranked tags first, by rank, then the others by name.
+fn ranked(rank: impl Fn(&str) -> Option<usize>, left: &str, right: &str) -> Ordering {
+    match (rank(left), rank(right)) {
+        (Some(left_rank), Some(right_rank)) => left_rank.cmp(&right_rank),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => left.cmp(right),
     }
 }
 

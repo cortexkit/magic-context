@@ -11,7 +11,14 @@
 //!   (the cue's hash equals the SHA-256 of the content); a memory edited since
 //!   waits for a new cue;
 //! - ordered by category, then importance (highest first), then id, so a new
-//!   memory never reshuffles the others in its band.
+//!   memory never reshuffles the others in its band. The categories come in
+//!   the order of the session's memory profile, each under the banner colour
+//!   the profile gives it; a tag without a colour comes after them, by name,
+//!   under one neutral colour ([`Categories::banner_order`]).
+//!
+//! For a coding session this is the plugin's order, except among the older
+//! tag names, which the plugin kept in a fixed order of its own and which
+//! now come by name.
 //!
 //! A mural is drawn only when enough of the project's memories have current
 //! cues: at least 15, or at least half of them (`muralCoverageGate`). Only a
@@ -33,6 +40,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use crate::context_db::StoredMemory;
+use crate::memory_categories::Categories;
 pub use render::Entry;
 
 /// The fewest current cues that make a mural worth drawing, or the share of
@@ -45,23 +53,6 @@ const DETERMINISTIC_MODEL: &str = "deterministic";
 /// The text the history head shows before the mural image
 /// (`MEMORY_MURAL_BLOCK`).
 pub const BLOCK: &str = "<memory-mural>\nThe project memory mural image follows.\nThe memory mural image lists project memories that did not fit `<project-memory>`, as compressed cues under category banners. A red cue is a prohibition (`⊘thing (reason)`), `→` means leads to. Run `ctx_search` with a cue's identifiers to recall the full memory.\n</memory-mural>";
-
-/// Category order on the mural: the five current categories, then the older
-/// ones the plugin still recognises; anything else goes last.
-const CATEGORY_ORDER: [&str; 12] = [
-    "PROJECT_RULES",
-    "ARCHITECTURE",
-    "CONSTRAINTS",
-    "CONFIG_VALUES",
-    "NAMING",
-    "USER_DIRECTIVES",
-    "USER_PREFERENCES",
-    "CONFIG_DEFAULTS",
-    "ARCHITECTURE_DECISIONS",
-    "ENVIRONMENT",
-    "WORKFLOW_RULES",
-    "KNOWN_ISSUES",
-];
 
 /// A memory's stored cue and the hash of the text it was written from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -111,11 +102,13 @@ pub fn coverage_ok(memories: &[StoredMemory], cues: &HashMap<i64, Cue>) -> bool 
 }
 
 /// The mural's entries: the memories the head's text left out for room
-/// (`left_out`), with current cues, in mural order.
+/// (`left_out`), with current cues, in mural order for the session's
+/// `categories`.
 pub fn entries(
     memories: &[StoredMemory],
     cues: &HashMap<i64, Cue>,
     left_out: &HashSet<i64>,
+    categories: &Categories,
 ) -> Vec<Entry> {
     let mut entries: Vec<Entry> = memories
         .iter()
@@ -133,15 +126,9 @@ pub fn entries(
             })
         })
         .collect();
-    let rank = |category: &str| {
-        CATEGORY_ORDER
-            .iter()
-            .position(|known| *known == category)
-            .unwrap_or(99)
-    };
     entries.sort_by(|left, right| {
-        rank(&left.category)
-            .cmp(&rank(&right.category))
+        categories
+            .banner_order(&left.category, &right.category)
             .then(right.importance.cmp(&left.importance))
             .then(left.id.cmp(&right.id))
     });
@@ -173,12 +160,14 @@ pub fn read_cues(conn: &Connection, ids: &[i64]) -> rusqlite::Result<HashMap<i64
 /// chose from) and the ones its text left out for room, or `None` when
 /// there is nothing to draw or too few cues: the font drawing none of the
 /// left-out memories' cues is nothing to draw. An unchanged layout reuses
-/// the stored image; a new one is drawn and stored.
+/// the stored image; a new one is drawn and stored. `categories` are the
+/// session's, which order the banners and colour them.
 pub fn ensure(
     conn: &Connection,
     project: &str,
     memories: &[StoredMemory],
     left_out: &HashSet<i64>,
+    categories: &Categories,
     now_ms: i64,
 ) -> rusqlite::Result<Option<Mural>> {
     let ids: Vec<i64> = memories.iter().map(|memory| memory.id).collect();
@@ -186,7 +175,7 @@ pub fn ensure(
     if !coverage_ok(memories, &cues) {
         return Ok(None);
     }
-    let entries = entries(memories, &cues, left_out);
+    let entries = entries(memories, &cues, left_out, categories);
     if entries.is_empty() {
         return Ok(None);
     }
@@ -213,7 +202,7 @@ pub fn ensure(
             }));
         }
     }
-    let png = render::encode_png(&render::raster(&plan), plan.width, plan.height);
+    let png = render::encode_png(&render::raster(&plan, categories), plan.width, plan.height);
     conn.execute(
         "INSERT INTO mural_manifest (project_path, image, content_hash, rendered_at, model, memory_ids_json, width, height)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -302,12 +291,66 @@ mod tests {
             },
         );
         // The head shows only the first memory and leaves the rest out.
-        let entries = entries(&memories, &cues, &HashSet::from([2, 3, 4, 5]));
+        let entries = entries(
+            &memories,
+            &cues,
+            &HashSet::from([2, 3, 4, 5]),
+            Categories::bundled(),
+        );
         let shown: Vec<(i64, &str)> = entries
             .iter()
             .map(|entry| (entry.id, entry.cue.as_str()))
             .collect();
         assert_eq!(shown, [(3, "rule cue"), (2, "arch cue")]);
+    }
+
+    /// The banners come in the session profile's order, under its colours.
+    /// A tag the profile gives no colour (here an older name) comes after
+    /// them, by name rather than by importance, under the neutral colour.
+    #[test]
+    fn banners_take_the_profiles_order_and_colours() {
+        let mut profile = crate::memory_profile::bundled_swe().unwrap();
+        for category in profile.body["categories"].as_array_mut().unwrap() {
+            if category["stream"] == "fact" {
+                let order = category["render_order"].as_i64().unwrap();
+                category["render_order"] = (10 - order).into();
+                category["mural_rgb"] = serde_json::json!([200 + order, 10, 20]);
+            }
+        }
+        let categories = Categories::of_profile(&profile);
+        let memories = vec![
+            memory(1, "PROJECT_RULES", 50, "a rule"),
+            memory(2, "WORKFLOW_RULES", 90, "an older workflow rule"),
+            memory(3, "NAMING", 50, "a name"),
+            memory(4, "KNOWN_ISSUES", 10, "an older issue"),
+        ];
+        let cues: HashMap<i64, Cue> = memories
+            .iter()
+            .map(|memory| cued(memory, &format!("cue {}", memory.id)))
+            .collect();
+        let all: HashSet<i64> = memories.iter().map(|memory| memory.id).collect();
+        let ids = |categories: &Categories| -> Vec<i64> {
+            entries(&memories, &cues, &all, categories)
+                .iter()
+                .map(|entry| entry.id)
+                .collect()
+        };
+        assert_eq!(ids(&categories), [3, 1, 4, 2]);
+        assert_eq!(ids(Categories::bundled()), [1, 3, 4, 2]);
+
+        let plan = render::plan(&entries(&memories, &cues, &all, &categories));
+        assert_eq!(plan.rendered_ids, [3, 1, 4, 2]);
+        let pixels = render::raster(&plan, &categories);
+        let drawn = |rgb: [u8; 3]| pixels.chunks(3).any(|pixel| pixel == rgb);
+        let profile_colour = |tag: &str| categories.colour(tag).unwrap();
+        assert_eq!(profile_colour("NAMING"), [204, 10, 20]);
+        assert!(drawn(profile_colour("NAMING")));
+        assert!(drawn(profile_colour("PROJECT_RULES")));
+        assert!(!drawn(
+            Categories::bundled().colour("PROJECT_RULES").unwrap()
+        ));
+        // The neutral banner of the older names.
+        assert!(drawn([72, 78, 86]));
     }
 
     #[test]
@@ -358,7 +401,16 @@ mod tests {
             .filter(|id| *id != 1)
             .collect();
         let first = db
-            .with_connection(|conn| ensure(conn, "pj-mural", &memories, &left_out, 1))
+            .with_connection(|conn| {
+                ensure(
+                    conn,
+                    "pj-mural",
+                    &memories,
+                    &left_out,
+                    Categories::bundled(),
+                    1,
+                )
+            })
             .unwrap()
             .expect("a mural");
         // The plugin's stored image for the same layout is served as it is.
@@ -368,7 +420,16 @@ mod tests {
                 .unwrap()
         });
         let again = db
-            .with_connection(|conn| ensure(conn, "pj-mural", &memories, &left_out, 2))
+            .with_connection(|conn| {
+                ensure(
+                    conn,
+                    "pj-mural",
+                    &memories,
+                    &left_out,
+                    Categories::bundled(),
+                    2,
+                )
+            })
             .unwrap()
             .unwrap();
         assert_eq!(again.png, marker);
@@ -382,7 +443,16 @@ mod tests {
             .unwrap()
         });
         let redrawn = db
-            .with_connection(|conn| ensure(conn, "pj-mural", &memories, &left_out, 3))
+            .with_connection(|conn| {
+                ensure(
+                    conn,
+                    "pj-mural",
+                    &memories,
+                    &left_out,
+                    Categories::bundled(),
+                    3,
+                )
+            })
             .unwrap()
             .unwrap();
         assert_ne!(redrawn.content_hash, first.content_hash);

@@ -549,9 +549,10 @@ impl Session {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as i64);
+        let categories = self.memory_categories();
         let drawn = db
             .with_connection(|conn| {
-                crate::mural::ensure(conn, &project.id, &memories, left_out, now)
+                crate::mural::ensure(conn, &project.id, &memories, left_out, &categories, now)
             })
             .map_err(|error| error.to_string());
         drawn.unwrap_or_else(|error| {
