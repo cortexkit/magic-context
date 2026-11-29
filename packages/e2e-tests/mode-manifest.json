@@ -2831,7 +2831,7 @@
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
             "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
-            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "rationale": "Distinguishes prompt socket failures from process exits using an owned loopback HTTP child and no OpenCode host.",
             "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
             "hosts": []
         },

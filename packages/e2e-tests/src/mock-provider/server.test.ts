@@ -19,7 +19,11 @@ test("advertised mock URL reaches the mock and unknown paths retain its 404 sign
         mock.setDefault({ text: "owned", usage: { input_tokens: 1, output_tokens: 1 } });
         const response = await fetch(`${baseURL}/messages`, { method: "POST", body: JSON.stringify({ model: "mock", messages: [], stream: false }) });
         expect(response.status).toBe(200);
+        expect(await response.json()).toHaveProperty("content.0.text", "owned");
         expect(mock.requests()).toHaveLength(1);
+        expect(mock.lastRequest()?.responseCompletedAt).toEqual(expect.any(Number));
+        expect(mock.lastRequest()?.replyFinishedAt).toEqual(expect.any(Number));
+        expect(mock.lastRequest()?.replyCancelledAt).toBeUndefined();
         const miss = await fetch(`${baseURL}/unknown`);
         expect(miss.status).toBe(404);
         expect(await miss.json()).toEqual({ error: "not_found", path: "/unknown" });
@@ -53,6 +57,10 @@ test("an Anthropic stream sends its start and keep-alive before the held answer"
         expect(opening).toStartWith("event: message_start\n");
         expect(opening).not.toContain("event: content_block_start");
         expect(opening).not.toContain("event: message_stop");
+        const completedAt = mock.lastRequest()?.responseCompletedAt;
+        expect(completedAt).toEqual(expect.any(Number));
+        expect(mock.lastRequest()?.replyFinishedAt).toBeUndefined();
+        expect(mock.lastRequest()?.replyCancelledAt).toBeUndefined();
         release.resolve();
         let answer = "";
         for (;;) {
@@ -62,6 +70,9 @@ test("an Anthropic stream sends its start and keep-alive before the held answer"
         }
         expect(answer).toContain("held answer");
         expect(answer).toContain("event: message_stop");
+        expect(mock.lastRequest()?.responseCompletedAt).toBe(completedAt);
+        expect(mock.lastRequest()?.replyFinishedAt).toEqual(expect.any(Number));
+        expect(mock.lastRequest()?.replyCancelledAt).toBeUndefined();
     } finally {
         release.resolve();
         await mock.stop();
@@ -78,17 +89,32 @@ test("an Anthropic stream can disconnect while held and be released afterward", 
             streamHoldUntil: release.promise,
             usage: { input_tokens: 1, output_tokens: 1 },
         });
+        const client = new AbortController();
         const response = await fetch(`${baseURL}/messages`, {
             method: "POST",
             body: JSON.stringify({ model: "mock", messages: [], stream: true }),
+            signal: client.signal,
         });
         const reader = response.body!.getReader();
         expect(new TextDecoder().decode((await reader.read()).value)).toStartWith(
             "event: message_start\n",
         );
-        await reader.cancel();
+        const completedAt = mock.lastRequest()?.responseCompletedAt;
+        expect(completedAt).toEqual(expect.any(Number));
+        expect(mock.lastRequest()?.replyFinishedAt).toBeUndefined();
+        expect(mock.lastRequest()?.replyCancelledAt).toBeUndefined();
+        client.abort();
+        // Observe the server-side cancellation before releasing the hold so an
+        // ordinary stream completion can't win the race with the disconnect.
+        const deadline = Date.now() + 2_000;
+        while (mock.lastRequest()?.replyCancelledAt === undefined && Date.now() < deadline) {
+            await Bun.sleep(10);
+        }
+        expect(mock.lastRequest()?.replyCancelledAt).toEqual(expect.any(Number));
+        await reader.cancel().catch(() => undefined);
         release.resolve();
-        expect(await reader.read()).toEqual({ done: true, value: undefined });
+        expect(mock.lastRequest()?.responseCompletedAt).toBe(completedAt);
+        expect(mock.lastRequest()?.replyFinishedAt).toBeUndefined();
     } finally {
         release.resolve();
         await mock.stop();

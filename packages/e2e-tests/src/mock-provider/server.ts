@@ -142,8 +142,12 @@ export interface CapturedRequest {
     receivedAt: number;
     /** Exact provider request payload, before JSON parsing. */
     rawBody?: string;
-    /** Set when the mock has finished producing the response for this request. */
+    /** Set when scripted delay/gates before response construction have cleared. */
     responseCompletedAt?: number;
+    /** The full reply body was handed to the HTTP server, not necessarily read by the peer. */
+    replyFinishedAt?: number;
+    /** The HTTP server cancelled its read of the reply before the body finished. */
+    replyCancelledAt?: number;
     method: string;
     path: string;
     headers: Record<string, string>;
@@ -155,6 +159,35 @@ export interface CapturedRequest {
         tools?: unknown;
         [k: string]: unknown;
     };
+}
+
+function observeReply(response: Response, request: CapturedRequest): Response {
+    if (!response.body || !response.headers.get("content-type")?.startsWith("text/event-stream")) {
+        // JSON replies are already built in full. Leave their response framing alone.
+        request.replyFinishedAt = Date.now();
+        return response;
+    }
+
+    const reader = response.body.getReader();
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            const chunk = await reader.read();
+            if (cancelled) return;
+            if (chunk.done) {
+                request.replyFinishedAt = Date.now();
+                controller.close();
+            } else {
+                controller.enqueue(chunk.value);
+            }
+        },
+        cancel(reason) {
+            cancelled = true;
+            request.replyCancelledAt = Date.now();
+            return reader.cancel(reason);
+        },
+    }, { highWaterMark: 0 });
+    return new Response(body, response);
 }
 
 export interface MockServerOptions {
@@ -252,6 +285,10 @@ export class MockProvider {
         this.requestTransform = transform;
     }
 
+    requestCount(): number {
+        return this.captured.length;
+    }
+
     /** All captured requests, in order. */
     requests(): CapturedRequest[] {
         return [...this.captured];
@@ -317,6 +354,7 @@ export class MockProvider {
                 rawBody,
             };
             this.captured.push(captured);
+            const reply = (response: Response) => observeReply(response, captured);
 
             const scope = isMessages ? this.thinkingScope?.(body) : undefined;
             const acceptedMessages = structuredClone(body.messages) as Array<{ role: string; content: unknown }>;
@@ -328,7 +366,7 @@ export class MockProvider {
                     captured.thinkingViolation = error;
                     captured.responseStatus = 400;
                     captured.responseCompletedAt = Date.now();
-                    return Response.json({ type: "error", error: { type: "invalid_request_error", message: error } }, { status: 400 });
+                    return reply(Response.json({ type: "error", error: { type: "invalid_request_error", message: error } }, { status: 400 }));
                 }
             }
 
@@ -349,7 +387,7 @@ export class MockProvider {
                 : this.responses.shift() ?? this.defaultResponse);
             const scripted = selected ? historianProtocolResponse(historianTurn, selected) : null;
             if (!scripted) {
-                return new Response(
+                return reply(new Response(
                     JSON.stringify({
                         type: "error",
                         error: { type: "mock_error", message: "No scripted response available" },
@@ -358,15 +396,15 @@ export class MockProvider {
                         status: 500,
                         headers: { "content-type": "application/json" },
                     },
-                );
+                ));
             }
 
             if (scripted.delayMs && scripted.delayMs > 0) {
                 await Bun.sleep(scripted.delayMs);
             }
             if (scripted.until) await scripted.until;
-            // Record completion after any scripted delay. Tests can therefore
-            // prove request overlap without making wall-clock claims.
+            // Quiescence and overlap checks use this point, when the scripted
+            // delay and gate have cleared, not when the reply stream finishes.
             captured.responseCompletedAt = Date.now();
 
             // Error response: emit an Anthropic-shaped error body with the
@@ -374,7 +412,7 @@ export class MockProvider {
             // because Anthropic itself returns non-SSE JSON errors even when
             // stream=true was requested.
             if (scripted.error) {
-                return new Response(
+                return reply(new Response(
                     JSON.stringify({
                         type: "error",
                         error: {
@@ -386,12 +424,12 @@ export class MockProvider {
                         status: scripted.error.status,
                         headers: { "content-type": "application/json" },
                     },
-                );
+                ));
             }
 
             const usage = scripted.usage;
             if (!usage) {
-                return new Response(
+                return reply(new Response(
                     JSON.stringify({
                         type: "error",
                         error: {
@@ -400,7 +438,7 @@ export class MockProvider {
                         },
                     }),
                     { status: 500, headers: { "content-type": "application/json" } },
-                );
+                ));
             }
 
             let content =
@@ -417,10 +455,10 @@ export class MockProvider {
                 (typeof body.model === "string" ? body.model : "mock-model");
 
             if (isResponses) {
-                return this.openAIResponsesResponse(body, scripted, usage, respModel, content);
+                return reply(this.openAIResponsesResponse(body, scripted, usage, respModel, content));
             }
             if (isChat) {
-                return this.openAIChatCompletionsResponse(scripted, usage, respModel);
+                return reply(this.openAIChatCompletionsResponse(scripted, usage, respModel));
             }
 
             const wantsStream = body.stream === true;
@@ -614,14 +652,14 @@ export class MockProvider {
                     scripted.streamHoldUntil ??
                     (scripted.streamHoldMs && scripted.streamHoldMs > 0 ? scripted.streamHoldMs : 0);
                 const body = hold === 0 ? stream : holdAfterFirstEvent(stream, hold);
-                return new Response(body, {
+                return reply(new Response(body, {
                     status: 200,
                     headers: {
                         "content-type": "text/event-stream",
                         "cache-control": "no-cache",
                         connection: "keep-alive",
                     },
-                });
+                }));
             }
 
             // Non-streaming fallback — rarely used by OpenCode but kept for direct tests.
@@ -641,10 +679,10 @@ export class MockProvider {
                 },
             };
 
-            return new Response(JSON.stringify(responseBody), {
+            return reply(new Response(JSON.stringify(responseBody), {
                 status: 200,
                 headers: { "content-type": "application/json" },
-            });
+            }));
         }
 
         // Unknown path — return 404

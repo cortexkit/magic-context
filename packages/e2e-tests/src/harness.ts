@@ -396,22 +396,26 @@ export class TestHarness implements HostHarness {
         // prompts. Individual tests can still pass a smaller timeoutMs.
         const timeoutMs = options.timeoutMs ?? 180_000;
         this.mock.newUserTurn();
-        const promptPromise = this.client.session.prompt({
-            path: { id: sessionId },
-            body: {
-                model: {
-                    providerID: options.providerID ?? this.spawnOptions.mockProviderID ?? "mock-anthropic",
-                    modelID: options.modelID ?? this.spawnOptions.mockModelID ?? "mock-sonnet",
+        const result = await this.opencode.withPromptDiagnostics(() => {
+            const promptPromise = this.client.session.prompt({
+                path: { id: sessionId },
+                body: {
+                    model: {
+                        providerID: options.providerID ?? this.spawnOptions.mockProviderID ?? "mock-anthropic",
+                        modelID: options.modelID ?? this.spawnOptions.mockModelID ?? "mock-sonnet",
+                    },
+                    parts: [{ type: "text", text }],
+                    ...(options.agent ? { agent: options.agent } : {}),
                 },
-                parts: [{ type: "text", text }],
-                ...(options.agent ? { agent: options.agent } : {}),
-            },
-        });
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const timeout = new Promise<null>((resolve) => {
-            timer = setTimeout(() => resolve(null), timeoutMs);
-        });
-        const result = await Promise.race([promptPromise, timeout]).finally(() => clearTimeout(timer));
+            });
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            const timeout = new Promise<null>((resolve) => {
+                timer = setTimeout(() => resolve(null), timeoutMs);
+            });
+            // Select the SDK result before collecting diagnostics, so the watchdog
+            // cannot replace a transport error while the failure probes run.
+            return Promise.race([promptPromise, timeout]).finally(() => clearTimeout(timer));
+        }, this.mock);
         if (result === null) {
             throw new Error(
                 `sendPrompt did not complete within ${timeoutMs}ms. stderr:\n${this.opencode.stderr().slice(-2000)}`,
