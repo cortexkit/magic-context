@@ -82,6 +82,12 @@ pub(super) struct Completed {
     failed_saves: u8,
 }
 
+#[cfg(test)]
+pub(super) struct PrepareGate {
+    pub(super) ready: oneshot::Sender<()>,
+    pub(super) release: oneshot::Receiver<()>,
+}
+
 impl Worker {
     pub(super) fn request(&mut self) {
         match self.phase {
@@ -102,13 +108,25 @@ impl Worker {
     /// The session's quiet time has passed. A pending check, a wait for the
     /// key or a permit and the retry timer are dropped: the retry is read
     /// from the store when the session is active again. A write in flight
-    /// goes on and is stored, but starts no other.
+    /// goes on and is stored, but starts no other. Repeating this just
+    /// checks the phase: there is no pending work left to drop.
     pub(super) fn go_quiet(&mut self) {
         self.quiet = true;
         if !self.in_flight() && !matches!(self.phase, Phase::Idle | Phase::Parked) {
             self.phase = Phase::Idle;
             self.deferred = true;
         }
+    }
+
+    /// The deadline can pass while the session worker is waiting for a
+    /// stretch event, before its next pass can put us into the quiet state.
+    fn defer_if_due(&mut self, quiet_deadline: Option<Instant>) -> bool {
+        if quiet_deadline.is_some_and(|at| at <= Instant::now()) {
+            self.go_quiet();
+            self.deferred = true;
+            return true;
+        }
+        false
     }
 
     /// The session has a job again: make the check its quiet time held back.
@@ -199,6 +217,7 @@ impl Worker {
         session: &mut Session,
         settings: &Settings,
         event: Event,
+        quiet_deadline: Option<Instant>,
     ) {
         self.phase = Phase::Idle;
         if inner.stretch_live.has_changed().is_err() {
@@ -221,6 +240,9 @@ impl Worker {
         };
         match event {
             Event::Check(permit) => {
+                if self.defer_if_due(quiet_deadline) {
+                    return;
+                }
                 self.check_again = false;
                 if !admitted(session) {
                     self.phase = Phase::Blocked;
@@ -238,7 +260,7 @@ impl Worker {
                 let db = Arc::clone(db);
                 let now = inner.stretch_clock.now();
                 self.phase = Phase::Running;
-                self.tasks.spawn_blocking(move || {
+                let prepare = move || {
                     let result = schedule::check(&db, &owner, &plan, now);
                     Event::Prepared(Box::new(Prepared {
                         lease,
@@ -248,7 +270,18 @@ impl Worker {
                         revision: plan.summaries.revision(),
                         result,
                     }))
-                });
+                };
+                #[cfg(test)]
+                if let Some(gate) = inner.stretch_prepare_gate.lock().unwrap().take() {
+                    self.tasks.spawn(async move {
+                        let event = tokio::task::spawn_blocking(prepare).await.unwrap();
+                        let _ = gate.ready.send(());
+                        let _ = gate.release.await;
+                        event
+                    });
+                    return;
+                }
+                self.tasks.spawn_blocking(prepare);
             }
             Event::Prepared(prepared) => {
                 let Prepared {
@@ -307,6 +340,11 @@ impl Worker {
                             .as_ref()
                             .map(|writer| writer.historian_writer());
                         let mut live = inner.stretch_live.clone();
+                        // Only a child already spawned at the deadline may
+                        // write. Dropping this event releases its key and permit.
+                        if self.defer_if_due(quiet_deadline) {
+                            return;
+                        }
                         self.phase = Phase::Running;
                         self.tasks.spawn(async move {
                             let request = child::Request {

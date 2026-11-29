@@ -154,6 +154,8 @@ struct Inner<C> {
     /// worker does not spin.
     #[cfg(test)]
     worker_passes: AtomicUsize,
+    #[cfg(test)]
+    stretch_prepare_gate: Mutex<Option<stretch_worker::PrepareGate>>,
 }
 
 enum Job {
@@ -407,6 +409,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 entorhinal_watch: Arc::default(),
                 #[cfg(test)]
                 worker_passes: AtomicUsize::new(0),
+                #[cfg(test)]
+                stretch_prepare_gate: Mutex::new(None),
             }),
             stretch_lifetime: Some(Arc::new(stretch_lifetime)),
         };
@@ -1753,10 +1757,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // jobs it waited behind.
             let mut jobs_run = crate::tool_timing::WorkerJobs::default();
             let mut idle_since = None;
-            // When the worker last ran out of jobs other than stretch-text
-            // work: writing a text is not session activity, so it never
-            // moves the quiet time.
-            let mut quiet_from = None;
+            // The deadline set when the worker runs out of jobs other than
+            // stretch-text work. Writing a text never moves this deadline.
+            let mut quiet_deadline = None;
             loop {
                 #[cfg(test)]
                 inner.worker_passes.fetch_add(1, Ordering::Relaxed);
@@ -1775,12 +1778,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         } else {
                             QUIET_AFTER
                         };
-                        let quiet_at = *quiet_from.get_or_insert(now) + quiet_after;
+                        let quiet_at = *quiet_deadline.get_or_insert_with(|| now + quiet_after);
+                        let quiet_due = quiet_at <= now;
+                        if quiet_due {
+                            stretches.go_quiet();
+                        }
                         // Past the quiet time, a text write still in flight
                         // holds the session until it ends and is stored; the
                         // write's own run limit bounds that. Wait for its end
                         // or for a job, never for a time already past.
-                        let finishing_write = quiet_at <= now && stretches.in_flight();
+                        let finishing_write = quiet_due && stretches.in_flight();
                         // Biased, so a job that is waiting always runs before
                         // the session is freed.
                         tokio::select! {
@@ -1823,7 +1830,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                     break;
                                 }
                                 // Not now: try again after another quiet time.
-                                quiet_from = Some(tokio::time::Instant::now());
+                                quiet_deadline = Some(tokio::time::Instant::now() + quiet_after);
                                 continue;
                             }
                         }
@@ -1831,7 +1838,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 };
                 let mut job = job;
                 if !matches!(job, Job::Stretch(_)) {
-                    quiet_from = None;
+                    quiet_deadline = None;
                     stretches.wake();
                 }
                 if !matches!(
@@ -2046,7 +2053,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 match job {
                     Job::Stretch(event) => {
                         if let Some(session) = &mut session {
-                            stretches.handle(&inner, session, settings, event);
+                            stretches.handle(&inner, session, settings, event, quiet_deadline);
                         }
                         continue;
                     }

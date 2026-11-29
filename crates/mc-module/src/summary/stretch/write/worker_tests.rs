@@ -917,6 +917,111 @@ async fn a_write_in_flight_at_the_quiet_time_is_still_stored() {
     assert!(!rows(&module, &owner)[1].has_text());
 }
 
+async fn settle_before_the_quiet_deadline(module: &Module<MockRunner>, owner: &SessionRef) {
+    // An idle runtime can advance the test clock while a background task is
+    // finishing. Keep polling so only the test advances to the deadline.
+    let clock = tokio::time::Instant::now();
+    let settled = async {
+        module.search_idle(owner).await.unwrap();
+        module.flush_app_snapshots().await;
+    };
+    tokio::pin!(settled);
+    let limit = std::time::Instant::now() + Duration::from_secs(10);
+    while futures_util::poll!(&mut settled).is_pending() {
+        assert!(std::time::Instant::now() < limit, "fixture did not settle");
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(tokio::time::Instant::now(), clock);
+    assert!(is_running(module, owner));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_result_ready_at_the_quiet_deadline_starts_no_second_write() {
+    let f = Fixture::new(Some(Turn::Stretch));
+    let module = f.module();
+    let owner = key("runner", "simultaneous-result");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 2);
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    settle_before_the_quiet_deadline(&module, &owner).await;
+    let passes = || module.inner.worker_passes.load(Ordering::Relaxed);
+    let before = passes();
+    // Queue the reply without yielding, then move the clock to the deadline
+    // before either the reply or the idle timer can be processed.
+    f.runner.0.release.add_permits(1);
+    tokio::time::advance(QUIET_AFTER).await;
+    spin_until(|| rows(&module, &owner)[0].has_text()).await;
+    tokio::time::advance(Duration::from_secs(60)).await;
+    spin_until(|| is_quiet(&module, &owner) || f.runner.sends().len() > 1).await;
+    let sends = f.runner.sends().len();
+    let quiet = is_quiet(&module, &owner);
+    assert!(sends == 1 && quiet, "sends={sends} quiet={quiet}");
+    assert!(!rows(&module, &owner)[1].has_text());
+    // The next pass must drop the request from the successful save, not
+    // spend another pass taking a Check event only to turn it down.
+    assert_eq!(passes() - before, 1, "polled another check after the save");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_ready_at_the_quiet_deadline_starts_no_preparation() {
+    let f = Fixture::new(Some(Turn::Stretch));
+    let module = f.module();
+    let owner = key("runner", "simultaneous-check");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 1);
+    let lease = ready(module.inner.stretch_queue.key(&owner));
+    setup(&module, &owner);
+    spin_until(|| module.inner.stretch_queue.key_waiters(&owner) == 1).await;
+    settle_before_the_quiet_deadline(&module, &owner).await;
+    assert_eq!(module.inner.stretch_queue.key_waiters(&owner), 1);
+    let passes = || module.inner.worker_passes.load(Ordering::Relaxed);
+    let before = passes();
+    // Releasing the held key makes the Check ready without running the worker.
+    drop(lease);
+    tokio::time::advance(QUIET_AFTER).await;
+    spin_until(|| is_quiet(&module, &owner) || !f.runner.sends().is_empty()).await;
+    assert!(is_quiet(&module, &owner));
+    assert!(f.runner.sends().is_empty());
+    assert_eq!(passes() - before, 1, "prepared a write after quiet");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_prepared_write_ready_at_the_quiet_deadline_waits_for_a_real_job() {
+    let f = Fixture::new(Some(Turn::Stretch));
+    let module = f.module();
+    let owner = key("runner", "simultaneous-prepared");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 1);
+    let (prepared_tx, mut prepared) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    *module.inner.stretch_prepare_gate.lock().unwrap() = Some(stretch_worker::PrepareGate {
+        ready: prepared_tx,
+        release: wait,
+    });
+    setup(&module, &owner);
+    spin_until(|| prepared.try_recv().is_ok()).await;
+    settle_before_the_quiet_deadline(&module, &owner).await;
+    assert!(module.inner.stretch_queue.holds(&owner));
+    release.send(()).unwrap();
+    tokio::time::advance(QUIET_AFTER).await;
+    spin_until(|| is_quiet(&module, &owner) || !f.runner.sends().is_empty()).await;
+    let sends = f.runner.sends().len();
+    let quiet = is_quiet(&module, &owner);
+    assert!(sends == 0 && quiet, "sends={sends} quiet={quiet}");
+    assert!(!module.inner.stretch_queue.holds(&owner));
+    let p1 = ready(module.inner.stretch_queue.permit());
+    let p2 = ready(module.inner.stretch_queue.permit());
+    drop((p1, p2));
+    let row = rows(&module, &owner).remove(0);
+    assert!(!row.has_text());
+    assert_eq!((row.attempts, row.next_attempt_at), (0, None));
+
+    notice(&module, &owner, 2, 1_000);
+    f.runner.wait_for(1).await;
+    assert_eq!(f.runner.sends(), [Turn::Stretch]);
+    f.runner.0.release.add_permits(1);
+    spin_until(|| rows(&module, &owner)[0].has_text()).await;
+}
+
 /// Past its quiet time, a session that waits for a write in flight, and
 /// then for a counted run it cannot be freed during, waits for those
 /// events: its loop does not spin on a quiet time that is already past.
@@ -1148,14 +1253,14 @@ async fn a_counted_ordinary_run_holds_the_check_and_the_call() {
     let mut worker = stretch_worker::Worker::default();
     let run = module.inner.runs.start(&owner);
     let event = stretch_worker::Event::Check(None);
-    worker.handle(&module.inner, &mut session, &settings, event);
+    worker.handle(&module.inner, &mut session, &settings, event, None);
     assert_eq!(worker.phase_name(), "blocked");
     assert!(!module.inner.stretch_queue.holds(&owner));
     // A run counted after the check: the fresh check before the call holds.
     let lease = ready(module.inner.stretch_queue.key(&owner));
     let plan = session.stretch_plan(&settings);
     let event = stretch_worker::Event::prepared(lease, plan, due(&module, &owner));
-    worker.handle(&module.inner, &mut session, &settings, event);
+    worker.handle(&module.inner, &mut session, &settings, event, None);
     assert_eq!(worker.phase_name(), "blocked");
     assert!(!module.inner.stretch_queue.holds(&owner));
     // Control: without the counted run the same write starts.
@@ -1163,7 +1268,7 @@ async fn a_counted_ordinary_run_holds_the_check_and_the_call() {
     let lease = ready(module.inner.stretch_queue.key(&owner));
     let plan = session.stretch_plan(&settings);
     let event = stretch_worker::Event::prepared(lease, plan, due(&module, &owner));
-    worker.handle(&module.inner, &mut session, &settings, event);
+    worker.handle(&module.inner, &mut session, &settings, event, None);
     assert_eq!(worker.phase_name(), "running");
     f.runner.wait_for(1).await;
 }
@@ -1192,7 +1297,7 @@ async fn a_check_prepared_under_an_old_plan_is_checked_again() {
         );
         let lease = ready(module.inner.stretch_queue.key(&owner));
         let event = stretch_worker::Event::prepared(lease, plan, due(&module, &owner));
-        worker.handle(&module.inner, &mut session, &settings, event);
+        worker.handle(&module.inner, &mut session, &settings, event, None);
         assert_eq!(worker.phase_name(), "requested", "{change}");
         assert!(!module.inner.stretch_queue.holds(&owner), "{change}");
     }
@@ -1215,6 +1320,7 @@ async fn a_stopped_module_starts_no_stretch_check() {
         &mut session,
         &settings,
         stretch_worker::Event::Check(None),
+        None,
     );
     assert_eq!(worker.phase_name(), "idle");
     assert!(!inner.stretch_queue.holds(&owner));
@@ -1234,7 +1340,7 @@ async fn a_finished_text_is_stored_after_the_session_stops_writing() {
     let permit = ready(module.inner.stretch_queue.permit());
     let stretch = rows(&module, &owner).remove(0);
     let event = stretch_worker::Event::completed(lease, permit, stretch, text());
-    worker.handle(&module.inner, &mut session, &settings, event);
+    worker.handle(&module.inner, &mut session, &settings, event, None);
     assert!(rows(&module, &owner)[0].has_text());
     assert!(!module.inner.stretch_queue.holds(&owner));
 }
@@ -1264,7 +1370,7 @@ async fn a_failed_save_is_tried_again_each_second_then_waits_five_minutes() {
         let stretch = rows(&module, &owner).remove(0);
         let started = tokio::time::Instant::now();
         let event = stretch_worker::Event::completed(lease, permit, stretch, text());
-        worker.handle(&module.inner, &mut session, &settings, event);
+        worker.handle(&module.inner, &mut session, &settings, event, None);
         assert_eq!(worker.phase_name(), "saving");
         // The key stays held while the result waits to be saved.
         assert!(module.inner.stretch_queue.holds(&owner));
@@ -1277,7 +1383,7 @@ async fn a_failed_save_is_tried_again_each_second_then_waits_five_minutes() {
             retries += 1;
             assert!(matches!(event, stretch_worker::Event::Completed(_)));
             assert_eq!(started.elapsed(), Duration::from_secs(retries));
-            worker.handle(&module.inner, &mut session, &settings, event);
+            worker.handle(&module.inner, &mut session, &settings, event, None);
         }
         assert!(!module.inner.stretch_queue.holds(&owner));
         if heals {
