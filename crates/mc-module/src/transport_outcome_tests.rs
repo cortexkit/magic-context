@@ -3,6 +3,15 @@
 //! lost, so the error has to say so.
 
 use super::*;
+use cortexkit_role_tool_provider::catalog::{CatalogRequest, SystemTextItem};
+
+pub(crate) fn sidekick_catalog_refusal_from_wire(body: &[u8]) -> ClientError {
+    let refusal = serde_json::from_slice(body).expect("a typed module error body");
+    default_root_catalog_error(
+        cortexkit_role_tool_provider::ops::TOOL_CATALOG,
+        &subc_client_rs::CallError::Module(refusal),
+    )
+}
 
 #[tokio::test]
 async fn paired_lab_catalog_leaves_plain_catalog_request_bytes_unchanged() {
@@ -22,7 +31,13 @@ async fn paired_lab_catalog_leaves_plain_catalog_request_bytes_unchanged() {
         .await
         .unwrap();
     client
-        .lab_tool_catalog(&child, "aft", "reader")
+        .lab_tool_catalog(
+            &child,
+            "aft",
+            &CatalogRequest::default()
+                .with_preset("reader")
+                .with_system_text(SystemTextItem::default().with_preset("reader")),
+        )
         .await
         .unwrap();
     client

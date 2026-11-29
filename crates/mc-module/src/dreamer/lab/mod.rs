@@ -25,7 +25,9 @@ use cortexkit_persona::{
 };
 use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_routing::select::SelectRequest;
-use cortexkit_role_tool_provider::catalog::{self, composition_digest, CatalogAnswer};
+use cortexkit_role_tool_provider::catalog::{
+    self, composition_digest, CatalogAnswer, CatalogRequest, SystemTextItem,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -465,7 +467,10 @@ impl Lab {
         if let Some(reader) = reader {
             let preset = plan::reader_preset();
             let catalog = if reader == AFT_PROVIDER {
-                client.lab_tool_catalog(child, reader, preset).await
+                let request = CatalogRequest::default()
+                    .with_preset(preset)
+                    .with_system_text(SystemTextItem::default().with_preset(preset));
+                client.lab_tool_catalog(child, reader, &request).await
             } else {
                 client.tool_catalog(child, reader, Some(preset)).await
             }
@@ -485,27 +490,36 @@ impl Lab {
             providers.insert(reader, composition_tools(definitions));
             tool_items.push(json!({"provider": reader, "preset": preset, "params":{}}));
         }
-        let sidekick_offered = self.spec.tools.contains(&Tool::Sidekick);
-        let checkout_paths = if sidekick_offered {
-            let sidekick = plan::sidekick_tool(client, child).await?;
-            if tools.insert(sidekick.name.clone(), true) == Some(true)
+        let mut sidekick_catalog = None;
+        let checkout_paths = if self.spec.tools.contains(&Tool::Sidekick) {
+            let default_root = self
+                .spec
+                .single_checkout()
+                .map(sidekick_checkout)
+                .transpose()?;
+            let sidekick = plan::sidekick_tool(client, child, default_root).await?;
+            if tools.insert(sidekick.tool.name.clone(), true) == Some(true)
                 || providers.contains_key(plan::SIDEKICK_PROVIDER)
             {
                 return Err("the reader and the sidekick preset overlap".into());
             }
-            providers.insert(plan::SIDEKICK_PROVIDER, composition_tools(vec![sidekick]));
-            tool_items.push(plan::sidekick_item());
-            if self.spec.single_checkout().is_some() {
+            providers.insert(
+                plan::SIDEKICK_PROVIDER,
+                composition_tools(vec![sidekick.tool]),
+            );
+            tool_items.push(sidekick.item);
+            sidekick_catalog = Some(SidekickCatalog {
+                digest: sidekick.catalog_digest,
+                guidance_bytes: sidekick.guidance.len(),
+            });
+            tool_guidance.insert(plan::SIDEKICK_PROVIDER, sidekick.guidance);
+            if default_root.is_some() {
                 Vec::new()
             } else {
                 self.spec
                     .checkouts
                     .values()
-                    .map(|path| {
-                        path.to_str().map(str::to_owned).ok_or_else(|| {
-                            format!("sidekick checkout path must be UTF-8: {}", path.display())
-                        })
-                    })
+                    .map(|path| sidekick_checkout(path).map(str::to_owned))
                     .collect::<Result<Vec<_>, _>>()?
             }
         } else {
@@ -593,7 +607,7 @@ impl Lab {
             prompt,
             reader_tools,
             tool_guidance_digests,
-            sidekick_offered,
+            sidekick_catalog,
             plan: PlanRun {
                 plan: plan.as_object().expect("lab plan object").clone(),
                 max_steps: self.spec.step_cap,
@@ -833,6 +847,11 @@ fn query_text(input: &Value) -> &str {
     input["query"].as_str().unwrap_or("").trim()
 }
 
+fn sidekick_checkout(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| format!("sidekick checkout path must be UTF-8: {}", path.display()))
+}
+
 fn semantic(
     embedded: &Option<(Vec<f32>, String, String)>,
 ) -> Option<crate::search::sources::Semantic<'_>> {
@@ -850,7 +869,7 @@ pub(super) struct Prepared {
     pub prompt: String,
     reader_tools: Vec<Value>,
     tool_guidance_digests: Option<Value>,
-    sidekick_offered: bool,
+    sidekick_catalog: Option<SidekickCatalog>,
     pub plan: PlanRun,
 }
 
@@ -861,10 +880,16 @@ pub(super) struct Observed {
     pub child: Option<Child>,
     pub send: ObservedSend,
     pub account_limit_detail: Option<&'static str>,
-    sidekick_offered: bool,
+    sidekick_catalog: Option<SidekickCatalog>,
     worker_scope: Option<WorkerScopeGuard>,
     request: Option<Value>,
     request_written_at: Option<i64>,
+}
+
+#[derive(Clone)]
+struct SidekickCatalog {
+    digest: String,
+    guidance_bytes: usize,
 }
 
 #[derive(Serialize)]
@@ -883,7 +908,7 @@ impl Observed {
     ) {
         self.child = Some(child.clone());
         self.send = ObservedSend::default();
-        self.sidekick_offered = prepared.sidekick_offered;
+        self.sidekick_catalog.clone_from(&prepared.sidekick_catalog);
         let mut request = json!({"system_text":prepared.system, "first_message":prepared.prompt,
             "lab_tools":lab_tools, "reader_tools_at_preflight":prepared.reader_tools});
         if let Some(digests) = &prepared.tool_guidance_digests {
@@ -941,13 +966,18 @@ impl Observed {
         };
         let unreported = self.send.usage.as_ref().map(|usage| usage.unreported_steps);
         let session = self.child.as_ref().map(|child| &child.session);
-        json!({"model":self.model,"route":self.route,"child_session_id":session.map(|s| &s.session),"runner":session.map(|s| &s.runner),
+        let mut result = json!({"model":self.model,"route":self.route,"child_session_id":session.map(|s| &s.session),"runner":session.map(|s| &s.runner),
             "sent":self.send.accepted,"request_written_at":self.request_written_at,"account_limit_detail":self.account_limit_detail,
-            "sidekick_offered":self.sidekick_offered,
+            "sidekick_offered":self.sidekick_catalog.is_some(),
             "steps":self.send.usage.as_ref().map(|usage| usage.steps),"usage":{"total":total,"per_step":null,
                  "unreported_steps":unreported,"usage_complete":self.send.terminal_usage && unreported == Some(0),
                 "per_step_unavailable":"the runner's run result reports aggregate usage only"},
-            "wall_time_ms":wall_time_ms,"ended":ended,"stop":stop,"missing_ids":missing,"error":error})
+            "wall_time_ms":wall_time_ms,"ended":ended,"stop":stop,"missing_ids":missing,"error":error});
+        if let Some(sidekick) = self.sidekick_catalog {
+            result["sidekick_catalog_digest"] = json!(sidekick.digest);
+            result["sidekick_guidance_bytes"] = json!(sidekick.guidance_bytes);
+        }
+        result
     }
 }
 

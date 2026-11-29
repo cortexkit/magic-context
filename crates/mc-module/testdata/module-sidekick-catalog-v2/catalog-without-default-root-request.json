@@ -1,0 +1,11 @@
+{
+  "arguments": {
+    "params": {},
+    "preset": "sidekick",
+    "system_text": {
+      "params": {},
+      "preset": "sidekick"
+    }
+  },
+  "name": "tool.catalog"
+}

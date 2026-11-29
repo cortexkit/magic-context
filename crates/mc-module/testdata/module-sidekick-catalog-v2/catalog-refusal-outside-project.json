@@ -1,0 +1,7 @@
+{
+  "code": "invalid_request",
+  "detail": {
+    "field": "params.default_root"
+  },
+  "message": "params.default_root can't be used: Refused (root_not_admitted): This root isn't a registered checkout of the session's project, or a linked worktree of one."
+}

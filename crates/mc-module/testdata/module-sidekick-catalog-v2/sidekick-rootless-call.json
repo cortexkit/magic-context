@@ -1,0 +1,38 @@
+{
+  "reader_root": "/fixture/module-sidekick-catalog/checkout",
+  "reply": {
+    "content": [
+      {
+        "text": "## 1. review\n\nComment review of the staged changes in /fixture/module-sidekick-catalog/checkout: 1 file reviewed, nothing flagged.\nNo findings.",
+        "type": "text"
+      }
+    ],
+    "isError": false,
+    "structuredContent": {
+      "usage": {
+        "models": [
+          {
+            "cache_read": null,
+            "cache_write": null,
+            "fresh_input": null,
+            "model": "fixture-reader",
+            "output": null,
+            "provider": "fixture-provider",
+            "runs": 1,
+            "unreported": true
+          }
+        ]
+      }
+    }
+  },
+  "request": {
+    "arguments": {
+      "tasks": [
+        {
+          "review": "staged"
+        }
+      ]
+    },
+    "name": "sidekick"
+  }
+}

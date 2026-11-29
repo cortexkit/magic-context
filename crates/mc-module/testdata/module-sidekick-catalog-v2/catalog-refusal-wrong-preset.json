@@ -1,0 +1,7 @@
+{
+  "code": "invalid_request",
+  "detail": {
+    "field": "params.default_root"
+  },
+  "message": "params.default_root applies only to the `sidekick` preset."
+}

@@ -29,7 +29,8 @@
 
 use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_tool_provider::catalog::{
-    check_presets, composition_digest, serves_call_mode, CatalogAnswer,
+    check_presets, composition_digest, serves_call_mode, system_text_digest, CatalogAnswer,
+    CatalogRequest, SystemTextItem,
 };
 use cortexkit_role_tool_provider::CallMode;
 use serde_json::{json, Value};
@@ -47,8 +48,11 @@ pub(super) const SIDEKICK_PROVIDER: &str = "prefrontal";
 pub(super) const SIDEKICK_NAME: &str = "sidekick";
 const SIDEKICK_PRESET: &str = "sidekick";
 
-pub(super) fn sidekick_item() -> Value {
-    json!({"provider": SIDEKICK_PROVIDER, "preset": SIDEKICK_PRESET, "params": {}})
+pub(super) struct Sidekick {
+    pub tool: ReaderTool,
+    pub item: Value,
+    pub guidance: String,
+    pub catalog_digest: String,
 }
 
 /// The lab may fetch only a preset that offers exactly the read-only research
@@ -56,7 +60,8 @@ pub(super) fn sidekick_item() -> Value {
 pub(super) async fn sidekick_tool<C: RunnerClient>(
     client: &C,
     child: &Child,
-) -> Result<ReaderTool, String> {
+    default_root: Option<&str>,
+) -> Result<Sidekick, String> {
     let error = |reason: &str| format!("sidekick unavailable from {SIDEKICK_PROVIDER}: {reason}");
     let providers = client
         .tool_providers()
@@ -78,13 +83,23 @@ pub(super) async fn sidekick_tool<C: RunnerClient>(
             listing.presets
         )));
     }
+    let mut request = CatalogRequest::default()
+        .with_preset(SIDEKICK_PRESET)
+        .with_system_text(SystemTextItem::default().with_preset(SIDEKICK_PRESET));
+    if let Some(root) = default_root {
+        request.params.insert("default_root".into(), json!(root));
+    }
     let catalog = client
-        .tool_catalog(child, SIDEKICK_PROVIDER, Some(SIDEKICK_PRESET))
+        .lab_tool_catalog(child, SIDEKICK_PROVIDER, &request)
         .await
         .map_err(|e| {
-            error(&format!(
-                "fetching the {SIDEKICK_PRESET:?} preset failed: {e}"
-            ))
+            if default_root.is_some() && e.is_invalid_request_field("params.default_root") {
+                e.message
+            } else {
+                error(&format!(
+                    "fetching the {SIDEKICK_PRESET:?} preset failed: {e}"
+                ))
+            }
         })?;
     if check_presets(&catalog, Some(SIDEKICK_PRESET)).is_err() {
         return Err(error(&format!(
@@ -111,9 +126,32 @@ pub(super) async fn sidekick_tool<C: RunnerClient>(
     if !serves_call_mode(tool, &CallMode::Classic) {
         return Err(error("sidekick does not admit direct tool calls"));
     }
-    Ok(ReaderTool {
-        name: tool.name.clone(),
-        capabilities: tool.capabilities.clone(),
+    let guidance = catalog
+        .system_text
+        .ok_or_else(|| error("catalog did not return system_text guidance"))?;
+    let text = guidance
+        .text
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| error("catalog system_text.text guidance is empty or absent"))?;
+    if guidance.tool_names.as_deref() != Some(std::slice::from_ref(&tool.name)) {
+        return Err(error(&format!(
+            "catalog system_text.tool_names differs from the served tool {:?}: {:?}",
+            tool.name, guidance.tool_names
+        )));
+    }
+    if system_text_digest(&text) != guidance.item_digest {
+        return Err(error(
+            "catalog system_text.item_digest does not match its text",
+        ));
+    }
+    Ok(Sidekick {
+        tool: ReaderTool {
+            name: tool.name.clone(),
+            capabilities: tool.capabilities.clone(),
+        },
+        item: json!({"provider": SIDEKICK_PROVIDER, "preset": request.preset, "params": request.params}),
+        guidance: text,
+        catalog_digest: catalog.catalog_digest,
     })
 }
 

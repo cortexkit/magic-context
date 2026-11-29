@@ -10,6 +10,7 @@ use cortexkit_role_llm_runner::run::{
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
+use cortexkit_role_tool_provider::catalog::CatalogRequest;
 use serde_json::json;
 
 use super::*;
@@ -111,7 +112,9 @@ pub(crate) struct Client {
     pub(crate) asked: Mutex<Vec<(String, Option<String>)>>,
     /// Overrides for a lab's exact provider/preset requests, including errors.
     pub(crate) lab_catalogs: Option<LabCatalogs>,
+    pub(crate) lab_sidekick_answer: Option<Result<Vec<u8>, ClientError>>,
     pub(crate) lab_guidance_requests: Mutex<Vec<(String, String)>>,
+    pub(crate) lab_sidekick_requests: Mutex<Vec<CatalogRequest>>,
     pub(crate) lab_guidance_missing: bool,
     pub(crate) lab_catalog_projects: Mutex<Vec<Option<String>>>,
     pub(crate) lab_send_projects: Mutex<Vec<Option<String>>>,
@@ -163,7 +166,9 @@ impl Client {
             no_reader_preset: Vec::new(),
             asked: Mutex::default(),
             lab_catalogs: None,
+            lab_sidekick_answer: None,
             lab_guidance_requests: Mutex::default(),
+            lab_sidekick_requests: Mutex::default(),
             lab_guidance_missing: false,
             lab_catalog_projects: Mutex::default(),
             lab_send_projects: Mutex::default(),
@@ -314,15 +319,31 @@ impl RunnerClient for Client {
         &self,
         child: &Child,
         provider: &str,
-        preset: &str,
+        request: &CatalogRequest,
     ) -> Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, ClientError> {
         use cortexkit_role_tool_provider::catalog::{system_text_digest, SystemTextAnswer};
 
+        let preset = request.preset.as_deref().expect("lab catalog preset");
+        if provider == "prefrontal" {
+            self.lab_sidekick_requests
+                .lock()
+                .unwrap()
+                .push(request.clone());
+        }
         self.lab_guidance_requests
             .lock()
             .unwrap()
             .push((provider.to_owned(), preset.to_owned()));
         let mut answer = self.tool_catalog(child, provider, Some(preset)).await?;
+        if provider == "prefrontal" {
+            match &self.lab_sidekick_answer {
+                Some(Ok(bytes)) => return crate::transport::decode_tool_catalog(bytes),
+                Some(Err(error)) if request.params.contains_key("default_root") => {
+                    return Err(error.clone());
+                }
+                _ => {}
+            }
+        }
         if answer.system_text.is_none() && !self.lab_guidance_missing {
             let text = "Reader guidance from the fixture.";
             answer.system_text = Some(

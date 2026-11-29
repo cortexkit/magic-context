@@ -1,0 +1,13 @@
+{
+  "arguments": {
+    "params": {
+      "default_root": "/fixture/module-sidekick-catalog/checkout"
+    },
+    "preset": "sidekick",
+    "system_text": {
+      "params": {},
+      "preset": "sidekick"
+    }
+  },
+  "name": "tool.catalog"
+}

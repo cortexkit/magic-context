@@ -16,6 +16,7 @@ mod history_tools;
 mod related_tests;
 #[path = "rerank_lab_tests.rs"]
 mod rerank_lab;
+mod sidekick_catalog_tests;
 
 const SYSTEM: &str = include_str!("fixtures/PERSONA.md");
 const MESSAGE: &str = include_str!("fixtures/first-message.md");
@@ -961,7 +962,7 @@ async fn opted_in_lab_plan_offers_only_sidekick_from_prefrontal() {
         plan["tool_items"],
         json!([
             {"provider":"aft","preset":"reader","params":{}},
-            {"provider":"prefrontal","preset":"sidekick","params":{}},
+            {"provider":"prefrontal","preset":"sidekick","params":{"default_root":fixture.checkout}},
             {"provider":crate::MODULE_ID,"preset":"dreamer","params":{}}
         ])
     );

@@ -1,0 +1,7 @@
+{
+  "code": "invalid_request",
+  "detail": {
+    "field": "params.default_root"
+  },
+  "message": "params.default_root must be the absolute path of a registered checkout."
+}

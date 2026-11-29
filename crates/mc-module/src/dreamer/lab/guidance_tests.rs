@@ -50,10 +50,9 @@ async fn lab_uses_provider_guidance_verbatim_and_records_digests() {
     let request = fixture.output("request.json");
     for field in ["first_message", "system_text"] {
         assert!(
-            request[field]
-                .as_str()
-                .unwrap()
-                .contains(&format!("[AFT]{GUIDANCE}[/AFT][prefrontal][/prefrontal]")),
+            request[field].as_str().unwrap().contains(&format!(
+                "[AFT]{GUIDANCE}[/AFT][prefrontal]Reader guidance from the fixture.[/prefrontal]"
+            )),
             "{request}"
         );
     }
@@ -67,7 +66,10 @@ async fn lab_uses_provider_guidance_verbatim_and_records_digests() {
     assert_eq!(sends.len(), 1);
     assert_eq!(
         *client.lab_guidance_requests.lock().unwrap(),
-        [("aft".into(), "reader".into())]
+        [
+            ("aft".into(), "reader".into()),
+            ("prefrontal".into(), "sidekick".into())
+        ]
     );
     assert_eq!(
         sends[0].1.plan.as_ref().unwrap()["system_text_items"]

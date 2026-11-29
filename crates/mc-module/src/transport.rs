@@ -520,6 +520,19 @@ impl SubcRunnerClient {
         params: &P,
         scope: Option<ScopeSelector>,
     ) -> Result<Vec<u8>, ClientError> {
+        self.call_raw_with_error(session, role, method, params, scope, call_error)
+            .await
+    }
+
+    async fn call_raw_with_error<P: Serialize>(
+        &self,
+        session: &SessionRef,
+        role: (&str, &str),
+        method: &str,
+        params: &P,
+        scope: Option<ScopeSelector>,
+        map_error: fn(&str, &subc_client_rs::CallError) -> ClientError,
+    ) -> Result<Vec<u8>, ClientError> {
         #[cfg(test)]
         if let Some(catalogs) = self
             .captured_catalogs
@@ -560,7 +573,7 @@ impl SubcRunnerClient {
                     .await
             }
         }
-        .map_err(|error| call_error(method, &error))?;
+        .map_err(|error| map_error(method, &error))?;
         Ok(reply)
     }
 }
@@ -910,18 +923,15 @@ impl RunnerClient for SubcRunnerClient {
             )
             .await?;
         // A tool provider's answer is the bare object, never wrapped.
-        serde_json::from_slice(&reply)
-            .map_err(|error| ClientError::new(format!("tool.catalog answer: {error}")))
+        decode_tool_catalog(&reply)
     }
 
     async fn lab_tool_catalog(
         &self,
         child: &Child,
         provider: &str,
-        preset: &str,
+        request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
     ) -> Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, ClientError> {
-        use cortexkit_role_tool_provider::catalog::{CatalogRequest, SystemTextItem};
-
         let root = child.project_root.as_deref().ok_or_else(|| {
             ClientError::new("tool.catalog: the run has no project folder to read in")
         })?;
@@ -935,23 +945,25 @@ impl RunnerClient for SubcRunnerClient {
             RUNNER_HOST_FAMILY.to_owned(),
             child.session.session.clone(),
         );
-        let request = CatalogRequest::default()
-            .with_preset(preset)
-            .with_system_text(SystemTextItem::default().with_preset(preset));
+        let map_error = if request.params.contains_key("default_root") {
+            default_root_catalog_error
+        } else {
+            call_error
+        };
         let reply = self
-            .call_raw(
+            .call_raw_with_error(
                 &provider,
                 (
                     cortexkit_role_tool_provider::ROLE,
                     cortexkit_role_tool_provider::VERSION,
                 ),
                 cortexkit_role_tool_provider::ops::TOOL_CATALOG,
-                &request,
+                request,
                 Some(scope),
+                map_error,
             )
             .await?;
-        serde_json::from_slice(&reply)
-            .map_err(|error| ClientError::new(format!("tool.catalog answer: {error}")))
+        decode_tool_catalog(&reply)
     }
     async fn read(
         &self,
@@ -3161,6 +3173,23 @@ fn call_error(method: &str, error: &subc_client_rs::CallError) -> ClientError {
     }
 }
 
+fn default_root_catalog_error(method: &str, error: &subc_client_rs::CallError) -> ClientError {
+    let mut failure = call_error(method, error);
+    if let Some(body) = error.established_refusal() {
+        if failure.is_invalid_request_field("params.default_root") {
+            failure.message.clone_from(&body.message);
+        }
+    }
+    failure
+}
+
+pub(crate) fn decode_tool_catalog(
+    reply: &[u8],
+) -> Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, ClientError> {
+    serde_json::from_slice(reply)
+        .map_err(|error| ClientError::new(format!("tool.catalog answer: {error}")))
+}
+
 #[cfg(test)]
 pub(crate) fn send_refusal_from_wire_for_test(body: &[u8]) -> ClientError {
     let refusal = serde_json::from_slice(body).expect("a typed module error body");
@@ -3192,6 +3221,8 @@ mod tool_steps_tests;
 #[cfg(test)]
 #[path = "transport_outcome_tests.rs"]
 mod outcome_tests;
+#[cfg(test)]
+pub(crate) use outcome_tests::sidekick_catalog_refusal_from_wire;
 
 #[cfg(test)]
 #[path = "transport_declare_tests.rs"]

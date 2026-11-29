@@ -10,6 +10,7 @@ use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyV
 use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest, RunStatus, RunStatusRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use cortexkit_role_llm_runner::tool_calls::{ToolCallsPage, ToolCallsRequest};
+use cortexkit_role_tool_provider::catalog::CatalogRequest;
 
 /// A child session of ck-mc's own on a session's runner, where a summarizer
 /// run happens. The route to it is opened under ck-mc's child scope for the
@@ -66,6 +67,15 @@ impl ClientError {
             outcome_unknown: true,
             ..Self::new(message)
         }
+    }
+
+    pub(crate) fn is_invalid_request_field(&self, field: &str) -> bool {
+        self.code.as_deref() == Some("invalid_request")
+            && self
+                .detail
+                .as_ref()
+                .and_then(|detail| detail["field"].as_str())
+                == Some(field)
     }
 
     /// The runner no longer lets ck-mc act as this session's compaction
@@ -185,7 +195,7 @@ pub trait RunnerClient: Send + Sync + 'static {
         &self,
         _child: &Child,
         _provider: &str,
-        _preset: &str,
+        _request: &CatalogRequest,
     ) -> impl Future<
         Output = Result<cortexkit_role_tool_provider::catalog::CatalogAnswer, ClientError>,
     > + Send {

@@ -1,0 +1,117 @@
+{
+  "catalog_digest": "52b9a7c836bbe534f5d21b11f49b931bf59fbabf569cc5c1bf97f129207076be",
+  "generation": "7caf17056119641e26ec04d29d82ef588a0494f816e390f6c4a994c9f9b44632",
+  "system_text": {
+    "item_digest": "9447cfb29b10cb64528b6daf49c46d92885da73257bca121b2c4aaf061d6803f",
+    "preflight_digest": "9447cfb29b10cb64528b6daf49c46d92885da73257bca121b2c4aaf061d6803f",
+    "text": "## Sidekick\n`sidekick` hands read-only questions to a cheap, fast reader on a fresh context. Use it to find where something lives in this project, what one file, function or document says, or which files name something, instead of reading files one by one yourself. It reads this session's checkout; set `root` only to read a different registered checkout. It cannot edit or run commands, and it doesn't judge: it reports what the source says, with citations, and doesn't decide whether something is right, a bug, or worth keeping. That judgment stays with you.\n\nOne call holds up to six tasks that run in parallel, and each task is one kind:\n- `explore`: a question, answered with file and line citations.\n- `map`: the code excerpts about one area that you need for your next step.\n- `review`: reads the comments and prose in a git change as a newcomer would, and reports where they lose the thread.\n\nGive each task one clear question, and name the files or terms you already know. The call returns when all its answers are in.",
+    "tool_names": [
+      "sidekick"
+    ]
+  },
+  "tools": [
+    {
+      "capabilities": [
+        "prefrontal:sidekick.research/v1"
+      ],
+      "description": "Read-only research in up to six parallel tasks; the answers come back in task order. Each task is one kind. explore answers a question with citations: {explore: \"How are retries bounded?\"}. map returns the code excerpts needed to make a change: {map: \"The retry path in the worker loop\"}. review checks the comments and prose in a change: {review: \"uncommitted\"}. A review names staged, uncommitted, one commit, or a range A..B, meaning the commits after A up to B; files narrows it to repository-relative paths. Every task reads the current checkout; to read a sibling repository instead, set root to that checkout's absolute path. Sidekick cannot edit, run builds or tests, inspect live state, or judge correctness. A call has 30 minutes for all its tasks, and a map task returns about 10,000 tokens of excerpts by default. A task that asks for every place across a large codebase may end without an answer, so split it by directory or file. A call waits up to 100 seconds; after that it replies with a requestId, and the answers arrive later in one notice. Pass background: true to get the requestId at once.",
+      "input_schema": {
+        "additionalProperties": false,
+        "properties": {
+          "background": {
+            "type": "boolean"
+          },
+          "tasks": {
+            "items": {
+              "oneOf": [
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "files": {
+                      "items": {
+                        "minLength": 1,
+                        "pattern": "\\S",
+                        "type": "string"
+                      },
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "review": {
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "type": "string"
+                    },
+                    "root": {
+                      "minLength": 1,
+                      "pattern": "^/",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "review"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "map": {
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "type": "string"
+                    },
+                    "root": {
+                      "minLength": 1,
+                      "pattern": "^/",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "map"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "additionalProperties": false,
+                  "properties": {
+                    "explore": {
+                      "minLength": 1,
+                      "pattern": "\\S",
+                      "type": "string"
+                    },
+                    "root": {
+                      "minLength": 1,
+                      "pattern": "^/",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "explore"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "maxItems": 6,
+            "minItems": 1,
+            "type": "array"
+          },
+          "title": {
+            "description": "Optional short label for this request, shown in the apps (at most 80 characters). Without it, the first task supplies the title.",
+            "maxLength": 80,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "tasks"
+        ],
+        "type": "object"
+      },
+      "name": "sidekick",
+      "schema_digest": "8c7cb0d028c249a7638459bbc3ff1c52fed757fbee35c2312e027a4123a9a360",
+      "semantics": 1,
+      "version": "1.0.0"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "code": "invalid_request",
+  "detail": {
+    "field": "params.default_root"
+  },
+  "message": "params.default_root needs the session's scope to name a project, so the checkout can be checked against it."
+}
