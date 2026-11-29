@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -102,7 +103,7 @@ async function recover(belowExit: boolean, failHistorian = false): Promise<void>
     });
     const { baseURL } = await mock.start();
     let host: Awaited<ReturnType<typeof spawnOpencode>> | undefined;
-    let db: ReturnType<typeof openTestDb> | undefined;
+    let db: Database | undefined;
     try {
         host = await spawnOpencode({
             existingEnv: env,

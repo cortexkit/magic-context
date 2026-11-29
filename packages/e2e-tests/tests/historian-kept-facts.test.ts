@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { dirname, sep } from "node:path";
 import { TestHarness } from "../src/harness";
 import { historianRangeInRequest } from "../src/mock-historian";
+import { historianTurnInRequest } from "../src/mock-provider/historian-protocol";
 import { OpenCode2TestHarness } from "../src/opencode2-harness";
 import { createScenarioHarness, forEachHost } from "../src/scenario-hosts";
 
@@ -14,15 +15,22 @@ const facts = [
     "Generated schemas must be reviewed.",
 ];
 
+// By default, the historian records selected facts as candidates for a second turn.
+// When the second turn is off, it promotes those facts to memories at once.
 forEachHost(import.meta.url, "historian facts from retained summaries", (host) => {
-    it("stores the first two facts when the third summary is discarded", async () => {
+    it.each(["promoted memories", "pending candidates"] as const)("stores the first two facts as %s when the third summary is discarded", async (destination) => {
         const h = await createScenarioHarness(host, {
             magicContextConfig: {
                 execute_threshold_percentage: 40,
                 memory: { enabled: true, auto_promote: true },
+                ...(destination === "promoted memories" ? { historian: { turn_two: "off" } } : {}),
             },
         });
+        const holdTurnTwo = Promise.withResolvers<void>();
         try {
+            h.mock.addMatcher((body) =>
+                historianTurnInRequest(body) === "turn_two" ? { until: holdTurnTwo.promise } : null,
+            );
             let answered = false;
             h.mock.addMatcher((body) => {
                 const range = historianRangeInRequest(body);
@@ -88,11 +96,21 @@ forEachHost(import.meta.url, "historian facts from retained summaries", (host) =
                     )
                     .all(sessionId),
             ).toEqual([{ title: "History 1" }, { title: "History 2" }]);
-            expect(
-                db
-                    .prepare("SELECT content FROM memories WHERE source_session_id = ? ORDER BY id")
-                    .all(sessionId),
-            ).toEqual(facts.slice(0, 2).map((content) => ({ content })));
+            const memories = db
+                .prepare("SELECT content FROM memories WHERE source_session_id = ? ORDER BY id")
+                .all(sessionId);
+            if (destination === "promoted memories") {
+                expect(memories).toEqual(facts.slice(0, 2).map((content) => ({ content })));
+            } else {
+                const candidates = db.prepare(`
+                    SELECT f.content, f.state IN ('retryable', 'in_flight') AS pending
+                    FROM memory_pending_facts f
+                    JOIN memory_publications p ON p.publication_id = f.publication_id
+                    WHERE p.source_session_id = ? ORDER BY p.commit_order, f.fact_index
+                `).all(sessionId);
+                expect(candidates).toEqual(facts.slice(0, 2).map((content) => ({ content, pending: 1 })));
+                expect(memories).toEqual([]);
+            }
 
             let pid: number | undefined;
             let root: string;
@@ -117,7 +135,11 @@ forEachHost(import.meta.url, "historian facts from retained summaries", (host) =
             expect(dbPaths.every((path) => path.startsWith(`${root}${sep}`))).toBe(true);
             console.log(`[${host}] lsof -p ${pid}: ${[...new Set(dbPaths)].join(", ")}`);
         } finally {
-            await h.dispose();
+            try {
+                await h.dispose();
+            } finally {
+                holdTurnTwo.resolve();
+            }
         }
     }, 120_000);
 });

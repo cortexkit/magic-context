@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import {
@@ -170,7 +171,7 @@ async function scenario(tightLimit: number): Promise<void> {
 	});
 	const { baseURL } = await mock.start();
 	let host: Awaited<ReturnType<typeof spawnOpencode>> | undefined;
-	let db: ReturnType<typeof openTestDb> | undefined;
+	let db: Database | undefined;
 	let socket: WebSocket | undefined;
 	try {
 		host = await spawnOpencode({

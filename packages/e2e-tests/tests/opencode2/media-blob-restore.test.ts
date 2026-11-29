@@ -377,6 +377,8 @@ test.skipIf(!releasedPlugin || !hasMediaBlob)(
 		let host = await spawnOpencode2({
 			...options,
 			magicContextPlugin: releasedPlugin,
+			// Let the released plugin create its own schema before the current plugin upgrades it.
+			prepareContextDatabase: false,
 			existingIsolation: fixture,
 		});
 		const mock = host.mock;
