@@ -227,6 +227,9 @@ pub struct Session {
     baseline: Option<Arc<Baseline>>,
     /// A summarizer run is in progress.
     summarizing: bool,
+    /// Set by a full history fold or summary publication, then consumed by
+    /// the session worker to queue a stretch check outside the request pass.
+    stretch_check_pending: bool,
     /// A validated answer waiting for the context store to accept it.
     pending_publication: Option<Box<summarizer::PendingPublication>>,
     /// The runner held a summarizer send back until an account has room:

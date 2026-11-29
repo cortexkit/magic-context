@@ -172,10 +172,7 @@ impl Session {
             now_ms: now,
             gone: &[],
             history_budget_tokens,
-            history_local_budget_tokens: crate::summary::render::history_local_budget(
-                history_budget_tokens as f64,
-                Some(&model_key),
-            ) as u64,
+            history_local_budget_tokens: history_local_budget(history_budget_tokens, &model_key),
             memory_budget_tokens: settings.memory_budget_tokens,
             profile_budget_tokens: settings.profile_budget_tokens,
         };
@@ -356,6 +353,9 @@ impl Session {
             Some(held) if held.as_ref() == &next => held.clone(),
             _ => Arc::new(next),
         });
+        if fresh_fold {
+            self.note_stretch_check();
+        }
         ops
     }
 
@@ -732,4 +732,8 @@ impl Session {
                     .is_none_or(|shape| shape.requires_fold(&now))
         })
     }
+}
+
+pub(super) fn history_local_budget(tokens: u64, model: &str) -> u64 {
+    crate::summary::render::history_local_budget(tokens as f64, Some(model)) as u64
 }

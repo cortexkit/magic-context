@@ -7,9 +7,8 @@
 //! on ck-mc to send its next request. Rides and tool calls wait for their
 //! answer, within the deadline the runner gave.
 //!
-//! A summarizer run is the one piece of a session's work that runs beside
-//! its worker: it can take minutes, and the session keeps answering rides
-//! meanwhile. Its result comes back as a job of its own.
+//! Summarizer runs and stretch writes run beside the session's worker: they
+//! can take minutes, and the session keeps answering rides meanwhile.
 //!
 //! Project upkeep (memory and commit vectors, commit indexing; see
 //! [`crate::upkeep`]) runs on a timer of its own, for every project a
@@ -27,7 +26,7 @@ use cortexkit_role_compaction::ride::{RideAnswer, RideRequest};
 use cortexkit_role_compaction::setup::{SetupAnswer, SetupRequest};
 use cortexkit_role_compaction::view::View;
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::client::RunnerClient;
 use crate::config::Config;
@@ -43,6 +42,13 @@ use crate::routing::Router;
 use crate::session::Session;
 use crate::store::Store;
 use crate::summary::run;
+use crate::summary::stretch::write::{queue, schedule};
+
+#[path = "summary/stretch/write/worker.rs"]
+mod stretch_worker;
+#[cfg(test)]
+#[path = "summary/stretch/write/worker_tests.rs"]
+mod stretch_worker_tests;
 
 /// How long a runner waits for the `pre_user` hook before storing the
 /// message as it is: the budget ck-mc declares for it.
@@ -67,12 +73,15 @@ pub enum ModuleError {
 
 pub struct Module<C> {
     inner: Arc<Inner<C>>,
+    // Temporary Module wrappers for callbacks do not own its lifetime.
+    stretch_lifetime: Option<Arc<watch::Sender<()>>>,
 }
 
 impl<C> Clone for Module<C> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            stretch_lifetime: self.stretch_lifetime.clone(),
         }
     }
 }
@@ -108,6 +117,9 @@ struct Inner<C> {
     setup_count: AtomicUsize,
     /// Summarizer runs in progress, so [`Module::idle`] can wait for them.
     summaries_running: Mutex<usize>,
+    stretch_queue: Arc<queue::Queue>,
+    stretch_clock: schedule::Clock,
+    stretch_live: watch::Receiver<()>,
     /// The same work counted per session, for a move's `busy`.
     runs: Arc<crate::agent_data::busy::Runs>,
     /// The `agent-data` service, when this build serves moves.
@@ -199,6 +211,8 @@ enum Job {
         Box<Result<Option<run::Summarized>, run::SummaryError>>,
         crate::agent_data::busy::RunGuard,
     ),
+    Stretch(stretch_worker::Event),
+    StretchOrdinaryEnded,
     /// A second turn met the runner's account wait: the session's summaries
     /// wait for the time it named, as after a first turn that met it.
     AccountWait(crate::summary::account_wait::AccountWait),
@@ -355,6 +369,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             gate: journal.gate().clone(),
         });
         let dreamer_enabled = dreamer.is_some() && config.initial_dreamer_enabled();
+        let (stretch_lifetime, stretch_live) = watch::channel(());
         let module = Self {
             inner: Arc::new(Inner {
                 app_read,
@@ -369,6 +384,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 set_up: Mutex::new(HashMap::new()),
                 setup_count: AtomicUsize::new(0),
                 summaries_running: Mutex::new(0),
+                stretch_queue: Arc::default(),
+                stretch_clock: schedule::Clock::new(now_ms()),
+                stretch_live,
                 runs: Arc::default(),
                 agent_data: crate::agent_data::Service::new(agent_data),
                 session_projects,
@@ -384,6 +402,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 session_folders: Mutex::new(HashMap::new()),
                 entorhinal_watch: Arc::default(),
             }),
+            stretch_lifetime: Some(Arc::new(stretch_lifetime)),
         };
         // `context.recent` reads a session's transcript index, which only
         // its worker holds. Weak, so the read service, which the module
@@ -396,7 +415,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 let inner = own.upgrade();
                 Box::pin(async move {
                     match inner {
-                        Some(inner) => Module { inner }.recent(recent).await,
+                        Some(inner) => {
+                            Module {
+                                inner,
+                                stretch_lifetime: None,
+                            }
+                            .recent(recent)
+                            .await
+                        }
                         None => Err(crate::context_read::transcript_pending()),
                     }
                 })
@@ -1681,6 +1707,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 .as_ref()
                 .map(|search| search.session_guard(key));
             let mut session: Option<Session> = None;
+            let mut stretches = stretch_worker::Worker::default();
             let mut recent_restore_pending = false;
             let (mut carry, mut saved, mut subagent) = match quiet {
                 Some(quiet) => (Some(quiet.carry), quiet.saved, quiet.subagent),
@@ -1713,6 +1740,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             let mut jobs_run = crate::tool_timing::WorkerJobs::default();
             let mut idle_since = None;
             loop {
+                if session.as_mut().is_some_and(Session::take_stretch_check) {
+                    stretches.request();
+                }
                 let job = match ready.pop_front() {
                     Some(job) => job,
                     None => {
@@ -1734,6 +1764,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 Some(job) => job,
                                 None => break,
                             },
+                            event = stretches.next() => Job::Stretch(event),
                             () = tokio::time::sleep_until(quiet_at) => {
                                 if retry_save && held.is_empty() && unread.is_empty() {
                                     retry_save = !retry_checkpoint(inner.store.as_deref(), session.as_ref(), &mut saved);
@@ -1767,7 +1798,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                 };
                 let mut job = job;
-                if !matches!(job, Job::RunEnded) {
+                if !matches!(job, Job::RunEnded | Job::StretchOrdinaryEnded) {
                     idle_since = None;
                 }
                 let taken = std::time::Instant::now();
@@ -1826,9 +1857,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::AppCheckpoint { .. }
                         | Job::Workspace { .. }
                         | Job::PreUser { .. }
+                        | Job::Stretch(_)
+                        | Job::StretchOrdinaryEnded
                 );
                 if let Some(quiet) = carry.take_if(|_| needs_session) {
-                    session = Some(resume(&inner, &held_key, quiet).await);
+                    let resumed = resume(&inner, &held_key, quiet).await;
+                    if resumed.supports_stretch_writes() {
+                        stretches.request();
+                    }
+                    session = Some(resumed);
                     if let Job::Tool { timing, .. } = &mut job {
                         timing.mark("resume");
                     }
@@ -1869,7 +1906,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::Resume
                         | Job::Park { .. }
                         | Job::Discard { .. }
-                        | Job::Recent { .. },
+                        | Job::Recent { .. }
+                        | Job::StretchOrdinaryEnded,
                         _,
                     ) => Settings::default(),
                     (Job::Setup(route, request, _), _) => route_settings(
@@ -1931,6 +1969,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::PreUser { .. }
                         | Job::AppCheckpoint { .. }
                         | Job::Recent { .. }
+                        | Job::Stretch(_)
+                        | Job::StretchOrdinaryEnded
                 );
                 let refresh_search = matches!(&job, Job::Setup(..) | Job::Notice(..));
                 let app_checkpoint = matches!(&job, Job::Setup(..))
@@ -1956,7 +1996,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         run_end = watch_run_end();
                     }
                 }
+                let may_unblock_stretch = matches!(
+                    &job,
+                    Job::Setup(..) | Job::Notice(_) | Job::Ride(..) | Job::SummaryFinished(..)
+                );
                 match job {
+                    Job::Stretch(event) => {
+                        if let Some(session) = &mut session {
+                            stretches.handle(&inner, session, settings, event);
+                        }
+                        continue;
+                    }
+                    Job::StretchOrdinaryEnded => {
+                        stretches.ordinary_changed();
+                        continue;
+                    }
                     Job::Resume => continue,
                     Job::RunEnded => {
                         // A later session job clears this flag, even if both
@@ -2086,6 +2140,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             fresh
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
+                            if fresh.supports_stretch_writes() {
+                                stretches.request();
+                            }
                             session = Some(fresh);
                         }
                     },
@@ -2269,7 +2326,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // model works, rather than making that request wait
                         // for the resume.
                         if let Some(quiet) = carry.take() {
-                            session = Some(resume(&inner, &held_key, quiet).await);
+                            let resumed = resume(&inner, &held_key, quiet).await;
+                            if resumed.supports_stretch_writes() {
+                                stretches.request();
+                            }
+                            session = Some(resumed);
                         }
                     }
                     Job::Recent { budget, reply } => {
@@ -2325,6 +2386,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // no extra snapshot or save.
                         continue;
                     }
+                }
+                if may_unblock_stretch {
+                    stretches.ordinary_changed();
                 }
                 if let Some(session) = session.as_mut().filter(|_| publish_app) {
                     session.publish_app(&inner.app_read, app_checkpoint);
@@ -2405,7 +2469,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> crate::agent_data::Host f
     }
 
     fn historian_running(&self, session: &SessionRef) -> bool {
-        self.inner.runs.running(session)
+        self.inner.runs.running(session) || self.inner.stretch_queue.holds(session)
     }
 
     async fn probe(&self, session: &SessionRef, budget: Duration) -> crate::agent_data::Probe {
@@ -2527,6 +2591,8 @@ fn hold(
         | Job::Notice(_)
         | Job::RunEnded
         | Job::SummaryFinished(..)
+        | Job::Stretch(_)
+        | Job::StretchOrdinaryEnded
         | Job::AccountWait(_)
         | Job::Workspace { .. } => {
             if held.is_empty() {
@@ -2601,6 +2667,8 @@ fn job_kind(job: &Job) -> &'static str {
         Job::Discard { .. } => "discard",
         Job::AppCheckpoint { .. } => "app_checkpoint",
         Job::SummaryFinished(..) => "summary_finished",
+        Job::Stretch(_) => "history_stretch",
+        Job::StretchOrdinaryEnded => "history_stretch_ordinary_ended",
         Job::AccountWait(_) => "account_wait",
         Job::Workspace { .. } => "workspace",
         Job::Recent { .. } => "recent",
@@ -2853,6 +2921,7 @@ fn read_workspaces<C: RunnerClient + Router + Send + Sync + 'static>(
     }
     let module = Module {
         inner: Arc::clone(inner),
+        stretch_lifetime: None,
     };
     tokio::spawn(async move {
         for (folder, (session, sessions)) in folders {
@@ -2954,7 +3023,7 @@ fn start_summary<C: RunnerClient + Router + Send + Sync + 'static>(
 
 /// Run the two-pass historian's second turn beside the session's worker.
 /// It writes only memories and candidate rows, never the session's state,
-/// so nothing comes back to the worker but an account wait it met;
+/// so only account waits and a stretch wake come back to the worker;
 /// [`Module::idle`] waits for it as for a summary, and it counts for
 /// `session` until it ends.
 fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
@@ -2989,6 +3058,9 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
         drop(job);
         drop(counted);
         *inner.summaries_running.lock().expect("summary count") -= 1;
+        if let Some(worker) = worker.upgrade() {
+            let _ = worker.send(Job::StretchOrdinaryEnded);
+        }
     });
 }
 
