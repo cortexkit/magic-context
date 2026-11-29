@@ -108,8 +108,9 @@ fn every_writer_tag_has_its_effective_category() {
         assert_eq!(p.effective_category(tag), Some(id), "{tag}");
     }
     assert_eq!(p.effective_category("unmapped"), None);
-    // The profile no longer maps the older names; a write under one still
-    // files under the category the store upgrade froze for it.
+    // The profile no longer names the older tags. A row stored under one
+    // still resolves to the id the store upgrade froze for it: this is the
+    // persisted id lookup, not a write the session may still make under it.
     let authority =
         crate::memory_levels::Authority::from_context(&outcome(None, vec![], &[])).unwrap();
     for (tag, id) in [

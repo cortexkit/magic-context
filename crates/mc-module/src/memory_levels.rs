@@ -130,10 +130,12 @@ pub fn refusal_code(error: &rusqlite::Error) -> Option<String> {
     }
 }
 
-/// The profile category id of a tag: what the writer's profile maps it to,
-/// or, for a tag the profile does not declare (an older name) or a writer
-/// with no memory context, the coding profile's map as the schema migration
-/// froze it. A tag no map knows is `mc:unmapped`.
+/// The category id a tag is stored under: the id the session's memory
+/// context froze for it (`category_ids`), or, for a tag that lookup lacks
+/// (an older name) or a writer with no memory context, the id the store
+/// upgrade froze for it; `mc:unmapped` for a tag neither knows. This is the
+/// persisted id lookup: whether a new memory may be written under the tag
+/// is the caller's check against the session's categories.
 pub fn category_id(tag: &str, authority: Option<&Authority>) -> String {
     authority
         .and_then(|authority| authority.category_ids.get(tag))
@@ -379,7 +381,8 @@ mod tests {
     }
 
     /// A writer with no memory context still files its memory at its
-    /// project, under the frozen category map, naming no profile.
+    /// project, under the id the store upgrade froze for its tag, naming no
+    /// profile.
     #[test]
     fn without_a_context_a_memory_names_no_profile() {
         let db = database("unplaced");
