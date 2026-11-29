@@ -125,7 +125,8 @@ fn windows_doctor_reports_no_findings_and_creates_no_files_in_an_empty_data_fold
     let data = home.join("cortexkit").join("magic-context");
     fs::create_dir_all(&data).unwrap();
 
-    // Manifest dispatch exercises startup without reading the data folder.
+    // The manifest command needs nothing from the data folder. Running it
+    // first tells a failure to start apart from a failure in the checks below.
     let args = ["manifest"];
     let output = doctor_output(&home, temp.path(), &args);
     if !output.status.success() || output.stdout != mc_module::doctor::MANIFEST.as_bytes() {
