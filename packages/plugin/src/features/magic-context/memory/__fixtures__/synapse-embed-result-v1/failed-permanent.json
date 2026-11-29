@@ -1,0 +1,5 @@
+{
+  "name": "failed-permanent",
+  "request": {"method":"embed.result","params":{"job_id":"job-permanent-sample","page":3}},
+  "response": {"result":{"error":{"class":"permanent","code":"idempotency_conflict","message":"retained results for this request were computed under fingerprint '351efd477b8c0bc009dbfe21a01986d9ae624ccf6106dc9ff6b6471ab29f4f19', but the model now resolves to 'eee8534d8f11c560ead0ce35149b635a15344e80e4bdff99e3027bd52b505ff9'; resubmit with a new request_key","safe_to_retry_same_request":false},"job_id":"job-permanent-sample","module_generation":1,"pages_available":3,"request_key":"permanent-sample","state":"failed_permanent"}}
+}
