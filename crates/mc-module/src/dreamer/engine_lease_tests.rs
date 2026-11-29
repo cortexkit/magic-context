@@ -416,6 +416,56 @@ async fn a_single_computer_runs_the_dreamer_as_before() {
     assert_eq!(log.closed, [ROLE]);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_second_holder_does_not_run_a_slot_it_read_before_the_first_holder_finished() {
+    let (_dir, db) = store();
+    let leases = SampleLeases::new();
+    leases.default_script(steps("sharing-disabled.json", "dreamer.global"));
+    let (_, clock) = clock(120_500);
+    let first = classify(&db, 0, no_hook(), &leases, clock.clone());
+    let mut second = classify(&db, 1, no_hook(), &leases, clock);
+    Arc::get_mut(&mut second).unwrap().holder = "another daemon".into();
+    let profile = crate::memory_profile::prompt_profile(None).unwrap();
+    let settings = Settings::default();
+    let client = replies(1);
+    let read_due = || {
+        db.with_connection(|conn| store::due(conn, 1))
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+
+    // Both holders see the same slot before either asks for the role or the
+    // store lock. The second asks only after the first has settled the slot.
+    let first_due = read_due();
+    let second_due = read_due();
+    first
+        .run_due(&db, &*client, &settings, first_due, FOLDER, &profile)
+        .await;
+    assert_eq!(runs(&db), 1);
+    let after_first = schedule(&db);
+    assert_eq!(after_first.0.as_deref(), Some("nothing_to_do"));
+
+    second
+        .run_due(&db, &*client, &settings, second_due, FOLDER, &profile)
+        .await;
+
+    assert_eq!(runs(&db), 1, "the stale slot must not start a second run");
+    assert!(client.sends.lock().unwrap().is_empty());
+    assert_eq!(schedule(&db), after_first);
+    db.with_connection(|conn| {
+        let locks: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dream_locks", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(locks, 0);
+    });
+    if lease::ENABLED {
+        let log = leases.log();
+        assert_eq!(log.opened, [ROLE, ROLE]);
+        assert_eq!(log.closed, [ROLE, ROLE]);
+    }
+}
+
 /// A role another computer holds (`not-holding.json`, and no notice that
 /// holds within the take deadline): the run is skipped with the reason, its
 /// notice acknowledged all the same, and its schedule moves to the next

@@ -1177,6 +1177,17 @@ impl Engine {
                 return;
             }
         }
+        // A previous holder can settle this slot between tick's read and
+        // this lock. Settlement precedes unlocking the owner's store row.
+        let same_slot = db.with_connection(|conn| store::same_slot(conn, &due));
+        if let Err(error) = &same_slot {
+            tracing::warn!(%error, "ck-mc: dreamer: rechecking a due slot failed");
+        }
+        if !matches!(same_slot, Ok(true)) {
+            self.unlock_owner(db, &due.owner);
+            close(leases).await;
+            return;
+        }
         let end = match begin_run(db, &due, &kind, profile) {
             Ok(run_id) => {
                 self.run_task(
@@ -1305,17 +1316,18 @@ impl Engine {
                 "ck-mc: dreamer: settling a task for its owner failed"
             );
         }
-        if let Err(error) = db.with_connection(|conn| store::unlock(conn, &due.owner, &self.holder))
-        {
+        self.unlock_owner(db, &due.owner);
+        tell(db, &due.owner);
+    }
+
+    fn unlock_owner(&self, db: &ContextDb, owner: &OwnerKey) {
+        if let Err(error) = db.with_connection(|conn| store::unlock(conn, owner, &self.holder)) {
             tracing::warn!(
-                owner_id = %due.owner.owner_id,
+                owner_id = %owner.owner_id,
                 %error,
                 "ck-mc: dreamer: releasing the owner's lock failed"
             );
         }
-        // The schedule moves on before the lock is released, so no other
-        // process starts the same slot again; the page hears of both.
-        tell(db, &due.owner);
     }
 
     /// Why the person can't start `kind` for `project` now, or the profile's

@@ -133,6 +133,23 @@ pub fn due(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Due>> {
     .collect()
 }
 
+/// Whether the schedule still points to the slot returned by [`due`].
+pub(super) fn same_slot(conn: &Connection, due: &Due) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM dream_schedules
+          WHERE level = ?1 AND owner_id = ?2 AND task = ?3
+            AND schedule = ?4 AND next_due_at = ?5)",
+        params![
+            due.owner.level,
+            due.owner.owner_id,
+            due.task,
+            due.schedule,
+            due.next_due_at,
+        ],
+        |row| row.get(0),
+    )
+}
+
 /// How a run left its schedule.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Settled {
