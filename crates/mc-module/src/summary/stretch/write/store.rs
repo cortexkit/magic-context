@@ -46,6 +46,7 @@ pub(super) fn oldest_unwritten(run: &[HistoryStretch], now: i64) -> Selection<'_
 /// Store a write's result on the row it was written for, retrying a write
 /// that never reached a model after the first wait. False when that row is
 /// gone, was cut again over different input, or has a text already.
+#[cfg(any(unix, test))]
 pub(crate) fn commit(
     db: &ContextDb,
     harness: &str,
@@ -65,7 +66,7 @@ pub(crate) fn commit(
     )
 }
 
-/// [`commit`], with `undelivered_retry_ms` as the wait before retrying a
+/// Store a write's result, with `undelivered_retry_ms` as the wait before retrying a
 /// write that never reached a model ([`WriteOutcome::NotAnAttempt`]).
 pub(crate) fn save(
     db: &ContextDb,
