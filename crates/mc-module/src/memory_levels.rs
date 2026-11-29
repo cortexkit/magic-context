@@ -110,8 +110,9 @@ pub fn refusal_code(error: &rusqlite::Error) -> Option<String> {
 }
 
 /// The profile category id of a tag: what the writer's profile maps it to,
-/// or, for a writer with no memory context, the coding profile's map as the
-/// schema migration froze it. A tag no map knows is `mc:unmapped`.
+/// or, for a tag the profile does not declare (an older name) or a writer
+/// with no memory context, the coding profile's map as the schema migration
+/// froze it. A tag no map knows is `mc:unmapped`.
 pub fn category_id(tag: &str, authority: Option<&Authority>) -> String {
     authority
         .and_then(|authority| authority.category_ids.get(tag))

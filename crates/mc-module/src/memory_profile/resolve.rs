@@ -22,7 +22,9 @@ pub struct ProfilePin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryContext {
     pub profile: ProfilePin,
-    /// Frozen effective ids, including legacy writer tags from category_map.
+    /// Each tag of the chosen profile's categories and its category id,
+    /// frozen when the session's context was resolved. A context stored by
+    /// an older module also maps the older tag names its profile knew.
     #[serde(default)]
     pub category_ids: Option<std::collections::BTreeMap<String, String>>,
     pub project_id: Option<String>,
@@ -236,13 +238,6 @@ fn select(context: &mut MemoryContext, profile: &Profile, source: &str) {
         let tag = text(category, "tag");
         if let Some(id) = profile.effective_category(tag) {
             ids.insert(tag.into(), id.into());
-        }
-    }
-    if let Some(map) = profile.body["category_map"].as_object() {
-        for tag in map.keys() {
-            if let Some(id) = profile.effective_category(tag) {
-                ids.insert(tag.clone(), id.into());
-            }
         }
     }
     context.category_ids = Some(ids);
