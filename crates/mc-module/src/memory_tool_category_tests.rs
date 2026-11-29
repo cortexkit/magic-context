@@ -40,7 +40,7 @@ fn context(domain: Option<&str>) -> MemoryContext {
 
 fn writer(authority: Option<&Authority>) -> Writer<'_> {
     Writer {
-        harness: "mode3",
+        harness: "mock",
         session: "s1",
         project: PROJECT,
         authority,
