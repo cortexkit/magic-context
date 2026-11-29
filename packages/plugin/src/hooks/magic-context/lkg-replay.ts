@@ -322,6 +322,14 @@ function outputMessageIsPostAnchor(
     return linkedIndex === undefined ? null : linkedIndex > anchorIndex;
 }
 
+function canCountWithoutToJSON(value: object): boolean {
+    try {
+        return !("toJSON" in value);
+    } catch {
+        return false;
+    }
+}
+
 /**
  * Build the replay prefix and serialize it once. The returned `jsonPrefix` is
  * the exact artifact stored in the last-known-good replay entry; callers must
@@ -411,7 +419,7 @@ export function buildLkgPrefix(
         .map((message) => message.contentDigest?.() ?? null);
     if (inputContentDigests.some((digest) => digest === null)) return null;
     const prefix: MessageLike[] = [];
-    let canCountFromArray = !("toJSON" in prefix);
+    let canCountFromArray = canCountWithoutToJSON(prefix);
     for (const message of output) {
         const postAnchor = completeOutput
             ? false
@@ -434,8 +442,7 @@ export function buildLkgPrefix(
         // every pass.
         if (!postAnchor) {
             const visible = providerVisibleMessage(message);
-            // A toJSON hook can change the JSON. Count from the saved JSON in that case.
-            if ("toJSON" in visible) canCountFromArray = false;
+            canCountFromArray &&= canCountWithoutToJSON(visible);
             prefix.push(visible);
         }
     }
@@ -446,6 +453,9 @@ export function buildLkgPrefix(
     } catch {
         return null;
     }
+    // Code can add a root hook after the first check. The hook can remove itself before this check.
+    // The array count is a fast path. The parsed JSON gives the correct count.
+    canCountFromArray &&= canCountWithoutToJSON(prefix);
     return {
         anchorIndex,
         anchorMessageId,
