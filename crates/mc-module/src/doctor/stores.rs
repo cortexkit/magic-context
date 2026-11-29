@@ -1,6 +1,9 @@
+#[cfg(unix)]
 use std::ffi::OsStr;
 use std::fmt::Write as _;
+use std::fs::File;
 use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -13,7 +16,9 @@ use crate::context_migrations::RELEASED_PLUGIN_VERSION;
 use crate::replica::local_only_outbox_count;
 use crate::storage_paths::{CONTEXT_DB, SESSION_DB};
 
-use super::files::{child_dir, regular_file, sidecar, DataDir, Sidecars};
+#[cfg(unix)]
+use super::files::{child_dir, regular_file};
+use super::files::{sidecar, DataDir, Sidecars};
 use super::{code, count, evidence, finding, path_evidence, Budget, WIRE_MAX_INTEGER};
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
@@ -89,6 +94,8 @@ pub(super) fn check_with_open(
                 ),
             ));
         }
+        #[cfg(windows)]
+        Err(error) if super::files::is_reparse_error(&error) => scan.lookup_failed += 1,
         Err(_) => record_unreadable(data, &mut unreadable, "sessions", SESSION_DB),
         _ => (),
     }
@@ -111,8 +118,8 @@ pub(super) fn check_with_open(
         if !scan.expired(budget) {
             let mut context = data.sidecars(CONTEXT_DB);
             if context.clear() && !scan.expired(budget) {
-                match header(data, CONTEXT_DB) {
-                    Ok(Some(_)) if !scan.expired(budget) => {
+                match context_guard(data) {
+                    Ok(Some(_guard)) if !scan.expired(budget) => {
                         let conn = open(&data.path.join(CONTEXT_DB));
                         // Skip SQL if a writer appeared after the first probe.
                         // Immutable mode prevents writes, not a torn read of a live store.
@@ -140,6 +147,8 @@ pub(super) fn check_with_open(
                             }
                         }
                     }
+                    #[cfg(windows)]
+                    Err(error) if super::files::is_reparse_error(&error) => scan.lookup_failed += 1,
                     Err(_) => record_unreadable(data, &mut unreadable, "context", CONTEXT_DB),
                     _ => (),
                 }
@@ -176,6 +185,8 @@ pub(super) fn check_with_open(
             Ok(()) => (),
             Err(JournalError::TooLarge(bytes)) => scan.journal_bytes = Some(bytes),
             Err(JournalError::TimedOut) => scan.timed_out = true,
+            #[cfg(windows)]
+            Err(JournalError::ReparsePoint) => scan.lookup_failed += 1,
             Err(JournalError::Unreadable) => findings.push(finding(
                 "moves.journal_unreadable",
                 Severity::Error,
@@ -245,9 +256,38 @@ fn record_unreadable(data: &DataDir, details: &mut Vec<Evidence>, key: &str, db:
 }
 
 pub(super) fn header(data: &DataDir, db: &str) -> io::Result<Option<u32>> {
-    let Some(mut file) = regular_file(&data.fd, OsStr::new(db))? else {
+    let Some(mut file) = open_store(data, db)? else {
         return Ok(None);
     };
+    read_header(&mut file)
+}
+
+#[cfg(unix)]
+fn open_store(data: &DataDir, db: &str) -> io::Result<Option<File>> {
+    Ok(regular_file(&data.fd, OsStr::new(db))?)
+}
+
+#[cfg(windows)]
+fn open_store(data: &DataDir, db: &str) -> io::Result<Option<File>> {
+    data.regular_file(db)
+}
+
+#[cfg(unix)]
+fn context_guard(data: &DataDir) -> io::Result<Option<()>> {
+    header(data, CONTEXT_DB).map(|version| version.map(|_| ()))
+}
+
+#[cfg(windows)]
+fn context_guard(data: &DataDir) -> io::Result<Option<File>> {
+    let Some(mut file) = open_store(data, CONTEXT_DB)? else {
+        return Ok(None);
+    };
+    // Keep the non-share-delete handle while SQLite opens this path so the
+    // checked file cannot be renamed out from under the immutable connection.
+    Ok(read_header(&mut file)?.map(|_| file))
+}
+
+fn read_header(file: &mut File) -> io::Result<Option<u32>> {
     let mut header = [0; 100];
     // SQLite treats a zero-length file as empty, not as a malformed header.
     if file.read(&mut header[..1])? == 0 {
@@ -264,7 +304,14 @@ pub(super) fn header(data: &DataDir, db: &str) -> io::Result<Option<u32>> {
 
 pub(super) fn immutable(path: &Path) -> rusqlite::Result<Connection> {
     let mut uri = String::from("file:");
-    for byte in path.as_os_str().as_bytes() {
+    #[cfg(unix)]
+    let path_bytes = path.as_os_str().as_bytes();
+    #[cfg(windows)]
+    let path_bytes = path
+        .to_str()
+        .ok_or_else(|| rusqlite::Error::InvalidPath(path.to_path_buf()))?
+        .as_bytes();
+    for byte in path_bytes {
         if byte.is_ascii_alphanumeric() || b"/._-~".contains(byte) {
             uri.push(char::from(*byte));
         } else {
@@ -324,17 +371,34 @@ enum JournalError {
     TooLarge(u64),
     TimedOut,
     Unreadable,
+    #[cfg(windows)]
+    ReparsePoint,
 }
 
-fn check_journal(data: &DataDir, path: &Path, budget: &Budget) -> Result<(), JournalError> {
+#[cfg(unix)]
+fn open_journal(data: &DataDir, path: &Path) -> Result<Option<File>, JournalError> {
     let Some(folder) = child_dir(&data.fd, path.parent().expect("journal parent").as_os_str())
         .map_err(|_| JournalError::Unreadable)?
     else {
-        return Ok(());
+        return Ok(None);
     };
-    let Some(file) = regular_file(&folder, path.file_name().expect("journal filename"))
-        .map_err(|_| JournalError::Unreadable)?
-    else {
+    regular_file(&folder, path.file_name().expect("journal filename"))
+        .map_err(|_| JournalError::Unreadable)
+}
+
+#[cfg(windows)]
+fn open_journal(data: &DataDir, path: &Path) -> Result<Option<File>, JournalError> {
+    data.journal_file(path).map_err(|error| {
+        if super::files::is_reparse_error(&error) {
+            JournalError::ReparsePoint
+        } else {
+            JournalError::Unreadable
+        }
+    })
+}
+
+fn check_journal(data: &DataDir, path: &Path, budget: &Budget) -> Result<(), JournalError> {
+    let Some(file) = open_journal(data, path)? else {
         return Ok(());
     };
     let len = file.metadata().map_err(|_| JournalError::Unreadable)?.len();

@@ -1,8 +1,9 @@
 //! On-disk diagnostics that do not initialize the serving module.
 
+#[cfg_attr(windows, path = "files_windows.rs")]
 mod files;
 mod stores;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 use std::ffi::OsString;
@@ -21,7 +22,9 @@ const CHECK_BUDGET: Duration = Duration::from_secs(8);
 // The serving parser has no cap: completed move records are kept indefinitely,
 // so a large journal can be valid even when the quick check skips it.
 const JOURNAL_LIMIT: u64 = 4 * 1024 * 1024;
+#[cfg(unix)]
 const FIX_BUDGET: Duration = Duration::from_secs(30);
+#[cfg(unix)]
 const PRIVATE_ID: &str = "files.not_private";
 const INCOMPLETE_ID: &str = "scan.incomplete";
 const BACKUP_LIMIT: u64 = 2_000_000_000;
@@ -43,6 +46,8 @@ fn data_home() -> Result<PathBuf, CheckError> {
         .ok_or(CheckError)
 }
 
+/// Inspect stores and backup size without changing them. Only Unix checks mode
+/// bits; on Windows, setup and `ck doctor` own data-folder permissions.
 pub fn check(mode: Mode) -> Result<Vec<Finding>, CheckError> {
     let budget = Budget::new(mode, Instant::now);
     Ok(check_at(
@@ -130,12 +135,18 @@ fn scan_walks(
     findings: &mut Vec<Finding>,
     incomplete: &mut Vec<Evidence>,
 ) {
-    let deadline = budget.walk_deadline();
-    let private = data.permissions(nix::unistd::geteuid().as_raw(), || {
-        budget.expired_at(deadline)
-    });
+    // Windows omits `files.not_private` (Unix mode bits) because setup and
+    // `ck doctor` own data-folder permissions there.
+    #[cfg(unix)]
+    let private = {
+        let deadline = budget.walk_deadline();
+        data.permissions(nix::unistd::geteuid().as_raw(), || {
+            budget.expired_at(deadline)
+        })
+    };
     let deadline = budget.walk_deadline();
     let backups = data.backups(|| budget.expired_at(deadline));
+    #[cfg(unix)]
     if let Some(finding) = permission_finding(data, &private) {
         findings.push(finding);
     }
@@ -153,20 +164,24 @@ fn scan_walks(
             ],
         ));
     }
-    for (name, walk) in [("permissions", private.walk), ("backups", backups.walk)] {
-        if walk.timed_out || walk.open_failed + walk.list_failed > 0 {
-            incomplete.push(code(&format!("{name}_walk"), name));
-            incomplete.push(count(&format!("{name}_entries"), walk.examined));
-            incomplete.push(count(
-                &format!("{name}_unreadable_count"),
-                walk.open_failed + walk.list_failed,
+    #[cfg(unix)]
+    report_walk("permissions", private.walk, incomplete);
+    report_walk("backups", backups.walk, incomplete);
+}
+
+fn report_walk(name: &str, walk: files::Walk, incomplete: &mut Vec<Evidence>) {
+    if walk.timed_out || walk.open_failed + walk.list_failed > 0 {
+        incomplete.push(code(&format!("{name}_walk"), name));
+        incomplete.push(count(&format!("{name}_entries"), walk.examined));
+        incomplete.push(count(
+            &format!("{name}_unreadable_count"),
+            walk.open_failed + walk.list_failed,
+        ));
+        if walk.timed_out {
+            incomplete.push(evidence(
+                &format!("{name}_timed_out"),
+                EvidenceValue::Bool(true),
             ));
-            if walk.timed_out {
-                incomplete.push(evidence(
-                    &format!("{name}_timed_out"),
-                    EvidenceValue::Bool(true),
-                ));
-            }
         }
     }
 }
@@ -190,6 +205,7 @@ fn incomplete_finding(mut details: Vec<Evidence>, budget: &Budget) -> Finding {
     )
 }
 
+#[cfg(unix)]
 fn permission_finding(data: &files::DataDir, private: &files::PermissionScan) -> Option<Finding> {
     let path = private.first.as_ref()?;
     let id = PRIVATE_ID.parse().expect("fixed finding id");
@@ -231,12 +247,14 @@ fn permission_finding(data: &files::DataDir, private: &files::PermissionScan) ->
     )
 }
 
+#[cfg(unix)]
 pub fn preflight(_finding: &Finding) -> Result<(), PreflightError> {
     // The permissions fix changes mode bits on owned descriptors, not data or
     // SQLite state. An open store needs no exclusion against those changes.
     Ok(())
 }
 
+#[cfg(unix)]
 pub fn fix(_confirmed: Finding) -> FixOutcome {
     let deadline = Instant::now() + FIX_BUDGET;
     let data = data_home().and_then(|home| files::DataDir::open(&home).map_err(|_| CheckError));
@@ -249,6 +267,17 @@ pub fn fix(_confirmed: Finding) -> FixOutcome {
     fix_outcome(&data, changes)
 }
 
+#[cfg(windows)]
+fn preflight(_finding: &Finding) -> Result<(), PreflightError> {
+    Err(PreflightError::Failed)
+}
+
+#[cfg(windows)]
+fn fix(_confirmed: Finding) -> FixOutcome {
+    FixOutcome::failed("no_fixes", Vec::new()).expect("fixed failure code")
+}
+
+#[cfg(unix)]
 fn fix_outcome(data: &files::DataDir, changes: files::Changes) -> FixOutcome {
     let mut details = vec![
         count("changed_count", changes.changed),
