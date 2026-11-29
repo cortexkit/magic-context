@@ -32,7 +32,7 @@ use super::prompt::{
 };
 use super::prompts::SummaryPrompts;
 use super::validate::{
-    validate_historian_output, StoredCompartmentRange, ValidateOptions, ValidatedChunk,
+    validate_historian_output_for_run, StoredCompartmentRange, ValidateOptions, ValidatedChunk,
 };
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
@@ -853,8 +853,14 @@ async fn summarize_on<C: RunnerClient>(
     let mut validated = turn_one::parse_reply(&reply)
         .ok_or_else(|| "the reply is not a turn-one JSON envelope".to_owned())
         .and_then(|xml| {
-            validate_historian_output(&xml, &chunk.validation, &prior, options)
-                .map_err(|error| error.message)
+            validate_historian_output_for_run(
+                &xml,
+                &chunk.validation,
+                &prior,
+                options,
+                send.as_ref(),
+            )
+            .map_err(|error| error.message)
         })
         .map_err(|error| {
             if let Some(telemetry) = telemetry {

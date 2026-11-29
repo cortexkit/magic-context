@@ -399,6 +399,26 @@ fn validation_error(message: impl Into<String>) -> HistorianValidationError {
 pub fn parse_compartment_output(
     text: &str,
 ) -> Result<ParsedCompartmentOutput, HistorianValidationError> {
+    parse_compartment_output_counted(text, &mut FactFilterCounts::default())
+}
+
+#[derive(Default)]
+struct FactFilterCounts {
+    in_reply: usize,
+    without_anchor: usize,
+    malformed_anchor: usize,
+    out_of_range_anchor: usize,
+    valid_anchor: usize,
+    dropped_empty: usize,
+    dropped_discarded: usize,
+    dropped_weak_final: usize,
+    dropped_unplaceable: usize,
+}
+
+fn parse_compartment_output_counted(
+    text: &str,
+    counts: &mut FactFilterCounts,
+) -> Result<ParsedCompartmentOutput, HistorianValidationError> {
     let Some(root) = output_document_regex().captures(text) else {
         return Err(validation_error(
             "Historian output must be one complete <output> root document.",
@@ -504,8 +524,10 @@ pub fn parse_compartment_output(
     };
 
     for (category, block) in paired_elements(&facts_scope, category_open_regex()) {
+        let items = fact_items(block);
+        counts.in_reply += items.len();
         if !HISTORIAN_CATEGORIES.contains(&category) {
-            let count = fact_items(block).len();
+            let count = items.len();
             if count == 0 {
                 continue;
             }
@@ -518,17 +540,29 @@ pub fn parse_compartment_output(
             );
             continue;
         }
-        for item in fact_items(block) {
-            let (origin_compartment_index, source_ranges, content) =
-                split_fact_anchor_prefix(&item);
-            if !content.is_empty() {
-                facts.push(FactCandidate {
-                    category: category.to_string(),
-                    content,
-                    origin_compartment_index,
-                    source_ranges,
-                });
+        for item in items {
+            let (origin_compartment_index, source_ranges, content, malformed) =
+                split_fact_anchor(&item);
+            if content.is_empty() {
+                counts.dropped_empty += 1;
+                continue;
             }
+            // Range evidence is checked later against the lines actually sent. Here
+            // an anchor is usable when its index names a compartment in the reply.
+            match origin_compartment_index {
+                Some(index) if (1..=compartments.len() as u64).contains(&index) => {
+                    counts.valid_anchor += 1;
+                }
+                Some(_) => counts.out_of_range_anchor += 1,
+                None if malformed => counts.malformed_anchor += 1,
+                None => counts.without_anchor += 1,
+            }
+            facts.push(FactCandidate {
+                category: category.to_string(),
+                content,
+                origin_compartment_index,
+                source_ranges,
+            });
         }
     }
 
@@ -653,6 +687,16 @@ pub fn validate_historian_output(
     prior_compartments: &[StoredCompartmentRange],
     options: ValidateOptions,
 ) -> Result<ValidatedChunk, HistorianValidationError> {
+    validate_historian_output_for_run(text, chunk, prior_compartments, options, None)
+}
+
+pub(super) fn validate_historian_output_for_run(
+    text: &str,
+    chunk: &HistorianChunk,
+    prior_compartments: &[StoredCompartmentRange],
+    options: ValidateOptions,
+    send: Option<&super::two_pass::turn_one::Send>,
+) -> Result<ValidatedChunk, HistorianValidationError> {
     let present_ordinals = chunk_present_ordinals(chunk);
     if let Some(error) = validate_chunk_coverage(chunk) {
         return Err(validation_error(format!(
@@ -683,7 +727,8 @@ pub fn validate_historian_output(
         }
     }
 
-    let mut parsed = parse_compartment_output(text)?;
+    let mut fact_counts = FactFilterCounts::default();
+    let mut parsed = parse_compartment_output_counted(text, &mut fact_counts)?;
     if parsed.compartments.is_empty() {
         return Err(validation_error(
             "Historian returned no usable compartments.",
@@ -803,18 +848,47 @@ pub fn validate_historian_output(
     let weak_final_index = options
         .force_keep_last_compartment
         .then_some(emitted_count as u64);
-    let facts = parsed
+    let facts: Vec<_> = parsed
         .facts
         .into_iter()
         .filter(|fact| {
-            keep_side_channel(
+            let keep = keep_side_channel(
                 fact.origin_compartment_index,
                 persisted_count,
                 discarded_last,
                 weak_final_index,
-            )
+            );
+            if !keep {
+                match fact.origin_compartment_index {
+                    Some(index) if discarded_last && index == emitted_count as u64 => {
+                        fact_counts.dropped_discarded += 1;
+                    }
+                    Some(index) if Some(index) == weak_final_index => {
+                        fact_counts.dropped_weak_final += 1;
+                    }
+                    _ => fact_counts.dropped_unplaceable += 1,
+                }
+            }
+            keep
         })
         .collect();
+    tracing::info!(
+        publication_id = send.map(|send| send.publication_id.as_str()),
+        run_attempt = send.map(|send| send.run_attempt),
+        facts_in_reply = fact_counts.in_reply,
+        facts_valid_anchor = fact_counts.valid_anchor,
+        facts_without_anchor = fact_counts.without_anchor,
+        facts_rejected_anchor = fact_counts.malformed_anchor + fact_counts.out_of_range_anchor,
+        facts_malformed_anchor = fact_counts.malformed_anchor,
+        facts_out_of_range_anchor = fact_counts.out_of_range_anchor,
+        facts_kept = facts.len(),
+        facts_dropped_discarded = fact_counts.dropped_discarded,
+        facts_dropped_weak_final = fact_counts.dropped_weak_final,
+        facts_dropped_unplaceable = fact_counts.dropped_unplaceable,
+        facts_dropped_category = parsed.dropped_facts,
+        facts_dropped_empty = fact_counts.dropped_empty,
+        "ck-mc: [historian] Filtered reply facts"
+    );
     // Events, primer candidates and observations use a stricter rule than facts: a
     // discarded lookahead compartment invalidates every one of them, and a forced final
     // keep retains only events anchored before the final compartment.
@@ -1624,22 +1698,37 @@ fn split_anchor_prefix(text: &str) -> (Option<u64>, String) {
 /// anchor and no range. Mirrors `splitFactAnchorPrefix` in
 /// packages/plugin/src/hooks/magic-context/compartment-parser.ts.
 pub fn split_fact_anchor_prefix(text: &str) -> (Option<u64>, Vec<FactSourceRange>, String) {
+    let (anchor, ranges, content, _) = split_fact_anchor(text);
+    (anchor, ranges, content)
+}
+
+fn split_fact_anchor(text: &str) -> (Option<u64>, Vec<FactSourceRange>, String, bool) {
     let Some(caps) = side_channel_anchor_regex().captures(text) else {
-        return (None, Vec::new(), trim_fact_text(text).to_string());
+        let content = trim_fact_text(text);
+        // Report apparent anchor attempts, including Markdown-wrapped groups,
+        // without accepting them or removing them from the fact text.
+        static CLAIM: OnceLock<Regex> = OnceLock::new();
+        let malformed = CLAIM
+            .get_or_init(|| {
+                Regex::new(r"(?i)^[`*]*[\[(][ \t]*(?:at_compartment|origin_compartment)\b").unwrap()
+            })
+            .is_match(content);
+        return (None, Vec::new(), content.to_string(), malformed);
     };
     let content = caps
         .get(3)
         .map(|m| trim_fact_text(m.as_str()).to_string())
         .unwrap_or_default();
-    let Some(anchor) = caps.get(1).and_then(|m| parse_anchor_ordinal(m.as_str())) else {
-        return (None, Vec::new(), content);
+    let index = caps.get(1).map_or("", |m| m.as_str());
+    let Some(anchor) = parse_anchor_ordinal(index) else {
+        return (None, Vec::new(), content, index != "unknown");
     };
     let Some(list) = caps.get(2) else {
-        return (Some(anchor), Vec::new(), content);
+        return (Some(anchor), Vec::new(), content, false);
     };
     let pieces: Vec<&str> = list.as_str().split(',').collect();
     if pieces.len() > 3 {
-        return (None, Vec::new(), content);
+        return (None, Vec::new(), content, true);
     }
     let mut ranges = Vec::new();
     for piece in pieces {
@@ -1651,10 +1740,10 @@ pub fn split_fact_anchor_prefix(text: &str) -> (Option<u64>, Vec<FactSourceRange
         };
         match (start, end) {
             (Some(start), Some(end)) => ranges.push(FactSourceRange { start, end }),
-            _ => return (None, Vec::new(), content),
+            _ => return (None, Vec::new(), content, true),
         }
     }
-    (Some(anchor), ranges, content)
+    (Some(anchor), ranges, content, false)
 }
 
 /// Decode the five predefined XML entities in a single left-to-right pass, so
@@ -2719,6 +2808,201 @@ full narrative
         assert!(result.events.is_empty());
         assert!(result.user_observations.is_empty());
         assert!(result.primer_candidates.is_empty());
+    }
+
+    #[test]
+    fn fact_counts_distinguish_filtering_from_storage() {
+        use crate::context_db::{ContextDb, Recall};
+        use crate::summary::{chunk::PrintedBlock, two_pass::turn_one};
+
+        let extra = r#"<facts><PROJECT_RULES>
+* [at_compartment=1 messages=1] Head fact.
+* [at_compartment=2 messages=4] Tail fact.
+* Plain fact.
+* [at_compartment=3 messages=1] Out of bounds.
+* [at_compartment=0] Zero.
+* `[at_compartment=1 messages=1]` Backticked.
+* **[at_compartment=1 messages=1]** Bold.
+* [at_compartment=1] [at_compartment=2] Repeated.
+* [at_compartment=1 messages=1--2] Malformed range.
+* [at_compartment=1 messages=2-1] Reversed range.
+* [at_compartment=1 messages=4] Tail citation.
+* [at_compartment=unknown] Explicit unknown.
+</PROJECT_RULES><PROJECT_RULS>
+* Unknown category.
+</PROJECT_RULS></facts>"#;
+        let text = xml(&[(1, 2, "first"), (3, 4, "last")], 5, extra);
+        let parsed = parse_compartment_output(&text).unwrap();
+        let anchors: Vec<_> = parsed
+            .facts
+            .iter()
+            .map(|fact| fact.origin_compartment_index)
+            .collect();
+        assert_eq!(
+            anchors,
+            [
+                Some(1),
+                Some(2),
+                None,
+                Some(3),
+                Some(0),
+                None,
+                None,
+                Some(1),
+                None,
+                Some(1),
+                Some(1),
+                None
+            ]
+        );
+        assert_eq!(
+            parsed.facts[5].content,
+            "`[at_compartment=1 messages=1]` Backticked."
+        );
+        assert_eq!(
+            parsed.facts[6].content,
+            "**[at_compartment=1 messages=1]** Bold."
+        );
+        assert_eq!(parsed.facts[7].content, "[at_compartment=2] Repeated.");
+        assert_eq!(
+            parsed.facts[8].content,
+            "[at_compartment=1 messages=1--2] Malformed range."
+        );
+        assert_eq!(
+            parsed.facts[9].source_ranges,
+            [FactSourceRange { start: 2, end: 1 }]
+        );
+
+        for (end, force_keep, kept, discarded, weak, unplaceable, stored, unknown, outside) in [
+            (12, false, 10, 0, 0, 2, 10, 8, 0),
+            (4, false, 4, 1, 0, 7, 3, 2, 1),
+            (4, true, 4, 0, 1, 7, 4, 3, 0),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let db = ContextDb::create_for_tests(&temp.path().join("context.db")).unwrap();
+            let send = db
+                .with_connection(|conn| {
+                    turn_one::allocate(
+                        conn,
+                        &turn_one::SendInput {
+                            project: "/private-test-project",
+                            session: "private-test-session",
+                            harness: "test",
+                            carrier: "test",
+                            chunk: (1, end),
+                            model: serde_json::Value::Null,
+                            child: "private-test-child",
+                        },
+                        1,
+                    )
+                })
+                .unwrap();
+            let ((), log) = crate::test_log::logged(|| {
+                let result = validate_historian_output_for_run(
+                    &text,
+                    &chunk(1, end),
+                    &[],
+                    ValidateOptions {
+                        force_keep_last_compartment: force_keep,
+                        ..ValidateOptions::default()
+                    },
+                    Some(&send),
+                )
+                .unwrap();
+                assert_eq!(result.facts.len(), kept);
+                let publication = turn_one::Publication {
+                    send: send.clone(),
+                    project: "/private-test-project".into(),
+                    session: "private-test-session".into(),
+                    blocks: (1..=end)
+                        .map(|ordinal| PrintedBlock {
+                            role: "U".into(),
+                            start: ordinal,
+                            end: ordinal,
+                            parts: vec!["private printed text".into()],
+                            text_end: 0,
+                        })
+                        .collect(),
+                    candidates: result.facts,
+                };
+                assert_eq!(
+                    db.publish_summaries(
+                        "test",
+                        &publication.session,
+                        &result.compartments,
+                        Some(&publication),
+                        &Recall::default(),
+                        2
+                    )
+                    .unwrap(),
+                    stored
+                );
+            });
+            let filtered = fact_count_log_line(&log, "Filtered reply facts", &send.publication_id);
+            for (field, count) in [
+                ("facts_in_reply", 13),
+                ("facts_valid_anchor", 5),
+                ("facts_without_anchor", 2),
+                ("facts_rejected_anchor", 5),
+                ("facts_malformed_anchor", 3),
+                ("facts_out_of_range_anchor", 2),
+                ("facts_kept", kept),
+                ("facts_dropped_discarded", discarded),
+                ("facts_dropped_weak_final", weak),
+                ("facts_dropped_unplaceable", unplaceable),
+                ("facts_dropped_category", 1),
+                ("facts_dropped_empty", 0),
+            ] {
+                assert!(
+                    filtered
+                        .split_whitespace()
+                        .any(|part| part == format!("{field}={count}")),
+                    "{filtered}"
+                );
+            }
+            let published =
+                fact_count_log_line(&log, "Stored candidate facts", &send.publication_id);
+            for (field, count) in [
+                ("candidate_facts", kept),
+                ("facts_stored", stored),
+                ("facts_stored_unknown_evidence", unknown),
+                ("facts_dropped_outside_span", outside),
+                ("facts_skipped_unpromotable", 0),
+                ("facts_skipped_existing", 0),
+            ] {
+                assert!(
+                    published
+                        .split_whitespace()
+                        .any(|part| part == format!("{field}={count}")),
+                    "{published}"
+                );
+            }
+            db.with_connection(|conn| {
+                let counts = conn
+                    .query_row(
+                        "SELECT COUNT(*), SUM(anchor_known = 0) FROM memory_pending_facts",
+                        [],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(counts, (stored as i64, unknown as i64));
+            });
+        }
+    }
+
+    fn fact_count_log_line<'a>(log: &'a str, message: &str, publication_id: &str) -> &'a str {
+        let mut lines = log.lines().filter(|line| line.contains(message));
+        let line = lines.next().expect(message);
+        assert!(lines.next().is_none(), "{log}");
+        assert!(
+            line.contains(&format!("publication_id=\"{publication_id}\"")),
+            "{line}"
+        );
+        assert!(line.contains("run_attempt=1"), "{line}");
+        for private in ["private", "Head fact.", "Plain fact.", "<facts>"] {
+            assert!(!line.contains(private), "{line}");
+        }
+        line
     }
 
     #[test]

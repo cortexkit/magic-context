@@ -206,6 +206,25 @@ pub struct Committed {
     pub candidates: usize,
     pub anchored: usize,
     pub blocks: usize,
+    dropped_outside_span: usize,
+    skipped_unpromotable: usize,
+    skipped_existing: usize,
+}
+
+impl Committed {
+    pub(crate) fn log_facts(&self, publication: &Publication) {
+        tracing::info!(
+            publication_id = publication.send.publication_id.as_str(),
+            run_attempt = publication.send.run_attempt,
+            candidate_facts = publication.candidates.len(),
+            facts_stored = self.candidates,
+            facts_stored_unknown_evidence = self.candidates - self.anchored,
+            facts_dropped_outside_span = self.dropped_outside_span,
+            facts_skipped_unpromotable = self.skipped_unpromotable,
+            facts_skipped_existing = self.skipped_existing,
+            "ck-mc: [historian] Stored candidate facts"
+        );
+    }
 }
 
 /// Commit a first turn's publication inside the transaction that stores its
@@ -293,11 +312,13 @@ pub fn commit(
         .collect();
     for (index, fact) in publication.candidates.iter().enumerate() {
         if fact.content.trim().is_empty() || !PROMOTABLE.contains(&fact.category.as_str()) {
+            committed.skipped_unpromotable += 1;
             continue;
         }
         if fact.source_ranges.iter().any(|range| {
             range.start.min(range.end) < published.0 || range.start.max(range.end) > published.1
         }) {
+            committed.dropped_outside_span += 1;
             continue;
         }
         let resolved = resolve_fact_anchor(fact, ranges, &printed, send.chunk);
@@ -320,6 +341,7 @@ pub fn commit(
             ],
         )?;
         if inserted != 1 {
+            committed.skipped_existing += 1;
             continue;
         }
         committed.candidates += 1;

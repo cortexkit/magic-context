@@ -765,20 +765,25 @@ impl ContextDb {
             now_ms,
         )
         .map_err(|error| error.to_string())?;
-        let candidates = match publication {
+        let committed = match publication {
             Some(publication) => {
                 let ranges: Vec<(u64, u64)> = compartments
                     .iter()
                     .map(|compartment| (compartment.start_message, compartment.end_message))
                     .collect();
-                turn_one::commit(&transaction, publication, &ids, &ranges, now_ms)
-                    .map_err(|error| error.to_string())?
-                    .candidates
+                Some(
+                    turn_one::commit(&transaction, publication, &ids, &ranges, now_ms)
+                        .map_err(|error| error.to_string())?,
+                )
             }
-            None => 0,
+            None => None,
         };
         transaction.commit().map_err(|error| error.to_string())?;
         drop(connection);
+        if let Some((publication, committed)) = publication.zip(committed.as_ref()) {
+            committed.log_facts(publication);
+        }
+        let candidates = committed.map_or(0, |committed| committed.candidates);
         if let Some(publication) = publication.filter(|_| candidates > 0) {
             self.changed(crate::app_read::Change::project_memories(
                 &publication.project,

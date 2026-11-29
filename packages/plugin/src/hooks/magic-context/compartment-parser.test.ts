@@ -1,6 +1,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import * as logger from "../../shared/logger";
 import { parseCompartmentOutput } from "./compartment-parser";
+import { selectHistorianFactsForPublication } from "./compartment-runner-validation";
 
 describe("parseCompartmentOutput — v2 5-category facts", () => {
     it("logs every unknown category block and counts rejected facts", () => {
@@ -655,4 +656,48 @@ it("fact anchors require safe integers and at most three well-formed source rang
         ["Unsafe range.", undefined],
         ["Highest safe index.", 9007199254740991],
     ]);
+});
+
+it("preserves out-of-bounds facts only when there is no weak tail", () => {
+    const parsed = parseCompartmentOutput(`<output><compartments>
+<compartment start="1" end="2" title="Head">Head</compartment>
+<compartment start="3" end="4" title="Tail">Tail</compartment>
+</compartments><facts><PROJECT_RULES>
+* [at_compartment=1 messages=1] Head fact.
+* [at_compartment=2 messages=4] Tail fact.
+* Plain fact.
+* [at_compartment=3 messages=1] Out of bounds.
+* [at_compartment=0] Zero.
+* \`[at_compartment=1 messages=1]\` Backticked.
+* **[at_compartment=1 messages=1]** Bold.
+* [at_compartment=1] [at_compartment=2] Repeated.
+* [at_compartment=1 messages=1--2] Malformed range.
+* [at_compartment=1 messages=2-1] Reversed range.
+* [at_compartment=1 messages=4] Tail citation.
+* [at_compartment=unknown] Explicit unknown.
+</PROJECT_RULES></facts></output>`);
+    expect(parsed.compartments).toHaveLength(2);
+    expect(parsed.facts.map((fact) => [fact.content, fact.anchor?.compartmentIndex])).toEqual([
+        ["Head fact.", 1],
+        ["Tail fact.", 2],
+        ["Plain fact.", undefined],
+        ["Out of bounds.", 3],
+        ["Zero.", undefined],
+        ["Backticked.", 1],
+        ["Bold.", 1],
+        ["Repeated.", 1],
+        ["Malformed range.", undefined],
+        ["Reversed range.", 1],
+        ["Tail citation.", 1],
+        ["Explicit unknown.", undefined],
+    ]);
+    expect(parsed.facts[9].anchor).toEqual({
+        compartmentIndex: 1,
+        startOrdinal: 2,
+        endOrdinal: 1,
+    });
+    expect(selectHistorianFactsForPublication(parsed.facts, null)).toHaveLength(12);
+    expect(selectHistorianFactsForPublication(parsed.facts, 1).map((fact) => fact.content)).toEqual(
+        ["Head fact.", "Backticked.", "Bold.", "Repeated.", "Reversed range.", "Tail citation."],
+    );
 });
