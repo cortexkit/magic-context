@@ -162,8 +162,8 @@ export function parsePersistedLkgSlot(row: unknown): LkgSlot | undefined {
 }
 
 /**
- * Fingerprint of the slot each session last saved through this handle, so an
- * unchanged slot skips the database entirely.
+ * Fingerprint of the last slot this connection saved for each session.
+ * The save can skip a write only if the stored slot has the same fingerprint.
  */
 const persistedFingerprints = new WeakMap<Database, Map<string, string>>();
 const PERSISTED_FINGERPRINT_MAX_SESSIONS = 1000;
@@ -182,24 +182,38 @@ function rememberFingerprint(db: Database, sessionId: string, fingerprint: strin
     saved.set(sessionId, fingerprint);
 }
 
-function slotFingerprint(slot: LkgSlot): string {
+function serializeSlotMetadata(slot: LkgSlot) {
+    return {
+        inputIdSeq: JSON.stringify(
+            slot.piOutputEntryIds
+                ? { version: 1, inputIds: slot.inputIdSeq, piOutputEntryIds: slot.piOutputEntryIds }
+                : slot.inputIdSeq,
+        ),
+        inputContentDigests: JSON.stringify(slot.inputContentDigests),
+        inputContentSignatures: slot.inputContentSignatures
+            ? JSON.stringify(slot.inputContentSignatures)
+            : null,
+    };
+}
+
+function slotFingerprint(slot: LkgSlot, metadata = serializeSlotMetadata(slot)): string {
     // capturedAt is the time of this capture, not part of the served request.
-    // Keep all replay fences and metadata in the fingerprint so a changed slot
-    // always replaces the durable one. Hash without reading the existing row.
+    // JSON strings contain no `LF` characters. This lets `LF` divide the fields.
     return createHash("sha256")
         .update(
-            JSON.stringify([
-                slot.jsonPrefix,
-                slot.inputIdSeq,
-                slot.inputContentDigests,
-                slot.inputContentSignatures,
-                slot.piOutputEntryIds,
-                slot.lastInputMessageId,
-                slot.modelKey,
-                slot.providerKey,
-                slot.rowVersion,
-                slot.captureSequence,
-            ]),
+            [
+                JSON.stringify([
+                    slot.jsonPrefix,
+                    slot.lastInputMessageId,
+                    slot.modelKey,
+                    slot.providerKey,
+                    slot.rowVersion,
+                    slot.captureSequence,
+                ]),
+                metadata.inputIdSeq,
+                metadata.inputContentDigests,
+                metadata.inputContentSignatures ?? "null",
+            ].join("\n"),
         )
         .digest("hex");
 }
@@ -222,24 +236,16 @@ function persistLkgSlot(
     slot: LkgSlot,
     publishMetadata?: () => void,
 ): boolean {
-    const fingerprint = slotFingerprint(slot);
-    if (!publishMetadata && persistedFingerprints.get(db)?.get(sessionId) === fingerprint) {
-        const durable = loadPersistedLkgSlot(db, sessionId);
-        if (durable && slotFingerprint(durable) === fingerprint) return true;
-    }
-    const layout = layoutLkgPrefix(slot.jsonPrefix);
     try {
         // Ownership arrays grow with the session. Serialize them before BEGIN so
         // preparing a large saved request does not exclude another host's writer.
-        const inputIdSeq = JSON.stringify(
-            slot.piOutputEntryIds
-                ? { version: 1, inputIds: slot.inputIdSeq, piOutputEntryIds: slot.piOutputEntryIds }
-                : slot.inputIdSeq,
-        );
-        const inputContentDigests = JSON.stringify(slot.inputContentDigests);
-        const inputContentSignatures = slot.inputContentSignatures
-            ? JSON.stringify(slot.inputContentSignatures)
-            : null;
+        const metadata = serializeSlotMetadata(slot);
+        const fingerprint = slotFingerprint(slot, metadata);
+        if (!publishMetadata && persistedFingerprints.get(db)?.get(sessionId) === fingerprint) {
+            const durable = loadPersistedLkgSlot(db, sessionId);
+            if (durable && slotFingerprint(durable) === fingerprint) return true;
+        }
+        const layout = layoutLkgPrefix(slot.jsonPrefix);
         db.transaction(() => {
             const storedHashes = new Map<unknown, unknown>();
             for (const row of db
@@ -284,9 +290,9 @@ function persistLkgSlot(
                 layout.chars,
                 layout.chunks.length,
                 layout.hash,
-                inputIdSeq,
-                inputContentDigests,
-                inputContentSignatures,
+                metadata.inputIdSeq,
+                metadata.inputContentDigests,
+                metadata.inputContentSignatures,
                 slot.lastInputMessageId,
                 slot.modelKey,
                 slot.providerKey,
