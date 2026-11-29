@@ -9,7 +9,7 @@ import { spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/
 import { providerSystemText } from "../../src/provider-system-text";
 import {
     assertStoreIsolation, clientFor, expectExactlyOnce, expectRestoredHistory, expectUnchangedPrefix, HISTORIAN_SYSTEM,
-    IMPORTED_SUMMARY, probe, readRows, recomp, revert, seedLegacyPartialRebuild, type Session, state, summaries,
+    IMPORTED_SUMMARY, log, probe, readRows, recomp, revert, seedLegacyPartialRebuild, type Session, state, summaries, waitFor,
 } from "./stale-floor-fixture";
 
 const CONTEXT_LIMIT = 64_000;
@@ -156,6 +156,7 @@ async function rebuildAndRevert(s: Session, label: string, keepsSummary: boolean
     const cut = before.cut!;
     const target = before.conversation.find(row => row.type === "user" && row.seq > cut.seq);
     expect(target).toBeDefined();
+    const logOffset = log(s).length;
     await revert(s, target!.id);
     const after = state(s);
     expect(after.cut?.id).toBe(cut.id);
@@ -171,8 +172,31 @@ async function rebuildAndRevert(s: Session, label: string, keepsSummary: boolean
     }
     expectRestoredHistory(first);
     expectRestoredHistory(next);
-    expect(state(s).summaries.map(summary => summary.endId)).toEqual(surviving.map(summary => summary.endId));
     expectUnchangedPrefix(first, next);
+    const retired = before.summaries.filter(summary => !after.seq.has(summary.endId));
+    const current = keepsSummary
+        ? state(s)
+        : await waitFor(() => state(s), value => value.summaries.length > 0, "summary of the surviving history");
+    for (const summary of retired) {
+        expect(first.heads).not.toContain(summary.title);
+        expect(next.heads).not.toContain(summary.title);
+        expect(current.seq.has(summary.endId)).toBe(false);
+        expect(current.summaries.some(row => row.endId === summary.endId)).toBe(false);
+    }
+    if (keepsSummary) {
+        expect(current.summaries.map(summary => summary.endId)).toEqual(surviving.map(summary => summary.endId));
+    } else {
+        expect(log(s).slice(logOffset)).toContain("compartment trigger: firing (reason=history_gap)");
+        const retainedIds = new Set(after.conversation.map(row => row.id));
+        for (const summary of current.summaries) {
+            expect(retainedIds.has(summary.startId)).toBe(true);
+            expect(retainedIds.has(summary.endId)).toBe(true);
+        }
+        // Publishing the summary is not permission to rewrite the cached head.
+        const published = await probe(s, `${label}-revert-published`);
+        expect(published.heads).toEqual([]);
+        expectUnchangedPrefix(next, published);
+    }
 }
 
 test("a revert after a completed rebuild restores rows between the surviving summary and imported checkpoint", async () => {

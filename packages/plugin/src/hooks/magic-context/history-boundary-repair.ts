@@ -5,6 +5,10 @@ import {
     releaseCompartmentLeaseBestEffort,
 } from "../../features/magic-context/compartment-lease";
 import type { Compartment } from "../../features/magic-context/compartment-storage";
+import {
+    markHistoryGapAfterCoverageChange,
+    readSummaryCoverage,
+} from "../../features/magic-context/history-gap-recovery";
 import { queueM0Mutation } from "../../features/magic-context/storage-m0-mutation-log";
 import {
     clearPendingPiCompactionMarkerStateIf,
@@ -159,7 +163,7 @@ function dropCompartmentsAfter(
     anchor: HistoryAnchor | null,
     holderId: string,
     activeBranch = false,
-    onRetire?: () => void,
+    onRetire?: () => true | undefined,
 ): number[] | null {
     db.exec("BEGIN IMMEDIATE");
     let finished = false;
@@ -175,7 +179,8 @@ function dropCompartmentsAfter(
                 "SELECT id, sequence FROM compartments WHERE session_id = ? AND sequence > ? ORDER BY sequence",
             )
             .all(sessionId, anchor?.sequence ?? -1) as Array<{ id: number; sequence: number }>;
-        onRetire?.();
+        const previousCoverage = readSummaryCoverage(db, sessionId);
+        const hostQueuedRecovery = onRetire?.() === true;
         const deleteEmbeddings = db.prepare(
             "DELETE FROM compartment_chunk_embeddings WHERE compartment_id = ?",
         );
@@ -184,6 +189,7 @@ function dropCompartmentsAfter(
             sessionId,
             anchor?.sequence ?? -1,
         );
+        if (!hostQueuedRecovery) markHistoryGapAfterCoverageChange(db, sessionId, previousCoverage);
         // Depth counters past the anchor belonged to the removed compartments;
         // the rebuilt ones start fresh, as a partial recomp's do.
         db.prepare(
@@ -229,8 +235,11 @@ export function repairMissingHistoryBoundary(args: {
     isInHostStore: HostMessagePresence;
     /** `active-branch` requires a complete host ancestry lookup, never a request window. */
     scope?: "store" | "active-branch";
-    /** Queue historian recovery in the same transaction that deletes stale summaries. */
-    onRetire?: (retired: readonly HistoryBoundary[], anchor: HistoryBoundary | null) => void;
+    /** Return true if the host queued its own historian recovery in the retirement transaction. */
+    onRetire?: (
+        retired: readonly HistoryBoundary[],
+        anchor: HistoryBoundary | null,
+    ) => true | undefined;
     /** Exact host row IDs that a committed revert proved it removed. */
     removedByCommittedRevert?: ReadonlySet<string>;
 }): HistoryBoundaryRepair {

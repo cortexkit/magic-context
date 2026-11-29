@@ -134,7 +134,10 @@ export class V2RevertMessageCleanup {
                 sessionId: sessionID,
                 isInHostStore: (id) => source.sequenceForId(sessionID, id) !== undefined,
                 removedByCommittedRevert: removed,
-                onRetire: () => clearRecompStaging(db, sessionID),
+                onRetire: () => {
+                    clearRecompStaging(db, sessionID);
+                    return undefined;
+                },
             });
             if (result.kind !== "unresolved") {
                 this.pendingHistory = this.pendingHistory.filter(

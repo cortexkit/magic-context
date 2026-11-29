@@ -217,6 +217,7 @@ describe("repairMissingHistoryBoundary", () => {
                     retiredAnchor = surviving
                         ? { sequence: surviving.sequence, endMessageId: surviving.endMessageId }
                         : null;
+                    return undefined;
                 },
             }),
         ).toEqual({
@@ -237,6 +238,13 @@ describe("repairMissingHistoryBoundary", () => {
         });
         expect(getCompartments(database, SESSION).map((row) => row.sequence)).toEqual([0, 1]);
         expect(depthOrdinals(database)).toEqual([2, 4]);
+        expect(
+            database
+                .prepare(
+                    "SELECT 1 FROM session_meta WHERE session_id = ? AND json_type(deferred_execute_state, '$.historyGapRecovery') = 'object'",
+                )
+                .get(SESSION),
+        ).toBeTruthy();
         expect(cachedPair(database)).toEqual({ m0: null, boundary: null });
     });
 
