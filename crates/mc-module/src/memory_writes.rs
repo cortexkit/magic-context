@@ -611,17 +611,6 @@ pub(crate) fn insert_memory(
     get_memory(tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
-/// How long a promoted memory of a category lives, where it does not live
-/// on (`CATEGORY_DEFAULT_TTL`).
-pub(crate) fn category_ttl_ms(category: &str) -> Option<i64> {
-    const DAY: i64 = 24 * 60 * 60 * 1000;
-    match category {
-        "WORKFLOW_RULES" => Some(90 * DAY),
-        "KNOWN_ISSUES" => Some(30 * DAY),
-        _ => None,
-    }
-}
-
 /// Who writes: the session and the project its memories belong to.
 pub struct Writer<'a> {
     pub harness: &'a str,

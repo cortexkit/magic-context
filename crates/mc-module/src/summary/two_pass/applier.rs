@@ -18,9 +18,10 @@ use serde_json::{json, Value};
 use super::constants::MAX_STAGE2_ATTEMPTS;
 use super::gates::{in_scope, mixed_levels, Plan, Revision, Source};
 use super::text::{lifecycle_text_hash, split_memory_clauses};
+use crate::memory_categories::Categories;
 use crate::memory_writes::{
-    archive, category_ttl_ms, get_memory, history_json, history_snapshot, insert_memory,
-    memory_by_hash_at, normalized_hash, now_ms, record_history, update_content, History,
+    archive, get_memory, history_json, history_snapshot, insert_memory, memory_by_hash_at,
+    normalized_hash, now_ms, record_history, update_content, History,
 };
 
 /// What a decision did, in the plugin's `ApplierReceipt` shape, so either
@@ -314,6 +315,19 @@ pub struct Admission<'a> {
     pub line: Option<&'a crate::memory_line::Line>,
 }
 
+impl Admission<'_> {
+    /// How long a new memory of the fact's category lives, as the session's
+    /// memory profile says (`None` is for good). A session without a
+    /// memory context has the bundled coding profile's categories.
+    fn ttl_ms(&self) -> Option<i64> {
+        let categories = match self.authority {
+            Some(authority) => &authority.categories,
+            None => Categories::bundled(),
+        };
+        categories.get(self.category)?.ttl_ms
+    }
+}
+
 /// Give a memory the end date its text states: it is hidden after that day.
 /// Its decay class becomes `bounded`, the class of memories that end on a
 /// known date.
@@ -492,7 +506,7 @@ pub fn admit(conn: &mut Connection, admission: &Admission<'_>) -> Result<Receipt
                     "historian",
                     None,
                 )?;
-                if let Some(ttl) = category_ttl_ms(admission.category) {
+                if let Some(ttl) = admission.ttl_ms() {
                     tx.execute(
                         "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
                         params![memory.id, now_ms() + ttl],
@@ -936,3 +950,7 @@ pub fn commit_revision(
     tx.commit()?;
     Ok(receipt)
 }
+
+#[cfg(test)]
+#[path = "applier_expiry_tests.rs"]
+mod expiry_tests;
