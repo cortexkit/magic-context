@@ -10,6 +10,7 @@ import {
 } from "../../features/magic-context/migration-v94-write-split";
 import { clearSession, closeDatabase, openDatabase } from "../../features/magic-context/storage";
 import { deleteSessionScopedRows } from "../../features/magic-context/storage-session-tables";
+import { _resetHarnessForTesting, getHarness, setHarness } from "../../shared/harness";
 import type { Database } from "../../shared/sqlite";
 import { tightenStorageTreeSync, writeStorageFileSync } from "../../shared/storage-permissions";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
@@ -328,6 +329,54 @@ describe.skipIf(process.platform === "win32")("durable recovery fence", () => {
             f.raw.close();
         }
     });
+    test.each([
+        "opencode",
+        "opencode2",
+    ] as const)("%s deferred save still reads back the committed slot before cleaning the owned fence", async (host) => {
+        const priorHost = getHarness();
+        _resetHarnessForTesting();
+        setHarness(host);
+        try {
+            const f = fixture();
+            try {
+                const revision = f.dirty();
+                const replacement = { ...slot, jsonPrefix: '[{"text":"new"}]', capturedAt: 2 };
+                const phases: string[] = [];
+                const unobserve = __test.setObserver((phase) => phases.push(phase));
+                const prepare = f.db.prepare.bind(f.db);
+                const readback = spyOn(f.db, "prepare").mockImplementation((sql) => {
+                    if (sql.startsWith("SELECT * FROM lkg_slots")) phases.push("readback");
+                    return prepare(sql);
+                });
+                try {
+                    await new Promise<void>((resolve) => setImmediate(resolve));
+                    expect(
+                        saveLkgSlotToDb(f.db, "session", replacement, undefined, {
+                            ownDirtyRevision: revision,
+                            requiredRevision: revision,
+                            rebuild: true,
+                        }),
+                    ).toBe(true);
+                    expect(phases).toEqual(["committed", "readback", "clean", "temp-synced"]);
+                } finally {
+                    readback.mockRestore();
+                    unobserve();
+                }
+                expect(f.load()).toEqual(replacement);
+                expect(f.record()).toMatchObject({
+                    host,
+                    state: "clean",
+                    slotKey: lkgRecoverySlotKey(replacement),
+                });
+            } finally {
+                f.raw.close();
+            }
+        } finally {
+            _resetHarnessForTesting();
+            setHarness(priorHost);
+        }
+    });
+
     test("a failed clean publish leaves dirty evidence after a committed replacement", () => {
         const f = fixture();
         f.dirty();

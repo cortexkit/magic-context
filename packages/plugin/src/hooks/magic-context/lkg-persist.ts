@@ -328,13 +328,16 @@ export function saveLkgSlotToDb(
         ownDirtyRevision?: string;
         requiredRevision?: string;
         cleanDigest?: string;
+        onCommitted?: () => void;
+        isLoadDeadline?: (error: unknown) => boolean;
     } = {},
 ): boolean {
+    const { isLoadDeadline, ...publicationFence } = fence;
     return commitLkgWithRecoveryFence({
         sessionId,
         slot,
-        ...fence,
-        load: () => loadPersistedLkgSlot(db, sessionId, true),
+        ...publicationFence,
+        load: () => loadPersistedLkgSlot(db, sessionId, true, isLoadDeadline),
         commit: () => persistLkgSlot(db, sessionId, slot, publishMetadata),
     });
 }
@@ -364,6 +367,7 @@ export function loadPersistedLkgSlot(
     db: Database,
     sessionId: string,
     forPublication = false,
+    isLoadDeadline?: (error: unknown) => boolean,
 ): LkgSlot | undefined {
     // Publication verifies the row just committed, even while a history cut is
     // fenced. Ordinary readers still cannot hydrate that row for replay.
@@ -390,6 +394,10 @@ export function loadPersistedLkgSlot(
             })
             .deferred());
     } catch (error) {
+        if (isLoadDeadline?.(error)) {
+            sessionLog(sessionId, "LKG snapshot durable load denied by outcome clock:", error);
+            throw error;
+        }
         sessionLog(sessionId, "LKG snapshot durable load failed:", error);
         return undefined;
     }

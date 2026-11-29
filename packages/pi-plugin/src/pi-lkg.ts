@@ -43,6 +43,7 @@ import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provid
 import { sessionLog } from "@magic-context/core/shared/logger";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import type { Database } from "@magic-context/core/shared/sqlite";
+import { PiContextDeadlineError } from "./pi-context-budget";
 import { piProviderInput } from "./pi-provider-input";
 import type { PiMeasuredPrefixFit } from "./pi-raw-fallback";
 import { isPiSystemEntry } from "./system-entry-pi";
@@ -269,6 +270,7 @@ export interface PiLkgCoordinator {
 		/** Publish served identities inside the synchronous last-good request transaction. */
 		publishServedNumbers?: () => void;
 		assertCurrentPass?: () => void;
+		onCommitted?: (slot: LkgSlot) => void;
 		snapshot: PiLkgPassSnapshot;
 		outputMessages: readonly unknown[];
 		outputEntryIds?: readonly (string | null | undefined)[];
@@ -1276,6 +1278,13 @@ export function createPiLkgCoordinator(
 								retainDirtyRevision: !args.releaseRecovery
 									? state.recoveryPrefix?.fenceRevision
 									: undefined,
+								onCommitted: () => {
+									args.onCommitted?.(slot);
+									// A dirty fence may still need readback, but only while the pass is live.
+									args.assertCurrentPass?.();
+								},
+								isLoadDeadline: (error) =>
+									error instanceof PiContextDeadlineError,
 							},
 						)
 					) {
