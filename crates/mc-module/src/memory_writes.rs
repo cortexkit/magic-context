@@ -360,11 +360,7 @@ pub(crate) fn history_snapshot(conn: &Connection, id: i64) -> rusqlite::Result<O
             .collect::<String>(),
     };
     let mut statement = conn.prepare_cached("SELECT * FROM memories WHERE id = ?1")?;
-    let names: Vec<String> = statement
-        .column_names()
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
+    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
     let values: Option<Vec<rusqlite::types::Value>> = statement
         .query_row(params![id], |row| {
             (0..names.len()).map(|index| row.get(index)).collect()

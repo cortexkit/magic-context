@@ -29,7 +29,7 @@ unsafe extern "C" fn trace(
         sql.get(..word.len())
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(word))
     };
-    if event == rusqlite::ffi::SQLITE_TRACE_STMT as u32 {
+    if event == rusqlite::ffi::SQLITE_TRACE_STMT {
         if starts(b"BEGIN") {
             locks.transaction = Some(Instant::now());
         } else if locks.transaction.is_none()
@@ -39,7 +39,7 @@ unsafe extern "C" fn trace(
         {
             locks.statement = Some(Instant::now());
         }
-    } else if event == rusqlite::ffi::SQLITE_TRACE_PROFILE as u32 {
+    } else if event == rusqlite::ffi::SQLITE_TRACE_PROFILE {
         let start = if starts(b"COMMIT") || starts(b"ROLLBACK") {
             locks.transaction.take()
         } else {
@@ -260,19 +260,25 @@ fn contact(size: usize) -> Value {
         conn.pragma_update(None, "synchronous", "OFF").unwrap();
         let tx = conn.transaction().unwrap();
         for entry in old.entries() {
-            tx.execute("INSERT INTO tags (session_id,harness,message_id,type,tag_number,byte_size) VALUES (?1,'opencode',?2,'text',?3,512)", params![key.session,entry.mid,entry.ordinal]).unwrap();
-            tx.execute("INSERT INTO source_contents (session_id,harness,tag_id,content,created_at) VALUES (?1,'opencode',?2,?3,1)", params![key.session,entry.ordinal,body(entry.ordinal as usize)]).unwrap();
-            tx.execute("INSERT INTO compression_depth (session_id,harness,message_ordinal,depth) VALUES (?1,'opencode',?2,1)", params![key.session,entry.ordinal+1]).unwrap();
+            let ordinal = i64::try_from(entry.ordinal).expect("fixture ordinal fits SQLite INTEGER");
+            let next_ordinal = i64::try_from(entry.ordinal + 1).expect("fixture ordinal fits SQLite INTEGER");
+            tx.execute("INSERT INTO tags (session_id,harness,message_id,type,tag_number,byte_size) VALUES (?1,'opencode',?2,'text',?3,512)", params![key.session,entry.mid,ordinal]).unwrap();
+            tx.execute("INSERT INTO source_contents (session_id,harness,tag_id,content,created_at) VALUES (?1,'opencode',?2,?3,1)", params![key.session,ordinal,body(entry.ordinal as usize)]).unwrap();
+            tx.execute("INSERT INTO compression_depth (session_id,harness,message_ordinal,depth) VALUES (?1,'opencode',?2,1)", params![key.session,next_ordinal]).unwrap();
         }
         for (sequence, start) in (1..=archive).step_by(100).enumerate() {
             let end = (start + 99).min(archive);
+            let sequence_no = i64::try_from(sequence + 1).expect("fixture sequence fits SQLite INTEGER");
+            let start_ordinal = i64::try_from(start + 1).expect("fixture ordinal fits SQLite INTEGER");
+            let end_ordinal = i64::try_from(end + 1).expect("fixture ordinal fits SQLite INTEGER");
+            let created_at = (end_ordinal - 1).checked_mul(2000).expect("fixture time fits SQLite INTEGER");
             tx.execute("INSERT INTO compartments (session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,p2,p3,p4,created_at) VALUES (?1,'opencode',?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?11,?12)",
-                params![key.session,sequence+1,start+1,end+1,old.entries()[start-1].mid,old.entries()[end-1].mid,
+                params![key.session,sequence_no,start_ordinal,end_ordinal,old.entries()[start-1].mid,old.entries()[end-1].mid,
                     format!("Reviewed component batch {sequence}"),
                     "Inspected implementation, preserved cache boundaries, and verified focused tests. ".repeat(20),
                     "Compatible implementation with focused verification. ".repeat(12),
                     "Preserved the public API and verified focused tests. ".repeat(4),
-                    "Reviewed implementation; public API and cache boundaries preserved.",end as u64*2000]).unwrap();
+                    "Reviewed implementation; public API and cache boundaries preserved.",created_at]).unwrap();
         }
         tx.commit().unwrap();
         mc_module::search::messages::index(conn, "opencode", &key.session, old.entries()).unwrap();
@@ -352,7 +358,7 @@ fn contact(size: usize) -> Value {
         assert_eq!(
             rusqlite::ffi::sqlite3_trace_v2(
                 conn.handle(),
-                (rusqlite::ffi::SQLITE_TRACE_STMT | rusqlite::ffi::SQLITE_TRACE_PROFILE) as u32,
+                rusqlite::ffi::SQLITE_TRACE_STMT | rusqlite::ffi::SQLITE_TRACE_PROFILE,
                 Some(trace),
                 (&mut *locks as *mut Locks).cast()
             ),

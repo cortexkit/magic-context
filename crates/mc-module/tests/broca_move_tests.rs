@@ -120,6 +120,8 @@ impl Fixture {
                 .iter()
                 .find(|r| r.source_entry.flatten() == Some(to))
                 .unwrap();
+            let from = i64::try_from(from).expect("fixture ordinal fits SQLite INTEGER");
+            let to = i64::try_from(to).expect("fixture ordinal fits SQLite INTEGER");
             self.conn.execute("INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
                 VALUES (?1,?2,?3,?4,?5,?6,?7,'Summary','Useful history','Useful history',1)",
                 params![SOURCE,host,seq,from,to,first.mid,last.mid]).unwrap();
@@ -128,7 +130,8 @@ impl Fixture {
             SELECT id,session_id,harness,'/fixture',start_message,end_message,'hash','model',4,zeroblob(16),1 FROM compartments", []).unwrap();
         self.conn.execute("INSERT INTO memory_publications(publication_id,project_path,source_session_id) VALUES ('publication','/fixture',?1)",params![SOURCE]).unwrap();
         for row in source {
-            let n = row.source_entry.flatten().unwrap();
+            let n = i64::try_from(row.source_entry.flatten().unwrap())
+                .expect("fixture ordinal fits SQLite INTEGER");
             if row.entry.is_some() {
                 self.conn.execute("INSERT INTO memory_fact_blocks(publication_id,source_session_id,start_ordinal,end_ordinal,role,parts_json,joined_text) VALUES ('publication',?1,?2,?2,'user','[]',?3)",params![SOURCE,n,row.mid]).unwrap();
             }
@@ -199,6 +202,11 @@ impl Fixture {
 
 /// Compare every table, including FTS shadow tables and externalized state
 /// text. Selected row counts would miss partial writes to another move phase.
+fn unsigned_column(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
+    let value = row.get::<_, i64>(index)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
 fn dump(conn: &Connection) -> String {
     let mut out = String::new();
     let schema: Vec<(String, Option<String>)> = conn
@@ -280,7 +288,7 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
                 entry
             }
         };
-        let ranges: Vec<(u64, u64)> = fixture
+        let ranges: Vec<(i64, i64)> = fixture
             .conn
             .prepare("SELECT start_message,end_message FROM compartments ORDER BY sequence")
             .unwrap()
@@ -296,7 +304,7 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
                 vec![(1, 2), (3, 7)]
             }
         );
-        let chunks: Vec<(u64, u64)> = fixture
+        let chunks: Vec<(i64, i64)> = fixture
             .conn
             .prepare(
                 "SELECT start_ordinal,end_ordinal FROM compartment_chunk_embeddings ORDER BY id",
@@ -314,7 +322,7 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
             ("SELECT message_id,message_ordinal,message_ordinal FROM message_history_fts", false, false),
             ("SELECT f.message_id,m.message_ordinal,m.message_ordinal FROM message_fts_rowid_map m JOIN message_history_fts f ON f.rowid=m.fts_rowid", false, false),
         ] {
-            let rows: Vec<(String,u64,u64)> = fixture.conn.prepare(sql).unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap().collect::<Result<_,_>>().unwrap();
+            let rows: Vec<(String,u64,u64)> = fixture.conn.prepare(sql).unwrap().query_map([],|r|Ok((r.get(0)?,unsigned_column(r,1)?,unsigned_column(r,2)?))).unwrap().collect::<Result<_,_>>().unwrap();
             for (mid,start,end) in rows {
                 let entry = expected(&mid).unwrap_or(0);
                 assert_eq!(start,if position {through(entry)} else {entry},"{host}: {sql}: {mid}");
@@ -325,7 +333,7 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
             .conn
             .prepare("SELECT message_ordinal FROM compression_depth ORDER BY message_ordinal")
             .unwrap()
-            .query_map([], |r| r.get(0))
+            .query_map([], |r| unsigned_column(r, 0))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
@@ -376,20 +384,20 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
                 TARGET
             );
             assert_eq!(
-                fixture.scalar::<u64>(&format!("SELECT {start} FROM {table}")),
+                fixture.scalar::<i64>(&format!("SELECT {start} FROM {table}")),
                 if host == "opencode2" { 6 } else { 4 }
             );
             assert_eq!(
-                fixture.scalar::<u64>(&format!("SELECT {end} FROM {table}")),
+                fixture.scalar::<i64>(&format!("SELECT {end} FROM {table}")),
                 if host == "opencode2" { 7 } else { 5 }
             );
         }
         assert_eq!(
-            fixture.scalar::<u64>("SELECT last_indexed_ordinal FROM message_history_index"),
+            fixture.scalar::<i64>("SELECT last_indexed_ordinal FROM message_history_index"),
             if host == "opencode2" { 12 } else { 9 }
         );
         assert_eq!(
-            fixture.scalar::<u64>("SELECT dirty_floor_ordinal FROM message_history_index"),
+            fixture.scalar::<i64>("SELECT dirty_floor_ordinal FROM message_history_index"),
             if host == "opencode2" { 3 } else { 1 }
         );
         assert_eq!(
@@ -419,14 +427,14 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
             "compression_depth",
         ] {
             assert_eq!(
-                fixture.scalar::<u64>(&format!(
+                fixture.scalar::<i64>(&format!(
                     "SELECT count(*) FROM {table} WHERE session_id='{SOURCE}'"
                 )),
                 0,
                 "{table}"
             );
             assert_eq!(
-                fixture.scalar::<u64>(&format!(
+                fixture.scalar::<i64>(&format!(
                     "SELECT count(*) FROM {table} WHERE harness!='broca'"
                 )),
                 0,
@@ -434,7 +442,7 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
             );
         }
         assert_eq!(
-            fixture.scalar::<u64>(&format!(
+            fixture.scalar::<i64>(&format!(
                 "SELECT count(*) FROM message_history_fts WHERE session_id='{SOURCE}'"
             )),
             0
@@ -570,11 +578,11 @@ fn runner_move_resumes_after_the_destination_state_save_fails() {
     let refused = fixture.run().unwrap_err();
     assert!(refused.starts_with("state_save_failed:"), "{refused}");
     assert_eq!(
-        fixture.scalar::<u64>("SELECT count(*) FROM compartments WHERE harness='broca'"),
+        fixture.scalar::<i64>("SELECT count(*) FROM compartments WHERE harness='broca'"),
         2
     );
     assert_eq!(
-        fixture.scalar::<u64>(
+        fixture.scalar::<i64>(
             "SELECT count(*) FROM schema_migrations_meta WHERE key LIKE 'mode3_move:broca:%'"
         ),
         0
@@ -596,7 +604,7 @@ fn runner_move_can_keep_the_source_session_name() {
     let source = fixture.store.load(&fixture.source_key).unwrap();
     fixture.run().unwrap();
     assert_eq!(
-        fixture.scalar::<u64>("SELECT count(*) FROM compartments WHERE harness='broca'"),
+        fixture.scalar::<i64>("SELECT count(*) FROM compartments WHERE harness='broca'"),
         2
     );
     assert_eq!(fixture.store.load(&fixture.source_key).unwrap(), source);

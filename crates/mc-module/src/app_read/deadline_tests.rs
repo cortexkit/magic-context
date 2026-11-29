@@ -234,7 +234,7 @@ async fn app_read_removed_session_cancels_pending_deadline() {
     let conn = rusqlite::Connection::open(&f.store().path).unwrap();
     let count: u64 = conn
         .query_row("SELECT count(*) FROM app_read_messages", [], |row| {
-            row.get(0)
+            crate::store::read_unsigned(row, 0)
         })
         .unwrap();
     assert_eq!(count, 0, "removed session's pending row must not reappear");

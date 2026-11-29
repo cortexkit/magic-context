@@ -101,7 +101,10 @@ fn current(
     )?;
     let rows = statement
         .query_map(params![source.id, model, project], |row| {
-            Ok((row.get::<_, usize>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                crate::store::read_unsigned::<usize>(row, 0)?,
+                row.get::<_, String>(1)?,
+            ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(rows.len() == windows.len()

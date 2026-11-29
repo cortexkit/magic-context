@@ -84,8 +84,8 @@ impl Checkpoint {
                 key.harness,
                 key.session,
                 mid,
-                ordinal,
-                at_ms,
+                crate::store::bind_unsigned(*ordinal)?,
+                crate::store::bind_unsigned(*at_ms)?,
                 row
             ])?;
         }
@@ -301,8 +301,8 @@ fn load_rows(conn: &Connection, key: &SessionRef) -> rusqlite::Result<Option<Sna
             .map_err(|e| e.to_string())?;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             let mid: String = row.get(0).map_err(|e| e.to_string())?;
-            let ordinal: u64 = row.get(1).map_err(|e| e.to_string())?;
-            let at_ms: u64 = row.get(2).map_err(|e| e.to_string())?;
+            let ordinal = crate::store::read_unsigned(row, 1).map_err(|e| e.to_string())?;
+            let at_ms = crate::store::read_unsigned(row, 2).map_err(|e| e.to_string())?;
             let bytes = row
                 .get_ref(3)
                 .map_err(|e| e.to_string())?

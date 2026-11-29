@@ -534,7 +534,7 @@ impl Session {
         let memories = self.db.as_ref().zip(self.project.as_ref()).and_then(|(db, project)| {
             db.with_connection(|conn| conn.query_row(
                 "SELECT COUNT(*) FROM memories WHERE level = 'project' AND owner_id = ?1 AND status IN ('active', 'permanent') AND (expires_at IS NULL OR expires_at > ?2)",
-                rusqlite::params![project.id, wall_now], |row| row.get::<_, u64>(0),
+                rusqlite::params![project.id, wall_now], |row| crate::store::read_unsigned::<u64>(row, 0),
             )).ok()
         });
         if let Some(memories) = memories {

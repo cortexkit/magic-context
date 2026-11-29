@@ -87,21 +87,21 @@ pub(crate) fn transaction(phase: &str, rows: u64, elapsed: Duration) {
 }
 
 impl Timing {
-    pub(super) fn install(connection: &Connection) -> Self {
+    pub(super) fn install(connection: &mut Connection) -> rusqlite::Result<Self> {
         let completions = Arc::new(AtomicU64::new(0));
         let commits = completions.clone();
         connection.commit_hook(Some(move || {
             commits.fetch_add(1, Ordering::Relaxed);
             false
-        }));
+        }))?;
         let rollbacks = completions.clone();
         connection.rollback_hook(Some(move || {
             rollbacks.fetch_add(1, Ordering::Relaxed);
-        }));
-        Self {
+        }))?;
+        Ok(Self {
             completions,
             samples: Arc::new(Mutex::new(Vec::new())),
-        }
+        })
     }
 
     #[track_caller]
@@ -179,7 +179,7 @@ mod tests {
     #[test]
     fn measurement_includes_commit_rollback_schema_and_zero_row_writes() {
         let connection = Mutex::new(Connection::open_in_memory().unwrap());
-        let timing = Timing::install(&connection.lock().unwrap());
+        let timing = Timing::install(&mut connection.lock().unwrap()).unwrap();
         timing
             .lock(&connection)
             .execute_batch("CREATE TABLE facts (id INTEGER PRIMARY KEY)")
@@ -205,7 +205,7 @@ mod tests {
     #[test]
     fn measurement_bounds_work_before_and_after_a_write() {
         let connection = Mutex::new(Connection::open_in_memory().unwrap());
-        let timing = Timing::install(&connection.lock().unwrap());
+        let timing = Timing::install(&mut connection.lock().unwrap()).unwrap();
         {
             let guard = timing.lock(&connection);
             std::thread::sleep(Duration::from_millis(2));

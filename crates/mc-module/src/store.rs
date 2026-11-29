@@ -203,6 +203,36 @@ pub struct Store {
     pub(crate) path: PathBuf,
 }
 
+// SQLite INTEGER is signed; reject out-of-range values rather than changing
+// their representation on disk.
+pub(crate) fn bind_unsigned(
+    value: impl TryInto<i64, Error = std::num::TryFromIntError>,
+) -> rusqlite::Result<i64> {
+    value
+        .try_into()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+fn unsigned_column<T: TryFrom<i64>>(value: i64, index: usize) -> rusqlite::Result<T> {
+    T::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
+}
+
+pub(crate) fn read_unsigned<T: TryFrom<i64>>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<T> {
+    unsigned_column(row.get(index)?, index)
+}
+
+pub(crate) fn read_optional_unsigned<T: TryFrom<i64>>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<Option<T>> {
+    row.get::<_, Option<i64>>(index)?
+        .map(|value| unsigned_column(value, index))
+        .transpose()
+}
+
 /// Discover every per-session state table so auxiliary state and future
 /// schema additions receive the same collision checks as the main state row.
 pub(crate) fn session_tables(connection: &Connection) -> rusqlite::Result<Vec<String>> {
@@ -380,7 +410,7 @@ pub(crate) fn newest_view_decisions(
             key.runner,
             key.harness,
             key.session,
-            VIEW_DECISIONS_IN_MEMORY as u64
+            bind_unsigned(VIEW_DECISIONS_IN_MEMORY)?
         ],
         |row| row.get::<_, String>(0),
     )?;
@@ -406,7 +436,12 @@ pub(crate) fn view_decision(
               WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND view_version = ?4",
         )?
         .query_row(
-            params![key.runner, key.harness, key.session, version],
+            params![
+                key.runner,
+                key.harness,
+                key.session,
+                bind_unsigned(version)?
+            ],
             |row| row.get(0),
         )
         .optional()?;
@@ -423,8 +458,13 @@ pub(crate) fn oldest_view_decision_at(
     connection.query_row(
         "SELECT MIN(at_ms) FROM view_decisions
           WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND at_ms >= ?4",
-        params![key.runner, key.harness, key.session, since_ms],
-        |row| row.get(0),
+        params![
+            key.runner,
+            key.harness,
+            key.session,
+            bind_unsigned(since_ms)?
+        ],
+        |row| read_optional_unsigned(row, 0),
     )
 }
 
@@ -432,7 +472,9 @@ pub(crate) fn oldest_view_decision_at(
 fn prune_view_decisions(connection: &Connection, now_ms: u64) -> rusqlite::Result<usize> {
     connection.execute(
         "DELETE FROM view_decisions WHERE at_ms < ?1",
-        params![now_ms.saturating_sub(VIEW_DECISION_RETENTION_MS)],
+        params![bind_unsigned(
+            now_ms.saturating_sub(VIEW_DECISION_RETENTION_MS)
+        )?],
     )
 }
 
@@ -485,13 +527,16 @@ fn migrate_view_decisions(connection: &Connection) -> Result<(), String> {
                 unkeyed += 1;
                 continue;
             };
+            let version = bind_unsigned(version).map_err(|error| error.to_string())?;
+            let at_ms = bind_unsigned(record["at_ms"].as_u64().unwrap_or(0))
+                .map_err(|error| error.to_string())?;
             insert
                 .execute(params![
                     key.runner,
                     key.harness,
                     key.session,
                     version,
-                    record["at_ms"].as_u64().unwrap_or(0),
+                    at_ms,
                     record.to_string()
                 ])
                 .map_err(|error| error.to_string())?;
@@ -661,11 +706,7 @@ impl Store {
                     "SELECT * FROM \"{quoted}\" WHERE runner=?1 AND harness=?2 AND session=?3"
                 ))
                 .map_err(|e| e.to_string())?;
-            let names: Vec<String> = statement
-                .column_names()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
             let rows = statement
                 .query_map(params![key.runner, key.harness, key.session], |row| {
                     let mut object = Map::new();
@@ -951,7 +992,7 @@ impl Store {
     }
 
     pub(crate) fn app_index_tip(&self, key: &SessionRef) -> Option<(u64, String)> {
-        self.lock().query_row("SELECT ordinal,message_id FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 ORDER BY ordinal DESC LIMIT 1",params![key.runner,key.harness,key.session],|row|Ok((row.get(0)?,row.get(1)?))).optional().unwrap_or_default()
+        self.lock().query_row("SELECT ordinal,message_id FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 ORDER BY ordinal DESC LIMIT 1",params![key.runner,key.harness,key.session],|row|Ok((read_unsigned(row, 0)?,row.get(1)?))).optional().unwrap_or_default()
     }
 
     /// When each of the messages `mids` was written, in milliseconds since
@@ -979,7 +1020,7 @@ impl Store {
             )?;
             let rows = statement.query_map(
                 params![key.runner, key.harness, key.session, wanted],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
+                |row| Ok((row.get::<_, String>(0)?, read_unsigned(row, 1)?)),
             )?;
             rows.filter(|row| !matches!(row, Ok((_, 0)))).collect()
         };
@@ -1012,7 +1053,7 @@ impl Store {
         let result = (|| -> rusqlite::Result<()> {
             let tx = connection.transaction()?;
             if let Some(from) = reverted_from {
-                tx.execute("DELETE FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 AND ordinal>=?4",params![key.runner,key.harness,key.session,from])?;
+                tx.execute("DELETE FROM app_read_message_index WHERE runner=?1 AND harness=?2 AND session=?3 AND ordinal>=?4",params![key.runner,key.harness,key.session,bind_unsigned(from)?])?;
             }
             {
                 let mut insert=tx.prepare_cached("INSERT INTO app_read_message_index VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(runner,harness,session,message_id) DO UPDATE SET ordinal=excluded.ordinal,at_ms=excluded.at_ms WHERE ordinal<>excluded.ordinal OR at_ms<>excluded.at_ms")?;
@@ -1022,8 +1063,8 @@ impl Store {
                         key.harness,
                         key.session,
                         row.mid,
-                        row.ordinal,
-                        row.at_ms
+                        bind_unsigned(row.ordinal)?,
+                        bind_unsigned(row.at_ms)?
                     ])?;
                     #[cfg(test)]
                     self.index_writes
@@ -1081,6 +1122,7 @@ impl Store {
                     let Some(version) = record["view_version"].as_u64() else {
                         continue;
                     };
+                    let version = bind_unsigned(version)?;
                     let text = record.to_string();
                     match write {
                         DecisionWrite::Offered => {
@@ -1089,7 +1131,7 @@ impl Store {
                                 key.harness,
                                 key.session,
                                 version,
-                                record["at_ms"].as_u64().unwrap_or(0),
+                                bind_unsigned(record["at_ms"].as_u64().unwrap_or(0))?,
                                 text
                             ])? as u64;
                         }
@@ -1714,7 +1756,9 @@ mod tests {
         }
         let blobs: usize = migrated
             .lock()
-            .query_row("SELECT COUNT(*) FROM state_texts", [], |r| r.get(0))
+            .query_row("SELECT COUNT(*) FROM state_texts", [], |r| {
+                read_unsigned(r, 0)
+            })
             .unwrap();
         assert_eq!(
             blobs, 2,
@@ -1775,8 +1819,11 @@ mod tests {
         assert_eq!(
             store
                 .lock()
-                .query_row("SELECT COUNT(*) FROM state_texts", [], |r| r
-                    .get::<_, usize>(0))
+                .query_row("SELECT COUNT(*) FROM state_texts", [], |r| read_unsigned::<
+                    usize,
+                >(
+                    r, 0
+                ))
                 .unwrap(),
             2
         );
@@ -1784,8 +1831,11 @@ mod tests {
         assert_eq!(
             store
                 .lock()
-                .query_row("SELECT COUNT(*) FROM state_texts", [], |r| r
-                    .get::<_, usize>(0))
+                .query_row("SELECT COUNT(*) FROM state_texts", [], |r| read_unsigned::<
+                    usize,
+                >(
+                    r, 0
+                ))
                 .unwrap(),
             1
         );

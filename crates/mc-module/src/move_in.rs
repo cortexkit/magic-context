@@ -182,7 +182,7 @@ pub fn tag_floor(conn: &Connection, harness: &str, session: &str) -> Result<(u64
     conn.query_row(
         "SELECT COALESCE(MAX(tag_number), 0), COUNT(*) FROM tags WHERE session_id = ?1 AND harness = ?2",
         params![session, harness],
-        |row| Ok((row.get::<_, i64>(0)?.max(0) as u64, row.get::<_, u64>(1)?)),
+        |row| Ok((row.get::<_, i64>(0)?.max(0) as u64, crate::store::read_unsigned(row, 1)?)),
     )
     .map_err(|error| error.to_string())
 }
@@ -437,7 +437,7 @@ fn verify_source_unchanged(
         crate::move_batches::record(conn, &crate::move_renumber::record_key(from, session))?
     {
         if let Some(expected) = progress["source_rows"].as_u64() {
-            let found: u64 = conn.query_row("SELECT count(*) FROM message_history_source WHERE session_id=?1 AND harness IN (?2,?3)", params![session,from,to],|row| row.get(0)).map_err(|e| e.to_string())?;
+            let found: u64 = conn.query_row("SELECT count(*) FROM message_history_source WHERE session_id=?1 AND harness IN (?2,?3)", params![session,from,to],|row| crate::store::read_unsigned(row, 0)).map_err(|e| e.to_string())?;
             if found != expected {
                 return Err(source_changed(
                     session,

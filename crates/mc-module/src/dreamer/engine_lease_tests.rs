@@ -551,7 +551,7 @@ async fn a_capped_batch_cannot_commit_skip_bookkeeping_after_lease_loss() {
         let count = db
             .with_connection(|conn| {
                 conn.query_row("SELECT COUNT(*) FROM memories", [], |row| {
-                    row.get::<_, usize>(0)
+                    crate::store::read_unsigned::<usize>(row, 0)
                 })
             })
             .unwrap();

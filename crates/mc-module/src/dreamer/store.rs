@@ -444,7 +444,7 @@ pub(super) fn resumed_budget(
                 AND r.level = ?2 AND r.owner_id = ?3 AND r.task = ?4
          ) SELECT SUM(spent) FROM waiting",
         params![prior, due.owner.level, due.owner.owner_id, due.task],
-        |row| row.get(0),
+        |row| crate::store::read_unsigned(row, 0),
     )?;
     Ok(Some((prior, carried)))
 }

@@ -353,7 +353,7 @@ fn crash_resume_at_every_transaction_boundary() {
             .query_row(
                 "SELECT count(*) FROM schema_migrations_meta WHERE key LIKE 'mode3_batch:%'",
                 [],
-                |row| row.get(0),
+                |row| crate::store::read_unsigned(row, 0),
             )
             .unwrap();
         assert_eq!(unfinished, 0, "boundary {boundary}");

@@ -417,7 +417,7 @@ async fn a_settled_attempt_that_spends_the_budget_cannot_send_a_fallback() {
             conn.query_row(
                 "SELECT outcome, input_tokens FROM dream_task_runs",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?)),
             )
         })
         .unwrap();
@@ -459,7 +459,7 @@ async fn fallback_and_unsuccessful_batches_count_in_the_run_total() {
                 conn.query_row(
                     "SELECT outcome, input_tokens FROM dream_task_runs",
                     [],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
+                    |row| Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?)),
                 )
             })
             .unwrap();
@@ -489,7 +489,10 @@ async fn account_waits_share_the_scheduled_occurrences_token_budget() {
                 "SELECT outcome, input_tokens + output_tokens FROM dream_task_runs ORDER BY id",
             )?
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    crate::store::read_unsigned::<u64>(row, 1)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
         })

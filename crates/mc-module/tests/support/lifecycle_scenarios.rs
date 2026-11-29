@@ -236,7 +236,7 @@ fn move_request(dir: &std::path::Path) -> mc_module::move_in::MoveRequest {
     }
 }
 
-fn fenced(dir: &std::path::Path) -> u64 {
+fn fenced(dir: &std::path::Path) -> i64 {
     rusqlite::Connection::open(dir.join("context.db"))
         .unwrap()
         .query_row(

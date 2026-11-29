@@ -392,7 +392,12 @@ thread_local! {
     static ROW_LOADS: Cell<usize> = const { Cell::new(0) };
 }
 
-fn count_reads(sql: &str) {
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+fn count_reads(event: TraceEvent<'_>) {
+    let TraceEvent::Stmt(_, sql) = event else {
+        return;
+    };
     if sql.contains("message_history_fts MATCH") {
         MESSAGE_READS.with(|reads| reads.set(reads.get() + 1));
     }
@@ -410,18 +415,22 @@ fn count_reads(sql: &str) {
 fn reads_during(conn: &mut Connection, work: impl FnOnce(&Connection)) -> (usize, usize) {
     RANKED_READS.with(|reads| reads.set(0));
     MESSAGE_READS.with(|reads| reads.set(0));
-    conn.trace(Some(count_reads));
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_reads))
+        .unwrap();
     work(conn);
-    conn.trace(None);
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
     (RANKED_READS.with(Cell::get), MESSAGE_READS.with(Cell::get))
 }
 
 /// How many stored rows of the full-text table `work` loads on `conn`.
 fn row_loads_during(conn: &mut Connection, work: impl FnOnce(&Connection)) -> usize {
     ROW_LOADS.with(|loads| loads.set(0));
-    conn.trace(Some(count_reads));
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_reads))
+        .unwrap();
     work(conn);
-    conn.trace(None);
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
     ROW_LOADS.with(Cell::get)
 }
 
@@ -440,7 +449,7 @@ fn a_partly_mapped_session_loads_only_its_own_stored_rows() {
                   WHERE message_history_fts MATCH 'content : (\"alpha\")' {filter}"
             ),
             [],
-            |row| row.get(0),
+            |row| crate::store::read_unsigned(row, 0),
         )
         .unwrap()
     };

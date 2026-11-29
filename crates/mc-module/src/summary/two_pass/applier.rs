@@ -333,7 +333,12 @@ fn fact_ordinals(tx: &Transaction, fact: i64) -> rusqlite::Result<Vec<(u64, u64)
         "SELECT b.start_ordinal, b.end_ordinal FROM memory_fact_block_links l
          JOIN memory_fact_blocks b ON b.id = l.block_id WHERE l.fact_id = ?1",
     )?
-    .query_map(params![fact], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .query_map(params![fact], |row| {
+        Ok((
+            crate::store::read_unsigned(row, 0)?,
+            crate::store::read_unsigned(row, 1)?,
+        ))
+    })?
     .collect()
 }
 
