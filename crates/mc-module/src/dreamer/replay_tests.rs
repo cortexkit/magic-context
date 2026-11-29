@@ -334,6 +334,7 @@ fn new_memory_fields(db: &ContextDb, project: &str) -> Fields {
             category_id: frozen_category_id(tag).to_owned(),
             origin_profile: None,
             source_ordinals_json: None,
+            expiry: Default::default(),
         };
         let memory = insert_memory(
             &tx,

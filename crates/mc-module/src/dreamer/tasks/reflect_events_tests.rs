@@ -815,6 +815,34 @@ fn a_memory_is_a_project_memory_naming_the_run_and_its_events_and_the_run_can_un
     assert_eq!(status, "archived");
 }
 
+/// A memory a learning writes ends when its category says, in the desk
+/// test profile: a commitment two weeks after it is written.
+#[test]
+fn a_learned_memory_ends_when_its_category_says() {
+    let store = fixture();
+    let mut batch = store.plan().remove(0);
+    let desk = crate::memory_profile::desk_tests::desk();
+    batch.categories = categories(&desk, &json!({"categories": ["test.desk:commitments"]}));
+    let text = "Plan for the host to restart the runner whenever its config changes.";
+    let written = store.write(
+        &batch,
+        &learnings(&[learning("memory", "COMMITMENTS", "e4,e5", text)]),
+    );
+    assert_eq!(written.applied.applied, 1, "{:?}", written.refusals);
+    let (created, expires): (i64, Option<i64>) = store.db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT created_at, expires_at FROM memories WHERE content = ?1",
+            [text],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        expires,
+        Some(created + crate::memory_profile::desk_tests::COMMITMENT_TTL_MS)
+    );
+}
+
 #[test]
 fn an_observation_joins_the_queue_the_global_review_reads() {
     let store = fixture();

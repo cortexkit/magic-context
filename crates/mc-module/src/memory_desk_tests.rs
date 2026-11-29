@@ -697,3 +697,109 @@ fn a_promoted_commitment_expires_when_the_desk_profile_says() {
         ("test.desk:people".to_owned(), None)
     );
 }
+
+/// Each memory's tag, level, creation time and end, in id order.
+fn ends(dir: &tempfile::TempDir) -> Vec<(String, String, i64, Option<i64>)> {
+    let conn = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+    let mut statement = conn
+        .prepare("SELECT origin_category, level, created_at, expires_at FROM memories ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// A memory the agent saves ends when its category in the desk profile
+/// says, at either level: a commitment two weeks after it is written, a
+/// person never.
+#[tokio::test]
+async fn ctx_memory_saves_end_when_their_category_says() {
+    let (dir, module, route) = module(DOMAIN);
+    for input in [
+        json!({"action": "write", "category": "COMMITMENTS", "content": "The council deadline is Friday."}),
+        json!({"action": "write", "category": "COMMITMENTS", "level": "workspace", "content": "The forms go to Dana by the end of the month."}),
+        json!({"action": "write", "category": "PEOPLE", "content": "Dana Reyes is the user's accountant."}),
+    ] {
+        let saved = ctx_memory(&module, &route, input).await;
+        assert!(saved.starts_with("Saved"), "{saved}");
+    }
+    let rows = ends(&dir);
+    let commitment = |at: usize, level: &str| {
+        let (tag, filed, created, expires) = &rows[at];
+        assert_eq!((tag.as_str(), filed.as_str()), ("COMMITMENTS", level));
+        assert_eq!(*expires, Some(created + COMMITMENT_TTL_MS));
+    };
+    commitment(0, "project");
+    commitment(1, "workspace");
+    assert_eq!((rows[2].0.as_str(), rows[2].3), ("PEOPLE", None));
+}
+
+/// An agent's merge into a new memory replaces its sources: the new memory
+/// ends with the last of them, and never when one of them never ends. A
+/// merge whose text one source already holds keeps that source as it is.
+#[tokio::test]
+async fn an_agents_merge_ends_with_the_last_of_its_sources() {
+    let merged = |ends: [Option<i64>; 2], keep: bool| async move {
+        let (dir, module, route) = module(DOMAIN);
+        let texts = ["The forms go to Dana.", "The forms go by Friday."];
+        for text in texts {
+            let saved = ctx_memory(
+                &module,
+                &route,
+                json!({"action": "write", "category": "COMMITMENTS", "content": text}),
+            )
+            .await;
+            assert!(saved.starts_with("Saved"), "{saved}");
+        }
+        let conn = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+        for (id, end) in [1, 2].into_iter().zip(ends) {
+            conn.execute(
+                "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
+                rusqlite::params![id, end],
+            )
+            .unwrap();
+        }
+        let content = if keep {
+            texts[0]
+        } else {
+            "The forms go to Dana by Friday."
+        };
+        let reply = ctx_memory(
+            &module,
+            &route,
+            json!({"action": "merge", "ids": [1, 2], "content": content}),
+        )
+        .await;
+        assert!(reply.starts_with("Merged"), "{reply}");
+        let survivor: i64 = conn
+            .query_row(
+                "SELECT superseded_by_memory_id FROM memories WHERE id = 2",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let end: Option<i64> = conn
+            .query_row(
+                "SELECT expires_at FROM memories WHERE id = ?1",
+                [survivor],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (survivor, end)
+    };
+    let (later, sooner) = (4_000_000_000_000, 3_000_000_000_000);
+    assert_eq!(
+        merged([Some(sooner), Some(later)], false).await,
+        (3, Some(later))
+    );
+    assert_eq!(merged([Some(sooner), None], false).await, (3, None));
+    // The first source holds the merged text and survives with its own end.
+    assert_eq!(
+        merged([Some(sooner), Some(later)], true).await,
+        (1, Some(sooner))
+    );
+}

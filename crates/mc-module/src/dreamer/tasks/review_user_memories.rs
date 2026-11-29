@@ -44,7 +44,7 @@ use crate::context_migrations::{LIVE, USER_UNSORTED_CATEGORY};
 use crate::count::Counter;
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
-use crate::memory_levels::{NewRow, OriginProfile};
+use crate::memory_levels::{Expiry, NewRow, OriginProfile};
 use crate::memory_profile::Profile;
 use crate::memory_writes::{
     archive, clear_derived, get_memory, history_json, history_snapshot, insert_memory,
@@ -89,16 +89,19 @@ const PERSON_WRITTEN: &str = "(m.source_type = 'person'
     OR EXISTS(SELECT 1 FROM memory_history h JOIN memory_journal j ON j.decision_key = h.decision_key
                WHERE h.memory_id = m.id AND j.operation LIKE 'person\\_%' ESCAPE '\\'))";
 
-/// A user category the review may file a global memory under.
+/// A user category the review may file a global memory under, and when a
+/// new memory of it ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Category {
     pub id: String,
     pub tag: String,
+    pub expiry: Expiry,
 }
 
 /// The categories `declaration` names that `profile` defines and lets global
 /// memories use, in the declaration's order.
 pub(crate) fn categories(profile: &Profile, declaration: &Value) -> Vec<Category> {
+    let defaults = crate::memory_categories::Categories::of_profile(profile);
     let defined = profile.body["categories"]
         .as_array()
         .cloned()
@@ -116,9 +119,11 @@ pub(crate) fn categories(profile: &Profile, declaration: &Value) -> Vec<Category
             if !global {
                 return None;
             }
+            let tag = category["tag"].as_str()?.to_owned();
             Some(Category {
                 id: id.to_owned(),
-                tag: category["tag"].as_str()?.to_owned(),
+                expiry: Expiry::of_category(&defaults, &tag),
+                tag,
             })
         })
         .collect()
@@ -1004,6 +1009,7 @@ impl ReviewBatch {
             category_id: category.id.clone(),
             origin_profile: self.origin.clone(),
             source_ordinals_json: None,
+            expiry: category.expiry,
         };
         let memory = insert_memory(
             tx,

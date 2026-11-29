@@ -1337,3 +1337,32 @@ async fn a_memory_too_large_to_send_never_beats_a_sent_one_for_its_fact() {
         "the memory no other computer holds doesn't keep the fact here"
     );
 }
+
+/// A memory received from another computer keeps the end it carries, none
+/// included: the receiving side never gives it its category's default, even
+/// for a category whose pack ends its memories.
+#[tokio::test]
+async fn a_received_memory_keeps_the_end_it_carries() {
+    crate::memory_profile::desk_tests::desk();
+    let hub = InMemoryHub::new();
+    let (a, b) = (Computer::new(&hub, 1), Computer::new(&hub, 2));
+    let lasting = memory(&a, "pj-a", "The council deadline moved.");
+    let ending = memory(&a, "pj-a", "The forms go to Dana by Friday.");
+    a.execute(&format!(
+        "UPDATE memories SET category = 'test.desk:commitments', origin_category = 'COMMITMENTS',
+                origin_profile = '@test/memory-desk', expires_at = NULL WHERE id = {lasting};
+         UPDATE memories SET category = 'test.desk:commitments', origin_category = 'COMMITMENTS',
+                origin_profile = '@test/memory-desk', expires_at = 4000000000000 WHERE id = {ending};"
+    ));
+    a.sync().await;
+    b.sync().await;
+    assert_eq!(
+        b.texts(
+            "SELECT content || ':' || COALESCE(expires_at, 'none') FROM memories ORDER BY content"
+        ),
+        [
+            "The council deadline moved.:none",
+            "The forms go to Dana by Friday.:4000000000000"
+        ]
+    );
+}

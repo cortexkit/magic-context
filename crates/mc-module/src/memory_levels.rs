@@ -180,9 +180,78 @@ pub struct NewRow {
     pub category_id: String,
     pub origin_profile: Option<OriginProfile>,
     pub source_ordinals_json: Option<String>,
+    /// When the memory stops being shown, which the insert writes.
+    pub expiry: Expiry,
+}
+
+/// When a new local memory stops being shown. Every writer of a new row
+/// decides it here, so each takes its category's default unless the row
+/// replaces others. A row received from another computer, or moved by a
+/// store upgrade, is not a new row: it keeps the date it carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Expiry {
+    /// It is shown for good.
+    #[default]
+    Never,
+    /// It ends this many milliseconds after it is written: its category's
+    /// default.
+    After(i64),
+    /// It ends at this time (milliseconds since the epoch).
+    At(i64),
+}
+
+impl Expiry {
+    /// The default of a new row under `tag` in the profile whose
+    /// `categories` write it: the category's `retention.category_ttl_ms`,
+    /// else the profile's `default_ttl_ms`, else none.
+    pub fn of_category(categories: &Categories, tag: &str) -> Self {
+        categories
+            .get(tag)
+            .and_then(|category| category.ttl_ms)
+            .map_or(Self::Never, Self::After)
+    }
+
+    /// A row written in place of rows that end at `ends`: the latest of
+    /// them, and none when any of them has none. A replacement neither
+    /// outlives what it replaces nor makes a permanent memory end.
+    pub fn replacing(ends: impl IntoIterator<Item = Option<i64>>) -> Self {
+        let mut latest = None;
+        for end in ends {
+            let Some(end) = end else {
+                return Self::Never;
+            };
+            latest = Some(latest.map_or(end, |at: i64| at.max(end)));
+        }
+        latest.map_or(Self::Never, Self::At)
+    }
+
+    /// [`Self::replacing`] the stored rows `ids`.
+    pub fn replacing_rows(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Self> {
+        let mut ends = Vec::with_capacity(ids.len());
+        for id in ids {
+            ends.push(conn.query_row(
+                "SELECT expires_at FROM memories WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<i64>>(0),
+            )?);
+        }
+        Ok(Self::replacing(ends))
+    }
+
+    /// The `expires_at` of a row written at `written`.
+    pub fn at(self, written: i64) -> Option<i64> {
+        match self {
+            Self::Never => None,
+            Self::After(ttl) => Some(written + ttl),
+            Self::At(at) => Some(at),
+        }
+    }
 }
 
 impl NewRow {
+    /// A new row under `tag`, written by `placer`, which ends when its
+    /// category in the writer's profile says. A writer whose row replaces
+    /// others sets [`Self::expiry`] from them instead.
     pub fn decide(
         placer: &Placer,
         project: &str,
@@ -214,6 +283,7 @@ impl NewRow {
                 .authority
                 .and_then(|authority| authority.profile.clone()),
             source_ordinals_json: ordinals,
+            expiry: Expiry::of_category(categories(placer.authority), tag),
         })
     }
 }
@@ -410,6 +480,55 @@ mod tests {
                 Some("merge_owner_mismatch")
             );
         });
+    }
+
+    /// The bundled coding pack gives no category an end, so a coding
+    /// session's saves never end, whichever category they are under.
+    #[test]
+    fn no_coding_category_ends_and_no_coding_save_gets_an_end() {
+        let categories = crate::memory_categories::Categories::bundled();
+        assert!(categories.all().all(|category| category.ttl_ms.is_none()));
+        let db = database("coding-ends");
+        let authority = Authority::from_context(&context()).unwrap();
+        let who = Writer {
+            harness: "opencode",
+            session: "s1",
+            project: "pj-a",
+            authority: Some(&authority),
+            line: None,
+        };
+        let mut saved = 0;
+        for category in categories.facts() {
+            let content = format!("A {} memory.", category.id);
+            let receipt = db
+                .with_connection(|conn| memory_writes::save(conn, &who, &category.tag, &content))
+                .unwrap();
+            assert!(receipt.inserted, "{}", category.tag);
+            saved += 1;
+        }
+        assert!(saved > 0);
+        let ended: i64 = db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM memories WHERE expires_at IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(ended, 0);
+    }
+
+    #[test]
+    fn a_replacement_ends_with_the_last_of_what_it_replaces() {
+        assert_eq!(
+            Expiry::replacing([Some(5), Some(9), Some(7)]),
+            Expiry::At(9)
+        );
+        assert_eq!(Expiry::replacing([Some(5), None]), Expiry::Never);
+        assert_eq!(Expiry::replacing([]), Expiry::Never);
+        assert_eq!(Expiry::After(10).at(100), Some(110));
+        assert_eq!(Expiry::At(10).at(100), Some(10));
+        assert_eq!(Expiry::Never.at(100), None);
     }
 
     #[test]

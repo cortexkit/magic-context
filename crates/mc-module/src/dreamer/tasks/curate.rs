@@ -53,7 +53,7 @@ use crate::count::Counter;
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::store::OwnerKey;
 use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
-use crate::memory_levels::NewRow;
+use crate::memory_levels::{Expiry, NewRow};
 use crate::memory_profile::{Profile, FRAMES};
 use crate::memory_writes::{
     archive, clear_derived, get_memory, history_json, history_snapshot, insert_memory,
@@ -1333,16 +1333,18 @@ fn bump(tx: &Transaction<'_>, memory: &MemoryRow) -> rusqlite::Result<()> {
     }
 }
 
-/// The level, owner and category of a new memory written in place of
-/// `memory`.
-fn beside(memory: &MemoryRow) -> NewRow {
-    NewRow {
+/// The level, owner and category of a new memory written in place of the
+/// memories `replaced` names, ending when the last of them would (see
+/// [`Expiry::replacing`]). `memory` is the first of them.
+fn beside(tx: &Transaction<'_>, memory: &MemoryRow, replaced: &[i64]) -> rusqlite::Result<NewRow> {
+    Ok(NewRow {
         level: memory.level.clone(),
         owner_id: memory.owner_id.clone(),
         category_id: memory.category_id.clone(),
         origin_profile: None,
         source_ordinals_json: None,
-    }
+        expiry: Expiry::replacing_rows(tx, replaced)?,
+    })
 }
 
 fn snapshot(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<Value>> {
@@ -1394,13 +1396,16 @@ impl CurateBatch {
         )
     }
 
-    /// Insert a live memory with `text` in place of `memory`, at its level,
-    /// owner and category, naming `child`, the session that proposed it, and
-    /// `source` as the project it came from.
+    /// Insert a live memory with `text` in place of `memory` and any other
+    /// memories `replaced` names, at its level, owner and category, naming
+    /// `child`, the session that proposed it, and `source` as the project it
+    /// came from.
+    #[allow(clippy::too_many_arguments)]
     fn insert_beside(
         &self,
         tx: &Transaction<'_>,
         memory: &MemoryRow,
+        replaced: &[i64],
         source: Option<&str>,
         text: &str,
         child: &str,
@@ -1408,7 +1413,7 @@ impl CurateBatch {
     ) -> rusqlite::Result<MemoryRow> {
         let written = insert_memory(
             tx,
-            &beside(memory),
+            &beside(tx, memory, replaced)?,
             source.unwrap_or_default(),
             &memory.category,
             text,
@@ -1878,9 +1883,12 @@ impl CurateBatch {
                 let line = crate::memory_line::of_memory(tx, memory.id)?;
                 let mut ids = vec![memory.id];
                 for part in &parts[1..] {
+                    // A part split off ends when the memory it was part of
+                    // ends.
                     let written = self.insert_beside(
                         tx,
                         &memory,
+                        &[memory.id],
                         source.as_deref(),
                         part,
                         child,
@@ -2003,8 +2011,15 @@ impl CurateBatch {
                 before.push(None);
                 let first = &sources[0];
                 let source = self.source_project(tx, first.id)?;
-                let written =
-                    self.insert_beside(tx, first, source.as_deref(), text, child, importance)?;
+                let written = self.insert_beside(
+                    tx,
+                    first,
+                    &ids,
+                    source.as_deref(),
+                    text,
+                    child,
+                    importance,
+                )?;
                 written.id
             }
         };

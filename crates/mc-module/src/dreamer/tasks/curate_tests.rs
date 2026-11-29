@@ -902,6 +902,54 @@ fn a_merge_writes_one_survivor_and_supersedes_its_sources() {
     assert_eq!(store.value::<i64>("SELECT MAX(id) FROM memories"), 20);
 }
 
+/// A memory curate writes in place of others ends with the last of them,
+/// and never when one of them never ends; a part split off a memory ends
+/// when that memory does.
+#[test]
+fn a_merged_or_split_off_memory_ends_with_what_it_replaces() {
+    let (sooner, later) = (3_000_000_000_000_i64, 4_000_000_000_000_i64);
+    let newest_end = |store: &Store| -> Option<i64> {
+        store.value("SELECT expires_at FROM memories WHERE id = (SELECT MAX(id) FROM memories)")
+    };
+    let merged = |ends: [Option<i64>; 2]| {
+        let store = fixture();
+        for (id, end) in [1, 2].into_iter().zip(ends) {
+            store
+                .db
+                .with_connection(|conn| {
+                    conn.execute(
+                        "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
+                        params![id, end],
+                    )
+                })
+                .unwrap();
+        }
+        let batch = store.rules();
+        let applied = store.apply(
+            &batch,
+            &list("<merge ids=\"1,2\">Run `cargo fmt --all` in crates/mc-module before every commit.</merge>"),
+            RUN,
+        );
+        assert_eq!(applied.applied, 1, "{applied:?}");
+        newest_end(&store)
+    };
+    assert_eq!(merged([Some(sooner), Some(later)]), Some(later));
+    assert_eq!(merged([Some(sooner), None]), None);
+
+    let store = fixture();
+    store.execute(&format!(
+        "UPDATE memories SET expires_at = {later} WHERE id = 4"
+    ));
+    let batch = store.rules();
+    let applied = store.apply(
+        &batch,
+        &list("<split id=\"4\"><part>The release checklist lives in docs/release.md and needs 2 sign-offs.</part><part>Release tags use the vX.Y.Z form.</part></split>"),
+        RUN,
+    );
+    assert_eq!(applied.applied, 1, "{applied:?}");
+    assert_eq!(newest_end(&store), Some(later));
+}
+
 #[test]
 fn a_merge_is_refused_unless_every_check_passes() {
     let store = fixture();

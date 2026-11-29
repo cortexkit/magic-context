@@ -1046,6 +1046,42 @@ fn a_promotion_needs_a_user_category_the_review_declares_for_global_memories() {
     assert_eq!(batches[0].categories.len(), 7);
 }
 
+/// A promoted memory ends when its category says in the profile the review
+/// runs with: here the desk test profile, with an end given to one of the
+/// user categories it inherits.
+#[test]
+fn a_promoted_memory_ends_when_its_category_says() {
+    const DAY_MS: i64 = 86_400_000;
+    let mut desk = crate::memory_profile::desk_tests::desk();
+    desk.body["retention"]["category_ttl_ms"]["base:working-style"] = json!(30 * DAY_MS);
+    let store = fixture();
+    let mut batch = store.batch();
+    let (_, declaration) = declaration(&|_| {});
+    batch.categories = categories(&desk, &declaration);
+    let applied = store.apply(
+        &batch,
+        &promotions(
+            r#"{"content": "Plans before coding", "category": "WORKING_STYLE", "candidate_ids": [101, 102, 103]}"#,
+        ),
+        7,
+    );
+    assert_eq!(
+        (applied.applied, applied.dropped.len()),
+        (1, 0),
+        "{applied:?}"
+    );
+    let promoted = *store.memory_ids().last().unwrap();
+    let (created, expires): (i64, Option<i64>) = store.db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT created_at, expires_at FROM memories WHERE id = ?1",
+            [promoted],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(expires, Some(created + 30 * DAY_MS));
+}
+
 #[test]
 fn a_promotion_repeating_a_live_global_memory_is_dropped() {
     // Same normalized text as memory 3, in another category.

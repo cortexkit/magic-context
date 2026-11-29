@@ -325,17 +325,6 @@ pub struct Admission<'a> {
     pub line: Option<&'a crate::memory_line::Line>,
 }
 
-impl Admission<'_> {
-    /// How long a new memory of the fact's category lives, as the session's
-    /// memory profile says (`None` is for good). A session without a
-    /// memory context has the bundled coding profile's categories.
-    fn ttl_ms(&self) -> Option<i64> {
-        crate::memory_levels::categories(self.authority)
-            .get(self.category)?
-            .ttl_ms
-    }
-}
-
 /// Give a memory the end date its text states: it is hidden after that day.
 /// Its decay class becomes `bounded`, the class of memories that end on a
 /// known date.
@@ -529,12 +518,7 @@ pub fn admit(conn: &mut Connection, admission: &Admission<'_>) -> Result<Receipt
                     "historian",
                     None,
                 )?;
-                if let Some(ttl) = admission.ttl_ms() {
-                    tx.execute(
-                        "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
-                        params![memory.id, now_ms() + ttl],
-                    )?;
-                }
+                // The text's own end date wins over its category's default.
                 if let Some(date) = admission.expires {
                     set_end_date(&tx, memory.id, date)?;
                 }

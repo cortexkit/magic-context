@@ -49,7 +49,7 @@ use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::store::OwnerKey;
 use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Planning, Task, TaskContext};
 use crate::embedding::Provider;
-use crate::memory_levels::{NewRow, OriginProfile};
+use crate::memory_levels::{Expiry, NewRow, OriginProfile};
 use crate::memory_profile::{Profile, FRAMES};
 use crate::memory_writes::{
     history_json, history_snapshot, insert_memory, normalized_hash, now_ms, record_history, History,
@@ -911,19 +911,21 @@ impl Task for ReflectEvents {
     }
 }
 
-/// A category a learning may name: its profile id, its tag, and whether it
+/// A category a learning may name: its profile id, its tag, whether it
 /// holds observations about the person (`user-observation`) rather than
-/// project facts.
+/// project facts, and when a new memory of it ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CategoryRef {
     pub id: String,
     pub tag: String,
     pub user: bool,
+    pub expiry: Expiry,
 }
 
 /// The categories `declaration` lets the task write, from `profile`.
 pub(crate) fn categories(profile: &Profile, declaration: &Value) -> Vec<CategoryRef> {
     let declared = strings(&declaration["categories"]);
+    let defaults = crate::memory_categories::Categories::of_profile(profile);
     profile.body["categories"]
         .as_array()
         .into_iter()
@@ -938,9 +940,11 @@ pub(crate) fn categories(profile: &Profile, declaration: &Value) -> Vec<Category
                 "user-observation" => true,
                 _ => return None,
             };
+            let tag = category["tag"].as_str().unwrap_or(id).to_owned();
             Some(CategoryRef {
                 id: id.to_owned(),
-                tag: category["tag"].as_str().unwrap_or(id).to_owned(),
+                expiry: Expiry::of_category(&defaults, &tag),
+                tag,
                 user,
             })
         })
@@ -1226,6 +1230,7 @@ impl ReflectBatch {
             category_id: checked.category.id.clone(),
             origin_profile: Some(self.profile.clone()),
             source_ordinals_json: None,
+            expiry: checked.category.expiry,
         };
         let memory = insert_memory(
             tx,

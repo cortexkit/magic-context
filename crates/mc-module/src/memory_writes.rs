@@ -534,7 +534,7 @@ pub(crate) fn archive(
 }
 
 /// Insert a live memory written under `category` (a tag) in `project`, filed
-/// where `new_row` says.
+/// where `new_row` says, ending when its [`NewRow::expiry`] says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_memory(
     tx: &Transaction,
@@ -554,9 +554,9 @@ pub(crate) fn insert_memory(
                                source_ordinals_json, content, normalized_hash, importance,
                                source_session_id, source_type, seen_count, retrieval_count,
                                first_seen_at, created_at, updated_at, last_seen_at, status,
-                               verification_status)
+                               verification_status, expires_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, 0, ?15, ?15, ?15, ?15,
-                 'active', 'unverified')",
+                 'active', 'unverified', ?16)",
         params![
             new_row.level,
             new_row.owner_id,
@@ -572,7 +572,8 @@ pub(crate) fn insert_memory(
             importance.unwrap_or(50),
             session,
             source_type,
-            now
+            now,
+            new_row.expiry.at(now)
         ],
     )?;
     let id = tx.last_insert_rowid();
@@ -1006,6 +1007,12 @@ pub fn mutate(
                         &category,
                     )?;
                     new_row.category_id = category_id;
+                    // The new row replaces the sources: it ends when the
+                    // last of them would, or never if one of them never does.
+                    new_row.expiry = crate::memory_levels::Expiry::replacing_rows(
+                        &tx,
+                        &sources.iter().map(|source| source.id).collect::<Vec<_>>(),
+                    )?;
                     insert_memory(
                         &tx,
                         &new_row,
