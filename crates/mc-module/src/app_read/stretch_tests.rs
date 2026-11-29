@@ -95,7 +95,7 @@ fn app_read_head_lists_the_printed_stretches_only_in_the_frozen_history() {
     let items = history["items"].as_array().unwrap();
     assert_eq!(items[0], json!({
         "kind":"stretch", "stretch_index":1, "first_message":1, "last_message":14,
-        "level":saved.level, "tokens":saved.tokens
+        "form":saved.level, "tokens":saved.tokens
     }));
     let summaries: Vec<_> = baseline
         .summary_items
@@ -149,7 +149,7 @@ fn app_read_breakdown_rebuilds_printed_stretch_items_when_the_view_is_confirmed(
     let saved = &baseline.printed_stretches[0];
     assert_eq!(items[index], json!({
         "item":"stretch", "stretch_index":1, "first_message":1, "last_message":14,
-        "level":saved.level, "tokens":saved.tokens, "source":"counted"
+        "form":saved.level, "tokens":saved.tokens, "source":"counted"
     }));
     assert!(items.len() > index + 1);
     assert!(items[index + 1..].iter().all(|item| item["item"] == "summary"));

@@ -264,7 +264,7 @@ impl Projection {
                     json!({
                         "item":"stretch", "stretch_index":stretch.stretch_index,
                         "first_message":stretch.first_message, "last_message":stretch.last_message,
-                        "level":stretch.level, "tokens":stretch.tokens, "source":"counted"
+                        "form":stretch.level, "tokens":stretch.tokens, "source":"counted"
                     })
                 }).collect()
             });

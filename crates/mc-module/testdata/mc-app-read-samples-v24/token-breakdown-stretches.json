@@ -53,9 +53,9 @@
           },
           {
             "first_message": 1,
+            "form": 2,
             "item": "stretch",
             "last_message": 14,
-            "level": 2,
             "source": "counted",
             "stretch_index": 1,
             "tokens": 20
@@ -487,7 +487,7 @@
       "schema": 1,
       "section": "token_breakdown",
       "state": "ready",
-      "version": "mca1:d902d038466d54593551e3b98979ddeb7b163331bdc91b69a4255c197cfce585"
+      "version": "mca1:fa6c9ed993c10822311dd62d4bd4d957e9ebae84162aed497ba8ada0e6bf8179"
     }
   }
 }

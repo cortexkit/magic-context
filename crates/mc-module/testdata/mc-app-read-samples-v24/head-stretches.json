@@ -27,9 +27,9 @@
               "items": [
                 {
                   "first_message": 1,
+                  "form": 2,
                   "kind": "stretch",
                   "last_message": 14,
-                  "level": 2,
                   "stretch_index": 1,
                   "tokens": 20
                 },

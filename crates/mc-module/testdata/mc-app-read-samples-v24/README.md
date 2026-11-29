@@ -12,6 +12,11 @@ adds three examples, with every v23 JSON sample copied byte for byte:
   after `user_profile` and before the trailing summary items. Stretch tokens
   attribute part of `history_summaries`; they are not a separate part.
 
+A stretch item names which of the text's four forms is printed as `form`, 1
+(longest) to 4. It is not called `level`: other history items already carry
+`level` as a word (`global`, `workspace`, `project`), and a reader that types
+that member as text would fail on a number.
+
 Regenerate from the workspace root:
 
 ```sh

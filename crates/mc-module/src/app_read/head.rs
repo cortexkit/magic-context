@@ -290,7 +290,7 @@ fn message(slot: &Slot, head: &Head, counter: Counter) -> Result<Value, Refusal>
                             json!({
                                 "kind":"stretch", "stretch_index":stretch.stretch_index,
                                 "first_message":stretch.first_message, "last_message":stretch.last_message,
-                                "level":stretch.level, "tokens":stretch.tokens
+                                "form":stretch.level, "tokens":stretch.tokens
                             })
                         }));
                     }
