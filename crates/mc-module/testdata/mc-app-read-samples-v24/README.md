@@ -26,10 +26,14 @@ Three more samples show parts the host stored but never sent to the model:
   Compare `history_raw` (6 tokens, all from the completed reply) and
   `tool_calls_results` (0 tokens) with the per-item counts in `context.states`.
   The estimated total of 14 also includes 8 tokens from `user_messages`.
-- `search-not-sent.json`: `context.search` returns the unused text in a
-  message-level snippet without a `not_sent` flag or label. The
-  `(not sent to the model)` label belongs to the `ctx_expand` agent tool,
-  not an app read.
+- `search-not-sent.json`: `context.search` returns the unused text with the
+  line `(not sent to the model)` in front of it, inside the snippet. The search
+  index writes that line before each part the model never received, so a
+  message that holds both sent and unsent text is labelled part by part. A hit
+  has no `not_sent` member.
+
+`not_sent` is only ever present as `true`: an item that was sent has no such
+member, never `false` and never `null`.
 
 Regenerate from the workspace root:
 

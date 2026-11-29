@@ -35,8 +35,8 @@
           "compartment_id": null,
           "match_ranges": [
             [
-              16,
-              20
+              40,
+              44
             ]
           ],
           "message_id": "cut-reply",
@@ -51,7 +51,7 @@
             "runner": "thalamus-harness",
             "session": "s-not-sent"
           },
-          "snippet": "I will read the file.",
+          "snippet": "(not sent to the model)\nI will read the file.",
           "source": "message"
         }
       ],

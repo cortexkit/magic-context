@@ -1062,7 +1062,13 @@ fn samples_v24() {
     let hits = result["hits"].as_array().unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["message_id"], "cut-reply");
-    assert_eq!(hits[0]["snippet"], "I will read the file.");
+    // The search index puts the label in front of each part the model never
+    // received, so the snippet carries it; a hit has no separate flag,
+    // because one message can hold both sent and unsent text.
+    assert_eq!(
+        hits[0]["snippet"],
+        "(not sent to the model)\nI will read the file."
+    );
     assert!(hits[0].get("not_sent").is_none());
     add("search-not-sent", method, params, result);
 
