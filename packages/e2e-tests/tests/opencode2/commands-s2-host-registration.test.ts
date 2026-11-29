@@ -82,9 +82,10 @@ test("OpenCode 2 lists and runs the /ctx-* commands without a terminal UI", asyn
 			const ours = commands.data.filter((command) =>
 				command.name.startsWith("ctx-"),
 			);
-			return ours.length >= 6 ? ours : undefined;
+			return ours.length >= 7 ? ours : undefined;
 		}, "the /ctx-* commands to appear in the host command registry");
-		// This line registers /ctx-rescore in addition to the six commands of the 0.49 line.
+		// The plugin registers /ctx-rescore in addition to the six commands of the
+		// 0.49 line, so the registry is expected to list seven.
 		expect(listed.map((command) => command.name).sort()).toEqual([
 			"ctx-dream",
 			"ctx-embed",
