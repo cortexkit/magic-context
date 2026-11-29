@@ -1,5 +1,4 @@
 import { stat } from "node:fs/promises";
-import { join } from "node:path";
 import type {
 	RetrospectiveProjectSession,
 	RetrospectiveRawMessage,
@@ -14,7 +13,7 @@ import {
 	asyncSessionEntries,
 	asyncSessionHeaders,
 } from "./bounded-session-reader";
-import { resolvePiCodingAgentModule } from "./pi-session-api";
+import { defaultPiSessionHeaders } from "./pi-session-history";
 
 interface PiSessionInfoLike {
 	id?: unknown;
@@ -51,19 +50,12 @@ export class PiRetrospectiveRawProvider implements RetrospectiveRawProvider {
 	async listProjectSessions(
 		_projectIdentity: string,
 	): Promise<RetrospectiveProjectSession[]> {
-		let directory = this.deps.sessionDir;
-		if (!directory && !this.deps.listSessions) {
-			const mod = (await resolvePiCodingAgentModule()) as {
-				getAgentDir?: () => string;
-			};
-			if (!mod.getAgentDir) return [];
-			directory = join(mod.getAgentDir(), "sessions");
-		}
+		const directory = this.deps.sessionDir;
 		const sessions = this.deps.listSessions
 			? await this.deps.listSessions(directory)
 			: directory
-				? asyncSessionHeaders(directory, !this.deps.sessionDir)
-				: [];
+				? asyncSessionHeaders(directory, false)
+				: defaultPiSessionHeaders();
 		const projectCwd = this.deps.projectCwd;
 		const result: RetrospectiveProjectSession[] = [];
 		this.sessionPathById.clear();
