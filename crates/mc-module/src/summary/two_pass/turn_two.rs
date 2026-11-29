@@ -430,18 +430,30 @@ fn fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow> {
 
 /// Every `retryable` fact of this publication, then at most
 /// [`RETRY_BACKLOG_PER_RUN`] of earlier committed publications of the
-/// project, oldest first.
+/// project, oldest first. Only facts under one of `categories`' fact
+/// categories are taken: a fact belongs to the profile whose summarizer
+/// extracted it, and the rest of the project's backlog stays as it is for a
+/// session whose profile has its category.
 fn select_facts(
     conn: &Connection,
     project: &str,
     publication: &str,
+    categories: &crate::memory_categories::Categories,
 ) -> rusqlite::Result<Vec<FactRow>> {
+    let tags = Value::from(
+        categories
+            .facts()
+            .map(|category| category.tag.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .to_string();
     let mut facts: Vec<FactRow> = conn
         .prepare_cached(&format!(
             "SELECT {FACT_COLUMNS} FROM memory_pending_facts f
-             WHERE f.project_path = ?1 AND f.publication_id = ?2 AND f.state = 'retryable' ORDER BY f.id"
+             WHERE f.project_path = ?1 AND f.publication_id = ?2 AND f.state = 'retryable'
+               AND f.category IN (SELECT value FROM json_each(?3)) ORDER BY f.id"
         ))?
-        .query_map(params![project, publication], fact_row)?
+        .query_map(params![project, publication, tags], fact_row)?
         .collect::<Result<_, _>>()?;
     let backlog: Vec<FactRow> = conn
         .prepare_cached(&format!(
@@ -449,10 +461,11 @@ fn select_facts(
              JOIN memory_publications p ON p.publication_id = f.publication_id
              WHERE f.project_path = ?1 AND f.publication_id != ?2 AND f.state = 'retryable'
                AND p.commit_order IS NOT NULL
+               AND f.category IN (SELECT value FROM json_each(?4))
              ORDER BY p.commit_order, f.id LIMIT ?3"
         ))?
         .query_map(
-            params![project, publication, RETRY_BACKLOG_PER_RUN as i64],
+            params![project, publication, RETRY_BACKLOG_PER_RUN as i64, tags],
             fact_row,
         )?
         .collect::<Result<_, _>>()?;
@@ -1125,9 +1138,33 @@ impl<C: RunnerClient> Resolver<'_, C> {
             })
             .map_err(|error| error.to_string())?;
         let mut wait = None;
+        let categories = crate::memory_levels::categories(self.authority.as_ref());
         for fact in &facts {
             let attempts = sent.get(&fact.id).copied().unwrap_or(fact.attempts);
             let reservation = self.reservation(fact, stage, attempts);
+            if categories.fact(&fact.category).is_none() {
+                // Another session's send, recovered here, can carry a fact
+                // of a profile this session doesn't have. It goes back as it
+                // was, for a session whose profile has its category.
+                let key = decision_key(&fact.project, fact.id, attempts, None, stage);
+                self.db
+                    .with_connection(|conn| {
+                        applier::resolve(
+                            conn,
+                            &key,
+                            &fact.project,
+                            fact.id,
+                            Some(&reservation),
+                            "turn_two",
+                            Resolution::Returned,
+                            applier::NOT_IN_PROFILE,
+                            None,
+                            None,
+                        )
+                    })
+                    .map_err(|error| error.to_string())?;
+                continue;
+            }
             match self
                 .fact(
                     fact,
@@ -2191,7 +2228,14 @@ async fn workspace_rule<C: RunnerClient>(client: &C, job: &Job) -> Option<Rule> 
 async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<Outcome, String> {
     let carrier = Carrier::of(job);
     let facts = db
-        .with_connection(|conn| select_facts(conn, &job.project, &job.continuation.publication_id))
+        .with_connection(|conn| {
+            select_facts(
+                conn,
+                &job.project,
+                &job.continuation.publication_id,
+                crate::memory_levels::categories(job.authority.as_ref()),
+            )
+        })
         .map_err(|error| error.to_string())?;
     let rule = if facts.is_empty() {
         None
@@ -2348,3 +2392,7 @@ mod workspace_tests;
 #[cfg(test)]
 #[path = "line_tests.rs"]
 mod line_tests;
+
+#[cfg(test)]
+#[path = "profile_tests.rs"]
+mod profile_tests;

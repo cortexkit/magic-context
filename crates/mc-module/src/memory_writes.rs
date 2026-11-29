@@ -613,10 +613,7 @@ impl Writer<'_> {
     /// The memory categories of the writer's session: its profile's, or the
     /// bundled coding profile's for a session without a memory context.
     pub fn categories(&self) -> &crate::memory_categories::Categories {
-        match self.authority {
-            Some(authority) => &authority.categories,
-            None => crate::memory_categories::Categories::bundled(),
-        }
+        crate::memory_levels::categories(self.authority)
     }
 
     /// Whether the session's tools may read this memory by id or change it:

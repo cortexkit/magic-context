@@ -18,11 +18,14 @@ use serde_json::{json, Value};
 use super::constants::MAX_STAGE2_ATTEMPTS;
 use super::gates::{in_scope, mixed_levels, Plan, Revision, Source};
 use super::text::{lifecycle_text_hash, split_memory_clauses};
-use crate::memory_categories::Categories;
 use crate::memory_writes::{
     archive, get_memory, history_json, history_snapshot, insert_memory, memory_by_hash_at,
     normalized_hash, now_ms, record_history, update_content, History,
 };
+
+/// The reason a fact goes back untried: the session's memory profile files
+/// no facts under its category.
+pub const NOT_IN_PROFILE: &str = "category_not_in_profile";
 
 /// What a decision did, in the plugin's `ApplierReceipt` shape, so either
 /// side reads a receipt the other recorded.
@@ -236,6 +239,10 @@ pub enum Resolution {
     Pending,
     /// Sent again later, with one attempt spent.
     Retryable,
+    /// Back to `retryable` with no attempt spent: this session's memory
+    /// profile does not file facts under the fact's category, so the fact
+    /// waits, as it was, for a session whose profile does.
+    Returned,
 }
 
 /// Resolve a fact without touching any memory (`resolveFactDecision`). A
@@ -266,6 +273,9 @@ pub fn resolve(
     };
     let receipt = match resolution {
         Resolution::Retryable => failure(&tx, &request, reason, true)?,
+        Resolution::Returned => {
+            record(&tx, &request, Receipt::new("retryable", reason, None, None))?
+        }
         Resolution::Covered | Resolution::Pending => {
             let state = if resolution == Resolution::Covered {
                 "covered"
@@ -320,11 +330,9 @@ impl Admission<'_> {
     /// memory profile says (`None` is for good). A session without a
     /// memory context has the bundled coding profile's categories.
     fn ttl_ms(&self) -> Option<i64> {
-        let categories = match self.authority {
-            Some(authority) => &authority.categories,
-            None => Categories::bundled(),
-        };
-        categories.get(self.category)?.ttl_ms
+        crate::memory_levels::categories(self.authority)
+            .get(self.category)?
+            .ttl_ms
     }
 }
 
@@ -399,6 +407,21 @@ pub fn admit(conn: &mut Connection, admission: &Admission<'_>) -> Result<Receipt
     };
     let conflict = admission.operation == "conflict";
     let receipt = 'decide: {
+        // A fact belongs to the profile whose summarizer extracted it. One
+        // this session's profile files no facts under (another profile's, or
+        // a name no profile uses any more) would land under an id the
+        // profile never declared, so it goes back, untried, for a session
+        // whose profile has the category.
+        if crate::memory_levels::categories(admission.authority)
+            .fact(admission.category)
+            .is_none()
+        {
+            break 'decide record(
+                &tx,
+                &request,
+                Receipt::new("retryable", NOT_IN_PROFILE, None, None),
+            )?;
+        }
         if !admission.memory_enabled {
             break 'decide pending(&tx, "memory_disabled", None)?;
         }

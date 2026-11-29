@@ -90,6 +90,16 @@ impl Authority {
     }
 }
 
+/// The memory categories a writer with `authority` files under: its
+/// session's profile's, or the bundled coding profile's for a session
+/// without a memory context.
+pub fn categories(authority: Option<&Authority>) -> &Categories {
+    match authority {
+        Some(authority) => &authority.categories,
+        None => Categories::bundled(),
+    }
+}
+
 /// Who writes new memories, and from which messages.
 #[derive(Debug, Clone, Copy)]
 pub struct Placer<'a> {
