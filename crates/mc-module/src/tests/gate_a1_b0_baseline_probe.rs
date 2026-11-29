@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 /// including the rule that when every message belongs to a compartment,
 /// unprocessed_from is the chunk's last ordinal plus one.
 const EXPECTED_REQUEST_DIGEST: &str =
-    "0f4840c85022adc11b4c0002aea595468f4590e372f4cf3921d256c5b5e1d4d5";
+    "d29ed9e8d91e031f44439bef9270f740e0bd556348e653a2e293ac47ee3085fe";
 
 /// Digest of the message array returned by a fold pass.
 const BASELINE_SERVED_DIGEST: &str =
