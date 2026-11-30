@@ -114,7 +114,11 @@ pub(crate) fn sessions_of(conn: &Connection, agent: &str) -> rusqlite::Result<Ve
 
 /// Delete the session's row, the last step of deleting its data, so a
 /// deletion cut off before it is found and finished at the next check.
-pub(crate) fn remove(conn: &Connection, session: &SessionRef, agent: &str) -> rusqlite::Result<usize> {
+pub(crate) fn remove(
+    conn: &Connection,
+    session: &SessionRef,
+    agent: &str,
+) -> rusqlite::Result<usize> {
     conn.execute(
         "DELETE FROM session_agent WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND agent_id = ?4",
         params![session.runner, session.harness, session.session, agent],

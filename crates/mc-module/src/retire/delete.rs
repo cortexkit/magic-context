@@ -106,7 +106,10 @@ pub(crate) fn delete_session(
         }
         if step.keyed {
             if !matches!(step.scope, Scope::Harness(_) | Scope::Session) {
-                return Err(format!("{} has no rowids and is not keyed by the session", step.table));
+                return Err(format!(
+                    "{} has no rowids and is not keyed by the session",
+                    step.table
+                ));
             }
             apply_keyed(conn, &step, harness, session, &mut removed)?;
             continue;
@@ -154,7 +157,9 @@ fn steps(conn: &Connection) -> Result<Vec<Step>, String> {
         )
         .and_then(|mut statement| {
             statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
                 .collect()
         })
         .map_err(|error| error.to_string())?;
@@ -176,7 +181,9 @@ fn steps(conn: &Connection) -> Result<Vec<Step>, String> {
         }
     }
     for table in DELETED {
-        if let Some((_, _, has_harness, keyed)) = tables.iter().find(|(name, ..)| name == table.name) {
+        if let Some((_, _, has_harness, keyed)) =
+            tables.iter().find(|(name, ..)| name == table.name)
+        {
             steps.push(Step {
                 table: table.name.to_owned(),
                 scope: table.scope,
@@ -239,11 +246,7 @@ fn discover(
 ) -> Result<Vec<i64>, String> {
     let rowids = |sql: &str| -> Result<Vec<i64>, String> {
         conn.prepare(sql)
-            .and_then(|mut statement| {
-                statement
-                    .query_map([session], |row| row.get(0))?
-                    .collect()
-            })
+            .and_then(|mut statement| statement.query_map([session], |row| row.get(0))?.collect())
             .map_err(|error| error.to_string())
     };
     let table = quoted(&step.table);
@@ -314,7 +317,11 @@ const FACT_LINK: &str = "fact_id IN (SELECT id FROM memory_pending_facts WHERE p
 fn statements(step: &Step) -> Vec<String> {
     let table = quoted(&step.table);
     let session_check = |extra: &str| {
-        let harness = if step.harness { " AND harness = ?3" } else { "" };
+        let harness = if step.harness {
+            " AND harness = ?3"
+        } else {
+            ""
+        };
         let extra = if extra.is_empty() {
             String::new()
         } else {
@@ -365,10 +372,7 @@ fn apply(
                     &harness,
                 ]))
             } else {
-                statement.execute(params_from_iter([
-                    &rowid as &dyn rusqlite::ToSql,
-                    &session,
-                ]))
+                statement.execute(params_from_iter([&rowid as &dyn rusqlite::ToSql, &session]))
             }
             .map_err(|e| format!("{}: {e}", step.table))?;
             deleted += changed as u64;
@@ -395,9 +399,17 @@ fn apply_keyed(
 ) -> Result<(), String> {
     let key: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")
-        .and_then(|mut statement| statement.query_map([&step.table], |row| row.get(0))?.collect())
+        .and_then(|mut statement| {
+            statement
+                .query_map([&step.table], |row| row.get(0))?
+                .collect()
+        })
         .map_err(|error| error.to_string())?;
-    let key = key.iter().map(|name| quoted(name)).collect::<Vec<_>>().join(", ");
+    let key = key
+        .iter()
+        .map(|name| quoted(name))
+        .collect::<Vec<_>>()
+        .join(", ");
     let table = quoted(&step.table);
     let mut filter = "session_id = ?1".to_owned();
     if step.harness {
@@ -489,7 +501,11 @@ fn batched(
 
 /// Clear the chat excerpt of the session's classification rows, which stay
 /// because they are about project memories.
-fn clear_excerpts(conn: &mut Connection, session: &str, removed: &mut Removed) -> Result<(), String> {
+fn clear_excerpts(
+    conn: &mut Connection,
+    session: &str,
+    removed: &mut Removed,
+) -> Result<(), String> {
     let exists: Option<i64> = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_classification_items'",

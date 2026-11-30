@@ -822,8 +822,8 @@ impl Store {
                 let mut statement = connection.prepare_cached(&format!(
                     "SELECT DISTINCT runner FROM \"{quoted}\" WHERE harness=?1 AND session=?2"
                 ))?;
-                for runner in statement
-                    .query_map(params![harness, session], |row| row.get::<_, String>(0))?
+                for runner in
+                    statement.query_map(params![harness, session], |row| row.get::<_, String>(0))?
                 {
                     runners.insert(runner?);
                 }

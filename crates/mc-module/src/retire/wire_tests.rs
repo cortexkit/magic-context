@@ -44,7 +44,10 @@ fn entorhinal_resolve_vectors_classify_as_their_status() {
         classify("agent_0000000000000601", reply(&merged[0])),
         Resolution::Merged("agent_0000000000000602".into())
     );
-    assert_eq!(classify("agent_0000000000000602", reply(&merged[1])), Resolution::Live);
+    assert_eq!(
+        classify("agent_0000000000000602", reply(&merged[1])),
+        Resolution::Live
+    );
 }
 
 fn answer(result: Value) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
@@ -62,7 +65,10 @@ fn resolution(status: &str, gone: Value, merged_into: Value) -> Value {
 fn only_a_consistent_retired_answer_is_deleted() {
     let deleted = json!({"reason": "deleted", "at": 5});
     assert_eq!(
-        classify("a1", answer(resolution("retired", deleted.clone(), Value::Null))),
+        classify(
+            "a1",
+            answer(resolution("retired", deleted.clone(), Value::Null))
+        ),
         Resolution::Deleted
     );
     let failed = |answer| matches!(classify("a1", answer), Resolution::Failed(_));
@@ -70,8 +76,16 @@ fn only_a_consistent_retired_answer_is_deleted() {
     let mut other = resolution("retired", deleted.clone(), Value::Null);
     other["agent_id"] = "a2".into();
     assert!(failed(answer(other)));
-    assert!(failed(answer(resolution("live", deleted.clone(), Value::Null))));
-    assert!(failed(answer(resolution("retired", Value::Null, Value::Null))));
+    assert!(failed(answer(resolution(
+        "live",
+        deleted.clone(),
+        Value::Null
+    ))));
+    assert!(failed(answer(resolution(
+        "retired",
+        Value::Null,
+        Value::Null
+    ))));
     // A reason this module does not know.
     assert!(failed(answer(resolution(
         "retired",
@@ -79,7 +93,11 @@ fn only_a_consistent_retired_answer_is_deleted() {
         Value::Null
     ))));
     // A status this module does not know.
-    assert!(failed(answer(resolution("frozen", Value::Null, Value::Null))));
+    assert!(failed(answer(resolution(
+        "frozen",
+        Value::Null,
+        Value::Null
+    ))));
     // Merged without a successor, or into itself.
     assert!(failed(answer(resolution(
         "merged",
@@ -160,7 +178,11 @@ fn entorhinal_sessions_list_vectors_decode() {
         summary(&head_runners[0]),
         [
             (None, "head-core-plugin".to_owned(), Role::Head),
-            (Some("thalamus-harness".into()), "head-thalamus".to_owned(), Role::Head),
+            (
+                Some("thalamus-harness".into()),
+                "head-thalamus".to_owned(),
+                Role::Head
+            ),
         ]
     );
     let held_on = pages(include_str!(
@@ -211,17 +233,30 @@ fn sessions_pages_read_only_what_a_retire_uses() {
     assert_eq!(
         page.sessions
             .iter()
-            .map(|s| (s.runner.clone(), s.harness.clone(), s.session.clone(), s.role))
+            .map(|s| (
+                s.runner.clone(),
+                s.harness.clone(),
+                s.session.clone(),
+                s.role
+            ))
             .collect::<Vec<_>>(),
         [
-            (Some("thalamus".into()), Some("opencode".into()), Some("s1".into()), Role::Head),
+            (
+                Some("thalamus".into()),
+                Some("opencode".into()),
+                Some("s1".into()),
+                Role::Head
+            ),
             (None, Some("pi".into()), Some("s2".into()), Role::Delegated),
             (None, None, Some("s3".into()), Role::Head),
             (Some("thalamus".into()), Some("pi".into()), None, Role::Head),
         ]
     );
     // A null next_cursor ends the list.
-    let last = decode_sessions(&bytes(json!({"result": {"sessions": [], "next_cursor": null, "incarnation": "i"}}))).unwrap();
+    let last = decode_sessions(&bytes(
+        json!({"result": {"sessions": [], "next_cursor": null, "incarnation": "i"}}),
+    ))
+    .unwrap();
     assert_eq!(last.next_cursor, None);
     // Answers that do not decode as the typed reply fail the page.
     let mut no_ref = row("r".into(), "pi".into(), "s".into(), None);
@@ -248,7 +283,11 @@ fn entorhinal_fleet_vector_lists_its_agents() {
     let agents = decode_fleet(&serde_json::to_vec(&fleet[0]["reply"]).unwrap()).unwrap();
     assert_eq!(
         agents,
-        ["agent_0000000000000001", "agent_0000000000000002", "agent_0000000000000003"]
+        [
+            "agent_0000000000000001",
+            "agent_0000000000000002",
+            "agent_0000000000000003"
+        ]
     );
     // An unchanged answer lists none: the pass never sends a token.
     assert!(decode_fleet(&serde_json::to_vec(&fleet[1]["reply"]).unwrap()).is_err());

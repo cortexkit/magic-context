@@ -893,13 +893,17 @@ fn charge_stage(
 /// it leads to, for the retire's tests: a stage that lost a retired
 /// session's fact is revoked uncharged.
 #[cfg(test)]
-pub(crate) fn consume_check_for_tests(conn: &mut Connection, stage: &str) -> rusqlite::Result<bool> {
-    let request: Value = conn.query_row(
-        "SELECT request_json FROM memory_stage_attempts WHERE stage_key = ?1",
-        params![stage],
-        |row| row.get::<_, String>(0),
-    )
-    .map(|text| serde_json::from_str(&text).unwrap_or(Value::Null))?;
+pub(crate) fn consume_check_for_tests(
+    conn: &mut Connection,
+    stage: &str,
+) -> rusqlite::Result<bool> {
+    let request: Value = conn
+        .query_row(
+            "SELECT request_json FROM memory_stage_attempts WHERE stage_key = ?1",
+            params![stage],
+            |row| row.get::<_, String>(0),
+        )
+        .map(|text| serde_json::from_str(&text).unwrap_or(Value::Null))?;
     if reservations_intact(conn, stage, &request)? {
         return Ok(false);
     }

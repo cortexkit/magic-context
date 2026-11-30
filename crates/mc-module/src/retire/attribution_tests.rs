@@ -33,7 +33,9 @@ fn recorded(host: &TestHost) -> Vec<(String, String, String, String)> {
         .unwrap()
         .prepare("SELECT runner, session, agent_id, role FROM session_agent ORDER BY session")
         .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()
@@ -55,14 +57,29 @@ fn done(host: &TestHost) -> bool {
 async fn the_pass_records_only_sessions_held_here_and_follows_pages() {
     let dir = tempfile::tempdir().unwrap();
     let conn = store(dir.path());
-    for session in ["held", "context-only", "runnerless-one", "runnerless-two", "runnerless-none"] {
+    for session in [
+        "held",
+        "context-only",
+        "runnerless-one",
+        "runnerless-two",
+        "runnerless-none",
+    ] {
         hold(&conn, session);
     }
     let host = Arc::new(TestHost::new(conn, dir.path()));
     keep_state(&host.store, &SessionRef::new(RUNNER, HARNESS, "held"));
-    keep_state(&host.store, &SessionRef::new(RUNNER, HARNESS, "runnerless-one"));
-    keep_state(&host.store, &SessionRef::new(RUNNER, HARNESS, "runnerless-two"));
-    keep_state(&host.store, &SessionRef::new("broca", HARNESS, "runnerless-two"));
+    keep_state(
+        &host.store,
+        &SessionRef::new(RUNNER, HARNESS, "runnerless-one"),
+    );
+    keep_state(
+        &host.store,
+        &SessionRef::new(RUNNER, HARNESS, "runnerless-two"),
+    );
+    keep_state(
+        &host.store,
+        &SessionRef::new("broca", HARNESS, "runnerless-two"),
+    );
     let registry = Arc::new(Scripted::default());
     *registry.fleet.lock().unwrap() = Some(Ok(vec!["agent-a".into()]));
     let mut delegated = listed(Some(RUNNER), HARNESS, "context-only");
@@ -78,7 +95,14 @@ async fn the_pass_records_only_sessions_held_here_and_follows_pages() {
     registry.page(
         "agent-a",
         None,
-        page(vec![listed(Some(RUNNER), HARNESS, "held"), no_session, no_harness], Some("c1")),
+        page(
+            vec![
+                listed(Some(RUNNER), HARNESS, "held"),
+                no_session,
+                no_harness,
+            ],
+            Some("c1"),
+        ),
     );
     registry.page(
         "agent-a",
@@ -98,9 +122,24 @@ async fn the_pass_records_only_sessions_held_here_and_follows_pages() {
     assert_eq!(
         recorded(&host),
         [
-            (RUNNER.into(), "context-only".into(), "agent-a".into(), "delegated".into()),
-            (RUNNER.into(), "held".into(), "agent-a".into(), "head".into()),
-            (RUNNER.into(), "runnerless-one".into(), "agent-a".into(), "head".into()),
+            (
+                RUNNER.into(),
+                "context-only".into(),
+                "agent-a".into(),
+                "delegated".into()
+            ),
+            (
+                RUNNER.into(),
+                "held".into(),
+                "agent-a".into(),
+                "head".into()
+            ),
+            (
+                RUNNER.into(),
+                "runnerless-one".into(),
+                "agent-a".into(),
+                "head".into()
+            ),
         ]
     );
     // The null-session, null-harness, two-runner and no-runner rows.
@@ -142,9 +181,18 @@ async fn a_failing_agent_leaves_the_pass_to_run_again() {
     hold(&conn, "s2");
     let host = Arc::new(TestHost::new(conn, dir.path()));
     let registry = Arc::new(Scripted::default());
-    *registry.fleet.lock().unwrap() = Some(Ok(vec!["looping".into(), "fine".into(), "endless".into(), "broken".into()]));
+    *registry.fleet.lock().unwrap() = Some(Ok(vec![
+        "looping".into(),
+        "fine".into(),
+        "endless".into(),
+        "broken".into(),
+    ]));
     // A cursor that comes back again.
-    registry.page("looping", None, page(vec![listed(Some(RUNNER), HARNESS, "s2")], Some("c")));
+    registry.page(
+        "looping",
+        None,
+        page(vec![listed(Some(RUNNER), HARNESS, "s2")], Some("c")),
+    );
     registry.page("looping", Some("c"), page(vec![], Some("c")));
     // A list longer than the page bound.
     registry.page("endless", None, page(vec![], Some("0")));
@@ -154,7 +202,11 @@ async fn a_failing_agent_leaves_the_pass_to_run_again() {
     }
     // An answer that does not decode.
     registry.page("broken", None, Err("the answer does not decode".into()));
-    registry.page("fine", None, page(vec![listed(Some(RUNNER), HARNESS, "s1")], None));
+    registry.page(
+        "fine",
+        None,
+        page(vec![listed(Some(RUNNER), HARNESS, "s1")], None),
+    );
     let stats = attribution::run(&registry, &host).await.unwrap();
     assert_eq!(stats.failed_agents, 3);
     // The agent that answered is recorded; nothing of the failed ones.
@@ -179,7 +231,11 @@ async fn a_rollback_and_upgrade_run_the_pass_again() {
     let host = Arc::new(TestHost::new(conn, dir.path()));
     let registry = Arc::new(Scripted::default());
     *registry.fleet.lock().unwrap() = Some(Ok(vec!["agent-a".into()]));
-    registry.page("agent-a", None, page(vec![listed(Some(RUNNER), HARNESS, "s1")], None));
+    registry.page(
+        "agent-a",
+        None,
+        page(vec![listed(Some(RUNNER), HARNESS, "s1")], None),
+    );
     attribution::run(&registry, &host).await.unwrap();
     assert!(done(&host));
     drop(host);

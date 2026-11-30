@@ -16,11 +16,11 @@ use std::cell::RefCell;
 
 mod checkpoints;
 mod fts;
+pub(crate) use checkpoints::Writer;
 /// How long one write transaction of the mover keeps adding work; the
 /// install's lock measurement reports it beside its transactions.
 #[cfg(all(test, feature = "context-db-timing"))]
 pub(crate) use checkpoints::WRITE_WINDOW;
-pub(crate) use checkpoints::Writer;
 
 /// The mover's write window, for tests that hold other writers to it.
 #[cfg(test)]

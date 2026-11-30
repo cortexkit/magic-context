@@ -95,7 +95,11 @@ fn every_listed_table_exists_and_its_scope_fits_its_columns() {
     let mut seen = BTreeSet::new();
     for table in DELETED {
         assert!(seen.insert(table.name), "{} is listed twice", table.name);
-        assert!(present.contains(table.name), "{} is not in the schema", table.name);
+        assert!(
+            present.contains(table.name),
+            "{} is not in the schema",
+            table.name
+        );
         assert!(!table.reason.is_empty(), "{} has no reason", table.name);
         let columns = columns(&conn, table.name);
         let has = |name: &str| columns.contains(name);
@@ -108,11 +112,19 @@ fn every_listed_table_exists_and_its_scope_fits_its_columns() {
             Scope::FactLink => has("fact_id") && has("block_id"),
             Scope::SourceSession => has("source_session_id"),
         };
-        assert!(fits, "{}'s scope {:?} does not fit its columns", table.name, table.scope);
+        assert!(
+            fits,
+            "{}'s scope {:?} does not fit its columns",
+            table.name, table.scope
+        );
     }
     for table in KEPT {
         assert!(seen.insert(table.name), "{} is listed twice", table.name);
-        assert!(present.contains(table.name), "{} is not in the schema", table.name);
+        assert!(
+            present.contains(table.name),
+            "{} is not in the schema",
+            table.name
+        );
         assert!(!table.reason.is_empty(), "{} has no reason", table.name);
     }
 }
@@ -130,14 +142,15 @@ fn every_agent_id_column_is_read_by_the_attribution_pass() {
             continue;
         }
         for column in columns(&conn, &table) {
-            if column.ends_with("agent_id")
-                && !read.contains(&format!("{column} FROM {table}"))
-            {
+            if column.ends_with("agent_id") && !read.contains(&format!("{column} FROM {table}")) {
                 missing.push(format!("{table}.{column}"));
             }
         }
     }
-    assert!(missing.is_empty(), "agent id columns the attribution pass does not read: {missing:?}");
+    assert!(
+        missing.is_empty(),
+        "agent id columns the attribution pass does not read: {missing:?}"
+    );
     // And the query itself runs on the current schema.
     conn.prepare(read).unwrap();
 }

@@ -19,7 +19,8 @@ pub(crate) fn store(dir: &std::path::Path) -> Connection {
     let path = dir.join("context.db");
     drop(ContextDb::create_for_tests(&path).unwrap());
     let conn = Connection::open(&path).unwrap();
-    conn.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
     conn
 }
 
@@ -47,20 +48,22 @@ struct Column {
 }
 
 fn columns(conn: &Connection, table: &str) -> Vec<Column> {
-    conn.prepare("SELECT name, type, \"notnull\", dflt_value IS NOT NULL, pk FROM pragma_table_info(?1)")
-        .unwrap()
-        .query_map([table], |row| {
-            Ok(Column {
-                name: row.get(0)?,
-                kind: row.get::<_, String>(1)?.to_ascii_uppercase(),
-                not_null: row.get(2)?,
-                default: row.get(3)?,
-                pk: row.get::<_, i64>(4)? > 0,
-            })
+    conn.prepare(
+        "SELECT name, type, \"notnull\", dflt_value IS NOT NULL, pk FROM pragma_table_info(?1)",
+    )
+    .unwrap()
+    .query_map([table], |row| {
+        Ok(Column {
+            name: row.get(0)?,
+            kind: row.get::<_, String>(1)?.to_ascii_uppercase(),
+            not_null: row.get(2)?,
+            default: row.get(3)?,
+            pk: row.get::<_, i64>(4)? > 0,
         })
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+    })
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
 }
 
 /// Values a column's CHECK accepts, where a plain value would not do.
@@ -126,7 +129,8 @@ pub(crate) fn seed_row(
                 name => {
                     if let Some(value) = known(conn, table, name, session, n) {
                         value
-                    } else if let Some((_, target)) = foreign.iter().find(|(from, _)| from == name) {
+                    } else if let Some((_, target)) = foreign.iter().find(|(from, _)| from == name)
+                    {
                         let has_session = conn
                             .query_row(
                                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'session_id')",
@@ -146,7 +150,9 @@ pub(crate) fn seed_row(
                     } else {
                         match None::<Sql> {
                             Some(value) => value,
-                            None if column.pk && rowid_alias && column.kind == "INTEGER" => continue,
+                            None if column.pk && rowid_alias && column.kind == "INTEGER" => {
+                                continue
+                            }
                             None if !column.not_null || column.default => continue,
                             None if column.kind.contains("INT") => Sql::Integer(integer),
                             None if column.kind.contains("REAL") => Sql::Real(integer as f64),
@@ -192,7 +198,12 @@ pub(crate) fn seed_row(
 /// Fill every session-keyed table with `rows` rows for the session, then
 /// the publication chain, the message index and the project's own rows
 /// that name it. Returns the tables whose constraints refused a plain row.
-pub(crate) fn seed_session(conn: &Connection, session: &str, harness: &str, rows: i64) -> Vec<String> {
+pub(crate) fn seed_session(
+    conn: &Connection,
+    session: &str,
+    harness: &str,
+    rows: i64,
+) -> Vec<String> {
     let mut refused = Vec::new();
     // Summaries first: rows of other tables refer to them.
     let mut tables = session_tables(conn);
@@ -317,7 +328,13 @@ pub(crate) fn seed_project_rows(conn: &Connection, session: &str) {
         "INSERT INTO memory_classification_items (project_path, memory_id, saved_revision,
              source_session_id, tool_call_part_id, save_ordinal, excerpt)
          VALUES (?1, ?2, 1, ?3, ?4, 1, ?5)",
-        params![PROJECT, memory, session, format!("part-{session}"), format!("excerpt of {session}")],
+        params![
+            PROJECT,
+            memory,
+            session,
+            format!("part-{session}"),
+            format!("excerpt of {session}")
+        ],
     )
     .unwrap();
     conn.execute(
@@ -362,7 +379,9 @@ pub(crate) fn dump(conn: &Connection) -> BTreeMap<String, Vec<String>> {
     // Full-text indexes keep their own shadow tables, whose layout depends on
     // how the writes were grouped; the virtual table's rows are compared.
     let virtual_tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL%'")
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL%'",
+        )
         .unwrap()
         .query_map([], |row| row.get(0))
         .unwrap()

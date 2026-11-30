@@ -440,7 +440,8 @@ async fn quiet_expiry_forgets_only_the_retired_sessions_setup_and_checkout() {
         [(sibling.session.clone(), project.root)].into()
     );
 
-    f.module.drop_session(&sibling.session, "test-cut", super::Dropped::Released);
+    f.module
+        .drop_session(&sibling.session, "test-cut", super::Dropped::Released);
     assert_eq!(count(), 0);
     assert!(inner.session_projects.lock().unwrap().is_empty());
     assert!(inner.session_folders.lock().unwrap().is_empty());

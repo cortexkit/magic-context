@@ -53,7 +53,11 @@ impl RunnerClient for Client {
         Ok(ReadPage::new(vec![], Head::new()))
     }
 
-    async fn apply_view(&self, _: &SessionRef, _: ApplyViewRequest) -> Result<ApplyViewAnswer, ClientError> {
+    async fn apply_view(
+        &self,
+        _: &SessionRef,
+        _: ApplyViewRequest,
+    ) -> Result<ApplyViewAnswer, ClientError> {
         Ok(ApplyViewAnswer::Accepted)
     }
 
@@ -73,10 +77,19 @@ impl RunnerClient for Client {
         Err(ClientError::new("no summarizer here"))
     }
 
-    async fn entorhinal_call(&self, _: &SessionRef, body: Vec<u8>) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
+    async fn entorhinal_call(
+        &self,
+        _: &SessionRef,
+        body: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
         let request: Value = serde_json::from_slice(&body).unwrap();
         let method = request["method"].as_str().unwrap_or_default().to_owned();
-        *self.asked.lock().unwrap().entry(method.clone()).or_default() += 1;
+        *self
+            .asked
+            .lock()
+            .unwrap()
+            .entry(method.clone())
+            .or_default() += 1;
         match self.answers.lock().unwrap().get(&method)? {
             Ok(result) => Some(Ok(serde_json::to_vec(&json!({ "result": result })).unwrap())),
             Err(code) => Some(Err(EntorhinalRefusal {
@@ -162,11 +175,10 @@ impl Fixture {
 }
 
 async fn set_up(module: &Module<Client>, session: &str, agent: Option<&str>, preset: &str) {
-    module.setup(route(session, agent), request(preset)).unwrap();
     module
-        .idle(&route(session, agent).session)
-        .await
+        .setup(route(session, agent), request(preset))
         .unwrap();
+    module.idle(&route(session, agent).session).await.unwrap();
 }
 
 /// Wait for every write queued on the module's background writer so far.
@@ -215,8 +227,16 @@ fn a_stored_context_without_the_mark_reads_and_writes_the_same_bytes() {
     )
     .unwrap();
     let stored: Vec<String> = [
-        crate::memory_profile::resolve(&ContextAnswer::NotAnswering, &ContextAnswer::NotAnswering, &[]),
-        crate::memory_profile::resolve(&ContextAnswer::Answer(project), &ContextAnswer::NotAnswering, &[]),
+        crate::memory_profile::resolve(
+            &ContextAnswer::NotAnswering,
+            &ContextAnswer::NotAnswering,
+            &[],
+        ),
+        crate::memory_profile::resolve(
+            &ContextAnswer::Answer(project),
+            &ContextAnswer::NotAnswering,
+            &[],
+        ),
     ]
     .iter()
     .map(|context| serde_json::to_string(context).unwrap())
@@ -231,7 +251,11 @@ fn a_stored_context_without_the_mark_reads_and_writes_the_same_bytes() {
     context.agent_gone = true;
     let text = serde_json::to_string(&context).unwrap();
     assert!(text.ends_with(r#""agent_gone":true}"#), "{text}");
-    assert!(serde_json::from_str::<MemoryContext>(&text).unwrap().agent_gone);
+    assert!(
+        serde_json::from_str::<MemoryContext>(&text)
+            .unwrap()
+            .agent_gone
+    );
 }
 
 /// A session of an agent keeps sending Setups while the check confirms the
@@ -258,8 +282,10 @@ async fn a_retired_agents_running_session_is_deleted_once_and_not_recorded_again
         .unwrap();
     f.client.answer(
         "agent.resolve",
-        Ok(json!({"agent_id": AGENT, "status": "retired", "gone": {"reason": "deleted", "at": 10},
-                  "merged_into": null, "generation": 7, "incarnation": "i"})),
+        Ok(
+            json!({"agent_id": AGENT, "status": "retired", "gone": {"reason": "deleted", "at": 10},
+                  "merged_into": null, "generation": 7, "incarnation": "i"}),
+        ),
     );
     f.client.answer("context.session", Err("gone"));
     let retire = module.retire().unwrap();
@@ -295,10 +321,21 @@ async fn setup_time_with_and_without_the_session_agent_write() {
     let f = Fixture::new();
     let module = f.module();
     let mut timed = Vec::new();
-    for (label, agent) in [("without", None), ("with", Some(AGENT)), ("without", None), ("with", Some(AGENT))] {
+    for (label, agent) in [
+        ("without", None),
+        ("with", Some(AGENT)),
+        ("without", None),
+        ("with", Some(AGENT)),
+    ] {
         let started = Instant::now();
         for n in 0..SESSIONS {
-            set_up(&module, &format!("{label}-{n}-{}", timed.len()), agent, "worker").await;
+            set_up(
+                &module,
+                &format!("{label}-{n}-{}", timed.len()),
+                agent,
+                "worker",
+            )
+            .await;
         }
         timed.push((label, started.elapsed() / SESSIONS as u32));
     }

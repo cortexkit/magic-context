@@ -92,10 +92,7 @@ impl<C: RunnerClient + Send + Sync + 'static> Entorhinal<C> {
 
 impl<C: RunnerClient + Send + Sync + 'static> Registry for Entorhinal<C> {
     async fn resolve(&self, agent: &str) -> Resolution {
-        let request = Request::new(
-            "agent.resolve",
-            AgentResolveParams::new(agent.to_owned()),
-        );
+        let request = Request::new("agent.resolve", AgentResolveParams::new(agent.to_owned()));
         let body = serde_json::to_vec(&request).expect("a resolve request is JSON");
         classify(agent, self.call(body).await)
     }
@@ -208,7 +205,9 @@ pub(crate) fn decode_sessions(bytes: &[u8]) -> Result<SessionsPage, String> {
 pub(crate) fn decode_fleet(bytes: &[u8]) -> Result<Vec<String>, String> {
     match serde_json::from_slice::<Outcome<AgentFleetIdentityReply>>(bytes) {
         Ok(Outcome::Success(success)) => match success.result.agents {
-            Presence::Present(agents) => Ok(agents.into_iter().map(|agent| agent.agent_id).collect()),
+            Presence::Present(agents) => {
+                Ok(agents.into_iter().map(|agent| agent.agent_id).collect())
+            }
             _ => Err("the answer lists no agents".into()),
         },
         Ok(Outcome::Refusal(refusal)) => Err(format!("refused: {}", refusal.message)),

@@ -204,7 +204,10 @@ impl<R: Registry, H: Host> Retire<R, H> {
 
     /// The question a minute after the first `gone`/`deleted` answer.
     pub(crate) async fn repeat(self: &Arc<Self>, agent: &str) {
-        self.scheduled.lock().expect("retire schedule").remove(agent);
+        self.scheduled
+            .lock()
+            .expect("retire schedule")
+            .remove(agent);
         let owned = agent.to_owned();
         let gone_seen_at = match on_writer(&self.host, move |conn| {
             rows::gone_seen_at(conn, &owned).map_err(|error| error.to_string())
@@ -259,12 +262,22 @@ impl<R: Registry, H: Host> Retire<R, H> {
                     })
                     .await;
                 }
-                if self.warned.lock().expect("retire warnings").insert(agent.to_owned()) {
+                if self
+                    .warned
+                    .lock()
+                    .expect("retire warnings")
+                    .insert(agent.to_owned())
+                {
                     tracing::warn!(agent = %agent, "ck-mc: retire: Entorhinal here does not know an agent the module recorded; nothing is deleted for it");
                 }
             }
             Resolution::Failed(reason) => {
-                if self.warned.lock().expect("retire warnings").insert(agent.to_owned()) {
+                if self
+                    .warned
+                    .lock()
+                    .expect("retire warnings")
+                    .insert(agent.to_owned())
+                {
                     tracing::warn!(agent = %agent, %reason, "ck-mc: retire: Entorhinal gave no usable answer about an agent; nothing is deleted for it");
                 }
             }
@@ -341,7 +354,11 @@ impl<R: Registry, H: Host> Retire<R, H> {
         }
     }
 
-    async fn delete_session(self: &Arc<Self>, agent: &str, session: &SessionRef) -> Result<(), String> {
+    async fn delete_session(
+        self: &Arc<Self>,
+        agent: &str,
+        session: &SessionRef,
+    ) -> Result<(), String> {
         let started = Instant::now();
         self.host.drop_loaded(session);
         // context.db keys a session's rows by harness and id alone. When

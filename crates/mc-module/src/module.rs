@@ -1314,8 +1314,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// The retire check over this module's stores, workers and Entorhinal.
     pub(crate) fn retire(
         &self,
-    ) -> Option<Arc<crate::retire::Retire<crate::retire::wire::Entorhinal<C>, crate::retire::ModuleHost>>>
-    {
+    ) -> Option<
+        Arc<crate::retire::Retire<crate::retire::wire::Entorhinal<C>, crate::retire::ModuleHost>>,
+    > {
         let writer = self.inner.search.as_ref()?.context_writer();
         let module = self.clone();
         let host = crate::retire::ModuleHost {
@@ -2212,7 +2213,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Job::Discard { cut, cause } => {
                         let what = match cause {
-                            Dropped::Replaced => "had its rows replaced with another machine's copy",
+                            Dropped::Replaced => {
+                                "had its rows replaced with another machine's copy"
+                            }
                             Dropped::Released => "was released to another machine",
                             Dropped::Retired => {
                                 tracing::info!(
@@ -2255,7 +2258,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
                             crate::retire::record_setup(
-                                inner.search.as_ref().map(|search| search.context_writer()).as_ref(),
+                                inner
+                                    .search
+                                    .as_ref()
+                                    .map(|search| search.context_writer())
+                                    .as_ref(),
                                 &route,
                                 existing,
                             );
@@ -2279,7 +2286,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                                 .setup(inner.client.as_ref(), settings, &route, &request, features)
                                 .await;
                             crate::retire::record_setup(
-                                inner.search.as_ref().map(|search| search.context_writer()).as_ref(),
+                                inner
+                                    .search
+                                    .as_ref()
+                                    .map(|search| search.context_writer())
+                                    .as_ref(),
                                 &route,
                                 &mut fresh,
                             );

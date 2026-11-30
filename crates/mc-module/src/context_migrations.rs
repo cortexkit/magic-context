@@ -1272,7 +1272,10 @@ mod tests_113 {
             start.elapsed()
         );
         db.with_connection(|conn| {
-            assert_eq!(live_schema_version(conn).unwrap(), i64::from(SCHEMA_VERSION));
+            assert_eq!(
+                live_schema_version(conn).unwrap(),
+                i64::from(SCHEMA_VERSION)
+            );
             assert!(has_table(conn));
             assert_eq!(
                 conn.query_row("SELECT count(*) FROM compartments", [], |row| row
@@ -1288,7 +1291,10 @@ mod tests_113 {
         let dir = tempfile::tempdir().unwrap();
         let db = ContextDb::create(&dir.path().join("context.db")).unwrap();
         db.with_connection(|conn| {
-            assert_eq!(live_schema_version(conn).unwrap(), i64::from(SCHEMA_VERSION));
+            assert_eq!(
+                live_schema_version(conn).unwrap(),
+                i64::from(SCHEMA_VERSION)
+            );
             let columns = conn
                 .prepare(
                     "SELECT name, type, \"notnull\", COALESCE(dflt_value, ''), pk

@@ -37,7 +37,12 @@ impl Scripted {
             .insert(agent.into(), answers.into_iter().collect());
     }
 
-    pub(crate) fn page(&self, agent: &str, cursor: Option<&str>, page: Result<SessionsPage, String>) {
+    pub(crate) fn page(
+        &self,
+        agent: &str,
+        cursor: Option<&str>,
+        page: Result<SessionsPage, String>,
+    ) {
         self.pages
             .lock()
             .unwrap()
@@ -142,8 +147,9 @@ pub(crate) fn listed(runner: Option<&str>, harness: &str, session: &str) -> List
 
 /// Give `sessions.db` a row of the session, as a loaded session has.
 pub(crate) fn keep_state(store: &Store, session: &SessionRef) {
-    let context: crate::memory_profile::MemoryContext =
-        serde_json::from_value(serde_json::json!({"profile": {"state": "resolved"}, "stamp": null}))
-            .unwrap();
+    let context: crate::memory_profile::MemoryContext = serde_json::from_value(
+        serde_json::json!({"profile": {"state": "resolved"}, "stamp": null}),
+    )
+    .unwrap();
     store.keep_memory_context(session, context);
 }

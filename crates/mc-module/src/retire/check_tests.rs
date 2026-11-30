@@ -86,8 +86,15 @@ impl Fixture {
 
     fn rows_of(&self, session: &str) -> i64 {
         let conn = self.host.conn.lock().unwrap();
-        count(&conn, "SELECT count(*) FROM compartments WHERE session_id = ?1", session)
-            + count(&conn, "SELECT count(*) FROM tags WHERE session_id = ?1", session)
+        count(
+            &conn,
+            "SELECT count(*) FROM compartments WHERE session_id = ?1",
+            session,
+        ) + count(
+            &conn,
+            "SELECT count(*) FROM tags WHERE session_id = ?1",
+            session,
+        )
     }
 
     fn recorded(&self, session: &str) -> Option<(String, Option<i64>)> {
@@ -132,7 +139,11 @@ async fn an_unknown_agent_is_never_deleted() {
 
 #[tokio::test(start_paused = true)]
 async fn an_error_a_timeout_or_an_unreadable_answer_never_deletes() {
-    for reason in ["refused: store_unavailable", "no answer", "the answer does not decode"] {
+    for reason in [
+        "refused: store_unavailable",
+        "no answer",
+        "the answer does not decode",
+    ] {
         let f = fixture();
         f.registry
             .answer(AGENT, [Resolution::Failed(reason.into())]);
@@ -195,7 +206,12 @@ async fn two_gone_answers_a_minute_apart_delete_only_that_agents_sessions() {
         assert!(f.state_kept(session), "{session}");
     }
     assert_eq!(f.recorded(OTHER), Some((OTHER_AGENT.into(), None)));
-    assert_eq!(f.registry.resolves.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(
+        f.registry
+            .resolves
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -249,7 +265,12 @@ async fn a_restart_keeps_the_sighting_and_asks_once_more() {
     f.advance(Duration::from_secs(50)).await;
     f.retire.step().await;
     assert_eq!(f.rows_of(GONE), 0);
-    assert_eq!(f.registry.resolves.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert_eq!(
+        f.registry
+            .resolves
+            .load(std::sync::atomic::Ordering::SeqCst),
+        3
+    );
 
     let f = fixture();
     {
@@ -305,6 +326,11 @@ async fn changes_during_a_check_cause_exactly_one_more() {
         tokio::task::yield_now().await;
     }
     // Two agents per check: the start check and one more.
-    assert_eq!(f.registry.resolves.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(
+        f.registry
+            .resolves
+            .load(std::sync::atomic::Ordering::SeqCst),
+        4
+    );
     task.abort();
 }

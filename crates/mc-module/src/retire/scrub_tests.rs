@@ -111,8 +111,20 @@ fn a_closed_stage_that_carried_the_sessions_fact_loses_only_its_texts() {
     let mut conn = seeded(dir.path());
     let (gone_fact, other_fact) = (fact(&conn, GONE), fact(&conn, OTHER));
     stage(&conn, "mixed", "resolved", &[gone_fact, other_fact], &[]);
-    stage(&conn, "items", "revoked", &[other_fact], &[item(&conn, GONE)]);
-    stage(&conn, "clean", "resolved", &[other_fact], &[item(&conn, OTHER)]);
+    stage(
+        &conn,
+        "items",
+        "revoked",
+        &[other_fact],
+        &[item(&conn, GONE)],
+    );
+    stage(
+        &conn,
+        "clean",
+        "resolved",
+        &[other_fact],
+        &[item(&conn, OTHER)],
+    );
     let (request_before, _) = stage_row(&conn, "mixed");
     let clean_before = raw(&conn, "clean");
 
@@ -126,7 +138,13 @@ fn a_closed_stage_that_carried_the_sessions_fact_loses_only_its_texts() {
         assert_eq!(reply["lengthCapped"], false, "{key}");
     }
     let (request, _) = stage_row(&conn, "mixed");
-    for member in ["model", "factAttempts", "items", "lexicalOnly", "memoryPack"] {
+    for member in [
+        "model",
+        "factAttempts",
+        "items",
+        "lexicalOnly",
+        "memoryPack",
+    ] {
         assert_eq!(request[member], request_before[member], "{member}");
     }
     assert_eq!(raw(&conn, "clean"), clean_before);
@@ -171,7 +189,13 @@ fn an_open_stage_with_only_the_sessions_item_is_cleared_when_it_resolves() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = seeded(dir.path());
     let other_fact = fact(&conn, OTHER);
-    stage(&conn, "open", "replied", &[other_fact], &[item(&conn, GONE)]);
+    stage(
+        &conn,
+        "open",
+        "replied",
+        &[other_fact],
+        &[item(&conn, GONE)],
+    );
     delete_session(&mut conn, HARNESS, GONE).unwrap();
     assert!(close(&mut conn, "open", "resolved"));
     assert_eq!(stage_row(&conn, "open").0["prompt"], Value::Null);
@@ -189,9 +213,16 @@ fn a_stage_that_closes_before_the_facts_go_is_cleared_by_the_pass_after() {
     // Cut the delete off after its first batch: the ids are saved and the
     // fact links are gone, but the facts themselves are still there.
     interrupt::after(1);
-    assert_eq!(delete_session(&mut conn, HARNESS, GONE).unwrap_err(), "interrupted");
+    assert_eq!(
+        delete_session(&mut conn, HARNESS, GONE).unwrap_err(),
+        "interrupted"
+    );
     let facts_left: i64 = conn
-        .query_row("SELECT count(*) FROM memory_pending_facts WHERE id = ?1", [gone_fact], |row| row.get(0))
+        .query_row(
+            "SELECT count(*) FROM memory_pending_facts WHERE id = ?1",
+            [gone_fact],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(facts_left, 1);
     // The stage closes now and finds its fact still there.
@@ -269,7 +300,11 @@ fn the_seconds_turns_revoke_after_a_retire_is_uncharged_and_recreates_nothing() 
             .unwrap();
         }
         let attempts_before: i64 = conn
-            .query_row("SELECT fact_attempts FROM memory_pending_facts WHERE id = ?1", [other_fact], |row| row.get(0))
+            .query_row(
+                "SELECT fact_attempts FROM memory_pending_facts WHERE id = ?1",
+                [other_fact],
+                |row| row.get(0),
+            )
             .unwrap();
         delete_session(&mut conn, HARNESS, GONE).unwrap();
 
@@ -284,18 +319,30 @@ fn the_seconds_turns_revoke_after_a_retire_is_uncharged_and_recreates_nothing() 
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!((fact_state.as_str(), attempts), ("retryable", attempts_before), "{state}");
+        assert_eq!(
+            (fact_state.as_str(), attempts),
+            ("retryable", attempts_before),
+            "{state}"
+        );
         for (table, column) in [
             ("memory_publications", "source_session_id"),
             ("memory_fact_blocks", "source_session_id"),
         ] {
             let left: i64 = conn
-                .query_row(&format!("SELECT count(*) FROM {table} WHERE {column} = ?1"), [GONE], |row| row.get(0))
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE {column} = ?1"),
+                    [GONE],
+                    |row| row.get(0),
+                )
                 .unwrap();
             assert_eq!(left, 0, "{state}: {table}");
         }
         let gone_facts: i64 = conn
-            .query_row("SELECT count(*) FROM memory_pending_facts WHERE publication_id = 'pub-' || ?1", [GONE], |row| row.get(0))
+            .query_row(
+                "SELECT count(*) FROM memory_pending_facts WHERE publication_id = 'pub-' || ?1",
+                [GONE],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(gone_facts, 0, "{state}");
         let (request, reply) = stage_row(&conn, "open");

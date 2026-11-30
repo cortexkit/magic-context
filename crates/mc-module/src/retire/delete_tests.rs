@@ -28,7 +28,10 @@ fn others(all: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> 
         .map(|(table, rows)| {
             (
                 table.clone(),
-                rows.iter().filter(|row| !mentions(row, GONE)).cloned().collect(),
+                rows.iter()
+                    .filter(|row| !mentions(row, GONE))
+                    .cloned()
+                    .collect(),
             )
         })
         .collect()
@@ -66,10 +69,17 @@ fn a_retire_deletes_the_sessions_rows_and_keeps_project_property_and_other_sessi
             )
             .unwrap();
         let expected = i64::from(table == "notes");
-        assert_eq!(left, expected, "{table} keeps {left} rows of the retired session");
+        assert_eq!(
+            left, expected,
+            "{table} keeps {left} rows of the retired session"
+        );
     }
     let smart: String = conn
-        .query_row("SELECT type FROM notes WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .query_row(
+            "SELECT type FROM notes WHERE session_id = ?1",
+            [GONE],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(smart, "smart");
     for table in [
@@ -96,7 +106,12 @@ fn a_retire_deletes_the_sessions_rows_and_keeps_project_property_and_other_sessi
     }
     // The memory written in the session, the promoted primer, the receipt
     // and the plugin's move journal stay byte for byte.
-    for table in ["memories", "primers", "memory_decision_receipts", "migration_pending"] {
+    for table in [
+        "memories",
+        "primers",
+        "memory_decision_receipts",
+        "migration_pending",
+    ] {
         assert_eq!(after[table], before[table], "{table}");
     }
     // The classification row stays, without its chat excerpt.
@@ -155,7 +170,10 @@ fn every_deleted_tables_rows_were_seeded_so_the_test_above_proves_them() {
             empty.push(table.name);
         }
     }
-    assert!(empty.is_empty(), "tables with no seeded row of the session: {empty:?}");
+    assert!(
+        empty.is_empty(),
+        "tables with no seeded row of the session: {empty:?}"
+    );
 }
 
 #[test]
@@ -174,8 +192,10 @@ fn a_session_id_shared_with_another_harness_keeps_the_rows_it_cannot_tell_apart(
         match table.scope {
             // Rows keyed by harness: only this harness's go.
             Scope::Harness(_) => {
-                let opencode: Vec<&String> =
-                    rows_before.iter().filter(|row| row.contains("'opencode'")).collect();
+                let opencode: Vec<&String> = rows_before
+                    .iter()
+                    .filter(|row| row.contains("'opencode'"))
+                    .collect();
                 let left: Vec<&String> = rows_after.iter().collect();
                 assert!(
                     opencode.iter().all(|row| left.contains(row)),
@@ -243,11 +263,17 @@ fn an_interrupted_delete_resumes_to_the_same_end_state() {
         // The outbox records when each change was captured; compare what.
         for map in [&mut after, &mut expected] {
             if let Some(rows) = map.get_mut("replica_outbox") {
-                *rows = rows.iter().map(|row| row.split(',').take(4).collect::<Vec<_>>().join(",")).collect();
+                *rows = rows
+                    .iter()
+                    .map(|row| row.split(',').take(4).collect::<Vec<_>>().join(","))
+                    .collect();
                 rows.sort();
             }
             if let Some(rows) = map.get_mut("replica_ids") {
-                *rows = rows.iter().map(|row| row.split(',').take(3).collect::<Vec<_>>().join(",")).collect();
+                *rows = rows
+                    .iter()
+                    .map(|row| row.split(',').take(3).collect::<Vec<_>>().join(","))
+                    .collect();
                 rows.sort();
             }
         }
@@ -292,7 +318,8 @@ fn observations_go_and_each_shared_one_queues_one_delete() {
                 .collect::<rusqlite::Result<_>>()
                 .unwrap();
             for trigger in triggers {
-                conn.execute_batch(&format!("DROP TRIGGER \"{trigger}\"")).unwrap();
+                conn.execute_batch(&format!("DROP TRIGGER \"{trigger}\""))
+                    .unwrap();
             }
         }
         let outbox = |conn: &Connection| -> i64 {
@@ -305,10 +332,18 @@ fn observations_go_and_each_shared_one_queues_one_delete() {
         };
         let before = outbox(&conn);
         let gone: i64 = conn
-            .query_row("SELECT count(*) FROM memory_observations WHERE session_id = ?1", [GONE], |row| row.get(0))
+            .query_row(
+                "SELECT count(*) FROM memory_observations WHERE session_id = ?1",
+                [GONE],
+                |row| row.get(0),
+            )
             .unwrap();
         let others: i64 = conn
-            .query_row("SELECT count(*) FROM memory_observations WHERE session_id = ?1", [OTHER], |row| row.get(0))
+            .query_row(
+                "SELECT count(*) FROM memory_observations WHERE session_id = ?1",
+                [OTHER],
+                |row| row.get(0),
+            )
             .unwrap();
         assert!(gone >= 2 && others >= 2);
         delete_session(&mut conn, HARNESS, GONE).unwrap();
@@ -408,7 +443,8 @@ fn a_large_session_is_deleted_without_holding_the_lock_past_the_movers_window() 
         })
     };
     let mut conn = Connection::open(&path).unwrap();
-    conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
     let started = std::time::Instant::now();
     let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
     let elapsed = started.elapsed();

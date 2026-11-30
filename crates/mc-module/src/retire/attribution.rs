@@ -20,7 +20,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::rows::{self, Row};
 use super::tables::{Scope, DELETED};
 use super::wire::{Registry, SESSIONS_PAGES};
-use super::{on_writer, now_ms, Host};
+use super::{now_ms, on_writer, Host};
 use crate::move_batches::quoted;
 
 /// How many sessions one write transaction of the pass records at most.
@@ -93,7 +93,11 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
     agents.extend(
         on_writer(host, |conn| {
             conn.prepare(AGENT_IDS)
-                .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<Vec<String>>>())
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([], |row| row.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()
+                })
                 .map_err(|e| e.to_string())
         })
         .await?,
@@ -245,13 +249,23 @@ fn done_stamp(conn: &Connection) -> rusqlite::Result<Option<String>> {
 fn holding_tables(conn: &Connection) -> rusqlite::Result<Vec<&'static str>> {
     // The tables nearly every held session has rows in come first, so most
     // lookups end at the first.
-    const LIKELY: &[&str] = &["compartments", "tags", "session_meta", "message_history_index"];
+    const LIKELY: &[&str] = &[
+        "compartments",
+        "tags",
+        "session_meta",
+        "message_history_index",
+    ];
     let mut candidates: Vec<&'static str> = DELETED
         .iter()
         .filter(|table| matches!(table.scope, Scope::Harness(_)))
         .map(|table| table.name)
         .collect();
-    candidates.sort_by_key(|name| LIKELY.iter().position(|likely| likely == name).unwrap_or(LIKELY.len()));
+    candidates.sort_by_key(|name| {
+        LIKELY
+            .iter()
+            .position(|likely| likely == name)
+            .unwrap_or(LIKELY.len())
+    });
     let mut tables = Vec::new();
     for name in candidates {
         let indexed: bool = conn.query_row(
@@ -267,7 +281,12 @@ fn holding_tables(conn: &Connection) -> rusqlite::Result<Vec<&'static str>> {
     Ok(tables)
 }
 
-fn holds(conn: &Connection, tables: &[&str], harness: &str, session: &str) -> rusqlite::Result<bool> {
+fn holds(
+    conn: &Connection,
+    tables: &[&str],
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<bool> {
     for table in tables {
         let found: bool = conn
             .prepare_cached(&format!(
