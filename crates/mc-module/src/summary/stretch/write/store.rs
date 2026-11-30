@@ -8,6 +8,7 @@ use super::child::{Text, WriteOutcome};
 
 const FIRST_RETRY_MS: i64 = 5 * 60 * 1_000;
 const MAX_RETRY_MS: i64 = 6 * 60 * 60 * 1_000;
+const REWRITE_ATTEMPT_LIMIT: i64 = 6;
 /// A write that never reached a model for a passing reason (no account, no
 /// route, the runner refused it, an unconfirmed send) is not a failed
 /// attempt. A prompt over the window of every route is the exception: it is
@@ -24,20 +25,37 @@ pub(super) enum Selection<'a> {
     Due(&'a HistoryStretch),
 }
 
-pub(super) fn oldest_owed(run: &[HistoryStretch], now: i64) -> Selection<'_> {
+pub(super) fn oldest_owed(run: &[HistoryStretch], now: i64, allow_rewrites: bool) -> Selection<'_> {
     // First writes fill gaps in the printable history. Even a first write
     // in backoff takes priority over replacing a text the session can read.
-    let oldest = run
-        .iter()
-        .find(|stretch| !stretch.has_text())
-        .or_else(|| run.iter().find(|stretch| stretch.rewrite_pending()));
-    match oldest {
-        None => Selection::Empty,
-        Some(stretch) => match stretch.next_attempt_at {
+    if let Some(stretch) = run.iter().find(|stretch| !stretch.has_text()) {
+        return match stretch.next_attempt_at {
             Some(at) if at > now => Selection::Wait(at),
             _ => Selection::Due(stretch),
-        },
+        };
     }
+    if !allow_rewrites {
+        return Selection::Empty;
+    }
+    // Rewrites fill no gaps. Pick the oldest ready one, or sleep until the
+    // earliest deadline if every marked row is still in backoff.
+    let mut next = None;
+    for stretch in run {
+        if let Some(at) = stretch.next_attempt_at {
+            if at <= now {
+                return Selection::Due(stretch);
+            }
+            next = Some(next.map_or(at, |next: i64| next.min(at)));
+        }
+    }
+    next.map_or(Selection::Empty, Selection::Wait)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Saved {
+    Refused,
+    FirstWrite,
+    Rewrite,
 }
 
 /// Store a write's result on the row it was written for, retrying a write
@@ -61,6 +79,7 @@ pub(crate) fn commit(
         now,
         FIRST_UNDELIVERED_RETRY_MS,
     )
+    .map(|saved| saved != Saved::Refused)
 }
 
 /// Store a write's result, with `undelivered_retry_ms` as the wait before retrying a
@@ -73,17 +92,17 @@ pub(crate) fn save(
     outcome: &WriteOutcome,
     now: i64,
     undelivered_retry_ms: i64,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Saved> {
     // The same borders can be re-cut after an edit. Only a matching input
     // (including an identical re-cut) can take this result. A replacement
     // clears the mark, so a late result cannot change the new text or retry it.
     // Startup marks rows before any session writer can start. An interrupted
     // write keeps no send or result to resume after the module restarts.
-    db.with_connection(|conn| {
+    let (saved, exhausted) = db.with_connection(|conn| -> rusqlite::Result<_> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored = tx
             .query_row(
-                "SELECT rowid, p1, p2, p3, p4, next_attempt_at FROM history_stretches
+                "SELECT rowid, p1, p2, p3, p4, next_attempt_at, attempts FROM history_stretches
                  WHERE session_id = :session AND harness = :harness
                    AND stretch_index = :index AND first_sequence = :first
                    AND last_sequence = :last AND input_fingerprint = :input",
@@ -99,17 +118,28 @@ pub(crate) fn save(
                         HistoryStretch {
                             forms,
                             next_attempt_at: row.get(5)?,
+                            attempts: row.get(6)?,
                             ..HistoryStretch::default()
                         },
                     ))
                 },
             )
             .optional()?;
-        let Some((rowid, _)) =
-            stored.filter(|(_, stored)| !stored.has_text() || stored.rewrite_pending())
-        else {
-            return Ok(false);
+        let Some((rowid, stored)) = stored else {
+            return Ok((Saved::Refused, None));
         };
+        let saved = if !stored.has_text() {
+            Saved::FirstWrite
+        } else if db.stretch_rewrites_allowed() && stored.rewrite_pending() {
+            Saved::Rewrite
+        } else {
+            return Ok((Saved::Refused, None));
+        };
+        let attempts = stored.attempts.saturating_add(1);
+        let exhausted = (saved == Saved::Rewrite
+            && matches!(outcome, WriteOutcome::FailedAttempt)
+            && attempts >= REWRITE_ATTEMPT_LIMIT)
+            .then_some((sent.stretch_index, attempts));
         let changed = match outcome {
             WriteOutcome::Written(Text {
                 forms,
@@ -130,6 +160,10 @@ pub(crate) fn save(
                     ":model": model, ":now": now,
                 },
             )?,
+            WriteOutcome::FailedAttempt if exhausted.is_some() => tx.execute(
+                "UPDATE history_stretches SET attempts = 0, next_attempt_at = NULL WHERE rowid = ?1",
+                [rowid],
+            )?,
             outcome => {
                 let failed = matches!(outcome, WriteOutcome::FailedAttempt);
                 // Use the stored attempt count, not the count at send time: an
@@ -148,6 +182,20 @@ pub(crate) fn save(
             }
         };
         tx.commit()?;
-        Ok(changed != 0)
-    })
+        if changed == 0 {
+            Ok((Saved::Refused, None))
+        } else {
+            Ok((saved, exhausted))
+        }
+    })?;
+    if let Some((stretch_index, attempts)) = exhausted {
+        tracing::warn!(
+            session = %session,
+            harness = %harness,
+            stretch_index,
+            attempts,
+            "ck-mc: history stretch rewrite gave up; keeping the old text"
+        );
+    }
+    Ok(saved)
 }

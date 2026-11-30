@@ -146,6 +146,20 @@ fn sections(text: &str) -> Vec<(usize, &str)> {
 }
 
 fn valid_citations(body: &str, first: i64, last: i64) -> bool {
+    // Parentheses explicitly identify a citation. A bare range that ends
+    // before the stretch may instead be a count, so keep accepting those.
+    static CITATION: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"\(\s*([0-9]+)-([0-9]+)\s*\)").unwrap());
+    if !CITATION.captures_iter(body).all(|range| {
+        range[2].parse::<i64>().is_ok_and(|end| {
+            end <= last
+                && range[1]
+                    .parse::<i64>()
+                    .is_ok_and(|start| (first..=end).contains(&start))
+        })
+    }) {
+        return false;
+    }
     // A whole run of these characters is one candidate or none. This skips
     // both halves of a date or dotted version range without consuming the
     // punctuation between two independent citations.

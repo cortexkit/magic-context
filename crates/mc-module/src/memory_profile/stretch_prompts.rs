@@ -4,13 +4,12 @@ pub(crate) const SYSTEM: &str = include_str!("stretch-prompts/system.md");
 pub(crate) const FIRST: &str = include_str!("stretch-prompts/first-message.md");
 pub(crate) const SHORTEN: &str = include_str!("stretch-prompts/shorten.md");
 
-/// Raise this when a prompt change should rewrite existing stretch texts.
+/// Raise this when a prompt change should write every stored stretch text again once.
 /// Leave it alone for wording fixes that should only affect future writes.
 pub(crate) const STRETCH_PROMPT_EPOCH: u64 = 2;
 
 /// The base profile's stretch prompts are bundled privately by ck-mc, not
 /// read from installed memory profile packages.
-#[allow(dead_code)] // The background writer will use these once it is wired in.
 pub(crate) fn stretch_prompts() -> (&'static str, &'static str, &'static str) {
     static USER: LazyLock<(String, String)> = LazyLock::new(|| {
         (
@@ -30,6 +29,8 @@ mod tests {
         let (system, first, shorten) = stretch_prompts();
         assert!(first.contains("⟦summaries⟧"));
         assert!(shorten.contains("⟦over⟧"));
+        // A prompt edit must decide whether existing texts should be rewritten.
+        assert_eq!(STRETCH_PROMPT_EPOCH, 2);
         // Deliberate prompt changes update their pinned hashes in the same commit.
         for (text, hash) in [
             (

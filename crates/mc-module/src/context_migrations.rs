@@ -119,6 +119,11 @@ pub fn rollback_context_113(path: &Path) -> Result<i64, String> {
         .map_err(|error| error.to_string())?;
     tx.execute("DROP TABLE history_stretches", [])
         .map_err(|error| error.to_string())?;
+    tx.execute(
+        "DELETE FROM context_store_meta WHERE key = 'stretch_prompt_epoch'",
+        [],
+    )
+    .map_err(|error| error.to_string())?;
     let removed = tx
         .execute(
             "DELETE FROM schema_migrations WHERE version = ?1",

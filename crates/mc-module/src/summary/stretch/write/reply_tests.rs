@@ -66,6 +66,21 @@ fn citations_enforce_inclusive_borders_but_ignore_dates_versions_and_counts() {
 }
 
 #[test]
+fn the_prompts_example_range_is_rejected_outside_the_stretch() {
+    let system = crate::memory_profile::stretch_prompts().0;
+    assert!(system.contains("like (1200-4800)"));
+    assert_eq!(
+        parse(&reply("The parser changed. (1200-4800)"), FIRST, LAST).unwrap_err(),
+        ReplyError::Citation
+    );
+    assert_eq!(
+        parse(&reply("The parser changed. ( 4800-4999 )"), FIRST, LAST).unwrap_err(),
+        ReplyError::Citation
+    );
+    assert!(parse(&reply("The parser changed. (5000-6000)"), FIRST, LAST).is_ok());
+}
+
+#[test]
 fn one_shorten_instruction_uses_character_lengths_and_keeps_only_named_rewrites() {
     let within = "🐈".repeat(3000);
     let within_reply = reply(&within);

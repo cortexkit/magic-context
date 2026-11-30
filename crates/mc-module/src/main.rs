@@ -297,7 +297,7 @@ async fn serve(
     if let Err(error) = db.mark_stretch_rewrites(mc_module::summary::account_wait::now_ms()) {
         tracing::error!(
             %error,
-            "ck-mc: existing history texts were not marked for rewriting; module continues and retries on next start"
+            "ck-mc: existing history texts were not marked for rewriting; module continues, rewriting is off until the next start"
         );
     }
     // Moves are enforced in every build: the journal is read before any

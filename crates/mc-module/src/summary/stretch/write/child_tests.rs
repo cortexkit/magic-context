@@ -213,13 +213,14 @@ async fn write_stretch(
         stretch: &stretch,
         input: "## 5000-6000 · importance 50 · Title\nText with a literal ⟦over⟧ marker.",
     };
-    let outcome = run(
+    let FinishedWrite { outcome, record } = run(
         client.as_ref(),
         &db,
         &request,
         Some(writer.historian_writer()),
     )
     .await;
+    drop(record);
     assert_eq!(writer.historian_idle().await, Some(Ok(())));
     drop(writer);
     assert!(
@@ -335,7 +336,7 @@ async fn valid_in_limit_reply_uses_one_turn_and_counts_trimmed_forms() {
 }
 
 #[tokio::test]
-async fn a_rewrite_is_identified_in_the_run_record_and_model_failure_log() {
+async fn an_unsaved_rewrite_identifies_the_model_failure_but_not_the_run_record() {
     let ((outcome, client, _dir), log) = crate::test_log::logged_async(write_stretch(
         400_000,
         2,
@@ -352,7 +353,7 @@ async fn a_rewrite_is_identified_in_the_run_record_and_model_failure_log() {
         (kind.as_str(), status.as_str(), reason),
         ("stretch", "success", None)
     );
-    assert_eq!(counters["rewrite"], true);
+    assert_eq!(counters.get("rewrite"), None);
     let failed = log
         .lines()
         .find(|line| line.contains("stretch model did not produce usable text"))

@@ -82,7 +82,7 @@ pub(crate) fn check(
         Counter::for_model(Some(&plan.model)),
         plan.summaries.undated_counts(),
     );
-    Ok(match oldest_owed(run, now) {
+    Ok(match oldest_owed(run, now, db.stretch_rewrites_allowed()) {
         Selection::Empty => Checked::Empty,
         Selection::Wait(at) => Checked::Wait(at),
         Selection::Due(stretch) => match current_input(stretch, &summaries) {

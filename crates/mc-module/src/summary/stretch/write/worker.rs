@@ -12,9 +12,10 @@ use crate::summary::stretch::write::{
     child,
     queue::{Admission, Lease, Permit},
     schedule::{self, Checked},
-    store,
+    store::{self, Saved},
 };
 use crate::summary::stretch::HistoryStretch;
+use crate::summary::telemetry::Record;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -78,6 +79,7 @@ pub(super) struct Completed {
     permit: Permit,
     stretch: Box<HistoryStretch>,
     outcome: child::WriteOutcome,
+    record: Option<Record>,
     /// Saves of this result that already failed with a storage error.
     failed_saves: u8,
 }
@@ -319,7 +321,7 @@ impl Worker {
                                 stretch: &stretch,
                                 input: &input,
                             };
-                            let outcome = tokio::select! {
+                            let child::FinishedWrite { outcome, record } = tokio::select! {
                                 biased;
                                 _ = live.changed() => return Event::Abandoned,
                                 outcome = child::run(client.as_ref(), &db, &request, telemetry) => outcome,
@@ -329,6 +331,7 @@ impl Worker {
                                 permit,
                                 stretch,
                                 outcome,
+                                record,
                                 failed_saves: 0,
                             }))
                         });
@@ -371,17 +374,20 @@ impl Worker {
                         return;
                     }
                 };
-                if let (true, true, child::WriteOutcome::Written(text)) =
-                    (saved, rewrite, &completed.outcome)
-                {
-                    tracing::info!(
-                        session = %owner.session,
-                        harness = %owner.harness,
-                        stretch_index = completed.stretch.stretch_index,
-                        model = %text.model,
-                        rewrite = true,
-                        "ck-mc: history stretch text rewritten"
-                    );
+                if saved == Saved::Rewrite {
+                    if let Some(record) = &completed.record {
+                        record.stretch_rewrite_stored();
+                    }
+                    if let child::WriteOutcome::Written(text) = &completed.outcome {
+                        tracing::info!(
+                            session = %owner.session,
+                            harness = %owner.harness,
+                            stretch_index = completed.stretch.stretch_index,
+                            model = %text.model,
+                            rewrite = true,
+                            "ck-mc: history stretch text rewritten"
+                        );
+                    }
                 }
                 let Completed {
                     lease,
@@ -401,7 +407,7 @@ impl Worker {
                 // (the stretch was cut again or written meanwhile) asks for
                 // nothing: a check asked for during the write still runs, and
                 // later ones come from the usual triggers, never in a loop.
-                if saved || self.check_again {
+                if saved != Saved::Refused || self.check_again {
                     self.request();
                 }
             }
@@ -457,6 +463,7 @@ impl Event {
             permit,
             stretch: Box::new(stretch),
             outcome,
+            record: None,
             failed_saves: 0,
         }))
     }

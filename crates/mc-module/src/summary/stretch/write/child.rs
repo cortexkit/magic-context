@@ -49,6 +49,11 @@ pub(crate) enum WriteOutcome {
     NotAnAttempt,
 }
 
+pub(crate) struct FinishedWrite {
+    pub(crate) outcome: WriteOutcome,
+    pub(crate) record: Option<Record>,
+}
+
 const INVALID_REPLY: &str = "invalid_stretch_reply";
 const UNUSABLE_FORMS: &str = "unusable_stretch_forms";
 
@@ -62,17 +67,24 @@ pub(crate) async fn run<C: RunnerClient + Router>(
     db: &ContextDb,
     job: &Request<'_>,
     writer: Option<HistorianWriter>,
+) -> FinishedWrite {
+    let record = writer
+        .map(|writer| Record::start_stretch(writer, job.owner.clone(), job.stretch.stretch_index));
+    let outcome = write(client, db, job, record.as_ref()).await;
+    if let Some(record) = &record {
+        record.seal_stretch_timing();
+    }
+    FinishedWrite { outcome, record }
+}
+
+async fn write<C: RunnerClient + Router>(
+    client: &C,
+    db: &ContextDb,
+    job: &Request<'_>,
+    telemetry: Option<&Record>,
 ) -> WriteOutcome {
     let deadline = Instant::now() + RUN_TIMEOUT;
-    let telemetry = writer.map(|writer| {
-        Record::start_stretch(
-            writer,
-            job.owner.clone(),
-            job.stretch.stretch_index,
-            job.stretch.rewrite_pending(),
-        )
-    });
-    if let Some(record) = &telemetry {
+    if let Some(record) = telemetry {
         record.chunk(
             job.stretch.first_message as u64,
             job.stretch.last_message as u64,
@@ -154,7 +166,7 @@ pub(crate) async fn run<C: RunnerClient + Router>(
                 &first,
                 &prompt,
                 &mut usage,
-                telemetry.as_ref().map(|record| (record, Pass::Stretch)),
+                telemetry.map(|record| (record, Pass::Stretch)),
                 Some(&mut accepted_send),
             )
             .await
@@ -225,7 +237,7 @@ pub(crate) async fn run<C: RunnerClient + Router>(
                                 &first.how,
                                 &instruction,
                                 &mut usage,
-                                telemetry.as_ref(),
+                                telemetry,
                             )
                             .await
                         } else {
@@ -250,7 +262,7 @@ pub(crate) async fn run<C: RunnerClient + Router>(
         settle_route(client, &answer.decision_id, deadline, reported, &usage).await;
         match forms {
             Ok(forms) => {
-                if let Some(record) = &telemetry {
+                if let Some(record) = telemetry {
                     record.stretch_succeeded(
                         &forms,
                         send_errors.iter().any(|failed| *failed != route),
@@ -267,7 +279,7 @@ pub(crate) async fn run<C: RunnerClient + Router>(
                 });
             }
             Err(class) => {
-                if let Some(record) = &telemetry {
+                if let Some(record) = telemetry {
                     record.stretch_reply_failed(&route, class, over);
                 }
                 log_failure(job, &route, class, over);
@@ -277,7 +289,7 @@ pub(crate) async fn run<C: RunnerClient + Router>(
         }
     }
     let attempted = accepted_send || (over_window && !fits_a_route);
-    if let Some(record) = &telemetry {
+    if let Some(record) = telemetry {
         record.stretch_ended(attempted, reason);
     }
     if attempted {

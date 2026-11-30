@@ -23,6 +23,7 @@ pub(crate) struct Record(Arc<Mutex<Pending>>);
 struct Pending {
     writer: HistorianWriter,
     started: Instant,
+    timing_sealed: bool,
     run: Option<Box<Finished>>,
 }
 
@@ -141,24 +142,15 @@ impl Record {
     }
 
     #[allow(dead_code)] // Used by the background stretch writer.
-    pub(crate) fn start_stretch(
-        writer: HistorianWriter,
-        owner: SessionRef,
-        index: i64,
-        rewrite: bool,
-    ) -> Self {
-        let record = Self::start_run(
+    pub(crate) fn start_stretch(writer: HistorianWriter, owner: SessionRef, index: i64) -> Self {
+        Self::start_run(
             writer,
             owner,
             None,
             "stretch",
             "stretch_abandoned",
             Some(index),
-        );
-        if rewrite {
-            record.update(|run| run.stretch_rewrite = true);
-        }
-        record
+        )
     }
 
     fn start_run(
@@ -172,6 +164,7 @@ impl Record {
         Self(Arc::new(Mutex::new(Pending {
             writer,
             started: Instant::now(),
+            timing_sealed: false,
             run: Some(Box::new(Finished {
                 owner,
                 trigger,
@@ -294,6 +287,19 @@ impl Record {
         });
     }
 
+    /// A stretch may wait for SQLite after its model work is done. Its run
+    /// record keeps the model's timing, not the time spent retrying the save.
+    pub(crate) fn seal_stretch_timing(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .seal_timing();
+    }
+
+    pub(crate) fn stretch_rewrite_stored(&self) {
+        self.update(|run| run.stretch_rewrite = true);
+    }
+
     pub(crate) fn ended_early(&self, error: Option<&SummaryError>) {
         self.update(|run| {
             (run.status, run.reason) = match error {
@@ -399,11 +405,23 @@ impl Record {
     }
 }
 
-impl Drop for Pending {
-    fn drop(&mut self) {
-        if let Some(mut run) = self.run.take() {
+impl Pending {
+    fn seal_timing(&mut self) {
+        if self.timing_sealed {
+            return;
+        }
+        if let Some(run) = &mut self.run {
             run.ended_at = now_ms();
             run.duration_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        }
+        self.timing_sealed = true;
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.seal_timing();
+        if let Some(run) = self.run.take() {
             self.writer.record(run);
         }
     }

@@ -203,7 +203,7 @@ fn startup_continues_to_registration_when_the_stretch_mark_rolls_back() {
     for field in [
         "ERROR",
         "module continues",
-        "retries on next start",
+        "rewriting is off until the next start",
         "epoch write refused",
     ] {
         assert!(lines[0].contains(field), "missing {field}: {}", lines[0]);

@@ -279,6 +279,9 @@ pub(crate) const CONTEXT_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
 pub struct ContextDb {
     pub(crate) path: std::path::PathBuf,
     connection: Mutex<Connection>,
+    /// In-memory startup decision: rewrite only when this build owns the marks.
+    /// An unknown or newer epoch forbids rewrites: they spend money and clear marks they cannot restore.
+    pub(crate) stretch_rewrite_admission: std::sync::OnceLock<bool>,
     /// Where writers say what they changed, for the app reads' watches. Set
     /// once by the module that serves those reads; a store without one (a
     /// test, a tool) tells no one.
@@ -475,6 +478,7 @@ impl ContextDb {
             path: path.to_owned(),
             connection: Mutex::new(connection),
             notifier: std::sync::OnceLock::new(),
+            stretch_rewrite_admission: std::sync::OnceLock::new(),
             memory_wakes: std::sync::OnceLock::new(),
             attribution_wake: std::sync::OnceLock::new(),
             replica_wake: std::sync::OnceLock::new(),
@@ -805,6 +809,10 @@ impl ContextDb {
     pub fn with_connection<T>(&self, apply: impl FnOnce(&mut Connection) -> T) -> T {
         let mut connection = self.lock();
         apply(&mut connection)
+    }
+
+    pub(crate) fn stretch_rewrites_allowed(&self) -> bool {
+        self.stretch_rewrite_admission.get() == Some(&true)
     }
 
     /// Find the 0.49 project keys (`git:<root commit>`, `dir:<path hash>`)

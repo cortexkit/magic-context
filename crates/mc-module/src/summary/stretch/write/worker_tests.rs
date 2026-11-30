@@ -961,6 +961,106 @@ async fn a_marked_text_does_not_wake_a_quiet_session_and_writes_on_activity() {
     ] {
         assert!(rewritten.contains(field), "{rewritten}");
     }
+    assert_eq!(module.historian_idle().await, Some(Ok(())));
+    assert_eq!(stretch_run_counters(db, &owner)["rewrite"], true);
+}
+
+#[tokio::test]
+async fn a_rewrite_landing_on_an_identical_recut_is_recorded_as_a_first_write() {
+    let f = Fixture::new(Some(Turn::Stretch));
+    let module = f.module();
+    let owner = key("runner", "recut-rewrite");
+    let db = module.inner.db.as_ref().unwrap();
+    let cut = || {
+        crate::summary::stretch::cut_history_stretches(db, &owner.harness, &owner.session, 1)
+            .unwrap()
+    };
+    seed_history(db, &owner, 1);
+    cut();
+    assert!(crate::summary::stretch::write::store::commit(
+        db,
+        &owner.harness,
+        &owner.session,
+        &rows(&module, &owner)[0],
+        &text(),
+        1
+    )
+    .unwrap());
+    assert_eq!(
+        db.mark_stretch_rewrites(module.inner.stretch_clock.now())
+            .unwrap(),
+        1
+    );
+    let log = crate::test_log::capture();
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    let sent = rows(&module, &owner).remove(0);
+    assert!(sent.rewrite_pending());
+    db.with_connection(|conn| conn.execute("DELETE FROM history_stretches", []).unwrap());
+    cut();
+    let recut = rows(&module, &owner).remove(0);
+    assert_eq!(recut.input_fingerprint, sent.input_fingerprint);
+    assert!(!recut.has_text());
+    f.runner.0.release.add_permits(1);
+    spin_until(|| rows(&module, &owner)[0].has_text()).await;
+    assert_eq!(rows(&module, &owner)[0].forms[3].as_deref(), Some("Work."));
+    assert_eq!(module.historian_idle().await, Some(Ok(())));
+    assert_eq!(stretch_run_counters(db, &owner).get("rewrite"), None);
+    assert_eq!(
+        log.count("ck-mc: history stretch text rewritten"),
+        0,
+        "{}",
+        log.text()
+    );
+}
+
+#[tokio::test]
+async fn giving_up_after_a_failed_rewrite_still_counts_as_a_saved_rewrite() {
+    let f = Fixture::new(None);
+    f.runner.0.invalid.store(true, Ordering::SeqCst);
+    let module = f.module();
+    let owner = key("runner", "last-rewrite");
+    let db = module.inner.db.as_ref().unwrap();
+    seed_history(db, &owner, 1);
+    crate::summary::stretch::cut_history_stretches(db, &owner.harness, &owner.session, 1).unwrap();
+    assert!(crate::summary::stretch::write::store::commit(
+        db,
+        &owner.harness,
+        &owner.session,
+        &rows(&module, &owner)[0],
+        &text(),
+        1
+    )
+    .unwrap());
+    let old = rows(&module, &owner).remove(0);
+    assert_eq!(
+        db.mark_stretch_rewrites(module.inner.stretch_clock.now())
+            .unwrap(),
+        1
+    );
+    db.with_connection(|conn| {
+        conn.execute("UPDATE history_stretches SET attempts=5", [])
+            .unwrap()
+    });
+    let log = crate::test_log::capture();
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    spin_until(|| rows(&module, &owner)[0].next_attempt_at.is_none()).await;
+    assert_eq!(rows(&module, &owner), [old]);
+    assert_eq!(module.historian_idle().await, Some(Ok(())));
+    assert_eq!(stretch_run_counters(db, &owner)["rewrite"], true);
+    assert_eq!(
+        log.count("ck-mc: history stretch rewrite gave up; keeping the old text"),
+        1
+    );
+    assert_eq!(log.count("ck-mc: history stretch text rewritten"), 0);
+}
+
+fn stretch_run_counters(db: &ContextDb, owner: &SessionRef) -> serde_json::Value {
+    let recorded: String = db.with_connection(|conn| conn.query_row(
+        "SELECT facts_by_category_json FROM historian_runs WHERE session_id=?1 AND run_kind='stretch' ORDER BY id DESC LIMIT 1",
+        [&owner.session], |row| row.get(0)).unwrap());
+    serde_json::from_str(&recorded).unwrap()
 }
 
 /// A write still in flight when the session's quiet time ends. The run

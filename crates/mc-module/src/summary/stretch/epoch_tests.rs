@@ -107,37 +107,75 @@ fn equal_and_higher_epochs_do_not_mark_any_text_twice() {
 }
 
 #[test]
-fn a_non_numeric_epoch_is_warned_about_and_replaced_once() {
+fn a_non_numeric_epoch_is_warned_about_once_per_start_and_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let preview = "é".repeat(64);
-    let db = seed(&path, Some(&format!("{preview} unlogged tail")));
-    let mut expected = stretches(&db);
-    for index in [0, 4] {
-        expected[index].attempts = 0;
-        expected[index].next_attempt_at = Some(NOW);
+    let invalid = format!("{preview} unlogged tail");
+    let db = seed(&path, Some(&invalid));
+    let before = stretches(&db);
+    for db in [db, ContextDb::open(&path).unwrap()] {
+        let log = crate::test_log::capture();
+        assert_eq!(db.mark_stretch_rewrites(NOW).unwrap(), 0);
+        assert_eq!(db.mark_stretch_rewrites(NOW + 1).unwrap(), 0);
+        assert_eq!(stretches(&db), before);
+        assert_eq!(stored_epoch(&db).as_deref(), Some(invalid.as_str()));
+        let warning = "ck-mc: invalid history stretch prompt epoch";
+        let logs = log.text();
+        assert_eq!(log.count(warning), 1, "{logs}");
+        let line = logs.lines().find(|line| line.contains(warning)).unwrap();
+        for field in ["WARN", "stretch_prompt_epoch", &preview, "rewriting is off"] {
+            assert!(line.contains(field), "missing {field:?}: {line}");
+        }
+        assert!(!line.contains("unlogged tail"), "{line}");
+        assert_eq!(
+            log.count("ck-mc: marked history stretches for prompt rewrite"),
+            0
+        );
     }
-    let log = crate::test_log::capture();
-    assert_eq!(db.mark_stretch_rewrites(NOW).unwrap(), 2);
-    assert_eq!(stretches(&db), expected);
-    assert_eq!(stored_epoch(&db).as_deref(), Some("2"));
-    drop(db);
+}
 
-    let db = ContextDb::open(&path).unwrap();
-    assert_eq!(db.mark_stretch_rewrites(NOW + 1).unwrap(), 0);
-    assert_eq!(stretches(&db), expected);
-    let warning = "ck-mc: invalid history stretch prompt epoch";
-    let logs = log.text();
-    assert_eq!(log.count(warning), 1, "{logs}");
-    let line = logs.lines().find(|line| line.contains(warning)).unwrap();
-    for field in ["WARN", "stretch_prompt_epoch", &preview] {
-        assert!(line.contains(field), "missing {field:?}: {line}");
-    }
-    assert!(!line.contains("unlogged tail"), "{line}");
-    assert_eq!(
-        log.count("ck-mc: marked history stretches for prompt rewrite"),
-        1
-    );
+#[test]
+fn the_startup_mark_uses_two_seconds_then_restores_the_normal_busy_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = seed(&dir.path().join("context.db"), Some("1"));
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "CREATE TRIGGER expect_startup_busy_wait BEFORE UPDATE OF value ON context_store_meta
+             WHEN NEW.key = 'stretch_prompt_epoch'
+               AND (SELECT timeout FROM pragma_busy_timeout) != 2000
+             BEGIN SELECT RAISE(ABORT, 'not using the startup busy wait'); END;",
+        )
+        .unwrap();
+    });
+    assert_eq!(db.mark_stretch_rewrites(NOW).unwrap(), 2);
+    assert_eq!(busy_wait(&db), 250);
+}
+
+fn busy_wait(db: &ContextDb) -> i64 {
+    db.with_connection(|conn| {
+        conn.pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap()
+    })
+}
+
+#[test]
+fn the_113_rollback_forgets_only_the_prompt_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let db = seed(&path, Some("2"));
+    assert_eq!(stretches(&db).len(), 5);
+    drop(db);
+    assert_eq!(crate::context_db::rollback_context_113(&path).unwrap(), 5);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let metadata: Vec<(String, String)> = conn
+        .prepare("SELECT key, value FROM context_store_meta ORDER BY key")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(metadata, [("store_uuid".into(), "test-uuid".into())]);
 }
 
 #[test]
@@ -156,9 +194,18 @@ fn failure_writing_the_epoch_rolls_back_all_rewrite_marks() {
     let log = crate::test_log::capture();
     let error = db.mark_stretch_rewrites(NOW).unwrap_err();
     assert!(error.to_string().contains("epoch write refused"), "{error}");
+    assert_eq!(busy_wait(&db), 250);
+    assert!(!db.stretch_rewrites_allowed());
     assert_eq!(stretches(&db), before);
     assert_eq!(stored_epoch(&db).as_deref(), Some("1"));
     assert_eq!(log.count("marked history stretches"), 0);
     db.with_connection(|conn| conn.execute_batch("DROP TRIGGER refuse_epoch").unwrap());
-    assert_eq!(db.mark_stretch_rewrites(NOW + 1).unwrap(), 2);
+    assert_eq!(db.mark_stretch_rewrites(NOW + 1).unwrap(), 0);
+    assert!(
+        !db.stretch_rewrites_allowed(),
+        "the same handle cannot change its startup policy"
+    );
+    let reopened = ContextDb::open(&db.path).unwrap();
+    assert_eq!(reopened.mark_stretch_rewrites(NOW + 2).unwrap(), 2);
+    assert!(reopened.stretch_rewrites_allowed());
 }

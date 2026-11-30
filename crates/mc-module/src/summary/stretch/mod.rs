@@ -1,7 +1,6 @@
 //! Storage, rendering and writing of stretch texts for older summaries.
 
-// The fold and the background writer are the production callers of these
-// primitives. Until they are wired in, only the tests exercise them.
+// Startup marks old texts; the fold and background writer use the stretch primitives.
 #[allow(dead_code)]
 mod cut;
 mod epoch;
