@@ -166,6 +166,8 @@ pub enum Settled {
 }
 
 /// Record how a run of `task` for `owner` ended, and when it is due next.
+/// The engine settles the slot it read instead ([`settle_slot`]).
+#[cfg(test)]
 pub fn settle(
     conn: &Connection,
     owner: &OwnerKey,
@@ -184,36 +186,24 @@ pub fn settle(
     let Some(schedule) = schedule else {
         return Ok(());
     };
-    let next_slot = cron::next_due(&schedule, now);
-    let (status, error, next_due, failures) = match settled {
-        Settled::Ran { status } => (*status, None, next_slot, "0"),
-        Settled::Failed { error } => ("failed", Some(error.as_str()), next_slot, "failures + 1"),
-        Settled::Waiting { until, reason } => (
-            "waiting",
-            Some(reason.as_str()),
-            (!schedule.trim().is_empty())
-                .then(|| next_slot.map_or(*until, |slot| slot.min(*until))),
-            "failures",
-        ),
-        Settled::Skipped { reason } => ("skipped", Some(reason.as_str()), next_slot, "failures"),
-    };
-    let ran = matches!(settled, Settled::Ran { .. } | Settled::Failed { .. });
+    let settlement = Settlement::of(&schedule, settled, now);
     conn.execute(
         &format!(
             "UPDATE dream_schedules
-                SET last_status = ?4, last_error = ?5, next_due_at = ?6, failures = {failures},
+                SET last_status = ?4, last_error = ?5, next_due_at = ?6, failures = {},
                     last_run_at = CASE WHEN ?7 THEN ?8 ELSE last_run_at END,
                     watermark_json = COALESCE(?9, watermark_json)
-              WHERE level = ?1 AND owner_id = ?2 AND task = ?3"
+              WHERE level = ?1 AND owner_id = ?2 AND task = ?3",
+            settlement.failures
         ),
         params![
             owner.level,
             owner.owner_id,
             task,
-            status,
-            error,
-            next_due,
-            ran,
+            settlement.status,
+            settlement.error,
+            settlement.next_due,
+            settlement.ran,
             now,
             watermark.map(Value::to_string)
         ],
@@ -221,11 +211,54 @@ pub fn settle(
     .map(drop)
 }
 
-/// [`settle`] the slot `due` was read at, if the schedule still points to it
-/// ([`same_slot`]). A slot is settled once: when it was settled since (a
-/// later round skipped it while its run was in progress, or another
-/// process settled it), that result stands and nothing changes. True when
-/// this settled it.
+/// What settling a slot of `schedule` as `settled` at `now` writes: the
+/// status and error, the next due time, how the failure count changes (an
+/// SQL expression over the stored count), and whether it counts as a run.
+struct Settlement<'a> {
+    status: &'a str,
+    error: Option<&'a str>,
+    next_due: Option<i64>,
+    failures: &'static str,
+    ran: bool,
+}
+
+impl<'a> Settlement<'a> {
+    fn of(schedule: &str, settled: &'a Settled, now: i64) -> Self {
+        let next_slot = cron::next_due(schedule, now);
+        let (status, error, next_due, failures) = match settled {
+            Settled::Ran { status } => (*status, None, next_slot, "0"),
+            Settled::Failed { error } => {
+                ("failed", Some(error.as_str()), next_slot, "failures + 1")
+            }
+            Settled::Waiting { until, reason } => (
+                "waiting",
+                Some(reason.as_str()),
+                (!schedule.trim().is_empty())
+                    .then(|| next_slot.map_or(*until, |slot| slot.min(*until))),
+                "failures",
+            ),
+            Settled::Skipped { reason } => {
+                ("skipped", Some(reason.as_str()), next_slot, "failures")
+            }
+        };
+        Self {
+            status,
+            error,
+            next_due,
+            failures,
+            ran: matches!(settled, Settled::Ran { .. } | Settled::Failed { .. }),
+        }
+    }
+}
+
+/// [`settle`] the slot `due` was read at, in one conditional statement that
+/// names that slot: the owner, the task, the schedule and the due time it
+/// had. A slot is settled once: when it was settled since (a later round
+/// skipped it while its run was in progress, or another process settled
+/// it), the statement changes no row and that result stands. Because the
+/// check and the update are one statement, two settlers of the same slot,
+/// in this process or in two processes sharing the store, can't both pass
+/// the check. True when this settled it.
 pub fn settle_slot(
     conn: &Connection,
     due: &Due,
@@ -233,11 +266,32 @@ pub fn settle_slot(
     watermark: Option<&Value>,
     now: i64,
 ) -> rusqlite::Result<bool> {
-    if !same_slot(conn, due)? {
-        return Ok(false);
-    }
-    settle(conn, &due.owner, &due.task, settled, watermark, now)?;
-    Ok(true)
+    let settlement = Settlement::of(&due.schedule, settled, now);
+    let changed = conn.execute(
+        &format!(
+            "UPDATE dream_schedules
+                SET last_status = ?4, last_error = ?5, next_due_at = ?6, failures = {},
+                    last_run_at = CASE WHEN ?7 THEN ?8 ELSE last_run_at END,
+                    watermark_json = COALESCE(?9, watermark_json)
+              WHERE level = ?1 AND owner_id = ?2 AND task = ?3
+                AND schedule = ?10 AND next_due_at = ?11",
+            settlement.failures
+        ),
+        params![
+            due.owner.level,
+            due.owner.owner_id,
+            due.task,
+            settlement.status,
+            settlement.error,
+            settlement.next_due,
+            settlement.ran,
+            now,
+            watermark.map(Value::to_string),
+            due.schedule,
+            due.next_due_at,
+        ],
+    )?;
+    Ok(changed == 1)
 }
 
 /// Take `owner`'s lock for `holder` until `expires_at`. Free, lapsed, or

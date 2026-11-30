@@ -1016,3 +1016,95 @@ async fn a_planner_that_writes_while_planning_writes_nothing() {
     db.with_connection(|conn| conn.execute_batch("CREATE TABLE after_the_run(x INTEGER)"))
         .unwrap();
 }
+
+/// How many connections in [`two_writers_settle_a_refused_slot_once`] have
+/// found the store's writer lock held.
+static WAITING_WRITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A busy handler that counts each statement that finds the writer lock
+/// held, then retries until it is free.
+fn count_waiting_writer(tries: i32) -> bool {
+    if tries == 0 {
+        WAITING_WRITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    std::thread::yield_now();
+    true
+}
+
+/// A slot is settled once, even by two processes at the same time. Two
+/// engines with connections of their own to one store, as two module
+/// processes have, both find the refused project's slot due and both reach
+/// the write while a third connection holds the writer lock. Once it is
+/// released, the first settles the slot and the second changes nothing, as
+/// does a round after a restart. (One process with two connections stands
+/// in for two processes: SQLite's locks are per connection.)
+#[test]
+fn two_writers_settle_a_refused_slot_once() {
+    let (dir, db) = store();
+    let settings = Settings::default();
+    engine(classify()).see_project_context(&db, PROJECT, FOLDER, None, &settings, now_ms());
+    make_due(&db, "project");
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "CREATE TABLE settlements(reason TEXT);
+             CREATE TRIGGER audit_settlement AFTER UPDATE ON dream_schedules
+             BEGIN INSERT INTO settlements VALUES(NEW.last_error); END;",
+        )
+    })
+    .unwrap();
+    let path = dir.path().join("context.db");
+    let writers: Vec<Arc<ContextDb>> = (0..2)
+        .map(|_| {
+            let writer = Arc::new(ContextDb::open(&path).unwrap());
+            writer
+                .with_connection(|conn| conn.busy_handler(Some(count_waiting_writer)))
+                .unwrap();
+            writer
+        })
+        .collect();
+    let mut blocker = rusqlite::Connection::open(&path).unwrap();
+    let held = blocker
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let threads: Vec<_> = writers
+        .into_iter()
+        .zip(["left", "right"])
+        .map(|(writer, reason)| {
+            std::thread::spawn(move || {
+                let engine = engine(classify());
+                engine.see_refused_project(PROJECT, reason);
+                engine.tick(
+                    &writer,
+                    &Arc::new(Client::new(&[], &[])),
+                    &Settings::default(),
+                    now_ms(),
+                );
+            })
+        })
+        .collect();
+    while WAITING_WRITERS.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        std::thread::yield_now();
+    }
+    held.commit().unwrap();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let now = now_ms();
+    let restarted = engine(classify());
+    restarted.see_refused_project(PROJECT, "restart");
+    restarted.tick(&db, &Arc::new(Client::new(&[], &[])), &settings, now);
+
+    let reasons: Vec<String> = db
+        .with_connection(|conn| {
+            conn.prepare("SELECT reason FROM settlements ORDER BY rowid")?
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()
+        })
+        .unwrap();
+    assert_eq!(reasons.len(), 1, "the slot was settled {reasons:?}");
+    let [(_, _, status, _, due)] = &schedules(&db)[..] else {
+        panic!("{:?}", schedules(&db));
+    };
+    assert_eq!(status.as_deref(), Some("skipped"));
+    assert!(due.is_some_and(|due| due > now), "{due:?}");
+}
