@@ -1,4 +1,5 @@
-//! Explain an unsuccessful `models.list` using the same module's `models.catalog`.
+//! Explain why a successful `models.list` has no admitted lane, using the
+//! same module's `models.catalog`.
 
 use std::future::Future;
 
@@ -6,14 +7,17 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+/// The reason a wanted model has no admitted lane.
 pub(crate) enum Cause {
+    /// No specific cause; carries a runnable lane's self-check state if known.
     General(Option<String>),
     NotInstalled,
     NoBackend(String),
 }
 
-/// A diagnostic never changes a list result, even when the module refuses it
-/// or the list has already used up the search's budget.
+/// Explain an answered listing with no admitted lane. Returns `General(None)`
+/// on a refused or timed-out lookup, a deadline already passed, or a reply
+/// without a recognizable entry for the model.
 pub(crate) async fn diagnose<E>(
     request: impl Future<Output = Result<Value, E>>,
     deadline: Instant,

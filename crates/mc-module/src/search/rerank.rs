@@ -37,7 +37,7 @@ use crate::vault::{Keyed, Sent};
 
 /// The Synapse module a search reranks with when `rerank.module` names none.
 pub const SYNAPSE_MODULE: &str = "synapse";
-/// The model reranked by Synapse, independent of the serving backend.
+/// The Synapse model that reranks search results, without a backend suffix.
 pub const MODEL: &str = "gte-reranker-modernbert-base";
 /// Synapse has one lane per GPU backend: prefer native Metal on Apple and
 /// CUDA over Vulkan where NVIDIA's backend is available. This model has no
@@ -599,7 +599,8 @@ pub struct Skipped(pub String);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PinFailure {
-    /// An answered listing has no admitted lane. The catalog cache owns its log.
+    /// An answered listing has no admitted lane to use, or its one-minute
+    /// hold is still in effect. `SynapseCatalog` logs the cause of a hold.
     Unadmitted,
     Failed(Skipped),
 }
@@ -612,8 +613,9 @@ impl PinFailure {
     }
 }
 
-/// Pin a lane from the configured Synapse module. Sessions share the pin
-/// and catalog backoff for that module, never another module's lane.
+/// Pin a lane from the configured Synapse module. Sessions share a one-minute
+/// pin reuse and no-lane hold, and back off when it returns `unknown_module`.
+/// `deadline` bounds only the cause lookup; `call` must bound `models.list`.
 pub(crate) async fn pin_synapse<F: Future<Output = Result<Value, String>>>(
     module: &str,
     deadline: Instant,
@@ -679,12 +681,19 @@ impl SynapseCatalogs {
 }
 
 struct SynapseCatalog {
-    retry_at: Mutex<Option<tokio::time::Instant>>,
-    /// The last pin and when the catalog gave it.
-    pinned: Mutex<Option<(Pinned, tokio::time::Instant)>>,
-    /// When a listing that found no admitted lane may be retried.
-    unavailable: Mutex<Option<NoLaneRetry>>,
+    state: Mutex<CatalogState>,
     fallback: Mutex<Fallback>,
+}
+
+struct CatalogState {
+    retry_at: Option<Instant>,
+    /// The last pin and when the catalog gave it.
+    pinned: Option<(Pinned, Instant)>,
+    /// Changes on each successful pin, even when the clock has not ticked.
+    /// Forgetting a pin does not make older listings current again.
+    pin_generation: u64,
+    /// When a listing that found no admitted lane may be retried.
+    unavailable: Option<NoLaneRetry>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -704,15 +713,18 @@ enum Fallback {
 impl SynapseCatalog {
     const fn new() -> Self {
         Self {
-            retry_at: Mutex::new(None),
-            pinned: Mutex::new(None),
-            unavailable: Mutex::new(None),
+            state: Mutex::new(CatalogState {
+                retry_at: None,
+                pinned: None,
+                pin_generation: 0,
+                unavailable: None,
+            }),
             fallback: Mutex::new(Fallback::None),
         }
     }
 
     fn forget(&self) {
-        *self.pinned.lock().expect("Synapse pin") = None;
+        self.state.lock().expect("Synapse catalog state").pinned = None;
     }
 
     fn scored(&self, module: &str) {
@@ -724,7 +736,8 @@ impl SynapseCatalog {
 
     fn fell_back(&self, module: &str, reason: &str) {
         let mut fallback = self.fallback.lock().expect("Synapse state");
-        if std::mem::replace(&mut *fallback, Fallback::Generic) == Fallback::None {
+        if *fallback == Fallback::None {
+            *fallback = Fallback::Generic;
             tracing::info!(
                 %reason,
                 %module,
@@ -740,19 +753,18 @@ impl SynapseCatalog {
         diagnostic: impl Future<Output = Result<Value, String>>,
         deadline: Instant,
     ) -> Result<Pinned, PinFailure> {
-        if let Some((pin, at)) = self.pinned.lock().expect("Synapse pin").clone() {
-            if tokio::time::Instant::now() < at + PIN_REUSE {
-                return Ok(pin);
+        let (generation, previous_retry) = {
+            let mut state = self.state.lock().expect("Synapse catalog state");
+            let now = Instant::now();
+            if let Some((pin, at)) = &state.pinned {
+                if now < *at + PIN_REUSE {
+                    return Ok(pin.clone());
+                }
             }
-        }
-        let previous = *self.retry_at.lock().expect("Synapse availability");
-        if previous.is_some_and(|retry_at| tokio::time::Instant::now() < retry_at) {
-            return Err(PinFailure::Failed(Skipped("unknown_module".into())));
-        }
-        {
-            let mut unavailable = self.unavailable.lock().expect("Synapse lane availability");
-            if let Some(retry) = unavailable.as_mut() {
-                let now = Instant::now();
+            if state.retry_at.is_some_and(|retry_at| now < retry_at) {
+                return Err(PinFailure::Failed(Skipped("unknown_module".into())));
+            }
+            if let Some(retry) = &mut state.unavailable {
                 if now < retry.at {
                     return Err(PinFailure::Unadmitted);
                 }
@@ -763,69 +775,90 @@ impl SynapseCatalog {
                     listing: true,
                 };
             }
-        }
-        let result = match listing.await.map_err(Skipped).and_then(pin) {
-            Ok(Some(pin)) => Ok(pin),
-            Err(error) => Err(error),
-            Ok(None) => {
-                let retry = NoLaneRetry {
-                    at: Instant::now() + PIN_REUSE,
-                    listing: false,
-                };
-                {
-                    let mut unavailable =
-                        self.unavailable.lock().expect("Synapse lane availability");
+            (state.pin_generation, state.retry_at)
+        };
+        let reply = listing.await.map_err(Skipped);
+        let retry = {
+            let mut state = self.state.lock().expect("Synapse catalog state");
+            let previous_lane = state.pinned.as_ref().map(|(pin, _)| pin.lane.as_str());
+            match reply.and_then(|value| pin_keeping(value, previous_lane)) {
+                Ok(Some(pin)) => {
+                    state.pinned = Some((pin.clone(), Instant::now()));
+                    state.pin_generation += 1;
+                    state.unavailable = None;
+                    state.retry_at = None;
+                    return Ok(pin);
+                }
+                Ok(None) => {
+                    // A pin published during the list wins over an empty
+                    // snapshot, even if scoring has already forgotten it.
+                    if state.pin_generation != generation {
+                        return state
+                            .pinned
+                            .as_ref()
+                            .map(|(pin, _)| pin.clone())
+                            .ok_or(PinFailure::Unadmitted);
+                    }
                     // Initial lists can overlap before we know that no lane
                     // serves. Only one of their answers starts a diagnostic.
-                    if unavailable.is_some_and(|known| !known.listing && Instant::now() < known.at)
+                    let now = Instant::now();
+                    if state
+                        .unavailable
+                        .is_some_and(|known| !known.listing && now < known.at)
                     {
                         return Err(PinFailure::Unadmitted);
                     }
-                    *unavailable = Some(retry);
+                    let retry = NoLaneRetry {
+                        at: now + PIN_REUSE,
+                        listing: false,
+                    };
+                    state.pinned = None;
+                    state.unavailable = Some(retry);
+                    retry
                 }
-                self.forget();
-                let cause =
-                    catalog_diagnostics::diagnose(diagnostic, deadline, MODEL, &LANE_ORDER).await;
-                if *self.unavailable.lock().expect("Synapse lane availability") == Some(retry) {
-                    let mut fallback = self.fallback.lock().expect("Synapse state");
-                    let next = Fallback::NoLane(cause);
-                    if *fallback != next {
-                        if let Fallback::NoLane(cause) = &next {
-                            log_no_lane(module, cause);
-                        }
-                        *fallback = next;
+                Err(Skipped(code)) => {
+                    state.pinned = None;
+                    state.unavailable = None;
+                    if code == "unknown_module" && state.retry_at == previous_retry {
+                        // A restart can look like an absent module for a few seconds.
+                        // Probe after 30 seconds; a refusal within 10 minutes of that
+                        // retry time backs off for 10 minutes. An older refusal starts
+                        // over at 30 seconds so separate restarts do not escalate.
+                        // Concurrent refusals from the same probe window count only once.
+                        let now = Instant::now();
+                        let delay = if previous_retry.is_some_and(|retry_at| {
+                            now.saturating_duration_since(retry_at) < Duration::from_secs(600)
+                        }) {
+                            600
+                        } else {
+                            30
+                        };
+                        state.retry_at = Some(now + Duration::from_secs(delay));
                     }
+                    return Err(PinFailure::Failed(Skipped(code)));
                 }
-                return Err(PinFailure::Unadmitted);
             }
         };
-        *self.unavailable.lock().expect("Synapse lane availability") = None;
-        *self.pinned.lock().expect("Synapse pin") = result
-            .as_ref()
-            .ok()
-            .map(|pin| (pin.clone(), tokio::time::Instant::now()));
-        let mut retry_at = self.retry_at.lock().expect("Synapse availability");
-        match &result {
-            Ok(_) => *retry_at = None,
-            Err(Skipped(code)) if code == "unknown_module" && *retry_at == previous => {
-                // A restart can look like an absent module for a few seconds.
-                // Probe after 30 seconds; a refusal within 10 minutes of that
-                // retry time backs off for 10 minutes. An older refusal starts
-                // over at 30 seconds so separate restarts do not escalate.
-                // Concurrent refusals from the same probe window count only once.
-                let now = tokio::time::Instant::now();
-                let delay = if previous.is_some_and(|retry_at| {
-                    now.saturating_duration_since(retry_at) < Duration::from_secs(600)
-                }) {
-                    600
-                } else {
-                    30
-                };
-                *retry_at = Some(now + Duration::from_secs(delay));
+        // Deliberately wait for the cause here, but spend only the remainder
+        // of the caller's existing pin budget.
+        let cause = catalog_diagnostics::diagnose(diagnostic, deadline, MODEL, &LANE_ORDER).await;
+        if self
+            .state
+            .lock()
+            .expect("Synapse catalog state")
+            .unavailable
+            == Some(retry)
+        {
+            let mut fallback = self.fallback.lock().expect("Synapse state");
+            let next = Fallback::NoLane(cause);
+            if *fallback != next {
+                if let Fallback::NoLane(cause) = &next {
+                    log_no_lane(module, cause);
+                }
+                *fallback = next;
             }
-            _ => {}
         }
-        result.map_err(PinFailure::Failed)
+        Err(PinFailure::Unadmitted)
     }
 }
 
@@ -874,7 +907,14 @@ fn unwrap_reply(value: Value) -> Result<Value, Skipped> {
 /// self-check runs on its first request, so waiting for `certified` would
 /// never send that request. A lane whose check failed stops being
 /// `enabled`, and its calls answer a typed refusal.
+/// `Ok(None)` means no lane is admitted. A malformed catalog (missing or
+/// invalid epoch or model array), or malformed pin data on the selected
+/// admitted row, gives `Err(catalog_validation)` instead.
 pub fn pin(reply: Value) -> Result<Option<Pinned>, Skipped> {
+    pin_keeping(reply, None)
+}
+
+fn pin_keeping(reply: Value, previous_lane: Option<&str>) -> Result<Option<Pinned>, Skipped> {
     let body = unwrap_reply(reply)?;
     let invalid = || Skipped("catalog_validation".into());
     let table_epoch = body["table_epoch"]
@@ -882,14 +922,18 @@ pub fn pin(reply: Value) -> Result<Option<Pinned>, Skipped> {
         .filter(|epoch| epoch.unsigned_abs() < (1u64 << 53))
         .ok_or_else(invalid)?;
     let models = body["models"].as_array().ok_or_else(invalid)?;
-    let lane_ids = LANE_ORDER.map(|backend| format!("{MODEL}-{backend}"));
-    let mut candidates = lane_ids.iter().flat_map(|lane| {
-        models
+    let admitted = |lane: &str| {
+        models.iter().find(|row| {
+            row["model_id"].as_str() == Some(lane)
+                && row["serving_admission"].as_str() == Some("enabled")
+        })
+    };
+    let model = previous_lane.and_then(admitted).or_else(|| {
+        LANE_ORDER
             .iter()
-            .filter(move |row| row["model_id"].as_str() == Some(lane.as_str()))
+            .find_map(|backend| admitted(&format!("{MODEL}-{backend}")))
     });
-    let Some(model) = candidates.find(|row| row["serving_admission"].as_str() == Some("enabled"))
-    else {
+    let Some(model) = model else {
         return Ok(None);
     };
     let fingerprints = model["fingerprints"].as_array().ok_or_else(invalid)?;

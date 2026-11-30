@@ -180,6 +180,7 @@ struct Choice {
     ignored_logged: bool,
     /// A diagnostic belongs to this choice, not to the caller that found it.
     diagnostic: Option<tokio::task::JoinHandle<()>>,
+    /// The last lookup's actual start. Skip another lookup within a minute.
     diagnostic_started: Option<Instant>,
 }
 

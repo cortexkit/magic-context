@@ -102,6 +102,7 @@ struct Modules {
     lanes: Mutex<Vec<Value>>,
     calls: Mutex<Vec<(String, String)>>,
     score_requests: Mutex<Vec<Vec<u8>>>,
+    list_error: Mutex<Option<&'static str>>,
     details: Mutex<Result<Value, String>>,
     details_delay: Duration,
 }
@@ -125,6 +126,7 @@ impl Modules {
             lanes: Mutex::new(lanes),
             calls: Mutex::new(Vec::new()),
             score_requests: Mutex::new(Vec::new()),
+            list_error: Mutex::new(None),
             details: Mutex::new(Err("unknown_method".into())),
             details_delay: Duration::ZERO,
         }
@@ -207,6 +209,9 @@ impl RunnerClient for Modules {
         match method {
             "models.list" => {
                 assert_eq!(params, json!({}));
+                if let Some(error) = *self.list_error.lock().unwrap() {
+                    return Err(error.into());
+                }
                 Ok(json!({"result": {"table_epoch": 1, "models": *lanes}}))
             }
             "rerank.score" => {
@@ -241,6 +246,91 @@ impl RunnerClient for Modules {
             }
             _ => Err("unknown_method".into()),
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn rv1130_tip_chosen_lane_is_kept_while_it_serves() {
+    let module = "rerank-sticky-lane";
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let client = Modules::with_lanes(module, vec![lane(VULKAN, "enabled", 'c')]);
+    let settings = Settings {
+        rerank: Reranker::Synapse(module.into()),
+        ..Settings::default()
+    };
+    for delay in [0, 30, 31] {
+        tokio::time::advance(Duration::from_secs(delay)).await;
+        let answer = session
+            .tool(&client, &settings, "ctx_search", &query())
+            .await
+            .unwrap();
+        assert!(zebra_first(&answer), "{answer}");
+        *client.lanes.lock().unwrap() =
+            vec![lane(VULKAN, "enabled", 'c'), lane(CUDA, "enabled", 'b')];
+    }
+    assert_eq!(client.scored_models(), [VULKAN, VULKAN, VULKAN]);
+    assert_eq!(
+        client.calls(),
+        calls_to(
+            module,
+            &[
+                "models.list",
+                "rerank.score",
+                "rerank.score",
+                "models.list",
+                "rerank.score"
+            ]
+        )
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn rv1130_tip_unchanged_no_lane_cause_is_logged_once_across_a_failed_relist() {
+    for (module, error, backoff) in [
+        ("rerank-cause-across-error", "deadline_exceeded", 0),
+        ("rerank-cause-across-backoff", "unknown_module", 30),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = search_session(dir.path());
+        let client = Modules::with_lanes(module, vec![lane(METAL, "disabled", 'a')]);
+        let settings = Settings {
+            rerank: Reranker::Synapse(module.into()),
+            ..Settings::default()
+        };
+        let output = crate::test_log::capture();
+        for (delay, failure) in [(0, None), (60, Some(error)), (0, None), (backoff, None)] {
+            tokio::time::advance(Duration::from_secs(delay)).await;
+            *client.list_error.lock().unwrap() = failure;
+            let answer = session
+                .tool(&client, &settings, "ctx_search", &query())
+                .await
+                .unwrap();
+            assert!(!zebra_first(&answer), "{answer}");
+        }
+        assert_eq!(
+            client.calls(),
+            calls_to(
+                module,
+                &[
+                    "models.list",
+                    "models.catalog",
+                    "models.list",
+                    "models.list",
+                    "models.catalog"
+                ]
+            )
+        );
+        let text = output.text();
+        assert_eq!(
+            text.lines().filter(|line| line.contains(module)).count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains("lists no lane for the model that admits requests"),
+            "{text}"
+        );
     }
 }
 

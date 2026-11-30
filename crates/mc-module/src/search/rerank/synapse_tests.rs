@@ -52,6 +52,104 @@ fn catalog() -> Result<Value, String> {
     ]}}))
 }
 
+fn lane_catalog(metal: bool, vulkan: bool, fingerprint: Value) -> Result<Value, String> {
+    let admission = |enabled| if enabled { "enabled" } else { "disabled" };
+    Ok(json!({"result": {"table_epoch": 8, "models": [
+        {"model_id": "gte-reranker-modernbert-base-vulkan", "serving_admission": admission(vulkan), "fingerprints": fingerprint},
+        {"model_id": "gte-reranker-modernbert-base-metal", "serving_admission": admission(metal), "fingerprints": ["b".repeat(64)]},
+        {"model_id": "gte-reranker-modernbert-base-cuda", "serving_admission": "enabled", "fingerprints": ["c".repeat(64)]}
+    ]}}))
+}
+
+#[tokio::test(start_paused = true)]
+async fn lane_order_applies_when_the_previous_lane_is_no_longer_admitted() {
+    let cache = SynapseCatalog::new();
+    assert_eq!(
+        cache.pin(std::future::ready(catalog())).await.unwrap().lane,
+        "gte-reranker-modernbert-base-metal"
+    );
+    tokio::time::advance(PIN_REUSE).await;
+    let pin = cache
+        .pin(std::future::ready(lane_catalog(
+            false,
+            true,
+            json!(["a".repeat(64)]),
+        )))
+        .await
+        .unwrap();
+    assert_eq!(pin.lane, "gte-reranker-modernbert-base-cuda");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forgotten_lane_is_no_longer_preferred_and_a_kept_lane_must_validate() {
+    for forgotten in [false, true] {
+        let cache = SynapseCatalog::new();
+        let client = FakeSynapse::new([
+            Ok(json!({"result": {"table_epoch": 7, "models": [
+                {"model_id": "gte-reranker-modernbert-base-vulkan", "serving_admission": "enabled", "fingerprints": ["a".repeat(64)]}
+            ]}})),
+            lane_catalog(true, true, json!(["a".repeat(64), "b".repeat(64)])),
+        ]);
+        assert_eq!(
+            cache.pin(client.call("models.list")).await.unwrap().lane,
+            "gte-reranker-modernbert-base-vulkan"
+        );
+        if forgotten {
+            cache.forget();
+            assert_eq!(
+                cache.pin(client.call("models.list")).await.unwrap().lane,
+                "gte-reranker-modernbert-base-metal"
+            );
+        } else {
+            tokio::time::advance(PIN_REUSE).await;
+            assert_eq!(
+                cache.pin(client.call("models.list")).await,
+                Err(PinFailure::Failed(Skipped("catalog_validation".into())))
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_no_lane_listing_cannot_discard_a_newer_pin_or_start_a_hold() {
+    for forgotten in [false, true] {
+        let cache = SynapseCatalog::new();
+        let output = crate::test_log::capture();
+        let started = tokio::sync::Notify::new();
+        let old = cache.pin_from(
+            SYNAPSE_MODULE,
+            async {
+                started.notify_one();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Ok(json!({"result": {"table_epoch": 7, "models": []}}))
+            },
+            async { panic!("a superseded listing must not look up a cause") },
+            Instant::now() + SYNAPSE_DEADLINE,
+        );
+        let new = async {
+            started.notified().await;
+            let pin = cache.pin(std::future::ready(catalog())).await.unwrap();
+            if forgotten {
+                cache.forget();
+            }
+            pin
+        };
+        let (old, new) = tokio::join!(old, new);
+        let client = FakeSynapse::new([catalog()]);
+        if forgotten {
+            assert_eq!(old, Err(PinFailure::Unadmitted));
+        } else {
+            assert_eq!(old, Ok(new.clone()));
+            assert_eq!(cache.pin(client.call("models.list")).await, Ok(new));
+            assert_eq!(client.calls(), 0);
+            cache.forget();
+        }
+        assert_eq!(output.text(), "");
+        assert!(cache.pin(client.call("models.list")).await.is_ok());
+        assert_eq!(client.calls(), 1, "the late answer must not start a hold");
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn unknown_module_probes_after_thirty_seconds_then_ten_minutes() {
     let cache = SynapseCatalog::new();
