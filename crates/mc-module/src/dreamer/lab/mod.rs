@@ -5,6 +5,7 @@
 
 mod frozen;
 mod git;
+mod history_record;
 mod persona;
 mod ranking;
 mod spec;
@@ -36,7 +37,7 @@ use crate::child_scopes::{WorkerScope, WorkerScopeGuard, LAB_WORKER_SCOPE};
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::routing::{self, Router};
-use crate::search::lab::{History, HistoryScope};
+use crate::search::lab::{History, HistoryScope, PersonSnapshot, ORDER_REMOVED};
 use crate::summary::fit::Window;
 use crate::summary::run::{ObservedSend, PlanRun};
 
@@ -45,6 +46,9 @@ use spec::{Route, Spec, Tool};
 
 static RUNS: AtomicU64 = AtomicU64::new(0);
 const AFT_PROVIDER: &str = "aft";
+const HISTORY_SEARCH_TIMEOUT: &str = "history_search timed out; narrow the query";
+type Snapshot = Arc<Mutex<PersonSnapshot>>;
+type SnapshotReady = tokio::sync::watch::Receiver<Option<Result<Snapshot, String>>>;
 const OWN_NAMES: [&str; 5] = [
     "git_read",
     "memory_search",
@@ -130,6 +134,8 @@ pub(crate) struct Lab {
     persona: persona::Persona,
     store: Mutex<rusqlite::Connection>,
     history: History,
+    history_record: Mutex<history_record::Record>,
+    person_snapshot: tokio::sync::OnceCell<SnapshotReady>,
     embedding: Option<crate::embedding::Provider>,
     ranking: ranking::Runtime,
     tools: Vec<Value>,
@@ -356,6 +362,8 @@ impl Lab {
             persona,
             store: Mutex::new(store),
             history,
+            history_record: Mutex::default(),
+            person_snapshot: tokio::sync::OnceCell::new(),
             embedding,
             ranking: ranking::Runtime::default(),
             tools,
@@ -636,13 +644,15 @@ impl Lab {
         self.called_tool.load(Ordering::Acquire)
     }
 
-    fn active_merge(&self, id: i64) -> Result<bool, String> {
-        self.store.lock().expect("frozen store").query_row(
+    fn active_merge(&self, conn: &rusqlite::Connection, id: i64) -> Result<bool, String> {
+        conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM memories WHERE id=?1 AND level='project' AND owner_id=?2
               AND status IN ('active','permanent') AND superseded_by_memory_id IS NULL
               AND (expires_at IS NULL OR expires_at > ?3))",
-            rusqlite::params![id, self.spec.project, crate::memory_writes::now_ms()], |row| row.get(0),
-        ).map_err(|e| format!("checking merge destination {id}: {e}"))
+            rusqlite::params![id, self.spec.project, crate::memory_writes::now_ms()],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("checking merge destination {id}: {e}"))
     }
 
     pub(crate) async fn tool(self: Arc<Self>, name: &str, input: Value) -> Result<String, String> {
@@ -714,54 +724,145 @@ impl Lab {
         input: Value,
         summaries_only: bool,
     ) -> Result<String, String> {
-        const TIMEOUT: &str = "history_search timed out; narrow the query";
+        if input.get("order").is_some() {
+            return Err(ORDER_REMOVED.into());
+        }
+        let created = input
+            .get("about_memory")
+            .map(|id| {
+                id.as_i64()
+                    .and_then(|id| self.memories.created.get(&id).copied())
+                    .ok_or("about_memory must name a memory in your set")
+            })
+            .transpose()?
+            .filter(|created| *created != 0);
+        const TIMEOUT: &str = HISTORY_SEARCH_TIMEOUT;
         let deadline = Instant::now() + frozen::SEARCH_LIMIT;
         let query = query_text(&input).to_owned();
-        let can_rerank =
-            self.spec.rerank && input.get("order").is_none_or(|order| order == "relevance");
-        let (embedded, scorer) = tokio::join!(
+        let (embedded, scorer, people) = tokio::join!(
             tokio::time::timeout_at(deadline.into(), self.embed(&query)),
             async {
-                if can_rerank {
+                if self.spec.rerank {
                     self.ranking.prepare(&query, deadline).await
                 } else {
                     None
                 }
             },
+            self.person_snapshot(deadline),
         );
         let embedded = embedded.map_err(|_| TIMEOUT.to_owned())?;
+        let people = people?;
         let pool = scorer.as_ref().map(ranking::Scorer::pool);
         let mut prepared = self
             .clone()
             .read_frozen(deadline, TIMEOUT, move |lab, conn| {
-                lab.history
-                    .prepare(conn, &input, semantic(&embedded), pool, summaries_only)
+                let mut people = people.lock().expect("lab person snapshot");
+                frozen::search_with_limit(
+                    &mut people.index,
+                    deadline.saturating_duration_since(Instant::now()),
+                    TIMEOUT,
+                    |people| {
+                        lab.history.prepare(
+                            conn,
+                            &input,
+                            semantic(&embedded),
+                            pool,
+                            summaries_only,
+                            people,
+                        )
+                    },
+                )
             })
             .await?;
         if let Some(scorer) = scorer {
             scorer.apply(&query, &mut prepared, deadline).await;
         }
-        Ok(if summaries_only {
-            prepared.render_two_summaries(&self.history.scope)
+        let reason = if !self.spec.rerank {
+            "disabled"
+        } else if !crate::search::rerank::is_prose_query(&query) {
+            "not_prose"
         } else {
-            prepared.render(&self.history.scope)
-        })
+            "unavailable"
+        };
+        let mut record = self.history_record.lock().expect("lab history record");
+        let result = prepared.render(
+            &self.history.scope,
+            self.spec.relevance_floor,
+            summaries_only,
+            created,
+            |reference| record.mark(reference),
+            reason,
+        );
+        #[derive(Serialize)]
+        struct Line<'a> {
+            query: &'a str,
+            #[serde(flatten)]
+            result: crate::search::lab::SearchLog,
+        }
+        history_record::log(
+            &self.spec.out_dir,
+            &Line {
+                query: &query,
+                result: result.log,
+            },
+        )?;
+        record.shown.extend(result.shown);
+        Ok(result.text)
+    }
+
+    async fn person_snapshot(self: &Arc<Self>, deadline: Instant) -> Result<Snapshot, String> {
+        let mut ready = self
+            .person_snapshot
+            .get_or_init(|| async {
+                let (send, receive) = tokio::sync::watch::channel(None);
+                let lab = self.clone();
+                // The build uses its own connection. A tool timeout leaves it in
+                // flight for the next search without blocking reads of the store.
+                tokio::task::spawn_blocking(move || {
+                    let snapshot = frozen::open(&lab.spec.store).and_then(|conn| {
+                        let snapshot = PersonSnapshot::build(&conn, &lab.history, || {
+                            lab.stopped.load(Ordering::Acquire)
+                        })?;
+                        history_record::log(
+                            &lab.spec.out_dir,
+                            &json!({"person_snapshot":snapshot.stats}),
+                        )?;
+                        Ok(Arc::new(Mutex::new(snapshot)))
+                    });
+                    drop(lab);
+                    let _ = send.send(Some(snapshot));
+                });
+                receive
+            })
+            .await
+            .clone();
+        let snapshot = tokio::time::timeout_at(deadline.into(), ready.wait_for(Option::is_some))
+            .await
+            .map_err(|_| HISTORY_SEARCH_TIMEOUT.to_owned())?
+            .map_err(|_| HISTORY_SEARCH_TIMEOUT.to_owned())?;
+        snapshot.as_ref().expect("snapshot build finished").clone()
     }
 
     async fn history_read(self: Arc<Self>, input: Value) -> Result<String, String> {
-        self.read_frozen(
-            Instant::now() + frozen::SEARCH_LIMIT,
-            "history_read timed out; narrow the date range",
-            move |lab, conn| {
-                crate::search::lab::history_read(
-                    conn,
-                    &lab.spec.project,
-                    &lab.history.scope,
-                    &input,
-                )
-            },
-        )
-        .await
+        let read = self
+            .clone()
+            .read_frozen(
+                Instant::now() + frozen::SEARCH_LIMIT,
+                "history_read timed out; narrow the date range",
+                move |lab, conn| {
+                    crate::search::lab::history_read(
+                        conn,
+                        &lab.spec.project,
+                        &lab.history.scope,
+                        &input,
+                    )
+                },
+            )
+            .await?;
+        let mut record = self.history_record.lock().expect("lab history record");
+        record.opened.extend(read.opened);
+        record.opened_people.extend(read.opened_person);
+        Ok(read.text)
     }
 
     async fn read_frozen<T: Send + 'static>(
@@ -795,13 +896,34 @@ impl Lab {
             if lab.stopped.load(Ordering::Acquire) {
                 return Err("the dreamer lab has ended".into());
             }
+            let conn = lab.store.lock().expect("frozen store");
+            let record = lab.history_record.lock().expect("lab history record");
             verdicts::submit(
                 &lab.spec.out_dir,
                 &lab.spec.memory_ids,
                 &mut current,
                 input,
                 lab.spec.confirm_record_removals,
-                |id| lab.active_merge(id),
+                |id| lab.active_merge(&conn, id),
+                &|id, citation| {
+                    let reference = if let Some(citation) = citation {
+                        Some(
+                            lab.history
+                                .scope
+                                .citation(&conn, &lab.spec.project, citation)?,
+                        )
+                    } else {
+                        lab.memories
+                            .origins
+                            .get(&id)
+                            .map(|(session, origin)| origin.reference(&lab.history.scope, session))
+                    };
+                    let opened = reference.as_ref().is_some_and(|reference| {
+                        record.opened.contains(reference)
+                            || record.opened_people.contains(reference)
+                    });
+                    Ok((reference, opened))
+                },
             )
         })
         .await
@@ -821,8 +943,9 @@ impl Lab {
     async fn removal_evidence(self: Arc<Self>, id: i64) -> (String, String) {
         let deadline = Instant::now() + frozen::SEARCH_LIMIT;
         let frozen = self.clone().read_frozen(deadline, "reading the origin timed out", move |lab, conn| {
-            let origin = lab.memories.origins.get(&id).map(|(session, origin)| origin.render(conn, &lab.history.scope, session))
-                .transpose()?.unwrap_or_else(|| "No origin summary could be located.".into());
+            let origin = lab.memories.origins.get(&id).map(|(session, origin)| {
+                Ok::<_, String>((origin.reference(&lab.history.scope, session), origin.render(conn, &lab.history.scope, session)?))
+            }).transpose()?;
             let content: String = conn.query_row("SELECT content FROM memories WHERE id = ?1 AND level = 'project' AND owner_id = ?2",
                 rusqlite::params![id, lab.spec.project], |row| row.get(0)).map_err(|e| format!("reading frozen memory {id}: {e}"))?;
             Ok((origin, content))
@@ -830,9 +953,21 @@ impl Lab {
         match frozen {
             Ok((origin, content)) => {
                 let summaries = self
-                    .history_search(json!({"query":content,"order":"newest"}), true)
+                    .clone()
+                    .history_search(json!({"query":content,"about_memory":id}), true)
                     .await
                     .unwrap_or_else(|error| format!("## Summaries\nUnavailable: {error}"));
+                let origin = origin.map_or_else(
+                    || "No origin summary could be located.".into(),
+                    |(reference, origin)| {
+                        self.history_record
+                            .lock()
+                            .expect("lab history record")
+                            .opened
+                            .insert(reference);
+                        origin
+                    },
+                );
                 (origin, summaries)
             }
             Err(error) => (
@@ -1101,13 +1236,13 @@ Retrieval matches by meaning as well as by words, so write `query` as the questi
 - "what did the person decide about squash merges?"  (a ruling)
 - Not: "nightly build publish stop"
 
-`from` and `to` bound the dates. `order: newest` returns the most recent matches first; use it to learn what was done last about a subject. Each summary hit has a `ref`; `history_read` shows that summary in full."#,
+Each group lists the most relevant hits first, and under them the newest hits that are still about the subject. A hit is a title and a few lines, not the record: `history_read` shows a summary in full, by the hit's `ref`. `from` and `to` bound the dates. Give `about_memory` when the search is for one memory of your set; hits older than that memory are then marked."#,
             json!({"type":"object","additionalProperties":false,"required":["query"],"properties":{
                 "query":{"type":"string","description":"The question you want answered, as a full sentence."},
                 "from":{"type":"string","description":"Inclusive start date (YYYY-MM-DD in UTC, or a full ISO datetime)."},
                 "to":{"type":"string","description":"Inclusive end date (YYYY-MM-DD in UTC, or a full ISO datetime)."},
                 "limit":{"type":"integer","minimum":1,"maximum":3,"default":1,"description":"1 to 3. Each step adds 4 summaries, 4 of the person's messages and 3 commits."},
-                "order":{"type":"string","enum":["relevance","newest"],"default":"relevance","description":"Use newest to learn what was done most recently about the subject."},
+                "about_memory":{"type":"integer","description":"Id of the memory in your set that this search is for. Hits dated before that memory was written are marked."},
                 "include_agent":{"type":"boolean","default":false,"description":"Also return the agent's own messages. Off by default, because summaries and the person's messages carry the decisions."}
             }}),
             true,
@@ -1132,11 +1267,11 @@ Retrieval matches by meaning as well as by words, so write `query` as the questi
         } else {
             "`from` and `to` dates"
         };
-        let description = format!("Read summaries of past work in full. Give the `ref` of a `history_search` summary or of a memory's `origin`, or {dates}.");
+        let description = format!("Read summaries of past work in full. Give the `ref` of a `history_search` summary or of a memory's `origin`, or {dates}. The ref of a person's message from a search result also works as `ref`: you get that message and the summary of the work it belongs to.");
         add("history_read", description.as_str(), schema, true)?;
     }
     if spec.tools.contains(&Tool::Submit) {
-        add("submit", "Record verdicts for some lab memories. Supply reasoning for every verdict except keep. Later calls may replace an earlier verdict for the same id.", verdicts::schema(spec.confirm_record_removals, scope.labels().is_some()), false)?;
+        add("submit", "Record verdicts for some lab memories. Every keep says in `checked` what you looked at; every other verdict gives its reasoning. Later calls may replace an earlier verdict for the same id.", verdicts::schema(spec.confirm_record_removals, scope.labels().is_some()), false)?;
     }
     Ok(tools)
 }

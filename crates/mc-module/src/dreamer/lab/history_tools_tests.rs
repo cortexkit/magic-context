@@ -255,8 +255,10 @@ async fn history_references_stay_short_from_prompt_to_saved_verdict() {
             dates["session"] = json!(label);
         }
         let mut verdict = verdict(7, "Spring cleaning");
-        verdict["evidence"] =
-            json!([{"kind":"history","ref":citation,"shows":"sharedterm early summary"}]);
+        verdict["evidence"] = json!([
+            {"kind":"history","ref":citation,"shows":"sharedterm early summary"},
+            {"kind":"commit","ref":"abc123","shows":"The project commit corroborates the record."}
+        ]);
         let client = fixture.run(spec, Ends::LabTools(vec![
             json!({"name":"history_search", "arguments":{"query":"sharedterm","include_agent":true}}),
             json!({"name":"history_read", "arguments":{"ref":format!("  {reference}\n")}}),
@@ -624,7 +626,7 @@ async fn submit_accepts_not_found_evidence_with_a_free_text_ref() {
     let mut entry = removal(7, "retire");
     reasoning(&mut entry);
     entry["evidence"] = json!([{
-        "kind":"not_found", "ref":"Searched the 0.50 checkout for write_snapshot.",
+        "kind":"not_found", "ref":"Searched the 0.50 checkout for write_snapshot.", "scope":"repository",
         "shows":"There is no remaining call to write_snapshot."
     }]);
     lab.clone()
@@ -634,10 +636,18 @@ async fn submit_accepts_not_found_evidence_with_a_free_text_ref() {
     assert_eq!(fixture.output("verdicts.json"), json!([entry]));
     assert_eq!(
         properties["kind"]["enum"],
-        json!(["file", "commit", "memory", "history", "doc", "not_found"])
+        json!([
+            "file",
+            "code",
+            "commit",
+            "memory",
+            "history",
+            "doc",
+            "not_found"
+        ])
     );
-    assert_eq!(properties["kind"]["description"], "Type of source being cited. Use not_found when the proof is that something does not exist.");
-    assert_eq!(properties["ref"]["description"], "Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as history:s2:165002-165159, using the ref you were shown after `history:`. For not_found, the search you ran and where you ran it.");
+    assert_eq!(properties["kind"]["description"], "Type of source being cited. `code` and `file` mean the same. Use not_found when the proof is that something does not exist.");
+    assert_eq!(properties["ref"]["description"], "Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as history:s2:165002-165159, using the ref you were shown after `history:`. Cite one of the person's messages the same way, with the message's ref. Either must be one you opened with history_read. For not_found, the search you ran and where you ran it.");
 }
 
 #[tokio::test]
@@ -664,7 +674,7 @@ async fn submit_confirmation_off_preserves_the_reply_and_file_shape() {
 }
 
 #[tokio::test]
-async fn submit_record_challenges_include_bounded_origins_and_newest_summaries_and_settle_once() {
+async fn submit_record_challenges_include_bounded_origins_and_relevant_summaries_and_settle_once() {
     let fixture = Fixture::new();
     let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
     let origin = format!("Origin detail {} not sent", "é".repeat(4050));
@@ -709,6 +719,7 @@ async fn submit_record_challenges_include_bounded_origins_and_newest_summaries_a
     }
     let mut confirmed = retire.clone();
     confirmed["confirmed"] = json!(true);
+    confirmed["evidence"] = json!([{"kind":"history", "ref":"history:s2:1-4", "shows":"I checked the printed origin."}]);
     let mut changed = merge.clone();
     changed["new_text"] = json!("Different merge wording");
     let client = fixture
@@ -750,14 +761,10 @@ async fn submit_record_challenges_include_bounded_origins_and_newest_summaries_a
             .count(),
         4000 - "Origin detail ".len()
     );
-    let snippets = first.split_once("## Summaries\n").unwrap().1;
+    let snippets = group(first, "Summaries");
     assert_eq!(snippets.matches("Snippet:").count(), 2, "{snippets}");
     assert!(
-        snippets
-            .lines()
-            .next()
-            .unwrap()
-            .contains("title=Newer decision date=1970-01-02 ref=s1:50-50"),
+        snippets.contains("title=Newer decision date=1970-01-02 ref=s1:50-50"),
         "{snippets}"
     );
     let second = answer(&replies, 1);

@@ -7,12 +7,17 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
 use serde_json::Value;
 
 use super::{messages, rerank, sources, text, Hit};
 
+mod people;
+pub(crate) use people::PersonSnapshot;
+
 // Bound the relevance ranking before sorting by date so newest stays about the subject.
 const NEWEST_RANK_LIMIT: usize = 30;
+pub(crate) const ORDER_REMOVED: &str = "order was removed; every result now lists the most relevant hits and, under them, the newest hits that are about the subject";
 
 pub(crate) fn memory_search(
     conn: &Connection,
@@ -430,8 +435,13 @@ impl History {
         input: &Value,
         semantic: Option<sources::Semantic<'_>>,
     ) -> Result<String, String> {
-        self.prepare(conn, input, semantic, None, false)
-            .map(|prepared| prepared.render(&self.scope))
+        let people = PersonSnapshot::build(conn, self, || false)?;
+        self.prepare(conn, input, semantic, None, false, &people.index)
+            .map(|prepared| {
+                prepared
+                    .render(&self.scope, None, false, None, |_| "", "unavailable")
+                    .text
+            })
     }
 
     pub(crate) fn prepare(
@@ -441,38 +451,26 @@ impl History {
         semantic: Option<sources::Semantic<'_>>,
         rerank_pool: Option<usize>,
         summaries_only: bool,
+        person_index: &Connection,
     ) -> Result<PreparedHistory, String> {
+        if input.get("order").is_some() {
+            return Err(ORDER_REMOVED.into());
+        }
         let query = checked_query(
             "history_search",
             input,
-            &["from", "to", "include_agent", "order"],
+            &["from", "to", "include_agent", "about_memory"],
         )?;
-        let newest = match input.get("order") {
-            None => false,
-            Some(order) => match order.as_str() {
-                Some("relevance") => false,
-                Some("newest") => true,
-                _ => return Err("history_search order must be relevance or newest".into()),
-            },
-        };
         let dates = super::date_range(input)?;
-        let rerank_pool = rerank_pool.filter(|_| !newest);
         let multiplier = limit(input, 1, 3);
         let limit = 4 * multiplier;
-        let depth = (limit * 3).max(super::DEFAULT_LIMIT);
-        let depth = if newest {
-            depth.max(NEWEST_RANK_LIMIT)
-        } else if rerank_pool.is_some() {
-            depth.max(rerank::LANE_LIMIT)
-        } else {
-            depth
-        };
+        let depth = (limit * 3).max(super::DEFAULT_LIMIT).max(NEWEST_RANK_LIMIT);
+        let depth = depth.max(rerank_pool.map_or(0, |pool| pool.max(rerank::LANE_LIMIT)));
         let summary_query = SummaryQuery {
             query,
             limit: depth,
             dates,
             semantic,
-            newest,
         };
         let include_agent = input["include_agent"].as_bool().unwrap_or(false);
         let project = &self.project;
@@ -486,7 +484,6 @@ impl History {
             if session.ambiguous {
                 skipped += 1;
             } else if !summaries_only {
-                let reach = messages::reach(conn, &mut coverage, &session.id, dates);
                 let raw = messages::Query {
                     text: query,
                     limit: depth,
@@ -495,13 +492,14 @@ impl History {
                     visible: None,
                 };
                 people.extend(raw_hits(
-                    conn,
+                    person_index,
                     session,
                     &raw,
-                    &reach,
+                    &messages::Reach::Mapped,
                     messages::LabRole::Person,
                 )?);
                 if include_agent {
+                    let reach = messages::reach(conn, &mut coverage, &session.id, dates);
                     agents.extend(raw_hits(
                         conn,
                         session,
@@ -514,9 +512,9 @@ impl History {
             summaries.extend(summary_hits(conn, project, session, &summary_query)?);
         }
         drop(coverage);
-        rank_across_sessions(&mut summaries, newest);
-        rank_across_sessions(&mut people, newest);
-        rank_across_sessions(&mut agents, newest);
+        rank_across_sessions(&mut summaries);
+        rank_across_sessions(&mut people);
+        rank_across_sessions(&mut agents);
         let commit_limit = 3 * multiplier;
         let mut halves = rerank_pool.is_some().then(sources::Halves::default);
         let mut commits = if summaries_only {
@@ -532,17 +530,11 @@ impl History {
                 halves.as_mut(),
             )
         };
-        if newest {
-            newest_first(&mut summaries, |hit| hit.date.last_day());
-            newest_first(&mut people, |hit| hit.date.end());
-            newest_first(&mut agents, |hit| hit.date.end());
-            newest_first(&mut commits, |hit| hit.committed_at);
-        }
-        let keep = |page: usize| page.max(rerank_pool.unwrap_or(0));
-        summaries.truncate(keep(limit));
-        people.truncate(keep(limit));
-        agents.truncate(keep(limit));
-        commits.truncate(keep(commit_limit));
+        let keep = NEWEST_RANK_LIMIT.max(rerank_pool.unwrap_or(0));
+        summaries.truncate(keep);
+        people.truncate(keep);
+        agents.truncate(keep);
+        commits.truncate(keep);
         for hit in &mut summaries {
             if let Hit::Chunk(chunk) = &mut hit.hit {
                 if chunk.snippet.is_none() {
@@ -556,10 +548,11 @@ impl History {
                 }
             }
         }
-        let mut groups = vec![Group::new("Summaries", limit, summaries)];
+        let mut groups = vec![Group::new("summaries", "Summaries", limit, summaries)];
         if !summaries_only {
-            groups.push(Group::new("The person's messages", limit, people));
+            groups.push(Group::new("people", "The person's messages", limit, people));
             groups.push(Group::new(
+                "commits",
                 "Commits",
                 commit_limit,
                 commits.into_iter().map(Evidence::commit).collect(),
@@ -578,11 +571,16 @@ impl History {
                 .collect();
             }
             if include_agent {
-                groups.push(Group::new("Agent messages", limit, agents));
+                groups.push(Group::new("agents", "Agent messages", limit, agents));
             }
         }
         if let Some(pool) = rerank_pool {
             for group in &mut groups {
+                let source = if group.key == "people" {
+                    person_index
+                } else {
+                    conn
+                };
                 if group.rerank_candidates.is_empty() {
                     group.rerank_candidates = group.hits.iter().take(pool).cloned().collect();
                 } else {
@@ -591,7 +589,7 @@ impl History {
                 group.documents = group
                     .rerank_candidates
                     .iter()
-                    .map(|hit| hit.document(conn, project, &self.scope))
+                    .map(|hit| hit.document(source, project, &self.scope))
                     .collect::<Result<_, String>>()?;
             }
         }
@@ -604,31 +602,184 @@ pub(crate) struct PreparedHistory {
     pub(crate) groups: Vec<Group>,
 }
 
+pub(crate) struct SearchResult {
+    pub(crate) text: String,
+    pub(crate) shown: Vec<String>,
+    pub(crate) log: SearchLog,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SearchLog {
+    reranked: BTreeMap<&'static str, bool>,
+    not_reranked: BTreeMap<&'static str, &'static str>,
+    hits: Vec<LoggedHit>,
+}
+
+#[derive(Serialize)]
+struct LoggedHit {
+    group: &'static str,
+    #[serde(rename = "ref")]
+    reference: String,
+    date: String,
+    score: Option<f64>,
+    rank: Option<usize>,
+    passed: bool,
+    section: Option<&'static str>,
+}
+
 impl PreparedHistory {
-    pub(crate) fn render(self, scope: &HistoryScope) -> String {
-        let mut groups = Vec::new();
+    pub(crate) fn render(
+        self,
+        scope: &HistoryScope,
+        floor: Option<f64>,
+        summaries_only: bool,
+        created: Option<i64>,
+        status: impl Fn(&str) -> &'static str,
+        unscored_reason: &'static str,
+    ) -> SearchResult {
+        const MOST: &str = "Most relevant";
+        const NEWEST: &str = "Newest about this";
+        let mut text = Vec::new();
+        let mut shown = Vec::new();
+        let mut log = SearchLog {
+            reranked: BTreeMap::new(),
+            not_reranked: BTreeMap::new(),
+            hits: Vec::new(),
+        };
         if self.skipped != 0 {
-            groups.push(format!("{} sessions skipped: ambiguous id", self.skipped));
+            text.push(format!("{} sessions skipped: ambiguous id", self.skipped));
         }
+        let (floor, ranks) = pooled_floor(&self.groups, floor);
         let now = crate::memory_writes::now_ms();
-        for group in self.groups {
-            groups.push(render_group(
+        for (group_index, group) in self.groups.iter().enumerate() {
+            let reranked = group.hits.iter().any(|hit| hit.rerank_score.is_some());
+            log.reranked.insert(group.key, reranked);
+            if !reranked {
+                log.not_reranked.insert(group.key, unscored_reason);
+            }
+            let passes = |hit: &Evidence| {
+                hit.rerank_score
+                    .zip(floor)
+                    .is_some_and(|(score, floor)| score >= floor)
+            };
+            let omit = group.key == "commits"
+                && (reranked || (group.hits.is_empty() && !ranks.is_empty()))
+                && !group.hits.iter().any(passes);
+            let limit = if summaries_only { 2 } else { group.limit };
+            let most: Vec<_> = (0..group.hits.len())
+                .take(if omit { 0 } else { limit })
+                .collect();
+            let mut newest: Vec<_> = group
+                .hits
+                .iter()
+                .enumerate()
+                .skip(limit)
+                .filter(|(i, hit)| {
+                    if reranked {
+                        passes(hit)
+                    } else {
+                        *i < NEWEST_RANK_LIMIT
+                    }
+                })
+                .collect();
+            newest.sort_by_key(|(_, hit)| Reverse(hit.date.newest_key()));
+            newest.truncate(3);
+            let newest: Vec<_> = newest.into_iter().map(|(index, _)| index).collect();
+            for (index, hit) in group.hits.iter().enumerate() {
+                let section = if most.contains(&index) {
+                    Some(MOST)
+                } else if newest.contains(&index) {
+                    Some(NEWEST)
+                } else {
+                    None
+                };
+                log.hits.push(LoggedHit {
+                    group: group.key,
+                    reference: hit.reference(scope),
+                    date: hit.date.render(),
+                    score: hit.rerank_score,
+                    rank: ranks.get(&(group_index, index)).copied(),
+                    passed: passes(hit),
+                    section,
+                });
+            }
+            if omit {
+                text.push("Commits: none relevant".into());
+                continue;
+            }
+            let mut section = |indices: Vec<usize>, empty: &str| {
+                if indices.is_empty() {
+                    return empty.to_owned();
+                }
+                indices
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, hit_index)| {
+                        let hit = &group.hits[hit_index];
+                        let mut marks = String::new();
+                        if matches!(hit.hit, Hit::Chunk(_)) {
+                            let reference = hit.reference(scope);
+                            marks.push_str(status(&reference));
+                            shown.push(reference);
+                        }
+                        if hit
+                            .date
+                            .end()
+                            .zip(created)
+                            .is_some_and(|(hit, created)| hit < created)
+                        {
+                            marks.push_str(" (older than the memory)");
+                        }
+                        hit.render(index + 1, now, scope, &marks)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            };
+            text.push(format!(
+                "## {}\n### {MOST}\n{}\n\n### {NEWEST}\n{}",
                 group.title,
-                group.hits.into_iter().take(group.limit),
-                now,
-                scope,
+                section(most, "none"),
+                section(newest, "none newer than the hits above")
             ));
         }
-        groups.join("\n\n")
-    }
-
-    pub(crate) fn render_two_summaries(mut self, scope: &HistoryScope) -> String {
-        self.groups[0].limit = 2;
-        self.render(scope)
+        SearchResult {
+            text: text.join("\n\n"),
+            shown,
+            log,
+        }
     }
 }
 
+fn pooled_floor(
+    groups: &[Group],
+    explicit: Option<f64>,
+) -> (Option<f64>, BTreeMap<(usize, usize), usize>) {
+    let mut pool: Vec<_> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(g, group)| {
+            group
+                .hits
+                .iter()
+                .enumerate()
+                .filter_map(move |(h, hit)| hit.rerank_score.map(|score| ((g, h), score)))
+        })
+        .collect();
+    pool.sort_by(|(_, first), (_, second)| second.total_cmp(first));
+    // The rank cutoff gives small searches a useful floor without comparing
+    // scores to a fixed value on a scale that depends on the reranker.
+    let positions = pool.len().div_ceil(3).max(5).min(pool.len());
+    let floor = explicit.or_else(|| positions.checked_sub(1).map(|i| pool[i].1));
+    let ranks = pool
+        .into_iter()
+        .enumerate()
+        .map(|(i, (key, _))| (key, i + 1))
+        .collect();
+    (floor, ranks)
+}
+
 pub(crate) struct Group {
+    key: &'static str,
     title: &'static str,
     limit: usize,
     hits: Vec<Evidence>,
@@ -637,8 +788,9 @@ pub(crate) struct Group {
 }
 
 impl Group {
-    fn new(title: &'static str, limit: usize, hits: Vec<Evidence>) -> Self {
+    fn new(key: &'static str, title: &'static str, limit: usize, hits: Vec<Evidence>) -> Self {
         Self {
+            key,
             title,
             limit,
             hits,
@@ -661,15 +813,14 @@ impl Group {
         ranked.sort_by(|(left, _), (right, _)| right.partial_cmp(left).unwrap_or(Ordering::Equal));
         let keys: BTreeSet<_> = ranked.iter().map(|(_, hit)| hit.identity()).collect();
         self.hits.retain(|hit| !keys.contains(&hit.identity()));
-        self.hits
-            .splice(..0, ranked.into_iter().map(|(_, hit)| hit));
+        self.hits.splice(
+            ..0,
+            ranked.into_iter().map(|(score, mut hit)| {
+                hit.rerank_score = Some(score);
+                hit
+            }),
+        );
     }
-}
-
-fn newest_first<T, D: Ord>(hits: &mut Vec<T>, date: impl Fn(&T) -> D) {
-    hits.truncate(NEWEST_RANK_LIMIT);
-    // Stable sorting keeps the existing rank order for equal dates.
-    hits.sort_by_key(|hit| Reverse(date(hit)));
 }
 
 fn raw_is_ambiguous(conn: &Connection, project: &str, session: &str) -> Result<bool, String> {
@@ -705,24 +856,25 @@ fn raw_hits(
     )
     .pop()
     .unwrap_or_default();
-    let mut times = conn.prepare_cached("SELECT m.message_time_ms FROM message_fts_rowid_map m
+    let mut details = conn.prepare_cached("SELECT m.message_time_ms, f.content FROM message_fts_rowid_map m
         JOIN message_history_fts f ON f.rowid = m.fts_rowid
         WHERE m.session_id = ?1 AND m.message_ordinal = ?2 AND f.session_id = ?1 AND f.message_id = ?3").map_err(show)?;
     list.into_iter()
         .enumerate()
         .map(|(rank, hit)| {
+            let (time, content): (Option<i64>, String) = details
+                .query_row(params![session.id, hit.number, hit.message_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()
+                .map_err(show)?
+                .unwrap_or_else(|| (None, hit.content.clone()));
             Ok(Evidence {
-                date: EvidenceDate::Instant(
-                    times
-                        .query_row(params![session.id, hit.number, hit.message_id], |row| {
-                            row.get(0)
-                        })
-                        .optional()
-                        .map_err(show)?
-                        .flatten(),
-                ),
+                date: EvidenceDate::Instant(time),
+                headline: Some(text::preview(content.lines().next().unwrap_or(""))),
                 order: hit.number,
                 rank: contribution(rank),
+                rerank_score: None,
                 session: Some(session.id.clone()),
                 hit: Hit::Message(hit),
             })
@@ -953,6 +1105,10 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
+    pub(crate) fn reference(&self, scope: &HistoryScope, session: &str) -> String {
+        self.summary.reference(scope, session)
+    }
+
     pub(crate) fn label(&self, scope: &HistoryScope, session: &str) -> String {
         format!(
             "{}{}",
@@ -1022,19 +1178,91 @@ fn char_prefix(text: &str, limit: usize) -> (&str, bool) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Position {
+    Summary(i64, i64),
+    Person(i64),
+}
+
+impl HistoryScope {
+    fn parse_ref(&self, reference: &str) -> Option<(&str, Position)> {
+        let (label, position) = reference
+            .trim()
+            .split_once(':')
+            .map_or((None, reference.trim()), |(label, range)| {
+                (Some(label), range)
+            });
+        let session = self.lookup(label)?;
+        let number = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| s.parse::<i64>().ok())
+                .flatten()
+        };
+        let position = if let Some((start, end)) = position.split_once('-') {
+            let (start, end) = (number(start)?, number(end)?);
+            (start <= end).then_some(Position::Summary(start, end))?
+        } else {
+            Position::Person(number(position).filter(|n| *n > 0)?)
+        };
+        Some((session, position))
+    }
+
+    fn ref_error(&self, reference: &str) -> String {
+        format!(
+            "history_read ref must name a stored summary as {}{}; got {reference:?}",
+            self.reference_form(),
+            self.label_error()
+        )
+    }
+
+    pub(crate) fn citation(
+        &self,
+        conn: &Connection,
+        project: &str,
+        reference: &str,
+    ) -> Result<String, String> {
+        let invalid = || self.ref_error(reference);
+        let bare = reference.strip_prefix("history:").ok_or_else(invalid)?;
+        let (session, position) = self.parse_ref(bare).ok_or_else(invalid)?;
+        let (start, end) = match position {
+            Position::Summary(start, end) => (start, end),
+            Position::Person(number) => {
+                if raw_is_ambiguous(conn, project, session)?
+                    || people::message(conn, session, number)?.is_none()
+                {
+                    return Err(invalid());
+                }
+                return self.reference(session, number).ok_or_else(invalid);
+            }
+        };
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM compartments c
+             JOIN session_projects p ON p.session_id=c.session_id AND p.harness=c.harness
+             WHERE c.session_id=?1 AND p.project_path=?2 AND c.start_message=?3 AND c.end_message=?4",
+            params![session, project, start, end],
+            |row| row.get(0),
+        ).map_err(show)?;
+        if count != 1 {
+            return Err(invalid());
+        }
+        self.reference(session, format_args!("{start}-{end}"))
+            .ok_or_else(invalid)
+    }
+}
+
+pub(crate) struct ReadHistory {
+    pub(crate) text: String,
+    pub(crate) opened: Vec<String>,
+    pub(crate) opened_person: Option<String>,
+}
+
 pub(crate) fn history_read(
     conn: &Connection,
     project: &str,
     scope: &HistoryScope,
     input: &Value,
-) -> Result<String, String> {
-    let ref_error = || {
-        format!(
-            "history_read ref must name a stored summary as {}{}",
-            scope.reference_form(),
-            scope.label_error()
-        )
-    };
+) -> Result<ReadHistory, String> {
     let shape_error = || {
         format!(
             "history_read needs ref {} (optionally with offset), or {}from and to{}",
@@ -1044,27 +1272,16 @@ pub(crate) fn history_read(
         )
     };
     let object = input.as_object().ok_or_else(shape_error)?;
+    let reference = input["ref"].as_str().unwrap_or("");
+    let ref_error = || scope.ref_error(reference);
     let (session, exact, offset, dates) = if let Some(reference) = object.get("ref") {
         if object.keys().any(|key| key != "ref" && key != "offset") {
             return Err(shape_error());
         }
-        let parse_ref = || {
-            let reference = reference.as_str()?.trim();
-            let (label, range) = reference
-                .split_once(':')
-                .map_or((None, reference), |(label, range)| (Some(label), range));
-            let session = scope.lookup(label)?;
-            let (start, end) = range.split_once('-')?;
-            if ![start, end]
-                .iter()
-                .all(|n| n.bytes().all(|b| b.is_ascii_digit()))
-            {
-                return None;
-            }
-            let (start, end) = (start.parse::<i64>().ok()?, end.parse::<i64>().ok()?);
-            (start <= end).then_some((session, (start, end)))
-        };
-        let (session, range) = parse_ref().ok_or_else(ref_error)?;
+        let (session, position) = reference
+            .as_str()
+            .and_then(|r| scope.parse_ref(r))
+            .ok_or_else(ref_error)?;
         let offset = match object.get("offset") {
             None => 0,
             Some(value) => value
@@ -1072,7 +1289,7 @@ pub(crate) fn history_read(
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or("history_read offset must be a non-negative integer")?,
         };
-        (session, Some(range), offset, None)
+        (session, Some(position), offset, None)
     } else {
         if object.len() != 2 + usize::from(scope.labelled)
             || !input["from"].is_string()
@@ -1087,22 +1304,60 @@ pub(crate) fn history_read(
     };
     let timeline = Timeline::load_mapped(conn, project, session, false)?
         .ok_or("history_read could not resolve the session in the frozen store")?;
+    let mut prefix = String::new();
+    let mut opened_person = None;
+    if let Some(Position::Person(number)) = exact {
+        if raw_is_ambiguous(conn, project, session)? {
+            return Err(ref_error());
+        }
+        let Some((body, date)) = people::message(conn, session, number)? else {
+            return Err(ref_error());
+        };
+        if offset == 0 {
+            let reference = scope
+                .reference(session, number)
+                .expect("message session is in scope");
+            let date = format_date(date);
+            let (body, cut) = char_prefix(&body, 1_500);
+            let body = if cut {
+                format!("{}…", char_prefix(body, 1_499).0.trim_end())
+            } else {
+                body.to_owned()
+            };
+            prefix = format!("The person's message {reference} ({date}):\n{body}\n\n");
+            opened_person = Some(reference);
+        }
+    }
     let matches = timeline
         .summaries
         .iter()
         .filter(|s| {
-            exact.is_none_or(|range| (s.start, s.end) == range)
-                && dates.is_none_or(|range| s.dates_match(range))
+            exact.is_none_or(|position| match position {
+                Position::Summary(start, end) => (s.start, s.end) == (start, end),
+                Position::Person(number) => s.start <= number && number <= s.end,
+            }) && dates.is_none_or(|range| s.dates_match(range))
         })
         .collect::<Vec<_>>();
     if exact.is_some() {
         match matches.len() {
+            0 if matches!(exact, Some(Position::Person(_))) && offset == 0 => {
+                return Ok(ReadHistory {
+                    text: prefix + "No summary covers this message yet.",
+                    opened: Vec::new(),
+                    opened_person,
+                });
+            }
             0 => return Err(ref_error()),
             1 => {}
             _ => return Err("history_read ref matches multiple stored summaries".into()),
         }
     }
-    render_read(conn, scope, session, &matches, offset)
+    if !prefix.is_empty() {
+        prefix.push_str("The summary of the work it belongs to follows.\n");
+    }
+    let mut result = render_read(conn, scope, session, &matches, offset, prefix)?;
+    result.opened_person = opened_person;
+    Ok(result)
 }
 
 fn render_read(
@@ -1111,7 +1366,8 @@ fn render_read(
     session: &str,
     matches: &[&Summary],
     offset: usize,
-) -> Result<String, String> {
+    mut answer: String,
+) -> Result<ReadHistory, String> {
     const CAP: usize = 16_000;
     let more = |shown: usize| {
         matches.get(shown).map_or_else(String::new, |next| {
@@ -1122,7 +1378,7 @@ fn render_read(
             )
         })
     };
-    let mut answer = String::new();
+    let mut opened = Vec::new();
     for (index, summary) in matches.iter().take(3).enumerate() {
         let header = format!(
             "{}{}\n",
@@ -1146,9 +1402,16 @@ fn render_read(
         if !too_long && room != 0 {
             answer.push_str(&header);
             answer.push_str(body);
+            if offset == 0 {
+                opened.push(summary.reference(scope, session));
+            }
         } else if index != 0 {
             answer.push_str(&more(index));
-            return Ok(answer);
+            return Ok(ReadHistory {
+                text: answer,
+                opened,
+                opened_person: None,
+            });
         } else {
             let next = |at| {
                 format!(
@@ -1168,18 +1431,30 @@ fn render_read(
                 .find_map(|(i, c)| matches!(c, '\n' | '.' | '!' | '?').then_some(i + c.len_utf8()))
                 .unwrap_or(prefix.len());
             let prefix = &prefix[..cut];
-            return Ok(format!(
+            answer.push_str(&format!(
                 "{header}{prefix}{}{tail}",
                 next(offset + prefix.chars().count())
             ));
+            if offset == 0 {
+                opened.push(summary.reference(scope, session));
+            }
+            return Ok(ReadHistory {
+                text: answer,
+                opened,
+                opened_person: None,
+            });
         }
     }
     if answer.is_empty() {
-        Ok("No summaries match.".into())
+        answer.push_str("No summaries match.");
     } else {
         answer.push_str(&more(matches.len().min(3)));
-        Ok(answer)
     }
+    Ok(ReadHistory {
+        text: answer,
+        opened,
+        opened_person: None,
+    })
 }
 
 struct SummaryQuery<'a> {
@@ -1187,7 +1462,6 @@ struct SummaryQuery<'a> {
     limit: usize,
     dates: Option<messages::DateRange>,
     semantic: Option<sources::Semantic<'a>>,
-    newest: bool,
 }
 
 fn summary_hits(
@@ -1201,21 +1475,11 @@ fn summary_hits(
         limit,
         dates,
         semantic,
-        newest,
     } = *query;
     if dates.is_some() && session.times.0.is_empty() {
         return Ok(Vec::new());
     }
-    // Both candidate lists are capped per session. A same-score summary must
-    // survive that cut before the project-wide ranking can consider its date.
-    let by_date = |a: &sources::ChunkHit, b: &sources::ChunkHit| {
-        let last_day = |hit: &sources::ChunkHit| {
-            EvidenceDate::Range(session.times.range(hit.start, hit.end)).last_day()
-        };
-        last_day(b).cmp(&last_day(a))
-    };
-    let tie = newest.then_some(&by_date as sources::ChunkTie<'_>);
-    let (words, excluded) = lexical_summaries(conn, project, session, query, limit, dates, tie)?;
+    let (words, excluded) = lexical_summaries(conn, project, session, query, limit, dates)?;
     let meaning = semantic.map_or_else(Vec::new, |semantic| {
         // The shared search would require exact boundary times. Filter by the
         // lab's ranges instead, allowing one extra slot per excluded summary.
@@ -1226,7 +1490,7 @@ fn summary_hits(
             limit + excluded,
             None,
             semantic,
-            tie,
+            None,
         )
         .into_iter()
         .filter(|hit| session.times.matches(hit.start, hit.end, dates))
@@ -1255,8 +1519,10 @@ fn summary_hits(
         .into_values()
         .map(|(hit, rank)| Evidence {
             date: EvidenceDate::Range(session.times.range(hit.start, hit.end)),
+            headline: None,
             order: hit.start,
             rank,
+            rerank_score: None,
             hit: Hit::Chunk(hit),
             session: Some(session.id.clone()),
         })
@@ -1270,7 +1536,6 @@ fn lexical_summaries(
     query: &str,
     limit: usize,
     dates: Option<messages::DateRange>,
-    tie: Option<sources::ChunkTie<'_>>,
 ) -> Result<(Vec<sources::ChunkHit>, usize), String> {
     // Compartments have an index by session and are much fewer than raw
     // messages. Stream only the selected session's summaries, keeping top hits.
@@ -1322,7 +1587,6 @@ fn lexical_summaries(
         hits.sort_by(|a, b| {
             b.score
                 .total_cmp(&a.score)
-                .then_with(|| tie.map_or(Ordering::Equal, |tie| tie(a, b)))
                 .then(a.start.cmp(&b.start))
                 .then(a.compartment_id.cmp(&b.compartment_id))
         });
@@ -1336,8 +1600,10 @@ struct Evidence {
     hit: Hit,
     session: Option<String>,
     date: EvidenceDate,
+    headline: Option<String>,
     order: i64,
     rank: f64,
+    rerank_score: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -1347,12 +1613,12 @@ enum EvidenceDate {
 }
 
 impl EvidenceDate {
-    fn last_day(&self) -> Option<chrono::NaiveDate> {
+    fn newest_key(&self) -> Option<i64> {
         match self {
-            Self::Range(range) => range.map(|range| range.end.date_naive()),
-            Self::Instant(at) => at
-                .and_then(DateTime::from_timestamp_millis)
-                .map(|at| at.date_naive()),
+            Self::Range(range) => range
+                .and_then(|range| range.end.date_naive().and_hms_opt(0, 0, 0))
+                .map(|day| day.and_utc().timestamp_millis()),
+            Self::Instant(at) => *at,
         }
     }
 
@@ -1362,16 +1628,25 @@ impl EvidenceDate {
             Self::Range(range) => range.map(|range| range.end.timestamp_millis()),
         }
     }
+
+    fn render(&self) -> String {
+        match self {
+            Self::Instant(at) => format_date(*at),
+            Self::Range(range) => range.map_or_else(|| "unknown".to_owned(), SummaryRange::render),
+        }
+    }
 }
 
 impl Evidence {
     fn commit(hit: sources::CommitHit) -> Self {
         Self {
             date: EvidenceDate::Instant(Some(hit.committed_at)),
+            headline: Some(text::preview(hit.content.lines().next().unwrap_or(""))),
             hit: Hit::Commit(hit),
             session: None,
             order: 0,
             rank: 0.0,
+            rerank_score: None,
         }
     }
 
@@ -1443,25 +1718,24 @@ impl Evidence {
         }
     }
 
-    fn render(self, index: usize, now: i64, scope: &HistoryScope) -> String {
+    fn render(&self, index: usize, now: i64, scope: &HistoryScope, marks: &str) -> String {
         let reference = self.reference(scope);
-        let date = match self.date {
-            EvidenceDate::Instant(at) => format_date(at),
-            EvidenceDate::Range(range) => {
-                range.map_or_else(|| "unknown".to_owned(), SummaryRange::render)
-            }
-        };
+        let date = self.date.render();
         if let Hit::Chunk(hit) = &self.hit {
             let snippet = hit
                 .snippet
                 .as_deref()
                 .map_or_else(|| text::preview(&hit.title), |s| format!("Snippet: {s}"));
-            return format!("[{index}] [message] score={:.2} match={} title={} date={date} ref={reference}\n{snippet}",
+            return format!("[{index}] [message] score={:.2} match={} title={} date={date} ref={reference}{marks}\n{snippet}",
                 hit.score, hit.match_type, hit.title);
         }
         let block = super::format_hit(&self.hit, index, "", now);
         let (head, text) = block.split_once('\n').unwrap_or((&block, ""));
-        format!("{head} date={date} ref={reference}\n{text}")
+        let headline = self
+            .headline
+            .as_ref()
+            .map_or_else(String::new, |title| format!(" title={title}"));
+        format!("{head}{headline} date={date} ref={reference}{marks}\n{text}")
     }
 }
 
@@ -1469,17 +1743,8 @@ fn contribution(rank: usize) -> f64 {
     1.0 / (super::RRF_K + rank as f64)
 }
 
-fn rank_across_sessions(hits: &mut Vec<Evidence>, newest: bool) {
+fn rank_across_sessions(hits: &mut Vec<Evidence>) {
     hits.sort_by(|a, b| b.rank.total_cmp(&a.rank)
-        .then_with(|| {
-            if newest {
-                if matches!(&a.hit, Hit::Chunk(_)) {
-                    b.date.last_day().cmp(&a.date.last_day())
-                } else {
-                    b.date.end().cmp(&a.date.end())
-                }
-            } else { Ordering::Equal }
-        })
         // A meaning hit wins a tie with a word-only hit at the same rank.
         .then_with(|| {
             let semantic = |hit: &Evidence| matches!(&hit.hit, Hit::Chunk(chunk) if chunk.match_type != "lexical");
@@ -1489,23 +1754,6 @@ fn rank_across_sessions(hits: &mut Vec<Evidence>, newest: bool) {
         .then_with(|| a.session.cmp(&b.session)));
     let mut seen = BTreeSet::new();
     hits.retain(|hit| seen.insert(hit.identity()));
-}
-
-fn render_group(
-    title: &str,
-    hits: impl Iterator<Item = Evidence>,
-    now: i64,
-    scope: &HistoryScope,
-) -> String {
-    let blocks: Vec<_> = hits
-        .enumerate()
-        .map(|(n, hit)| hit.render(n + 1, now, scope))
-        .collect();
-    if blocks.is_empty() {
-        format!("## {title}\nnone")
-    } else {
-        format!("## {title}\n{}", blocks.join("\n\n"))
-    }
 }
 
 fn format_date(at: Option<i64>) -> String {
@@ -1522,7 +1770,167 @@ mod tests {
     use super::*;
 
     #[test]
-    fn newest_prefers_recent_summaries_at_both_score_cutoffs() {
+    fn person_snapshot_preserves_shared_fts_order_on_clean_text() {
+        let conn = crate::context_db::ContextDb::fresh_in_memory();
+        conn.execute("INSERT INTO session_projects (session_id,harness,project_path,updated_at) VALUES ('lab','mock','p',1)", []).unwrap();
+        for (ordinal, body) in [
+            (1, "The parser retries a transient read."),
+            (2, "Retrying a parser read is valid."),
+            (3, "A parser reads without retrying on EOF."),
+            (4, "The renderer is a separate layer."),
+        ] {
+            conn.execute("INSERT INTO message_history_fts (session_id,message_ordinal,message_id,role,content) VALUES ('lab',?1,?2,'user',?3)", params![ordinal, ordinal.to_string(), body]).unwrap();
+        }
+        let history = History::load(&conn, "p", Some(&["lab".into()])).unwrap();
+        let index = PersonSnapshot::build(&conn, &history, || false).unwrap();
+        let query = "why does the parser retry a read?";
+        let wanted = messages::Query {
+            text: query,
+            limit: 4,
+            probes: &text::literal_probes(query),
+            dates: None,
+            visible: None,
+        };
+        let search = |conn, reach| {
+            messages::search_at_with_role(
+                conn,
+                "lab",
+                &wanted,
+                &[4],
+                i64::MAX,
+                true,
+                reach,
+                Some(messages::LabRole::Person),
+            )
+            .pop()
+            .unwrap()
+            .into_iter()
+            .map(|hit| (hit.number, hit.score, hit.content))
+            .collect::<Vec<_>>()
+        };
+        let original = search(&conn, &messages::Reach::Unmapped);
+        assert!(original.len() > 1);
+        assert_eq!(search(&index.index, &messages::Reach::Mapped), original);
+    }
+
+    #[test]
+    fn pooled_floor_rounds_up_to_the_first_third_of_a_large_pool() {
+        let mut commits = Group::new(
+            "commits",
+            "Commits",
+            3,
+            (1..=16)
+                .map(|n| {
+                    Evidence::commit(sources::CommitHit {
+                        sha: n.to_string(),
+                        short_sha: n.to_string(),
+                        content: "Relevant commit".into(),
+                        committed_at: n,
+                        score: 0.8,
+                        match_type: "fts",
+                    })
+                })
+                .collect(),
+        );
+        commits.rerank_candidates = commits.hits.clone();
+        commits.reorder(&(1..=16).map(f64::from).collect::<Vec<_>>());
+        let (floor, ranks) = pooled_floor(&[commits], None);
+        assert_eq!(floor, Some(11.));
+        assert_eq!(ranks.len(), 16);
+    }
+
+    #[test]
+    fn search_floor_applies_across_groups_and_keeps_boundary_ties() {
+        let conn = crate::context_db::ContextDb::fresh_in_memory();
+        conn.execute("INSERT INTO session_projects (session_id,harness,project_path,updated_at) VALUES ('lab','mock','p',1)", []).unwrap();
+        let scope = HistoryScope::load(&conn, "p", Some(&["lab".into()])).unwrap();
+        let search = |commit: f64, floor: Option<f64>, count: usize| {
+            let mut summaries = Group::new(
+                "summaries",
+                "Summaries",
+                4,
+                (1..=count)
+                    .map(|i| {
+                        let ordinal = i as i64;
+                        Evidence {
+                            hit: Hit::Chunk(sources::ChunkHit {
+                                compartment_id: ordinal,
+                                title: format!("Summary {i}"),
+                                start: ordinal,
+                                end: ordinal,
+                                window: (ordinal, ordinal),
+                                score: 0.8,
+                                match_type: "lexical",
+                                snippet: Some("Matches the query.".into()),
+                            }),
+                            session: Some("lab".into()),
+                            date: EvidenceDate::Instant(Some(ordinal * 1000)),
+                            headline: None,
+                            order: ordinal,
+                            rank: 0.0,
+                            rerank_score: None,
+                        }
+                    })
+                    .collect(),
+            );
+            summaries.rerank_candidates = summaries.hits.iter().take(7).cloned().collect();
+            let scores: Vec<_> = [10., 9., 8., 6., 6., 6., 1.]
+                .into_iter()
+                .take(count)
+                .collect();
+            summaries.reorder(&scores);
+            let mut commits = Group::new(
+                "commits",
+                "Commits",
+                3,
+                vec![Evidence::commit(sources::CommitHit {
+                    sha: "abc123".into(),
+                    short_sha: "abc123".into(),
+                    content: "Matches the query.".into(),
+                    committed_at: 9000,
+                    score: 0.8,
+                    match_type: "fts",
+                })],
+            );
+            commits.rerank_candidates = commits.hits.clone();
+            commits.reorder(&[commit]);
+            PreparedHistory {
+                groups: vec![summaries, commits],
+                skipped: 0,
+            }
+            .render(&scope, floor, false, None, |_| "", "unavailable")
+        };
+        let tie = search(11., None, 8);
+        assert!(tie.text.contains("ref=abc123"), "{}", tie.text);
+        let row = |reference| {
+            tie.log
+                .hits
+                .iter()
+                .find(|hit| hit.reference == reference)
+                .unwrap()
+        };
+        assert_eq!(row("abc123").rank, Some(1));
+        assert_eq!(row("5-5").rank, Some(6));
+        assert!(row("5-5").passed && row("6-6").passed);
+        assert_eq!(row("6-6").section, Some("Newest about this"));
+        assert!(!row("7-7").passed && row("7-7").section.is_none());
+        assert!(row("8-8").score.is_none() && !row("8-8").passed && row("8-8").section.is_none());
+        let hidden = search(-100., None, 8);
+        assert!(hidden.text.ends_with("Commits: none relevant"));
+        assert_eq!(hidden.log.hits.last().unwrap().section, None);
+        let small = search(-100., None, 3);
+        assert!(small.text.contains("ref=abc123"), "{}", small.text);
+        let explicit = search(11., Some(12.), 8);
+        assert!(explicit.text.ends_with("Commits: none relevant"));
+        assert!(
+            explicit.text.contains("ref=1-1"),
+            "the floor must not remove Most relevant summaries"
+        );
+        assert!(!explicit.text.contains("ref=6-6"));
+    }
+
+    #[test]
+    fn newest_fallback_dates_only_the_bound_relevance_pool_for_summaries() {
         let start = DateTime::parse_from_rfc3339("2026-10-25T01:00:00Z")
             .unwrap()
             .timestamp_millis();
@@ -1570,13 +1978,13 @@ mod tests {
                 ("reviewterm", None, "lexical"),
                 ("anotherterm", Some(semantic), "semantic"),
             ] {
-                let search = |order| {
-                    history.search(
-                    &conn,
-                    &serde_json::json!({"query":query,"from":"2026-10-25","to":"2026-11-24","order":order}),
-                    semantic,
-                ).unwrap()
-                };
+                let reply = history
+                    .search(
+                        &conn,
+                        &serde_json::json!({"query":query,"from":"2026-10-25","to":"2026-11-24"}),
+                        semantic,
+                    )
+                    .unwrap();
                 let ids = |answer: &str| {
                     answer
                         .lines()
@@ -1589,15 +1997,9 @@ mod tests {
                         })
                         .collect::<Vec<_>>()
                 };
-                let relevant = search("relevance");
-                let newest = search("newest");
-                assert_eq!(ids(&relevant), [1, 2, 3, 4], "{relevant}");
-                assert_eq!(ids(&newest), [40, 39, 38, 37], "{newest}");
-                println!(
-                    "split_sessions={split_sessions} {kind}: relevance {:?}; newest {:?}",
-                    ids(&relevant),
-                    ids(&newest)
-                );
+                let (relevant, newest) = reply.split_once("### Newest about this\n").unwrap();
+                assert_eq!(ids(relevant), [1, 2, 3, 4], "{relevant}");
+                assert_eq!(ids(newest), [30, 29, 27], "{newest}");
             }
         }
     }
@@ -1688,7 +2090,7 @@ mod tests {
             let undated = history.search(conn, &serde_json::json!({"query":"unmappedterm"}), None).unwrap();
              assert!(undated.contains("date=unknown ref=9"), "{undated}");
             let dated = history.search(conn, &serde_json::json!({"query":"unmappedterm", "from":"1970-01-01"}), None).unwrap();
-            assert!(dated.contains("## The person's messages\nnone"), "{dated}");
+             assert!(dated.contains("## The person's messages\n### Most relevant\nnone"), "{dated}");
         });
     }
 }

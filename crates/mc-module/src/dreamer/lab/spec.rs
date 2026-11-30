@@ -26,6 +26,7 @@ pub(super) struct Spec {
     pub confirm_record_removals: bool,
     #[serde(default = "rerank_by_default")]
     pub rerank: bool,
+    pub relevance_floor: Option<f64>,
     pub route: Option<Route>,
     /// The most model steps the session takes. A spec leaves it out to run
     /// with no step limit: a session cut at a count has read for nothing,

@@ -16,6 +16,7 @@ mod history_tools;
 mod related_tests;
 #[path = "rerank_lab_tests.rs"]
 mod rerank_lab;
+mod round10_tests;
 mod sidekick_catalog_tests;
 
 const SYSTEM: &str = include_str!("fixtures/PERSONA.md");
@@ -188,12 +189,23 @@ fn index_message(
 }
 
 fn group<'a>(answer: &'a str, title: &str) -> &'a str {
+    history_section(answer, title, "Most relevant")
+}
+
+fn history_section<'a>(answer: &'a str, title: &str, section: &str) -> &'a str {
     let heading = format!("## {title}\n");
+    let section = format!("### {section}\n");
     answer
         .split_once(&heading)
         .unwrap_or_else(|| panic!("missing group {title:?}: {answer}"))
         .1
         .split("\n\n## ")
+        .next()
+        .unwrap()
+        .split_once(&section)
+        .unwrap_or_else(|| panic!("missing section {section:?}: {answer}"))
+        .1
+        .split("\n\n### ")
         .next()
         .unwrap()
         .trim()
@@ -204,7 +216,7 @@ fn submit(entries: &[Value]) -> Value {
 }
 
 fn verdict(id: i64, note: &str) -> Value {
-    json!({"id":id,"verdict":"keep","confidence":80,"life":"long","proof":"none","evidence":[],"note":note})
+    json!({"id":id,"verdict":"keep","confidence":80,"life":"long","proof":"none","evidence":[],"note":note,"checked":"Checked the fixture evidence."})
 }
 
 fn live_contents_except_attribution(path: &Path) -> BTreeMap<(String, String), Vec<String>> {
@@ -375,7 +387,14 @@ async fn scripted_lab_records_verdicts_and_request_with_only_attribution_in_the_
     assert_eq!(properties("memory_search"), ["limit", "query"]);
     assert_eq!(
         properties("history_search"),
-        ["from", "include_agent", "limit", "order", "query", "to"]
+        [
+            "about_memory",
+            "from",
+            "include_agent",
+            "limit",
+            "query",
+            "to"
+        ]
     );
     assert_eq!(client.selects.lock().unwrap()[0].requirements.eq, Some(29));
     drop(sends);
@@ -438,7 +457,7 @@ Retrieval matches by meaning as well as by words, so write `query` as the questi
 - "what did the person decide about squash merges?"  (a ruling)
 - Not: "nightly build publish stop"
 
-`from` and `to` bound the dates. `order: newest` returns the most recent matches first; use it to learn what was done last about a subject. Each summary hit has a `ref`; `history_read` shows that summary in full."#,
+Each group lists the most relevant hits first, and under them the newest hits that are still about the subject. A hit is a title and a few lines, not the record: `history_read` shows a summary in full, by the hit's `ref`. `from` and `to` bound the dates. Give `about_memory` when the search is for one memory of your set; hits older than that memory are then marked."#,
             "The question you want answered, as a full sentence.",
         ),
         (
@@ -522,7 +541,7 @@ async fn lab_without_sidekick_keeps_its_send_and_request_bytes() {
         pins,
         [
             "d783f1e07f770e8c2cadcffddb512a7e81650db0dd661083b80121152caccbce",
-            "2e0df5d51d68391b954795578ba5aa324f7cabd1af50eb7a8e4f8eacbf2e8ff9",
+            "4278e0fc90f9dd27dc55133bf9924bfc5e3fdb758ff0a518a5593ac4a5487ac2",
         ]
     );
 }
@@ -1269,21 +1288,25 @@ async fn frozen_search_uses_only_project_sessions_and_indexed_messages() {
 }
 
 #[tokio::test]
-async fn frozen_search_history_default_and_relevance_share_fixture_bytes() {
+async fn frozen_search_history_lists_sections_and_refuses_obsolete_order() {
     let fixture = Fixture::new();
     let lab = fixture.search_lab(None).await;
     let expected = concat!(
         "## Summaries\n",
+        "### Most relevant\n",
         "[1] [message] score=0.80 match=lexical title=A frozen summary date=1970-01-01 ref=s1:1-4\n",
         "Snippet: sharedterm in the summary for session-p.\n\n",
         "[2] [message] score=0.80 match=lexical title=A frozen summary date=1970-01-01 ref=s2:1-4\n",
         "Snippet: sharedterm in the summary for session-p2.\n\n",
+        "### Newest about this\nnone newer than the hits above\n\n",
         "## The person's messages\n",
-        "[1] [message] score=1.00 ordinal=12 range=9-15 role=user date=1970-01-01T00:00:01+00:00 ref=s1:12\n",
+        "### Most relevant\n",
+        "[1] [message] score=1.00 ordinal=12 range=9-15 role=user title=sharedterm in the indexed project message. date=1970-01-01T00:00:01+00:00 ref=s1:12\n",
         "sharedterm in the indexed project message.\n\n",
-        "[2] [message] score=1.00 ordinal=12 range=9-15 role=user date=1970-01-01T00:00:01+00:00 ref=s2:12\n",
+        "[2] [message] score=1.00 ordinal=12 range=9-15 role=user title=sharedterm in the other project session. date=1970-01-01T00:00:01+00:00 ref=s2:12\n",
         "sharedterm in the other project session.\n\n",
-        "## Commits\nnone",
+        "### Newest about this\nnone newer than the hits above\n\n",
+        "## Commits\n### Most relevant\nnone\n\n### Newest about this\nnone newer than the hits above",
     );
     assert_eq!(
         lab.clone()
@@ -1298,13 +1321,13 @@ async fn frozen_search_history_default_and_relevance_share_fixture_bytes() {
             json!({"query":"sharedterm", "order":"relevance"}),
         )
         .await
-        .unwrap(),
-        expected
+        .unwrap_err(),
+        ORDER_REMOVED
     );
 }
 
 #[tokio::test]
-async fn frozen_search_history_order_newest_sorts_each_pool_before_paging() {
+async fn frozen_search_history_sorts_newest_after_the_relevant_page() {
     const DAY: i64 = 86_400_000;
     let fixture = Fixture::new();
     let db = rusqlite::Connection::open(&fixture.frozen).unwrap();
@@ -1338,24 +1361,18 @@ async fn frozen_search_history_order_newest_sorts_each_pool_before_paging() {
     }
     drop(db);
     let lab = fixture.search_lab(None).await;
-    let mut input = json!({"query":"chronoterm turnterm", "from":"1970-01-02", "to":"1970-01-07"});
-    let relevance = lab
-        .clone()
-        .tool("history_search", input.clone())
-        .await
-        .unwrap();
-    input["order"] = json!("newest");
-    let newest = lab.tool("history_search", input).await.unwrap();
+    let input = json!({"query":"chronoterm turnterm", "from":"1970-01-02", "to":"1970-01-07"});
+    let reply = lab.tool("history_search", input).await.unwrap();
     for (title, oldest, newest_refs) in [
         (
             "Summaries",
             "s1:20-21",
-            &["s1:28-29", "s2:20-21", "s2:22-23", "s1:26-27"][..],
+            &["s1:28-29", "s1:26-27", "s1:24-25"][..],
         ),
         (
             "The person's messages",
             "s1:21",
-            &["s1:29", "s2:23", "s2:21", "s1:27"][..],
+            &["s1:29", "s1:27", "s1:25"][..],
         ),
         (
             "Commits",
@@ -1363,20 +1380,26 @@ async fn frozen_search_history_order_newest_sorts_each_pool_before_paging() {
             &["session-p-28", "session-p2-22", "session-p2-20"][..],
         ),
     ] {
-        let references = |answer| {
-            group(answer, title)
+        let references = |section| {
+            history_section(&reply, title, section)
                 .lines()
                 .filter_map(|line| line.split_once(" ref=").map(|(_, r)| r))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(references(&relevance)[0], oldest, "{relevance}");
-        assert_eq!(references(&newest), newest_refs, "{newest}");
+        let relevant = references("Most relevant");
+        assert_eq!(relevant[0], oldest, "{reply}");
+        let newest = references("Newest about this");
+        assert_eq!(newest, newest_refs, "{reply}");
+        assert!(
+            newest.iter().all(|reference| !relevant.contains(reference)),
+            "{reply}"
+        );
     }
-    assert!(newest.contains("date=1970-01-02..1970-01-06 ref=s2:20-21"));
+    assert!(reply.contains("date=1970-01-02..1970-01-06 ref=s2:20-21"));
 }
 
 #[test]
-fn frozen_search_history_order_newest_excludes_weak_commits_below_rank_bound() {
+fn frozen_search_history_newest_section_excludes_weak_commits_below_rank_bound() {
     use crate::search::{lab::History, sources::Semantic};
 
     let conn = ContextDb::fresh_in_memory();
@@ -1405,7 +1428,7 @@ fn frozen_search_history_order_newest_excludes_weak_commits_below_rank_bound() {
     let answer = history
         .search(
             &conn,
-            &json!({"query":"chronoterm", "order":"newest"}),
+            &json!({"query":"chronoterm"}),
             Some(Semantic {
                 vector: &[1.0, 0.0],
                 model_id: "model",
@@ -1413,7 +1436,7 @@ fn frozen_search_history_order_newest_excludes_weak_commits_below_rank_bound() {
             }),
         )
         .unwrap();
-    let commits = group(&answer, "Commits");
+    let commits = history_section(&answer, "Commits", "Newest about this");
     assert!(!commits.contains("unrelated"), "{commits}");
     let refs: Vec<_> = commits
         .lines()

@@ -39,6 +39,7 @@ pub(super) fn open(path: &Path) -> Result<Connection, String> {
 pub(super) struct Memories {
     pub text: String,
     pub origins: BTreeMap<i64, (String, Origin)>,
+    pub created: BTreeMap<i64, i64>,
     pub origins_outside_scope: usize,
 }
 
@@ -157,7 +158,7 @@ pub(super) fn memories(
     let mut memory = conn
         .prepare(
             "SELECT category, created_at, source_type, importance, verified_at, content,
-                    source_session_id, source_ordinals_json
+                    source_session_id, source_ordinals_json, updated_at
            FROM memories WHERE id = ?1 AND level = 'project' AND owner_id = ?2",
         )
         .map_err(|e| format!("reading frozen memories: {e}"))?;
@@ -167,6 +168,7 @@ pub(super) fn memories(
     let mut text = String::new();
     let mut timelines = HashMap::new();
     let mut origins = BTreeMap::new();
+    let mut creation_times = BTreeMap::new();
     let mut origins_outside_scope = 0;
     let mut first_shown = BTreeMap::new();
     for &id in &spec.memory_ids {
@@ -181,12 +183,13 @@ pub(super) fn memories(
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, Option<String>>(7)?,
+                    row.get::<_, i64>(8)?,
                 ))
             })
             .optional()
             .map_err(|e| format!("reading memory {id}: {e}"))?;
-        let (category, created, writer, importance, confirmed, content, session, ordinals) = row
-            .ok_or_else(|| {
+        let (category, created, writer, importance, confirmed, content, session, ordinals, updated) =
+            row.ok_or_else(|| {
                 format!("the frozen store contains no memory {id} of project {project:?}")
             })?;
         let files = links
@@ -198,8 +201,14 @@ pub(super) fn memories(
             Some(writer) => writer,
             None => "unknown",
         };
-        writeln!(text, "### Memory {id}\nCategory: {category}\nCreated: {}\nWriter: {writer}\nImportance: {}\nLast confirmed: {}\nLinked files: {}",
-            date(created), importance.map_or_else(|| "unset".into(), |n| n.to_string()),
+        creation_times.insert(id, created);
+        let created_label = if created == 0 {
+            format!("unknown (last changed {})", date(updated))
+        } else {
+            date(created)
+        };
+        writeln!(text, "### Memory {id}\nCategory: {category}\nCreated: {created_label}\nWriter: {writer}\nImportance: {}\nLast confirmed: {}\nLinked files: {}",
+            importance.map_or_else(|| "unset".into(), |n| n.to_string()),
             confirmed.map_or_else(|| "none".into(), date),
             if files.is_empty() { "none".into() } else { files.join(", ") },
         ).expect("a string is writable");
@@ -236,6 +245,7 @@ pub(super) fn memories(
     Ok(Memories {
         text,
         origins,
+        created: creation_times,
         origins_outside_scope,
     })
 }

@@ -31,6 +31,7 @@ pub(super) fn submit(
     input: Value,
     confirm_record_removals: bool,
     active: impl Fn(i64) -> Result<bool, String>,
+    history: &impl Fn(i64, Option<&str>) -> Result<(Option<String>, bool), String>,
 ) -> Result<Submission, String> {
     let list = input
         .as_object()
@@ -60,6 +61,7 @@ pub(super) fn submit(
                     }
                 }
                 entry.check(ids, item.get("new_text").is_some())?;
+                entry.check_evidence(confirm_record_removals, history)?;
                 if let Some(target) = entry.into {
                     if !active(target)? {
                         return Err(format!(
@@ -224,10 +226,10 @@ struct Entry {
     #[serde(rename = "life")]
     _life: Life,
     proof: Proof,
-    #[serde(rename = "evidence")]
-    _evidence: Vec<Evidence>,
+    evidence: Vec<Evidence>,
     note: String,
     reasoning: Option<String>,
+    checked: Option<String>,
     confirmed: Option<bool>,
 }
 
@@ -276,6 +278,18 @@ impl Entry {
         if self.note.contains(['\n', '\r']) {
             return Err("note must be one line".into());
         }
+        if matches!(self.verdict, Verdict::Keep)
+            && self.checked.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            return Err("checked must not be blank for keep".into());
+        }
+        if self
+            .checked
+            .as_ref()
+            .is_some_and(|s| s.contains(['\n', '\r']) || s.chars().count() > 300)
+        {
+            return Err("checked must be one line of at most 300 characters".into());
+        }
         if !matches!(self.verdict, Verdict::Keep)
             && self
                 .reasoning
@@ -294,6 +308,49 @@ impl Entry {
         Ok(())
     }
 
+    fn check_evidence(
+        &self,
+        confirm: bool,
+        history: &impl Fn(i64, Option<&str>) -> Result<(Option<String>, bool), String>,
+    ) -> Result<(), String> {
+        let (origin, origin_opened) = history(self.id, None)?;
+        let mut only_origin = !self.evidence.is_empty();
+        for evidence in &self.evidence {
+            match (evidence.kind, &evidence.scope) {
+                (Kind::NotFound, Some(Value::String(scope))) if repository_scope(scope) => {}
+                (Kind::NotFound, _) => return Err(
+                    "not_found evidence needs scope: repository, or the path you searched under"
+                        .into(),
+                ),
+                (_, Some(_)) => return Err("scope is only allowed for not_found evidence".into()),
+                _ => {}
+            }
+            if matches!(evidence.kind, Kind::History) {
+                let (canonical, opened) = history(self.id, Some(&evidence.reference))?;
+                if !opened {
+                    let reference = canonical.as_deref().expect("resolved history citation");
+                    return Err(format!("you cited history ref {reference} but did not open it; read it with history_read and send this verdict again, or remove the citation"));
+                }
+                only_origin &= canonical == origin;
+            } else {
+                only_origin = false;
+            }
+        }
+        if matches!(self.verdict, Verdict::Keep) && only_origin {
+            // An origin describes the memory's past, not whether it is still true.
+            return Err("the origin shows what was true when the memory was written, not today; cite what you checked for today, or send no evidence and say in checked what you looked at".into());
+        }
+        if let Some(reference) = origin.filter(|_| !origin_opened) {
+            let requires_origin = (self.record_removal() && !confirm)
+                || (matches!(self.proof, Proof::Record)
+                    && matches!(self.verdict, Verdict::Rewrite));
+            if requires_origin {
+                return Err(format!("read this memory's origin summary ({reference}) with history_read before you remove or rewrite it on the record"));
+            }
+        }
+        Ok(())
+    }
+
     fn record_removal(&self) -> bool {
         matches!(self.proof, Proof::Record)
             && matches!(
@@ -301,6 +358,15 @@ impl Entry {
                 Verdict::Retire | Verdict::Merge | Verdict::End
             )
     }
+}
+
+fn repository_scope(scope: &str) -> bool {
+    use std::path::Component;
+    let scope = scope.trim();
+    !scope.is_empty()
+        && Path::new(scope)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -334,17 +400,23 @@ enum Proof {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Evidence {
-    #[serde(rename = "kind")]
-    _kind: Kind,
+    kind: Kind,
     #[serde(rename = "ref")]
-    _reference: String,
+    reference: String,
     #[serde(rename = "shows")]
     _shows: String,
+    #[serde(default, deserialize_with = "present_value")]
+    scope: Option<Value>,
 }
 
-#[derive(Deserialize)]
+fn present_value<'de, D: Deserializer<'de>>(de: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(de).map(Some)
+}
+
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
+    #[serde(alias = "code")]
     File,
     Commit,
     Memory,
@@ -375,13 +447,15 @@ pub(super) fn schema(confirm_record_removals: bool, labelled_history: bool) -> V
                 "evidence":{"type":"array","description":"List of evidence objects citing what supports the decision.","items":{
                     "type":"object","additionalProperties":false,"required":["kind","ref","shows"],
                     "properties":{
-                        "kind":{"type":"string","enum":["file","commit","memory","history","doc","not_found"],"description":"Type of source being cited. Use not_found when the proof is that something does not exist."},
-                        "ref":{"type":"string","description":format!("Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as {history}, using the ref you were shown after `history:`. For not_found, the search you ran and where you ran it.")},
-                        "shows":{"type":"string","description":"One sentence saying what the cited source shows."}
+                        "kind":{"type":"string","enum":["file","code","commit","memory","history","doc","not_found"],"description":"Type of source being cited. `code` and `file` mean the same. Use not_found when the proof is that something does not exist."},
+                        "ref":{"type":"string","description":format!("Reference identifying the source, such as a file path, commit ID or memory ID. Cite a summary as {history}, using the ref you were shown after `history:`. Cite one of the person's messages the same way, with the message's ref. Either must be one you opened with history_read. For not_found, the search you ran and where you ran it.")},
+                        "shows":{"type":"string","description":"One sentence saying what the cited source shows."},
+                        "scope":{"type":"string","description":"For not_found only: `repository` when you searched the whole repository, or the path you searched under."}
                     }
                 }},
                 "note":{"type":"string","description":"One-line note summarizing the decision."},
-                "reasoning":{"type":"string","maxLength":1200,"description":"What you checked, what you found, and what would make this verdict wrong."}
+                "reasoning":{"type":"string","maxLength":1200,"description":"What you checked, what you found, and what would make this verdict wrong."},
+                "checked":{"type":"string","maxLength":300,"description":"For keep: one line saying what you looked at for this memory in this session, or `nothing:` and why nothing needed looking at."}
             }
         }}}
     });

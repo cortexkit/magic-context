@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn lab_history_reranks_each_relevance_group_but_not_newest_or_disabled_searches() {
+async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
     use crate::search::rerank;
     const QUERY: &str = "How does sharedterm work here?";
     let fixture = Fixture::new();
@@ -74,16 +74,11 @@ async fn lab_history_reranks_each_relevance_group_but_not_newest_or_disabled_sea
             .ends_with("ref=s1:12"),
         "{reranked}"
     );
-    let newest = search(json!({"query":QUERY,"order":"newest"}))
-        .await
-        .unwrap();
-    assert!(
-        group(&newest, "Summaries")
-            .lines()
-            .next()
-            .unwrap()
-            .ends_with("ref=s1:1-4"),
-        "{newest}"
+    assert_eq!(
+        search(json!({"query":QUERY,"order":"newest"}))
+            .await
+            .unwrap_err(),
+        ORDER_REMOVED
     );
     search(json!({"query":"sharedterm"})).await.unwrap();
     {
@@ -107,6 +102,31 @@ async fn lab_history_reranks_each_relevance_group_but_not_newest_or_disabled_sea
         lab.ranking.report(true),
         json!({"configured":true,"enabled":true,"calls":3,"failures":1,"pin_failures":0})
     );
+    let log = fs::read_to_string(fixture.out.join("history-searches.jsonl")).unwrap();
+    let rows: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[1]["reranked"],
+        json!({"summaries":true,"people":false,"commits":true})
+    );
+    assert_eq!(rows[1]["not_reranked"], json!({"people":"unavailable"}));
+    for hit in rows[1]["hits"].as_array().unwrap() {
+        if hit["group"] == "people" {
+            assert!(hit["score"].is_null() && hit["rank"].is_null());
+            assert_eq!(hit["passed"], false);
+            assert_eq!(hit["section"], "Most relevant");
+        } else {
+            assert!(hit["score"].is_number() && hit["rank"].is_number());
+            assert_eq!(hit["passed"], true);
+        }
+    }
+    assert_eq!(
+        rows[2]["not_reranked"],
+        json!({"summaries":"not_prose","people":"not_prose","commits":"not_prose"})
+    );
 
     let mut lab = Arc::into_inner(lab).unwrap();
     lab.spec.rerank = false;
@@ -121,9 +141,66 @@ async fn lab_history_reranks_each_relevance_group_but_not_newest_or_disabled_sea
             .lines()
             .next()
             .unwrap()
-            .ends_with("ref=s1:1-4"),
+            .ends_with("ref=s1:1-4 (shown before, not opened)"),
         "{disabled}"
     );
     assert_eq!(requests.lock().unwrap().len(), 3);
     assert_eq!(lab.ranking.report(false)["enabled"], false);
+}
+
+#[tokio::test]
+async fn confirmation_evidence_uses_the_same_prose_reranker_and_log() {
+    const QUERY: &str = "Why did we change sharedterm in the project?";
+    let fixture = Fixture::new();
+    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    conn.execute("UPDATE memories SET content=?1 WHERE id=7", [QUERY])
+        .unwrap();
+    drop(conn);
+    let mut spec = fixture.spec_value();
+    spec["confirm_record_removals"] = json!(true);
+    let mut lab = Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap();
+    lab.ranking = ranking::Runtime::scripted(
+        "lab-confirm-rerank-fixture",
+        Box::new(|_, _, method, input| {
+            Box::pin(async move {
+                let fingerprint = "b".repeat(64);
+                if method == "models.list" {
+                    return Ok(
+                        json!({"result":{"table_epoch":7,"models":[{"model_id":crate::search::rerank::MODEL,"serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
+                    );
+                }
+                assert_eq!(method, "rerank.score");
+                assert_eq!(input["query"], QUERY);
+                assert_eq!(input["candidates"].as_array().unwrap().len(), 2);
+                Ok(json!({"result":{"fingerprint":fingerprint,"table_epoch":7,"scores":[1.0,2.0]}}))
+            })
+        }),
+    );
+    lab.ranking
+        .bind(&cortexkit_role_compaction::read::SessionRef::new(
+            "ra",
+            "mock",
+            "confirm-rerank-lab",
+        ));
+    let lab = Arc::new(lab);
+    let entry = json!({"id":7,"verdict":"retire","confidence":80,"life":"long","proof":"record","evidence":[],"note":"No longer applies","reasoning":"I checked the recorded replacement."});
+    let result = lab
+        .clone()
+        .tool("submit", json!({"verdicts":[entry]}))
+        .await
+        .unwrap();
+    assert!(result.contains("confirmation evidence"));
+    assert!(
+        group(&result, "Summaries")
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with("ref=s2:1-4"),
+        "{result}"
+    );
+    assert_eq!(lab.ranking.report(true)["calls"], 1);
+    let log = fs::read_to_string(fixture.out.join("history-searches.jsonl")).unwrap();
+    let search: Value = serde_json::from_str(log.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(search["query"], QUERY);
+    assert_eq!(search["reranked"], json!({"summaries":true}));
 }
