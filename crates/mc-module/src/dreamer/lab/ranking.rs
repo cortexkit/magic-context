@@ -105,25 +105,32 @@ impl Runtime {
                     .expect("lab rerank session")
                     .clone()
                     .ok_or_else(|| Skipped("not_bound".into()))?;
-                let now = Instant::now();
-                let pin_deadline = deadline.min(now + rerank::SYNAPSE_DEADLINE);
-                let catalog = call(
-                    session.clone(),
-                    module.clone(),
-                    "models.list",
-                    json!({}),
-                    pin_deadline.saturating_duration_since(now),
-                );
-                let result =
-                    tokio::time::timeout_at(pin_deadline, rerank::pin_synapse(module, catalog))
+                let pin_deadline = deadline.min(Instant::now() + rerank::SYNAPSE_DEADLINE);
+                // The listing and, when no lane is admitted, the cause lookup
+                // share this one deadline: each call gets what is left of it.
+                let result = rerank::pin_synapse(module, pin_deadline, |method| {
+                    let session = session.clone();
+                    async move {
+                        let left = pin_deadline.saturating_duration_since(Instant::now());
+                        tokio::time::timeout_at(
+                            pin_deadline,
+                            call(session, module.clone(), method, json!({}), left),
+                        )
                         .await
-                        .unwrap_or_else(|_| Err(timeout()));
+                        .unwrap_or_else(|_| Err(timeout().0))
+                    }
+                })
+                .await;
                 match result {
                     Ok(pin) => Some((session, pin)),
-                    Err(Skipped(reason)) => {
+                    Err(failure) => {
                         self.pin_failures.fetch_add(1, Ordering::Relaxed);
-                        rerank::synapse_fell_back(module, &reason);
-                        return Err(Skipped(reason));
+                        failure.log(module);
+                        // The search log names why no group was scored.
+                        return Err(match failure {
+                            rerank::PinFailure::Unadmitted => Skipped("no_admitted_lane".into()),
+                            rerank::PinFailure::Failed(skipped) => skipped,
+                        });
                     }
                 }
             }

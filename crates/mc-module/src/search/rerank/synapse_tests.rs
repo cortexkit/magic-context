@@ -2,6 +2,22 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+impl SynapseCatalog {
+    /// Drive cache tests that exercise the listing, with no diagnostic reply.
+    async fn pin(
+        &self,
+        list: impl Future<Output = Result<Value, String>>,
+    ) -> Result<Pinned, PinFailure> {
+        self.pin_from(
+            SYNAPSE_MODULE,
+            list,
+            std::future::ready(Err("unknown_method".into())),
+            Instant::now() + SYNAPSE_DEADLINE,
+        )
+        .await
+    }
+}
+
 struct FakeSynapse {
     calls: AtomicUsize,
     replies: Mutex<VecDeque<Result<Value, String>>>,
@@ -40,7 +56,7 @@ fn catalog() -> Result<Value, String> {
 async fn unknown_module_probes_after_thirty_seconds_then_ten_minutes() {
     let cache = SynapseCatalog::new();
     let client = FakeSynapse::new([absent(), absent(), absent(), absent()]);
-    let missing = Err(Skipped("unknown_module".into()));
+    let missing = Err(PinFailure::Failed(Skipped("unknown_module".into())));
     assert_eq!(cache.pin(client.call("models.list")).await, missing);
     for _ in 0..2 {
         assert_eq!(cache.pin(client.call("models.list")).await, missing);
@@ -135,7 +151,10 @@ async fn concurrent_initial_refusals_do_not_escalate_before_the_first_probe() {
         absent()
     };
     let (first, second) = tokio::join!(cache.pin(reply()), cache.pin(reply()));
-    assert_eq!(first, Err(Skipped("unknown_module".into())));
+    assert_eq!(
+        first,
+        Err(PinFailure::Failed(Skipped("unknown_module".into())))
+    );
     assert_eq!(second, first);
     let client = FakeSynapse::new([absent()]);
     tokio::time::advance(Duration::from_secs(29)).await;
@@ -200,7 +219,11 @@ async fn absent_synapse_logs_its_fallback_once_even_after_reprobes() {
     let output = crate::test_log::capture();
     for delay in [0, 0, 0, 30, 600] {
         tokio::time::advance(Duration::from_secs(delay)).await;
-        let Skipped(reason) = cache.pin(client.call("models.list")).await.unwrap_err();
+        let PinFailure::Failed(Skipped(reason)) =
+            cache.pin(client.call("models.list")).await.unwrap_err()
+        else {
+            panic!("an absent module was treated as an answered list");
+        };
         cache.fell_back(SYNAPSE_MODULE, &reason);
     }
     assert_eq!(client.calls(), 3);
@@ -313,7 +336,7 @@ async fn each_module_keeps_its_own_pin() {
                 .module(remote)
                 .pin(remote_synapse.call("models.list"))
                 .await,
-            Err(Skipped("unknown_module".into()))
+            Err(PinFailure::Failed(Skipped("unknown_module".into())))
         );
     }
     assert_eq!(
@@ -373,46 +396,79 @@ async fn a_forgotten_pin_is_asked_for_again_at_once() {
 
 #[tokio::test(start_paused = true)]
 async fn a_catalog_logs_each_new_reason_it_has_no_admitted_lane() {
-    fn disabled(reason: &str) -> Result<Value, String> {
-        Ok(json!({"result": {"table_epoch": 7, "models": [{
-            "model_id": "gte-reranker-modernbert-base-cuda",
-            "serving_admission": "disabled",
-            "reason": reason,
-        }]}}))
-    }
+    let empty = Ok(json!({"result": {"table_epoch": 7, "models": []}}));
+    let details = |install_state, backends| {
+        std::future::ready(Ok(json!({"result": {"models": [{
+            "id": "gte-reranker-modernbert-base", "install_state": install_state, "backends": backends,
+        }]}})))
+    };
     let cache = SynapseCatalog::new();
     let client = FakeSynapse::new([
-        disabled("failed_probe"),
-        disabled("failed_probe"),
-        disabled("model_not_installed"),
-        disabled("backend_unavailable"),
+        empty.clone(),
+        empty.clone(),
+        empty.clone(),
+        empty.clone(),
         catalog(),
-        disabled("backend_unavailable"),
+        empty,
     ]);
     let output = crate::test_log::capture();
-    let fall_back = |reason: Skipped| cache.fell_back(SYNAPSE_MODULE, &reason.0);
-    for n in 0..4 {
+    let states = [
+        ("installed", json!([{"backend": "cuda", "runnable": true}])),
+        ("installed", json!([{"backend": "cuda", "runnable": true}])),
+        ("not_installed", json!([])),
+        (
+            "installed",
+            json!([{"backend": "cuda", "runnable": false, "reason": "device_below_floor"}]),
+        ),
+    ];
+    for (n, (install_state, rows)) in states.into_iter().enumerate() {
         if n != 0 {
             tokio::time::advance(Duration::from_secs(60)).await;
         }
-        fall_back(cache.pin(client.call("models.list")).await.unwrap_err());
-        fall_back(cache.pin(client.call("models.list")).await.unwrap_err());
+        assert_eq!(
+            cache
+                .pin_from(
+                    SYNAPSE_MODULE,
+                    client.call("models.list"),
+                    details(install_state, rows),
+                    Instant::now() + SYNAPSE_DEADLINE
+                )
+                .await,
+            Err(PinFailure::Unadmitted)
+        );
+        assert_eq!(
+            cache.pin(client.call("models.list")).await,
+            Err(PinFailure::Unadmitted)
+        );
         assert_eq!(client.calls(), n + 1);
     }
     tokio::time::advance(Duration::from_secs(60)).await;
     assert!(cache.pin(client.call("models.list")).await.is_ok());
     cache.scored(SYNAPSE_MODULE);
     tokio::time::advance(Duration::from_secs(60)).await;
-    fall_back(cache.pin(client.call("models.list")).await.unwrap_err());
+    assert_eq!(
+        cache
+            .pin_from(
+                SYNAPSE_MODULE,
+                client.call("models.list"),
+                details(
+                    "installed",
+                    json!([{"backend": "cuda", "runnable": false, "reason": "device_below_floor"}])
+                ),
+                Instant::now() + SYNAPSE_DEADLINE
+            )
+            .await,
+        Err(PinFailure::Unadmitted)
+    );
 
     let text = output.text();
     let messages: Vec<_> = text.lines().collect();
     let reasons = [
         "lists no lane for the model that admits requests",
-        "has not downloaded the model (model_not_installed)",
-        "has no supported GPU on this machine (backend_unavailable)",
+        "has not downloaded the model, so search",
+        "has no supported GPU on this machine, so search",
         "Synapse module scores again",
-        "has no supported GPU on this machine (backend_unavailable)",
+        "has no supported GPU on this machine, so search",
     ];
     assert_eq!(messages.len(), reasons.len(), "{text}");
     for (message, reason) in messages.iter().zip(reasons) {
@@ -434,7 +490,7 @@ async fn concurrent_searches_share_the_retry_for_a_catalog_without_a_lane() {
         }),
         cache.pin(client.call("models.list")),
     );
-    assert_eq!(retry, Err(first.clone()));
+    assert_eq!(retry, Err(PinFailure::Unadmitted));
     assert_eq!(concurrent, Err(first));
     assert_eq!(client.calls(), 2);
 }

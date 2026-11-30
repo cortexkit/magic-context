@@ -1,0 +1,273 @@
+{
+ "machine": "Apple M5 Max, macOS, Synapse d435e054",
+ "name": "macos-models-catalog",
+ "request": {
+  "method": "models.catalog",
+  "params": {}
+ },
+ "response": {
+  "result": {
+   "catalog_revision": 2,
+   "models": [
+    {
+     "backends": [
+      {
+       "backend": "metal",
+       "fingerprint": "471684f94ff4cd408c35e93441c8a1d95907fa684f852893835171f9db22c126",
+       "installed": false,
+       "lane_id": "gte-modernbert-base-metal",
+       "reason": null,
+       "runnable": true,
+       "self_check": null
+      },
+      {
+       "backend": "ane",
+       "fingerprint": "fa07e22359bfdff6deb529b64db81adf54ca0c6e23f146a0bc48ee3eadd08c5a",
+       "installed": false,
+       "lane_id": "gte-modernbert-base-ane",
+       "reason": null,
+       "runnable": true,
+       "self_check": null
+      },
+      {
+       "backend": "cuda",
+       "fingerprint": "5f07dca3b028ed3db106e4f9d05ad0452ea43199c0830e600a480b0c2eb81010",
+       "installed": false,
+       "lane_id": "gte-modernbert-base-cuda",
+       "reason": "not_supported_on_platform",
+       "runnable": false,
+       "self_check": null
+      },
+      {
+       "backend": "vulkan",
+       "fingerprint": "9d281846adc39572fcc10bdd06ee43eefd17d45f4702a85a05e0ca285a922182",
+       "installed": false,
+       "lane_id": "gte-modernbert-base-vulkan",
+       "reason": "not_supported_on_platform",
+       "runnable": false,
+       "self_check": null
+      }
+     ],
+     "default_for_task": true,
+     "description": "General-purpose English text embedding model with an 8192-token context and 768-dimension vectors.",
+     "download_bytes": 301625980,
+     "id": "gte-modernbert-base",
+     "install_state": "not_installed",
+     "manifest_digest": "fcfcb22cb62a099048c6c99daac7bd745c56f8ece1260043df854f161d6a967f",
+     "name": "GTE ModernBERT Base",
+     "task": "embed",
+     "upstream": {
+      "hf_repo": "Alibaba-NLP/gte-modernbert-base",
+      "revision": "e7f32e3c00f91d699e8c43b53106206bcc72bb22"
+     }
+    },
+    {
+     "backends": [
+      {
+       "backend": "metal",
+       "fingerprint": "f6c27197647b9d6302971dcda763d23391d5c7e7d45e78606e826bdf0bac4c4d",
+       "installed": true,
+       "lane_id": "gte-reranker-modernbert-base-metal",
+       "reason": null,
+       "runnable": true,
+       "self_check": {
+        "checked_at_ms": 1794961447448,
+        "reason": null,
+        "state": "passed"
+       }
+      },
+      {
+       "backend": "cuda",
+       "fingerprint": "829c20af3757ecd5bb53ab89507ff64d4382225688f5888d6236ffc1670f2d4d",
+       "installed": false,
+       "lane_id": "gte-reranker-modernbert-base-cuda",
+       "reason": "not_supported_on_platform",
+       "runnable": false,
+       "self_check": null
+      },
+      {
+       "backend": "vulkan",
+       "fingerprint": "160e6ae78d2bad1aa4b5a8a4125dc0f2e820e2aea5509057d7ac7cd656426c99",
+       "installed": false,
+       "lane_id": "gte-reranker-modernbert-base-vulkan",
+       "reason": "not_supported_on_platform",
+       "runnable": false,
+       "self_check": null
+      }
+     ],
+     "default_for_task": true,
+     "description": "Cross-encoder reranker that scores query and passage pairs, built on ModernBERT with an 8192-token context.",
+     "download_bytes": 602021540,
+     "id": "gte-reranker-modernbert-base",
+     "install_state": "installed",
+     "manifest_digest": "7030a13bfd5dce8c6d1db3c93f5ebedad367823aaa0c44ca6541cca0d569a217",
+     "name": "GTE Reranker ModernBERT Base",
+     "task": "rerank",
+     "upstream": {
+      "hf_repo": "Alibaba-NLP/gte-reranker-modernbert-base",
+      "revision": "f7481e6055501a30fb19d090657df9ec1f79ab2c"
+     }
+    },
+    {
+     "backends": [
+      {
+       "backend": "metal",
+       "fingerprint": "a9fd8c153e040e61e457d4c8e40b942e2d91310501c9ec56510c994db319dcf6",
+       "installed": false,
+       "lane_id": "parakeet-tdt-0.6b-v3-metal",
+       "max_duration_ms": 600000,
+       "reason": null,
+       "runnable": true,
+       "self_check": null
+      },
+      {
+       "backend": "ane",
+       "fingerprint": "716c0d8eb47500d371fe218beaa0e89853c105530fb457e425653375139abc19",
+       "installed": false,
+       "lane_id": "parakeet-tdt-0.6b-v3-ane",
+       "max_duration_ms": 81850,
+       "reason": null,
+       "runnable": true,
+       "self_check": null
+      },
+      {
+       "backend": "cuda",
+       "fingerprint": "be2c2b674600f7230a853c7d7023ad5844b61a246525825c9bcec7d1c462e782",
+       "installed": false,
+       "lane_id": "parakeet-tdt-0.6b-v3-cuda",
+       "max_duration_ms": 600000,
+       "reason": "not_supported_on_platform",
+       "runnable": false,
+       "self_check": null
+      },
+      {
+       "backend": "vulkan",
+       "fingerprint": "2db5308d1a3612e99e9e507c4ffe2fe85096cf8f8eeea5d6e15a8e0de85b9393",
+       "installed": false,
+       "lane_id": "parakeet-tdt-0.6b-v3-vulkan",
+       "max_duration_ms": 600000,
+       "reason": "not_supported_on_platform",
+       "runnable": false,
+       "self_check": null
+      }
+     ],
+     "default_for_task": true,
+     "description": "Batch speech transcription in 25 European languages with word timestamps.",
+     "download_bytes": 2509472233,
+     "id": "parakeet-tdt-0.6b-v3",
+     "install_state": "not_installed",
+     "manifest_digest": "19e5cf4dbdd8038dc7cd009722ea0e48ad19e230d5753bd2052ef9182263460a",
+     "name": "Parakeet TDT 0.6B v3",
+     "task": "transcribe",
+     "upstream": {
+      "hf_repo": "nvidia/parakeet-tdt-0.6b-v3",
+      "revision": "541d1f99c6b0c3cd0b11a95167540bb8edefd82b"
+     }
+    },
+    {
+     "backends": [
+      {
+       "backend": "metal",
+       "fingerprint": "62b20d3a03d6e17a6022925dc3c5da4766bc89b1e11233d8c5c10d146871b37c",
+       "installed": true,
+       "lane_id": "qwen3-embedding-0.6b-metal",
+       "reason": null,
+       "runnable": true,
+       "self_check": {
+        "checked_at_ms": 1795181287988,
+        "reason": null,
+        "state": "passed"
+       }
+      },
+      {
+       "backend": "ane",
+       "fingerprint": "5f7ac7cdbf63e71f04405b2130b2bde8eb7b307e5d929419bcd747b129806a6b",
+       "installed": true,
+       "lane_id": "qwen3-embedding-0.6b-ane",
+       "reason": null,
+       "runnable": true,
+       "self_check": {
+        "checked_at_ms": 1794959218177,
+        "reason": "{\"evaluation\":{\"model\":\"qwen3-embedding-0.6b\",\"operation\":\"embed\",\"profile_id\":\"qwen3-embedding-0.6b.ane-direct-worker\",\"fingerprint\":\"5f7ac7cdbf63e71f04405b2130b2bde8eb7b307e5d929419bcd747b129806a6b\",\"fixture_set_id\":\"qwen3-embedding-0.6b.ref-v1.transformers-5.16.1.seed-0\",\"tolerance_class\":\"fp16\",\"completed_fixtures\":4,\"expected_fixtures\":4,\"metrics\":{\"min_cosine\":0.9999031972984285,\"max_norm_error\":2.2455438553059537e-7,\"max_absolute_error\":null,\"pools\":{}},\"gates\":{\"complete\":true,\"dimension\":true,\"finite\":true,\"unit_norm\":true,\"cosine\":true,\"score\":true,\"ranking\":true,\"coverage_8192\":false,\"coverage\":false,\"semantics\":true},\"failures\":[]}}",
+        "state": "passed"
+       }
+      },
+      {
+       "backend": "cuda",
+       "fingerprint": "9628e6a8b0f30e9eb459f09cfb985306bbbaf2440579d38660e9795c4353554b",
+       "installed": false,
+       "lane_id": "qwen3-embedding-0.6b-cuda",
+       "reason": "not_supported_on_platform",
+       "runnable": false,
+       "self_check": null
+      },
+      {
+       "backend": "vulkan",
+       "fingerprint": "9a33500fe3db4e4ff48e1afd8319f195e18a64a79d955e1dfaa5e4b3ee54aeb9",
+       "installed": false,
+       "lane_id": "qwen3-embedding-0.6b-vulkan",
+       "reason": "not_supported_on_platform",
+       "runnable": false,
+       "self_check": null
+      }
+     ],
+     "default_for_task": false,
+     "description": "Multilingual text embedding model with an 8192-token context and 1024-dimension vectors.",
+     "download_bytes": 1203010848,
+     "id": "qwen3-embedding-0.6b",
+     "install_state": "installed",
+     "manifest_digest": "4915a95f26bc97ed48d0176ab090f338b52f51c7b4ad502f717b455f04b0293f",
+     "name": "Qwen3 Embedding 0.6B",
+     "task": "embed",
+     "upstream": {
+      "hf_repo": "Qwen/Qwen3-Embedding-0.6B",
+      "revision": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+     }
+    },
+    {
+     "backends": [
+      {
+       "backend": "ane",
+       "fingerprint": "afa50ba3e4c56f42c750d10751f91b700f812c73862bdec8977d3a3db169aef3",
+       "installed": false,
+       "lane_id": "qwen3-reranker-0.6b-ane",
+       "reason": null,
+       "runnable": true,
+       "self_check": null
+      },
+      {
+       "backend": "cuda",
+       "fingerprint": "28ac017d49cf3ec25f1a343a5316287cfeefb131ac6ed5bbf3c56ca392090688",
+       "installed": false,
+       "lane_id": "qwen3-reranker-0.6b-cuda",
+       "reason": "not_supported_on_platform",
+       "runnable": false,
+       "self_check": null
+      },
+      {
+       "backend": "vulkan",
+       "fingerprint": "be2a9be41f50a203e9b2ae9dbd7a998eb6522f9376aa40224a3a588357c947d7",
+       "installed": false,
+       "lane_id": "qwen3-reranker-0.6b-vulkan",
+       "reason": "not_supported_on_platform",
+       "runnable": false,
+       "self_check": null
+      }
+     ],
+     "default_for_task": false,
+     "description": "Multilingual reranker that scores query and passage pairs with an 8192-token context on the Neural Engine.",
+     "download_bytes": 1203010934,
+     "id": "qwen3-reranker-0.6b",
+     "install_state": "not_installed",
+     "manifest_digest": "211130879bf19fc01d3aa497a412edb2a453a1eb435d87aaac06ec1c042cade6",
+     "name": "Qwen3 Reranker 0.6B",
+     "task": "rerank",
+     "upstream": {
+      "hf_repo": "Qwen/Qwen3-Reranker-0.6B",
+      "revision": "e61197ed45024b0ed8a2d74b80b4d909f1255473"
+     }
+    }
+   ]
+  }
+ }
+}

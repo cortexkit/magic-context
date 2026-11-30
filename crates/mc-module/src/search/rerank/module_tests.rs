@@ -102,6 +102,8 @@ struct Modules {
     lanes: Mutex<Vec<Value>>,
     calls: Mutex<Vec<(String, String)>>,
     score_requests: Mutex<Vec<Vec<u8>>>,
+    details: Mutex<Result<Value, String>>,
+    details_delay: Duration,
 }
 
 fn lane(id: &str, admission: &str, fingerprint: char) -> Value {
@@ -123,6 +125,8 @@ impl Modules {
             lanes: Mutex::new(lanes),
             calls: Mutex::new(Vec::new()),
             score_requests: Mutex::new(Vec::new()),
+            details: Mutex::new(Err("unknown_method".into())),
+            details_delay: Duration::ZERO,
         }
     }
 
@@ -191,6 +195,13 @@ impl RunnerClient for Modules {
             .push((module.to_owned(), method.to_owned()));
         if *self.serves.lock().unwrap() != Some(module) {
             return Err("unknown_module".into());
+        }
+        if method == "models.catalog" {
+            assert_eq!(params, json!({}));
+            if !self.details_delay.is_zero() {
+                tokio::time::sleep(self.details_delay).await;
+            }
+            return self.details.lock().unwrap().clone();
         }
         let lanes = self.lanes.lock().unwrap();
         match method {
@@ -428,7 +439,7 @@ async fn no_admitted_lane_keeps_the_ordinary_ranking_and_relists_once_a_minute()
         assert_eq!(answer, ordinary);
         assert_eq!(
             client.calls(),
-            calls_to(module, &vec!["models.list"; calls])
+            calls_to(module, &["models.list", "models.catalog"].repeat(calls))
         );
     }
     let text = output.text();
@@ -441,6 +452,212 @@ async fn no_admitted_lane_keeps_the_ordinary_ranking_and_relists_once_a_minute()
         text.contains("lists no lane for the model that admits requests"),
         "{text}"
     );
+}
+
+const LIST_SAMPLE: &str =
+    include_str!("../../../testdata/synapse-models-list-v1/macos-models-list.json");
+const CATALOG_SAMPLE: &str =
+    include_str!("../../../testdata/synapse-models-list-v1/macos-models-catalog.json");
+
+fn sample_response(sample: &str) -> Value {
+    serde_json::from_str::<Value>(sample).unwrap()["response"].clone()
+}
+
+#[test]
+fn the_real_mac_list_pins_metal_and_both_samples_match_their_checksums() {
+    use sha2::{Digest, Sha256};
+    let samples = [
+        ("macos-models-catalog.json", CATALOG_SAMPLE),
+        ("macos-models-list.json", LIST_SAMPLE),
+    ];
+    let sums: String = samples
+        .iter()
+        .map(|(name, contents)| format!("{:x}  {name}\n", Sha256::digest(contents.as_bytes())))
+        .collect();
+    assert_eq!(
+        sums,
+        include_str!("../../../testdata/synapse-models-list-v1/SHA256SUMS")
+    );
+    let pinned = pin(sample_response(LIST_SAMPLE)).unwrap().unwrap();
+    assert_eq!(pinned.lane, METAL);
+    assert_eq!(
+        pinned.fingerprint,
+        "f6c27197647b9d6302971dcda763d23391d5c7e7d45e78606e826bdf0bac4c4d"
+    );
+    assert_eq!(pinned.table_epoch, 2);
+}
+
+fn reranker_entry(reply: &mut Value) -> &mut Value {
+    reply["result"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["id"] == "gte-reranker-modernbert-base")
+        .unwrap()
+}
+
+fn unsupported_gpu_reply(cuda_reason: &str) -> Value {
+    let mut reply = sample_response(CATALOG_SAMPLE);
+    let rows = reranker_entry(&mut reply)["backends"]
+        .as_array_mut()
+        .unwrap();
+    rows.retain(|row| row["backend"] != "metal");
+    rows.reverse();
+    for row in rows {
+        row["reason"] = json!(if row["backend"] == "cuda" {
+            cuda_reason
+        } else {
+            "probe_failed"
+        });
+    }
+    reply
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_gpu_diagnostics_log_ordered_reasons_once_and_when_they_change() {
+    let module = "rerank-diagnostic-no-gpu";
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let settings = Settings {
+        rerank: Reranker::Synapse(module.into()),
+        ..Settings::default()
+    };
+    let client = Modules::with_lanes(module, vec![]);
+    let output = crate::test_log::capture();
+    for (delay, reason) in [
+        (0, "device_below_floor"),
+        (60, "device_below_floor"),
+        (60, "changed_probe_reason"),
+    ] {
+        *client.details.lock().unwrap() = Ok(unsupported_gpu_reply(reason));
+        tokio::time::advance(Duration::from_secs(delay)).await;
+        let answer = session
+            .tool(&client, &settings, "ctx_search", &query())
+            .await
+            .unwrap();
+        assert!(!zebra_first(&answer), "{answer}");
+    }
+    let lines: Vec<_> = output
+        .text()
+        .lines()
+        .filter(|line| line.contains(module))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for (line, reason) in lines
+        .iter()
+        .zip(["device_below_floor", "changed_probe_reason"])
+    {
+        assert!(
+            line.contains("has no supported GPU on this machine, so search"),
+            "{line}"
+        );
+        assert!(
+            line.contains(&format!(
+                r#"backends="cuda: {reason}, vulkan: probe_failed""#
+            )),
+            "{line}"
+        );
+    }
+    assert_eq!(
+        client.calls(),
+        calls_to(module, &["models.list", "models.catalog"].repeat(3))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_diagnostic_reports_the_runnable_lanes_self_check_state() {
+    let module = "rerank-diagnostic-self-check";
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let settings = Settings {
+        rerank: Reranker::Synapse(module.into()),
+        ..Settings::default()
+    };
+    let client = Modules::with_lanes(module, vec![]);
+    *client.details.lock().unwrap() = Ok(sample_response(CATALOG_SAMPLE));
+    let output = crate::test_log::capture();
+    let answer = session
+        .tool(&client, &settings, "ctx_search", &query())
+        .await
+        .unwrap();
+    assert!(!zebra_first(&answer), "{answer}");
+    let text = output.text();
+    assert!(
+        text.contains("lists no lane for the model that admits requests"),
+        "{text}"
+    );
+    assert!(
+        text.contains("self_check=") && text.contains("passed"),
+        "{text}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_diagnostics_leave_the_general_fallback_in_place() {
+    let mut missing = sample_response(CATALOG_SAMPLE);
+    missing["result"]["models"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["id"] != "gte-reranker-modernbert-base");
+    for (module, reply, delay) in [
+        ("rerank-diagnostic-missing", Ok(missing), Duration::ZERO),
+        (
+            "rerank-diagnostic-error",
+            Err("deadline_exceeded".into()),
+            Duration::ZERO,
+        ),
+        (
+            "rerank-diagnostic-malformed",
+            Ok(json!("bad catalog shape")),
+            Duration::ZERO,
+        ),
+        (
+            "rerank-diagnostic-timeout",
+            Ok(unsupported_gpu_reply("never read")),
+            Duration::from_secs(300),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = search_session(dir.path());
+        let settings = Settings {
+            rerank: Reranker::Synapse(module.into()),
+            ..Settings::default()
+        };
+        let mut client = Modules::with_lanes(module, vec![]);
+        *client.details.get_mut().unwrap() = reply;
+        client.details_delay = delay;
+        let output = crate::test_log::capture();
+        let start = tokio::time::Instant::now();
+        let answer = session
+            .tool(&client, &settings, "ctx_search", &query())
+            .await
+            .unwrap();
+        assert!(!zebra_first(&answer), "{answer}");
+        assert!(
+            start.elapsed() <= SYNAPSE_DEADLINE,
+            "{module}: {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            client.calls(),
+            calls_to(module, &["models.list", "models.catalog"])
+        );
+        let text = output.text();
+        assert_eq!(
+            text.lines().filter(|line| line.contains(module)).count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            text.contains("lists no lane for the model that admits requests"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("self_check=") && !text.contains("backends="),
+            "{text}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -29,8 +29,10 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use tokio::time::Instant;
 
 use super::Hit;
+use crate::embedding::synapse::catalog_diagnostics::{self, Cause as DiagnosticCause};
 use crate::vault::{Keyed, Sent};
 
 /// The Synapse module a search reranks with when `rerank.module` names none.
@@ -595,13 +597,37 @@ pub struct Pinned {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skipped(pub String);
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PinFailure {
+    /// An answered listing has no admitted lane. The catalog cache owns its log.
+    Unadmitted,
+    Failed(Skipped),
+}
+
+impl PinFailure {
+    pub(crate) fn log(&self, module: &str) {
+        if let Self::Failed(Skipped(reason)) = self {
+            synapse_fell_back(module, reason);
+        }
+    }
+}
+
 /// Pin a lane from the configured Synapse module. Sessions share the pin
 /// and catalog backoff for that module, never another module's lane.
-pub async fn pin_synapse(
+pub(crate) async fn pin_synapse<F: Future<Output = Result<Value, String>>>(
     module: &str,
-    catalog: impl Future<Output = Result<Value, String>>,
-) -> Result<Pinned, Skipped> {
-    SYNAPSE_CATALOGS.module(module).pin(catalog).await
+    deadline: Instant,
+    call: impl Fn(&'static str) -> F,
+) -> Result<Pinned, PinFailure> {
+    SYNAPSE_CATALOGS
+        .module(module)
+        .pin_from(
+            module,
+            async { call("models.list").await },
+            async { call("models.catalog").await },
+            deadline,
+        )
+        .await
 }
 
 /// Drop `module`'s reused pin, so its next search asks the catalog again.
@@ -616,8 +642,7 @@ pub fn synapse_scored(module: &str) {
 }
 
 /// Record that a search kept its ordinary ranking because `module` could
-/// not score it, for `reason`. Logs when the module starts falling back or
-/// when the catalog reports a different reason why no lane serves.
+/// not score it, for `reason`. Logs when the module starts falling back.
 pub fn synapse_fell_back(module: &str, reason: &str) {
     SYNAPSE_CATALOGS.module(module).fell_back(module, reason);
 }
@@ -657,16 +682,23 @@ struct SynapseCatalog {
     retry_at: Mutex<Option<tokio::time::Instant>>,
     /// The last pin and when the catalog gave it.
     pinned: Mutex<Option<(Pinned, tokio::time::Instant)>>,
-    /// Why the last catalog had no admitted lane and when to list it again.
-    unavailable: Mutex<Option<(NoLaneCause, tokio::time::Instant)>>,
+    /// When a listing that found no admitted lane may be retried.
+    unavailable: Mutex<Option<NoLaneRetry>>,
     fallback: Mutex<Fallback>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+struct NoLaneRetry {
+    at: Instant,
+    /// A refresh has started but has yet to answer.
+    listing: bool,
+}
+
+#[derive(PartialEq, Eq)]
 enum Fallback {
     None,
     Generic,
-    NoLane(NoLaneCause),
+    NoLane(DiagnosticCause),
 }
 
 impl SynapseCatalog {
@@ -692,12 +724,7 @@ impl SynapseCatalog {
 
     fn fell_back(&self, module: &str, reason: &str) {
         let mut fallback = self.fallback.lock().expect("Synapse state");
-        if let Some(cause) = NoLaneCause::from_reason(reason) {
-            let state = Fallback::NoLane(cause);
-            if std::mem::replace(&mut *fallback, state) != state {
-                cause.log(module);
-            }
-        } else if std::mem::replace(&mut *fallback, Fallback::Generic) == Fallback::None {
+        if std::mem::replace(&mut *fallback, Fallback::Generic) == Fallback::None {
             tracing::info!(
                 %reason,
                 %module,
@@ -706,10 +733,13 @@ impl SynapseCatalog {
         }
     }
 
-    async fn pin(
+    async fn pin_from(
         &self,
-        catalog: impl Future<Output = Result<Value, String>>,
-    ) -> Result<Pinned, Skipped> {
+        module: &str,
+        listing: impl Future<Output = Result<Value, String>>,
+        diagnostic: impl Future<Output = Result<Value, String>>,
+        deadline: Instant,
+    ) -> Result<Pinned, PinFailure> {
         if let Some((pin, at)) = self.pinned.lock().expect("Synapse pin").clone() {
             if tokio::time::Instant::now() < at + PIN_REUSE {
                 return Ok(pin);
@@ -717,26 +747,59 @@ impl SynapseCatalog {
         }
         let previous = *self.retry_at.lock().expect("Synapse availability");
         if previous.is_some_and(|retry_at| tokio::time::Instant::now() < retry_at) {
-            return Err(Skipped("unknown_module".into()));
+            return Err(PinFailure::Failed(Skipped("unknown_module".into())));
         }
         {
             let mut unavailable = self.unavailable.lock().expect("Synapse lane availability");
-            if let Some((cause, retry_at)) = unavailable.as_mut() {
-                let now = tokio::time::Instant::now();
-                if now < *retry_at {
-                    return Err(cause.skipped());
+            if let Some(retry) = unavailable.as_mut() {
+                let now = Instant::now();
+                if now < retry.at {
+                    return Err(PinFailure::Unadmitted);
                 }
                 // Reserve the next probe before awaiting it: searches arriving
                 // together must not all re-list a catalog known to have no lane.
-                *retry_at = now + PIN_REUSE;
+                *retry = NoLaneRetry {
+                    at: now + PIN_REUSE,
+                    listing: true,
+                };
             }
         }
-        let result = catalog.await.map_err(Skipped).and_then(pin);
-        *self.unavailable.lock().expect("Synapse lane availability") = result
-            .as_ref()
-            .err()
-            .and_then(|Skipped(code)| NoLaneCause::from_reason(code))
-            .map(|cause| (cause, tokio::time::Instant::now() + PIN_REUSE));
+        let result = match listing.await.map_err(Skipped).and_then(pin) {
+            Ok(Some(pin)) => Ok(pin),
+            Err(error) => Err(error),
+            Ok(None) => {
+                let retry = NoLaneRetry {
+                    at: Instant::now() + PIN_REUSE,
+                    listing: false,
+                };
+                {
+                    let mut unavailable =
+                        self.unavailable.lock().expect("Synapse lane availability");
+                    // Initial lists can overlap before we know that no lane
+                    // serves. Only one of their answers starts a diagnostic.
+                    if unavailable.is_some_and(|known| !known.listing && Instant::now() < known.at)
+                    {
+                        return Err(PinFailure::Unadmitted);
+                    }
+                    *unavailable = Some(retry);
+                }
+                self.forget();
+                let cause =
+                    catalog_diagnostics::diagnose(diagnostic, deadline, MODEL, &LANE_ORDER).await;
+                if *self.unavailable.lock().expect("Synapse lane availability") == Some(retry) {
+                    let mut fallback = self.fallback.lock().expect("Synapse state");
+                    let next = Fallback::NoLane(cause);
+                    if *fallback != next {
+                        if let Fallback::NoLane(cause) = &next {
+                            log_no_lane(module, cause);
+                        }
+                        *fallback = next;
+                    }
+                }
+                return Err(PinFailure::Unadmitted);
+            }
+        };
+        *self.unavailable.lock().expect("Synapse lane availability") = None;
         *self.pinned.lock().expect("Synapse pin") = result
             .as_ref()
             .ok()
@@ -762,73 +825,28 @@ impl SynapseCatalog {
             }
             _ => {}
         }
-        result
+        result.map_err(PinFailure::Failed)
     }
 }
 
-/// Why a valid catalog lists no admitted lane of the reranker model.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum NoLaneCause {
-    NoBackend,
-    NotInstalled,
-    NoLane,
-}
-
-impl NoLaneCause {
-    fn from_rows<'a>(rows: impl Iterator<Item = &'a Value> + Clone) -> Self {
-        let says = |code: &str| {
-            rows.clone().any(|row| {
-                ["serving_admission", "status", "reason"]
-                    .iter()
-                    .any(|key| row[key] == code)
-            })
-        };
-        if says("model_not_installed") {
-            Self::NotInstalled
-        } else if says("backend_unavailable") {
-            Self::NoBackend
-        } else {
-            Self::NoLane
-        }
-    }
-
-    // Distinct from RPC refusal codes: only a valid catalog with no admitted
-    // lane gets this backoff and the corresponding explanation.
-    fn skipped(self) -> Skipped {
-        Skipped(self.reason().into())
-    }
-
-    fn reason(self) -> &'static str {
-        match self {
-            Self::NoBackend => "catalog_reranker_backend_unavailable",
-            Self::NotInstalled => "catalog_reranker_not_installed",
-            Self::NoLane => "catalog_no_admitted_reranker_lane",
-        }
-    }
-
-    fn from_reason(reason: &str) -> Option<Self> {
-        [Self::NoBackend, Self::NotInstalled, Self::NoLane]
-            .into_iter()
-            .find(|cause| cause.reason() == reason)
-    }
-
-    fn log(self, module: &str) {
-        match self {
-            Self::NoBackend => tracing::info!(
-                %module,
-                "ck-mc: reranker is off: the Synapse module has no supported GPU on this machine (backend_unavailable), so search keeps its ordinary ranking. To rerank without Synapse, set an HTTP endpoint in `rerank_backend` (provider \"remote\")"
-            ),
-            Self::NotInstalled => tracing::info!(
-                %module,
-                model = MODEL,
-                "ck-mc: reranker is off: the Synapse module has not downloaded the model (model_not_installed), so search keeps its ordinary ranking. Download the model with `ck-synapse-opctl models download`"
-            ),
-            Self::NoLane => tracing::info!(
-                %module,
-                model = MODEL,
-                "ck-mc: reranker is off: the Synapse module lists no lane for the model that admits requests, so search keeps its ordinary ranking. Download the model with `ck-synapse-opctl models download`, or set an HTTP endpoint in `rerank_backend` (provider \"remote\")"
-            ),
-        }
+fn log_no_lane(module: &str, cause: &DiagnosticCause) {
+    match cause {
+        DiagnosticCause::NoBackend(reasons) => tracing::info!(
+            %module,
+            backends = catalog_diagnostics::log_backends(reasons),
+            "ck-mc: reranker is off: the Synapse module has no supported GPU on this machine, so search keeps its ordinary ranking. To rerank without Synapse, set an HTTP endpoint in `rerank_backend` (provider \"remote\")"
+        ),
+        DiagnosticCause::NotInstalled => tracing::info!(
+            %module,
+            model = MODEL,
+            "ck-mc: reranker is off: the Synapse module has not downloaded the model, so search keeps its ordinary ranking. Download the model with `ck-synapse-opctl models download`"
+        ),
+        DiagnosticCause::General(state) => tracing::info!(
+            %module,
+            model = MODEL,
+            self_check = state.as_deref(),
+            "ck-mc: reranker is off: the Synapse module lists no lane for the model that admits requests, so search keeps its ordinary ranking. Download the model with `ck-synapse-opctl models download`, or set an HTTP endpoint in `rerank_backend` (provider \"remote\")"
+        ),
     }
 }
 
@@ -856,7 +874,7 @@ fn unwrap_reply(value: Value) -> Result<Value, Skipped> {
 /// self-check runs on its first request, so waiting for `certified` would
 /// never send that request. A lane whose check failed stops being
 /// `enabled`, and its calls answer a typed refusal.
-pub fn pin(reply: Value) -> Result<Pinned, Skipped> {
+pub fn pin(reply: Value) -> Result<Option<Pinned>, Skipped> {
     let body = unwrap_reply(reply)?;
     let invalid = || Skipped("catalog_validation".into());
     let table_epoch = body["table_epoch"]
@@ -865,15 +883,15 @@ pub fn pin(reply: Value) -> Result<Pinned, Skipped> {
         .ok_or_else(invalid)?;
     let models = body["models"].as_array().ok_or_else(invalid)?;
     let lane_ids = LANE_ORDER.map(|backend| format!("{MODEL}-{backend}"));
-    let candidates = lane_ids.iter().flat_map(|lane| {
+    let mut candidates = lane_ids.iter().flat_map(|lane| {
         models
             .iter()
             .filter(move |row| row["model_id"].as_str() == Some(lane.as_str()))
     });
-    let model = candidates
-        .clone()
-        .find(|row| row["serving_admission"].as_str() == Some("enabled"))
-        .ok_or_else(|| NoLaneCause::from_rows(candidates).skipped())?;
+    let Some(model) = candidates.find(|row| row["serving_admission"].as_str() == Some("enabled"))
+    else {
+        return Ok(None);
+    };
     let fingerprints = model["fingerprints"].as_array().ok_or_else(invalid)?;
     let fingerprint = match fingerprints.as_slice() {
         [only] => only.as_str().ok_or_else(invalid)?,
@@ -886,11 +904,11 @@ pub fn pin(reply: Value) -> Result<Pinned, Skipped> {
     {
         return Err(invalid());
     }
-    Ok(Pinned {
+    Ok(Some(Pinned {
         lane: model["model_id"].as_str().ok_or_else(invalid)?.to_owned(),
         fingerprint: fingerprint.to_owned(),
         table_epoch,
-    })
+    }))
 }
 
 /// The `rerank.score` request for `texts`.
@@ -1227,13 +1245,13 @@ mod tests {
             {"model_id": "gte-reranker-modernbert-base-metal", "certified": false, "serving_admission": "enabled",
              "self_check": {"state": "pending"}, "fingerprints": [fingerprint]}
         ]}});
-        let pinned = pin(catalog).unwrap();
+        let pinned = pin(catalog).unwrap().unwrap();
         assert_eq!(pinned.table_epoch, 7);
         let refused = json!({"result": {"table_epoch": 7, "models": [
             {"model_id": "gte-reranker-modernbert-base-metal", "certified": true, "serving_admission": "disabled",
              "fingerprints": [fingerprint]}
         ]}});
-        assert_eq!(pin(refused), Err(NoLaneCause::NoLane.skipped()));
+        assert_eq!(pin(refused), Ok(None));
         let two = json!({"result": {"table_epoch": 7, "models": [
             {"model_id": "gte-reranker-modernbert-base-metal", "serving_admission": "enabled",
              "fingerprints": [fingerprint, "b".repeat(64)]},

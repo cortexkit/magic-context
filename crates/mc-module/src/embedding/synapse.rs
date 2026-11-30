@@ -48,6 +48,10 @@ use tokio::time::Instant;
 
 use crate::client::RunnerClient;
 
+#[path = "synapse_catalog_diagnostics.rs"]
+pub(crate) mod catalog_diagnostics;
+use catalog_diagnostics::Cause as DiagnosticCause;
+
 /// The model a Synapse provider embeds with when `embedding.model` names
 /// none, or names one the module's catalog doesn't list. Synapse's own
 /// default is a different model, so every request names the model.
@@ -154,7 +158,7 @@ impl<C: RunnerClient + Send + Sync + 'static> Call for Client<C> {
 /// A process's calls to Synapse for embeddings, and the lane chosen for each
 /// module and model.
 pub struct Link {
-    call: Box<dyn Call>,
+    call: Arc<dyn Call>,
     choices: Mutex<HashMap<(String, String), Choice>>,
     /// Failures already logged, by method and code, so a module that fails
     /// the same way again doesn't log on every search.
@@ -174,13 +178,24 @@ struct Choice {
     last: Option<String>,
     /// Whether the log says that the configured model isn't in the catalog.
     ignored_logged: bool,
+    /// A diagnostic belongs to this choice, not to the caller that found it.
+    diagnostic: Option<tokio::task::JoinHandle<()>>,
+    diagnostic_started: Option<Instant>,
+}
+
+impl Drop for Choice {
+    fn drop(&mut self) {
+        if let Some(task) = &self.diagnostic {
+            task.abort();
+        }
+    }
 }
 
 impl Link {
     /// A link that calls Synapse through `client`.
     pub fn over<C: RunnerClient + Send + Sync + 'static>(client: Arc<C>) -> Arc<Self> {
         Arc::new(Self {
-            call: Box::new(Client(client)),
+            call: Arc::new(Client(client)),
             choices: Mutex::default(),
             logged: Mutex::default(),
         })
@@ -228,7 +243,7 @@ impl Link {
     }
 
     /// List the catalog and pin `model`'s lane, or record why none serves.
-    async fn list(&self, module: &str, model: &str) -> Option<Lane> {
+    async fn list(self: &Arc<Self>, module: &str, model: &str) -> Option<Lane> {
         let answer = self
             .call
             .call(module, "models.list", json!({}), CATALOG_DEADLINE)
@@ -236,13 +251,14 @@ impl Link {
             .and_then(body);
         let (chosen, ignored) = match answer {
             Ok(catalog) => choose(&catalog, model),
-            Err(refusal) => match Cause::of(&refusal.code, model) {
-                Some(cause) => (Err(cause), false),
-                None => {
+            Err(refusal) => {
+                if let Some(cause) = Cause::of(&refusal.code, model) {
+                    self.with_choice(module, model, |choice| choice.record(module, cause));
+                } else {
                     self.note_failure("models.list", &refusal.code);
-                    return None;
                 }
-            },
+                return None;
+            }
         };
         self.with_choice(module, model, |choice| {
             if ignored && !std::mem::replace(&mut choice.ignored_logged, true) {
@@ -254,7 +270,7 @@ impl Link {
                 );
             }
             match chosen {
-                Ok(lane) => {
+                Some(lane) => {
                     let identity = lane.identity();
                     match choice.last.replace(identity.clone()) {
                         Some(last) if last != identity => tracing::info!(
@@ -272,12 +288,68 @@ impl Link {
                     choice.lane = Some(lane.clone());
                     Some(lane)
                 }
-                Err(cause) => {
-                    choice.record(module, cause);
+                None => {
+                    self.diagnose(module, model, choice);
                     None
                 }
             }
         })
+    }
+
+    /// Lookup the cause without holding up a word-only search. The choice
+    /// owns the task and aborts it on drop; the task must not keep the link
+    /// alive or log after a newer list or pin supersedes its result.
+    fn diagnose(self: &Arc<Self>, module: &str, model: &str, choice: &mut Choice) {
+        if choice
+            .diagnostic
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+            || choice
+                .diagnostic_started
+                .is_some_and(|at| at.elapsed() < RELIST_AFTER)
+        {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            choice.record(module, Cause::NoLane(model.to_owned(), None));
+            return;
+        };
+        let link = Arc::downgrade(self);
+        let call = Arc::clone(&self.call);
+        let listed = choice.listed;
+        let (module, model) = (module.to_owned(), model.to_owned());
+        choice.diagnostic = Some(runtime.spawn(async move {
+            let started = Instant::now();
+            if let Some(link) = link.upgrade() {
+                link.with_choice(&module, &model, |choice| {
+                    choice.diagnostic_started = Some(started)
+                });
+            } else {
+                return;
+            }
+            let diagnostic = catalog_diagnostics::diagnose(
+                async {
+                    call.call(&module, "models.catalog", json!({}), CATALOG_DEADLINE)
+                        .await
+                },
+                started + CATALOG_DEADLINE,
+                &model,
+                &LANE_ORDER,
+            )
+            .await;
+            if let Some(link) = link.upgrade() {
+                let cause = match diagnostic {
+                    DiagnosticCause::General(state) => Cause::NoLane(model.clone(), state),
+                    DiagnosticCause::NotInstalled => Cause::NotInstalled(model.clone()),
+                    DiagnosticCause::NoBackend(reasons) => Cause::NoBackend(Some(reasons)),
+                };
+                link.with_choice(&module, &model, |choice| {
+                    if choice.listed == listed && choice.lane.is_none() {
+                        choice.record(&module, cause);
+                    }
+                });
+            }
+        }));
     }
 
     /// Stop using `lane`, which refused with `code` or answered for another
@@ -583,12 +655,12 @@ enum End {
 enum Cause {
     /// No Synapse module by that id answers, or ck-mc can't reach the daemon.
     NoModule,
-    /// `backend_unavailable`: Synapse supports no GPU on this machine.
-    NoBackend,
+    /// Synapse supports no GPU on this machine; the diagnostic may say why.
+    NoBackend(Option<String>),
     /// `model_not_installed`: the model was never downloaded.
     NotInstalled(String),
     /// The catalog lists no lane of the model that admits requests.
-    NoLane(String),
+    NoLane(String, Option<String>),
 }
 
 impl Cause {
@@ -597,7 +669,7 @@ impl Cause {
     fn of(code: &str, model: &str) -> Option<Self> {
         match code {
             "unknown_module" | "missing_synapse" => Some(Self::NoModule),
-            "backend_unavailable" => Some(Self::NoBackend),
+            "backend_unavailable" => Some(Self::NoBackend(None)),
             "model_not_installed" => Some(Self::NotInstalled(model.to_owned())),
             _ => None,
         }
@@ -617,20 +689,22 @@ impl Cause {
                 %module,
                 "ck-mc: semantic search is off: the Synapse module does not answer, so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\")"
             ),
-            Self::NoBackend => tracing::info!(
+            Self::NoBackend(reasons) => tracing::info!(
                 %module,
-                "ck-mc: semantic search is off: the Synapse module has no supported GPU on this machine (backend_unavailable), so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\")"
+                backends = reasons.as_deref().map(catalog_diagnostics::log_backends),
+                "ck-mc: semantic search is off: the Synapse module has no supported GPU on this machine, so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\")"
             ),
             Self::NotInstalled(model) => tracing::info!(
                 %module,
                 %model,
                 download_size = %size(model),
-                "ck-mc: semantic search is off: the Synapse module has not downloaded the model (model_not_installed), so search uses words only. Download the model with `ck-synapse-opctl models download`"
+                "ck-mc: semantic search is off: the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck-synapse-opctl models download`"
             ),
-            Self::NoLane(model) => tracing::info!(
+            Self::NoLane(model, state) => tracing::info!(
                 %module,
                 %model,
                 download_size = %size(model),
+                self_check = state.as_deref(),
                 "ck-mc: semantic search is off: the Synapse module lists no lane for the model that admits requests, so search uses words only. Download the model with `ck-synapse-opctl models download`, or set an HTTP endpoint in `embedding` (provider \"openai-compatible\")"
             ),
         }
@@ -762,10 +836,10 @@ fn identity(model: &str, fingerprint: &str) -> String {
     format!("synapse:v1:{:x}", Sha256::digest(stable.as_bytes()))
 }
 
-/// The lane of `configured` to use from a `models.list` body, or why none
-/// serves, and whether `configured` was set aside because the catalog
+/// The lane to use from a `models.list` body, and whether `configured`
+/// was set aside because the catalog
 /// doesn't list it (the default model is used in its place).
-fn choose(catalog: &Value, configured: &str) -> (Result<Lane, Cause>, bool) {
+fn choose(catalog: &Value, configured: &str) -> (Option<Lane>, bool) {
     let rows = catalog["models"]
         .as_array()
         .or_else(|| catalog["entries"].as_array())
@@ -793,30 +867,11 @@ fn choose(catalog: &Value, configured: &str) -> (Result<Lane, Cause>, bool) {
     } else {
         (configured, false)
     };
-    let candidates = lanes(model);
     let epoch = catalog["table_epoch"].as_i64();
-    if let Some(lane) = candidates
+    let lane = lanes(model)
         .iter()
-        .find_map(|(lane, row)| Lane::admitted(row, lane, model, epoch))
-    {
-        return (Ok(lane), ignored);
-    }
-    // A lane row may say why it doesn't serve.
-    let says = |code: &str| {
-        candidates.iter().any(|(_, row)| {
-            ["serving_admission", "status", "reason"]
-                .iter()
-                .any(|key| row[key] == code)
-        })
-    };
-    let cause = if says("model_not_installed") {
-        Cause::NotInstalled(model.to_owned())
-    } else if says("backend_unavailable") {
-        Cause::NoBackend
-    } else {
-        Cause::NoLane(model.to_owned())
-    };
-    (Err(cause), ignored)
+        .find_map(|(lane, row)| Lane::admitted(row, lane, model, epoch));
+    (lane, ignored)
 }
 
 /// A reply's body: its `result` member when it has one, with any `payload`

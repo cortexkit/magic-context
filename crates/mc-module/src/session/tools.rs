@@ -260,12 +260,13 @@ impl Session {
         if let (true, Reranker::Synapse(module)) = (prose, &settings.rerank) {
             match rerank::pin_synapse(
                 module,
-                client.synapse_call(&self.key, module, "models.list", serde_json::json!({})),
+                tokio::time::Instant::now() + rerank::SYNAPSE_DEADLINE,
+                |method| client.synapse_call(&self.key, module, method, serde_json::json!({})),
             )
             .await
             {
                 Ok(pin) => pinned = Some(pin),
-                Err(Skipped(reason)) => rerank::synapse_fell_back(module, &reason),
+                Err(failure) => failure.log(module),
             }
             timing.mark_detail(
                 "pin",

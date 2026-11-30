@@ -21,6 +21,9 @@ const REMOTE: &str = "fed:0123456789abcdef0123456789abcdef:synapse";
 struct Fake {
     module: &'static str,
     catalog: Mutex<Option<Vec<Value>>>,
+    details: Mutex<Option<Value>>,
+    details_delay: Mutex<Duration>,
+    list_delay: Mutex<Duration>,
     /// Refusals each method gives before it answers, in order.
     refusals: Mutex<HashMap<&'static str, VecDeque<Refusal>>>,
     /// The fingerprint replies name instead of the required one.
@@ -45,6 +48,9 @@ impl Fake {
         Arc::new(Self {
             module: "synapse",
             catalog: Mutex::new(Some(rows)),
+            details: Mutex::new(None),
+            details_delay: Mutex::default(),
+            list_delay: Mutex::default(),
             refusals: Mutex::default(),
             served: Mutex::default(),
             page: None,
@@ -109,6 +115,14 @@ impl Fake {
                 Some(rows) => Ok(json!({"result": {"table_epoch": 2, "models": rows}})),
                 None => Err(Refusal::new("unknown_module")),
             },
+            "models.catalog" => {
+                assert_eq!(*params, json!({}));
+                self.details
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| Refusal::new("unknown_method"))
+            }
             "embed.query" => Ok(json!({"result": {
                 "fingerprint": fingerprint,
                 "table_epoch": 2,
@@ -203,7 +217,7 @@ impl RunnerClient for Fake {
         module: &str,
         method: &str,
         params: Value,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<Value, Refusal> {
         self.calls.lock().unwrap().push((
             module.to_owned(),
@@ -213,6 +227,17 @@ impl RunnerClient for Fake {
         ));
         if module != self.module {
             return Err(Refusal::new("unknown_module"));
+        }
+        let delay = match method {
+            "models.list" => *self.list_delay.lock().unwrap(),
+            "models.catalog" => {
+                assert_eq!(timeout, CATALOG_DEADLINE);
+                *self.details_delay.lock().unwrap()
+            }
+            _ => Duration::ZERO,
+        };
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
         }
         let queued = self
             .refusals
@@ -446,6 +471,174 @@ async fn the_first_admitted_lane_in_order_is_pinned() {
     }
 }
 
+fn mac_reply(name: &str) -> Value {
+    let capture = match name {
+        "models.list" => {
+            include_str!("../../testdata/synapse-models-list-v1/macos-models-list.json")
+        }
+        "models.catalog" => {
+            include_str!("../../testdata/synapse-models-list-v1/macos-models-catalog.json")
+        }
+        _ => panic!("no sample for {name}"),
+    };
+    serde_json::from_str::<Value>(capture).unwrap()["response"].clone()
+}
+
+#[tokio::test]
+async fn the_real_mac_list_keeps_the_embedding_identity_and_wire_bytes() {
+    let rows = mac_reply("models.list")["result"]["models"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let fake = Fake::serving(rows);
+    let link = Link::over(Arc::clone(&fake));
+    let provider = synapse(Some(linked(&link)));
+    let (vector, outcome) = provider
+        .query("where is the parser", Duration::from_millis(417))
+        .await;
+    assert_eq!(outcome, "ok");
+    assert!(vector.is_some());
+    assert_eq!(
+        provider.model_id(),
+        "synapse:v1:bd0ed73e8217facc7c7a9618207e86b960a3b8361dc54c3403973bfa1f2949a0"
+    );
+    let original = concat!(
+        r#"{"allow_equivalent":false,"deadline_ms":417,"id":"query","model":"qwen3-embedding-0.6b-ane","purpose":"query","required_epoch":2,"required_fingerprint":"5f7ac7cdbf63e71f04405b2130b2bde8eb7b307e5d929419bcd747b129806a6b","text":"#,
+        r#""Instruct: Given a question about a software project, retrieve the saved memories and conversation history that answer it\nQuery: where is the parser"}"#,
+    );
+    let requests = fake.params("embed.query");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        serde_json::to_vec(&requests[0]).unwrap(),
+        original.as_bytes()
+    );
+    let legacy: Value = serde_json::from_str(original).unwrap();
+    let encode = |params| cortexkit_role_compaction::wire::encode("embed.query", params);
+    assert_eq!(encode(&requests[0]), encode(&legacy));
+    assert!(fake.params("models.catalog").is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn embeddings_diagnose_the_configured_model_only_when_neither_model_pins() {
+    // The host has not downloaded the configured model. The listed default
+    // works at first; removing its lanes is what makes diagnosis necessary.
+    let fake = Fake::serving(
+        mac_reply("models.list")["result"]["models"]
+            .as_array()
+            .unwrap()
+            .clone(),
+    );
+    *fake.details.lock().unwrap() = Some(mac_reply("models.catalog"));
+    let link = Link::over(Arc::clone(&fake));
+    let bind = |link: &Arc<Link>| {
+        resolve(
+            json!({"embedding": {"model": "gte-modernbert-base"}}),
+            json!({}),
+        )
+        .unwrap()
+        .with_synapse_link(link)
+    };
+    let output = crate::test_log::capture();
+    let provider = bind(&link);
+    assert!(provider.embed_search_query("query").await.is_some());
+    assert!(fake.params("models.catalog").is_empty());
+    assert_eq!(output.count("embedding.model is not an embedding model listed by the Synapse module; using the default instead"), 1);
+
+    *fake.catalog.lock().unwrap() = Some(vec![]);
+    let unavailable = Link::over(Arc::clone(&fake));
+    for (delay, counts) in [(0, (2, 1)), (59, (2, 1)), (1, (3, 2))] {
+        tokio::time::advance(Duration::from_secs(delay)).await;
+        assert!(bind(&unavailable)
+            .embed_search_query("query")
+            .await
+            .is_none());
+        tokio::task::yield_now().await;
+        assert_eq!(
+            (
+                fake.params("models.list").len(),
+                fake.params("models.catalog").len()
+            ),
+            counts
+        );
+    }
+    let text = output.text();
+    let download = "the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck-synapse-opctl models download` module=synapse model=gte-modernbert-base";
+    assert_eq!(text.matches(download).count(), 1, "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_embedding_diagnostic_does_not_consume_the_query_budget() {
+    let fake = Fake::serving(vec![]);
+    *fake.details.lock().unwrap() = Some(mac_reply("models.catalog"));
+    *fake.details_delay.lock().unwrap() = Duration::from_secs(2);
+    let link = Link::over(Arc::clone(&fake));
+    let provider = synapse(Some(linked(&link)));
+    let log = crate::test_log::capture();
+    let start = Instant::now();
+    assert_eq!(
+        provider.query("query", Duration::from_millis(100)).await,
+        (None, "unavailable")
+    );
+    assert_eq!(
+        Instant::now(),
+        start,
+        "the detached diagnostic cannot delay the query"
+    );
+    tokio::task::yield_now().await;
+    assert_eq!(fake.times("models.catalog"), [start]);
+    assert_eq!(log.count("semantic search is off"), 0);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    let text = log.text();
+    assert_eq!(log.count("semantic search is off"), 1, "{text}");
+    assert!(text.contains("self_check=\"passed\""), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_embedding_link_aborts_its_pending_diagnostic() {
+    let fake = Fake::serving(vec![]);
+    *fake.details_delay.lock().unwrap() = Duration::from_secs(4);
+    let link = Link::over(Arc::clone(&fake));
+    let log = crate::test_log::capture();
+    assert!(!synapse(Some(linked(&link))).prepare().await);
+    tokio::task::yield_now().await;
+    assert_eq!(fake.params("models.catalog").len(), 1);
+    drop(link);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        Arc::strong_count(&fake),
+        1,
+        "the diagnostic still owns its client"
+    );
+    tokio::time::advance(CATALOG_DEADLINE).await;
+    assert_eq!(log.count("semantic search is off"), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn embedding_diagnostic_backoff_starts_with_its_own_request_not_the_listing() {
+    let fake = Fake::serving(vec![]);
+    *fake.list_delay.lock().unwrap() = Duration::from_secs(4);
+    let link = Link::over(Arc::clone(&fake));
+    let list_at = Instant::now();
+    assert!(!synapse(Some(linked(&link))).prepare().await);
+    let started = list_at + Duration::from_secs(4);
+    tokio::task::yield_now().await;
+    assert_eq!(fake.times("models.catalog"), [started]);
+    *fake.list_delay.lock().unwrap() = Duration::ZERO;
+    tokio::time::advance(Duration::from_secs(56)).await;
+    assert!(!synapse(Some(linked(&link))).prepare().await);
+    tokio::task::yield_now().await;
+    assert_eq!(fake.times("models.list"), [list_at, list_at + RELIST_AFTER]);
+    assert_eq!(fake.times("models.catalog"), [started]);
+    tokio::time::advance(RELIST_AFTER).await;
+    assert!(!synapse(Some(linked(&link))).prepare().await);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        fake.times("models.catalog"),
+        [started, list_at + 2 * RELIST_AFTER]
+    );
+}
+
 #[tokio::test]
 async fn a_reply_from_another_fingerprint_is_refused() {
     let fake = Fake::serving(lanes(DEFAULT_MODEL, [true; 4]));
@@ -635,7 +828,7 @@ async fn each_unavailable_cause_is_logged_once_and_search_uses_words() {
         search().await;
         search().await;
     }
-    let no_gpu = "the Synapse module has no supported GPU on this machine (backend_unavailable), so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\") module=synapse";
+    let no_gpu = "the Synapse module has no supported GPU on this machine, so search uses words only. To embed without Synapse, set an HTTP endpoint in `embedding` (provider \"openai-compatible\") module=synapse";
     assert_eq!(output.count(no_gpu), 1, "{}", output.text());
 
     // The model not downloaded.
@@ -643,7 +836,7 @@ async fn each_unavailable_cause_is_logged_once_and_search_uses_words() {
     minute().await;
     search().await;
     search().await;
-    let download = "the Synapse module has not downloaded the model (model_not_installed), so search uses words only. Download the model with `ck-synapse-opctl models download` module=synapse model=qwen3-embedding-0.6b download_size= (about 1.2 GB)";
+    let download = "the Synapse module has not downloaded the model, so search uses words only. Download the model with `ck-synapse-opctl models download` module=synapse model=qwen3-embedding-0.6b download_size= (about 1.2 GB)";
     assert_eq!(output.count(download), 1, "{}", output.text());
 
     // No lane admitted.
