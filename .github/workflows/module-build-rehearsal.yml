@@ -1,0 +1,73 @@
+name: Module build rehearsal
+
+# Builds the ck-mc module for targets no build machine of ours can produce and
+# keeps the executables as run artifacts. It publishes nothing: no release, no
+# tag, no upload outside this run. It exists until the module has a release
+# lane of its own, so a test install on an Arm Linux or Arm Windows machine
+# has something to install.
+#
+# It runs only on a push to a branch under rehearsal/module-build/, so an
+# ordinary push never pays for it. To build a commit, push it to such a branch.
+on:
+  push:
+    branches: ["rehearsal/module-build/**"]
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  CARGO_TERM_COLOR: never
+  # The features the module is built with for the machines it runs on. A build
+  # without them silently lacks agent moves, managed settings and memory
+  # sharing.
+  MODULE_FEATURES: agent-data,managed-settings,memory-replica
+
+jobs:
+  build:
+    name: ck-mc (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            file: ck-mc
+          - name: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            file: ck-mc.exe
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-${{ matrix.target }}
+      - name: Build the release executable natively
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+          # The module prints this commit in --version; setup compares it.
+          MC_BUILD_SHA: ${{ github.sha }}
+        run: |
+          cargo build --release --locked -p mc-module --bin ck-mc --features "$MODULE_FEATURES"
+          mkdir -p out
+          cp "target/release/${{ matrix.file }}" "out/${{ matrix.file }}"
+      - name: Check that the executable starts and names its commit
+        shell: bash
+        run: |
+          version=$("out/${{ matrix.file }}" --version)
+          echo "$version"
+          case "$version" in
+            *"($GITHUB_SHA)"*) ;;
+            *) echo "the version line does not end with the commit" >&2; exit 1 ;;
+          esac
+          "out/${{ matrix.file }}" --print-fences
+          (cd out && sha256sum "${{ matrix.file }}" | tee "${{ matrix.file }}.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ck-mc-${{ matrix.name }}
+          path: out/
+          if-no-files-found: error
