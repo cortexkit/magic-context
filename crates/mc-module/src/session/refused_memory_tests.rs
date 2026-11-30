@@ -193,3 +193,41 @@ async fn a_refused_sessions_summary_keeps_no_primer_candidate_but_its_events() {
         );
     }
 }
+
+/// Only a refused pack drops the reply's primer candidate. A session whose
+/// memory the person switched off keeps it, as it always did; its
+/// observations still go, as they were never asked for.
+#[tokio::test]
+async fn a_session_with_memory_switched_off_keeps_its_primer_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut session, mut settings) = super::super::lifecycle_tests::head_fixture(dir.path());
+    session.summaries = Default::default();
+    let db = Arc::clone(session.db.as_ref().unwrap());
+    db.with_connection(|conn| conn.execute("DELETE FROM compartments", []))
+        .unwrap();
+    settings.memory_enabled = false;
+    let before = ["primer_candidates", "memory_observations"].map(|table| count(&db, table));
+    let job = session.begin_summary(&settings, 1, 5, true, false);
+    assert!(!job.memory_enabled);
+    let result = crate::memory_desk_tests::first_turn_with_every_side_channel(&db, &job).await;
+    assert_eq!(result.validated.primer_candidates.len(), 1);
+    let recall = session.publication_recall(&result.validated, 2_000);
+    session
+        .store_publication(
+            &PendingPublication {
+                result,
+                recall,
+                error: String::new(),
+                previous_through: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    assert!(count(&db, "compartments") > 0);
+    let after = ["primer_candidates", "memory_observations"].map(|table| count(&db, table));
+    assert_eq!(
+        [after[0] - before[0], after[1] - before[1]],
+        [1, 0],
+        "primer candidates and observations kept"
+    );
+}

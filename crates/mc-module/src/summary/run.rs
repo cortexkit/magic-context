@@ -888,14 +888,25 @@ async fn summarize_on<C: RunnerClient>(
         // The request asked for no observations, but a reply can carry them
         // anyway. With memory admissions off (memory switched off, or the
         // session's memory pack refused) the session stores nothing about
-        // the person either, so they go before anything is published. Nor
-        // does it keep a primer candidate: a stored candidate is input the
-        // nightly primer tasks recall and promote later. The reply's events
-        // stay with its summaries: they are part of the session's own
-        // history, and a project whose pack is refused runs no nightly task
-        // that reads them.
+        // the person either, so they go before anything is published.
         validated.user_observations.clear();
-        validated.primer_candidates.clear();
+        // A session whose memory pack was refused keeps no primer candidate
+        // either: a stored candidate is input the nightly primer tasks recall
+        // and promote later, and nothing of the session's memory is kept
+        // under a pack it may not write with. A session whose memory the
+        // person switched off keeps them, as it always did: that setting
+        // stops memories and observations, not the project's primers. The
+        // reply's events stay with its summaries in both: they are part of
+        // the session's own history, and a project whose pack is refused runs
+        // no nightly task that reads them.
+        if job
+            .memory_context
+            .as_ref()
+            .and_then(crate::memory_categories::refusal)
+            .is_some()
+        {
+            validated.primer_candidates.clear();
+        }
     }
     let publication = send
         .clone()
