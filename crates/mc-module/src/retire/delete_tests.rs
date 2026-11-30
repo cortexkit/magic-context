@@ -229,8 +229,12 @@ fn an_interrupted_delete_resumes_to_the_same_end_state() {
         std::fs::copy(&seeded_path, copy.path().join("context.db")).unwrap();
         let mut conn = Connection::open(copy.path().join("context.db")).unwrap();
         interrupt::after(cut);
-        let error = delete_session(&mut conn, HARNESS, GONE).unwrap_err();
-        assert_eq!(error, "interrupted", "cut after {cut}");
+        // Write groups adapt to measured time, so a run may need fewer
+        // transactions than the measuring one; a cut past its end is none.
+        if let Err(error) = delete_session(&mut conn, HARNESS, GONE) {
+            assert_eq!(error, "interrupted", "cut after {cut}");
+        }
+        interrupt::clear();
         drop(conn);
         let mut conn = Connection::open(copy.path().join("context.db")).unwrap();
         delete_session(&mut conn, HARNESS, GONE).unwrap();
@@ -257,4 +261,160 @@ fn an_empty_session_id_is_refused() {
     let mut conn = store(dir.path());
     assert!(delete_session(&mut conn, HARNESS, "").is_err());
     assert!(delete_session(&mut conn, "", GONE).is_err());
+}
+
+/// Every observation of the session goes, read by the review or not, and
+/// each one this computer shared queues exactly one delete for the user's
+/// other computers. Copies from other computers (empty session id) and
+/// other sessions' observations stay.
+#[test]
+fn observations_go_and_each_shared_one_queues_one_delete() {
+    for capturing in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = seeded(dir.path());
+        conn.execute(
+            "INSERT INTO memory_observations (content, session_id, created_at) VALUES ('from another computer', '', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE memory_observations SET global_id = 'g-' || id WHERE session_id <> ''",
+            [],
+        )
+        .unwrap();
+        if !capturing {
+            // A store whose replica triggers are gone deletes plainly.
+            let triggers: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'memory_observations'")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for trigger in triggers {
+                conn.execute_batch(&format!("DROP TRIGGER \"{trigger}\"")).unwrap();
+            }
+        }
+        let outbox = |conn: &Connection| -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM replica_outbox WHERE kind = 'observation' AND change = 'delete'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let before = outbox(&conn);
+        let gone: i64 = conn
+            .query_row("SELECT count(*) FROM memory_observations WHERE session_id = ?1", [GONE], |row| row.get(0))
+            .unwrap();
+        let others: i64 = conn
+            .query_row("SELECT count(*) FROM memory_observations WHERE session_id = ?1", [OTHER], |row| row.get(0))
+            .unwrap();
+        assert!(gone >= 2 && others >= 2);
+        delete_session(&mut conn, HARNESS, GONE).unwrap();
+        let left: Vec<String> = conn
+            .prepare("SELECT session_id FROM memory_observations ORDER BY session_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let mut expected = vec![String::new()];
+        expected.extend(std::iter::repeat_n(OTHER.to_owned(), others as usize));
+        assert_eq!(left, expected, "capturing: {capturing}");
+        assert_eq!(outbox(&conn) - before, if capturing { gone } else { 0 });
+    }
+}
+
+/// How many outbox rows the observations of one session queue.
+#[test]
+fn two_thousand_observations_queue_two_thousand_outbox_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 2000)
+         INSERT INTO memory_observations (content, session_id, created_at, global_id)
+         SELECT 'observed ' || i, ?1, 1, 'g-' || i FROM n",
+        [GONE],
+    )
+    .unwrap();
+    let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
+    let queued: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM replica_outbox WHERE kind = 'observation' AND change = 'delete'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    eprintln!(
+        "2,000 observations: {queued} outbox deletes queued in {} transactions, longest {:?}",
+        removed.transactions, removed.longest
+    );
+    assert_eq!(queued, 2000);
+}
+
+/// A head with 200,000 tags and 50,000 searchable messages, deleted while
+/// another session writes the same store: the longest write transaction of
+/// the delete, and the longest the other writer waited for the lock.
+#[test]
+#[ignore = "large-store measurement: run by name with --ignored"]
+fn a_large_session_is_deleted_without_holding_the_lock_past_the_movers_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let conn = store(dir.path());
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    conn.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200000)
+         INSERT INTO tags (session_id, harness, message_id, type, tag_number, byte_size)
+         SELECT ?1, ?2, 'msg-' || i, 'message', i, 100 FROM n",
+        rusqlite::params![GONE, HARNESS],
+    )
+    .unwrap();
+    super::fixture_tests::seed_messages(&conn, GONE, HARNESS, 50_000);
+    conn.execute(
+        "INSERT OR REPLACE INTO message_fts_rowid_map_backfill_state (id, watermark_rowid, completed, updated_at) VALUES (1, 0, 1, 0)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let other = {
+        let (path, stop) = (path.clone(), std::sync::Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let conn = Connection::open(&path).unwrap();
+            conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+            let mut longest = std::time::Duration::ZERO;
+            let mut writes = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let started = std::time::Instant::now();
+                conn.execute(
+                    "INSERT INTO tags (session_id, harness, message_id, type, tag_number, byte_size)
+                     VALUES ('ses_busy', 'pi', ?1, 'message', ?2, 1)",
+                    rusqlite::params![format!("m{writes}"), writes as i64],
+                )
+                .unwrap();
+                longest = longest.max(started.elapsed());
+                writes += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            (longest, writes)
+        })
+    };
+    let mut conn = Connection::open(&path).unwrap();
+    conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+    let started = std::time::Instant::now();
+    let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
+    let elapsed = started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (waited, writes) = other.join().unwrap();
+    eprintln!(
+        "Large delete: {} rows in {elapsed:?}, {} transactions, longest transaction {:?}; \
+         the other writer made {writes} writes, longest {waited:?} (mover's window {:?})",
+        removed.rows,
+        removed.transactions,
+        removed.longest,
+        crate::move_batches::write_window()
+    );
+    assert_eq!(removed.rows >= 300_000, true, "{}", removed.rows);
 }

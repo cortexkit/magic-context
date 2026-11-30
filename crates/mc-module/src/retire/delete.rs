@@ -523,6 +523,11 @@ pub(crate) mod interrupt {
         AFTER.with(|after| after.set(Some(batches.max(1))));
     }
 
+    /// Forget a stop that a delete with fewer batches never reached.
+    pub(crate) fn clear() {
+        AFTER.with(|after| after.set(None));
+    }
+
     pub(super) fn after_batch() -> Result<(), String> {
         AFTER.with(|after| match after.get() {
             Some(1) => {
