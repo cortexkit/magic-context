@@ -451,11 +451,13 @@ test.skipIf(rootOnlyHost)(
 	120_000,
 );
 
-// The current host exercises cascade removal and the two-process creation race. The matrix
-// above also checks that 2.3.0 still runs without a parent, so it cannot wake a holder.
-const currentHost = process.env.MC_E2E_OPENCODE2_VERSION === "2.4.2";
+// The 2.4.x compatibility hosts exercise cascade removal and the two-process
+// holder creation race. The 2.3.0 guard above exercises root-only runs.
+const holderRepairHost = ["2.4.2", "2.4.3"].some(
+	(version) => version === process.env.MC_E2E_OPENCODE2_VERSION,
+);
 
-test.skipIf(!currentHost)(
+test.skipIf(!holderRepairHost)(
 	"deleting a holder interrupts a hidden run and the next run repairs the holder",
 	async () => {
 		const { host } = await openFixture();
@@ -521,7 +523,7 @@ test.skipIf(!currentHost)(
 	100_000,
 );
 
-test.skipIf(!currentHost)(
+test.skipIf(!holderRepairHost)(
 	"moving the holder leaves it untouched and two processes converge on one replacement",
 	async () => {
 		const { host, settings } = await openFixture();
