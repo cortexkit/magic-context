@@ -117,17 +117,6 @@ async fn entorhinal_binds_preview_and_agent_data_as_separate_routes() {
         .contains(&CHANNEL));
     assert!(handler.agent_data_bound.lock().unwrap().is_empty());
 
-    // An agent-data role claim cannot slip into the preview route even with
-    // the right principal: it still has to name the agent-data service.
-    let mut wrong_target = management;
-    wrong_target.role_versions =
-        Some([(cortexkit_role_agent_data::ROLE.into(), "v1".into())].into());
-    let decision = handler.on_bind(&wrong_target).await;
-    assert!(
-        format!("{decision:?}").contains("caller_forbidden"),
-        "{decision:?}"
-    );
-
     accept(&handler, &agent_data).await;
     assert_eq!(
         handler.agent_data_bound.lock().unwrap()[&CHANNEL],
@@ -143,6 +132,39 @@ async fn entorhinal_binds_preview_and_agent_data_as_separate_routes() {
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code.as_str(), "invalid_request");
+}
+
+#[tokio::test]
+async fn an_agent_data_role_does_not_displace_an_admitted_management_target() {
+    let temp = tempfile::tempdir().unwrap();
+    let handler = handler(&temp, true);
+    let mut route = bind(management(), Some(reserved("occipital")), "commands");
+    route.role_versions = Some([(cortexkit_role_agent_data::ROLE.into(), "v1".into())].into());
+
+    accept(&handler, &route).await;
+    assert!(handler
+        .pack_preview_dispatch(CHANNEL, PREVIEW_BODY)
+        .await
+        .is_none());
+    let answer = handler
+        .command(CHANNEL, br#"{"method":"commands.describe","params":{}}"#)
+        .await
+        .expect("Occipital retains its management route")
+        .unwrap();
+    assert_eq!(
+        answer,
+        serde_json::to_value(crate::user_commands::describe()).unwrap()
+    );
+
+    route.principal = Some(reserved("entorhinal"));
+    accept(&handler, &route).await;
+    assert!(handler
+        .pack_preview_bound
+        .lock()
+        .unwrap()
+        .contains(&CHANNEL));
+    assert!(handler.command_bound.lock().unwrap().is_empty());
+    assert!(handler.agent_data_bound.lock().unwrap().is_empty());
 }
 
 async fn op(handler: &Handler, method: &str, params: Value) -> Result<Value, Refusal> {

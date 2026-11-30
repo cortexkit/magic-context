@@ -2891,27 +2891,6 @@ impl ModuleHandler for Handler {
             );
             return BindDecision::accept();
         }
-        // Resolve agent-data before app and management admission. When
-        // agent-data is disabled, its internal service is treated as undeclared.
-        if self.module.agent_data_enabled() && agent_data_route(request) {
-            return match agent_data_admission(request) {
-                Ok(caller) => {
-                    self.agent_data_bound
-                        .lock()
-                        .expect("agent-data routes")
-                        .insert(request.handle.channel, caller);
-                    BindDecision::accept()
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        target = ?request.target,
-                        principal = ?request.principal,
-                        "ck-mc refused an agent-data route at bind: only reserved:entorhinal may open one"
-                    );
-                    BindDecision::reject(error.code.as_str(), error.message)
-                }
-            };
-        }
         if matches!(&request.target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
         {
             // Bind before command and discovery admission: this connection
@@ -2959,6 +2938,29 @@ impl ModuleHandler for Handler {
                 );
                 return BindDecision::accept();
             }
+        }
+        // First: app admission below takes every other internal-service
+        // route and would judge Entorhinal as an app caller. With moves off
+        // an agent-data route goes on like a route to any service ck-mc
+        // does not declare, and is refused the same way.
+        if self.module.agent_data_enabled() && agent_data_route(request) {
+            return match agent_data_admission(request) {
+                Ok(caller) => {
+                    self.agent_data_bound
+                        .lock()
+                        .expect("agent-data routes")
+                        .insert(request.handle.channel, caller);
+                    BindDecision::accept()
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target = ?request.target,
+                        principal = ?request.principal,
+                        "ck-mc refused an agent-data route at bind: only reserved:entorhinal may open one"
+                    );
+                    BindDecision::reject(error.code.as_str(), error.message)
+                }
+            };
         }
         if matches!(&request.target, RouteTarget::InternalService { service_id, .. } if service_id == crate::context_read::ROLE.0)
             || request
