@@ -34,7 +34,7 @@ pub(crate) use render::render;
 pub(crate) use resolve::{bundled_identity, chosen_pack_missing, prompt_profile, resolve};
 pub use resolve::{MemoryContext, ProfilePin};
 pub(crate) use schema::is_category_tag;
-pub(crate) use stretch_prompts::stretch_prompts;
+pub(crate) use stretch_prompts::{stretch_prompts, STRETCH_PROMPT_EPOCH};
 
 /// The bundled software profile: the only one ck-mc installs.
 #[allow(dead_code)] // For the history head's workspace-level memories, not built yet.

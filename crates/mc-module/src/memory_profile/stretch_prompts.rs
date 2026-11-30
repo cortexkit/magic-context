@@ -4,6 +4,10 @@ pub(crate) const SYSTEM: &str = include_str!("stretch-prompts/system.md");
 pub(crate) const FIRST: &str = include_str!("stretch-prompts/first-message.md");
 pub(crate) const SHORTEN: &str = include_str!("stretch-prompts/shorten.md");
 
+/// Raise this when a prompt change should rewrite existing stretch texts.
+/// Leave it alone for wording fixes that should only affect future writes.
+pub(crate) const STRETCH_PROMPT_EPOCH: u64 = 2;
+
 /// The base profile's stretch prompts are bundled privately by ck-mc, not
 /// read from installed memory profile packages.
 #[allow(dead_code)] // The background writer will use these once it is wired in.

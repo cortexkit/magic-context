@@ -40,6 +40,7 @@ pub(crate) struct Finished {
     unconfirmed: usize,
     stretch_chars: Option<[usize; 4]>,
     stretch_index: Option<i64>,
+    stretch_rewrite: bool,
     stretch_failures: Vec<StretchFailure>,
     run_kind: &'static str,
     recovered: bool,
@@ -140,15 +141,24 @@ impl Record {
     }
 
     #[allow(dead_code)] // Used by the background stretch writer.
-    pub(crate) fn start_stretch(writer: HistorianWriter, owner: SessionRef, index: i64) -> Self {
-        Self::start_run(
+    pub(crate) fn start_stretch(
+        writer: HistorianWriter,
+        owner: SessionRef,
+        index: i64,
+        rewrite: bool,
+    ) -> Self {
+        let record = Self::start_run(
             writer,
             owner,
             None,
             "stretch",
             "stretch_abandoned",
             Some(index),
-        )
+        );
+        if rewrite {
+            record.update(|run| run.stretch_rewrite = true);
+        }
+        record
     }
 
     fn start_run(
@@ -175,6 +185,7 @@ impl Record {
                 unconfirmed: 0,
                 stretch_chars: None,
                 stretch_index,
+                stretch_rewrite: false,
                 stretch_failures: Vec::new(),
                 run_kind,
                 recovered: false,
@@ -479,6 +490,9 @@ impl Finished {
         }
         if let Some(index) = self.stretch_index {
             counters["stretch_index"] = json!(index);
+        }
+        if self.stretch_rewrite {
+            counters["rewrite"] = json!(true);
         }
         if !self.stretch_failures.is_empty() {
             counters["model_failures"] = json!(self.stretch_failures);

@@ -884,6 +884,85 @@ async fn a_written_session_goes_quiet() {
     assert!(is_quiet(&module, &owner));
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_marked_text_does_not_wake_a_quiet_session_and_writes_on_activity() {
+    let f = Fixture::new(None);
+    let module = f.module();
+    let owner = key("runner", "quiet-rewrite");
+    let db = module.inner.db.as_ref().unwrap();
+    seed_history(db, &owner, 1);
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    spin_until(|| rows(&module, &owner)[0].has_text()).await;
+    module.search_idle(&owner).await.unwrap();
+    module.flush_app_snapshots().await;
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(is_quiet(&module, &owner));
+    db.with_connection(|conn| {
+        conn.execute("UPDATE history_stretches SET p4='Old line'", [])
+            .unwrap();
+    });
+    assert_eq!(
+        db.mark_stretch_rewrites(module.inner.stretch_clock.now())
+            .unwrap(),
+        1
+    );
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    assert!(is_quiet(&module, &owner));
+    assert_eq!(f.runner.sends(), [Turn::Stretch]);
+
+    *f.runner.0.hold.lock().unwrap() = Some(Turn::Stretch);
+    let capture = crate::test_log::capture();
+    notice(&module, &owner, 2, 1_000);
+    f.runner.wait_for(2).await;
+    module.barrier(&owner).unwrap().await.unwrap();
+    let before_view = f.runner.latest_view(&owner);
+    let before_count = f.runner.0.offered.lock().unwrap().len();
+    let before_baseline = module
+        .inner
+        .store
+        .as_ref()
+        .unwrap()
+        .load(&owner)
+        .unwrap()
+        .baseline;
+    assert_eq!(
+        rows(&module, &owner)[0].forms[3].as_deref(),
+        Some("Old line")
+    );
+    assert_eq!(capture.count("ck-mc: history stretch text rewritten"), 0);
+    f.runner.0.release.add_permits(1);
+    spin_until(|| rows(&module, &owner)[0].next_attempt_at.is_none()).await;
+    assert_eq!(f.runner.0.offered.lock().unwrap().len(), before_count);
+    assert_eq!(f.runner.latest_view(&owner), before_view);
+    assert_eq!(
+        module
+            .inner
+            .store
+            .as_ref()
+            .unwrap()
+            .load(&owner)
+            .unwrap()
+            .baseline,
+        before_baseline
+    );
+    let saved = rows(&module, &owner).remove(0);
+    assert_eq!(saved.forms[3].as_deref(), Some("Work."));
+    let logs = capture.text();
+    let line = "ck-mc: history stretch text rewritten";
+    assert_eq!(capture.count(line), 1, "{logs}");
+    let rewritten = logs.lines().find(|entry| entry.contains(line)).unwrap();
+    for field in [
+        "session=quiet-rewrite",
+        "harness=mock",
+        "stretch_index=1",
+        "model=test/model",
+        "rewrite=true",
+    ] {
+        assert!(rewritten.contains(field), "{rewritten}");
+    }
+}
+
 /// A write still in flight when the session's quiet time ends. The run
 /// limit (20 minutes) is longer than the quiet time (10 minutes). The reply
 /// the model was paid for is stored, the session is freed after it, and no
@@ -1139,11 +1218,30 @@ fn due(module: &Module<MockRunner>, owner: &SessionRef) -> Result<schedule::Chec
 /// write both at its check and again just before the model call.
 #[tokio::test]
 async fn a_counted_ordinary_run_holds_the_check_and_the_call() {
+    ordinary_run_holds_the_check_and_call(false).await;
+}
+
+#[tokio::test]
+async fn a_counted_ordinary_run_holds_a_rewrite_at_check_and_call() {
+    ordinary_run_holds_the_check_and_call(true).await;
+}
+
+async fn ordinary_run_holds_the_check_and_call(rewrite: bool) {
     let f = Fixture::new(None);
     let module = f.module();
     let owner = key("runner", "counted");
     let settings = direct_settings();
     let mut session = direct_session(&module, &owner, true);
+    if rewrite {
+        let db = module.inner.db.as_ref().unwrap();
+        db.with_connection(|conn| {
+            conn.execute(
+                "UPDATE history_stretches SET p1='Old text', p4='Old line', next_attempt_at=1",
+                [],
+            )
+            .unwrap();
+        });
+    }
     assert!(session.stretch_write_admitted(&settings));
     let mut worker = stretch_worker::Worker::default();
     let run = module.inner.runs.start(&owner);

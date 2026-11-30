@@ -4,6 +4,7 @@
 // primitives. Until they are wired in, only the tests exercise them.
 #[allow(dead_code)]
 mod cut;
+mod epoch;
 #[allow(dead_code)]
 mod input;
 #[allow(dead_code)]

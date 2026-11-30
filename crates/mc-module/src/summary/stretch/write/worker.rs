@@ -336,6 +336,7 @@ impl Worker {
                 }
             }
             Event::Completed(completed) => {
+                let rewrite = completed.stretch.rewrite_pending();
                 let saved = store::save(
                     db,
                     &owner.harness,
@@ -362,6 +363,7 @@ impl Worker {
                         tracing::error!(
                             session = %owner.session,
                             stretch_index = completed.stretch.stretch_index,
+                            rewrite = rewrite.then_some(true),
                             %error,
                             "ck-mc: history stretch result could not be stored"
                         );
@@ -369,6 +371,18 @@ impl Worker {
                         return;
                     }
                 };
+                if let (true, true, child::WriteOutcome::Written(text)) =
+                    (saved, rewrite, &completed.outcome)
+                {
+                    tracing::info!(
+                        session = %owner.session,
+                        harness = %owner.harness,
+                        stretch_index = completed.stretch.stretch_index,
+                        model = %text.model,
+                        rewrite = true,
+                        "ck-mc: history stretch text rewritten"
+                    );
+                }
                 let Completed {
                     lease,
                     permit,

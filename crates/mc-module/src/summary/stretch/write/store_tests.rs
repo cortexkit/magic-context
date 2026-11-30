@@ -1,6 +1,6 @@
 use super::super::HistoryStretch;
 use super::child::{Text, WriteOutcome};
-use super::store::{commit, oldest_unwritten, Selection};
+use super::store::{commit, oldest_owed, save, Selection};
 use crate::context_db::ContextDb;
 use rusqlite::params;
 
@@ -129,12 +129,10 @@ fn no_accepted_send_does_not_charge_an_attempt_and_the_oldest_row_blocks() {
     };
     let run = [oldest, newer];
     assert!(matches!(
-        oldest_unwritten(&run, 300_019),
+        oldest_owed(&run, 300_019),
         Selection::Wait(300_020)
     ));
-    assert!(
-        matches!(oldest_unwritten(&run, 300_020), Selection::Due(row) if row.stretch_index == 1)
-    );
+    assert!(matches!(oldest_owed(&run, 300_020), Selection::Due(row) if row.stretch_index == 1));
 }
 
 #[test]
@@ -159,6 +157,182 @@ fn accepted_failures_keep_retrying_at_the_six_hour_ceiling() {
     }
     assert_eq!(stretch.attempts, 10);
     let run = [stretch];
-    assert!(matches!(oldest_unwritten(&run, now - 1), Selection::Wait(at) if at == now));
-    assert!(matches!(oldest_unwritten(&run, now), Selection::Due(row) if row.attempts == 10));
+    assert!(matches!(oldest_owed(&run, now - 1), Selection::Wait(at) if at == now));
+    assert!(matches!(oldest_owed(&run, now), Selection::Due(row) if row.attempts == 10));
+}
+
+fn marked(index: i64, at: i64) -> HistoryStretch {
+    HistoryStretch {
+        stretch_index: index,
+        forms: [Some("Long".into()), None, None, Some("Line".into())],
+        next_attempt_at: Some(at),
+        ..HistoryStretch::default()
+    }
+}
+
+#[test]
+fn an_unwritten_row_and_its_backoff_take_priority_over_a_rewrite() {
+    let run = [
+        marked(1, 10),
+        HistoryStretch {
+            stretch_index: 2,
+            next_attempt_at: Some(30),
+            ..HistoryStretch::default()
+        },
+    ];
+    assert!(matches!(oldest_owed(&run, 29), Selection::Wait(30)));
+    assert!(matches!(oldest_owed(&run, 30), Selection::Due(row) if row.stretch_index == 2));
+}
+
+#[test]
+fn the_oldest_marked_row_is_rewritten_and_its_backoff_blocks_newer_rewrites() {
+    let run = [
+        HistoryStretch {
+            next_attempt_at: None,
+            ..marked(1, 10)
+        },
+        marked(2, 30),
+        marked(3, 10),
+    ];
+    assert!(matches!(oldest_owed(&run, 29), Selection::Wait(30)));
+    assert!(matches!(oldest_owed(&run, 30), Selection::Due(row) if row.stretch_index == 2));
+    assert!(matches!(oldest_owed(&run[..1], 30), Selection::Empty));
+}
+
+mod older_build {
+    use super::HistoryStretch;
+
+    // These definitions are copied from the last build before rewrite support.
+    pub(super) enum Selection<'a> {
+        Empty,
+        Wait(i64),
+        Due(&'a HistoryStretch),
+    }
+
+    pub(crate) fn unwritten(stretch: &HistoryStretch) -> bool {
+        !stretch.has_text()
+    }
+
+    pub(super) fn oldest_unwritten(run: &[HistoryStretch], now: i64) -> Selection<'_> {
+        match run.iter().find(|stretch| unwritten(stretch)) {
+            None => Selection::Empty,
+            Some(stretch) => match stretch.next_attempt_at {
+                Some(at) if at > now => Selection::Wait(at),
+                _ => Selection::Due(stretch),
+            },
+        }
+    }
+}
+
+#[test]
+fn the_older_build_never_selects_or_arms_a_timer_for_a_marked_text() {
+    use older_build::{oldest_unwritten, Selection};
+
+    let run = [
+        marked(1, 10),
+        HistoryStretch {
+            stretch_index: 2,
+            next_attempt_at: Some(30),
+            ..HistoryStretch::default()
+        },
+    ];
+    assert!(matches!(oldest_unwritten(&run[..1], 9), Selection::Empty));
+    assert!(matches!(oldest_unwritten(&run[..1], 10), Selection::Empty));
+    assert!(matches!(oldest_unwritten(&run, 29), Selection::Wait(30)));
+    assert!(matches!(oldest_unwritten(&run, 30), Selection::Due(row) if row.stretch_index == 2));
+}
+
+fn seed_marked(db: &ContextDb, input: &str) -> HistoryStretch {
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE history_stretches SET p1='Old long', p2='Old middle',
+             p3='Old short', p4='Old line', p1_tokens=7, p2_tokens=6, p3_tokens=5,
+             p4_tokens=4, model='old/model', written_at=1, attempts=2, next_attempt_at=10
+             WHERE input_fingerprint = ?1",
+            [input],
+        )
+        .unwrap()
+    });
+    row(db)
+}
+
+#[test]
+fn a_rewrite_replaces_text_and_retry_state_and_refuses_a_second_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    seed(&db, "input");
+    let before = seed_marked(&db, "input");
+    assert!(commit(&db, "harness", "session", &before, &written(), 10).unwrap());
+    let after = row(&db);
+    assert_eq!(
+        after.forms,
+        ["Longest", "Lighter", "Short", "Line"].map(|s| Some(s.into()))
+    );
+    assert_eq!(after.form_tokens, [Some(4), Some(3), Some(2), Some(1)]);
+    assert_eq!(after.model.as_deref(), Some("provider/model"));
+    assert_eq!(after.written_at, Some(10));
+    assert_eq!((after.attempts, after.next_attempt_at), (0, None));
+    for outcome in [
+        written(),
+        WriteOutcome::FailedAttempt,
+        WriteOutcome::NotAnAttempt,
+    ] {
+        assert!(!commit(&db, "harness", "session", &before, &outcome, 11).unwrap());
+        assert_eq!(row(&db), after);
+    }
+}
+
+#[test]
+fn failed_and_undelivered_rewrites_keep_the_old_bytes_and_back_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    seed(&db, "input");
+    let mut expected = seed_marked(&db, "input");
+    assert!(commit(
+        &db,
+        "harness",
+        "session",
+        &expected,
+        &WriteOutcome::FailedAttempt,
+        10
+    )
+    .unwrap());
+    expected.attempts = 3;
+    expected.next_attempt_at = Some(20 * 60_000 + 10);
+    assert_eq!(row(&db), expected);
+
+    let retry = expected.next_attempt_at.unwrap();
+    let undelivered_wait = 40 * 60_000;
+    assert!(save(
+        &db,
+        "harness",
+        "session",
+        &expected,
+        &WriteOutcome::NotAnAttempt,
+        retry,
+        undelivered_wait
+    )
+    .unwrap());
+    expected.next_attempt_at = Some(retry + undelivered_wait);
+    assert_eq!(row(&db), expected);
+}
+
+#[test]
+fn a_marked_recut_does_not_take_a_rewrite_for_different_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    seed(&db, "input-A");
+    let sent = seed_marked(&db, "input-A");
+    seed_after_delete(&db, "input-B");
+    let recut = seed_marked(&db, "input-B");
+    assert_eq!(sent.first_sequence, recut.first_sequence);
+    assert_eq!(sent.last_sequence, recut.last_sequence);
+    for outcome in [
+        written(),
+        WriteOutcome::FailedAttempt,
+        WriteOutcome::NotAnAttempt,
+    ] {
+        assert!(!commit(&db, "harness", "session", &sent, &outcome, 11).unwrap());
+        assert_eq!(row(&db), recut);
+    }
 }

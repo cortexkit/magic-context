@@ -169,9 +169,7 @@ fn ordinary_account_gate_holds_a_stretch_without_being_changed_by_it() {
     assert!(session.account_wait.is_none());
 }
 
-#[test]
-fn undated_writer_selects_the_stretch_that_a_dated_fold_waits_to_print() {
-    use crate::summary::stretch::write::{child, schedule, store};
+fn session_with_a_due_stretch() -> (tempfile::TempDir, Session, Settings) {
     use crate::summary::validate::ValidatedCompartment;
 
     let dir = tempfile::tempdir().unwrap();
@@ -212,6 +210,16 @@ fn undated_writer_selects_the_stretch_that_a_dated_fold_waits_to_print() {
         memory_enabled: false,
         ..Settings::default()
     };
+    (dir, session, settings)
+}
+
+#[test]
+fn undated_writer_selects_the_stretch_that_a_dated_fold_waits_to_print() {
+    use crate::summary::stretch::write::{child, schedule, store};
+
+    let (_dir, mut session, settings) = session_with_a_due_stretch();
+    let db = session.db.clone().unwrap();
+    let owner = session.key.clone();
     let mut dated = session.summary_rows().unwrap();
     assert!(dated
         .iter()
@@ -244,6 +252,86 @@ fn undated_writer_selects_the_stretch_that_a_dated_fold_waits_to_print() {
     assert!(base.printed_once);
     assert_eq!(base.printed_stretches[0].stretch_index, 1);
     assert!(base.m0.contains("## 1-10 · 1970-01-01"), "{}", base.m0);
+}
+
+#[test]
+fn marking_keeps_the_fold_byte_identical_and_writes_wait_for_a_later_fold() {
+    use crate::summary::stretch::write::{child, store};
+
+    let (_dir, mut session, settings) = session_with_a_due_stretch();
+    let db = session.db.clone().unwrap();
+    let owner = session.key.clone();
+    let row = || {
+        db.history_stretches(&owner.harness, &owner.session)
+            .unwrap()
+            .remove(0)
+    };
+    let save = |word: &str, time| {
+        let text = child::WriteOutcome::Written(child::Text {
+            forms: [Some(format!("{word} work")), None, None, Some(word.into())],
+            form_tokens: [Some(3), None, None, Some(1)],
+            model: "test/model".into(),
+        });
+        assert!(store::commit(&db, &owner.harness, &owner.session, &row(), &text, time).unwrap());
+    };
+
+    let unwritten = session.render_head(&settings);
+    session.baseline = session.next_baseline.take();
+    assert!(!session.baseline.as_ref().unwrap().printed_once);
+    session.fold_due = false;
+    save("Old", 2);
+    assert_eq!(session.render_head(&settings), unwritten);
+
+    session.fold_due = true;
+    let written = session.render_head(&settings);
+    let baseline = session.next_baseline.take().unwrap();
+    assert!(baseline.m0.contains("Old"));
+    assert_eq!(baseline.printed_stretches.len(), 1);
+
+    assert_eq!(db.mark_stretch_rewrites(3).unwrap(), 1);
+    assert!(row().has_text());
+    // No prior printing latch: the marked row must satisfy the all-texts rule.
+    session.baseline = None;
+    assert_eq!(session.render_head(&settings), written);
+    let marked = session.next_baseline.take().unwrap();
+    assert!(marked.printed_once);
+    assert_eq!(marked.m0, baseline.m0);
+    session.index_ready = true;
+    let (view, _) = session.build(&settings, None, false, None);
+    let view = view.expect("the first view serves the marked stretch");
+    session.accept(view.clone());
+    session.settle_unconfirmed(
+        Some(&AppliedView::new(view.version, view.checksum.clone())),
+        &[],
+    );
+    let served = session.baseline.clone().unwrap();
+    assert_eq!(served.m0, marked.m0);
+    session.take_stretch_check();
+    let cache = session.head_summaries.clone().unwrap();
+    let counts = session.summaries.counts().len();
+    assert!(counts > 0);
+
+    save("New", 4);
+    assert!(!session.take_stretch_check());
+    assert_eq!(session.latest.as_ref(), Some(&view));
+    assert_eq!(session.render_head(&settings), written);
+    assert!(Arc::ptr_eq(session.baseline.as_ref().unwrap(), &served));
+    assert!(session
+        .head_summaries
+        .as_ref()
+        .unwrap()
+        .newer
+        .items()
+        .same(cache.newer.items()));
+    assert_eq!(session.summaries.counts().len(), counts);
+    assert_eq!(session.summaries.revision(), cache.summaries_revision);
+
+    session.fold_due = true;
+    session.render_head(&settings);
+    let rebuilt = session.next_baseline.as_ref().unwrap();
+    assert_eq!(rebuilt.printed_stretches.len(), 1);
+    assert!(rebuilt.m0.contains("New"));
+    assert!(!rebuilt.m0.contains("Old"));
 }
 
 fn spent_drain(session: &mut Session) {

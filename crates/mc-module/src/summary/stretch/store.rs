@@ -39,6 +39,12 @@ impl HistoryStretch {
     pub(crate) fn has_text(&self) -> bool {
         self.forms[3].is_some() && self.forms[..3].iter().any(Option::is_some)
     }
+
+    /// A retry time on a printable text belongs to its pending replacement,
+    /// not to the text the session can already read.
+    pub(crate) fn rewrite_pending(&self) -> bool {
+        self.has_text() && self.next_attempt_at.is_some()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

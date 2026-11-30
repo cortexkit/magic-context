@@ -10,7 +10,7 @@ use crate::summary::index::Summaries;
 use crate::summary::line::effective_budget;
 
 use super::super::{cut_history_stretches, fingerprint, history_run, writer_input, HistoryStretch};
-use super::store::{oldest_unwritten, Selection};
+use super::store::{oldest_owed, Selection};
 
 /// Anchor the in-process clock to an epoch time so timers and persisted
 /// deadlines advance together. A new process anchors to its own wall clock.
@@ -82,7 +82,7 @@ pub(crate) fn check(
         Counter::for_model(Some(&plan.model)),
         plan.summaries.undated_counts(),
     );
-    Ok(match oldest_unwritten(run, now) {
+    Ok(match oldest_owed(run, now) {
         Selection::Empty => Checked::Empty,
         Selection::Wait(at) => Checked::Wait(at),
         Selection::Due(stretch) => match current_input(stretch, &summaries) {

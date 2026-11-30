@@ -24,17 +24,14 @@ pub(super) enum Selection<'a> {
     Due(&'a HistoryStretch),
 }
 
-/// Whether a stretch still owes its text. The writer picks only such a
-/// stretch and a save is taken only by such a row, so a stretch the writer
-/// picks can always take its result. Both follow [`HistoryStretch::has_text`],
-/// which the renderer reads too: a row with a one-line form but no longer
-/// form is not printable, so it is written again and its text replaced.
-pub(crate) fn unwritten(stretch: &HistoryStretch) -> bool {
-    !stretch.has_text()
-}
-
-pub(super) fn oldest_unwritten(run: &[HistoryStretch], now: i64) -> Selection<'_> {
-    match run.iter().find(|stretch| unwritten(stretch)) {
+pub(super) fn oldest_owed(run: &[HistoryStretch], now: i64) -> Selection<'_> {
+    // First writes fill gaps in the printable history. Even a first write
+    // in backoff takes priority over replacing a text the session can read.
+    let oldest = run
+        .iter()
+        .find(|stretch| !stretch.has_text())
+        .or_else(|| run.iter().find(|stretch| stretch.rewrite_pending()));
+    match oldest {
         None => Selection::Empty,
         Some(stretch) => match stretch.next_attempt_at {
             Some(at) if at > now => Selection::Wait(at),
@@ -45,7 +42,7 @@ pub(super) fn oldest_unwritten(run: &[HistoryStretch], now: i64) -> Selection<'_
 
 /// Store a write's result on the row it was written for, retrying a write
 /// that never reached a model after the first wait. False when that row is
-/// gone, was cut again over different input, or has a text already.
+/// gone, was cut again over different input, or no longer owes a text.
 #[cfg(any(unix, test))]
 pub(crate) fn commit(
     db: &ContextDb,
@@ -78,13 +75,13 @@ pub(crate) fn save(
     undelivered_retry_ms: i64,
 ) -> rusqlite::Result<bool> {
     // The same borders can be re-cut after an edit. Only a matching input
-    // (including an identical re-cut) can take this result, and a text wins
-    // over any later failure, even if it was written by another owner.
+    // (including an identical re-cut) can take this result. A replacement
+    // clears the mark, so a late result cannot change the new text or retry it.
     db.with_connection(|conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored = tx
             .query_row(
-                "SELECT rowid, p1, p2, p3, p4 FROM history_stretches
+                "SELECT rowid, p1, p2, p3, p4, next_attempt_at FROM history_stretches
                  WHERE session_id = :session AND harness = :harness
                    AND stretch_index = :index AND first_sequence = :first
                    AND last_sequence = :last AND input_fingerprint = :input",
@@ -99,13 +96,16 @@ pub(crate) fn save(
                         row.get::<_, i64>(0)?,
                         HistoryStretch {
                             forms,
+                            next_attempt_at: row.get(5)?,
                             ..HistoryStretch::default()
                         },
                     ))
                 },
             )
             .optional()?;
-        let Some((rowid, _)) = stored.filter(|(_, stored)| unwritten(stored)) else {
+        let Some((rowid, _)) =
+            stored.filter(|(_, stored)| !stored.has_text() || stored.rewrite_pending())
+        else {
             return Ok(false);
         };
         let changed = match outcome {

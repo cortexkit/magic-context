@@ -119,3 +119,33 @@ fn a_stretch_whose_summaries_changed_has_no_current_input() {
     summaries[1].title = "A rewritten summary".into();
     assert_eq!(current_input(&stretch, &summaries), None);
 }
+
+#[test]
+fn a_marked_stretch_waits_until_its_history_run_includes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let owner = SessionRef::new("runner", "harness", "marked");
+    seed(&db, &owner, 40, 10);
+    cut_history_stretches(&db, &owner.harness, &owner.session, 1).unwrap();
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE history_stretches SET p1='Old text', p4='Old line', next_attempt_at=1",
+            [],
+        )
+        .unwrap();
+    });
+    let mut plan = Plan {
+        model: "test/model".into(),
+        budget: 1_000_000,
+        summaries: Summaries::default(),
+    };
+    assert!(matches!(
+        check(&db, &owner, &plan, 1).unwrap(),
+        Checked::Empty
+    ));
+    plan.budget = 0;
+    assert!(matches!(
+        check(&db, &owner, &plan, 1).unwrap(),
+        Checked::Due { stretch, .. } if stretch.stretch_index == 1 && stretch.has_text()
+    ));
+}

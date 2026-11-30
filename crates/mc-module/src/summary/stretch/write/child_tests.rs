@@ -168,6 +168,15 @@ async fn write_in(
     routes: usize,
     answers: impl IntoIterator<Item = Answer>,
 ) -> (WriteOutcome, Client, tempfile::TempDir) {
+    write_stretch(window, routes, answers, false).await
+}
+
+async fn write_stretch(
+    window: u64,
+    routes: usize,
+    answers: impl IntoIterator<Item = Answer>,
+    rewrite: bool,
+) -> (WriteOutcome, Client, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
     let client = Arc::new(Client {
@@ -186,6 +195,12 @@ async fn write_in(
         first_message: 5000,
         last_message: 6000,
         members: 2,
+        forms: if rewrite {
+            [Some("Old long".into()), None, None, Some("Old line".into())]
+        } else {
+            Default::default()
+        },
+        next_attempt_at: rewrite.then_some(1),
         ..HistoryStretch::default()
     };
     let request = Request {
@@ -288,7 +303,24 @@ async fn valid_in_limit_reply_uses_one_turn_and_counts_trimmed_forms() {
             .map(|s| Some(mc_tokenizer::estimate_tokens(s) as u64))
     );
     assert_eq!(reports(&client), [("first", Outcome::Completed)]);
-    assert_eq!(run_record(&client).3.get("recovered"), None);
+    let (kind, status, reason, mut counters) = run_record(&client);
+    assert_eq!(
+        (kind.as_str(), status.as_str(), reason),
+        ("stretch", "success", None)
+    );
+    assert!(counters
+        .as_object_mut()
+        .unwrap()
+        .remove("duration_ms")
+        .unwrap()
+        .is_u64());
+    assert_eq!(
+        counters,
+        json!({
+            "facts_promoted": 0, "events_published": 0, "chunk_chars": 71, "chunk_messages": 2,
+            "tier_chars": [9, 6, 5, 5], "requests": 1, "stretch_index": 12
+        })
+    );
     let sends = client.sends.lock().unwrap();
     assert_eq!(sends.len(), 1);
     assert_eq!(sends[0].request.plan, None);
@@ -300,6 +332,32 @@ async fn valid_in_limit_reply_uses_one_turn_and_counts_trimmed_forms() {
     assert!(sends[0].request.prompt.as_deref().unwrap().starts_with(
         "## 5000-6000 · importance 50 · Title\nText with a literal ⟦over⟧ marker.\n\n"
     ));
+}
+
+#[tokio::test]
+async fn a_rewrite_is_identified_in_the_run_record_and_model_failure_log() {
+    let ((outcome, client, _dir), log) = crate::test_log::logged_async(write_stretch(
+        400_000,
+        2,
+        [
+            forms("5000-6001", "invalid"),
+            forms("(5000-6000)", "replacement"),
+        ],
+        true,
+    ))
+    .await;
+    assert_eq!(written(outcome).forms[3].as_deref(), Some("replacement"));
+    let (kind, status, reason, counters) = run_record(&client);
+    assert_eq!(
+        (kind.as_str(), status.as_str(), reason),
+        ("stretch", "success", None)
+    );
+    assert_eq!(counters["rewrite"], true);
+    let failed = log
+        .lines()
+        .find(|line| line.contains("stretch model did not produce usable text"))
+        .unwrap();
+    assert!(failed.contains("rewrite=true"), "{failed}");
 }
 
 #[tokio::test]

@@ -294,6 +294,8 @@ async fn serve(
     };
     let db = open_context_db(&context_path).map_err(CliPathRefusal)?;
     let store = Store::open(&sessions_path).map_err(CliPathRefusal)?;
+    db.mark_stretch_rewrites(mc_module::summary::account_wait::now_ms())
+        .map_err(|error| CliPathRefusal(format!("marking history stretch rewrites: {error}")))?;
     // Moves are enforced in every build: the journal is read before any
     // session is served, so a session a move holds is refused from the
     // first request on. Serving new moves is a separate switch.

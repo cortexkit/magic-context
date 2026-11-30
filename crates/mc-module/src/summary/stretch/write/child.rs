@@ -64,8 +64,14 @@ pub(crate) async fn run<C: RunnerClient + Router>(
     writer: Option<HistorianWriter>,
 ) -> WriteOutcome {
     let deadline = Instant::now() + RUN_TIMEOUT;
-    let telemetry = writer
-        .map(|writer| Record::start_stretch(writer, job.owner.clone(), job.stretch.stretch_index));
+    let telemetry = writer.map(|writer| {
+        Record::start_stretch(
+            writer,
+            job.owner.clone(),
+            job.stretch.stretch_index,
+            job.stretch.rewrite_pending(),
+        )
+    });
     if let Some(record) = &telemetry {
         record.chunk(
             job.stretch.first_message as u64,
@@ -347,6 +353,7 @@ fn log_failure(
         model,
         cause,
         ?over_form_chars,
+        rewrite = job.stretch.rewrite_pending().then_some(true),
         "ck-mc: stretch model did not produce usable text"
     );
 }
