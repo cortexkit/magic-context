@@ -933,8 +933,8 @@ async fn an_agents_merge_ends_with_the_last_of_its_sources() {
 /// A merge that names no category replaces its sources where they were
 /// filed, even under the legacy `mc:unmapped` id the store upgrade gives a
 /// row it could not place: a replacement is not a newly authored memory, so
-/// it takes no id from the session's categories. Moving such rows to a
-/// category is the nightly classify task's job.
+/// it takes no id from the session's categories. Such a row keeps that id
+/// until an update or a merge names a category for it.
 #[tokio::test]
 async fn a_merge_without_a_category_keeps_its_sources_unmapped_id() {
     let (dir, module, route) = module("@cortexkit/domain-software");
