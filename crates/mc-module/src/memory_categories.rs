@@ -63,6 +63,9 @@ struct View {
     /// lookup doesn't cover it), because its existing memories are still
     /// shown.
     refused: Option<&'static str>,
+    /// The name of the memory pack the list comes from; `None` when no
+    /// profile loaded.
+    pack: Option<String>,
 }
 
 impl Categories {
@@ -120,6 +123,7 @@ impl Categories {
             list,
             older,
             refused,
+            pack: Some(profile.name.clone()),
         }))
     }
 
@@ -129,6 +133,7 @@ impl Categories {
             list: Vec::new(),
             older: Vec::new(),
             refused,
+            pack: None,
         }))
     }
 
@@ -164,6 +169,13 @@ impl Categories {
     /// Why this session may not write memories, as the start of a sentence.
     pub fn refused(&self) -> Option<&'static str> {
         self.0.refused
+    }
+
+    /// The name of the memory pack these categories come from (its
+    /// version aside): the pack a second-turn stage records it was built
+    /// under. `None` when no profile loaded.
+    pub fn pack(&self) -> Option<&str> {
+        self.0.pack.as_deref()
     }
 
     /// Whether `other` is this very view, not a copy of it.

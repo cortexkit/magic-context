@@ -916,24 +916,19 @@ fn revoke(conn: &mut Connection, stage: &str, items_unsent: bool) -> rusqlite::R
     Ok(true)
 }
 
-/// Whether every fact `stage` carries is under one of `categories`' fact
-/// categories: the facts its request lists, and those it still reserves.
-fn stage_fits(
-    conn: &Connection,
-    stage: &str,
-    request: &Value,
-    categories: &crate::memory_categories::Categories,
-) -> rusqlite::Result<bool> {
-    let listed = Value::from(sent_attempts(request).into_keys().collect::<Vec<_>>()).to_string();
-    let tags: Vec<String> = conn
-        .prepare_cached(
-            "SELECT DISTINCT category FROM memory_pending_facts
-              WHERE (state = 'in_flight' AND reserved_stage_key = ?1)
-                 OR id IN (SELECT value FROM json_each(?2))",
-        )?
-        .query_map(params![stage, listed], |row| row.get(0))?
-        .collect::<Result<_, _>>()?;
-    Ok(tags.iter().all(|tag| categories.fact(tag).is_some()))
+/// The member of a stage's stored request that names the memory pack the
+/// session that built it took its categories from.
+const STAGE_PACK: &str = "memoryPack";
+
+/// The memory pack a stage was built under, by name: what its request
+/// records ([`STAGE_PACK`]). A stage that records none was built before
+/// stages recorded it, when the bundled coding pack was the only pack, and
+/// counts as built by it. `None` when the recorded name isn't one.
+fn stage_pack(request: &Value) -> Option<&str> {
+    match request.get(STAGE_PACK) {
+        None => crate::memory_categories::Categories::bundled().pack(),
+        Some(pack) => pack.as_str(),
+    }
 }
 
 /// Every fact the send carried is still held by it, or resolved under its
@@ -1944,6 +1939,11 @@ fn reserve(
     if let Some(rule) = rule {
         request["workspace"] = json!(rule.workspace);
     }
+    // The memory pack (the package that declares the categories and prompts
+    // a session writes memories with) this session's categories come from:
+    // the stage was built from its prompts, so only a session of the same
+    // pack may recover it ([`STAGE_PACK`]).
+    request[STAGE_PACK] = json!(crate::memory_levels::categories(job.authority.as_ref()).pack());
     tx.execute(
         "UPDATE memory_stage_attempts SET request_json = ?2 WHERE stage_key = ?1",
         params![stage, request.to_string()],
@@ -2023,7 +2023,10 @@ async fn recover<C: RunnerClient>(
         match recover_one(client, db, job, &stage).await {
             Ok(None) => continue,
             Ok(Some(wait)) => return Ok(Some(wait)),
-            Err(error) => {
+            Err(Unrecovered::Unverified(error)) => {
+                tracing::warn!(%stage, %error, "ck-mc: turn two: recovering a stage failed");
+            }
+            Err(Unrecovered::Failed(error)) => {
                 tracing::warn!(%stage, %error, "ck-mc: turn two: recovering a stage failed");
                 let given_up = db
                     .with_connection(|conn| -> rusqlite::Result<bool> {
@@ -2055,33 +2058,46 @@ fn revoke_for_account(db: &ContextDb, stage: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Why recovering a stage stopped short.
+enum Unrecovered {
+    /// What recovery decides by could not be read: nothing is known about
+    /// the stage, so it is left for a later pass and no visit is counted.
+    Unverified(String),
+    /// Recovery failed once it had decided to recover the stage: a visit
+    /// is counted toward giving it up.
+    Failed(String),
+}
+
+impl From<String> for Unrecovered {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
 async fn recover_one<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
     job: &Job,
     stage: &str,
-) -> Result<Option<AccountWait>, String> {
+) -> Result<Option<AccountWait>, Unrecovered> {
     let row = db
         .with_connection(|conn| stage_row(conn, stage))
-        .map_err(|error| error.to_string())?
-        .ok_or("the stage is gone")?;
-    // A send that another session of the project made can carry facts of a
-    // memory pack (the categories and prompts a session writes memories
-    // with) that this session doesn't use. It was built from that pack's
-    // prompts and can only be resolved under that pack's categories, so it
-    // is left exactly as it is: not sent again, not parsed, not charged and
-    // not given up. It waits for a session of its pack.
-    let fits = db
-        .with_connection(|conn| {
-            stage_fits(
-                conn,
-                stage,
-                &row.request,
-                crate::memory_levels::categories(job.authority.as_ref()),
-            )
-        })
-        .map_err(|error| error.to_string())?;
-    if !fits {
+        .map_err(|error| Unrecovered::Unverified(error.to_string()))?
+        .ok_or_else(|| Unrecovered::Unverified("the stage is gone".into()))?;
+    if !row.request.is_object() {
+        return Err(Unrecovered::Unverified(
+            "the stage's request is not a JSON object".into(),
+        ));
+    }
+    // A stage is built from the prompts of the memory pack (the categories
+    // and prompts a session writes memories with) its session used, and its
+    // reply can only be resolved under that pack's categories. So only a
+    // session of the same pack, whatever its version, recovers it; for any
+    // other session it is left exactly as it is: not sent again, not
+    // parsed, not charged and not given up. It waits for a session of its
+    // pack.
+    let recovering = crate::memory_levels::categories(job.authority.as_ref()).pack();
+    if recovering.is_none() || stage_pack(&row.request) != recovering {
         return Ok(None);
     }
     let give_up = |reason: &str, state: &str| {

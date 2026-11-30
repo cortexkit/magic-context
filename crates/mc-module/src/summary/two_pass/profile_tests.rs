@@ -76,6 +76,9 @@ fn new_for(id: i64) -> Value {
 }
 
 const PERSON: &str = "Dana Reyes keeps the blue ledger.";
+/// The name of the test desk pack, as a stage built by one of its sessions
+/// records it.
+const DESK_PACK: &str = "@test/memory-desk";
 
 #[tokio::test]
 async fn a_coding_second_turn_leaves_a_desk_fact_in_the_backlog_untried() {
@@ -140,9 +143,12 @@ async fn a_fact_left_untried_is_applied_by_a_later_session_of_its_profile() {
 
 /// A stage another session of the project left open after a restart,
 /// reserving fact 1 under a desk category with one attempt spent and a reason
-/// from an earlier try. `state` is the stage's state, `reply` the reply it
-/// recorded, `child` whether it names the child it was sent in. It started
-/// long ago, so a stage nothing can reach would be given up.
+/// from an earlier try. Its request names the desk pack as the pack it was
+/// built under, as stages record it now (one built before they did is
+/// below). `state` is the stage's state,
+/// `reply` the reply it recorded, `child` whether it names the child it was
+/// sent in. It started long ago, so a stage nothing can reach would be given
+/// up.
 fn foreign_stage(
     state: &str,
     reply: Option<&str>,
@@ -157,6 +163,7 @@ fn foreign_stage(
         "factAttempts": {"1": 1},
         "items": [],
         "prompt": "Desk-only request: Dana keeps the blue ledger.",
+        "memoryPack": DESK_PACK,
     });
     let reply = reply.map(|text| json!({"text": text, "lengthCapped": false}).to_string());
     db.with_connection(|conn| -> rusqlite::Result<()> {
@@ -470,5 +477,204 @@ async fn a_session_whose_pack_cant_be_written_with_sends_and_saves_nothing() {
         assert!(stored(&db, PERSON).is_empty(), "{shape}");
         assert!(stored(&db, CODING_FACT).is_empty(), "{shape}");
         assert_eq!((fact_state(&db, 1), fact_state(&db, 2)), before, "{shape}");
+    }
+}
+
+/// The current coding memory context, as Setup resolves it for a project of
+/// the software domain.
+fn coding_context() -> crate::memory_profile::MemoryContext {
+    let mut answer = desk_tests::project_reply("@cortexkit/domain-software");
+    crate::memory_profile::resolve(
+        &crate::memory_context::ContextAnswer::Answer(
+            serde_json::from_value(answer["result"].take()).unwrap(),
+        ),
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &[],
+    )
+}
+
+/// The stage row as recovery could change it: state, request and reply.
+fn stage_row_now(db: &ContextDb, stage: &str) -> (String, String, Option<String>) {
+    db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT state, quote(request_json), reply_json FROM memory_stage_attempts WHERE stage_key = ?1",
+            [stage],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    })
+}
+
+/// A stage that carried no fact, only classification items to score, is
+/// its pack's as much as one with facts: its prompt is that pack's, and the
+/// memory it scores is filed under that pack's category. A coding session
+/// leaves another pack's scoring-only stage exactly as it is.
+#[tokio::test]
+async fn a_scoring_only_stage_of_another_pack_is_left_as_it_is() {
+    let (_dir, db, stage) = foreign_stage("sending", None, true);
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        conn.execute_batch(
+            "DELETE FROM memory_pending_facts WHERE id = 1;
+             UPDATE memories SET category = 'test.desk:people', origin_category = 'PEOPLE' WHERE id = 1;",
+        )?;
+        conn.execute(
+            "INSERT INTO memory_classification_items(enqueue_sequence, project_path, memory_id, saved_revision,
+                                                     source_session_id, tool_call_part_id, save_ordinal, excerpt)
+             VALUES (42, ?1, 1, 1, 'desk', 'call', 1, 'The person said Asha keeps the ledger.')",
+            [PROJECT],
+        )?;
+        conn.execute(
+            "UPDATE memory_stage_attempts
+                SET classification_watermark = 42,
+                    request_json = json_set(request_json, '$.factAttempts', json('{}'), '$.items', json('[42]'))
+              WHERE stage_key = ?1",
+            [&stage],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let before = stage_row_now(&db, &stage);
+    let client = client(
+        None,
+        Some(json!({"result": {"step": "turn_two", "decisions": [],
+                    "scores": [{"item": 42, "importance": 73, "class": "durable"}]}})),
+    );
+    run(&client, &db, &job(None)).await;
+
+    let sends = client.sends.lock().unwrap();
+    assert!(
+        sends
+            .iter()
+            .all(|(child, _)| child.session.session != "desk-child"),
+        "the desk stage was sent again"
+    );
+    assert_eq!(stage_row_now(&db, &stage), before);
+}
+
+/// A stage that records no pack was built before stages recorded one, when
+/// the bundled coding pack was the only pack: a coding session recovers it
+/// as before, and a session of another pack leaves it as it is.
+#[tokio::test]
+async fn a_stage_that_records_no_pack_counts_as_the_coding_packs() {
+    let legacy = || {
+        let (dir, db, stage) = foreign_stage("sending", None, true);
+        db.with_connection(|conn| -> rusqlite::Result<()> {
+            conn.execute(
+                "UPDATE memory_pending_facts
+                    SET category = 'CONSTRAINTS', content = 'The old branch needs its own sign-off.'
+                  WHERE id = 1",
+                [],
+            )?;
+            conn.execute(
+                "UPDATE memory_stage_attempts SET request_json = json_remove(request_json, '$.memoryPack')
+                  WHERE stage_key = ?1",
+                [&stage],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        (dir, db, stage)
+    };
+
+    let (_dir, db, stage) = legacy();
+    let before = stage_snapshot(&db, &stage);
+    let desk = client(None, Some(new_for(1)));
+    run(&desk, &db, &desk_job()).await;
+    assert!(desk.sends.lock().unwrap().is_empty());
+    assert_eq!(stage_snapshot(&db, &stage), before);
+
+    let (_dir, db, stage) = legacy();
+    let coding = client(None, Some(new_for(1)));
+    run(&coding, &db, &job(Some(authority(None)))).await;
+    let children: Vec<String> = coding
+        .sends
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(child, _)| child.session.session.clone())
+        .collect();
+    assert_eq!(children, ["desk-child"]);
+    assert_eq!(fact_state(&db, 1).0, "applied");
+    assert_ne!(stage_row_now(&db, &stage).0, "sending");
+}
+
+/// Every coding session records one pack name, so a coding stage is
+/// recovered by any coding session, whatever version of the pack either
+/// pinned: a session without a memory context, one whose context an older
+/// build stored with the coding pack at 1.0.0, and a current one. A stage a
+/// session under that older pin built is recovered by a current session.
+#[tokio::test]
+async fn a_stage_built_under_an_older_coding_pin_is_recovered_by_a_current_session() {
+    use crate::memory_categories::Categories;
+    let current = coding_context();
+    let mut older = current.clone();
+    older.profile.version = Some("1.0.0".into());
+    older.profile.digest = Some("f".repeat(64));
+    let names = [
+        Categories::bundled().pack().map(str::to_owned),
+        Categories::of_context(&current).pack().map(str::to_owned),
+        Categories::of_context(&older).pack().map(str::to_owned),
+    ];
+    assert!(names[0].is_some());
+    assert!(names.iter().all(|name| *name == names[0]), "{names:?}");
+
+    let (_dir, db, _, _) = store("ws-none");
+    let unanswered = Failing {
+        unknown: true,
+        sends: Default::default(),
+    };
+    run(&unanswered, &db, &job(Authority::from_context(&older))).await;
+    assert_eq!(*unanswered.sends.lock().unwrap(), 1);
+    let (stage, pack): (String, Option<String>) = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT stage_key, json_extract(request_json, '$.memoryPack') FROM memory_stage_attempts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(pack, names[0]);
+
+    let client = client(None, Some(reply(json!({"action": "new"}))));
+    run(&client, &db, &job(Some(authority(None)))).await;
+    assert!(!client.sends.lock().unwrap().is_empty());
+    assert_eq!(fact_state(&db, 1).0, "applied");
+    assert_ne!(stage_row_now(&db, &stage).0, "sending");
+}
+
+/// What recovery decides by is the stage's own row. When its request can't
+/// be read (not JSON, or not text at all), nothing is known about the
+/// stage: it is left for a later pass, with nothing sent and no visit
+/// counted toward giving it up.
+#[tokio::test]
+async fn a_stage_whose_request_cant_be_read_is_left_without_a_visit() {
+    for unreadable in ["'not json'", "X'00ff'"] {
+        let (_dir, db, stage) = foreign_stage("sending", None, true);
+        db.with_connection(|conn| -> rusqlite::Result<()> {
+            conn.execute(
+                "UPDATE memory_pending_facts SET category = 'CONSTRAINTS' WHERE id = 1",
+                [],
+            )?;
+            conn.execute(
+                &format!(
+                    "UPDATE memory_stage_attempts SET request_json = {unreadable} WHERE stage_key = ?1"
+                ),
+                [&stage],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let before = stage_row_now(&db, &stage);
+        let client = Failing {
+            unknown: true,
+            sends: Default::default(),
+        };
+        for _ in 0..=UNKNOWN_MAX_VISITS {
+            run(&client, &db, &job(Some(authority(None)))).await;
+        }
+        assert_eq!(*client.sends.lock().unwrap(), 0, "{unreadable}");
+        assert_eq!(stage_row_now(&db, &stage), before, "{unreadable}");
+        assert_eq!(fact_state(&db, 1).0, "in_flight", "{unreadable}");
     }
 }
