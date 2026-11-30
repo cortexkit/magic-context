@@ -192,6 +192,37 @@ async fn attested_entorhinal_can_read_the_preview_without_a_session() {
 }
 
 #[tokio::test]
+async fn attested_entorhinal_can_preview_a_clear_using_the_session_pack_registry() {
+    let temp = tempfile::tempdir().unwrap();
+    let handler = handler(&temp, false);
+    accept(
+        &handler,
+        &bind(management(), Some(reserved("entorhinal")), "test"),
+    )
+    .await;
+    let desk = crate::memory_profile::desk_tests::desk();
+    let result = op(
+        &handler,
+        PREVIEW,
+        json!({
+            "schema": 1,
+            "project_id": "pj-sample",
+            "clear": {"domain": crate::memory_profile::desk_tests::DOMAIN},
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result["default"],
+        json!({"state": "chosen", "name": desk.name, "version": desk.version, "selected_by": "domain_default"})
+    );
+    assert_eq!(
+        result["unmaintained"],
+        json!({"memories": 0, "by_category": []})
+    );
+}
+
+#[tokio::test]
 async fn the_preview_route_serves_no_other_management_operation() {
     let temp = tempfile::tempdir().unwrap();
     let handler = handler(&temp, false);

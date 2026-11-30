@@ -1,0 +1,36 @@
+{
+  "request": {
+    "clear": {
+      "domain": "@example/domain-clear"
+    },
+    "project_id": "pj-sample",
+    "schema": 1
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "default": {
+        "name": "@example/memory-clear",
+        "selected_by": "domain_default",
+        "state": "chosen",
+        "version": "1.0.0"
+      },
+      "op": "memory.pack_change_preview",
+      "project_id": "pj-sample",
+      "schema": 1,
+      "unmaintained": {
+        "by_category": [
+          {
+            "id": "example.desk:people",
+            "memories": 1
+          },
+          {
+            "id": "swe:naming",
+            "memories": 2
+          }
+        ],
+        "memories": 3
+      }
+    }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "request": {
+    "clear": {
+      "domain": "@example/domain-clear-conflict"
+    },
+    "project_id": "pj-sample",
+    "schema": 1
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "default": {
+        "candidates": [
+          "@example/memory-clear-a",
+          "@example/memory-clear-z"
+        ],
+        "state": "conflict"
+      },
+      "op": "memory.pack_change_preview",
+      "project_id": "pj-sample",
+      "schema": 1,
+      "unmaintained": {
+        "by_category": [
+          {
+            "id": "base:preferences",
+            "memories": 1
+          },
+          {
+            "id": "example.desk:people",
+            "memories": 1
+          },
+          {
+            "id": "swe:naming",
+            "memories": 2
+          }
+        ],
+        "memories": 4
+      }
+    }
+  }
+}

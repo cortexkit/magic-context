@@ -180,18 +180,45 @@ pub(crate) fn resolve(
         return context;
     }
     // A persona without a memory-profile pin does not nominate a profile.
-    let Some(domain) = context.domain.as_deref() else {
-        select(
-            &mut context,
-            &bundled::swe().expect("bundled SWE"),
-            "bundled_default",
-        );
-        return context;
-    };
+    match resolve_project_default(context.domain.as_deref(), installed) {
+        ProjectDefault::Chosen {
+            profile,
+            selected_by,
+        } => select(&mut context, &profile, selected_by),
+        ProjectDefault::Unresolved => context.profile.state = "unresolved".into(),
+        ProjectDefault::Conflict(candidates) => {
+            context.profile.state = "conflict".into();
+            context.profile.candidates = candidates;
+        }
+    }
+    context
+}
+
+pub(super) enum ProjectDefault<'a> {
+    Chosen {
+        profile: Cow<'a, Profile>,
+        selected_by: &'static str,
+    },
+    Unresolved,
+    Conflict(Vec<String>),
+}
+
+/// Choose the project pack when no stored choice or persona pin applies.
+pub(super) fn resolve_project_default<'a>(
+    domain: Option<&str>,
+    installed: &'a [Profile],
+) -> ProjectDefault<'a> {
     let swe = bundled::swe().expect("bundled SWE");
-    let mut candidates: Vec<&Profile> = installed
+    let Some(domain) = domain else {
+        return ProjectDefault::Chosen {
+            profile: Cow::Owned(swe),
+            selected_by: "bundled_default",
+        };
+    };
+    let mut candidates: Vec<_> = installed
         .iter()
-        .chain([&swe])
+        .map(Cow::Borrowed)
+        .chain([Cow::Owned(swe)])
         .filter(|p| {
             is_project_role(p.role)
                 && list(&p.body, "default_for").iter().any(|d| d == domain)
@@ -201,15 +228,14 @@ pub(crate) fn resolve(
     candidates
         .sort_by(|a, b| (&a.name, &a.version, &a.digest).cmp(&(&b.name, &b.version, &b.digest)));
     candidates.dedup_by(|a, b| a.name == b.name && a.version == b.version && a.digest == b.digest);
-    match candidates.as_slice() {
-        [] => context.profile.state = "unresolved".into(),
-        [profile] => select(&mut context, profile, "domain_default"),
-        _ => {
-            context.profile.state = "conflict".into();
-            context.profile.candidates = candidates.iter().map(|p| p.name.clone()).collect();
-        }
+    match candidates.len() {
+        0 => ProjectDefault::Unresolved,
+        1 => ProjectDefault::Chosen {
+            profile: candidates.pop().unwrap(),
+            selected_by: "domain_default",
+        },
+        _ => ProjectDefault::Conflict(candidates.into_iter().map(|p| p.name.clone()).collect()),
     }
-    context
 }
 
 fn is_project_role(role: Option<Role>) -> bool {

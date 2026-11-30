@@ -2,21 +2,21 @@ use cortexkit_role_compaction::wire::Refusal;
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
+use super::resolve::{resolve_project_default, ProjectDefault};
 use super::{list, load, refuse, text};
 use crate::{app_read, head_memories};
 
 pub(crate) const PACK_CHANGE_PREVIEW: &str = "memory.pack_change_preview";
 
-/// Compare the proposed pack with one project's active project-level rows.
-/// The only pack inputs are published package manifests supplied by the
-/// caller; installed and bundled packs are not consulted. `as_of_ms` is
-/// both the expiry cutoff for the read and the time reported in the answer.
+/// Count active project-level rows a proposed pack would no longer maintain.
+/// A clear uses the project's default rather than caller-supplied manifests.
+/// `as_of_ms` is both the expiry cutoff and the time reported in the answer.
 pub fn pack_change_preview(
     conn: &Connection,
     request: &Value,
     as_of_ms: u64,
 ) -> Result<Value, Refusal> {
-    let params = app_read::object(request, &["schema", "project_id", "manifests"])?;
+    let params = app_read::object(request, &["schema", "project_id", "manifests", "clear"])?;
     if params.get("schema").and_then(Value::as_u64) != Some(1) {
         return Err(app_read::invalid("schema"));
     }
@@ -24,14 +24,75 @@ pub fn pack_change_preview(
     if project.strip_prefix("pj-").is_none_or(str::is_empty) {
         return Err(app_read::invalid("project_id"));
     }
-    let manifests = params
-        .get("manifests")
-        .and_then(Value::as_array)
-        .filter(|manifests| !manifests.is_empty())
-        .ok_or_else(|| app_read::invalid("manifests"))?;
-    let body = resolve_manifests(manifests)?;
-    let categories: std::collections::BTreeSet<_> = list(&body, "categories")
-        .iter()
+    let (unmaintained, default) = match (params.get("manifests"), params.get("clear")) {
+        (Some(manifests), None) => {
+            let manifests = manifests
+                .as_array()
+                .filter(|manifests| !manifests.is_empty())
+                .ok_or_else(|| app_read::invalid("manifests"))?;
+            let body = resolve_manifests(manifests)?;
+            (count(conn, project, as_of_ms, Some(&body))?, None)
+        }
+        (None, Some(clear)) => {
+            let domain = clear_domain(clear)?;
+            let installed = super::installed();
+            let selection = resolve_project_default(domain, &installed);
+            let (body, default) = match &selection {
+                ProjectDefault::Chosen {
+                    profile,
+                    selected_by,
+                } => (
+                    Some(&profile.body),
+                    json!({
+                        "state": "chosen",
+                        "name": profile.name,
+                        "version": profile.version,
+                        "selected_by": selected_by,
+                    }),
+                ),
+                ProjectDefault::Unresolved => (None, json!({"state": "unresolved"})),
+                ProjectDefault::Conflict(candidates) => {
+                    (None, json!({"state": "conflict", "candidates": candidates}))
+                }
+            };
+            (count(conn, project, as_of_ms, body)?, Some(default))
+        }
+        _ => return Err(app_read::invalid("manifests")),
+    };
+    let mut answer = json!({
+        "schema": 1,
+        "op": PACK_CHANGE_PREVIEW,
+        "project_id": project,
+        "unmaintained": unmaintained,
+        "as_of_ms": as_of_ms,
+    });
+    if let Some(default) = default {
+        answer["default"] = default;
+    }
+    Ok(answer)
+}
+
+fn clear_domain(clear: &Value) -> Result<Option<&str>, Refusal> {
+    let domain = clear
+        .as_object()
+        .filter(|clear| clear.len() == 1)
+        .and_then(|clear| clear.get("domain"));
+    match domain {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(domain)) if !domain.is_empty() => Ok(Some(domain)),
+        _ => Err(app_read::invalid("clear")),
+    }
+}
+
+fn count(
+    conn: &Connection,
+    project: &str,
+    as_of_ms: u64,
+    body: Option<&Value>,
+) -> Result<Value, Refusal> {
+    let categories: std::collections::BTreeSet<_> = body
+        .into_iter()
+        .flat_map(|body| list(body, "categories"))
         .map(|category| text(category, "id"))
         .collect();
 
@@ -61,13 +122,7 @@ pub fn pack_change_preview(
             by_category.push(json!({"id": id, "memories": count}));
         }
     }
-    Ok(json!({
-        "schema": 1,
-        "op": PACK_CHANGE_PREVIEW,
-        "project_id": project,
-        "unmaintained": {"memories": memories, "by_category": by_category},
-        "as_of_ms": as_of_ms,
-    }))
+    Ok(json!({"memories": memories, "by_category": by_category}))
 }
 
 fn unreadable(index: usize, reason: impl Into<String>) -> Refusal {

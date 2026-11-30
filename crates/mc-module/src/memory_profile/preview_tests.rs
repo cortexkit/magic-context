@@ -4,11 +4,14 @@ use cortexkit_role_compaction::wire::Refusal;
 use rusqlite::{params, Connection, OpenFlags};
 use serde_json::{json, Value};
 
-use super::preview::pack_change_preview;
+use super::{bundled, install, load_chain, preview::pack_change_preview, Package};
 
 const PROJECT: &str = "pj-sample";
 const AS_OF: u64 = 1_800_000_000_000;
 const ROOT: &str = "@cortexkit/memory-base";
+const CLEAR_DOMAIN: &str = "@example/domain-clear";
+const CONFLICT_DOMAIN: &str = "@example/domain-clear-conflict";
+const UNKNOWN_DOMAIN: &str = "@example/domain-clear-unknown";
 
 fn bundled_base() -> Value {
     serde_json::from_str(include_str!("../../profiles/memory-base/ck.json")).unwrap()
@@ -44,6 +47,15 @@ fn child(name: &str, parent: &str, range: &str) -> Value {
             "serves": ["@example/domain-project"]
         }
     })
+}
+
+fn install_default(name: &str, domain: &str) {
+    let mut manifest = child(name, ROOT, "^1");
+    manifest["body"]["serves"] = json!([domain]);
+    manifest["body"]["default_for"] = json!([domain]);
+    let bytes = serde_json::to_vec(&manifest).unwrap();
+    let package = Package::decode(&bytes, Default::default()).unwrap();
+    install(load_chain(&[bundled::packages()[0].clone(), package]).unwrap());
 }
 
 fn database() -> (tempfile::TempDir, Connection) {
@@ -108,6 +120,198 @@ fn answer(by_category: &[(&str, u64)]) -> Value {
             "by_category": by_category.iter().map(|(id, count)| json!({"id": id, "memories": count})).collect::<Vec<_>>(),
         }
     })
+}
+
+fn clear_request(domain: Option<&str>) -> Value {
+    json!({"schema": 1, "project_id": PROJECT, "clear": {"domain": domain}})
+}
+
+fn clear_answer(default: Value, by_category: &[(&str, u64)]) -> Value {
+    let mut answer = answer(by_category);
+    answer["default"] = default;
+    answer
+}
+
+fn coding_default(selected_by: &str) -> Value {
+    json!({
+        "state": "chosen",
+        "name": "@cortexkit/memory-swe",
+        "version": bundled_coding()["version"],
+        "selected_by": selected_by,
+    })
+}
+
+fn preview_clear(temp: &tempfile::TempDir, domain: Option<&str>) -> Value {
+    pack_change_preview(&read_only(temp), &clear_request(domain), AS_OF).unwrap()
+}
+
+#[test]
+fn clear_without_a_domain_counts_against_the_bundled_coding_default() {
+    let (temp, conn) = database();
+    seed(&conn, 1, "project", PROJECT, "swe:naming", "active", None);
+    seed(
+        &conn,
+        2,
+        "project",
+        PROJECT,
+        "example:other",
+        "active",
+        None,
+    );
+    assert_eq!(
+        preview_clear(&temp, None),
+        clear_answer(coding_default("bundled_default"), &[("example:other", 1)])
+    );
+}
+
+#[test]
+fn clear_can_choose_the_bundled_pack_as_a_domain_default() {
+    let (temp, _) = database();
+    assert_eq!(
+        preview_clear(&temp, Some("@cortexkit/domain-software")),
+        clear_answer(coding_default("domain_default"), &[])
+    );
+}
+
+#[test]
+fn clear_counts_against_the_installed_default_including_inherited_categories() {
+    install_default("@example/memory-clear", CLEAR_DOMAIN);
+    let (temp, conn) = database();
+    seed(
+        &conn,
+        1,
+        "project",
+        PROJECT,
+        "base:preferences",
+        "active",
+        None,
+    );
+    seed(&conn, 2, "project", PROJECT, "swe:naming", "active", None);
+    assert_eq!(
+        preview_clear(&temp, Some(CLEAR_DOMAIN)),
+        clear_answer(
+            json!({"state": "chosen", "name": "@example/memory-clear", "version": "1.0.0", "selected_by": "domain_default"}),
+            &[("swe:naming", 1)]
+        )
+    );
+}
+
+#[test]
+fn an_unresolved_clear_counts_every_active_row_of_the_project_only() {
+    let (temp, conn) = database();
+    for (id, level, owner, category, status) in [
+        (1, "project", PROJECT, "swe:naming", "active"),
+        (2, "project", PROJECT, "swe:naming", "permanent"),
+        (3, "project", PROJECT, "base:preferences", "active"),
+        (4, "project", PROJECT, "base:preferences", "archived"),
+        (5, "agent", PROJECT, "swe:naming", "active"),
+        (6, "project", "pj-other", "swe:naming", "active"),
+    ] {
+        seed(&conn, id, level, owner, category, status, None);
+    }
+    assert_eq!(
+        preview_clear(&temp, Some(UNKNOWN_DOMAIN)),
+        clear_answer(
+            json!({"state": "unresolved"}),
+            &[("base:preferences", 1), ("swe:naming", 2)]
+        )
+    );
+}
+
+fn install_conflicting_defaults() {
+    install_default("@example/memory-clear-z", CONFLICT_DOMAIN);
+    install_default("@example/memory-clear-a", CONFLICT_DOMAIN);
+}
+
+#[test]
+fn a_conflicting_clear_names_the_sorted_candidates_and_counts_every_category() {
+    install_conflicting_defaults();
+    let (temp, conn) = database();
+    seed(
+        &conn,
+        1,
+        "project",
+        PROJECT,
+        "base:preferences",
+        "active",
+        None,
+    );
+    seed(&conn, 2, "project", PROJECT, "swe:naming", "active", None);
+    assert_eq!(
+        preview_clear(&temp, Some(CONFLICT_DOMAIN)),
+        clear_answer(
+            json!({"state": "conflict", "candidates": ["@example/memory-clear-a", "@example/memory-clear-z"]}),
+            &[("base:preferences", 1), ("swe:naming", 1)]
+        )
+    );
+}
+
+#[test]
+fn a_clear_for_a_project_without_rows_has_a_zero_count() {
+    let (temp, _) = database();
+    assert_eq!(
+        preview_clear(&temp, None),
+        clear_answer(coding_default("bundled_default"), &[])
+    );
+}
+
+#[test]
+fn a_clear_uses_the_manifest_forms_exact_expiry_cutoff() {
+    let (temp, conn) = database();
+    for (id, expiry) in [(1, AS_OF - 1), (2, AS_OF), (3, AS_OF + 1)] {
+        seed(
+            &conn,
+            id,
+            "project",
+            PROJECT,
+            "example:other",
+            "active",
+            Some(expiry),
+        );
+    }
+    let manifest = preview(&read_only(&temp), vec![bundled_coding(), bundled_base()]);
+    assert_eq!(manifest, answer(&[("example:other", 1)]));
+    let mut cleared = preview_clear(&temp, None);
+    assert_eq!(
+        cleared.as_object_mut().unwrap().remove("default"),
+        Some(coding_default("bundled_default"))
+    );
+    assert_eq!(cleared, manifest);
+}
+
+#[test]
+fn both_clear_and_manifests_are_refused_even_when_one_is_null() {
+    for manifests in [Value::Null, json!([bundled_coding(), bundled_base()])] {
+        let mut input = clear_request(None);
+        input["manifests"] = manifests;
+        let error = refuses(input);
+        assert_eq!(error.code, "invalid_params");
+        assert_eq!(error.detail, Some(json!({"field": "manifests"})));
+    }
+}
+
+#[test]
+fn neither_clear_nor_manifests_is_refused_as_missing_manifests() {
+    let error = refuses(json!({"schema": 1, "project_id": PROJECT}));
+    assert_eq!(error.code, "invalid_params");
+    assert_eq!(error.detail, Some(json!({"field": "manifests"})));
+}
+
+#[test]
+fn malformed_clear_envelopes_are_refused_with_the_clear_field() {
+    for clear in [
+        Value::Null,
+        json!([]),
+        json!("domain"),
+        json!({}),
+        json!({"domain": false}),
+        json!({"domain": ""}),
+        json!({"domain": null, "extra": true}),
+    ] {
+        let error = refuses(json!({"schema": 1, "project_id": PROJECT, "clear": clear}));
+        assert_eq!(error.code, "invalid_params");
+        assert_eq!(error.detail, Some(json!({"field": "clear"})), "{clear}");
+    }
 }
 
 #[test]
@@ -646,6 +850,83 @@ fn pack_change_preview_samples() {
     let out = std::env::var_os("MC_PACK_PREVIEW_SAMPLES_OUT");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/memory-pack-preview-v1");
     let mut checksums = std::collections::BTreeMap::new();
+    for (name, request, db) in samples {
+        let response = match pack_change_preview(db, &request, AS_OF) {
+            Ok(result) => json!({"result": result}),
+            Err(error) => json!({"error": error}),
+        };
+        let record = json!({"request": request, "response": response});
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&record).unwrap());
+        let name = format!("{name}.json");
+        checksums.insert(name.clone(), super::sha256(bytes.as_bytes()));
+        sample_file(&root, out.as_deref(), &name, &bytes);
+    }
+    let sums = checksums
+        .into_iter()
+        .map(|(name, hash)| format!("{hash}  {name}\n"))
+        .collect::<String>();
+    sample_file(&root, out.as_deref(), "SHA256SUMS", &sums);
+}
+
+#[test]
+fn pack_change_preview_clear_samples() {
+    install_default("@example/memory-clear", CLEAR_DOMAIN);
+    install_conflicting_defaults();
+    let (temp, store) = database();
+    for (id, category, status) in [
+        (1, "base:preferences", "active"),
+        (2, "swe:naming", "active"),
+        (3, "swe:naming", "permanent"),
+        (4, "example.desk:people", "active"),
+    ] {
+        seed(&store, id, "project", PROJECT, category, status, None);
+    }
+    let db = read_only(&temp);
+    let (empty, _) = database();
+    let mut both = request(vec![
+        child("@example/memory-project", ROOT, "^1"),
+        bundled_base(),
+    ]);
+    both["clear"] = json!({"domain": null});
+    let samples = [
+        ("clear-bundled-default", clear_request(None), &db),
+        (
+            "clear-domain-default",
+            clear_request(Some(CLEAR_DOMAIN)),
+            &db,
+        ),
+        ("clear-unresolved", clear_request(Some(UNKNOWN_DOMAIN)), &db),
+        ("clear-conflict", clear_request(Some(CONFLICT_DOMAIN)), &db),
+        ("clear-zero", clear_request(None), &read_only(&empty)),
+        ("clear-both-forms", both, &db),
+        (
+            "clear-neither-form",
+            json!({"schema": 1, "project_id": PROJECT}),
+            &db,
+        ),
+        (
+            "clear-malformed",
+            json!({"schema": 1, "project_id": PROJECT, "clear": {"domain": ""}}),
+            &db,
+        ),
+    ];
+
+    let testdata = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let root = testdata.join("memory-pack-preview-v1.1");
+    let out = std::env::var_os("MC_PACK_PREVIEW_SAMPLES_OUT");
+    let mut checksums = std::collections::BTreeMap::new();
+    // Keep every original sample exactly as published, including its formatting.
+    for entry in std::fs::read_dir(testdata.join("memory-pack-preview-v1")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+            continue;
+        }
+        let bytes = std::fs::read_to_string(&path).unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        checksums.insert(name.to_owned(), super::sha256(bytes.as_bytes()));
+        sample_file(&root, out.as_deref(), name, &bytes);
+    }
+    assert_eq!(checksums.len(), 20);
     for (name, request, db) in samples {
         let response = match pack_change_preview(db, &request, AS_OF) {
             Ok(result) => json!({"result": result}),
