@@ -167,9 +167,18 @@ pub(super) fn validate_members(
     manifest: &Value,
     files: Option<&BTreeMap<String, Vec<u8>>>,
 ) -> Result<()> {
-    let members = manifest["files"]
-        .as_array()
-        .ok_or_else(|| refuse("profile_schema_invalid", "invalid archive files list"))?;
+    let members = match (manifest["files"].as_array(), files) {
+        (Some(members), _) => members.as_slice(),
+        // Full packages have actual archive members to check against the list.
+        // Preserve the loader's interpretation of a non-array as empty there.
+        (None, Some(_)) => &[],
+        (None, None) => {
+            return Err(refuse(
+                "profile_schema_invalid",
+                "invalid archive files list",
+            ))
+        }
+    };
     let mut folded_names = BTreeSet::new();
     let mut declared = BTreeSet::new();
     let mut member_bytes = 0usize;

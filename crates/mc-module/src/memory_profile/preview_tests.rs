@@ -300,6 +300,19 @@ fn authoring_manifest_without_files_is_not_a_published_package() {
 }
 
 #[test]
+fn preview_requires_an_array_of_archive_members() {
+    let mut proposal = child("@example/memory-project", ROOT, "^1");
+    for files in [json!({}), Value::Null, json!("x")] {
+        proposal["files"] = files;
+        manifest_refusal(
+            vec![proposal.clone(), bundled_base()],
+            0,
+            "invalid archive files list",
+        );
+    }
+}
+
+#[test]
 fn preview_validates_archive_declarations_without_having_the_files() {
     let mut proposal = desk();
     proposal["files"][0]["sha256"] = json!("not a checksum");

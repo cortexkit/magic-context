@@ -65,6 +65,47 @@ fn vendored_bytes_match_every_checksum() {
 }
 
 #[test]
+fn review_common_files_member_not_an_array() {
+    let packages = bundled::packages();
+    let child = json!({
+        "schema": "ck-package/v1",
+        "kind": "memory-profile",
+        "name": "@example/memory-project",
+        "version": "1.0.0",
+        "license": "MIT",
+        "source": "https://example.com/pack",
+        "summary": "A sample project memory pack.",
+        "files": [],
+        "requires": {"capabilities": [], "packages": {"@cortexkit/memory-base": "^1"}},
+        "body": {
+            "schema": "mc/memory-profile@1",
+            "abstract": false,
+            "extends": "@cortexkit/memory-base",
+            "serves": ["@example/domain-project"],
+            "default_for": ["@example/domain-project"]
+        }
+    });
+    for files in [json!([]), json!({}), Value::Null, json!("x")] {
+        let mut env = child.clone();
+        env["files"] = files.clone();
+        let profile = Package::decode(&serde_json::to_vec(&env).unwrap(), Default::default())
+            .and_then(|pkg| load_chain(&[packages[0].clone(), pkg]))
+            .unwrap_or_else(|error| panic!("files={files}: {error:?}"));
+        assert_eq!(profile.name, "@example/memory-project");
+    }
+
+    let mut env = packages[1].env.clone();
+    env["files"] = json!({});
+    let refusal = Package::decode(
+        &serde_json::to_vec(&env).unwrap(),
+        packages[1].files.clone(),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, "body_ref_missing");
+    assert_eq!(refusal.detail, "archive members differ from files");
+}
+
+#[test]
 fn bundled_packages_load_and_base_cannot_be_an_agent() {
     let packages = bundled::packages();
     assert_eq!(packages.len(), 2);
