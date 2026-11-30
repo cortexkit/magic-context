@@ -222,9 +222,10 @@ pub(crate) fn module_note(user: &Value, setting: &str) -> Option<String> {
     })
 }
 
-/// `isProseQuery`: questions and descriptive phrases of at least three plain
-/// words are reranked; identifiers, symbol lists, quoted strings and error
-/// lines keep the ordinary ranking, which suits them better.
+/// `isProseQuery`: questions, including yes/no questions, are reranked with
+/// at least three plain words even when they cite a path or symbol. Descriptive
+/// phrases need four words, at least three plain, and no path or code symbols.
+/// Quoted strings and error lines keep their ordinary ranking.
 pub fn is_prose_query(query: &str) -> bool {
     use std::sync::OnceLock;
     static PATTERNS: OnceLock<[regex::Regex; 6]> = OnceLock::new();
@@ -237,7 +238,7 @@ pub fn is_prose_query(query: &str) -> bool {
                 ),
                 regex::Regex::new(r"\b(?:[A-Z][A-Z_]+:|\w*(?:Error|Exception):)|\bat\s+\S+\s*\("),
                 regex::Regex::new(r"^[a-zA-Z]+(?:['’-][a-zA-Z]+)*$"),
-                regex::Regex::new(r"(?i)^(?:how|why|what|where|when|which|who)\b"),
+                regex::Regex::new(r"(?i)^(?:how|why|what|where|when|which|who|is|are|was|were|do|does|did|has|have|had|can|could|should|will|would)\b"),
                 regex::Regex::new(r"[\\/]|::|="),
             ]
             .map(|pattern| pattern.expect("rerank patterns"))
@@ -259,7 +260,7 @@ pub fn is_prose_query(query: &str) -> bool {
         .iter()
         .filter(|word| plain_word.is_match(word))
         .count();
-    if question.is_match(text) {
+    if text.ends_with('?') || question.is_match(text) {
         return plain >= 3;
     }
     words.len() >= 4 && plain >= 3 && !symbols.is_match(text)
@@ -1157,6 +1158,11 @@ mod tests {
             "how does the summarizer pick its model",
             "where is the commit sweep lease taken?",
             "summary boundary snaps back to the prompt",
+            "Are release notes PRs still held in queue-hold.txt before running TRUST_CI=1?",
+            "Has work(action=\"restamp\") or unintegrated: true changed since 2026-10?",
+            "Did merge queue or pre-queue testing on rented Mac / Mac mini / narli change since Nov 10?",
+            "COULD this target/ be renamed",
+            "The queue still uses target/?",
         ] {
             assert!(is_prose_query(prose), "{prose}");
         }
@@ -1169,6 +1175,11 @@ mod tests {
             "src/search/mod.rs rank lanes now",
             "a; b; c; d",
             "at foo (bar.rs:12) failed to read",
+            "restamp unintegrated work(action=\"restamp\")",
+            "tree_hash_mismatch target/ ck-motor remote job snapshot",
+            "Error: did the merge queue stop?",
+            "Isolate tests in target/",
+            "Is work(action=\"restamp\") ready?",
         ] {
             assert!(!is_prose_query(not), "{not}");
         }
