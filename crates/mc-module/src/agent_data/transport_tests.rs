@@ -191,8 +191,8 @@ async fn with_moves_on_only_entorhinal_binds_agent_data_and_its_requests_go_to_t
     assert!(handler.agent_data(5, &status()).await.is_none());
 }
 
-/// With moves off, an agent-data route is refused exactly like a route to
-/// a service ck-mc does not declare, so its requests never reach anything.
+/// An archived session is still held when the agent-data service is off.
+/// Setup names the archive, not a receiving computer.
 #[tokio::test]
 async fn runner_setup_refuses_an_archive_with_the_archive_id_and_no_holder() {
     use cortexkit_role_compaction::{
@@ -242,6 +242,8 @@ async fn runner_setup_refuses_an_archive_with_the_archive_id_and_no_holder() {
     );
 }
 
+/// With moves off, an agent-data route is refused exactly like a route to
+/// a service ck-mc does not declare, so its requests never reach anything.
 #[tokio::test]
 async fn with_moves_off_an_agent_data_route_is_refused_like_an_unknown_service() {
     let handler = handler(false);

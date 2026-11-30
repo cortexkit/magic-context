@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex};
 use cortexkit_role_agent_data::refs::Refs;
 use cortexkit_role_agent_data::release::ArchiveId;
 use cortexkit_role_agent_data::step::Step;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::gate::Gate;
 
@@ -241,8 +242,7 @@ impl MovingState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "ReleasedFields")]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Released {
     pub cut: String,
     /// The `holder` the release named: an identifier of the receiving
@@ -264,8 +264,63 @@ pub struct Released {
 struct ReleasedFields {
     cut: String,
     holder: String,
+    #[serde(default)]
     holder_box: Option<String>,
+    #[serde(default, deserialize_with = "present_archive")]
     archive: Option<ArchiveId>,
+}
+
+fn present_archive<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ArchiveId>, D::Error> {
+    ArchiveId::deserialize(deserializer).map(Some)
+}
+
+impl<'de> Deserialize<'de> for Released {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ReleasedVisitor;
+
+        impl<'de> Visitor<'de> for ReleasedVisitor {
+            type Value = Released;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a release tombstone")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Released, A::Error> {
+                ReleasedFields::deserialize(de::value::MapAccessDeserializer::new(map))?
+                    .try_into()
+                    .map_err(de::Error::custom)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Released, A::Error> {
+                // Older readers also accept a positional move record. Keep
+                // that shape at three fields; only named records carry archives.
+                let cut = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let holder = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let holder_box = seq.next_element()?.unwrap_or_default();
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(4, &self));
+                }
+                Ok(Released {
+                    cut,
+                    holder,
+                    holder_box,
+                    archive: None,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct(
+            "Released",
+            &["cut", "holder", "holder_box", "archive"],
+            ReleasedVisitor,
+        )
+    }
 }
 
 impl TryFrom<ReleasedFields> for Released {
@@ -488,7 +543,7 @@ fn log_held(contents: &Contents, agent_data: bool) {
                 cut = %released.cut,
                 holder_box = released.holder_box.as_deref(),
                 destination = %released.destination(),
-                "ck-mc: session: released by an agent-data cut and refused session_moved here; only a move back to this machine serves it here again"
+                "ck-mc: session: released by an agent-data cut and refused session_moved here; a move back or a restore can serve it here again"
             ),
             (None, None) => {}
         }

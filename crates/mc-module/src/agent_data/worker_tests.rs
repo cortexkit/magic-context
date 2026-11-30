@@ -557,7 +557,7 @@ async fn moves_recorded_with_moves_on_stay_enforced_after_a_restart_with_them_of
         (
             "runner/mock/released",
             "cut-r",
-            "only a move back to this machine serves it here again",
+            "a move back or a restore can serve it here again",
         ),
     ] {
         assert!(

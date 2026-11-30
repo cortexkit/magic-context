@@ -3,6 +3,9 @@ use crate::agent_data::Service;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+#[path = "journal_shape_tests.rs"]
+mod journal_shape_tests;
+
 // Copy of the strict reader from before archives were added. Cut and Moving
 // did not change; the old session and tombstone shapes are pinned here.
 #[derive(Deserialize, Serialize)]
@@ -62,9 +65,33 @@ async fn with_archive_writes_off_no_op_can_record_an_archive_release() {
     use cortexkit_role_agent_data::{Op, REQUIRED_OPS};
 
     let f = Fixture::new();
-    exported(&f, CUT, "s1").await;
-    let service = Service::with_archive_releases(true, false);
     let path = journal_file::path(&f.db);
+    let release = cortexkit_role_agent_data::ops::RELEASE;
+    let params = archive_params(CUT, &["s1"], ARCHIVE);
+    // The pinned describe reply says whether this build should admit a new
+    // archive request as far as the step machine, regardless of what the
+    // service actually advertises or which default the constructor picks.
+    let declared: Value = serde_json::from_str(include_str!(
+        "../../testdata/mc-agent-data-samples-v3/service-describe-runner-reply.json"
+    ))
+    .unwrap();
+    let refusal = request(&Service::new(true), &f, release, params.clone())
+        .await
+        .unwrap_err();
+    if declared.get("archive") == Some(&json!(true)) {
+        assert_eq!(refusal.code, RefusalCode::CutUnknown);
+    } else {
+        assert_archive_writes_off(refusal);
+    }
+    let service = Service::with_archive_releases(true, false);
+    assert_archive_writes_off(
+        request(&service, &f, release, params.clone())
+            .await
+            .unwrap_err(),
+    );
+    assert!(!path.exists(), "a refused unknown cut records nothing");
+
+    exported(&f, CUT, "s1").await;
     let before = std::fs::read(&path).unwrap();
 
     for &method in REQUIRED_OPS.iter() {
@@ -75,17 +102,70 @@ async fn with_archive_writes_off_no_op_can_record_an_archive_release() {
         };
         let refusal = request(&service, &f, method, params).await.unwrap_err();
         assert_eq!(refusal.code, RefusalCode::InvalidRequest, "{method}");
-        if method == cortexkit_role_agent_data::ops::RELEASE {
-            assert_eq!(
-                refusal.message,
-                "This build of ck-mc does not accept archive releases."
-            );
+        if method == release {
+            assert_archive_writes_off(refusal);
         }
         assert_eq!(std::fs::read(&path).unwrap(), before, "{method}");
     }
     assert_eq!(f.status(CUT).await, "exported");
     assert_eq!(f.moving("s1"), Some((CUT.into(), MovingState::Frozen)));
     assert_eq!(f.released("s1"), None);
+
+    f.release(CUT, &["s1"], "mac-b", Some(BOX)).await.unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let refusal = request(&service, &f, release, params).await.unwrap_err();
+    assert_eq!(refusal.code, RefusalCode::IdReused);
+    assert_eq!(f.status(CUT).await, "released");
+    assert_eq!(std::fs::read(path).unwrap(), before);
+}
+
+fn assert_archive_writes_off(refusal: ErrorBody) {
+    assert_eq!(refusal.code, RefusalCode::InvalidRequest);
+    assert_eq!(
+        refusal.message,
+        "This build of ck-mc does not accept archive releases."
+    );
+}
+
+#[tokio::test]
+async fn rollback_replays_an_archive_release_from_the_journal_without_reopening_the_writer() {
+    let f = Fixture::new();
+    exported(&f, CUT, "s1").await;
+    let params = archive_params(CUT, &["s1"], ARCHIVE);
+    let method = cortexkit_role_agent_data::ops::RELEASE;
+    let writer = Service::with_archive_releases(true, true);
+    let first = request(&writer, &f, method, params.clone()).await.unwrap();
+    assert_eq!(first, br#"{"enforced":true}"#);
+
+    let path = journal_file::path(&f.db);
+    let before = std::fs::read(&path).unwrap();
+    let Fixture { module, db, _dir } = f;
+    drop(module);
+    // A restart reloads the durable receipt; no runner or store is needed
+    // to answer a repeat, and neither a replay nor a refusal changes disk.
+    let f = Fixture {
+        module: Module::with_journal(
+            Mover::default(),
+            Settings::default(),
+            None,
+            None,
+            Arc::new(Journal::load(path.clone())),
+            true,
+        ),
+        db,
+        _dir,
+    };
+    let reader = Service::with_archive_releases(true, false);
+    assert_eq!(request(&reader, &f, method, params).await.unwrap(), first);
+    for different in [
+        archive_params(CUT, &["s1"], OTHER_ARCHIVE),
+        json!({"cutId": CUT, "refs": refs(&["s1"]), "holder": "mac-b", "holderBox": BOX}),
+    ] {
+        let refusal = request(&reader, &f, method, different).await.unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::IdReused);
+    }
+    assert_eq!(f.status(CUT).await, "released");
+    assert_eq!(std::fs::read(path).unwrap(), before);
 }
 
 #[tokio::test]

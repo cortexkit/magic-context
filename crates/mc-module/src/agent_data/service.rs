@@ -277,16 +277,15 @@ impl Service {
         }
         let request = decode(body)?;
         let op = request.op();
-        let answer = match &request {
-            Request::Release(release)
-                if matches!(release.target, ReleaseTarget::Archive { .. })
-                    && !self.archive_releases =>
-            {
-                Err(ErrorBody::new(
+        let refuse_first = (!self.archive_releases
+            && matches!(&request, Request::Release(release) if matches!(release.target, ReleaseTarget::Archive { .. })))
+            .then(|| {
+                ErrorBody::new(
                     RefusalCode::InvalidRequest,
                     "This build of ck-mc does not accept archive releases.",
-                ))
-            }
+                )
+            });
+        let answer = match &request {
             Request::Describe(_) => describe(host, self.archive_releases).await,
             Request::Busy(busy) => super::busy::busy(host, &busy.refs).await,
             Request::Status(status) => status_reply(host.journal(), status.cut_id.as_str()),
@@ -294,7 +293,9 @@ impl Service {
                 super::receiver::diverged(host, diverged.cut_id.as_str(), &diverged.refs).await
             }
             _ => self
-                .keyed_then(host.journal(), &request, |cut| run(host, &request, cut))
+                .keyed_then(host.journal(), &request, refuse_first, |cut| {
+                    run(host, &request, cut)
+                })
                 .await
                 .map(|(reply, after)| {
                     carry_out(host, after);
@@ -316,7 +317,7 @@ impl Service {
         F: FnOnce(Option<Cut>) -> Fut,
         Fut: Future<Output = Result<Done, ErrorBody>>,
     {
-        self.keyed_then(journal, request, run)
+        self.keyed_then(journal, request, None, run)
             .await
             .map(|(reply, _)| reply)
     }
@@ -325,15 +326,17 @@ impl Service {
     /// before the receipt is looked up and held until the reply and its
     /// receipt are durable, so a second request for the cut, a repeat of
     /// this one included, waits and then replays the receipt or runs
-    /// against the state this one left. `run` is given the cut's record as
-    /// it stands, and only runs for a first request the step machine and the
-    /// one-ref-set rule allow. A refusal records nothing, so the same
-    /// request is decided afresh next time. A replayed reply leaves nothing
-    /// to do afterwards: the first one did it.
-    pub(crate) async fn keyed_then<F, Fut>(
+    /// against the state this one left. `refuse_first` can block a new
+    /// request before the step machine without blocking a recorded reply.
+    /// `run` gets the cut's record as it stands, and only runs for a first
+    /// request the step machine and one-ref-set rule allow. A refusal records
+    /// nothing, so the same request is decided afresh next time. A replayed
+    /// reply leaves nothing to do afterwards: the first one did it.
+    async fn keyed_then<F, Fut>(
         &self,
         journal: &Journal,
         request: &Request,
+        refuse_first: Option<ErrorBody>,
         run: F,
     ) -> Result<(Vec<u8>, Vec<After>), ErrorBody>
     where
@@ -347,7 +350,10 @@ impl Service {
             .expect("every state-changing op carries refs")
             .clone();
         let _lock = self.locks.lock(&cut_id).await;
-        let contents = journal.contents().ok_or_else(journal_unreadable)?;
+        let contents = match journal.contents() {
+            Some(contents) => contents,
+            None => return Err(refuse_first.unwrap_or_else(journal_unreadable)),
+        };
         let record = contents.cuts.get(&cut_id).cloned();
         if let Some(receipt) = record
             .as_ref()
@@ -366,6 +372,11 @@ impl Service {
                 }
                 Repeat::NewKey | Repeat::Exempt => {}
             }
+        }
+        // A rollback build still answers recorded archive releases. It
+        // declines new ones even when the cut has not reached export.
+        if let Some(refusal) = refuse_first {
+            return Err(refusal);
         }
         let current = record.as_ref().map_or(Step::None, |cut| cut.step);
         let next = step::advance(op, current).map_err(|refusal| step_refused(&cut_id, refusal))?;
@@ -457,7 +468,7 @@ impl Service {
                 "ck-mc: agent-data cut: finishing the install that the last run of ck-mc started"
             );
             match self
-                .keyed_then(host.journal(), &request, |record| {
+                .keyed_then(host.journal(), &request, None, |record| {
                     run(host, &request, record)
                 })
                 .await

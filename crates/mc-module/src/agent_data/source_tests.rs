@@ -1121,7 +1121,7 @@ async fn release_tombstones_the_session_and_keeps_its_facts_reserved() {
     );
     // The worker discards what it held once it gets to its last job.
     let discarded = format!(
-        "session: discarding Setup, notice and summary jobs held during an agent-data move runner=thalamus-harness harness=pi session=s1 state=was released to another machine cut={CUT} job_count=1"
+        "session: discarding Setup, notice and summary jobs held during an agent-data cut runner=thalamus-harness harness=pi session=s1 state=was released from this machine cut={CUT} job_count=1"
     );
     for _ in 0..100 {
         if log.text().contains(&discarded) {
