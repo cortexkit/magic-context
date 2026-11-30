@@ -1245,6 +1245,43 @@ impl Store {
         self.memory_context(key).unwrap_or(context)
     }
 
+    /// Of the sessions `keys`, the one whose memory context was resolved
+    /// last, among those that have one stored. A session's context is
+    /// stored once, when it is first resolved ([`Self::keep_memory_context`]
+    /// inserts it and never replaces it), and afterwards only its workspace
+    /// is rewritten in place ([`Self::set_memory_workspace`]), which keeps
+    /// the row and resolves nothing again. SQLite gives each new row of this
+    /// table a rowid one above the largest there, so the largest rowid is
+    /// the context resolved last. VACUUM may renumber the rowids of a table
+    /// without an INTEGER PRIMARY KEY (SQLite keeps their order then, though
+    /// it doesn't promise to); nothing in this module vacuums this store. `None` when
+    /// none of them has a context stored.
+    pub fn latest_memory_context(&self, keys: &[SessionRef]) -> Option<SessionRef> {
+        let connection = self.lock();
+        let mut latest: Option<(i64, &SessionRef)> = None;
+        for key in keys {
+            let rowid: Option<i64> = connection
+                .query_row(
+                    "SELECT rowid FROM memory_contexts WHERE runner = ?1 AND harness = ?2 AND session = ?3",
+                    params![key.runner, key.harness, key.session],
+                    |row| row.get(0),
+                )
+                .optional()
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        session = %key.session,
+                        %error,
+                        "ck-mc: session: loading its memory context failed"
+                    );
+                    None
+                });
+            if let Some(rowid) = rowid.filter(|rowid| latest.is_none_or(|(at, _)| *rowid > at)) {
+                latest = Some((rowid, key));
+            }
+        }
+        latest.map(|(_, key)| key.clone())
+    }
+
     /// Record the workspace a session's project is in now. It is the one
     /// part of a stored memory context that follows Entorhinal
     /// ([`crate::session::Session::follow_workspace`]).
