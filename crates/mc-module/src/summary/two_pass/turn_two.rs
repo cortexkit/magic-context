@@ -2065,11 +2065,12 @@ async fn recover_one<C: RunnerClient>(
         .with_connection(|conn| stage_row(conn, stage))
         .map_err(|error| error.to_string())?
         .ok_or("the stage is gone")?;
-    // A send another session of the project made can carry facts of a pack
-    // this session doesn't have. It was built from that pack's prompts and
-    // can only be resolved under that pack's categories, so it is left
-    // exactly as it is: not sent again, not parsed, not charged and not
-    // given up. It waits for a session of its pack.
+    // A send that another session of the project made can carry facts of a
+    // memory pack (the categories and prompts a session writes memories
+    // with) that this session doesn't use. It was built from that pack's
+    // prompts and can only be resolved under that pack's categories, so it
+    // is left exactly as it is: not sent again, not parsed, not charged and
+    // not given up. It waits for a session of its pack.
     let fits = db
         .with_connection(|conn| {
             stage_fits(

@@ -146,6 +146,6 @@ fn a_desk_context_that_cant_be_written_with_is_refused_as_not_on_this_computer()
             "{shape}"
         );
     }
-    // The pack as it was chosen is written with.
+    // With the pack exactly as it was chosen, writes are allowed.
     assert_eq!(crate::memory_categories::refusal(&context()), None);
 }

@@ -57,10 +57,11 @@ struct View {
     /// readable.
     older: Vec<String>,
     /// Why the session may not write memories, when its profile choice was
-    /// refused or its chosen pack can't be written with here. The list is
-    /// then the one the session's prompts render from (the bundled coding
-    /// profile's, unless the chosen pack loads but its id lookup doesn't
-    /// cover it), because its existing memories are still shown.
+    /// refused or the pack it chose can't be used to write memories on this
+    /// computer. The list is then the one the session's prompts render from
+    /// (the bundled coding profile's, unless the chosen pack loads but its id
+    /// lookup doesn't cover it), because its existing memories are still
+    /// shown.
     refused: Option<&'static str>,
 }
 

@@ -251,8 +251,8 @@ fn installed_pack(pin: &ProfilePin) -> Option<Profile> {
 }
 
 /// Whether `context` chose a pack that is not bundled and that this computer
-/// can't file memories with as it was chosen, so the session writes nothing,
-/// as for a pack that is not on this computer. Two cases:
+/// can't use, exactly as chosen, to write memories, so the session writes
+/// nothing, as for a pack that is not on this computer. Two cases:
 /// - no installed pack has the name, version and digest it names: the
 ///   session's prompts render from the bundled coding pack
 ///   ([`prompt_profile`]), which must never take the chosen pack's place for

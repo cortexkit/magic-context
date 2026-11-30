@@ -283,8 +283,8 @@ impl Expiry {
 
 impl NewRow {
     /// A new row under `tag`, written by `placer`: filed under the id its
-    /// writer's categories give the tag ([`new_row_id`]), ending when that
-    /// category says. Refused as [`NOT_DECLARED`] when they give none, so a
+    /// writer's categories give the tag ([`new_row_id`]), with the expiry that
+    /// category sets. Refused as [`NOT_DECLARED`] when they give none, so a
     /// new row is never filed under an id the session's categories don't
     /// declare.
     pub fn decide(

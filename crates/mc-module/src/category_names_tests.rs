@@ -470,8 +470,8 @@ fn a_file_production_code_also_declares_is_scanned() {
 
 /// Production code can declare the same file under another spelling than a
 /// test-only module does (`nested/../shared.rs` for `shared.rs`): it is one
-/// file, compiled for production, so it is scanned, and a name it spells
-/// with escapes is found.
+/// file, compiled for production, so it is scanned, and a category name in it
+/// is found even when it is written with string escapes.
 #[test]
 fn a_file_production_code_declares_under_another_spelling_is_scanned() {
     let dir = tempfile::tempdir().unwrap();
