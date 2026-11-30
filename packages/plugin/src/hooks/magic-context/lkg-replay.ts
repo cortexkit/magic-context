@@ -446,6 +446,7 @@ export function buildLkgPrefix(
             prefix.push(visible);
         }
     }
+    canCountFromArray &&= canCountWithoutToJSON(prefix);
     let jsonPrefix: string;
     try {
         jsonPrefix = JSON.stringify(prefix);

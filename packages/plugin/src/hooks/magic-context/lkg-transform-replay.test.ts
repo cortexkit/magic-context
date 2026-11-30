@@ -217,6 +217,44 @@ describe("LKG transform replay", () => {
         }
     });
 
+    test("does not report a false prefix count when a late root hook removes itself", () => {
+        const input = user("u0", 1);
+        const extra = assistant("a1", 2);
+        const originalHook = Object.getOwnPropertyDescriptor(Array.prototype, "toJSON");
+        function restoreRootHook() {
+            if (originalHook) Object.defineProperty(Array.prototype, "toJSON", originalHook);
+            else Reflect.deleteProperty(Array.prototype, "toJSON");
+        }
+        let installed = false;
+        const message = {
+            ...extra,
+            get parts() {
+                if (!installed) {
+                    installed = true;
+                    Object.defineProperty(Array.prototype, "toJSON", {
+                        configurable: true,
+                        value(this: MessageLike[], key: string) {
+                            if (key !== "" || this[0] !== input) return this;
+                            restoreRootHook();
+                            return this.slice(0, 1);
+                        },
+                    });
+                }
+                return extra.parts;
+            },
+        };
+        let built: ReturnType<typeof buildLkgPrefix>;
+        try {
+            built = buildLkgPrefix([input], [input, message], true);
+        } finally {
+            restoreRootHook();
+        }
+        if (!built) throw new Error("expected a saved prefix");
+        const parsed = JSON.parse(built.jsonPrefix);
+        expect(parsed).toHaveLength(1);
+        expect(built.prefixCount ?? parsed.length).toBe(parsed.length);
+    });
+
     test("captures entry digests before live tagging mutates the host messages", () => {
         resetLkgSlotsForTest();
         const raw = [user("u0", 1), user("u1", 2)];
