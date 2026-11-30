@@ -668,6 +668,13 @@ impl Session {
             .is_some_and(|waiting| waiting.holds(crate::summary::account_wait::now_ms()))
     }
 
+    fn restore_floor_lift(&mut self, lift: Option<SpentLift>) {
+        if let Some(lift) = lift {
+            self.floor_pending_for = lift.mark;
+            self.floor_lifted_for = lift.lifted_before;
+        }
+    }
+
     /// A summarizer run ended. New summaries are stored, and when usage is at
     /// the execute threshold the view that shows them is built now: the pass
     /// that held its work for this summary is waiting on it.
@@ -683,7 +690,10 @@ impl Session {
     ) -> Option<run::Continuation> {
         self.summarizing = false;
         let reservation = self.reservation.take();
-        let started = self.run_start.take();
+        let RunStart { lift, emergency } = self.run_start.take().unwrap_or(RunStart {
+            lift: None,
+            emergency: false,
+        });
         let summarized = match result {
             Ok(Some(summarized)) => {
                 // The runner served the summarizer, so whatever account wait
@@ -697,6 +707,7 @@ impl Session {
                 if let Some(reservation) = reservation {
                     self.drain.release(reservation);
                 }
+                self.restore_floor_lift(lift);
                 self.record_no_progress(settings);
                 return None;
             }
@@ -708,36 +719,26 @@ impl Session {
                 if let Some(reservation) = reservation {
                     self.drain.release(reservation);
                 }
-                let mut emergency_at = None;
-                if let Some(started) = started {
-                    // A floor lift the run spent comes back for the run after
-                    // the wait, as when the wait holds a run back before it
-                    // starts.
-                    if let Some(lift) = started.lift {
-                        self.floor_pending_for = lift.mark;
-                        self.floor_lifted_for = lift.lifted_before;
-                    }
-                    // A run started at emergency usage was that history's
-                    // one try.
-                    if started.emergency {
-                        emergency_at = crate::neutral::last_request_entry(self.index.entries())
-                            .map(|entry| entry.mid.clone());
-                    }
-                }
+                self.restore_floor_lift(lift);
+                // A run started at emergency usage was that history's one try.
+                let emergency_at = emergency
+                    .then(|| crate::neutral::last_request_entry(self.index.entries()))
+                    .flatten()
+                    .map(|entry| entry.mid.clone());
                 self.account_refused_at(wait, emergency_at);
                 return None;
             }
             // The summarizer failed: the reservation stays spent, so a broken
-            // summarizer does not run again on every pass. The wait for new
-            // history is only for a run that published nothing (the plugin's
-            // `historian-history-wait.ts`): a provider that recovers may run
-            // again on the same history while the quota lasts.
+            // summarizer does not run again on every pass. Restore the lift
+            // so a provider that recovers can retry the same history while
+            // quota lasts, unlike an empty result that waits for new history.
             Err(error) => {
+                self.restore_floor_lift(lift);
                 if let run::SummaryError::PaidThenWait { wait, .. } = &error {
-                    let emergency_at = started.filter(|started| started.emergency).and_then(|_| {
-                        crate::neutral::last_request_entry(self.index.entries())
-                            .map(|entry| entry.mid.clone())
-                    });
+                    let emergency_at = emergency
+                        .then(|| crate::neutral::last_request_entry(self.index.entries()))
+                        .flatten()
+                        .map(|entry| entry.mid.clone());
                     self.account_refused_at(wait.clone(), emergency_at);
                 }
                 let error = error.to_string();
@@ -757,6 +758,7 @@ impl Session {
             if let Some(reservation) = reservation {
                 self.drain.release(reservation);
             }
+            self.restore_floor_lift(lift);
             self.record_no_progress(settings);
             return None;
         }

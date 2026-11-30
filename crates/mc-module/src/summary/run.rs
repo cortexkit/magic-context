@@ -352,6 +352,17 @@ async fn run_inner<C: RunnerClient + Router>(
                     // Waiting charges no failure, so a fallback refusal must not
                     // erase the route failure that made the fallback necessary.
                     if paid_failure.is_none() && failure.is_none() {
+                        if error.code == "routing_not_ready" {
+                            // Routing has not chosen anything, so no send ran.
+                            let retry_ms = error
+                                .detail
+                                .as_ref()
+                                .and_then(|detail| detail.get("retry_after_ms"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or(1_000);
+                            let delay = Duration::from_millis(retry_ms).min(MAX_RETRY_HINT);
+                            return Err(never_ran_after(&error.code, SendKind::TurnOne, delay));
+                        }
                         if let Some(wait) =
                             AccountWait::of_routing(&error, SendKind::TurnOne, now_ms())
                         {
@@ -1805,11 +1816,15 @@ async fn queued_timeout<C: RunnerClient>(
 /// the one-minute minimum delay for account waits. An unavailable host gets bounded
 /// probes at the existing transient backoff, not a retry on every notice.
 fn never_ran(code: &str, send: SendKind) -> SummaryError {
+    never_ran_after(code, send, backoff(MAX_RETRIES - 1))
+}
+
+fn never_ran_after(code: &str, send: SendKind, delay: Duration) -> SummaryError {
     let at_ms = now_ms();
     SummaryError::NeverRan(AccountWait {
         code: code.to_owned(),
         at_ms,
-        until_ms: at_ms.saturating_add(backoff(MAX_RETRIES - 1).as_millis() as i64),
+        until_ms: at_ms.saturating_add(delay.as_millis() as i64),
         send,
         refusal: None,
     })
@@ -2017,6 +2032,8 @@ fn send_error(error: &crate::client::ClientError) -> String {
     }
 }
 
+const MAX_RETRY_HINT: Duration = Duration::from_secs(30);
+
 /// The least wait the runner asked for before a retry, or `None` when it
 /// asked for more than 30 seconds: a long provider cooldown is a reason to
 /// move on to another model, not to make this route wait. A missing or
@@ -2025,7 +2042,7 @@ fn retry_floor(hint: Option<f64>) -> Option<Duration> {
     let seconds = hint
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .unwrap_or_default();
-    (seconds <= 30.0).then(|| Duration::from_secs_f64(seconds))
+    (seconds <= MAX_RETRY_HINT.as_secs_f64()).then(|| Duration::from_secs_f64(seconds))
 }
 
 /// The wait before retry `retry` (0 or 1): 2 to 3 s, then 6 to 8 s, with

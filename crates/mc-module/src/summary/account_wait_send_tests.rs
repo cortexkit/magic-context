@@ -4,7 +4,7 @@ use super::*;
 use crate::client::ClientError;
 use crate::routing::RouteError;
 use cortexkit_role_compaction::part::{Part, PartBody};
-use cortexkit_role_compaction::read::{Entry, Head, ReadPage, ReadRequest, Role};
+use cortexkit_role_compaction::read::{Entry, Head, ReadPage, ReadRequest, Role, Select};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::run::{RunStatus, RunStatusRequest};
 use cortexkit_role_llm_runner::send::SendReply;
@@ -52,6 +52,7 @@ pub(crate) enum Answer {
     RefuseSend,
     LongAccountLimit,
     Completed,
+    InvalidSummary,
     /// Starts a run that ends with an account wait of 120 s (sample 5, the limit).
     RunEndsRefused,
     RunEndsSelectionRefused,
@@ -96,6 +97,7 @@ impl Answer {
             | Self::RunEndsSelectionRefused
             | Self::RunEndsFinal
             | Self::Completed
+            | Self::InvalidSummary
             | Self::PausedForAccount
             | Self::RunEndsCapacity(_) => None,
         }
@@ -135,6 +137,7 @@ impl Answer {
 
 pub(crate) struct Client {
     answer: Answer,
+    entries: Option<Vec<Entry>>,
     route_refusal: Option<RouteError>,
     route_refusal_after: usize,
     pub(crate) sends: Mutex<usize>,
@@ -151,6 +154,7 @@ impl Client {
     pub(crate) fn new(answer: Answer) -> Self {
         Self {
             answer,
+            entries: None,
             route_refusal: None,
             route_refusal_after: 0,
             sends: Mutex::new(0),
@@ -170,6 +174,11 @@ impl Client {
         self
     }
 
+    pub(crate) fn with_entries(mut self, entries: Vec<Entry>) -> Self {
+        self.entries = Some(entries);
+        self
+    }
+
     fn answer_at(&self, index: usize) -> Answer {
         self.scripted_answers
             .get(index)
@@ -179,7 +188,18 @@ impl Client {
 }
 
 impl RunnerClient for Client {
-    async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
+    async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
+        if let Some(entries) = &self.entries {
+            let Select::After { after_ordinal, .. } = request.select else {
+                panic!("expected a transcript range read");
+            };
+            let entries = entries
+                .iter()
+                .filter(|entry| entry.ordinal > after_ordinal.unwrap_or(0))
+                .cloned()
+                .collect();
+            return Ok(ReadPage::new(entries, Head::new()));
+        }
         let entries = (1..=4)
             .map(|ordinal| {
                 let mut part = Part::new(
@@ -239,15 +259,17 @@ impl RunnerClient for Client {
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
         let sent = self.sent.lock().unwrap();
         let answer = self.answer_at(sent.len().saturating_sub(1));
-        if answer == Answer::Completed {
+        if matches!(answer, Answer::Completed | Answer::InvalidSummary) {
             let prompt = sent.last().unwrap().1.prompt.as_deref().unwrap();
             let mut result = RunResult::new("run", states::COMPLETED);
             result.final_message = Some(cortexkit_role_llm_runner::run::FinalMessage {
                 mid: "reply".into(),
                 ordinal: 1,
-                text: mc_mock_runner::child::turn_one_reply(&mc_mock_runner::child::summarize(
-                    prompt,
-                )),
+                text: if answer == Answer::Completed {
+                    mc_mock_runner::child::turn_one_reply(&mc_mock_runner::child::summarize(prompt))
+                } else {
+                    "not a summary".into()
+                },
             });
             return Ok(result);
         }
