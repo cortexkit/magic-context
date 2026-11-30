@@ -534,6 +534,39 @@ fn roleless_pack_still_requires_default_for() {
 }
 
 #[test]
+fn roleless_property_fault_precedes_the_conditional_default_requirement() {
+    // Whether default_for is required depends on role, so the schema checks
+    // it in allOf, after the property checks. A body with both faults is
+    // still refused, but its first detail names the property fault.
+    for (field, invalid, detail) in [
+        ("zzz", json!(1), "body: unknown field zzz"),
+        ("serves", json!("x"), "body.serves: expected \"array\""),
+        (
+            "schema",
+            json!("wrong"),
+            "body.schema: must be \"mc/memory-profile@1\"",
+        ),
+        (
+            "tag",
+            json!("not a tag"),
+            "body.categories[0].tag: \"not a tag\" does not match ^[A-Z][A-Z0-9_]{1,31}$",
+        ),
+    ] {
+        let error = decode_body(&bundled::packages()[1], |body| {
+            without_default(body);
+            if field == "tag" {
+                body["categories"][0]["tag"] = invalid;
+            } else {
+                body[field] = invalid;
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "profile_schema_invalid", "{field}");
+        assert_eq!(error.detail, detail, "{field}");
+    }
+}
+
+#[test]
 fn project_pack_loads_with_and_without_a_default() {
     let [base, swe] = bundled::packages() else {
         panic!("expected two bundled packages")
