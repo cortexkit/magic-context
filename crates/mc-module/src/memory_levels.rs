@@ -241,7 +241,12 @@ impl Expiry {
 
     /// A row written in place of rows that end at `ends`: the latest of
     /// them, and none when any of them has none. A replacement neither
-    /// outlives what it replaces nor makes a permanent memory end.
+    /// outlives what it replaces nor makes a permanent memory end. Three
+    /// writers make such a row: the memory tool's merge into a new row, and
+    /// curate's merge and split. No coding category has a default end, but
+    /// a coding row can still carry one (a date its text states, or one
+    /// received from another computer), so for coding rows too the row that
+    /// replaces it keeps that end.
     pub fn replacing(ends: impl IntoIterator<Item = Option<i64>>) -> Self {
         let mut latest = None;
         for end in ends {

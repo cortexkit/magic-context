@@ -950,6 +950,57 @@ fn a_merged_or_split_off_memory_ends_with_what_it_replaces() {
     assert_eq!(newest_end(&store), Some(later));
 }
 
+/// The same rule changes what is stored for a coding project. No coding
+/// category has a default end, yet a coding memory can carry one (a date its
+/// text states, or one received from another computer). The row curate
+/// merges such memories into, and the part it splits off one, now end when
+/// the memories they replace do; before the rule they never ended. This
+/// pins those two stored values for rows under coding categories.
+#[test]
+fn a_coding_curate_merge_or_split_keeps_the_end_it_replaces() {
+    let end = 4_000_000_000_000_i64;
+    let coding: Vec<String> = crate::memory_categories::Categories::bundled()
+        .facts()
+        .map(|category| category.id.clone())
+        .collect();
+    let newest = |store: &Store| -> (String, Option<i64>) {
+        (
+            store.value("SELECT category FROM memories WHERE id = (SELECT MAX(id) FROM memories)"),
+            store
+                .value("SELECT expires_at FROM memories WHERE id = (SELECT MAX(id) FROM memories)"),
+        )
+    };
+
+    let merged = fixture();
+    merged.execute(&format!(
+        "UPDATE memories SET expires_at = CASE id WHEN 1 THEN {} ELSE {end} END WHERE id IN (1, 2)",
+        end - 100
+    ));
+    let applied = merged.apply(
+        &merged.rules(),
+        &list("<merge ids=\"1,2\">Run `cargo fmt --all` in crates/mc-module before every commit.</merge>"),
+        RUN,
+    );
+    assert_eq!(applied.applied, 1, "{applied:?}");
+    let (category, merged_end) = newest(&merged);
+    assert!(coding.contains(&category), "{category}");
+    assert_eq!(merged_end, Some(end));
+
+    let split = fixture();
+    split.execute(&format!(
+        "UPDATE memories SET expires_at = {end} WHERE id = 4"
+    ));
+    let applied = split.apply(
+        &split.rules(),
+        &list("<split id=\"4\"><part>The release checklist lives in docs/release.md and needs 2 sign-offs.</part><part>Release tags use the vX.Y.Z form.</part></split>"),
+        RUN,
+    );
+    assert_eq!(applied.applied, 1, "{applied:?}");
+    let (category, split_end) = newest(&split);
+    assert!(coding.contains(&category), "{category}");
+    assert_eq!(split_end, Some(end));
+}
+
 #[test]
 fn a_merge_is_refused_unless_every_check_passes() {
     let store = fixture();
