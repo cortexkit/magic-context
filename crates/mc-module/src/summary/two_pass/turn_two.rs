@@ -1359,8 +1359,12 @@ impl<C: RunnerClient> Resolver<'_, C> {
         if authority.project_id.is_none() {
             return refused("the session's memory context names no project");
         }
-        let category_id = crate::memory_levels::category_id(&fact.category, Some(authority));
-        if !authority.allows(&category_id, "workspace") {
+        // The level is decided with the id the new row will be filed under
+        // (the session's categories, [`crate::memory_levels::new_row_id`]),
+        // not the stored lookup, which serves rows that already exist.
+        let allowed = crate::memory_levels::new_row_id(&fact.category, Some(authority))
+            .is_some_and(|category_id| authority.allows(category_id, "workspace"));
+        if !allowed {
             return refused(&format!(
                 "the memory profile does not allow {} memories at the workspace level",
                 fact.category
