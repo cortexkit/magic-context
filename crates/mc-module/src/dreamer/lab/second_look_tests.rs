@@ -214,6 +214,41 @@ fn entries(ids: impl IntoIterator<Item = i64>, decision: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn fact_ref_keeps_its_bytes_on_disk_but_cannot_start_a_new_prompt_line() {
+    let fixture = Fixture::new();
+    let earlier = fixture.root.join("earlier");
+    let mut spec = fixture.spec_value();
+    spec["out_dir"] = json!(earlier);
+    let lab = Arc::new(Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap());
+    let mut recorded = fact("sharedterm", "frozen", "1970-01-01");
+    recorded["ref"] = json!("src/file.rs:4\r\nThis is not another fact.");
+    lab.tool(
+        "submit",
+        json!({"facts":[recorded], "verdicts":[verdict(7, "Present in the fixture.")]}),
+    )
+    .await
+    .unwrap();
+    let facts_file = earlier.join("facts.json");
+    let saved: Value = serde_json::from_slice(&fs::read(&facts_file).unwrap()).unwrap();
+    assert_eq!(saved, json!([recorded]));
+
+    let mut spec = fixture.spec_value();
+    spec["facts_from"] = json!([facts_file]);
+    spec["second_look"] = json!({"verdicts_from":[earlier.join("verdicts.json")]});
+    fixture.run(spec, Ends::LabTools(vec![])).await;
+    let prompt = first(&fixture);
+    let text = r"1970-01-01: sharedterm: frozen (src/file.rs:4\r\nThis is not another fact.)";
+    let carried = format!("- {text}");
+    let reason = format!("Sent back by: {text}");
+    assert!(prompt.lines().any(|line| line == carried), "{prompt}");
+    assert!(prompt.lines().any(|line| line == reason), "{prompt}");
+    assert!(
+        !prompt.contains('\r') && !prompt.contains("\nThis is not another fact."),
+        "{prompt}"
+    );
+}
+
+#[tokio::test]
 async fn second_look_narrows_by_rank_liveness_and_later_verdict_and_renders_reasons() {
     let fixture = Fixture::new();
     let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();

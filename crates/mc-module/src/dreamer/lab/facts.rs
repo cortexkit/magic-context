@@ -53,10 +53,12 @@ impl Fact {
 
 impl fmt::Display for Fact {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A ref is model-written text; it must not start a new prompt line.
+        let reference = self.reference.replace('\r', "\\r").replace('\n', "\\n");
         write!(
             f,
             "{}: {}: {} ({})",
-            self.when, self.subject, self.change, self.reference
+            self.when, self.subject, self.change, reference
         )
     }
 }
