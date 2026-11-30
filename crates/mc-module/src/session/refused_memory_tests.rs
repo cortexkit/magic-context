@@ -105,3 +105,91 @@ async fn a_refused_sessions_summary_keeps_no_fact_and_no_observation() {
         assert_eq!(count(&db, "memory_pending_facts"), 0, "{state}");
     }
 }
+
+/// A refused session keeps no primer candidate either: a stored candidate is
+/// input the nightly primer tasks recall and promote later. Nothing else of
+/// what the reply carries about memory is kept; its events stay with its
+/// summaries, as part of the session's own history.
+#[tokio::test]
+async fn a_refused_sessions_summary_keeps_no_primer_candidate_but_its_events() {
+    const TABLES: [&str; 7] = [
+        "memory_observations",
+        "memory_pending_facts",
+        "memories",
+        "mural_manifest",
+        "docs_proposals",
+        "primer_candidates",
+        "compartment_events",
+    ];
+    let published = |db: &ContextDb, before: [i64; 7]| -> Vec<(&str, i64)> {
+        TABLES
+            .into_iter()
+            .zip(before)
+            .map(|(table, before)| (table, count(db, table) - before))
+            .collect()
+    };
+    let summarize = |session: &mut Session, settings: &Settings| {
+        let job = session.begin_summary(settings, 1, 5, true, false);
+        let db = Arc::clone(session.db.as_ref().unwrap());
+        async move {
+            let result =
+                crate::memory_desk_tests::first_turn_with_every_side_channel(&db, &job).await;
+            (db, result)
+        }
+    };
+    // With its pack chosen the session keeps its primer candidate.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut chosen, settings) = session_with(dir.path(), desk_tests::context());
+    let db = Arc::clone(chosen.db.as_ref().unwrap());
+    let before = TABLES.map(|table| count(&db, table));
+    let (db, result) = summarize(&mut chosen, &settings).await;
+    let recall = chosen.publication_recall(&result.validated, 2_000);
+    chosen
+        .store_publication(
+            &PendingPublication {
+                result,
+                recall,
+                error: String::new(),
+                previous_through: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    let kept = published(&db, before);
+    assert_eq!(kept[5], ("primer_candidates", 1));
+    assert_eq!(kept[6], ("compartment_events", 1));
+
+    for (state, domain, _) in REFUSED {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, settings) = session_with(dir.path(), context_read_for(domain).await);
+        let db = Arc::clone(session.db.as_ref().unwrap());
+        let before = TABLES.map(|table| count(&db, table));
+        let (db, result) = summarize(&mut session, &settings).await;
+        let recall = session.publication_recall(&result.validated, 2_000);
+        session
+            .store_publication(
+                &PendingPublication {
+                    result,
+                    recall,
+                    error: String::new(),
+                    previous_through: None,
+                },
+                2_000,
+            )
+            .unwrap();
+        assert!(count(&db, "compartments") > 0, "{state}");
+        assert_eq!(
+            published(&db, before),
+            [
+                ("memory_observations", 0),
+                ("memory_pending_facts", 0),
+                ("memories", 0),
+                ("mural_manifest", 0),
+                ("docs_proposals", 0),
+                ("primer_candidates", 0),
+                ("compartment_events", 1),
+            ],
+            "{state}"
+        );
+    }
+}

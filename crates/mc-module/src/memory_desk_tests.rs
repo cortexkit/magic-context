@@ -483,6 +483,25 @@ pub(crate) async fn first_turn_with_observation(
         .expect("the run has messages to summarize")
 }
 
+/// Run a first turn for `job` whose reply carries, besides its summary, a
+/// fact block, an observation about the person, a primer candidate and an
+/// event, whatever the request asked for.
+pub(crate) async fn first_turn_with_every_side_channel(
+    db: &ContextDb,
+    job: &crate::summary::run::Request,
+) -> crate::summary::run::Summarized {
+    let client = Summarizer {
+        runner: account_wait_send_tests::Client::new(account_wait_send_tests::Answer::RefuseSend),
+        facts: "<facts><ARCHITECTURE>\n* [at_compartment=1 messages=MESSAGES] The desk has two drawers.\n</ARCHITECTURE></facts>\n<user_observations><COMMUNICATION>\n* (origin_compartment=1) The person asks for progress every Friday.\n</COMMUNICATION></user_observations>\n<primer_candidates><primer at_compartment=\"1\">Which ledger revisions get signed before shipping?</primer></primer_candidates>\n<events><trajectory_correction at_compartment=\"1\"><summary>The owner corrected the ledger workflow.</summary></trajectory_correction></events>",
+        prompts: Mutex::new(Vec::new()),
+        systems: Mutex::new(Vec::new()),
+    };
+    crate::summary::run::run(&client, Some(db), job)
+        .await
+        .expect("the run succeeds")
+        .expect("the run has messages to summarize")
+}
+
 /// A runner that answers the summarizer's first turn with a summary of
 /// what it was sent, plus `facts`. It keeps each send's prompt and system
 /// text.
