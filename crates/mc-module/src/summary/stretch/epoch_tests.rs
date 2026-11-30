@@ -107,6 +107,40 @@ fn equal_and_higher_epochs_do_not_mark_any_text_twice() {
 }
 
 #[test]
+fn a_non_numeric_epoch_is_warned_about_and_replaced_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let preview = "é".repeat(64);
+    let db = seed(&path, Some(&format!("{preview} unlogged tail")));
+    let mut expected = stretches(&db);
+    for index in [0, 4] {
+        expected[index].attempts = 0;
+        expected[index].next_attempt_at = Some(NOW);
+    }
+    let log = crate::test_log::capture();
+    assert_eq!(db.mark_stretch_rewrites(NOW).unwrap(), 2);
+    assert_eq!(stretches(&db), expected);
+    assert_eq!(stored_epoch(&db).as_deref(), Some("2"));
+    drop(db);
+
+    let db = ContextDb::open(&path).unwrap();
+    assert_eq!(db.mark_stretch_rewrites(NOW + 1).unwrap(), 0);
+    assert_eq!(stretches(&db), expected);
+    let warning = "ck-mc: invalid history stretch prompt epoch";
+    let logs = log.text();
+    assert_eq!(log.count(warning), 1, "{logs}");
+    let line = logs.lines().find(|line| line.contains(warning)).unwrap();
+    for field in ["WARN", "stretch_prompt_epoch", &preview] {
+        assert!(line.contains(field), "missing {field:?}: {line}");
+    }
+    assert!(!line.contains("unlogged tail"), "{line}");
+    assert_eq!(
+        log.count("ck-mc: marked history stretches for prompt rewrite"),
+        1
+    );
+}
+
+#[test]
 fn failure_writing_the_epoch_rolls_back_all_rewrite_marks() {
     let dir = tempfile::tempdir().unwrap();
     let db = seed(&dir.path().join("context.db"), Some("1"));

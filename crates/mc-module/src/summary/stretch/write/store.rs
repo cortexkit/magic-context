@@ -77,6 +77,8 @@ pub(crate) fn save(
     // The same borders can be re-cut after an edit. Only a matching input
     // (including an identical re-cut) can take this result. A replacement
     // clears the mark, so a late result cannot change the new text or retry it.
+    // Startup marks rows before any session writer can start. An interrupted
+    // write keeps no send or result to resume after the module restarts.
     db.with_connection(|conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let stored = tx

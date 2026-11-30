@@ -1,4 +1,4 @@
-use rusqlite::{types::Type, OptionalExtension, TransactionBehavior};
+use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::context_db::ContextDb;
 use crate::memory_profile::STRETCH_PROMPT_EPOCH;
@@ -13,19 +13,19 @@ impl ContextDb {
                 .query_row(
                     "SELECT value FROM context_store_meta WHERE key = 'stretch_prompt_epoch'",
                     [],
-                    |row| {
-                        row.get::<_, String>(0)?.parse::<u64>().map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                Type::Text,
-                                Box::new(error),
-                            )
-                        })
-                    },
+                    |row| row.get::<_, String>(0),
                 )
-                .optional()?
-                .unwrap_or(1);
-            if stored >= STRETCH_PROMPT_EPOCH {
+                .optional()?;
+            let stored = stored.as_deref().unwrap_or("1");
+            let epoch = stored.parse::<u64>().inspect_err(|_| {
+                let preview: String = stored.chars().take(64).collect();
+                tracing::warn!(
+                    key = "stretch_prompt_epoch",
+                    value = ?preview,
+                    "ck-mc: invalid history stretch prompt epoch; marking texts for rewrite"
+                );
+            });
+            if epoch.is_ok_and(|epoch| epoch >= STRETCH_PROMPT_EPOCH) {
                 return Ok(None);
             }
             // Match HistoryStretch::has_text: a title alone is not printable.

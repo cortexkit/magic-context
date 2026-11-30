@@ -29,6 +29,20 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+fn startup_logs(path: &Path) -> String {
+    if let Ok(entries) = std::fs::read_dir(path) {
+        entries
+            .filter_map(Result::ok)
+            .map(|entry| startup_logs(&entry.path()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else if path.extension().is_some_and(|ext| ext == "log") {
+        std::fs::read_to_string(path).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
 #[test]
 fn probes_need_no_connection_and_create_no_files() {
     let root = tempfile::tempdir().unwrap();
@@ -124,22 +138,90 @@ fn startup_opens_default_stores_writes_catalog_and_leaves_rollback_store_alone()
             0o600
         );
     }
-    fn has_log(path: &Path) -> bool {
-        std::fs::read_dir(path).is_ok_and(|entries| {
-            entries.filter_map(Result::ok).any(|entry| {
-                if entry.path().is_dir() {
-                    has_log(&entry.path())
-                } else {
-                    std::fs::read_to_string(entry.path())
-                        .is_ok_and(|text| text.contains("logger initialized"))
-                }
-            })
-        })
-    }
     assert!(
-        has_log(root.path()),
+        startup_logs(root.path()).contains("logger initialized"),
         "logger must write startup events inside the isolated root"
     );
+}
+
+#[test]
+fn startup_continues_to_registration_when_the_stretch_mark_rolls_back() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data/cortexkit/magic-context");
+    std::fs::create_dir_all(&data).unwrap();
+    let path = data.join("context.db");
+    let store = mc_module::context_db::ContextDb::create_for_tests(&path).unwrap();
+    store.with_connection(|conn| {
+        conn.execute_batch(
+            "INSERT INTO context_store_meta VALUES ('stretch_prompt_epoch', '1');
+             INSERT INTO history_stretches (session_id, harness, stretch_index,
+               first_sequence, last_sequence, first_message, last_message, members,
+               input_tokens, input_fingerprint, created_at, p1, p4, written_at, attempts)
+             VALUES ('session', 'mock', 1, 1, 2, 1, 10, 2, 42, 'input', 1,
+                       'Previously written', 'Old title', 2, 3);
+             CREATE TRIGGER refuse_epoch BEFORE UPDATE OF value ON context_store_meta
+             WHEN NEW.key = 'stretch_prompt_epoch'
+             BEGIN SELECT RAISE(ABORT, 'epoch write refused'); END;",
+        )
+        .unwrap();
+    });
+    let read = |db: &mc_module::context_db::ContextDb| {
+        db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT m.value, s.p1, s.p4, s.attempts, s.next_attempt_at, s.written_at
+                 FROM context_store_meta m, history_stretches s WHERE m.key = 'stretch_prompt_epoch'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                          row.get::<_, i64>(3)?, row.get::<_, Option<i64>>(4)?, row.get::<_, i64>(5)?)),
+            )
+            .unwrap()
+        })
+    };
+    let before = read(&store);
+    drop(store);
+
+    let start = || {
+        let output = command(root.path())
+            .arg("--subc")
+            .arg(root.path().join("missing-connection.json"))
+            .output()
+            .unwrap();
+        let error = stderr(&output);
+        assert!(!output.status.success());
+        assert!(
+            error.contains("connection file") || error.contains("missing-connection.json"),
+            "startup must reach daemon registration: {error}"
+        );
+        assert!(!error.contains("epoch write refused"), "{error}");
+    };
+    start();
+
+    let log = startup_logs(root.path());
+    let message = "existing history texts were not marked for rewriting";
+    let lines: Vec<_> = log.lines().filter(|line| line.contains(message)).collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    for field in [
+        "ERROR",
+        "module continues",
+        "retries on next start",
+        "epoch write refused",
+    ] {
+        assert!(lines[0].contains(field), "missing {field}: {}", lines[0]);
+    }
+    let reopened = mc_module::context_db::ContextDb::open(&path).unwrap();
+    assert_eq!(read(&reopened), before);
+    reopened.with_connection(|conn| conn.execute_batch("DROP TRIGGER refuse_epoch").unwrap());
+    drop(reopened);
+
+    // A successful retry commits even without the connection that would let
+    // a runner issue Setup and start a session's writer.
+    start();
+    let reopened = mc_module::context_db::ContextDb::open(&path).unwrap();
+    let (epoch, p1, p4, attempts, deadline, written_at) = read(&reopened);
+    assert_eq!(epoch, "2");
+    assert_eq!((p1, p4, written_at), (before.1, before.2, before.5));
+    assert_eq!(attempts, 0);
+    assert!(deadline.is_some());
 }
 
 #[test]
