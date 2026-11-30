@@ -66,7 +66,14 @@ pub(crate) trait Host: Send + Sync + 'static {
     /// The runners `sessions.db` holds a session with this harness and id
     /// under.
     fn runners_of(&self, harness: &str, session: &str) -> Vec<String>;
+    /// [`Self::runners_of`] for every session `sessions.db` holds, read at
+    /// once.
+    fn all_runners(&self) -> Result<SessionRunners, String>;
 }
+
+/// Runners by harness and session id.
+pub(crate) type SessionRunners =
+    std::collections::HashMap<(String, String), std::collections::BTreeSet<String>>;
 
 /// Run `job` on the background writer and wait for its result.
 pub(crate) async fn on_writer<H: Host, T: Send + 'static>(
@@ -479,6 +486,13 @@ impl Host for ModuleHost {
         match &self.store {
             Some(store) => store.session_runners(harness, session),
             None => Vec::new(),
+        }
+    }
+
+    fn all_runners(&self) -> Result<SessionRunners, String> {
+        match &self.store {
+            Some(store) => store.all_session_runners(),
+            None => Ok(SessionRunners::new()),
         }
     }
 }

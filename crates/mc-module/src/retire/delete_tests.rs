@@ -382,8 +382,14 @@ fn a_large_session_is_deleted_without_holding_the_lock_past_the_movers_window() 
     let other = {
         let (path, stop) = (path.clone(), std::sync::Arc::clone(&stop));
         std::thread::spawn(move || {
-            let conn = Connection::open(&path).unwrap();
-            conn.busy_timeout(std::time::Duration::from_secs(10)).unwrap();
+            let mut conn = Connection::open(&path).unwrap();
+            // Retry every millisecond, so the wait measured is the time the
+            // lock was held, not SQLite's growing back-off between tries.
+            fn retry(tries: i32) -> bool {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                tries < 10_000
+            }
+            conn.busy_handler(Some(retry)).unwrap();
             let mut longest = std::time::Duration::ZERO;
             let mut writes = 0u64;
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
@@ -409,11 +415,12 @@ fn a_large_session_is_deleted_without_holding_the_lock_past_the_movers_window() 
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let (waited, writes) = other.join().unwrap();
     eprintln!(
-        "Large delete: {} rows in {elapsed:?}, {} transactions, longest transaction {:?}; \
+        "Large delete: {} rows in {elapsed:?}, {} transactions, longest transaction {:?} ({}); \
          the other writer made {writes} writes, longest {waited:?} (mover's window {:?})",
         removed.rows,
         removed.transactions,
         removed.longest,
+        removed.longest_phase,
         crate::move_batches::write_window()
     );
     assert_eq!(removed.rows >= 300_000, true, "{}", removed.rows);

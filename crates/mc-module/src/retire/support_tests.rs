@@ -124,6 +124,10 @@ impl Host for Arc<TestHost> {
     fn runners_of(&self, harness: &str, session: &str) -> Vec<String> {
         self.store.session_runners(harness, session)
     }
+
+    fn all_runners(&self) -> Result<crate::retire::SessionRunners, String> {
+        self.store.all_session_runners()
+    }
 }
 
 /// A row Entorhinal lists.

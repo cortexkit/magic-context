@@ -23,6 +23,9 @@ use super::wire::{Registry, SESSIONS_PAGES};
 use super::{on_writer, now_ms, Host};
 use crate::move_batches::quoted;
 
+/// How many sessions one write transaction of the pass records at most.
+const INSERTS_PER_TRANSACTION: usize = 256;
+
 /// The metadata key that records the pass finished.
 const DONE_KEY: &str = "retire_session_agent_attributed";
 
@@ -96,6 +99,14 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
         .await?,
     );
     stats.agents = agents.len();
+    // Which runners hold each session here, read once for the whole pass.
+    let runners = host.all_runners()?;
+    let runners_of = |harness: &str, session: &str| -> Vec<String> {
+        runners
+            .get(&(harness.to_owned(), session.to_owned()))
+            .map(|runners| runners.iter().cloned().collect())
+            .unwrap_or_default()
+    };
     for agent in agents {
         let listed = match sessions(registry, &agent, &mut stats.calls).await {
             Ok(listed) => listed,
@@ -118,7 +129,7 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
                 // An old row that never recorded its runner: it can be
                 // matched only when this computer holds exactly one session
                 // with that harness and id.
-                None => match host.runners_of(&harness, &id).as_slice() {
+                None => match runners_of(&harness, &id).as_slice() {
                     [runner] => runner.clone(),
                     _ => {
                         unmatched += 1;
@@ -127,9 +138,7 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
                 },
             };
             let key = SessionRef::new(runner, harness, id);
-            let held_in_sessions_db = host
-                .runners_of(&key.harness, &key.session)
-                .contains(&key.runner);
+            let held_in_sessions_db = runners_of(&key.harness, &key.session).contains(&key.runner);
             candidates.push((
                 Row {
                     session: key,
@@ -147,13 +156,20 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
         stats.recorded += on_writer(host, move |conn| {
             let tables = holding_tables(conn).map_err(|e| e.to_string())?;
             let mut recorded = 0;
-            for (row, held) in &candidates {
-                let held = *held
-                    || holds(conn, &tables, &row.session.harness, &row.session.session)
-                        .map_err(|e| e.to_string())?;
-                if held && rows::insert(conn, row, now).map_err(|e| e.to_string())? {
-                    recorded += 1;
+            // A few hundred short inserts per write transaction: one commit
+            // per row would cost far more, and one for an agent with many
+            // sessions would hold the lock too long.
+            for chunk in candidates.chunks(INSERTS_PER_TRANSACTION) {
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                for (row, held) in chunk {
+                    let held = *held
+                        || holds(&tx, &tables, &row.session.harness, &row.session.session)
+                            .map_err(|e| e.to_string())?;
+                    if held && rows::insert(&tx, row, now).map_err(|e| e.to_string())? {
+                        recorded += 1;
+                    }
                 }
+                tx.commit().map_err(|e| e.to_string())?;
             }
             Ok(recorded)
         })
@@ -227,19 +243,25 @@ fn done_stamp(conn: &Connection) -> rusqlite::Result<Option<String>> {
 /// The tables whose rows show this computer holds a session: those keyed by
 /// session id and harness, with an index that finds a session's rows.
 fn holding_tables(conn: &Connection) -> rusqlite::Result<Vec<&'static str>> {
-    let mut tables = Vec::new();
-    for table in DELETED
+    // The tables nearly every held session has rows in come first, so most
+    // lookups end at the first.
+    const LIKELY: &[&str] = &["compartments", "tags", "session_meta", "message_history_index"];
+    let mut candidates: Vec<&'static str> = DELETED
         .iter()
         .filter(|table| matches!(table.scope, Scope::Harness(_)))
-    {
+        .map(|table| table.name)
+        .collect();
+    candidates.sort_by_key(|name| LIKELY.iter().position(|likely| likely == name).unwrap_or(LIKELY.len()));
+    let mut tables = Vec::new();
+    for name in candidates {
         let indexed: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1) l
                 JOIN pragma_index_info(l.name) i WHERE i.seqno = 0 AND i.name = 'session_id' AND l.partial = 0)",
-            [table.name],
+            [name],
             |row| row.get(0),
         )?;
         if indexed {
-            tables.push(table.name);
+            tables.push(name);
         }
     }
     Ok(tables)

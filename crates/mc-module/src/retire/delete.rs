@@ -36,6 +36,22 @@ pub(crate) struct Removed {
     /// How many write transactions it took, and the longest one.
     pub transactions: usize,
     pub longest: Duration,
+    /// The table whose write transaction was the longest.
+    pub longest_phase: String,
+}
+
+impl Removed {
+    fn held(&mut self, phase: &str, held: Duration) {
+        #[cfg(test)]
+        if held > Duration::from_millis(20) {
+            eprintln!("retire: a {phase} transaction held the lock {held:?}");
+        }
+        self.transactions += 1;
+        if held > self.longest {
+            self.longest = held;
+            self.longest_phase = phase.to_owned();
+        }
+    }
 }
 
 /// One kind of row write a step makes, on parameters `?1` (the row's rowid),
@@ -421,8 +437,7 @@ fn apply_keyed(
             Ok(count)
         })?;
         removed.rows += deleted;
-        removed.transactions += 1;
-        removed.longest = removed.longest.max(writer.last_held());
+        removed.held(&phase, writer.last_held());
         #[cfg(test)]
         interrupt::after_batch()?;
         if done {
@@ -464,8 +479,7 @@ fn batched(
             Ok(count)
         })?;
         total += changed;
-        removed.transactions += 1;
-        removed.longest = removed.longest.max(writer.last_held());
+        removed.held(phase, writer.last_held());
         #[cfg(test)]
         interrupt::after_batch()?;
     }
