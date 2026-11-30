@@ -2,8 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
-    use crate::search::rerank;
     const QUERY: &str = "How does sharedterm work here?";
+    const CUDA: &str = "gte-reranker-modernbert-base-cuda";
     let fixture = Fixture::new();
     let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
     conn.execute(
@@ -31,10 +31,12 @@ async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
                 let fingerprint = "a".repeat(64);
                 if method == "models.list" {
                     return Ok(
-                        json!({"result":{"table_epoch":7,"models":[{"model_id":rerank::MODEL,"serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
+                        json!({"result":{"table_epoch":7,"models":[{"model_id":CUDA,"serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
                     );
                 }
                 assert_eq!(method, "rerank.score");
+                assert_eq!(input["model"], CUDA);
+                assert_eq!(input["required_fingerprint"], fingerprint);
                 assert_eq!(input["query"], QUERY);
                 let documents = input["candidates"].as_array().unwrap();
                 assert_eq!(documents.len(), 2, "{input}");
@@ -166,7 +168,7 @@ async fn confirmation_evidence_uses_the_same_prose_reranker_and_log() {
                 let fingerprint = "b".repeat(64);
                 if method == "models.list" {
                     return Ok(
-                        json!({"result":{"table_epoch":7,"models":[{"model_id":crate::search::rerank::MODEL,"serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
+                        json!({"result":{"table_epoch":7,"models":[{"model_id":"gte-reranker-modernbert-base-metal","serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
                     );
                 }
                 assert_eq!(method, "rerank.score");

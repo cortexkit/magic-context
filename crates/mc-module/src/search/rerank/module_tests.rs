@@ -14,6 +14,9 @@ use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use std::sync::Arc;
 
 const REMOTE: &str = "fed:0123456789abcdef0123456789abcdef:synapse";
+const METAL: &str = "gte-reranker-modernbert-base-metal";
+const CUDA: &str = "gte-reranker-modernbert-base-cuda";
+const VULKAN: &str = "gte-reranker-modernbert-base-vulkan";
 
 #[test]
 fn a_module_id_is_a_plain_id_or_a_federated_one() {
@@ -90,27 +93,55 @@ fn the_user_names_the_module_and_a_project_cannot() {
 }
 
 /// A runner whose Synapse answers on the one module `serves`, if any: its
-/// catalog pins a lane with `fingerprint`, and it scores a document 10 when
+/// catalog lists the scripted lanes, and it scores a document 10 when
 /// it mentions "Zebra" and 0 otherwise. Any other module is refused as the
 /// daemon refuses one that isn't registered. Every call is recorded as
 /// (module, method).
 struct Modules {
     serves: Mutex<Option<&'static str>>,
-    fingerprint: String,
+    lanes: Mutex<Vec<Value>>,
     calls: Mutex<Vec<(String, String)>>,
+    score_requests: Mutex<Vec<Vec<u8>>>,
+}
+
+fn lane(id: &str, admission: &str, fingerprint: char) -> Value {
+    json!({
+        "model_id": id,
+        "serving_admission": admission,
+        "fingerprints": [fingerprint.to_string().repeat(64)],
+    })
 }
 
 impl Modules {
     fn serving(module: &'static str, fingerprint: char) -> Self {
+        Self::with_lanes(module, vec![lane(METAL, "enabled", fingerprint)])
+    }
+
+    fn with_lanes(module: &'static str, lanes: Vec<Value>) -> Self {
         Self {
             serves: Mutex::new(Some(module)),
-            fingerprint: fingerprint.to_string().repeat(64),
+            lanes: Mutex::new(lanes),
             calls: Mutex::new(Vec::new()),
+            score_requests: Mutex::new(Vec::new()),
         }
     }
 
     fn calls(&self) -> Vec<(String, String)> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn scored_models(&self) -> Vec<String> {
+        self.score_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|bytes| {
+                serde_json::from_slice::<Value>(bytes).unwrap()["model"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
     }
 }
 
@@ -161,14 +192,26 @@ impl RunnerClient for Modules {
         if *self.serves.lock().unwrap() != Some(module) {
             return Err("unknown_module".into());
         }
-        let fingerprint = &self.fingerprint;
+        let lanes = self.lanes.lock().unwrap();
         match method {
-            "models.list" => Ok(json!({"result": {"table_epoch": 1, "models": [{
-                "model_id": MODEL,
-                "serving_admission": "enabled",
-                "fingerprints": [fingerprint],
-            }]}})),
+            "models.list" => {
+                assert_eq!(params, json!({}));
+                Ok(json!({"result": {"table_epoch": 1, "models": *lanes}}))
+            }
             "rerank.score" => {
+                self.score_requests
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_vec(&params).unwrap());
+                let lane = lanes
+                    .iter()
+                    .find(|lane| {
+                        lane["model_id"] == params["model"]
+                            && lane["serving_admission"] == "enabled"
+                    })
+                    .ok_or("not_certified")?;
+                let fingerprint = &lane["fingerprints"][0];
+                assert_eq!(params["required_fingerprint"], *fingerprint);
                 let scores: Vec<f64> = params["candidates"]
                     .as_array()
                     .unwrap()
@@ -261,6 +304,189 @@ async fn by_default_the_local_synapse_is_called() {
         calls_to(SYNAPSE_MODULE, &["models.list", "rerank.score"])
     );
     forget_synapse_pin(SYNAPSE_MODULE);
+}
+
+#[tokio::test]
+async fn metal_takes_precedence_and_sends_the_original_request_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let settings = Settings {
+        rerank: Reranker::Synapse("rerank-metal-wire".into()),
+        ..Settings::default()
+    };
+    let client = Modules::with_lanes(
+        "rerank-metal-wire",
+        vec![
+            lane(VULKAN, "enabled", 'c'),
+            lane(CUDA, "enabled", 'b'),
+            lane(METAL, "enabled", 'a'),
+        ],
+    );
+    let output = crate::test_log::capture();
+    let answer = session
+        .tool(&client, &settings, "ctx_search", &query())
+        .await
+        .unwrap();
+    assert!(zebra_first(&answer), "{answer}");
+    // The Metal-only reranker sent these params before catalog lane selection.
+    let original = concat!(
+        r#"{"allow_equivalent":false,"candidates":["memory 1 test-project\nThe parser handles quoted text in the parser module.\nThe parser handles quoted text in the parser module.","memory 2 test-project\nZebra: quotes stay as written.\nZebra: quotes stay as written."],"deadline_ms":1500,"max_queue_ms":100,"model":"gte-reranker-modernbert-base-metal","query":"how does the parser treat quoted text","required_fingerprint":"#,
+        r#""aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+    );
+    let requests = client.score_requests.lock().unwrap();
+    assert_eq!(*requests, [original.as_bytes()]);
+    let encode = |params: &[u8]| {
+        let params: Value = serde_json::from_slice(params).unwrap();
+        cortexkit_role_compaction::wire::encode("rerank.score", &params)
+    };
+    assert_eq!(encode(&requests[0]), encode(original.as_bytes()));
+    let log = output.text();
+    assert!(!log.contains("mc_module::search::rerank"), "{log}");
+}
+
+async fn serves_search_on(module: &'static str, lanes: Vec<Value>, expected: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let settings = Settings {
+        rerank: Reranker::Synapse(module.into()),
+        ..Settings::default()
+    };
+    let client = Modules::with_lanes(module, lanes);
+    let answer = session
+        .tool(&client, &settings, "ctx_search", &query())
+        .await
+        .unwrap();
+    assert!(zebra_first(&answer), "{answer}");
+    assert_eq!(
+        client.calls(),
+        calls_to(module, &["models.list", "rerank.score"])
+    );
+    assert_eq!(client.scored_models(), [expected]);
+}
+
+#[tokio::test]
+async fn the_only_admitted_cuda_lane_reranks_search() {
+    serves_search_on("rerank-cuda-only", vec![lane(CUDA, "enabled", 'b')], CUDA).await;
+}
+
+#[tokio::test]
+async fn the_only_admitted_vulkan_lane_reranks_search() {
+    serves_search_on(
+        "rerank-vulkan-only",
+        vec![lane(VULKAN, "enabled", 'c')],
+        VULKAN,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn disabled_metal_yields_to_cuda_before_vulkan() {
+    let mut metal = lane(METAL, "disabled", 'a');
+    metal["certified"] = json!(true);
+    serves_search_on(
+        "rerank-cuda-preferred",
+        vec![
+            metal,
+            lane(VULKAN, "enabled", 'c'),
+            lane(CUDA, "enabled", 'b'),
+        ],
+        CUDA,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_admitted_lane_keeps_the_ordinary_ranking_and_relists_once_a_minute() {
+    let module = "rerank-no-lane";
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let mut settings = Settings {
+        rerank: Reranker::Off,
+        ..Settings::default()
+    };
+    let client = Modules::with_lanes(
+        module,
+        vec![
+            lane(METAL, "disabled", 'a'),
+            lane("gte-reranker-modernbert-base-ane", "enabled", 'e'),
+            lane("unrelated-model-cuda", "enabled", 'f'),
+        ],
+    );
+    let ordinary = session
+        .tool(&client, &settings, "ctx_search", &query())
+        .await
+        .unwrap();
+    assert!(!zebra_first(&ordinary), "{ordinary}");
+    settings.rerank = Reranker::Synapse(module.into());
+    let output = crate::test_log::capture();
+    for (elapsed, calls) in [(0, 1), (0, 1), (59, 1), (1, 2)] {
+        tokio::time::advance(Duration::from_secs(elapsed)).await;
+        let answer = session
+            .tool(&client, &settings, "ctx_search", &query())
+            .await
+            .unwrap();
+        assert_eq!(answer, ordinary);
+        assert_eq!(
+            client.calls(),
+            calls_to(module, &vec!["models.list"; calls])
+        );
+    }
+    let text = output.text();
+    assert_eq!(
+        text.lines().filter(|line| line.contains(module)).count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("lists no lane for the model that admits requests"),
+        "{text}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_search_repins_when_its_lane_stops_serving() {
+    let module = "rerank-lane-switch";
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = search_session(dir.path());
+    let settings = Settings {
+        rerank: Reranker::Synapse(module.into()),
+        ..Settings::default()
+    };
+    let client = Modules::serving(module, 'a');
+    let search = query();
+    let answer = session
+        .tool(&client, &settings, "ctx_search", &search)
+        .await
+        .unwrap();
+    assert!(zebra_first(&answer), "{answer}");
+
+    *client.lanes.lock().unwrap() = vec![lane(METAL, "disabled", 'a'), lane(CUDA, "enabled", 'b')];
+    // The fresh pin is still used for one request; Synapse refuses it. The
+    // next search re-lists immediately and uses the newly admitted lane.
+    let answer = session
+        .tool(&client, &settings, "ctx_search", &search)
+        .await
+        .unwrap();
+    assert!(!zebra_first(&answer), "{answer}");
+    let answer = session
+        .tool(&client, &settings, "ctx_search", &search)
+        .await
+        .unwrap();
+    assert!(zebra_first(&answer), "{answer}");
+    assert_eq!(client.scored_models(), [METAL, METAL, CUDA]);
+    assert_eq!(
+        client.calls(),
+        calls_to(
+            module,
+            &[
+                "models.list",
+                "rerank.score",
+                "rerank.score",
+                "models.list",
+                "rerank.score"
+            ]
+        )
+    );
 }
 
 /// A remote Synapse the user names is the only module asked, while it

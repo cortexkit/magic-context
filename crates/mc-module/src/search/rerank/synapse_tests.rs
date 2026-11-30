@@ -32,7 +32,7 @@ fn absent() -> Result<Value, String> {
 
 fn catalog() -> Result<Value, String> {
     Ok(json!({"result": {"table_epoch": 7, "models": [
-        {"model_id": MODEL, "serving_admission": "enabled", "fingerprints": ["a".repeat(64)]}
+        {"model_id": "gte-reranker-modernbert-base-metal", "serving_admission": "enabled", "fingerprints": ["a".repeat(64)]}
     ]}}))
 }
 
@@ -255,7 +255,7 @@ fn a_module_is_logged_once_per_change_of_state() {
 
 fn catalog_with(fingerprint: char) -> Result<Value, String> {
     Ok(json!({"result": {"table_epoch": 7, "models": [
-        {"model_id": MODEL, "serving_admission": "enabled", "fingerprints": [fingerprint.to_string().repeat(64)]}
+        {"model_id": "gte-reranker-modernbert-base-metal", "serving_admission": "enabled", "fingerprints": [fingerprint.to_string().repeat(64)]}
     ]}}))
 }
 
@@ -368,5 +368,73 @@ async fn a_forgotten_pin_is_asked_for_again_at_once() {
     assert!(cache.pin(client.call("models.list")).await.is_ok());
     cache.forget();
     assert!(cache.pin(client.call("models.list")).await.is_ok());
+    assert_eq!(client.calls(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_catalog_logs_each_new_reason_it_has_no_admitted_lane() {
+    fn disabled(reason: &str) -> Result<Value, String> {
+        Ok(json!({"result": {"table_epoch": 7, "models": [{
+            "model_id": "gte-reranker-modernbert-base-cuda",
+            "serving_admission": "disabled",
+            "reason": reason,
+        }]}}))
+    }
+    let cache = SynapseCatalog::new();
+    let client = FakeSynapse::new([
+        disabled("failed_probe"),
+        disabled("failed_probe"),
+        disabled("model_not_installed"),
+        disabled("backend_unavailable"),
+        catalog(),
+        disabled("backend_unavailable"),
+    ]);
+    let output = crate::test_log::capture();
+    let fall_back = |reason: Skipped| cache.fell_back(SYNAPSE_MODULE, &reason.0);
+    for n in 0..4 {
+        if n != 0 {
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        fall_back(cache.pin(client.call("models.list")).await.unwrap_err());
+        fall_back(cache.pin(client.call("models.list")).await.unwrap_err());
+        assert_eq!(client.calls(), n + 1);
+    }
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(cache.pin(client.call("models.list")).await.is_ok());
+    cache.scored(SYNAPSE_MODULE);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    fall_back(cache.pin(client.call("models.list")).await.unwrap_err());
+
+    let text = output.text();
+    let messages: Vec<_> = text.lines().collect();
+    let reasons = [
+        "lists no lane for the model that admits requests",
+        "has not downloaded the model (model_not_installed)",
+        "has no supported GPU on this machine (backend_unavailable)",
+        "Synapse module scores again",
+        "has no supported GPU on this machine (backend_unavailable)",
+    ];
+    assert_eq!(messages.len(), reasons.len(), "{text}");
+    for (message, reason) in messages.iter().zip(reasons) {
+        assert!(message.contains(reason), "{message}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_searches_share_the_retry_for_a_catalog_without_a_lane() {
+    let empty = Ok(json!({"result": {"table_epoch": 7, "models": []}}));
+    let cache = SynapseCatalog::new();
+    let client = FakeSynapse::new([empty.clone(), empty.clone(), empty]);
+    let first = cache.pin(client.call("models.list")).await.unwrap_err();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let (retry, concurrent) = tokio::join!(
+        cache.pin(async {
+            tokio::task::yield_now().await;
+            client.call("models.list").await
+        }),
+        cache.pin(client.call("models.list")),
+    );
+    assert_eq!(retry, Err(first.clone()));
+    assert_eq!(concurrent, Err(first));
     assert_eq!(client.calls(), 2);
 }
