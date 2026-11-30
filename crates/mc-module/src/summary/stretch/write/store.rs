@@ -60,7 +60,8 @@ pub(crate) enum Saved {
 
 /// Store a write's result on the row it was written for, retrying a write
 /// that never reached a model after the first wait. False when that row is
-/// gone, was cut again over different input, or no longer owes a text.
+/// gone, now covers different summaries (its input fingerprint changed), or
+/// no longer owes a text.
 #[cfg(any(unix, test))]
 pub(crate) fn commit(
     db: &ContextDb,
@@ -93,9 +94,11 @@ pub(crate) fn save(
     now: i64,
     undelivered_retry_ms: i64,
 ) -> rusqlite::Result<Saved> {
-    // The same borders can be re-cut after an edit. Only a matching input
-    // (including an identical re-cut) can take this result. A replacement
-    // clears the mark, so a late result cannot change the new text or retry it.
+    // A stretch with the same first and last summary can be built again from
+    // edited summaries. Only a row whose input fingerprint matches the one
+    // this write was sent for takes the result. Storing a text clears the
+    // row's rewrite-pending state (`next_attempt_at`), so a second, late
+    // result for the same row cannot replace the new text or retry it.
     // Startup marks rows before any session writer can start. An interrupted
     // write keeps no send or result to resume after the module restarts.
     let (saved, exhausted) = db.with_connection(|conn| -> rusqlite::Result<_> {

@@ -222,7 +222,8 @@ pub(crate) fn module_note(user: &Value, setting: &str) -> Option<String> {
     })
 }
 
-/// `isProseQuery`: questions, including yes/no questions, are reranked with
+/// Same rule as the 0.49 plugin's `isProseQuery`, extended to yes/no
+/// questions: questions, including yes/no questions, are reranked with
 /// at least three plain words even when they cite a path or symbol. Descriptive
 /// phrases need four words, at least three plain, and no path or code symbols.
 /// Quoted strings and error lines keep their ordinary ranking.

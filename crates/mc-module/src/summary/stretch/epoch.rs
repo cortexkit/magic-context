@@ -12,8 +12,10 @@ enum StartupMark {
 }
 
 impl ContextDb {
-    /// Mark existing stretch texts once per prompt epoch before serving sessions.
-    /// Keep the old forms readable until the background writer replaces them.
+    /// Before serving sessions, mark every stored stretch text as due for a
+    /// rewrite, once for each value of `STRETCH_PROMPT_EPOCH` (the number that
+    /// is raised when the stretch prompt changes enough to rewrite old texts).
+    /// The old forms stay readable until the background writer replaces them.
     pub fn mark_stretch_rewrites(&self, now: i64) -> rusqlite::Result<usize> {
         let result = self.with_connection(|conn| {
             if let Some(&allowed) = self.stretch_rewrite_admission.get() {

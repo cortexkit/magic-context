@@ -544,18 +544,18 @@ fn doctor_manifest_is_current() {
         vec![LogSource::new("logs/magic-context.*.log").unwrap()],
     );
     let (manifest, _) = generate(env!("CARGO_MANIFEST_DIR"), &metadata).unwrap();
-    // To regenerate: run this test with MC_DOCTOR_MANIFEST_OUT=<path> and copy
-    // the file over crates/mc-module/doctor-manifest.json. The path is given
-    // from outside because a build-server job cannot write tracked files, and
-    // the cortexkit-log-manifest command is not installed on every machine.
+    // To regenerate: run this test with MC_DOCTOR_MANIFEST_OUT=<path>, then
+    // copy that file over crates/mc-module/doctor-manifest.json. The variable
+    // only adds the file; the check below still fails while the tracked
+    // manifest is stale. The path comes from outside because a build-server
+    // job cannot write tracked files.
     if let Some(out) = std::env::var_os("MC_DOCTOR_MANIFEST_OUT") {
         std::fs::write(out, manifest.to_canonical_bytes().unwrap()).unwrap();
-        return;
     }
     Manifest::decode(MANIFEST.as_bytes()).unwrap();
     assert!(
         manifest.to_canonical_bytes().unwrap() == MANIFEST.as_bytes(),
-        "doctor manifest is stale; run cortexkit-log-manifest from crates/mc-module"
+        "doctor manifest is stale; run this test with MC_DOCTOR_MANIFEST_OUT=<path> and copy the file over doctor-manifest.json"
     );
 }
 
