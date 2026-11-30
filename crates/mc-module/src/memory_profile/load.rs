@@ -66,7 +66,7 @@ impl Package {
         };
         validate_size(ck.len(), files_total(&pkg.files), pkg.files.len())?;
         validate_manifest(&pkg.env)?;
-        validate_members(&pkg.env, Some(&pkg.files))?;
+        validate_members(&pkg.env, Some(&pkg.files), ck.len())?;
         Ok(pkg)
     }
 }
@@ -160,12 +160,24 @@ fn validate_size(manifest_bytes: usize, member_bytes: usize, member_count: usize
     Ok(())
 }
 
-/// Check the manifest's inventory even when the archive itself was not sent.
-/// In that case the declared byte sizes and a compact encoding of the
-/// manifest are all that can be checked against the package size caps.
+/// Bound the work on a manifest-only preview before walking the schema or
+/// inventory. An oversized inventory need not even be encoded.
+pub(super) fn validate_preview_size(manifest: &Value) -> Result<usize> {
+    let member_count = list(manifest, "files").len();
+    validate_size(0, 0, member_count)?;
+    let manifest_bytes = serde_json::to_vec(manifest)
+        .expect("manifest is JSON")
+        .len();
+    validate_size(manifest_bytes, 0, member_count)?;
+    Ok(manifest_bytes)
+}
+
+/// Check the declared inventory against the archive when supplied, or
+/// against the size cap using the declared byte lengths when it was not.
 pub(super) fn validate_members(
     manifest: &Value,
     files: Option<&BTreeMap<String, Vec<u8>>>,
+    manifest_bytes: usize,
 ) -> Result<()> {
     let members = match (manifest["files"].as_array(), files) {
         (Some(members), _) => members.as_slice(),
@@ -221,9 +233,6 @@ pub(super) fn validate_members(
             ));
         }
     } else {
-        let manifest_bytes = serde_json::to_vec(manifest)
-            .expect("manifest is JSON")
-            .len();
         validate_size(manifest_bytes, member_bytes, declared.len())?;
     }
     if referenced_files(&manifest["body"]) != declared {

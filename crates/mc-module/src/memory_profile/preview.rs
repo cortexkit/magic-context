@@ -83,8 +83,11 @@ fn resolve_manifests(manifests: &[Value]) -> Result<Value, Refusal> {
     let mut index = 0;
     loop {
         let manifest = &manifests[index];
-        load::validate_manifest(manifest)
-            .and_then(|()| load::validate_members(manifest, None))
+        load::validate_preview_size(manifest)
+            .and_then(|manifest_bytes| {
+                load::validate_manifest(manifest)?;
+                load::validate_members(manifest, None, manifest_bytes)
+            })
             .map_err(|err| unreadable(index, err.detail))?;
         if index == 0 {
             match load::Role::of(manifest) {

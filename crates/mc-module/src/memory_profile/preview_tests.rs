@@ -313,6 +313,37 @@ fn preview_requires_an_array_of_archive_members() {
 }
 
 #[test]
+fn preview_checks_inventory_count_before_it_checks_entries() {
+    let mut proposal = child("@example/memory-project", ROOT, "^1");
+    let mut entries: Vec<_> = (0..36_000)
+        .map(|i| json!({"path": format!("prompts/x/{i}.md"), "sha256": "0".repeat(64), "bytes": 1}))
+        .collect();
+    entries[0]["sha256"] = json!("invalid digest");
+    // Both inventories start with an invalid entry. The smaller one fits
+    // the encoded byte cap, so only the count check can refuse it early.
+    for files in [json!(entries), json!(vec![Value::Null; 1_000])] {
+        proposal["files"] = files;
+        manifest_refusal(
+            vec![proposal.clone(), bundled_base()],
+            0,
+            "package exceeds catalog size caps",
+        );
+    }
+}
+
+#[test]
+fn preview_checks_encoded_size_before_validating_the_body() {
+    let mut proposal = child("@example/memory-project", ROOT, "^1");
+    proposal["summary"] = json!("x".repeat(65_536));
+    proposal["body"]["role"] = json!(7);
+    manifest_refusal(
+        vec![proposal, bundled_base()],
+        0,
+        "package exceeds catalog size caps",
+    );
+}
+
+#[test]
 fn preview_validates_archive_declarations_without_having_the_files() {
     let mut proposal = desk();
     proposal["files"][0]["sha256"] = json!("not a checksum");
