@@ -237,6 +237,20 @@ fn bundled_position(name: &str) -> Option<usize> {
         .position(|package| package.env["name"] == name)
 }
 
+/// The bundled pack's identity in this build. Like the prompt selection, a
+/// stored bundled name uses the version shipped now, not the old pin version.
+pub(crate) fn bundled_identity(name: Option<&str>) -> Option<(&'static str, &'static str)> {
+    let packages = bundled::packages();
+    let package = match name {
+        Some(name) => &packages[bundled_position(name)?],
+        None => packages.last()?,
+    };
+    Some((
+        package.env["name"].as_str()?,
+        package.env["version"].as_str()?,
+    ))
+}
+
 /// The installed profile with exactly the name, version and digest `pin`
 /// names.
 fn installed_pack(pin: &ProfilePin) -> Option<Profile> {

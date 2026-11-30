@@ -10,6 +10,7 @@
 use std::cmp::Ordering;
 use std::sync::{Arc, LazyLock};
 
+use serde::Serialize;
 use serde_json::Value;
 
 use crate::memory_profile::{MemoryContext, Profile};
@@ -259,21 +260,62 @@ impl Categories {
     }
 }
 
-/// Why a session with `context` may not write memories, as the start of a
-/// sentence: its memory pack choice was refused, or it chose a pack that is
-/// not bundled and can't be written with here as it was chosen
-/// ([`crate::memory_profile::chosen_pack_missing`]), which is the same as a
-/// pack that is not on this computer.
-pub(crate) fn refusal(context: &MemoryContext) -> Option<&'static str> {
+#[derive(Debug, Serialize)]
+pub(crate) struct PackState<'a> {
+    pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+/// Describe the pack used for writes, not the pack used to render prompts.
+/// A refused choice must not report the coding pack that renders in its place.
+pub(crate) fn pack_state(context: Option<&MemoryContext>) -> PackState<'_> {
     const NOT_HERE: &str = "This session's memory pack is not on this computer";
-    match context.profile.state.as_str() {
-        "unresolved" => Some("This project's category has no memory pack on this computer"),
-        "conflict" => Some("More than one memory pack claims this session"),
-        "blocked" => Some("This session's memory pack is blocked"),
-        "unavailable" => Some(NOT_HERE),
-        _ if crate::memory_profile::chosen_pack_missing(context) => Some(NOT_HERE),
-        _ => None,
+    let pin = context.map(|context| &context.profile);
+    let (state, reason) = match pin.map(|pin| pin.state.as_str()) {
+        Some("unresolved") => (
+            "unresolved",
+            Some("This project's category has no memory pack on this computer"),
+        ),
+        Some("conflict") => (
+            "conflict",
+            Some("More than one memory pack claims this session"),
+        ),
+        Some("blocked") => ("blocked", Some("This session's memory pack is blocked")),
+        Some("unavailable") => ("unavailable", Some(NOT_HERE)),
+        _ if context.is_some_and(crate::memory_profile::chosen_pack_missing) => {
+            ("unavailable", Some(NOT_HERE))
+        }
+        _ => ("chosen", None),
+    };
+    let name = pin.and_then(|pin| pin.name.as_deref());
+    let version = pin.and_then(|pin| pin.version.as_deref());
+    let (name, version) = if reason.is_none() {
+        crate::memory_profile::bundled_identity(name).map_or((name, version), |(name, version)| {
+            (Some(name), Some(version))
+        })
+    } else {
+        let raw = pin.and_then(|pin| pin.pin.as_ref());
+        (
+            name.or_else(|| raw.and_then(|raw| raw["name"].as_str())),
+            version.or_else(|| raw.and_then(|raw| raw["version"].as_str())),
+        )
+    };
+    PackState {
+        state,
+        name,
+        version,
+        reason,
     }
+}
+
+/// The refusal reason, before the tool appends the outcome of the call.
+pub(crate) fn refusal(context: &MemoryContext) -> Option<&'static str> {
+    pack_state(Some(context)).reason
 }
 
 /// Ranked tags first, by rank, then the others by name.
@@ -302,6 +344,9 @@ fn rgb(value: &Value) -> Option<[u8; 3]> {
     (parts.len() == 3).then_some(())?;
     Some([channel(0)?, channel(1)?, channel(2)?])
 }
+
+#[cfg(test)]
+pub(crate) mod pack_state_tests;
 
 #[cfg(test)]
 mod tests {
