@@ -1,0 +1,3 @@
+[
+  {"request":{"method":"agent.sessions","params":{"agent_id":"agent_0000000000000101","open":true}},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"result":{"incarnation":"0123456789abcdef","next_cursor":null,"sessions":[{"ended_at_ms":null,"harness":"broca","liveness":"unknown","network":"unknown","project_root":"/fixture/project","ref":"roles-delegated-ref","ref_kind":"broca-session","registered_at_ms":710,"role":"delegated","runner":"broca","session":"roles-delegated"},{"ended_at_ms":null,"harness":"broca","liveness":"unknown","network":"unknown","project_root":"/fixture/project","ref":"roles-head-ref","ref_kind":"broca-session","registered_at_ms":700,"runner":"broca","session":"roles-head"}]}}}
+]

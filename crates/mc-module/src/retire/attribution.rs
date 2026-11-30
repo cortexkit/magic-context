@@ -39,7 +39,8 @@ pub(crate) const AGENT_IDS: &str =
 pub(crate) struct Stats {
     pub agents: usize,
     pub recorded: usize,
-    /// Rows with no runner that could not be matched to one session here.
+    /// Rows that name no local session, or no runner and not exactly one
+    /// session here.
     pub unmatched: usize,
     pub calls: usize,
     pub failed_agents: usize,
@@ -107,12 +108,17 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
         let mut candidates = Vec::with_capacity(listed.len());
         let mut unmatched = 0;
         for session in listed {
+            // A binding with no local session names nothing to record.
+            let (Some(harness), Some(id)) = (session.harness, session.session) else {
+                unmatched += 1;
+                continue;
+            };
             let runner = match session.runner {
                 Some(runner) => runner,
                 // An old row that never recorded its runner: it can be
                 // matched only when this computer holds exactly one session
                 // with that harness and id.
-                None => match host.runners_of(&session.harness, &session.session).as_slice() {
+                None => match host.runners_of(&harness, &id).as_slice() {
                     [runner] => runner.clone(),
                     _ => {
                         unmatched += 1;
@@ -120,7 +126,7 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
                     }
                 },
             };
-            let key = SessionRef::new(runner, session.harness, session.session);
+            let key = SessionRef::new(runner, harness, id);
             let held_in_sessions_db = host
                 .runners_of(&key.harness, &key.session)
                 .contains(&key.runner);
@@ -134,7 +140,7 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
             ));
         }
         if unmatched > 0 {
-            tracing::info!(agent = %agent, rows = unmatched, "ck-mc: retire: some of an agent's sessions name no runner and match no single session here; they stay unrecorded");
+            tracing::info!(agent = %agent, rows = unmatched, "ck-mc: retire: some of an agent's listed sessions name no local session, or no runner and no single session here; they stay unrecorded");
             stats.unmatched += unmatched;
         }
         let now = now_ms();

@@ -126,12 +126,71 @@ fn entorhinal_sessions_vector_decodes() {
         page.sessions,
         [ListedSession {
             runner: Some("broca".into()),
-            harness: "broca".into(),
-            session: "delegated-session".into(),
+            harness: Some("broca".into()),
+            session: Some("delegated-session".into()),
             role: Role::Delegated,
         }]
     );
     assert_eq!(page.next_cursor, None);
+}
+
+/// Every recorded `agent.sessions` answer of the registry's
+/// `agent-sessions-v1.16` tag decodes: null runners, a remote holder, an
+/// ended session, both roles, and the two pages of a paged list.
+#[test]
+fn entorhinal_sessions_list_vectors_decode() {
+    let pages = |text: &str| -> Vec<super::super::wire::SessionsPage> {
+        records(text)
+            .into_iter()
+            .filter(|record| record["request"]["method"] == "agent.sessions")
+            .filter(|record| record["reply"].get("result").is_some())
+            .map(|record| decode_sessions(&serde_json::to_vec(&record["reply"]).unwrap()).unwrap())
+            .collect()
+    };
+    let summary = |page: &super::super::wire::SessionsPage| {
+        page.sessions
+            .iter()
+            .map(|s| (s.runner.clone(), s.session.clone().unwrap(), s.role))
+            .collect::<Vec<_>>()
+    };
+    let head_runners = pages(include_str!(
+        "../../testdata/entorhinal-retire-v1/sessions-head-runners.json"
+    ));
+    assert_eq!(
+        summary(&head_runners[0]),
+        [
+            (None, "head-core-plugin".to_owned(), Role::Head),
+            (Some("thalamus-harness".into()), "head-thalamus".to_owned(), Role::Head),
+        ]
+    );
+    let held_on = pages(include_str!(
+        "../../testdata/entorhinal-retire-v1/sessions-held-on.json"
+    ));
+    assert_eq!(held_on[0].sessions.len(), 3);
+    assert_eq!(held_on[0].sessions[2].runner, None);
+    let roles = pages(include_str!(
+        "../../testdata/entorhinal-retire-v1/sessions-open-roles.json"
+    ));
+    assert_eq!(
+        roles[0].sessions.iter().map(|s| s.role).collect::<Vec<_>>(),
+        [Role::Delegated, Role::Head]
+    );
+    let open = pages(include_str!(
+        "../../testdata/entorhinal-retire-v1/sessions-open.json"
+    ));
+    assert_eq!(open.len(), 2);
+    assert!(open[0].next_cursor.is_some());
+    assert_eq!(open[1].next_cursor, None);
+}
+
+fn row(runner: Value, harness: Value, session: Value, role: Option<&str>) -> Value {
+    let mut row = json!({"runner": runner, "harness": harness, "session": session,
+        "ref_kind": "pi-session", "ref": "r", "project_root": null, "registered_at_ms": 1,
+        "ended_at_ms": null, "liveness": "unknown", "network": "unknown", "extra": 1});
+    if let Some(role) = role {
+        row["role"] = role.into();
+    }
+    row
 }
 
 #[test]
@@ -139,9 +198,10 @@ fn sessions_pages_read_only_what_a_retire_uses() {
     let bytes = |value: Value| serde_json::to_vec(&value).unwrap();
     let page = decode_sessions(&bytes(json!({"result": {
         "sessions": [
-            {"runner": "thalamus", "harness": "opencode", "session": "s1", "extra": 1},
-            {"runner": null, "harness": "pi", "session": "s2", "role": "delegated"},
-            {"harness": "pi", "session": "s3", "role": "head"}
+            row("thalamus".into(), "opencode".into(), "s1".into(), None),
+            row(Value::Null, "pi".into(), "s2".into(), Some("delegated")),
+            row(Value::Null, Value::Null, "s3".into(), None),
+            row("thalamus".into(), "pi".into(), Value::Null, None),
         ],
         "next_cursor": "c2",
         "incarnation": "i"
@@ -151,24 +211,26 @@ fn sessions_pages_read_only_what_a_retire_uses() {
     assert_eq!(
         page.sessions
             .iter()
-            .map(|s| (s.runner.clone(), s.session.as_str(), s.role))
+            .map(|s| (s.runner.clone(), s.harness.clone(), s.session.clone(), s.role))
             .collect::<Vec<_>>(),
         [
-            (Some("thalamus".into()), "s1", Role::Head),
-            (None, "s2", Role::Delegated),
-            (None, "s3", Role::Head),
+            (Some("thalamus".into()), Some("opencode".into()), Some("s1".into()), Role::Head),
+            (None, Some("pi".into()), Some("s2".into()), Role::Delegated),
+            (None, None, Some("s3".into()), Role::Head),
+            (Some("thalamus".into()), Some("pi".into()), None, Role::Head),
         ]
     );
-    // An absent next_cursor ends the list like a null one.
-    let last = decode_sessions(&bytes(json!({"result": {"sessions": []}}))).unwrap();
+    // A null next_cursor ends the list.
+    let last = decode_sessions(&bytes(json!({"result": {"sessions": [], "next_cursor": null, "incarnation": "i"}}))).unwrap();
     assert_eq!(last.next_cursor, None);
-    // Broken answers fail the page.
+    // Answers that do not decode as the typed reply fail the page.
+    let mut no_ref = row("r".into(), "pi".into(), "s".into(), None);
+    no_ref.as_object_mut().unwrap().remove("ref");
     for broken in [
-        json!({"result": {"sessions": [{"runner": "r", "harness": "pi"}]}}),
-        json!({"result": {"sessions": [{"runner": "r", "session": "s"}]}}),
-        json!({"result": {"sessions": [{"runner": 7, "harness": "pi", "session": "s"}]}}),
-        json!({"result": {"sessions": {}}}),
-        json!({"result": {"sessions": [], "next_cursor": 5}}),
+        json!({"result": {"sessions": [no_ref], "next_cursor": null, "incarnation": "i"}}),
+        json!({"result": {"sessions": [row(7.into(), "pi".into(), "s".into(), None)], "next_cursor": null, "incarnation": "i"}}),
+        json!({"result": {"sessions": {}, "next_cursor": null, "incarnation": "i"}}),
+        json!({"result": {"sessions": [], "next_cursor": 5, "incarnation": "i"}}),
         json!({"code": "not_found", "message": "no", "detail": null}),
         json!([]),
         json!("text"),
