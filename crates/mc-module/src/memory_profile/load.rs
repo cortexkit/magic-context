@@ -64,128 +64,166 @@ impl Package {
             files,
             ck_bytes: ck.to_vec(),
         };
-        if ck.len() > 65_536
-            || files_total(&pkg.files) + ck.len() > 10_485_760
-            || pkg.files.len() + 1 > 1_000
+        validate_size(ck.len(), files_total(&pkg.files), pkg.files.len())?;
+        validate_manifest(&pkg.env)?;
+        validate_members(&pkg.env, Some(&pkg.files))?;
+        Ok(pkg)
+    }
+}
+
+pub(super) fn validate_manifest(e: &Value) -> Result<()> {
+    let envelope_keys = [
+        "schema", "name", "version", "kind", "summary", "license", "source", "requires", "files",
+        "body",
+    ];
+    if !e.is_object()
+        || envelope_keys.iter().any(|k| e.get(k).is_none())
+        || e.as_object()
+            .unwrap()
+            .keys()
+            .any(|k| !envelope_keys.contains(&k.as_str()))
+    {
+        return Err(refuse(
+            "profile_schema_invalid",
+            "invalid ck-package/v1 envelope fields",
+        ));
+    }
+    // `@scope/name`, both parts lowercase kebab-case.
+    static GRAMMAR: LazyLock<Regex> = LazyLock::new(|| {
+        compile_regex(r"^@[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*$").unwrap()
+    });
+    let grammar = &*GRAMMAR;
+    if e["schema"] != "ck-package/v1"
+        || e["kind"] != "memory-profile"
+        || !grammar.is_match(text(e, "name"))
+        || semver::Version::parse(text(e, "version"))
+            .map_or(true, |version| !version.build.is_empty())
+    {
+        return Err(refuse(
+            "profile_schema_invalid",
+            "invalid ck-package/v1 envelope",
+        ));
+    }
+    schema::validate(&e["body"])?;
+    for domain in list(&e["body"], "default_for") {
+        if !list(&e["body"], "serves").contains(domain) {
+            return Err(refuse(
+                "profile_schema_invalid",
+                "default_for is not in serves",
+            ));
+        }
+        if scope(domain.as_str().unwrap_or("")) != scope(text(e, "name")) {
+            return Err(refuse(
+                "default_scope_mismatch",
+                "default_scope_mismatch: publisher does not own domain",
+            ));
+        }
+    }
+    if let Some(parent) = e["body"]["extends"].as_str() {
+        if e["requires"]["packages"].get(parent).is_none() {
+            return Err(refuse(
+                "body_ref_missing",
+                format!("extends {parent} is missing from requires.packages (body_ref_missing)"),
+            ));
+        }
+    }
+    if !e["requires"]["capabilities"].is_array()
+        || !e["requires"]["packages"].is_object()
+        || e["requires"]["packages"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| e["body"]["extends"] != *k)
+    {
+        return Err(refuse(
+            "body_ref_missing",
+            "requires.packages contains an unused dependency",
+        ));
+    }
+    Ok(())
+}
+
+fn files_total(files: &BTreeMap<String, Vec<u8>>) -> usize {
+    files.values().map(Vec::len).sum()
+}
+
+fn validate_size(manifest_bytes: usize, member_bytes: usize, member_count: usize) -> Result<()> {
+    if manifest_bytes > 65_536
+        || member_bytes.saturating_add(manifest_bytes) > 10_485_760
+        || member_count >= 1_000
+    {
+        return Err(refuse(
+            "profile_schema_invalid",
+            "package exceeds catalog size caps",
+        ));
+    }
+    Ok(())
+}
+
+/// Check the manifest's inventory even when the archive itself was not sent.
+/// In that case the declared byte sizes and a compact encoding of the
+/// manifest are all that can be checked against the package size caps.
+pub(super) fn validate_members(
+    manifest: &Value,
+    files: Option<&BTreeMap<String, Vec<u8>>>,
+) -> Result<()> {
+    let members = manifest["files"]
+        .as_array()
+        .ok_or_else(|| refuse("profile_schema_invalid", "invalid archive files list"))?;
+    let mut folded_names = BTreeSet::new();
+    let mut declared = BTreeSet::new();
+    let mut member_bytes = 0usize;
+    for member in members {
+        let path = text(member, "path");
+        let actual = files
+            .map(|files| {
+                files.get(path).ok_or_else(|| {
+                    refuse("body_ref_missing", format!("archive member {path} missing"))
+                })
+            })
+            .transpose()?;
+        let digest = text(member, "sha256");
+        let size = member["bytes"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok());
+        if path.len() > 255
+            || !safe_path(path)
+            || !folded_names.insert(path.to_ascii_lowercase())
+            || digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            || size.is_none()
+            || actual.is_some_and(|bytes| digest != sha256(bytes) || size != Some(bytes.len()))
         {
             return Err(refuse(
                 "profile_schema_invalid",
-                "package exceeds catalog size caps",
+                format!("invalid archive member {path}"),
             ));
         }
-        pkg.validate()?;
-        let mut named = BTreeSet::new();
-        for member in list(&pkg.env, "files") {
-            let path = text(member, "path");
-            let bytes = pkg.files.get(path).ok_or_else(|| {
-                refuse("body_ref_missing", format!("archive member {path} missing"))
-            })?;
-            if path.len() > 255
-                || !safe_path(path)
-                || !named.insert(path.to_ascii_lowercase())
-                || member["sha256"] != sha256(bytes)
-                || member["bytes"].as_u64() != Some(bytes.len() as u64)
-            {
-                return Err(refuse(
-                    "profile_schema_invalid",
-                    format!("invalid archive member {path}"),
-                ));
-            }
-        }
-        if named.len() != pkg.files.len() {
+        declared.insert(path.to_owned());
+        member_bytes = member_bytes.saturating_add(size.unwrap());
+    }
+    if let Some(files) = files {
+        if declared.len() != files.len() {
             return Err(refuse(
                 "body_ref_missing",
                 "archive members differ from files",
             ));
         }
-        let refs = referenced_files(&pkg.env["body"]);
-        if refs != pkg.files.keys().cloned().collect() {
-            return Err(refuse(
-                "body_ref_missing",
-                "body references differ from archive members",
-            ));
-        }
-        Ok(pkg)
+    } else {
+        let manifest_bytes = serde_json::to_vec(manifest)
+            .expect("manifest is JSON")
+            .len();
+        validate_size(manifest_bytes, member_bytes, declared.len())?;
     }
-
-    fn validate(&self) -> Result<()> {
-        let e = &self.env;
-        let envelope_keys = [
-            "schema", "name", "version", "kind", "summary", "license", "source", "requires",
-            "files", "body",
-        ];
-        if !e.is_object()
-            || envelope_keys.iter().any(|k| e.get(k).is_none())
-            || e.as_object()
-                .unwrap()
-                .keys()
-                .any(|k| !envelope_keys.contains(&k.as_str()))
-        {
-            return Err(refuse(
-                "profile_schema_invalid",
-                "invalid ck-package/v1 envelope fields",
-            ));
-        }
-        // `@scope/name`, both parts lowercase kebab-case.
-        static GRAMMAR: LazyLock<Regex> = LazyLock::new(|| {
-            compile_regex(r"^@[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9]+(?:-[a-z0-9]+)*$").unwrap()
-        });
-        let grammar = &*GRAMMAR;
-        if e["schema"] != "ck-package/v1"
-            || e["kind"] != "memory-profile"
-            || !grammar.is_match(text(e, "name"))
-            || semver::Version::parse(text(e, "version"))
-                .map_or(true, |version| !version.build.is_empty())
-        {
-            return Err(refuse(
-                "profile_schema_invalid",
-                "invalid ck-package/v1 envelope",
-            ));
-        }
-        schema::validate(&e["body"])?;
-        for domain in list(&e["body"], "default_for") {
-            if !list(&e["body"], "serves").contains(domain) {
-                return Err(refuse(
-                    "profile_schema_invalid",
-                    "default_for is not in serves",
-                ));
-            }
-            if scope(domain.as_str().unwrap_or("")) != scope(text(e, "name")) {
-                return Err(refuse(
-                    "default_scope_mismatch",
-                    "default_scope_mismatch: publisher does not own domain",
-                ));
-            }
-        }
-        if let Some(parent) = e["body"]["extends"].as_str() {
-            if e["requires"]["packages"].get(parent).is_none() {
-                return Err(refuse(
-                    "body_ref_missing",
-                    format!(
-                        "extends {parent} is missing from requires.packages (body_ref_missing)"
-                    ),
-                ));
-            }
-        }
-        if !e["requires"]["capabilities"].is_array()
-            || !e["requires"]["packages"].is_object()
-            || e["requires"]["packages"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .any(|k| e["body"]["extends"] != *k)
-        {
-            return Err(refuse(
-                "body_ref_missing",
-                "requires.packages contains an unused dependency",
-            ));
-        }
-        Ok(())
+    if referenced_files(&manifest["body"]) != declared {
+        return Err(refuse(
+            "body_ref_missing",
+            "body references differ from archive members",
+        ));
     }
-}
-
-fn files_total(files: &BTreeMap<String, Vec<u8>>) -> usize {
-    files.values().map(Vec::len).sum()
+    Ok(())
 }
 
 fn safe_path(path: &str) -> bool {
@@ -226,11 +264,31 @@ fn referenced_files(body: &Value) -> BTreeSet<String> {
     refs
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    Project,
+    Agent,
+    Base,
+}
+
+impl Role {
+    /// The schema has already validated the optional role.
+    pub(super) fn of(manifest: &Value) -> Option<Self> {
+        match manifest["body"]["role"].as_str()? {
+            "project" => Some(Self::Project),
+            "agent" => Some(Self::Agent),
+            "base" => Some(Self::Base),
+            _ => unreachable!("validated profile role"),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Profile {
     pub name: String,
     pub version: String,
     pub digest: String,
+    pub role: Option<Role>,
     pub body: Value,
     pub packages: Vec<Package>,
     /// What loading a third-party profile noticed. ck-mc installs none yet,
@@ -267,61 +325,15 @@ impl Profile {
 pub(crate) fn load_chain(chain: &[Package]) -> Result<Profile> {
     #[cfg(test)]
     CHAIN_LOADS.with(|loads| loads.set(loads.get() + 1));
-    if chain.is_empty() || chain.len() > 4 || chain[0].env["name"] != BASE {
-        return Err(refuse(
-            "profile_chain_invalid",
-            "chain must start at memory-base and have at most four layers",
-        ));
-    }
-    let mut body = Value::Null;
-    for (i, package) in chain.iter().enumerate() {
-        package.validate()?;
-        let mut child = package.env["body"].clone();
-        stamp(&mut child, text(&package.env, "name"));
-        namespaces(package, if i == 0 { None } else { Some(&body) })?;
-        if i == 0 {
-            if !child["extends"].is_null() {
-                return Err(refuse(
-                    "profile_chain_invalid",
-                    "base extends another package",
-                ));
-            }
-            body = child;
-        } else {
-            let parent = &chain[i - 1];
-            let parent_name = text(&parent.env, "name");
-            if child["extends"] != parent_name {
-                return Err(refuse(
-                    "profile_chain_invalid",
-                    "extends differs from parent",
-                ));
-            }
-            let range = text(&package.env["requires"]["packages"], parent_name);
-            let valid = semver::VersionReq::parse(range)
-                .ok()
-                .zip(semver::Version::parse(text(&parent.env, "version")).ok())
-                .is_some_and(|(r, v)| r.matches(&v));
-            if !valid {
-                return Err(refuse(
-                    "base_version_mismatch",
-                    format!("base {parent_name} does not satisfy {range}"),
-                ));
-            }
-            overlay(&mut body, &child)?;
-        }
-    }
+    let manifests: Vec<_> = chain.iter().map(|p| &p.env).collect();
+    let body = merge_chain(&manifests, validate_manifest).map_err(|(_, refusal)| refusal)?;
     let leaf = &chain.last().unwrap().env;
-    if body["abstract"] == true {
-        return Err(refuse(
-            "profile_chain_invalid",
-            "an abstract profile cannot be an agent root",
-        ));
-    }
     let identity: Vec<Value> = chain.iter().map(|p| json!({"name": p.env["name"], "version": p.env["version"], "ck_sha256": sha256(&p.ck_bytes)})).collect();
     let profile = Profile {
         name: text(leaf, "name").into(),
         version: text(leaf, "version").into(),
         digest: sha256(&serde_jcs::to_vec(&identity).expect("chain JCS")),
+        role: Role::of(leaf),
         body,
         packages: chain.to_vec(),
         warnings: if scope(text(leaf, "name")) != "cortexkit" {
@@ -330,8 +342,87 @@ pub(crate) fn load_chain(chain: &[Package]) -> Result<Profile> {
             vec![]
         },
     };
-    validate_resolved(&profile)?;
+    validate_resolved(&profile.body, &profile.name, Some(&profile))?;
     Ok(profile)
+}
+
+pub(super) const MAX_LAYERS: usize = 4;
+
+pub(super) fn chain_shape_refusal() -> super::Refusal {
+    refuse(
+        "profile_chain_invalid",
+        "chain must start at memory-base and have at most four layers",
+    )
+}
+
+pub(super) fn parent_matches(parent: &Value, range: &str) -> bool {
+    semver::VersionReq::parse(range)
+        .ok()
+        .zip(semver::Version::parse(text(parent, "version")).ok())
+        .is_some_and(|(r, v)| r.matches(&v))
+}
+
+pub(super) fn version_mismatch(parent_name: &str, range: &str) -> super::Refusal {
+    refuse(
+        "base_version_mismatch",
+        format!("base {parent_name} does not satisfy {range}"),
+    )
+}
+
+/// Merge a base-to-leaf chain. The caller supplies the manifest check so a
+/// caller that already checked each layer while finding its parents needn't
+/// repeat that work. Failures before the final resolved checks name a layer.
+pub(super) fn merge_chain(
+    chain: &[&Value],
+    validate: impl Fn(&Value) -> Result<()>,
+) -> std::result::Result<Value, (usize, super::Refusal)> {
+    if chain.is_empty() || chain.len() > MAX_LAYERS || chain[0]["name"] != BASE {
+        return Err((0, chain_shape_refusal()));
+    }
+    let mut body = Value::Null;
+    for (i, manifest) in chain.iter().enumerate() {
+        let result = (|| {
+            validate(manifest)?;
+            let mut child = manifest["body"].clone();
+            stamp(&mut child, text(manifest, "name"));
+            namespaces(manifest, (i > 0).then_some(&body))?;
+            if i == 0 {
+                if !child["extends"].is_null() {
+                    return Err(refuse(
+                        "profile_chain_invalid",
+                        "base extends another package",
+                    ));
+                }
+                body = child;
+            } else {
+                let parent = chain[i - 1];
+                let parent_name = text(parent, "name");
+                if child["extends"] != parent_name {
+                    return Err(refuse(
+                        "profile_chain_invalid",
+                        "extends differs from parent",
+                    ));
+                }
+                let range = text(&manifest["requires"]["packages"], parent_name);
+                if !parent_matches(parent, range) {
+                    return Err(version_mismatch(parent_name, range));
+                }
+                overlay(&mut body, &child)?;
+            }
+            Ok(())
+        })();
+        result.map_err(|refusal| (i, refusal))?;
+    }
+    if body["abstract"] == true {
+        return Err((
+            chain.len() - 1,
+            refuse(
+                "profile_chain_invalid",
+                "an abstract profile cannot be an agent root",
+            ),
+        ));
+    }
+    Ok(body)
 }
 
 #[cfg(test)]
@@ -381,8 +472,8 @@ fn stamp(body: &mut Value, name: &str) {
     }
 }
 
-fn namespaces(pkg: &Package, parent: Option<&Value>) -> Result<()> {
-    let name = text(&pkg.env, "name");
+fn namespaces(manifest: &Value, parent: Option<&Value>) -> Result<()> {
+    let name = text(manifest, "name");
     let short = name
         .split('/')
         .nth(1)
@@ -406,13 +497,13 @@ fn namespaces(pkg: &Package, parent: Option<&Value>) -> Result<()> {
         .iter()
         .map(|e| text(e, "id").into())
         .collect();
-    for e in entries(&pkg.env["body"]) {
+    for e in entries(&manifest["body"]) {
         let id = text(&e, "id");
         let root_vocabulary = parent.is_none()
             && !id.contains(':')
             && ["decay_classes", "render_slots"]
                 .iter()
-                .any(|k| list(&pkg.env["body"], k).contains(&e));
+                .any(|k| list(&manifest["body"], k).contains(&e));
         if namespace == "mc"
             || (!inherited.contains(id)
                 && !root_vocabulary
@@ -493,6 +584,11 @@ fn merge_map(base: &Value, child: &Value) -> Result<Value> {
 fn overlay(base: &mut Value, child: &Value) -> Result<()> {
     for key in ["schema", "abstract", "extends", "serves", "default_for"] {
         base[key] = child[key].clone();
+    }
+    if let Some(role) = child.get("role") {
+        base["role"] = role.clone();
+    } else {
+        base.as_object_mut().unwrap().remove("role");
     }
     for (key, kind) in [
         ("categories", "category"),
@@ -764,27 +860,30 @@ fn interface(kind: &str) -> Option<Interface> {
     })
 }
 
-fn frames(profile: &Profile, doc: &str) -> Result<BTreeSet<String>> {
+fn frames(body: &Value, profile: Option<&Profile>, doc: &str) -> Result<Option<BTreeSet<String>>> {
     let mut out = BTreeSet::new();
     // An MC frame marker standing alone on its line.
     static MARKER: LazyLock<Regex> =
         LazyLock::new(|| compile_regex(r"(?m)^⟦mc:([^⟧]+)⟧$").unwrap());
     let marker = &*MARKER;
-    for section in list(&profile.body["prompts"][doc], "sections") {
+    for section in list(&body["prompts"][doc], "sections") {
         if let Some(frame) = section["mc"].as_str() {
             out.insert(frame.trim_start_matches("dreamer/").into());
         }
         if section.get("file").is_some() {
+            let Some(profile) = profile else {
+                // A required frame could be in the file rather than inline.
+                return Ok(None);
+            };
             for m in marker.captures_iter(profile.member(section, "file")?) {
                 out.insert(m[1].trim_start_matches("dreamer/").into());
             }
         }
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
-fn validate_resolved(p: &Profile) -> Result<()> {
-    let r = &p.body;
+pub(super) fn validate_resolved(r: &Value, name: &str, profile: Option<&Profile>) -> Result<()> {
     let cats = list(r, "categories");
     let tasks = list(r, "tasks");
     let events = list(&r["extraction"], "events");
@@ -795,7 +894,7 @@ fn validate_resolved(p: &Profile) -> Result<()> {
                 "default_for is not in serves",
             ));
         }
-        if scope(domain.as_str().unwrap_or("")) != scope(&p.name) {
+        if scope(domain.as_str().unwrap_or("")) != scope(name) {
             return Err(refuse(
                 "default_scope_mismatch",
                 "default_scope_mismatch: publisher does not own domain",
@@ -844,17 +943,19 @@ fn validate_resolved(p: &Profile) -> Result<()> {
         {
             return Err(refuse("category_invalid", "missing category_ttl_ms"));
         }
-        let definition = p.member(c, "definition_file")?;
-        if !definition.starts_with(&format!("#### `{tag}`"))
-            || !definition.contains(&format!("**Test**: {:?}", text(c, "test")))
-            || c["definition"]
-                .as_str()
-                .is_some_and(|d| !definition.contains(d))
-        {
-            return Err(refuse(
-                "category_invalid",
-                "test or definition missing from definition file",
-            ));
+        if let Some(profile) = profile {
+            let definition = profile.member(c, "definition_file")?;
+            if !definition.starts_with(&format!("#### `{tag}`"))
+                || !definition.contains(&format!("**Test**: {:?}", text(c, "test")))
+                || c["definition"]
+                    .as_str()
+                    .is_some_and(|d| !definition.contains(d))
+            {
+                return Err(refuse(
+                    "category_invalid",
+                    "test or definition missing from definition file",
+                ));
+            }
         }
     }
     for id in r["retention"]["category_ttl_ms"]
@@ -924,6 +1025,7 @@ fn validate_resolved(p: &Profile) -> Result<()> {
             }
         }
         let mut found_frames = BTreeSet::new();
+        let mut all_frames_known = true;
         for (role, doc) in task["prompts"].as_object().unwrap() {
             if !iface.roles.contains(&role.as_str()) && !iface.optional.contains(&role.as_str()) {
                 return Err(mismatch(format!("unknown prompt role {role}")));
@@ -933,10 +1035,14 @@ fn validate_resolved(p: &Profile) -> Result<()> {
                 return Err(mismatch(format!("prompt document {doc} missing")));
             }
             used.insert(doc.into());
-            found_frames.extend(frames(p, doc)?);
+            if let Some(found) = frames(r, profile, doc)? {
+                found_frames.extend(found);
+            } else {
+                all_frames_known = false;
+            }
         }
         for required in iface.frames {
-            if !found_frames.contains(*required) {
+            if all_frames_known && !found_frames.contains(*required) {
                 return Err(mismatch(format!(
                     "prompts must contain the MC frame {required}"
                 )));
@@ -1035,16 +1141,18 @@ fn validate_resolved(p: &Profile) -> Result<()> {
                 ));
             }
         }
-        let definition = p.member(event, "definition_file")?;
-        if !definition.starts_with(&format!("### `{tag}`")) {
-            return Err(refuse("event_kind_invalid", "event heading missing"));
-        }
-        for field in fields {
-            if !definition.contains(&format!("- `{}`", field.as_str().unwrap())) {
-                return Err(refuse(
-                    "event_kind_invalid",
-                    "field not described in its definition",
-                ));
+        if let Some(profile) = profile {
+            let definition = profile.member(event, "definition_file")?;
+            if !definition.starts_with(&format!("### `{tag}`")) {
+                return Err(refuse("event_kind_invalid", "event heading missing"));
+            }
+            for field in fields {
+                if !definition.contains(&format!("- `{}`", field.as_str().unwrap())) {
+                    return Err(refuse(
+                        "event_kind_invalid",
+                        "field not described in its definition",
+                    ));
+                }
             }
         }
     }
@@ -1124,7 +1232,9 @@ fn validate_resolved(p: &Profile) -> Result<()> {
         }
     }
     for (doc, required) in HISTORIAN {
-        let found = frames(p, doc)?;
+        let Some(found) = frames(r, profile, doc)? else {
+            continue;
+        };
         for frame in *required {
             if !found.contains(*frame) {
                 return Err(refuse(
@@ -1134,7 +1244,7 @@ fn validate_resolved(p: &Profile) -> Result<()> {
             }
         }
     }
-    validate_markers(p)?;
+    validate_markers(r, profile)?;
     Ok(())
 }
 
@@ -1149,7 +1259,7 @@ fn validate_frame(name: &str) -> Result<()> {
     }
 }
 
-fn validate_markers(p: &Profile) -> Result<()> {
+fn validate_markers(body: &Value, profile: Option<&Profile>) -> Result<()> {
     // A profile, MC or condition marker anywhere in a line.
     static MARKER: LazyLock<Regex> =
         LazyLock::new(|| compile_regex(r"⟦(profile:|mc:|if )([^⟧]+)⟧").unwrap());
@@ -1182,7 +1292,7 @@ fn validate_markers(p: &Profile) -> Result<()> {
                     }
                     _ => {
                         let enum_exists = name.split_once('.').is_some_and(|(tag, field)| {
-                            list(&p.body["extraction"], "events")
+                            list(&body["extraction"], "events")
                                 .iter()
                                 .any(|e| e["tag"] == tag && e["enums"].get(field).is_some())
                         });
@@ -1200,7 +1310,7 @@ fn validate_markers(p: &Profile) -> Result<()> {
                             None
                         };
                         if needed.is_some_and(|k| {
-                            !list(&p.body, "tasks")
+                            !list(body, "tasks")
                                 .iter()
                                 .any(|t| t["kind"] == k && t["enabled"] == true)
                         }) {
@@ -1222,7 +1332,7 @@ fn validate_markers(p: &Profile) -> Result<()> {
         }
         Ok(())
     };
-    for doc in p.body["prompts"].as_object().unwrap().values() {
+    for doc in body["prompts"].as_object().unwrap().values() {
         for s in list(doc, "sections") {
             if s["requires"]
                 .as_str()
@@ -1234,15 +1344,19 @@ fn validate_markers(p: &Profile) -> Result<()> {
                 validate_frame(frame)?;
             }
             if s.get("file").is_some() {
-                check_text(p.member(s, "file")?)?;
+                if let Some(profile) = profile {
+                    check_text(profile.member(s, "file")?)?;
+                }
             }
         }
     }
-    for entry in list(&p.body, "categories")
-        .iter()
-        .chain(list(&p.body["extraction"], "events"))
-    {
-        check_text(p.member(entry, "definition_file")?)?;
+    if let Some(profile) = profile {
+        for entry in list(body, "categories")
+            .iter()
+            .chain(list(&body["extraction"], "events"))
+        {
+            check_text(profile.member(entry, "definition_file")?)?;
+        }
     }
     Ok(())
 }

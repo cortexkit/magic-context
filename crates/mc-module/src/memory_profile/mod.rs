@@ -10,6 +10,7 @@ mod bundled;
 mod frames;
 mod history;
 mod load;
+mod preview;
 mod render;
 mod resolve;
 mod schema;
@@ -30,8 +31,11 @@ use sha2::{Digest, Sha256};
 pub(crate) use frames::FRAMES;
 pub(crate) use history::history_settings;
 pub(crate) use load::{load_chain, Package, Profile};
+pub use preview::pack_change_preview;
 pub(crate) use render::render;
-pub(crate) use resolve::{bundled_identity, chosen_pack_missing, prompt_profile, resolve};
+pub(crate) use resolve::{
+    bundled_identity, chosen_pack_missing, prompt_profile, resolve, stored_project_role_refusal,
+};
 pub use resolve::{MemoryContext, ProfilePin};
 pub(crate) use schema::is_category_tag;
 pub(crate) use stretch_prompts::{stretch_prompts, STRETCH_PROMPT_EPOCH};
@@ -140,6 +144,8 @@ fn regex_builds() -> usize {
 
 #[cfg(test)]
 pub(crate) mod desk_tests;
+#[cfg(test)]
+mod preview_tests;
 #[cfg(test)]
 mod render_tests;
 #[cfg(test)]

@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::load::Role;
 use super::{bundled, list, text, Package, Profile};
 use crate::memory_context::{ContextAnswer, ProjectContext, SessionContext};
 
@@ -98,6 +99,19 @@ pub(crate) fn resolve(
             }
         }
     }
+    // An agent pack overlays the project's pack. Until overlays are applied,
+    // work on the project's pack as if the agent part were missing.
+    let single_pin = pins.len() == 1;
+    pins.retain(|pin| {
+        if installed_pin(pin, installed).is_some_and(|p| p.role == Some(Role::Agent)) {
+            if single_pin {
+                context.profile.pin = Some(pin.clone());
+            }
+            false
+        } else {
+            true
+        }
+    });
     if pins.len() > 1 {
         context.profile.state = "conflict".into();
         context.profile.candidates = pins.iter().map(|p| text(p, "name").into()).collect();
@@ -149,22 +163,17 @@ pub(crate) fn resolve(
             } else {
                 Cow::Owned(packages[..first].iter().chain([package]).cloned().collect())
             };
-            if let Ok(profile) = bundled::kept_chain(&chain) {
+            if let Some(profile) = bundled::kept_chain(&chain)
+                .ok()
+                .filter(|p| is_project_role(p.role))
+            {
                 select(&mut context, &profile, "agent_pin");
                 return context;
             }
         }
-        if !packages.iter().any(|p| p.env["name"] == pin["name"]) {
-            if let Some(profile) = installed.iter().find(|p| {
-                p.name == text(pin, "name")
-                    && p.version == text(pin, "version")
-                    && p.packages
-                        .last()
-                        .is_some_and(|p| pin["manifest_sha256"] == bundled::pin_manifest_digest(p))
-            }) {
-                select(&mut context, profile, "agent_pin");
-                return context;
-            }
+        if let Some(profile) = installed_pin(pin, installed).filter(|p| is_project_role(p.role)) {
+            select(&mut context, profile, "agent_pin");
+            return context;
         }
         context.profile.state = "unavailable".into();
         context.profile.pin = Some(pin.clone());
@@ -184,7 +193,8 @@ pub(crate) fn resolve(
         .iter()
         .chain([&swe])
         .filter(|p| {
-            list(&p.body, "default_for").iter().any(|d| d == domain)
+            is_project_role(p.role)
+                && list(&p.body, "default_for").iter().any(|d| d == domain)
                 && list(&p.body, "serves").iter().any(|d| d == domain)
         })
         .collect();
@@ -200,6 +210,24 @@ pub(crate) fn resolve(
         }
     }
     context
+}
+
+fn is_project_role(role: Option<Role>) -> bool {
+    matches!(role, None | Some(Role::Project))
+}
+
+fn installed_pin<'a>(pin: &Value, installed: &'a [Profile]) -> Option<&'a Profile> {
+    let name = text(pin, "name");
+    if installed.is_empty() || bundled_position(name).is_some() {
+        return None;
+    }
+    installed.iter().find(|p| {
+        p.name == name
+            && p.version == text(pin, "version")
+            && p.packages
+                .last()
+                .is_some_and(|p| pin["manifest_sha256"] == bundled::pin_manifest_digest(p))
+    })
 }
 
 /// The profile a session's prompts render from: the one its memory context
@@ -223,7 +251,7 @@ pub(crate) fn prompt_profile(context: Option<&MemoryContext>) -> super::Result<P
     if let Some(at) = pin.name.as_deref().and_then(bundled_position) {
         return bundled::kept_chain(&bundled::packages()[..=at]);
     }
-    match installed_pack(pin) {
+    match installed_pack(pin).filter(|p| is_project_role(p.role)) {
         Some(profile) => Ok(profile),
         None => bundled::swe(),
     }
@@ -262,6 +290,14 @@ fn installed_pack(pin: &ProfilePin) -> Option<Profile> {
     super::installed().into_iter().find(|profile| {
         (&profile.name, &profile.version, &profile.digest) == (name, version, digest)
     })
+}
+
+pub(crate) fn stored_project_role_refusal(context: &MemoryContext) -> Option<&'static str> {
+    match installed_pack(&context.profile)?.role? {
+        Role::Project => None,
+        Role::Agent => Some("This session's stored memory pack has role agent and cannot be a project's memory pack"),
+        Role::Base => Some("This session's stored memory pack has role base and cannot be a project's memory pack"),
+    }
 }
 
 /// Whether `context` chose a pack that is not bundled and that this computer

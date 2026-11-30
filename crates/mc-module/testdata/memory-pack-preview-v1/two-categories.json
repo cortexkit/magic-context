@@ -1,0 +1,943 @@
+{
+  "request": {
+    "manifests": [
+      {
+        "body": {
+          "abstract": false,
+          "categories": [
+            {
+              "allowed_levels": [
+                "project",
+                "workspace"
+              ],
+              "decay_class": "drifting",
+              "default_level": "project",
+              "definition_file": "prompts/categories/places.historian.md",
+              "description": "places that matter to the user: where they are, what they are for, how to get in.",
+              "fact_shape": "assertion",
+              "guidance_hint": "a place",
+              "guidance_hint_light": "a place",
+              "id": "example.desk:places",
+              "mural_rgb": [
+                120,
+                84,
+                20
+              ],
+              "render_order": 2,
+              "routing_question": "Is this about a place?",
+              "sensitive": false,
+              "stream": "fact",
+              "tag": "PLACES",
+              "test": "Would I need this to find, reach or use this place again?",
+              "visibility": "own-profile"
+            },
+            {
+              "allowed_levels": [
+                "project"
+              ],
+              "decay_class": "stable",
+              "default_level": "project",
+              "definition_file": "prompts/categories/people.historian.md",
+              "description": "who someone in the user's life is: their role, relation to the user and how to reach them.",
+              "fact_shape": "assertion",
+              "guidance_hint": "a person",
+              "guidance_hint_light": "a person",
+              "id": "example.desk:people",
+              "mural_rgb": [
+                150,
+                40,
+                90
+              ],
+              "render_order": 0,
+              "routing_question": "Is this about a person?",
+              "sensitive": false,
+              "stream": "fact",
+              "tag": "PEOPLE",
+              "test": "Would I need this to recognise or address this person correctly next time?",
+              "visibility": "own-profile"
+            },
+            {
+              "allowed_levels": [
+                "project",
+                "workspace"
+              ],
+              "decay_class": "open_until_resolved",
+              "default_level": "project",
+              "definition_file": "prompts/categories/commitments.historian.md",
+              "description": "promises still to be kept: who owes what to whom, and by when.",
+              "fact_shape": "assertion",
+              "guidance_hint": "a promise",
+              "guidance_hint_light": "a promise",
+              "id": "example.desk:commitments",
+              "mural_rgb": [
+                20,
+                110,
+                140
+              ],
+              "render_order": 1,
+              "routing_question": "Is this about a promise?",
+              "sensitive": false,
+              "stream": "fact",
+              "tag": "COMMITMENTS",
+              "test": "Has the user promised this to someone, or someone to the user, and is it still open?",
+              "visibility": "own-profile"
+            }
+          ],
+          "default_for": [
+            "@example/domain-desk"
+          ],
+          "extends": "@cortexkit/memory-base",
+          "prompts": {
+            "dreamer/example.desk:classify-memories/system": {
+              "sections": [
+                {
+                  "file": "prompts/dreamer/classify-memories/system.md",
+                  "id": "body"
+                }
+              ]
+            },
+            "dreamer/example.desk:classify-memories/user": {
+              "sections": [
+                {
+                  "file": "prompts/dreamer/classify-memories/user.md",
+                  "id": "body"
+                }
+              ]
+            },
+            "dreamer/example.desk:curate/system": {
+              "sections": [
+                {
+                  "file": "prompts/dreamer/curate/system.md",
+                  "id": "body"
+                }
+              ]
+            },
+            "dreamer/example.desk:curate/user": {
+              "sections": [
+                {
+                  "file": "prompts/dreamer/curate/user.md",
+                  "id": "body"
+                }
+              ]
+            },
+            "dreamer/example.desk:verify/system": {
+              "sections": [
+                {
+                  "file": "prompts/dreamer/verify/system.md",
+                  "id": "body"
+                }
+              ]
+            },
+            "dreamer/example.desk:verify/user.broad": {
+              "sections": [
+                {
+                  "file": "prompts/dreamer/verify-broad/user.md",
+                  "id": "body"
+                }
+              ]
+            },
+            "dreamer/example.desk:verify/user.diff-evidence": {
+              "sections": [
+                {
+                  "file": "prompts/dreamer/verify/user.diff-evidence.md",
+                  "id": "body"
+                }
+              ]
+            }
+          },
+          "retention": {
+            "category_ttl_ms": {
+              "example.desk:commitments": 1209600000,
+              "example.desk:people": null,
+              "example.desk:places": null
+            }
+          },
+          "schema": "mc/memory-profile@1",
+          "serves": [
+            "@example/domain-desk"
+          ],
+          "tasks": [
+            {
+              "actions": [
+                "merge",
+                "shorten",
+                "split",
+                "archive"
+              ],
+              "categories": [
+                "example.desk:places",
+                "example.desk:people",
+                "example.desk:commitments"
+              ],
+              "enabled": true,
+              "evidence": [
+                "memory-pool"
+              ],
+              "id": "example.desk:curate",
+              "kind": "curate",
+              "prompts": {
+                "system": "dreamer/example.desk:curate/system",
+                "user": "dreamer/example.desk:curate/user"
+              },
+              "reads": [
+                "memory-pool"
+              ]
+            },
+            {
+              "actions": [
+                "mark-verified",
+                "update",
+                "archive",
+                "skip"
+              ],
+              "categories": [
+                "example.desk:places",
+                "example.desk:people",
+                "example.desk:commitments"
+              ],
+              "enabled": true,
+              "evidence": [
+                "repo-files",
+                "git"
+              ],
+              "id": "example.desk:verify",
+              "kind": "verify",
+              "prompts": {
+                "system": "dreamer/example.desk:verify/system",
+                "user": "dreamer/example.desk:verify/user.diff-evidence",
+                "user_without_diff": "dreamer/example.desk:verify/user.broad"
+              },
+              "reads": [
+                "memory-pool",
+                "repo-files",
+                "git"
+              ]
+            },
+            {
+              "actions": [
+                "set-importance",
+                "set-scope",
+                "set-shareable",
+                "set-safety-critical"
+              ],
+              "categories": [
+                "example.desk:places",
+                "example.desk:people",
+                "example.desk:commitments"
+              ],
+              "enabled": true,
+              "evidence": [
+                "memory-pool"
+              ],
+              "id": "example.desk:classify-memories",
+              "kind": "classify-memories",
+              "prompts": {
+                "system": "dreamer/example.desk:classify-memories/system",
+                "user": "dreamer/example.desk:classify-memories/user"
+              },
+              "reads": [
+                "memory-pool"
+              ]
+            }
+          ]
+        },
+        "files": [
+          {
+            "bytes": 499,
+            "path": "prompts/categories/commitments.historian.md",
+            "sha256": "d0ad330b90c5d4429001b771af65eafabba637a915dd2890e96a34e49c7cf329"
+          },
+          {
+            "bytes": 509,
+            "path": "prompts/categories/people.historian.md",
+            "sha256": "3c91e1185028d0cdd7e150e03b6eb11de0a9078cb0b07d631dd825326c2b523a"
+          },
+          {
+            "bytes": 473,
+            "path": "prompts/categories/places.historian.md",
+            "sha256": "1b88976e33fc5bfed674b3de62faee0597ad19d3d274526c14d4d6b316da14ae"
+          },
+          {
+            "bytes": 2238,
+            "path": "prompts/dreamer/classify-memories/system.md",
+            "sha256": "008cff85d23c4785d9935e4e20c62e151cce05956f831d78f47c68430e86cf0b"
+          },
+          {
+            "bytes": 192,
+            "path": "prompts/dreamer/classify-memories/user.md",
+            "sha256": "07276dfc113771e7f95fc7ff6c11fcfd1fe80afba10811cd42b302423166de06"
+          },
+          {
+            "bytes": 2641,
+            "path": "prompts/dreamer/curate/system.md",
+            "sha256": "e6a8e263057f19da8af0136d6b2583a19a1bfe2675bd14b8e7ef6229bc75611e"
+          },
+          {
+            "bytes": 106,
+            "path": "prompts/dreamer/curate/user.md",
+            "sha256": "ef09f686b6b021b4e68ace294d2da17c3aa5d0a748360fb31f05057957d247cb"
+          },
+          {
+            "bytes": 767,
+            "path": "prompts/dreamer/verify-broad/user.md",
+            "sha256": "b4c41232272e444b2a7f284c5cd3902f1ac0329a06333d5fee6c244a0710cbb2"
+          },
+          {
+            "bytes": 6092,
+            "path": "prompts/dreamer/verify/system.md",
+            "sha256": "2cb9991082613cb49a607ccd52b293ef29ba64111314283f49e9434ad0c06d36"
+          },
+          {
+            "bytes": 996,
+            "path": "prompts/dreamer/verify/user.diff-evidence.md",
+            "sha256": "241ad74512064230f24e7afe2ca2b34e795503f7a023b965654c9c22f99cdc4d"
+          }
+        ],
+        "kind": "memory-profile",
+        "license": "MIT",
+        "name": "@example/memory-desk",
+        "requires": {
+          "capabilities": [],
+          "packages": {
+            "@cortexkit/memory-base": "^1.0.0"
+          }
+        },
+        "schema": "ck-package/v1",
+        "source": "https://example.com/example/memory-desk",
+        "summary": "Test memory profile for a personal desk: the people, commitments and places in a person's life.",
+        "version": "1.0.0"
+      },
+      {
+        "body": {
+          "abstract": true,
+          "calibration": null,
+          "categories": [
+            {
+              "allowed_levels": [
+                "global",
+                "agent"
+              ],
+              "decay_class": "drifting",
+              "default_level": "global",
+              "definition_file": "prompts/categories/communication.historian.md",
+              "description": "how the user wants agents to talk to them in any work: length, tone, format, reply language, how much to explain.",
+              "fact_shape": "assertion",
+              "id": "base:communication",
+              "render_order": 0,
+              "sensitive": false,
+              "stream": "user-observation",
+              "tag": "COMMUNICATION",
+              "test": "Does this change how an agent should talk to the user — length, tone, format, language, or how much to explain?",
+              "visibility": "all-profiles"
+            },
+            {
+              "allowed_levels": [
+                "global",
+                "workspace",
+                "agent"
+              ],
+              "decay_class": "drifting",
+              "default_level": "global",
+              "definition_file": "prompts/categories/preferences.historian.md",
+              "description": "likes and dislikes the user holds everywhere, including design and visual taste.",
+              "fact_shape": "assertion",
+              "id": "base:preferences",
+              "render_order": 1,
+              "sensitive": false,
+              "stream": "user-observation",
+              "tag": "PREFERENCES",
+              "test": "Is this a like or dislike the user holds everywhere, one that should shape what an agent chooses or proposes?",
+              "visibility": "all-profiles"
+            },
+            {
+              "allowed_levels": [
+                "global",
+                "workspace",
+                "agent"
+              ],
+              "decay_class": "stable",
+              "default_level": "global",
+              "definition_file": "prompts/categories/boundaries.historian.md",
+              "description": "what the user wants to confirm before an agent acts, and what they never want done.",
+              "fact_shape": "assertion",
+              "id": "base:boundaries",
+              "render_order": 2,
+              "sensitive": false,
+              "stream": "user-observation",
+              "tag": "BOUNDARIES",
+              "test": "Would acting here without asking first break the user's trust?",
+              "visibility": "all-profiles"
+            },
+            {
+              "allowed_levels": [
+                "global",
+                "agent"
+              ],
+              "decay_class": "drifting",
+              "default_level": "global",
+              "definition_file": "prompts/categories/working-style.historian.md",
+              "description": "how the user works with agents whatever the task: pace, planning, review habits, decision style, feedback.",
+              "fact_shape": "assertion",
+              "id": "base:working-style",
+              "render_order": 3,
+              "sensitive": false,
+              "stream": "user-observation",
+              "tag": "WORKING_STYLE",
+              "test": "Does this describe how the user likes to work with an agent, whatever the task?",
+              "visibility": "all-profiles"
+            },
+            {
+              "allowed_levels": [
+                "global"
+              ],
+              "decay_class": "stable",
+              "default_level": "global",
+              "definition_file": "prompts/categories/identity.historian.md",
+              "description": "who the user is: name and form of address, time zone, languages, profession and current main focus.",
+              "fact_shape": "assertion",
+              "id": "base:identity",
+              "render_order": 4,
+              "sensitive": false,
+              "stream": "user-observation",
+              "tag": "IDENTITY",
+              "test": "Is this a stable fact about who the user is that any agent needs to address and serve them correctly?",
+              "visibility": "all-profiles"
+            }
+          ],
+          "decay_classes": [
+            {
+              "id": "stable",
+              "meaning": "True until contradicted (a name, a standing boundary, a load-bearing design reason)."
+            },
+            {
+              "id": "drifting",
+              "meaning": "Likely to change over months (tastes, current focus, tool choices, external limits that vendors lift)."
+            },
+            {
+              "id": "bounded",
+              "meaning": "Has a known validity window; hidden after it ends, history kept."
+            },
+            {
+              "id": "recurring",
+              "meaning": "Repeats by rule; freshness follows the next occurrence."
+            },
+            {
+              "id": "open_until_resolved",
+              "meaning": "Commitments and situations; ends on a resolution event, never silently."
+            },
+            {
+              "id": "dated_permanent",
+              "meaning": "Past milestones; constant freshness."
+            }
+          ],
+          "default_for": [],
+          "extends": null,
+          "extraction": {
+            "episode_types": [
+              "research",
+              "planning",
+              "decision",
+              "task",
+              "review",
+              "conversation"
+            ],
+            "events": [],
+            "primer_candidates": null
+          },
+          "main_agent": {
+            "memory_examples": []
+          },
+          "prompts": {
+            "dreamer/base:review-user-memories/system": {
+              "sections": [
+                {
+                  "file": "prompts/dreamer/review-user-memories/system.md",
+                  "id": "body"
+                }
+              ]
+            },
+            "dreamer/base:review-user-memories/user": {
+              "sections": [
+                {
+                  "file": "prompts/dreamer/review-user-memories/user.intro.md",
+                  "id": "intro"
+                },
+                {
+                  "id": "inputs",
+                  "mc": "dreamer/review-user-memories.input"
+                },
+                {
+                  "file": "prompts/dreamer/review-user-memories/user.safety-heading.md",
+                  "id": "safety-rules"
+                },
+                {
+                  "id": "safety-rules-body",
+                  "mc": "dreamer/review-user-memories.safety-rules"
+                },
+                {
+                  "file": "prompts/dreamer/review-user-memories/user.category-rules.md",
+                  "id": "category-rules"
+                },
+                {
+                  "id": "output",
+                  "mc": "dreamer/review-user-memories.output-contract"
+                }
+              ]
+            },
+            "historian/system": {
+              "sections": [
+                {
+                  "file": "prompts/historian/system/persona.md",
+                  "id": "persona"
+                },
+                {
+                  "file": "prompts/historian/system/how-magic-context-works.md",
+                  "id": "how-magic-context-works"
+                },
+                {
+                  "file": "prompts/historian/system/what-you-produce.md",
+                  "id": "what-you-produce"
+                },
+                {
+                  "file": "prompts/historian/system/world-experience-split.md",
+                  "id": "world-experience-split"
+                },
+                {
+                  "file": "prompts/historian/system/inputs.md",
+                  "id": "inputs"
+                },
+                {
+                  "id": "input-notation",
+                  "mc": "historian/input-notation"
+                },
+                {
+                  "file": "prompts/historian/system/compartment-boundaries.md",
+                  "id": "compartment-boundaries"
+                },
+                {
+                  "file": "prompts/historian/system/episode-type.md",
+                  "id": "episode-type"
+                },
+                {
+                  "file": "prompts/historian/system/boundary-other-rules.md",
+                  "id": "boundary-other-rules"
+                },
+                {
+                  "file": "prompts/historian/system/importance-bands.md",
+                  "id": "importance-bands"
+                },
+                {
+                  "file": "prompts/historian/system/importance-cross-check.md",
+                  "id": "importance-cross-check"
+                },
+                {
+                  "file": "prompts/historian/system/importance-trap.md",
+                  "id": "importance-trap"
+                },
+                {
+                  "file": "prompts/historian/system/tiers-voice-and-cross-tier.md",
+                  "id": "tiers-voice-and-cross-tier"
+                },
+                {
+                  "file": "prompts/historian/system/tiers-p1-to-p4.md",
+                  "id": "tiers-p1-to-p4"
+                },
+                {
+                  "file": "prompts/historian/system/p4-shapes.md",
+                  "id": "p4-shapes"
+                },
+                {
+                  "file": "prompts/historian/system/u-lines.md",
+                  "id": "u-lines"
+                },
+                {
+                  "file": "prompts/historian/system/anchor-decay.md",
+                  "id": "anchor-decay"
+                },
+                {
+                  "file": "prompts/historian/system/construction-order.md",
+                  "id": "construction-order"
+                },
+                {
+                  "file": "prompts/historian/system/facts-general-rules.md",
+                  "id": "facts-general-rules",
+                  "requires": "fact_categories"
+                },
+                {
+                  "file": "prompts/historian/system/time-and-certainty.md",
+                  "id": "time-and-certainty"
+                },
+                {
+                  "file": "prompts/historian/system/categories-intro.md",
+                  "id": "categories-intro",
+                  "requires": "fact_categories"
+                },
+                {
+                  "file": "prompts/historian/system/fact-category-definitions.md",
+                  "id": "fact-category-definitions",
+                  "requires": "fact_categories"
+                },
+                {
+                  "file": "prompts/historian/system/fact-routing-test.md",
+                  "id": "fact-routing-test",
+                  "requires": "fact_categories"
+                },
+                {
+                  "file": "prompts/historian/system/user-observations.md",
+                  "id": "user-observations",
+                  "requires": "user_categories"
+                },
+                {
+                  "file": "prompts/historian/system/user-observations-end.md",
+                  "id": "user-observations-end",
+                  "requires": "user_categories"
+                },
+                {
+                  "id": "output",
+                  "mc": "historian/output-contract"
+                }
+              ]
+            },
+            "historian/turn-one": {
+              "sections": [
+                {
+                  "id": "fact-anchors",
+                  "mc": "historian/turn-one.fact-anchors"
+                },
+                {
+                  "file": "prompts/historian/turn-one/scope.md",
+                  "id": "scope"
+                },
+                {
+                  "id": "anchor-format",
+                  "mc": "historian/turn-one.anchor-format"
+                }
+              ]
+            },
+            "historian/turn-two": {
+              "sections": [
+                {
+                  "file": "prompts/historian/turn-two/task.md",
+                  "id": "task"
+                },
+                {
+                  "id": "decisions",
+                  "mc": "historian/turn-two.decisions"
+                }
+              ]
+            },
+            "main-agent/system.memory-guidance.full": {
+              "sections": [
+                {
+                  "file": "prompts/main-agent/system.memory-guidance.full.md",
+                  "id": "body"
+                }
+              ]
+            },
+            "main-agent/system.memory-guidance.light": {
+              "sections": [
+                {
+                  "file": "prompts/main-agent/system.memory-guidance.light.md",
+                  "id": "body"
+                }
+              ]
+            },
+            "main-agent/system.memory-mural-guidance": {
+              "sections": [
+                {
+                  "file": "prompts/main-agent/system.memory-mural-guidance.md",
+                  "id": "body"
+                }
+              ]
+            }
+          },
+          "render_slots": [
+            {
+              "categories": [
+                "base:communication",
+                "base:preferences",
+                "base:boundaries",
+                "base:working-style",
+                "base:identity"
+              ],
+              "id": "about-the-user",
+              "layout": "flat-bullets",
+              "level": "global",
+              "tag": "user-profile"
+            }
+          ],
+          "retention": {
+            "category_ttl_ms": {
+              "base:boundaries": null,
+              "base:communication": null,
+              "base:identity": null,
+              "base:preferences": null,
+              "base:working-style": null
+            },
+            "default_ttl_ms": null,
+            "legacy_ttl_ms": {}
+          },
+          "schema": "mc/memory-profile@1",
+          "serves": [],
+          "tasks": [
+            {
+              "actions": [
+                "promote",
+                "update",
+                "dismiss",
+                "consume-candidates"
+              ],
+              "categories": [
+                "base:communication",
+                "base:preferences",
+                "base:boundaries",
+                "base:working-style",
+                "base:identity"
+              ],
+              "enabled": true,
+              "evidence": [
+                "historian-user-observations"
+              ],
+              "id": "base:review-user-memories",
+              "kind": "review-user-memories",
+              "prompts": {
+                "system": "dreamer/base:review-user-memories/system",
+                "user": "dreamer/base:review-user-memories/user"
+              },
+              "reads": [
+                "historian-user-observations",
+                "user-profile"
+              ]
+            }
+          ]
+        },
+        "files": [
+          {
+            "bytes": 770,
+            "path": "prompts/categories/boundaries.historian.md",
+            "sha256": "22f3263b8c2139c1d065d40db0c3c69735af213e53689852ea0eeb94525fd60d"
+          },
+          {
+            "bytes": 807,
+            "path": "prompts/categories/communication.historian.md",
+            "sha256": "646e8f9be50808f423c2173b4794e9cd863ba86b78cd9a960caea8729d1d93d7"
+          },
+          {
+            "bytes": 827,
+            "path": "prompts/categories/identity.historian.md",
+            "sha256": "5fe7a3957182a53a7840d10e23876c499f3c658cf8f8a034e35769ec6e661cc7"
+          },
+          {
+            "bytes": 804,
+            "path": "prompts/categories/preferences.historian.md",
+            "sha256": "d9493bdd3d984eb50ece8f57078981c37100f6b6c3d3ac6ab78dfb146ae516b0"
+          },
+          {
+            "bytes": 798,
+            "path": "prompts/categories/working-style.historian.md",
+            "sha256": "1b0a88adc4bd190a5ff473f7ff78dd879c6343d2b30db9503295b1d7abacaf12"
+          },
+          {
+            "bytes": 733,
+            "path": "prompts/dreamer/review-user-memories/system.md",
+            "sha256": "f913d7a07417781ad68b665d0289e982884d7827de71d1a02ae349a25fd0ac9d"
+          },
+          {
+            "bytes": 859,
+            "path": "prompts/dreamer/review-user-memories/user.category-rules.md",
+            "sha256": "35ebeb845f9b28dfc14d2e89a35f84bc94fbf32255c7b31f863dedb6b7171821"
+          },
+          {
+            "bytes": 182,
+            "path": "prompts/dreamer/review-user-memories/user.intro.md",
+            "sha256": "8b77da50668ae85e7e0d52bd8d71cef55034f1192e8ca1d8f5f00a6a88fdb0ac"
+          },
+          {
+            "bytes": 43,
+            "path": "prompts/dreamer/review-user-memories/user.safety-heading.md",
+            "sha256": "5412550a259f6485110f48bbf41274403e33799c770985c4cb2ab2e98f0c98b5"
+          },
+          {
+            "bytes": 1929,
+            "path": "prompts/historian/system/anchor-decay.md",
+            "sha256": "e923ec6b34bed5efa1c0dbb7485863915a3b591ad5a90e93eac76e5fb12667f1"
+          },
+          {
+            "bytes": 752,
+            "path": "prompts/historian/system/boundary-other-rules.md",
+            "sha256": "ad9b0340c4c6d27ef14fd139eadb21c708349972a072b753cf9c3a93145286c6"
+          },
+          {
+            "bytes": 543,
+            "path": "prompts/historian/system/categories-intro.md",
+            "sha256": "dff4423c93d67f7c6f0ea95fb08dfa925a1c9d615e1a5a2d6639799b6b45a762"
+          },
+          {
+            "bytes": 1781,
+            "path": "prompts/historian/system/compartment-boundaries.md",
+            "sha256": "0e9a5fda6123b9a8cc670564602e55aec98045ebd1b05b63f2d554708c118364"
+          },
+          {
+            "bytes": 1286,
+            "path": "prompts/historian/system/construction-order.md",
+            "sha256": "b83c57038e348c2d416b8915cb579af2f42ea858147677ef1a366963c26656d6"
+          },
+          {
+            "bytes": 827,
+            "path": "prompts/historian/system/episode-type.md",
+            "sha256": "bc25395461fc2b043c5a1032365147859c837ad0df5b5d0f5da1733f04af24ed"
+          },
+          {
+            "bytes": 40,
+            "path": "prompts/historian/system/fact-category-definitions.md",
+            "sha256": "0227b844463fde85272560d94d39621990b6fd3410c2f3f91d516c2490f12bed"
+          },
+          {
+            "bytes": 386,
+            "path": "prompts/historian/system/fact-routing-test.md",
+            "sha256": "d1a09057bfc28c6cc5068f3f197c6b71c6cf0262f0087f02e8f91ef08c1cada0"
+          },
+          {
+            "bytes": 1981,
+            "path": "prompts/historian/system/facts-general-rules.md",
+            "sha256": "91f56aa860064dfb70b9fd4ce075d286441c2691bca64b7413148be00f376c3f"
+          },
+          {
+            "bytes": 1482,
+            "path": "prompts/historian/system/how-magic-context-works.md",
+            "sha256": "5a7e7b841c0ef8396d8443c61555d3f749c3813fc1dd2149231e82ead119797e"
+          },
+          {
+            "bytes": 2176,
+            "path": "prompts/historian/system/importance-bands.md",
+            "sha256": "81193e070be71e676f4090a3d1255cdb9aa3d7b92d0c625af098ec0bf9bba461"
+          },
+          {
+            "bytes": 651,
+            "path": "prompts/historian/system/importance-cross-check.md",
+            "sha256": "9b8d8dcc565870671b75c1e2c92444d9bd2e8b7c2ec49846f014ea07ecbbd6d0"
+          },
+          {
+            "bytes": 757,
+            "path": "prompts/historian/system/importance-trap.md",
+            "sha256": "3c81a3a3ddde99f198d1bd13ee12ed155db8c24df165f6e57eb4e64449ae6dce"
+          },
+          {
+            "bytes": 1503,
+            "path": "prompts/historian/system/inputs.md",
+            "sha256": "5b9288f312c890ab992e1238c699cbf06160e1cf3c082b9e6b30cc1edb356adc"
+          },
+          {
+            "bytes": 2396,
+            "path": "prompts/historian/system/p4-shapes.md",
+            "sha256": "00af1b1ed0cbbc67a83f0f614fe9aa076940780e636dc9b2b76e8efc531f43a4"
+          },
+          {
+            "bytes": 892,
+            "path": "prompts/historian/system/persona.md",
+            "sha256": "ff14c11d95a2fdcb79ed7e6e9fd5238e29dec68a9fc3f8ab92e8bb46a12b9448"
+          },
+          {
+            "bytes": 3051,
+            "path": "prompts/historian/system/tiers-p1-to-p4.md",
+            "sha256": "d80da1234fa3440ad80f1cc01f55c49531b66d400c3ae6ecc4ba944609785c3c"
+          },
+          {
+            "bytes": 2153,
+            "path": "prompts/historian/system/tiers-voice-and-cross-tier.md",
+            "sha256": "356731eddba0743b1b8d74466712aa7f1be3926f35ed3bec87e99fdcb055a641"
+          },
+          {
+            "bytes": 1378,
+            "path": "prompts/historian/system/time-and-certainty.md",
+            "sha256": "8aee729ff94574e83111ed2a2c13ffd925bf8f129ec50fbc7e820008f3b493cf"
+          },
+          {
+            "bytes": 8380,
+            "path": "prompts/historian/system/u-lines.md",
+            "sha256": "8218a5b9fcef4a2b29fa1edd3f9a7862966ec27582d86ed741d923907bb006c7"
+          },
+          {
+            "bytes": 5,
+            "path": "prompts/historian/system/user-observations-end.md",
+            "sha256": "fb9f586eb6a7d7113a63492f0f563b1b46c410e47f561c4fd527ca2e35f232fe"
+          },
+          {
+            "bytes": 1877,
+            "path": "prompts/historian/system/user-observations.md",
+            "sha256": "ee8ddd12b97b2757f3de937b265a4d6e83d0813b392440d1b79522da90b868bc"
+          },
+          {
+            "bytes": 986,
+            "path": "prompts/historian/system/what-you-produce.md",
+            "sha256": "15aeab9c569e12de0ef87caa1e24bdbb4564736e5538bbd12eee73b1e2556410"
+          },
+          {
+            "bytes": 902,
+            "path": "prompts/historian/system/world-experience-split.md",
+            "sha256": "fbe192b295f4f7f9737a8fdb78e8ed67053af90464c751059163fa13591fba4a"
+          },
+          {
+            "bytes": 215,
+            "path": "prompts/historian/turn-one/scope.md",
+            "sha256": "1bb36c369c413b6b5290c091a01dcf652afa39de16e40726317dfd777beccc7f"
+          },
+          {
+            "bytes": 74,
+            "path": "prompts/historian/turn-two/task.md",
+            "sha256": "23b1fb61918324bd3a741c26c3aadcc845fbf4773b9501e071599c2cc24cddf9"
+          },
+          {
+            "bytes": 380,
+            "path": "prompts/main-agent/system.memory-guidance.full.md",
+            "sha256": "2a866998ff2a8de9f7931acb0e86c6ca52b6a5c6eb57e4ef809cc858ed4e0325"
+          },
+          {
+            "bytes": 280,
+            "path": "prompts/main-agent/system.memory-guidance.light.md",
+            "sha256": "52e0d65a14f81d56630a4eb80152057f257be7bf185f8a18cff4ab2edc9cb9ad"
+          },
+          {
+            "bytes": 338,
+            "path": "prompts/main-agent/system.memory-mural-guidance.md",
+            "sha256": "406e409997d2a58ce2a097bf25beb173b5f9d6b8b2592177c434b7df4f0df0e1"
+          }
+        ],
+        "kind": "memory-profile",
+        "license": "MIT",
+        "name": "@cortexkit/memory-base",
+        "requires": {
+          "capabilities": [],
+          "packages": {}
+        },
+        "schema": "ck-package/v1",
+        "source": "https://github.com/cortexkit/magic-context",
+        "summary": "Base memory profile: the global user categories, the one user-memory review, and the domain-neutral historian sections every CortexKit memory profile builds on.",
+        "version": "1.1.0"
+      }
+    ],
+    "project_id": "pj-sample",
+    "schema": 1
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "op": "memory.pack_change_preview",
+      "project_id": "pj-sample",
+      "schema": 1,
+      "unmaintained": {
+        "by_category": [
+          {
+            "id": "swe:architecture",
+            "memories": 1
+          },
+          {
+            "id": "swe:naming",
+            "memories": 2
+          }
+        ],
+        "memories": 3
+      }
+    }
+  }
+}

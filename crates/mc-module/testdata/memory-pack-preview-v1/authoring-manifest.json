@@ -1,0 +1,42 @@
+{
+  "request": {
+    "manifests": [
+      {
+        "body": {
+          "abstract": false,
+          "extends": "@cortexkit/memory-base",
+          "role": "project",
+          "schema": "mc/memory-profile@1",
+          "serves": [
+            "@example/domain-project"
+          ]
+        },
+        "kind": "memory-profile",
+        "license": "MIT",
+        "name": "@example/memory-project",
+        "requires": {
+          "capabilities": [],
+          "packages": {
+            "@cortexkit/memory-base": "^1"
+          }
+        },
+        "schema": "ck-package/v1",
+        "source": "https://example.com/pack",
+        "summary": "A sample project memory pack.",
+        "version": "1.0.0"
+      }
+    ],
+    "project_id": "pj-sample",
+    "schema": 1
+  },
+  "response": {
+    "error": {
+      "code": "manifest_unreadable",
+      "detail": {
+        "index": 0,
+        "reason": "invalid ck-package/v1 envelope fields"
+      },
+      "message": "The proposed memory pack could not be read."
+    }
+  }
+}

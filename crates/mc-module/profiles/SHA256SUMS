@@ -91,4 +91,4 @@ e56ba8093ea8915ed5da1a4e8ad65458a7348a998e6c1589311d2e7d4f49e37e  memory-swe/pro
 578813d5bef79651763b97ca2fa73084b7b9e613bf0b41e70db2f08dbee20e72  memory-swe/prompts/historian/system/user-observations-swe.md
 d2c5e2bd0ca533f012a1abe735ee99c0ca11e12305298f05c5681c7a3e088d52  memory-swe/prompts/historian/system/what-you-produce.md
 b40a5aedce6f8a8affd939f263c912dfbf016d9b1b055d309db59aeb21d78a38  memory-swe/prompts/historian/system/world-experience-split.md
-77a7e1225b3377e115c5692a2a68d32e8ab2b23a58d81893b06fe3df1c0c8051  schema/mc-memory-profile-v1.schema.json
+e56f95c9ae799751a17867bdd7925fe1d4c4218db87771fa973e77cfea6d5f5d  schema/mc-memory-profile-v1.schema.json

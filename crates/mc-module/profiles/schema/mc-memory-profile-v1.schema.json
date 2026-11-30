@@ -4,9 +4,10 @@
   "title": "Body of a ck-package/v1 package whose kind is memory-profile",
   "type": "object",
   "additionalProperties": false,
-  "required": ["schema", "abstract", "extends", "serves", "default_for"],
+  "required": ["schema", "abstract", "extends", "serves"],
   "properties": {
     "schema": { "const": "mc/memory-profile@1" },
+    "role": { "type": "string", "enum": ["project", "agent", "base"] },
     "abstract": { "type": "boolean" },
     "extends": { "anyOf": [{ "$ref": "#/$defs/packageName" }, { "type": "null" }] },
     "serves": { "type": "array", "maxItems": 32, "uniqueItems": true, "items": { "$ref": "#/$defs/packageName" } },
@@ -77,6 +78,14 @@
     }
   },
   "allOf": [
+    {
+      "if": { "not": { "required": ["role"] } },
+      "then": { "required": ["default_for"] }
+    },
+    {
+      "if": { "required": ["role"], "properties": { "role": { "enum": ["agent", "base"] } } },
+      "then": { "properties": { "default_for": { "maxItems": 0 } } }
+    },
     {
       "if": { "properties": { "extends": { "type": "null" } } },
       "then": { "required": ["decay_classes", "categories", "extraction", "calibration", "tasks", "retention", "render_slots", "main_agent", "prompts"] }
