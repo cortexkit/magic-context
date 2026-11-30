@@ -720,7 +720,10 @@ impl Session {
                     self.drain.release(reservation);
                 }
                 self.restore_floor_lift(lift);
-                // A run started at emergency usage was that history's one try.
+                // At 95% of the window or more, a session inside an account
+                // wait gets one summary try per history. A run that started
+                // there records the newest request as the history it tried,
+                // so the next such try waits for newer history.
                 let emergency_at = emergency
                     .then(|| crate::neutral::last_request_entry(self.index.entries()))
                     .flatten()
