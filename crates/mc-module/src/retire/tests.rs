@@ -3,12 +3,18 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "attribution_tests.rs"]
+mod attribution_tests;
+#[path = "check_tests.rs"]
+mod check_tests;
 #[path = "delete_tests.rs"]
 mod delete_tests;
 #[path = "fixture_tests.rs"]
 pub(crate) mod fixture_tests;
 #[path = "scrub_tests.rs"]
 mod scrub_tests;
+#[path = "support_tests.rs"]
+pub(crate) mod support_tests;
 #[path = "tables_tests.rs"]
 mod tables_tests;
 #[path = "wire_tests.rs"]

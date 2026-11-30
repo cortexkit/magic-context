@@ -152,14 +152,26 @@ impl<R: Registry, H: Host> Retire<R, H> {
         self.bump();
         loop {
             self.wake.notified().await;
-            let full = self.full.swap(false, Ordering::SeqCst);
-            let repeats = std::mem::take(&mut *self.repeats.lock().expect("retire repeats"));
-            if full {
-                self.check().await;
-            } else {
-                for agent in repeats {
-                    self.repeat(&agent).await;
+            self.step().await;
+        }
+    }
+
+    /// The work one wake-up asks for: a full check when one is due, which
+    /// also answers every due repeat question, else the due repeats.
+    pub(crate) async fn step(self: &Arc<Self>) {
+        let full = self.full.swap(false, Ordering::SeqCst);
+        let repeats = std::mem::take(&mut *self.repeats.lock().expect("retire repeats"));
+        if full {
+            {
+                let mut scheduled = self.scheduled.lock().expect("retire schedule");
+                for agent in &repeats {
+                    scheduled.remove(agent);
                 }
+            }
+            self.check().await;
+        } else {
+            for agent in repeats {
+                self.repeat(&agent).await;
             }
         }
     }
@@ -287,8 +299,10 @@ impl<R: Registry, H: Host> Retire<R, H> {
         }
         let this = Arc::clone(self);
         let agent = agent.to_owned();
+        // The deadline counts from now, not from when the task first runs.
+        let deadline = tokio::time::Instant::now() + delay;
         tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
+            tokio::time::sleep_until(deadline).await;
             this.repeats.lock().expect("retire repeats").insert(agent);
             this.wake.notify_one();
         });
