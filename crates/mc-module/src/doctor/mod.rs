@@ -2,6 +2,7 @@
 
 #[cfg_attr(windows, path = "files_windows.rs")]
 mod files;
+mod packs;
 mod stores;
 #[cfg(all(test, unix))]
 mod tests;

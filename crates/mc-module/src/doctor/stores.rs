@@ -81,6 +81,8 @@ pub(super) fn check_with_open(
     let mut unreadable = Vec::new();
     let mut in_use = Vec::new();
     let sessions_header = header(data, SESSION_DB);
+    let sessions_current =
+        matches!(&sessions_header, Ok(Some(found)) if *found == crate::store::SCHEMA_VERSION);
     match sessions_header {
         Ok(Some(found)) if found > crate::store::SCHEMA_VERSION => {
             findings.push(finding(
@@ -100,7 +102,20 @@ pub(super) fn check_with_open(
         _ => (),
     }
     if !scan.expired(budget) {
-        let sessions = data.sidecars(SESSION_DB);
+        let mut sessions = data.sidecars(SESSION_DB);
+        if sessions_current
+            && !read_closed_store(
+                data,
+                SESSION_DB,
+                &mut sessions,
+                budget,
+                &mut scan,
+                immutable,
+                |conn| super::packs::read(&conn, budget, findings),
+            )
+        {
+            record_unreadable(data, &mut unreadable, "sessions", SESSION_DB);
+        }
         sidecar_evidence(
             data,
             SESSION_DB,
@@ -117,41 +132,16 @@ pub(super) fn check_with_open(
         }
         if !scan.expired(budget) {
             let mut context = data.sidecars(CONTEXT_DB);
-            if context.clear() && !scan.expired(budget) {
-                match context_guard(data) {
-                    Ok(Some(_guard)) if !scan.expired(budget) => {
-                        let conn = open(&data.path.join(CONTEXT_DB));
-                        // Skip SQL if a writer appeared after the first probe.
-                        // Immutable mode prevents writes, not a torn read of a live store.
-                        if !scan.expired(budget) {
-                            context = data.sidecars(CONTEXT_DB);
-                            if context.clear() && !scan.expired(budget) {
-                                match conn.and_then(|mut conn| {
-                                    read_context(
-                                        &mut conn,
-                                        budget,
-                                        unix_ms,
-                                        sessions.clear(),
-                                        findings,
-                                    )
-                                }) {
-                                    Ok(()) => (),
-                                    Err(_) if scan.expired(budget) => (),
-                                    Err(_) => record_unreadable(
-                                        data,
-                                        &mut unreadable,
-                                        "context",
-                                        CONTEXT_DB,
-                                    ),
-                                }
-                            }
-                        }
-                    }
-                    #[cfg(windows)]
-                    Err(error) if super::files::is_reparse_error(&error) => scan.lookup_failed += 1,
-                    Err(_) => record_unreadable(data, &mut unreadable, "context", CONTEXT_DB),
-                    _ => (),
-                }
+            if !read_closed_store(
+                data,
+                CONTEXT_DB,
+                &mut context,
+                budget,
+                &mut scan,
+                open,
+                |mut conn| read_context(&mut conn, budget, unix_ms, sessions.clear(), findings),
+            ) {
+                record_unreadable(data, &mut unreadable, "context", CONTEXT_DB);
             }
             sidecar_evidence(
                 data,
@@ -197,6 +187,38 @@ pub(super) fn check_with_open(
     }
     scan.expired(budget);
     scan
+}
+
+/// Return false only for an unreadable store, not for a live or absent one.
+fn read_closed_store(
+    data: &DataDir,
+    db: &str,
+    sidecars: &mut Sidecars,
+    budget: &Budget,
+    scan: &mut StoreScan,
+    open: impl FnOnce(&Path) -> rusqlite::Result<Connection>,
+    read: impl FnOnce(Connection) -> rusqlite::Result<()>,
+) -> bool {
+    if sidecars.clear() && !scan.expired(budget) {
+        match store_guard(data, db) {
+            Ok(Some(_guard)) if !scan.expired(budget) => {
+                let conn = open(&data.path.join(db));
+                // Immutable mode prevents writes, not a torn read of a live store.
+                // Recheck for a writer before touching any SQL.
+                if !scan.expired(budget) {
+                    *sidecars = data.sidecars(db);
+                    if sidecars.clear() && !scan.expired(budget) {
+                        return conn.and_then(read).is_ok() || scan.expired(budget);
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Err(error) if super::files::is_reparse_error(&error) => scan.lookup_failed += 1,
+            Err(_) => return false,
+            _ => (),
+        }
+    }
+    true
 }
 
 fn sidecar_evidence(
@@ -273,13 +295,13 @@ fn open_store(data: &DataDir, db: &str) -> io::Result<Option<File>> {
 }
 
 #[cfg(unix)]
-fn context_guard(data: &DataDir) -> io::Result<Option<()>> {
-    header(data, CONTEXT_DB).map(|version| version.map(|_| ()))
+fn store_guard(data: &DataDir, db: &str) -> io::Result<Option<()>> {
+    header(data, db).map(|version| version.map(|_| ()))
 }
 
 #[cfg(windows)]
-fn context_guard(data: &DataDir) -> io::Result<Option<File>> {
-    let Some(mut file) = open_store(data, CONTEXT_DB)? else {
+fn store_guard(data: &DataDir, db: &str) -> io::Result<Option<File>> {
+    let Some(mut file) = open_store(data, db)? else {
         return Ok(None);
     };
     // Keep the non-share-delete handle while SQLite opens this path so the

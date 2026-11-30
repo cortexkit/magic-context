@@ -108,6 +108,83 @@ fn healthy_and_uninitialized_data_report_no_findings() {
 }
 
 #[test]
+fn a_closed_store_reports_one_warning_per_refused_project_with_the_shared_reason() {
+    use crate::memory_categories::pack_state_tests::{context, reports};
+    use cortexkit_role_compaction::read::SessionRef;
+
+    let f = Fixture::healthy();
+    let store = Store::open(&f.data.join(SESSION_DB)).unwrap();
+    let key = |id: &str| SessionRef::new("runner", "harness", id);
+    for (state, _) in reports() {
+        let project = format!("pj-{state}");
+        store.keep_memory_context(&key(&format!("old-{state}")), context("conflict", &project));
+        store.keep_memory_context(&key(state), context(state, &project));
+    }
+    drop(store);
+
+    let findings = f.findings();
+    assert_eq!(findings.len(), 4, "{findings:?}");
+    for (state, expected) in reports()
+        .into_iter()
+        .filter(|(state, _)| *state != "chosen")
+    {
+        let reason = expected["reason"].as_str().unwrap();
+        let summary = format!("{state}: {reason}; memories are not saved and nightly tasks do not run for this project. See session state in the apps or the module startup log.");
+        let matching: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.summary() == summary)
+            .collect();
+        assert_eq!(matching.len(), 1, "{state}: {findings:?}");
+        let id = format!("memory.pack_refused.pj-{state}");
+        assert_eq!(matching[0].id().as_str(), id);
+        assert_eq!(matching[0].severity(), Severity::Warning);
+        assert_eq!(
+            expect(&findings, &id, Severity::Warning)["project"],
+            format!("pj-{state}")
+        );
+    }
+    let encoded = serde_json::to_vec(&CheckOutput::new(findings.clone()).unwrap()).unwrap();
+    assert_eq!(CheckOutput::decode(&encoded).unwrap().findings(), findings);
+}
+
+#[test]
+fn a_refused_project_with_a_non_wire_id_uses_a_stable_fallback_and_keeps_the_id_as_evidence() {
+    use crate::memory_categories::pack_state_tests::context;
+
+    let f = Fixture::healthy();
+    let store = Store::open(&f.data.join(SESSION_DB)).unwrap();
+    let key = cortexkit_role_compaction::read::SessionRef::new("runner", "harness", "refused");
+    store.keep_memory_context(&key, context("blocked", "legacy/Project"));
+    drop(store);
+    let findings = f.findings();
+    let details = expect(
+        &findings,
+        "memory.pack_refused.27120b7c8282c14d",
+        Severity::Warning,
+    );
+    assert_eq!(details["project"], "legacy/Project");
+    assert_eq!(details["pack_state"], "blocked");
+}
+
+#[test]
+fn a_live_sessions_store_reports_in_use_without_pack_findings() {
+    use crate::memory_categories::pack_state_tests::{context, PROJECT};
+
+    let f = Fixture::healthy();
+    let store = Store::open(&f.data.join(SESSION_DB)).unwrap();
+    let key = cortexkit_role_compaction::read::SessionRef::new("runner", "harness", "refused");
+    store.keep_memory_context(&key, context("blocked", PROJECT));
+    // Checkpoint the blocked context so even an immutable read could see it.
+    drop(store);
+    let store = Store::open(&f.data.join(SESSION_DB)).unwrap();
+    store.keep_memory_context(&key, context("blocked", PROJECT));
+    let findings = f.findings();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    let evidence = expect(&findings, "store.in_use", Severity::Info);
+    assert_eq!(evidence["sessions_version_may_be_stale"], true);
+}
+
+#[test]
 fn context_too_new_uses_the_ledger_not_the_header() {
     let f = Fixture::healthy();
     let conn = f.context();
