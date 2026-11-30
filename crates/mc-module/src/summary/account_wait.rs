@@ -18,6 +18,8 @@
 //! unresolved facts for a later summary's second turn, and the session's next
 //! summary does not wait for them.
 
+use std::time::Duration;
+
 use cortexkit_role_llm_runner::awaits::AwaitParty;
 use cortexkit_role_llm_runner::errors;
 use cortexkit_role_llm_runner::run::{RunError, RunReason, RunResult};
@@ -41,6 +43,7 @@ pub const MAX_WAIT_MS: i64 = 6 * 60 * 60 * 1000;
 /// route before its stated reset time.
 pub const MAX_ROUTING_WAIT_MS: i64 = 60 * 60 * 1000;
 const MAX_RESELECT_WAIT_MS: i64 = 15 * 60 * 1000;
+pub(super) const MAX_RETRY_HINT: Duration = Duration::from_secs(30);
 const MAX_REFUSED_ROUTES: usize = 4;
 /// The shortest wait. A hint of zero, or a reset time already past (a
 /// runner with a stale clock or quota record), would otherwise let every
@@ -113,6 +116,32 @@ fn runner_refusal(code: &str, credential_id: Option<&str>) -> Option<RunnerAccou
 }
 
 impl AccountWait {
+    /// Routing has not chosen a route, so the caller can retry without
+    /// counting a failure for the send that was never made.
+    pub(crate) fn of_routing_not_ready(
+        error: &routing::RouteError,
+        send: SendKind,
+        now_ms: i64,
+    ) -> Option<Self> {
+        if error.code != "routing_not_ready" {
+            return None;
+        }
+        let retry_ms = error
+            .detail
+            .as_ref()
+            .and_then(|detail| detail.get("retry_after_ms"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1_000);
+        let delay = Duration::from_millis(retry_ms).min(MAX_RETRY_HINT);
+        Some(Self {
+            code: error.code.clone(),
+            until_ms: now_ms.saturating_add(delay.as_millis() as i64),
+            at_ms: now_ms,
+            send,
+            refusal: None,
+        })
+    }
+
     /// Routing can refuse before any child starts. A stated recovery time
     /// wins for any reason; only quota, blocked accounts and full capacity
     /// wait without one. Routing always states a time for full capacity

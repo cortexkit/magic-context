@@ -21,7 +21,7 @@ use cortexkit_role_llm_runner::send::SendRequest;
 use serde_json::{json, Map, Value};
 
 use super::account_wait::{
-    caller_next_ms, refusal_retry_after_secs, AccountWait, Reselect, SendKind,
+    caller_next_ms, refusal_retry_after_secs, AccountWait, Reselect, SendKind, MAX_RETRY_HINT,
 };
 use super::two_pass::turn_one;
 use super::{chunk, fit};
@@ -352,16 +352,10 @@ async fn run_inner<C: RunnerClient + Router>(
                     // Waiting charges no failure, so a fallback refusal must not
                     // erase the route failure that made the fallback necessary.
                     if paid_failure.is_none() && failure.is_none() {
-                        if error.code == "routing_not_ready" {
-                            // Routing has not chosen anything, so no send ran.
-                            let retry_ms = error
-                                .detail
-                                .as_ref()
-                                .and_then(|detail| detail.get("retry_after_ms"))
-                                .and_then(Value::as_u64)
-                                .unwrap_or(1_000);
-                            let delay = Duration::from_millis(retry_ms).min(MAX_RETRY_HINT);
-                            return Err(never_ran_after(&error.code, SendKind::TurnOne, delay));
+                        if let Some(wait) =
+                            AccountWait::of_routing_not_ready(&error, SendKind::TurnOne, now_ms())
+                        {
+                            return Err(SummaryError::NeverRan(wait));
                         }
                         if let Some(wait) =
                             AccountWait::of_routing(&error, SendKind::TurnOne, now_ms())
@@ -1816,15 +1810,11 @@ async fn queued_timeout<C: RunnerClient>(
 /// the one-minute minimum delay for account waits. An unavailable host gets bounded
 /// probes at the existing transient backoff, not a retry on every notice.
 fn never_ran(code: &str, send: SendKind) -> SummaryError {
-    never_ran_after(code, send, backoff(MAX_RETRIES - 1))
-}
-
-fn never_ran_after(code: &str, send: SendKind, delay: Duration) -> SummaryError {
     let at_ms = now_ms();
     SummaryError::NeverRan(AccountWait {
         code: code.to_owned(),
         at_ms,
-        until_ms: at_ms.saturating_add(delay.as_millis() as i64),
+        until_ms: at_ms.saturating_add(backoff(MAX_RETRIES - 1).as_millis() as i64),
         send,
         refusal: None,
     })
@@ -2031,8 +2021,6 @@ fn send_error(error: &crate::client::ClientError) -> String {
         format!("session.send: {error:?}")
     }
 }
-
-const MAX_RETRY_HINT: Duration = Duration::from_secs(30);
 
 /// The least wait the runner asked for before a retry, or `None` when it
 /// asked for more than 30 seconds: a long provider cooldown is a reason to

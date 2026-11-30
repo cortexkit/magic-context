@@ -302,8 +302,10 @@ async fn run_inner<C: RunnerClient + Router>(
                     // A wait after a failed model would hide the failure that
                     // made the fallback necessary.
                     if paid_failure.is_none() && failure.is_none() {
+                        let now = now_ms();
                         if let Some(wait) =
-                            AccountWait::of_routing(&error, SendKind::Dream, now_ms())
+                            AccountWait::of_routing_not_ready(&error, SendKind::Dream, now)
+                                .or_else(|| AccountWait::of_routing(&error, SendKind::Dream, now))
                         {
                             return Err(TaskError::AccountWait(wait, total.map(Box::new)));
                         }
