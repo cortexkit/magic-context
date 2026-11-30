@@ -267,7 +267,7 @@ fn with_context<T>(
         root: store.root(),
     };
     body(&TaskContext {
-        db: &store.db,
+        db: (&store.db).into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,
@@ -1770,7 +1770,7 @@ impl Store {
         Curate
             .plan_batches(
                 &TaskContext {
-                    db: &self.db,
+                    db: (&self.db).into(),
                     owner: &owner,
                     profile: &profile,
                     declaration: &declaration,

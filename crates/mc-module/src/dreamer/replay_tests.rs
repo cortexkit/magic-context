@@ -365,7 +365,7 @@ fn with_context<T>(db: &ContextDb, project: &str, body: impl FnOnce(&TaskContext
         root: format!("/replay/{project}"),
     };
     body(&TaskContext {
-        db,
+        db: db.into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,

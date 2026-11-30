@@ -941,19 +941,19 @@ fn a_reply_is_not_applied_once_the_lock_passed_to_another_writer() {
         steps: None,
         has_tool_result: false,
     };
-    assert_eq!(
-        apply(
-            &db,
-            std::slice::from_ref(&owner),
-            "this",
-            &FakeBatch(0),
-            Some(&reply),
-            1,
-            &[],
-            &|| Ok(()),
-        ),
-        Ok(Ok(None))
-    );
+    let engine = Engine::new("this", Vec::new());
+    let gate = Gate {
+        owner: &owner,
+        carrier: PROJECT,
+        locks: std::slice::from_ref(&owner),
+        run_id: 1,
+        gens: &[],
+        window: &|| Ok(()),
+    };
+    assert!(matches!(
+        engine.commit(&db, &gate, |tx| FakeBatch(0).apply(tx, &reply, 1)),
+        Gated::LockLost
+    ));
     let written: bool = db
         .with_connection(|conn| {
             conn.query_row(
@@ -1298,19 +1298,18 @@ fn a_batch_the_dreamer_applies_names_its_run_in_the_outbox() {
         steps: None,
         has_tool_result: false,
     };
-    let applied = super::apply(
-        &db,
-        &locks,
-        "this",
-        &RememberingBatch,
-        Some(&reply),
-        9,
-        &[(lease::role(&locks[0]), 3)],
-        &|| Ok(()),
-    )
-    .unwrap()
-    .unwrap();
-    assert!(applied.is_some());
+    let engine = Engine::new("this", Vec::new());
+    let gens = [(lease::role(&locks[0]), 3)];
+    let gate = Gate {
+        owner: &locks[0],
+        carrier: PROJECT,
+        locks: &locks,
+        run_id: 9,
+        gens: &gens,
+        window: &|| Ok(()),
+    };
+    let applied = engine.commit(&db, &gate, |tx| RememberingBatch.apply(tx, &reply, 9));
+    assert!(matches!(applied, Gated::Written(_)));
     let (named, left): (String, i64) = db
         .with_connection(|conn| {
             conn.query_row(

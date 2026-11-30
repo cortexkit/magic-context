@@ -121,7 +121,7 @@ impl Store {
         LiftWorkspace
             .plan_batches(
                 &TaskContext {
-                    db: &self.db,
+                    db: (&self.db).into(),
                     owner: &owner,
                     profile: &profile,
                     declaration: &declaration,

@@ -35,15 +35,21 @@
 //! decision key that names the run.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Map, Value};
 
+use crate::context_db::ContextDb;
 use crate::context_migrations::{LIVE, USER_UNSORTED_CATEGORY};
 use crate::count::Counter;
 use crate::dreamer::run::{TaskInput, TaskReply};
-use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
+use crate::dreamer::task::{
+    task_prompts, AfterWrite, Applied, Batch, Owner, PlanningWrite, RunPlan, RunPlanning, Task,
+    TaskContext,
+};
 use crate::memory_levels::{Expiry, NewRow, OriginProfile};
 use crate::memory_profile::Profile;
 use crate::memory_writes::{
@@ -491,6 +497,16 @@ pub(crate) fn decay(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
     )
 }
 
+/// The observations [`decay`] takes out of review at `now`.
+fn expired(conn: &Connection, now: i64) -> rusqlite::Result<HashSet<i64>> {
+    conn.prepare(
+        "SELECT id FROM memory_observations
+          WHERE consumed_at IS NULL AND created_at < ?1",
+    )?
+    .query_map([now - OBSERVATION_TTL_MS], |row| row.get(0))?
+    .collect()
+}
+
 /// What one message shows: every filed memory, then, while the text of all
 /// it shows stays within `budget` tokens, the unsorted lines in id order and
 /// then the observations oldest first. The first of those that doesn't fit
@@ -550,10 +566,58 @@ impl ReviewUserMemories {
     /// The run's batch: one message with the person's global memories and
     /// the oldest observations waiting, when enough observations for one
     /// promotion wait or a global memory is still unsorted. Observations that
-    /// waited too long leave review first.
+    /// waited too long leave review first ([`Self::decay_write`]).
+    #[cfg(test)]
     pub(crate) fn plan_batches(
         &self,
         context: &TaskContext<'_>,
+    ) -> Result<Vec<ReviewBatch>, String> {
+        self.plan_at(context, now_ms())
+    }
+
+    /// The planning write of a run at `now` that takes every observation
+    /// that waited longer than [`OBSERVATION_TTL_MS`] out of review, and its
+    /// derivative, which logs how many left once the write is committed.
+    /// Planning only reads; the engine commits this through its write gate.
+    /// No write when none waited that long.
+    pub(crate) fn decay_write(
+        &self,
+        context: &TaskContext<'_>,
+        now: i64,
+    ) -> Result<(Option<PlanningWrite>, Option<AfterWrite>), String> {
+        let leaving = context
+            .db
+            .with_connection(|conn| expired(conn, now))
+            .map_err(|error| format!("reading the person's observations: {error}"))?;
+        if leaving.is_empty() {
+            return Ok((None, None));
+        }
+        let decayed = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&decayed);
+        let write = Box::new(move |tx: &Transaction<'_>| {
+            let left = decay(tx, now)
+                .map_err(|error| format!("taking old observations out of review: {error}"))?;
+            counted.store(left, Ordering::SeqCst);
+            Ok(left)
+        }) as PlanningWrite;
+        let after_write = Box::new(move |_: &ContextDb| {
+            let decayed = decayed.load(Ordering::SeqCst);
+            if decayed > 0 {
+                tracing::info!(
+                    decayed_count = %decayed,
+                    "ck-mc: dreamer: observations about the person waited over 30 days and left review"
+                );
+            }
+        }) as AfterWrite;
+        Ok((Some(write), Some(after_write)))
+    }
+
+    /// [`Self::plan_batches`] at `now`. The observations
+    /// [`Self::decay_write`] takes out of review at `now` are not shown.
+    pub(crate) fn plan_at(
+        &self,
+        context: &TaskContext<'_>,
+        now: i64,
     ) -> Result<Vec<ReviewBatch>, String> {
         if *context.owner != Owner::Global {
             return Err(format!("{KIND} works on the person's own memories only"));
@@ -562,22 +626,20 @@ impl ReviewUserMemories {
             .as_u64()
             .filter(|threshold| *threshold > 0)
             .map_or(PROMOTION_THRESHOLD, |threshold| threshold as usize);
-        let (decayed, memories, candidates) = context
+        let (leaving, memories, candidates) = context
             .db
             .with_connection(|conn| {
                 Ok::<_, rusqlite::Error>((
-                    decay(conn, now_ms())?,
+                    expired(conn, now)?,
                     live_memories(conn)?,
                     pending_candidates(conn)?,
                 ))
             })
             .map_err(|error| format!("reading the person's memories and observations: {error}"))?;
-        if decayed > 0 {
-            tracing::info!(
-                decayed_count = %decayed,
-                "ck-mc: dreamer: observations about the person waited over 30 days and left review"
-            );
-        }
+        let candidates: Vec<Candidate> = candidates
+            .into_iter()
+            .filter(|candidate| !leaving.contains(&candidate.id))
+            .collect();
         if candidates.len() < threshold && !memories.iter().any(Memory::unsorted) {
             return Ok(Vec::new());
         }
@@ -650,11 +712,34 @@ impl Task for ReviewUserMemories {
     }
 
     fn batches(&self, context: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
-        Ok(self
-            .plan_batches(context)?
+        self.run_plan(context).map(|plan| plan.batches)
+    }
+
+    fn plan_run<'a>(
+        &'a self,
+        context: &'a TaskContext<'a>,
+        _: Option<&'a crate::embedding::Provider>,
+    ) -> RunPlanning<'a> {
+        Box::pin(std::future::ready(self.run_plan(context)))
+    }
+}
+
+impl ReviewUserMemories {
+    /// The run at one time: its batch and the planning write that takes
+    /// old observations out of review.
+    fn run_plan(&self, context: &TaskContext<'_>) -> Result<RunPlan, String> {
+        let now = now_ms();
+        let batches = self
+            .plan_at(context, now)?
             .into_iter()
             .map(|batch| Box::new(batch) as Box<dyn Batch>)
-            .collect())
+            .collect();
+        let (write, after_write) = self.decay_write(context, now)?;
+        Ok(RunPlan {
+            batches,
+            write,
+            after_write,
+        })
     }
 }
 

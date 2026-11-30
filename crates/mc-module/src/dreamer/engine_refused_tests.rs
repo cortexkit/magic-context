@@ -437,11 +437,13 @@ async fn a_queued_run_of_the_persons_tasks_whose_carrier_is_refused_runs_nothing
 }
 
 /// Where a two-batch run's [`Hook`] is called: as a batch's prompt is built
-/// for its send, or as its answer is applied.
+/// for its send, as its answer is applied (inside the write's transaction),
+/// or once that write is committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum At {
     Send(usize),
     Apply(usize),
+    Committed(usize),
 }
 
 type Hook = Arc<dyn Fn(At) + Send + Sync>;
@@ -510,6 +512,10 @@ impl Batch for HookedBatch {
             dropped: Vec::new(),
         })
     }
+
+    fn after_commit(&self, _: &ContextDb) {
+        (self.hook)(At::Committed(self.index));
+    }
 }
 
 /// An engine running [`Hooked`], whose hook calls `then` with the engine
@@ -558,7 +564,7 @@ fn run_end(db: &ContextDb) -> (Option<String>, Option<String>) {
 /// slot end skipped with the reason.
 #[tokio::test]
 async fn a_running_task_whose_project_is_refused_writes_nothing_more() {
-    for (at, sent) in [(At::Apply(0), 1), (At::Send(1), 2)] {
+    for (at, sent) in [(At::Committed(0), 1), (At::Send(1), 2)] {
         let (_dir, db) = store();
         let engine = hooked(at, |engine| engine.see_refused_project(PROJECT, refusal()));
         let settings = Settings::default();
@@ -628,4 +634,385 @@ async fn a_run_that_ends_after_its_slot_was_skipped_leaves_the_skip() {
         (status.as_deref(), error.as_deref()),
         (Some("skipped"), Some(REASON))
     );
+}
+
+/// A batch of a task named `classify-memories` that calls `hook` between the
+/// engine's last carrier check after the model answered and the write: the
+/// engine asks [`Batch::records_unusable_reply`] there, before it opens the
+/// write's transaction.
+struct BeforeWrite {
+    hook: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Task for BeforeWrite {
+    fn kind(&self) -> &'static str {
+        "classify-memories"
+    }
+    fn batches(&self, _: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+        Ok(vec![Box::new(Self {
+            hook: Arc::clone(&self.hook),
+        })])
+    }
+}
+
+impl run::TaskInput for BeforeWrite {
+    fn system(&self) -> &str {
+        "system"
+    }
+    fn prompt(&self, _: Window, _: u64) -> Option<String> {
+        Some("batch".into())
+    }
+    fn accepts(&self, reply: &str) -> Result<(), String> {
+        WritingBatch.accepts(reply)
+    }
+}
+
+impl Batch for BeforeWrite {
+    fn records_unusable_reply(&self) -> bool {
+        (self.hook)();
+        false
+    }
+    fn apply(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        reply: &TaskReply,
+        run: i64,
+    ) -> Result<Applied, String> {
+        WritingBatch.apply(tx, reply, run)
+    }
+}
+
+/// A cell an engine is put in once it is built, so a task's hook can tell
+/// the engine what a later round learned.
+type EngineCell = Arc<std::sync::OnceLock<std::sync::Weak<Engine>>>;
+
+fn refuse_through(cell: &EngineCell) -> Arc<dyn Fn() + Send + Sync> {
+    let cell = Arc::clone(cell);
+    Arc::new(move || {
+        cell.get()
+            .and_then(std::sync::Weak::upgrade)
+            .unwrap()
+            .see_refused_project(PROJECT, refusal())
+    })
+}
+
+/// Every durable effect of a run goes through one write gate, which checks
+/// the project the run runs with inside the write's transaction, just before
+/// the commit. A refusal learned after the engine's earlier checks but
+/// before the gate's (between the answer and the write, or while the write
+/// is being made) discards the answer, for a scheduled run and for one the
+/// person started; the run ends skipped with the reason.
+#[tokio::test]
+async fn a_refusal_learned_before_the_commit_discards_the_answer() {
+    for run_now in [false, true] {
+        let (_dir, db) = store();
+        let cell = EngineCell::default();
+        let engine = Arc::new(
+            Engine::new(
+                "this",
+                vec![Box::new(BeforeWrite {
+                    hook: refuse_through(&cell),
+                })],
+            )
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+        );
+        cell.set(Arc::downgrade(&engine)).unwrap();
+        let settings = Settings::default();
+        let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
+        engine.see_project_context(&db, PROJECT, FOLDER, None, &settings, now_ms());
+        make_due(&db, "project");
+        if run_now {
+            engine
+                .run_now(&db, &client, &settings, PROJECT, "classify-memories")
+                .unwrap();
+        } else {
+            engine.tick(&db, &client, &settings, now_ms());
+        }
+        settled(&engine).await;
+
+        assert_eq!(client.children().len(), 1, "run_now={run_now}");
+        assert_eq!(written(&db), (false, 0), "run_now={run_now}");
+        let (outcome, error) = run_end(&db);
+        assert_eq!(outcome.as_deref(), Some("skipped"), "run_now={run_now}");
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(refusal())),
+            "{error:?}"
+        );
+    }
+    // Learned while the write itself is being made, inside its transaction.
+    let (_dir, db) = store();
+    let engine = hooked(At::Apply(0), |engine| {
+        engine.see_refused_project(PROJECT, refusal())
+    });
+    let settings = Settings::default();
+    engine.see_project_context(&db, PROJECT, FOLDER, Some(&coding()), &settings, 1);
+    make_due(&db, "project");
+    let client = Arc::new(Client::new(
+        &["p/a"],
+        &[Ends::Reply("ok"), Ends::Reply("ok")],
+    ));
+    engine.tick(&db, &client, &settings, now_ms());
+    settled(&engine).await;
+    assert_eq!(client.children().len(), 1);
+    let table: bool = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'applied_batches')",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert!(!table, "the refused batch's write was committed");
+    assert_eq!(run_end(&db).0.as_deref(), Some("skipped"));
+}
+
+/// A task that plans no batch and one model-free write, calling `hook` once
+/// planning is over.
+struct PlannedOnly {
+    hook: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Task for PlannedOnly {
+    fn kind(&self) -> &'static str {
+        "classify-memories"
+    }
+    fn batches(&self, _: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+        unreachable!("the run plans through plan_run")
+    }
+    fn plan_run<'a>(
+        &'a self,
+        _: &'a TaskContext<'a>,
+        _: Option<&'a crate::embedding::Provider>,
+    ) -> crate::dreamer::task::RunPlanning<'a> {
+        Box::pin(async move {
+            (self.hook)();
+            Ok(RunPlan {
+                write: Some(Box::new(|tx| {
+                    tx.execute_batch(
+                        "CREATE TABLE written(run INTEGER); INSERT INTO written VALUES(1);",
+                    )
+                    .map_err(|error| error.to_string())?;
+                    Ok(1)
+                })),
+                ..RunPlan::default()
+            })
+        })
+    }
+}
+
+/// A model-free write that planning found goes through the same gate: a
+/// refusal learned while the run planned leaves nothing of the plan stored,
+/// and the run ends skipped with the reason.
+#[tokio::test]
+async fn a_planning_write_is_not_made_once_the_project_is_refused() {
+    let (_dir, db) = store();
+    let cell = EngineCell::default();
+    let engine = Arc::new(
+        Engine::new(
+            "this",
+            vec![Box::new(PlannedOnly {
+                hook: refuse_through(&cell),
+            })],
+        )
+        .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    cell.set(Arc::downgrade(&engine)).unwrap();
+    let settings = Settings::default();
+    let client = Arc::new(Client::new(&[], &[]));
+    engine.see_project_context(&db, PROJECT, FOLDER, None, &settings, now_ms());
+    make_due(&db, "project");
+    engine.tick(&db, &client, &settings, now_ms());
+    settled(&engine).await;
+
+    assert!(client.children().is_empty());
+    assert_eq!(written(&db), (false, 0));
+    let (outcome, error) = run_end(&db);
+    assert_eq!(outcome.as_deref(), Some("skipped"));
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.starts_with(refusal())),
+        "{error:?}"
+    );
+}
+
+/// The same while the run fences its roles before the write: the refusal
+/// arrives at the first clock read after planning, inside the role check.
+#[cfg(feature = "memory-replica")]
+#[tokio::test]
+async fn a_refusal_during_the_role_check_prevents_a_model_free_write() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (_dir, db) = store();
+    let cell = EngineCell::default();
+    let planned = Arc::new(AtomicBool::new(false));
+    let fired = Arc::new(AtomicBool::new(false));
+    let clock = {
+        let (refuse, planned, fired) = (
+            refuse_through(&cell),
+            Arc::clone(&planned),
+            Arc::clone(&fired),
+        );
+        Arc::new(move || {
+            if planned.load(Ordering::SeqCst) && !fired.swap(true, Ordering::SeqCst) {
+                refuse();
+            }
+            0
+        })
+    };
+    let hook = {
+        let planned = Arc::clone(&planned);
+        Arc::new(move || planned.store(true, Ordering::SeqCst))
+    };
+    let engine = Arc::new(
+        Engine::new("this", vec![Box::new(PlannedOnly { hook })])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting())
+            .with_clock(clock),
+    );
+    cell.set(Arc::downgrade(&engine)).unwrap();
+    let settings = Settings::default();
+    let client = Arc::new(Client::new(&[], &[]));
+    engine.see_project_context(&db, PROJECT, FOLDER, None, &settings, now_ms());
+    make_due(&db, "project");
+    engine.tick(&db, &client, &settings, now_ms());
+    settled(&engine).await;
+
+    assert!(fired.load(Ordering::SeqCst), "the role check never ran");
+    assert!(client.children().is_empty());
+    assert_eq!(written(&db), (false, 0));
+    assert_eq!(run_end(&db).0.as_deref(), Some("skipped"));
+}
+
+/// The real model-free planners (docs upkeep's and reflect's watermarks)
+/// return what they found as a planning write instead of writing while
+/// planning, so a refusal learned while they plan (here, as the engine asks
+/// for the project's embedding provider) leaves their watermarks unset.
+#[tokio::test]
+async fn the_docs_and_reflect_planners_write_nothing_once_the_project_is_refused() {
+    use crate::dreamer::checkout::tests::Repo;
+    use crate::dreamer::tasks::{maintain_docs::MaintainDocs, reflect_events::ReflectEvents};
+    let repo = Repo::new(&[("ARCHITECTURE.md", "# Architecture\n")]);
+    let root = repo.path().to_str().unwrap();
+    for (kind, task) in [
+        (
+            "maintain-docs",
+            Box::new(MaintainDocs::default()) as Box<dyn Task>,
+        ),
+        ("reflect-patterns", Box::new(ReflectEvents) as Box<dyn Task>),
+    ] {
+        let (_dir, db) = store();
+        let now = now_ms();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO session_projects(session_id, harness, project_path, updated_at)
+                 VALUES ('event-head', 'pi', ?1, ?2)",
+                params![PROJECT, now],
+            )?;
+            conn.execute(
+                "INSERT INTO compartment_events(id, session_id, compartment_id, kind, at_compartment,
+                                                fields_json, created_at, harness)
+                 VALUES (1, 'event-head', NULL, 'causal_incident', 1, ?1, ?2, 'pi')",
+                params![
+                    r#"{"summary":"One event","affected_surface":"test","symptom":"test","cause_summary":"test","disposition":"workaround","evidence":"test"}"#,
+                    now - 1000
+                ],
+            )
+        })
+        .unwrap();
+        let cell = EngineCell::default();
+        let refuse = refuse_through(&cell);
+        let engine = Arc::new(
+            Engine::new("this", vec![task])
+                .with_leases(crate::dreamer::lease_double::SampleLeases::granting())
+                .with_embedding(Arc::new(move |_: &str| {
+                    refuse();
+                    None
+                })),
+        );
+        cell.set(Arc::downgrade(&engine)).unwrap();
+        let settings = Settings::default();
+        let client = Arc::new(crate::dreamer::run::tests::reading_client(&["p/a"], &[]));
+        let mut profile = crate::memory_profile::prompt_profile(None).unwrap();
+        for declaration in profile.body["tasks"].as_array_mut().unwrap() {
+            if declaration["kind"] == kind {
+                declaration["enabled"] = serde_json::json!(true);
+            }
+        }
+        engine.see_project(&db, PROJECT, root, Arc::new(profile), &settings, now);
+        make_due(&db, "project");
+        engine.tick(&db, &client, &settings, now);
+        settled(&engine).await;
+
+        assert!(client.children().is_empty(), "{kind}");
+        let watermark: Option<String> = db
+            .with_connection(|conn| {
+                conn.query_row("SELECT watermark_json FROM dream_schedules", [], |row| {
+                    row.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(watermark, None, "{kind}");
+        let (outcome, error) = run_end(&db);
+        assert_eq!(outcome.as_deref(), Some("skipped"), "{kind}");
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(refusal())),
+            "{kind}: {error:?}"
+        );
+    }
+}
+
+/// A task that tries to write while it plans, around the engine's gate.
+struct WritesWhilePlanning;
+
+impl Task for WritesWhilePlanning {
+    fn kind(&self) -> &'static str {
+        "classify-memories"
+    }
+    fn batches(&self, context: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+        context
+            .db
+            .with_connection(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE written(run INTEGER); INSERT INTO written VALUES(1);",
+                )
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(vec![Box::new(WritingBatch)])
+    }
+}
+
+/// A planner gets the store for reading only, so a task can't write around
+/// the gate while it plans: its write fails, the run ends failed on its
+/// input with nothing written and no model called, and the store takes
+/// writes again afterwards.
+#[tokio::test]
+async fn a_planner_that_writes_while_planning_writes_nothing() {
+    let (_dir, db) = store();
+    let engine = Arc::new(
+        Engine::new("this", vec![Box::new(WritesWhilePlanning)])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    let settings = Settings::default();
+    let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
+    engine.see_project_context(&db, PROJECT, FOLDER, None, &settings, now_ms());
+    make_due(&db, "project");
+    engine.tick(&db, &client, &settings, now_ms());
+    settled(&engine).await;
+
+    assert!(client.children().is_empty());
+    assert_eq!(written(&db), (false, 0));
+    let (outcome, error) = run_end(&db);
+    assert_eq!(outcome.as_deref(), Some("failed"));
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains("readonly")),
+        "{error:?}"
+    );
+    db.with_connection(|conn| conn.execute_batch("CREATE TABLE after_the_run(x INTEGER)"))
+        .unwrap();
 }

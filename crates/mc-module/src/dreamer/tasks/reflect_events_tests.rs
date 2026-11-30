@@ -131,7 +131,8 @@ impl Store {
             .unwrap()
     }
 
-    /// Plan the run at the fixtures' clock, with `vectors` for its groups.
+    /// Plan the run at the fixtures' clock, with `vectors` for its groups,
+    /// and write what planning found as the engine does before any batch.
     fn plan_with(
         &self,
         declaration: Option<Value>,
@@ -139,7 +140,8 @@ impl Store {
         model: Option<&str>,
     ) -> Vec<ReflectBatch> {
         with_context(self, declaration, |context| {
-            let prepared = ReflectEvents.prepare(context, NOW).unwrap();
+            let mut prepared = ReflectEvents.prepare(context, NOW).unwrap();
+            crate::dreamer::task::write_planned_for_tests(&self.db, prepared.take_write(), None);
             ReflectEvents
                 .finish(context, prepared, vectors, model, NOW)
                 .unwrap()
@@ -184,7 +186,7 @@ fn with_context<T>(
         root: store.root.to_str().unwrap().to_owned(),
     };
     body(&TaskContext {
-        db: &store.db,
+        db: (&store.db).into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,

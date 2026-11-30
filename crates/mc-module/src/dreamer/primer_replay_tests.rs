@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 use super::curate_replay_tests::{migrated_copy, refuse_live};
 use super::reflect_replay_tests::refuse_live_path;
 use super::task::{Owner, TaskContext};
-use super::tasks::refresh_primers::{RefreshBatch, RefreshPrimers, KIND, PER_RUN};
+use super::tasks::refresh_primers::{promote, RefreshBatch, RefreshPrimers, KIND, PER_RUN};
 use super::verify_replay_tests::{env, required, write_json, ANY_WINDOW};
 use crate::context_db::ContextDb;
 use crate::context_migrations::SCHEMA_VERSION;
@@ -163,7 +163,7 @@ fn write_requests(args: &Args) -> Value {
         root: args.checkout.clone(),
     };
     let context = TaskContext {
-        db: &db,
+        db: (&db).into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,
@@ -171,8 +171,14 @@ fn write_requests(args: &Args) -> Value {
         guidance: None,
         branches: &[],
     };
-    let promoted = RefreshPrimers
-        .promote_by_text(&context)
+    // The promotion a run without an embedding provider writes before it
+    // chooses its primers, written to this copy directly.
+    let now = crate::memory_writes::now_ms();
+    let promoted = db
+        .with_connection(|conn| {
+            promote::prune(conn, &args.project, now)?;
+            promote::promote(conn, &args.project, now)
+        })
         .unwrap_or_else(|error| panic!("promoting: {error}"));
     let batches = RefreshPrimers
         .refresh_up_to(&context, args.limit)

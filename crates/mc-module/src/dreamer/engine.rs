@@ -52,7 +52,7 @@ use serde_json::{json, Value};
 use super::lease::{self, Clock, Lease, RoleLeases, Standing};
 use super::run::{self, TaskError, TaskReply, TaskRun};
 use super::store::{self, OwnerKey, RunEnd, Settled};
-use super::task::{Batch, Owner, PlanningWrite, RunPlan, Task, TaskContext};
+use super::task::{Batch, Owner, PlanningWrite, ReadStore, RunPlan, Task, TaskContext};
 use super::tasks;
 use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
@@ -453,9 +453,15 @@ impl Engine {
         }
     }
 
+    /// Write what a run's planning found ([`RunPlan::write`]) through the
+    /// gate ([`Self::commit`]), after fencing the run's roles. `Err` is the
+    /// outcome the run ends with, and why; a refusal ends it as skipped.
+    #[allow(clippy::too_many_arguments)]
     async fn write_planned(
         &self,
         db: &ContextDb,
+        owner: &OwnerKey,
+        carrier: &str,
         locks: &[OwnerKey],
         run_id: i64,
         leases: &[Lease],
@@ -466,11 +472,76 @@ impl Engine {
         }
         let gens = self.fence(db, run_id, leases).await?;
         let window = || still_acting(leases, &gens, &self.clock);
-        match write_fenced(db, locks, &self.holder, run_id, &gens, &window, write) {
-            Ok(Ok(Some(recorded))) => Ok(recorded),
-            Ok(Ok(None)) => Err(("lock_lost", "the run lost its maintenance lock".into())),
-            Ok(Err(error)) => Err(("failed", error)),
-            Err(reason) => Err(("lease_lost", reason)),
+        let gate = Gate {
+            owner,
+            carrier,
+            locks,
+            run_id,
+            gens: &gens,
+            window: &window,
+        };
+        match self.commit(db, &gate, write) {
+            Gated::Written(recorded) => Ok(recorded),
+            Gated::LockLost => Err(("lock_lost", "the run lost its maintenance lock".into())),
+            Gated::Failed(error) => Err(("failed", error)),
+            Gated::LeaseClosed(reason) => Err(("lease_lost", reason)),
+            Gated::Refused(reason) => Err(("skipped", reason)),
+        }
+    }
+
+    /// The one way a nightly run's durable effects reach the store: a
+    /// batch's answer, what an unusable answer or a step cap leaves behind,
+    /// and what planning found without a model (a watermark, a primer
+    /// promotion, a docs proposal's new status). Planning itself only reads
+    /// ([`super::task::ReadStore`]).
+    ///
+    /// The write runs in one transaction that holds the run's locks, and
+    /// names the run and the role generations its batch was sent under in
+    /// the replica outbox, so the person's other computers can tell who held
+    /// the role. Just before it commits, still inside that transaction, the
+    /// gate checks the acting window of the run's roles and that the project
+    /// the run runs with may still run nightly tasks
+    /// ([`Self::carrier_refused`]): a project whose memory pack (the package
+    /// that declares a project's memory categories and nightly tasks) was
+    /// refused runs none. Nothing is awaited between that check and the
+    /// commit, so a refusal this process learned before the check rolls the
+    /// whole write back, and one learned after it is the same as one
+    /// learned after the commit. When a planning write is refused nothing of
+    /// that plan is stored: the run ends as skipped with the reason, and a
+    /// later run plans again from the watermark it left unchanged. Run rows,
+    /// lease journals, locks and schedule settlement are the run's own
+    /// bookkeeping and are written outside the gate.
+    fn commit<T>(
+        &self,
+        db: &ContextDb,
+        gate: &Gate<'_>,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Gated<T> {
+        let stopped = std::cell::RefCell::new(None);
+        let written = write_locked(db, gate.locks, &self.holder, |tx| {
+            crate::replica::name_writer(tx, "dreamer", Some(gate.run_id), gate.gens)
+                .map_err(|error| error.to_string())?;
+            let value = write(tx)?;
+            crate::replica::unname_writer(tx).map_err(|error| error.to_string())?;
+            let stop = match (gate.window)() {
+                Err(reason) => Some(Gated::LeaseClosed(reason)),
+                Ok(()) => self
+                    .carrier_refused(gate.owner, gate.carrier)
+                    .map(Gated::Refused),
+            };
+            if let Some(stop) = stop {
+                *stopped.borrow_mut() = Some(stop);
+                return Err("the write was stopped before its commit".into());
+            }
+            Ok(value)
+        });
+        if let Some(stop) = stopped.into_inner() {
+            return stop;
+        }
+        match written {
+            Ok(Some(value)) => Gated::Written(value),
+            Ok(None) => Gated::LockLost,
+            Err(error) => Gated::Failed(error),
         }
     }
 
@@ -1582,6 +1653,15 @@ impl Engine {
         kind: &str,
         now: i64,
     ) -> Result<store::Due, RunNowRefused> {
+        // The admission a scheduled run takes: a project whose memory pack
+        // was refused runs no nightly task. Such a project is also forgotten
+        // as seen, and the person is told the same.
+        if self
+            .carrier_refused(&OwnerKey::project(project), project)
+            .is_some()
+        {
+            return Err(RunNowRefused::NotSeen);
+        }
         let (root, profile) = self
             .projects
             .lock()
@@ -1682,6 +1762,13 @@ impl Engine {
                 return Err(RunNowRefused::Store(error.to_string()));
             }
         }
+        // Checked again once the lock is held, as a scheduled run does before
+        // it records its start.
+        if self.carrier_refused(&due.owner, project).is_some() {
+            let _ = db.with_connection(|conn| store::unlock(conn, &due.owner, &self.holder));
+            release(self);
+            return Err(RunNowRefused::NotSeen);
+        }
         let run_id = match begin_run(db, &due, kind, &profile) {
             Ok(run_id) => run_id,
             Err(error) => {
@@ -1758,7 +1845,8 @@ impl Engine {
 
     /// Run one task to its end and record the end in its run's row.
     /// `carrier` is the project the run runs with ([`Self::carrier_refused`]),
-    /// checked again before each batch and each write.
+    /// checked before planning, before each batch, and by the write gate at
+    /// each write ([`Self::commit`]).
     /// `workspace` is what the run is given of its workspace
     /// ([`TaskContext::workspace`]), and `locks` the owners whose locks the
     /// run holds, all of which it renews before each batch and checks before
@@ -1811,6 +1899,23 @@ impl Engine {
                 root: root.to_owned(),
             },
         };
+        // A later round may have learned, while the run was being started,
+        // that the project it runs with lost its pack: it plans nothing. The
+        // gate checks again at every write ([`Self::commit`]).
+        if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+            end.outcome = "skipped".into();
+            end.error = Some(reason);
+            if let Err(error) =
+                db.with_connection(|conn| store::finish_run(conn, run_id, &end, now_ms()))
+            {
+                tracing::warn!(
+                    %run_id,
+                    %error,
+                    "ck-mc: dreamer: recording the end of a run failed"
+                );
+            }
+            return end;
+        }
         let embedding = match (&owner, &self.embedding) {
             (Owner::Project { root, .. }, Some(source)) => source(root),
             _ => None,
@@ -1834,52 +1939,70 @@ impl Engine {
         } else {
             None
         };
-        let planned = if kind == tasks::compress_cues::KIND
+        let branches = settings
+            .branches
+            .get(&due.owner.owner_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let context = TaskContext {
+            db: ReadStore::new(db),
+            owner: &owner,
+            profile,
+            declaration,
+            workspace,
+            guidance: guidance.as_deref(),
+            branches,
+        };
+        let mural_off = kind == tasks::compress_cues::KIND
             && !self
                 .mural_enabled
                 .as_ref()
-                .is_some_and(|enabled| enabled(root, &due.owner.owner_id))
-        {
+                .is_some_and(|enabled| enabled(root, &due.owner.owner_id));
+        let planned = if mural_off {
             end.error = Some("mural is not enabled".into());
             Ok(RunPlan::default())
         } else {
-            let branches = settings
-                .branches
-                .get(&due.owner.owner_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let context = TaskContext {
-                db,
-                owner: &owner,
-                profile,
-                declaration,
-                workspace,
-                guidance: guidance.as_deref(),
-                branches,
-            };
             task.plan_run(&context, embedding.as_ref()).await
         };
         let batches = match planned {
             Ok(RunPlan {
-                batches,
-                write: Some(write),
-            }) => match self.carrier_refused(&due.owner, carrier) {
-                // Recording what planning found is a write too: none once
-                // the project the run runs with lost its pack.
-                Some(reason) => Err(("skipped", None, reason)),
-                None => match self.write_planned(db, locks, run_id, leases, write).await {
-                    Ok(recorded) => {
-                        tracing::info!(
-                            %run_id,
-                            recorded_count = %recorded,
-                            "ck-mc: dreamer: recorded changes that needed no model"
+                mut batches,
+                write,
+                after_write,
+            }) => {
+                // What planning found is written through the gate before any
+                // batch is sent; the batches a task plans from what that
+                // write stored follow it.
+                let written = match write {
+                    Some(write) => match self
+                        .write_planned(db, &due.owner, carrier, locks, run_id, leases, write)
+                        .await
+                    {
+                        Ok(recorded) => {
+                            tracing::info!(
+                                %run_id,
+                                recorded_count = %recorded,
+                                "ck-mc: dreamer: recorded changes that needed no model"
+                            );
+                            if let Some(after_write) = after_write {
+                                after_write(db);
+                            }
+                            Ok(())
+                        }
+                        Err((outcome, reason)) => Err((outcome, None, reason)),
+                    },
+                    None => Ok(()),
+                };
+                written.and_then(|()| {
+                    if !mural_off {
+                        batches.extend(
+                            task.plan_after_write(&context)
+                                .map_err(|reason| ("failed", Some("input"), reason))?,
                         );
-                        Ok(batches)
                     }
-                    Err((outcome, reason)) => Err((outcome, None, reason)),
-                },
-            },
-            Ok(plan) => Ok(plan.batches),
+                    Ok(batches)
+                })
+            }
             Err(reason) => Err(("failed", Some("input"), reason)),
         };
         match batches {
@@ -2088,22 +2211,35 @@ impl Engine {
                 }
             }
             let window = || still_acting(leases, &gens, &self.clock);
-            let write_fenced = |reply: Option<&TaskReply>| {
-                apply(
-                    db,
-                    locks,
-                    &self.holder,
-                    batch.as_ref(),
-                    reply,
-                    run_id,
-                    &gens,
-                    &window,
-                )
+            let gate = Gate {
+                owner: &due.owner,
+                carrier,
+                locks,
+                run_id,
+                gens: &gens,
+                window: &window,
+            };
+            let write = |reply: Option<&TaskReply>| {
+                self.commit(db, &gate, |tx| match reply {
+                    Some(reply) => batch.apply(tx, reply, run_id),
+                    None => batch.skip(tx, run_id),
+                })
+            };
+            // The project the run runs with may lose its pack between the
+            // check above and the write; the gate then discards the answer.
+            let refused = |end: &mut RunEnd, reason: String| {
+                end.outcome = "skipped".into();
+                end.failure_class = None;
+                end.error = Some(format!(
+                    "{reason}; the batch's answer was discarded; {} of {} batches left unsent",
+                    batches.len() - index - 1,
+                    batches.len()
+                ));
             };
             let written = match result {
                 Ok(reply) => {
                     record_batch(end, &reply);
-                    write_fenced(Some(&reply))
+                    write(Some(&reply))
                 }
                 // The model left the batch undecided at its step cap: it
                 // counts as skipped, and the run goes on to its next batch.
@@ -2122,7 +2258,7 @@ impl Engine {
                         reason = %skipped.reason,
                         "ck-mc: dreamer: a batch reached its step cap without a usable answer, so it counts as skipped"
                     );
-                    write_fenced(None)
+                    write(None)
                 }
                 Err(TaskError::AccountWait(wait, usage)) => {
                     end.outcome = "waiting".into();
@@ -2176,12 +2312,16 @@ impl Engine {
                         }));
                     }
                     if records_unusable && unusable_reply {
-                        let write_error = match write_fenced(None) {
-                            Ok(Ok(Some(_))) => None,
-                            Ok(Ok(None)) => {
+                        let write_error = match write(None) {
+                            Gated::Written(_) => None,
+                            Gated::LockLost => {
                                 Some("the project lock passed to another writer".into())
                             }
-                            Ok(Err(reason)) | Err(reason) => Some(reason),
+                            Gated::Failed(reason) | Gated::LeaseClosed(reason) => Some(reason),
+                            Gated::Refused(reason) => {
+                                refused(end, reason);
+                                return;
+                            }
                         };
                         if let Some(reason) = write_error {
                             error.push_str(&format!(
@@ -2194,7 +2334,7 @@ impl Engine {
                 }
             };
             match written {
-                Ok(Ok(Some(applied))) => {
+                Gated::Written(applied) => {
                     batch.after_commit(db);
                     if applied.applied > 0 && batch.changes_memories() {
                         use crate::app_read::Change;
@@ -2218,7 +2358,7 @@ impl Engine {
                         end.outcome = "applied".into();
                     }
                 }
-                Ok(Ok(None)) => {
+                Gated::LockLost => {
                     end.outcome = "lock_lost".into();
                     end.error = Some(format!(
                         "{} lock passed to another writer",
@@ -2226,13 +2366,17 @@ impl Engine {
                     ));
                     return;
                 }
-                Ok(Err(error)) => {
+                Gated::Failed(error) => {
                     end.outcome = "failed".into();
                     end.failure_class = Some("apply".into());
                     end.error = Some(error);
                     return;
                 }
-                Err(closed) => {
+                Gated::Refused(reason) => {
+                    refused(end, reason);
+                    return;
+                }
+                Gated::LeaseClosed(closed) => {
                     end.outcome = "lease_lost".into();
                     end.error = Some(format!(
                         "{closed}; the batch's answer was discarded; {} of {} batches left unsent",
@@ -2246,52 +2390,33 @@ impl Engine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply(
-    db: &ContextDb,
-    locks: &[OwnerKey],
-    holder: &str,
-    batch: &dyn Batch,
-    reply: Option<&TaskReply>,
+/// What the write gate ([`Engine::commit`]) checks a run's write against:
+/// the owner the run acts for and the project it runs with, the locks it
+/// holds, its id, and the role generations its batch was sent under with how
+/// to tell their acting windows are still open.
+struct Gate<'a> {
+    owner: &'a OwnerKey,
+    carrier: &'a str,
+    locks: &'a [OwnerKey],
     run_id: i64,
-    gens: &[(String, i64)],
-    window: &dyn Fn() -> Result<(), String>,
-) -> Result<Result<Option<super::task::Applied>, String>, String> {
-    write_fenced(db, locks, holder, run_id, gens, window, |tx| match reply {
-        Some(reply) => batch.apply(tx, reply, run_id),
-        None => batch.skip(tx, run_id),
-    })
+    gens: &'a [(String, i64)],
+    window: &'a dyn Fn() -> Result<(), String>,
 }
 
-/// Commit a dreamer write only while the run holds its local locks and role
-/// generations. The outbox captures `gens` so the other computers can tell
-/// who had the role. If the acting window closes before commit, all changes
-/// roll back and its reason is the outer `Err`.
-fn write_fenced<T>(
-    db: &ContextDb,
-    locks: &[OwnerKey],
-    holder: &str,
-    run_id: i64,
-    gens: &[(String, i64)],
-    window: &dyn Fn() -> Result<(), String>,
-    write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
-) -> Result<Result<Option<T>, String>, String> {
-    let closed = std::cell::RefCell::new(None);
-    let written = write_locked(db, locks, holder, |tx| {
-        crate::replica::name_writer(tx, "dreamer", Some(run_id), gens)
-            .map_err(|error| error.to_string())?;
-        let applied = write(tx)?;
-        crate::replica::unname_writer(tx).map_err(|error| error.to_string())?;
-        if let Err(reason) = window() {
-            *closed.borrow_mut() = Some(reason.clone());
-            return Err(reason);
-        }
-        Ok(applied)
-    });
-    match closed.into_inner() {
-        Some(reason) => Err(reason),
-        None => Ok(written),
-    }
+/// How a write the gate was asked for ended. Every outcome but `Written`
+/// leaves the store as it was.
+enum Gated<T> {
+    /// Committed.
+    Written(T),
+    /// The run no longer holds one of its owners' locks.
+    LockLost,
+    /// A role's acting window closed before the commit, and why.
+    LeaseClosed(String),
+    /// The project the run runs with may no longer run nightly tasks, and
+    /// why.
+    Refused(String),
+    /// The write itself failed.
+    Failed(String),
 }
 
 /// Whether every role of `leases` still lets the run commit a batch sent
@@ -2342,7 +2467,8 @@ fn write_locked<T>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunNowRefused {
     /// No session of the project has been set up in this process, so the
-    /// engine doesn't know its folder or profile.
+    /// engine doesn't know its folder or profile; or the project's memory
+    /// pack was refused, so it runs no nightly task.
     NotSeen,
     /// The project's profile declares no task of this kind.
     NotDeclared,

@@ -131,7 +131,7 @@ fn with_context<T>(
         root: root.into(),
     };
     body(&TaskContext {
-        db,
+        db: db.into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,

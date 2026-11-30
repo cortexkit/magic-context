@@ -101,9 +101,14 @@ impl Store {
             .unwrap();
     }
 
+    /// Plan a run as the engine does: old observations leave review in its
+    /// planning write, written here before its batch.
     fn batches(&self) -> Vec<ReviewBatch> {
         with_context(&self.db, &|_| {}, |context| {
-            ReviewUserMemories.plan_batches(context).unwrap()
+            let now = crate::memory_writes::now_ms();
+            let (write, after_write) = ReviewUserMemories.decay_write(context, now).unwrap();
+            crate::dreamer::task::write_planned_for_tests(&self.db, write, after_write);
+            ReviewUserMemories.plan_at(context, now).unwrap()
         })
     }
 
@@ -256,7 +261,7 @@ fn with_context<T>(
 ) -> T {
     let (profile, declaration) = declaration(adjust);
     body(&TaskContext {
-        db,
+        db: db.into(),
         owner: &Owner::Global,
         profile: &profile,
         declaration: &declaration,
@@ -673,7 +678,7 @@ fn the_task_runs_only_for_the_person_and_once_per_machine() {
     let store = fixture();
     let (profile, declaration) = declaration(&|_| {});
     let refused = ReviewUserMemories.plan_batches(&TaskContext {
-        db: &store.db,
+        db: (&store.db).into(),
         owner: &Owner::Project {
             id: "pj-a".into(),
             root: "/work".into(),

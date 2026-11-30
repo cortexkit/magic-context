@@ -278,7 +278,7 @@ fn with_context<T>(db: &ContextDb, root: &Path, body: impl FnOnce(&TaskContext<'
         root: root.display().to_string(),
     };
     body(&TaskContext {
-        db,
+        db: db.into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,

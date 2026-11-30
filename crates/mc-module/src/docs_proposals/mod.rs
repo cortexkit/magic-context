@@ -362,30 +362,53 @@ pub(crate) fn refresh_id(db: &ContextDb, id: i64) -> rusqlite::Result<Option<Pro
     refresh(db, proposal).map(Some)
 }
 
+/// A pending proposal whose documents show it is pending no longer: the
+/// status they show, and where its markdown copy is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Judged {
+    pub id: i64,
+    pub checkout: String,
+    pub status: &'static str,
+}
+
+/// What `proposal`'s documents show became of it, when it is pending and
+/// they show it was applied or went stale. `None` while it stays pending,
+/// and when nothing shows what became of it (its checkout or a document
+/// can't be read). Reads files only.
+pub(crate) fn judge(proposal: &Proposal) -> Option<Judged> {
+    if proposal.status != PENDING {
+        return None;
+    }
+    let now = current_hashes(Path::new(&proposal.checkout))?;
+    let status = judged(proposal, &now);
+    (status != PENDING).then(|| Judged {
+        id: proposal.id,
+        checkout: proposal.checkout.clone(),
+        status,
+    })
+}
+
+/// Store the status `judged` found, at `at`, unless the proposal stopped
+/// being pending since. True when this stored it.
+pub(crate) fn store_judged(conn: &Connection, judged: &Judged, at: i64) -> rusqlite::Result<bool> {
+    conn.execute(
+        "UPDATE docs_proposals SET status = ?2, status_at = ?3
+          WHERE id = ?1 AND status = 'pending'",
+        params![judged.id, judged.status, at],
+    )
+    .map(|changed| changed == 1)
+}
+
 /// Check `proposal` against its documents when it is pending, and store the
 /// status they show. A proposal that stops being pending loses its markdown
 /// copy, and the project's dreamer page hears of it.
 pub(crate) fn refresh(db: &ContextDb, mut proposal: Proposal) -> rusqlite::Result<Proposal> {
-    if proposal.status != PENDING {
-        return Ok(proposal);
-    }
-    let Some(now) = current_hashes(Path::new(&proposal.checkout)) else {
+    let Some(judged) = judge(&proposal) else {
         return Ok(proposal);
     };
-    let status = judged(&proposal, &now);
-    if status == PENDING {
-        return Ok(proposal);
-    }
     let at = crate::memory_writes::now_ms();
-    let changed = db.with_connection(|conn| {
-        conn.execute(
-            "UPDATE docs_proposals SET status = ?2, status_at = ?3
-              WHERE id = ?1 AND status = 'pending'",
-            params![proposal.id, status, at],
-        )
-    })?;
-    if changed == 1 {
-        proposal.status = status.to_owned();
+    if db.with_connection(|conn| store_judged(conn, &judged, at))? {
+        proposal.status = judged.status.to_owned();
         proposal.status_at = at;
         ended(
             db,

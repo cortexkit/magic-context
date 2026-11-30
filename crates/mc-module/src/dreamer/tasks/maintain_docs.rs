@@ -43,7 +43,10 @@ use crate::dreamer::branches::{main_checkout, short};
 use crate::dreamer::checkout::{run_git_output, run_git_within, GIT_TIMEOUT};
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::store::OwnerKey;
-use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
+use crate::dreamer::task::{
+    task_prompts, AfterWrite, Applied, Batch, Owner, PlanningWrite, RunPlan, RunPlanning, Task,
+    TaskContext,
+};
 use crate::memory_profile::FRAMES;
 use crate::memory_writes::now_ms;
 use crate::summary::fit::Window;
@@ -174,6 +177,72 @@ pub(crate) enum Planned {
     Batch(Box<DocsBatch>),
 }
 
+/// What planning a run decided, with what it found to write: the commit to
+/// record as processed (the watermark), and a pending proposal whose
+/// documents now show it was applied or went stale. Planning only reads; the
+/// engine writes both through its gate before the batch is sent
+/// ([`MaintainDocs::run_plan`]).
+pub(crate) struct DocsPlan {
+    pub(crate) planned: Planned,
+    pub(crate) record: Option<String>,
+    pub(crate) judged: Option<proposals::Judged>,
+}
+
+impl DocsPlan {
+    fn skip(reason: String) -> Self {
+        Self {
+            planned: Planned::Skip(reason),
+            record: None,
+            judged: None,
+        }
+    }
+
+    /// The planning write of `task` for `project` that stores what this
+    /// plan found (the proposal's new status, then the watermark), and its
+    /// derivative: once that status is committed, the proposal's markdown
+    /// copy goes and the project's dreamer page hears of it. Taken out of
+    /// the plan; `None` when it found nothing to write.
+    pub(crate) fn take_write(
+        &mut self,
+        project: &str,
+        task: &str,
+    ) -> (Option<PlanningWrite>, Option<AfterWrite>) {
+        let (record, judged) = (self.record.take(), self.judged.take());
+        if record.is_none() && judged.is_none() {
+            return (None, None);
+        }
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let after_write = judged.as_ref().map(|judged| {
+            let (ended, project) = (std::sync::Arc::clone(&ended), project.to_owned());
+            let copy = (judged.id, judged.checkout.clone());
+            Box::new(move |db: &ContextDb| {
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    proposals::ended(db, &project, &[copy]);
+                }
+            }) as AfterWrite
+        });
+        let (project, task) = (project.to_owned(), task.to_owned());
+        let write = Box::new(move |tx: &Transaction<'_>| {
+            let mut written = 0usize;
+            if let Some(judged) = &judged {
+                if proposals::store_judged(tx, judged, now_ms())
+                    .map_err(|error| format!("storing {project}'s docs proposal status: {error}"))?
+                {
+                    ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                    written += 1;
+                }
+            }
+            if let Some(commit) = &record {
+                write_commit(tx, &project, &task, commit)
+                    .map_err(|error| format!("recording {task}'s commit: {error}"))?;
+                written += 1;
+            }
+            Ok(written)
+        }) as PlanningWrite;
+        (Some(write), after_write)
+    }
+}
+
 /// The task kind. It keeps why each project's last planning sent nothing
 /// until the engine records it ([`Task::skip_reason`]): one owner runs one
 /// task at a time, so a project's entry is its own run's.
@@ -184,7 +253,7 @@ pub(crate) struct MaintainDocs {
 
 impl MaintainDocs {
     /// Plan one run for the context's project.
-    pub(crate) fn planned(&self, context: &TaskContext<'_>) -> Result<Planned, String> {
+    pub(crate) fn planned(&self, context: &TaskContext<'_>) -> Result<DocsPlan, String> {
         let Owner::Project { id: project, root } = context.owner else {
             return Err(format!("{KIND} works on a project's documents only"));
         };
@@ -194,14 +263,14 @@ impl MaintainDocs {
             run_git_within(&checkout, args, GIT_TIMEOUT).map(|out| out.trim().to_owned())
         };
         let Ok(head) = git(&["rev-parse", "--verify", "HEAD^{commit}"]) else {
-            return Ok(Planned::Skip(format!(
+            return Ok(DocsPlan::skip(format!(
                 "the main checkout {} has no commit",
                 checkout.display()
             )));
         };
         let documents = read_documents(&checkout)?;
         if documents.iter().all(Option::is_none) {
-            return Ok(Planned::Skip(format!(
+            return Ok(DocsPlan::skip(format!(
                 "neither ARCHITECTURE.md nor STRUCTURE.md exists in {}",
                 checkout.display()
             )));
@@ -229,7 +298,7 @@ impl MaintainDocs {
                 .collect()
         };
         if !edited.is_empty() {
-            return Ok(Planned::Skip(format!(
+            return Ok(DocsPlan::skip(format!(
                 "{} {} uncommitted changes; someone is editing {}",
                 edited.join(" and "),
                 if edited.len() == 1 { "has" } else { "have" },
@@ -237,52 +306,59 @@ impl MaintainDocs {
             )));
         }
         let db = context.db;
-        let record = |commit: &str| -> Result<(), String> {
-            db.with_connection(|conn| write_commit(conn, project, &task, commit))
-                .map_err(|error| format!("recording {task}'s commit: {error}"))
+        // A skip that records the current commit as processed.
+        let recording = |reason: String| DocsPlan {
+            planned: Planned::Skip(reason),
+            record: Some(head.clone()),
+            judged: None,
         };
         let recorded = db
             .with_connection(|conn| stored_commit(conn, project, &task))
             .map_err(|error| format!("reading {task}'s commit: {error}"))?;
         let Some(recorded) = recorded else {
-            record(&head)?;
-            return Ok(Planned::Skip(format!(
+            return Ok(recording(format!(
                 "first run: recorded commit {}; the task reads the changes made after it",
                 short(&head)
             )));
         };
         if !change_set::is_commit(&checkout, &recorded) {
-            record(&head)?;
-            return Ok(Planned::Skip(format!(
+            return Ok(recording(format!(
                 "the recorded commit {} is no longer in the repository; recorded {} to start again",
                 short(&recorded),
                 short(&head)
             )));
         }
-        let pending = proposals::refresh_pending(db, project)
-            .map_err(|error| format!("reading {project}'s docs proposal: {error}"))?
-            .filter(|proposal| proposal.status == proposals::PENDING);
+        // A pending proposal whose documents show it was applied or went
+        // stale is pending no longer: its new status is written with the
+        // run's other planning writes.
+        let pending = db
+            .with_connection(|conn| proposals::pending_of(conn, project))
+            .map_err(|error| format!("reading {project}'s docs proposal: {error}"))?;
+        let judged = pending.as_ref().and_then(proposals::judge);
+        let pending = pending.filter(|_| judged.is_none());
         if let Some(pending) = pending.filter(|pending| pending.base_commit == head) {
-            return Ok(Planned::Skip(format!(
+            return Ok(DocsPlan::skip(format!(
                 "pending proposal {} already covers commit {}",
                 pending.id,
                 short(&head)
             )));
         }
         let Some(range) = change_set::range(&checkout, &recorded, &head)? else {
-            record(&head)?;
-            return Ok(Planned::Skip(format!(
-                "the recorded commit {} shares no history with {}; recorded {} to start again",
-                short(&recorded),
-                short(&head),
-                short(&head)
-            )));
+            return Ok(DocsPlan {
+                judged,
+                ..recording(format!(
+                    "the recorded commit {} shares no history with {}; recorded {} to start again",
+                    short(&recorded),
+                    short(&head),
+                    short(&head)
+                ))
+            });
         };
         if range.base == head {
-            return Ok(Planned::Skip(format!(
-                "no change since {}",
-                short(&recorded)
-            )));
+            return Ok(DocsPlan {
+                judged,
+                ..DocsPlan::skip(format!("no change since {}", short(&recorded)))
+            });
         }
         let joined = documents
             .iter()
@@ -299,12 +375,14 @@ impl MaintainDocs {
                     }
                     _ => "no file the documents name, and no new area,",
                 };
-                record(&head)?;
-                return Ok(Planned::Skip(format!(
-                    "{why} changed between {} and {}",
-                    short(&range.base),
-                    short(&head)
-                )));
+                return Ok(DocsPlan {
+                    judged,
+                    ..recording(format!(
+                        "{why} changed between {} and {}",
+                        short(&range.base),
+                        short(&head)
+                    ))
+                });
             }
         };
         let tokens: u64 = documents.iter().flatten().map(|text| count(text)).sum();
@@ -319,32 +397,34 @@ impl MaintainDocs {
         let allowed = context.declaration["actions"]
             .as_array()
             .is_some_and(|actions| actions.iter().any(|action| action == ACTION));
-        Ok(Planned::Batch(Box::new(DocsBatch {
-            project: project.clone(),
-            task,
-            checkout,
-            head,
-            documents,
-            system,
-            message,
-            allowed,
-            made: Mutex::new(None),
-        })))
-    }
-}
-
-impl Task for MaintainDocs {
-    fn kind(&self) -> &'static str {
-        KIND
+        Ok(DocsPlan {
+            planned: Planned::Batch(Box::new(DocsBatch {
+                project: project.clone(),
+                task,
+                checkout,
+                head,
+                documents,
+                system,
+                message,
+                allowed,
+                made: Mutex::new(None),
+            })),
+            record: None,
+            judged,
+        })
     }
 
-    fn batches(&self, context: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+    /// The run [`Self::planned`] plans: its batch and its planning write
+    /// ([`DocsPlan::take_write`]).
+    pub(crate) fn run_plan(&self, context: &TaskContext<'_>) -> Result<RunPlan, String> {
         let key = match context.owner {
             Owner::Project { id, .. } => id.clone(),
             _ => String::new(),
         };
-        match self.planned(context)? {
-            Planned::Batch(batch) => Ok(vec![batch as Box<dyn Batch>]),
+        let mut plan = self.planned(context)?;
+        let (write, after_write) = plan.take_write(&key, context.task_id());
+        let batches = match plan.planned {
+            Planned::Batch(batch) => vec![batch as Box<dyn Batch>],
             Planned::Skip(reason) => {
                 tracing::info!(
                     task = %KIND,
@@ -356,9 +436,34 @@ impl Task for MaintainDocs {
                     .lock()
                     .expect("skip reasons")
                     .insert(key, reason);
-                Ok(Vec::new())
+                Vec::new()
             }
-        }
+        };
+        Ok(RunPlan {
+            batches,
+            write,
+            after_write,
+        })
+    }
+}
+
+impl Task for MaintainDocs {
+    fn kind(&self) -> &'static str {
+        KIND
+    }
+
+    /// The run's batch alone; what planning found to write comes with it
+    /// from [`Task::plan_run`].
+    fn batches(&self, context: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+        self.run_plan(context).map(|plan| plan.batches)
+    }
+
+    fn plan_run<'a>(
+        &'a self,
+        context: &'a TaskContext<'a>,
+        _: Option<&'a crate::embedding::Provider>,
+    ) -> RunPlanning<'a> {
+        Box::pin(std::future::ready(self.run_plan(context)))
     }
 
     fn skip_reason(&self, owner: &Owner) -> Option<String> {

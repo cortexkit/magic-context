@@ -179,7 +179,7 @@ fn plan(db: &ContextDb, project: &str, workspace: &WorkspaceMembers) -> (Pool, V
     LiftWorkspace
         .plan_batches(
             &TaskContext {
-                db,
+                db: db.into(),
                 owner: &owner,
                 profile: &profile,
                 declaration: &declaration,

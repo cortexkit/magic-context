@@ -29,13 +29,22 @@ pub(crate) type Planning<'a> =
 
 /// Deterministic changes found while planning, to be written by the engine
 /// under the run's locks and role generations, even if there are no batches.
+/// Planning itself never writes ([`ReadStore`]): the engine commits this
+/// through its write gate, which refuses it once the project the run runs
+/// with may no longer run nightly tasks.
 pub(crate) type PlanningWrite =
     Box<dyn FnOnce(&rusqlite::Transaction<'_>) -> Result<usize, String> + Send>;
+
+/// What follows a committed planning write outside the store (a file the
+/// write's rows describe, the readers it tells).
+pub(crate) type AfterWrite = Box<dyn FnOnce(&ContextDb) + Send>;
 
 #[derive(Default)]
 pub(crate) struct RunPlan {
     pub batches: Vec<Box<dyn Batch>>,
     pub write: Option<PlanningWrite>,
+    /// Run once `write` is committed, and never when it isn't.
+    pub after_write: Option<AfterWrite>,
 }
 
 pub(crate) type RunPlanning<'a> =
@@ -57,7 +66,7 @@ pub enum Owner {
 
 /// What a task kind reads its work from.
 pub(crate) struct TaskContext<'a> {
-    pub db: &'a ContextDb,
+    pub db: ReadStore<'a>,
     pub owner: &'a Owner,
     pub profile: &'a Profile,
     /// The profile's declaration of this task: its `id`, `actions`,
@@ -85,6 +94,44 @@ impl TaskContext<'_> {
     /// The task's id in the profile (`swe:classify-memories`).
     pub fn task_id(&self) -> &str {
         self.declaration["id"].as_str().unwrap_or_default()
+    }
+}
+
+/// The store as a run's planning sees it: for reading only. Whatever a run
+/// changes is either a planning write it returns ([`RunPlan::write`]) or a
+/// batch's write, and the engine commits both through its one write gate,
+/// which first checks that the project the run runs with may still run
+/// nightly tasks. Each read runs with SQLite's `query_only` set on the
+/// shared connection, and cleared again before the connection is let go, so
+/// a planner that tries to write fails instead of changing the store behind
+/// that gate.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadStore<'a>(&'a ContextDb);
+
+impl<'a> ReadStore<'a> {
+    pub(crate) fn new(db: &'a ContextDb) -> Self {
+        Self(db)
+    }
+
+    /// Run `read` on the store's connection with writing switched off.
+    pub(crate) fn with_connection<T, E: From<rusqlite::Error>>(
+        &self,
+        read: impl FnOnce(&rusqlite::Connection) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.0.with_connection(|conn| {
+            conn.pragma_update(None, "query_only", true)?;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(conn)));
+            let cleared = conn.pragma_update(None, "query_only", false);
+            let value = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            cleared?;
+            value
+        })
+    }
+}
+
+impl<'a> From<&'a ContextDb> for ReadStore<'a> {
+    fn from(db: &'a ContextDb) -> Self {
+        Self(db)
     }
 }
 
@@ -161,8 +208,17 @@ pub(crate) trait Task: Send + Sync {
             Ok(RunPlan {
                 batches: self.plan(context, embedding).await?,
                 write: None,
+                after_write: None,
             })
         })
+    }
+    /// More batches, planned once the run's planning write is committed, or
+    /// right after planning when it has none: for a task whose messages
+    /// read what that write stores (the primers a promotion just made). Not
+    /// asked when the write is refused or fails. The default plans none.
+    fn plan_after_write(&self, context: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+        let _ = context;
+        Ok(Vec::new())
     }
     /// Why the run that just planned for `owner` sends nothing, when its
     /// planning ended on a reason worth recording with the run (a gate that
@@ -322,3 +378,28 @@ pub(crate) fn document_prompts(
 #[cfg(test)]
 #[path = "task_tests.rs"]
 mod tests;
+
+/// Commit `write` in one transaction and run `after_write` once it is
+/// committed, as the engine does for a run whose project may still run
+/// nightly tasks, for tests that plan a task without the engine. Returns
+/// what the write recorded; 0 without one.
+#[cfg(test)]
+pub(crate) fn write_planned_for_tests(
+    db: &ContextDb,
+    write: Option<PlanningWrite>,
+    after_write: Option<AfterWrite>,
+) -> usize {
+    let Some(write) = write else {
+        return 0;
+    };
+    let recorded = db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        let recorded = write(&tx).unwrap();
+        tx.commit().unwrap();
+        recorded
+    });
+    if let Some(after_write) = after_write {
+        after_write(db);
+    }
+    recorded
+}
