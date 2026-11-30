@@ -2940,9 +2940,10 @@ impl ModuleHandler for Handler {
             }
         }
         // First: app admission below takes every other internal-service
-        // route and would judge Entorhinal as an app caller. With moves off
-        // an agent-data route goes on like a route to any service ck-mc
-        // does not declare, and is refused the same way.
+        // route and would judge Entorhinal as an app caller. When this build
+        // does not serve agent moves (the `agent-data` service is off), an
+        // agent-data route goes on like a route to any service ck-mc does
+        // not declare, and is refused the same way.
         if self.module.agent_data_enabled() && agent_data_route(request) {
             return match agent_data_admission(request) {
                 Ok(caller) => {
