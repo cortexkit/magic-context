@@ -290,10 +290,10 @@ async fn account_wait_starts_no_run_and_lets_held_drops_land() {
 async fn account_wait_a_pending_floor_lift_does_not_hold_drops_during_the_wait() {
     let (mut session, client, settings) = ready();
     session.floor_pending_for = Some((17, "m17".into()));
-    assert!(session.summary_on_its_way());
+    assert!(session.summary_on_its_way(&settings));
     refused_run(&mut session, &client, &settings).await;
     session.floor_pending_for = Some((17, "m17".into()));
-    assert!(!session.summary_on_its_way());
+    assert!(!session.summary_on_its_way(&settings));
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 use super::*;
 use crate::routing::RouteError;
-use crate::summary::drain::{self, Usage};
+use crate::summary::drain;
 
 fn turn() -> (Session, Client, Settings) {
     let mut entries = long_turn_history();
@@ -14,8 +14,13 @@ fn turn() -> (Session, Client, Settings) {
 }
 
 fn arm_lift(session: &mut Session, settings: &Settings) {
-    assert!(session.decide_notice(settings).summary.is_none());
+    let pass = session.decide_notice(settings);
+    assert!(pass.summary.is_none());
     assert_eq!(session.floor_pending_for, Some((1, "m1".into())));
+    assert!(
+        !pass.rebuild,
+        "the first mark holds work for the next notice"
+    );
 }
 
 fn start_lift(session: &mut Session, settings: &Settings) -> run::Request {
@@ -34,6 +39,28 @@ fn expire_drain_window(session: &mut Session) {
 
 fn assert_same_range(first: &run::Request, later: &run::Request) {
     assert_eq!((later.from, later.until), (first.from, first.until));
+}
+
+fn add_step(session: &mut Session, advance_ms: u64) {
+    let ordinal = session.index.entries().last().unwrap().ordinal + 1;
+    let mut step = entry(
+        ordinal,
+        Role::Assistant,
+        "more work on the same task".into(),
+    );
+    step.written_at = session.clock() as u64 + advance_ms;
+    session.index.extend([step]);
+}
+
+async fn fail_lift(session: &mut Session, client: &Client, settings: &Settings) {
+    session
+        .summary_finished(
+            client,
+            settings,
+            Err(run::SummaryError::Failed("failed".into())),
+            now_ms(),
+        )
+        .await;
 }
 
 #[tokio::test]
@@ -63,6 +90,20 @@ async fn a_failed_summary_restores_the_lift_for_the_same_range() {
 
 const NOT_READY: &str = "routing_not_ready";
 const NOT_READY_MESSAGE: &str = "waiting for the daemon's settings view; retry shortly";
+
+fn not_ready(retry_after_ms: u64) -> RouteError {
+    RouteError {
+        code: NOT_READY.into(),
+        message: NOT_READY_MESSAGE.into(),
+        detail: Some(json!({"retryable": true, "retry_after_ms": retry_after_ms})),
+    }
+}
+
+fn routing_still_starting(session: &Session, retry_after_ms: u64) -> SendClient {
+    SendClient::new(Answer::Completed)
+        .with_entries(session.index.entries().to_vec())
+        .with_route_refusal_after(0, not_ready(retry_after_ms))
+}
 
 async fn routing_refusal(detail: Option<serde_json::Value>, message: &str, wait_ms: i64) {
     let (mut session, client, settings) = turn();
@@ -158,6 +199,125 @@ async fn another_routing_code_is_not_a_never_ran_outcome() {
     assert_eq!(*routing.sends.lock().unwrap(), 0);
 }
 
+#[test]
+fn routing_not_ready_honors_only_bounded_integer_hints() {
+    for (hint, delay) in [
+        (json!(0), 1_000),
+        (json!(1), 1_000),
+        (json!(999), 1_000),
+        (json!(1_000), 1_000),
+        (json!(1_500.5), 1_000),
+        (json!("1500"), 1_000),
+        (json!(u64::MAX), 30_000),
+    ] {
+        let error = RouteError {
+            detail: Some(json!({"retry_after_ms": hint})),
+            ..not_ready(0)
+        };
+        let wait = AccountWait::of_routing_not_ready(&error, SendKind::TurnOne, 100).unwrap();
+        assert_eq!(wait.until_ms - wait.at_ms, delay, "hint: {hint}");
+    }
+}
+
+#[tokio::test]
+async fn a_zero_routing_hint_holds_back_to_back_notices() {
+    let (mut session, client, settings) = turn();
+    let first = start_lift(&mut session, &settings);
+    let runner = routing_still_starting(&session, 0);
+    let mut due = Some(first);
+    for _ in 0..5 {
+        if let Some(request) = due {
+            let result = run::run(&runner, None, &request).await;
+            session
+                .summary_finished(&client, &settings, result, now_ms())
+                .await;
+        }
+        due = session.decide_notice(&settings).summary;
+    }
+    assert_eq!(runner.requests.lock().unwrap().len(), 1);
+    assert_eq!(*runner.sends.lock().unwrap(), 0);
+    assert!(due.is_none());
+    assert_eq!(session.app.failures, 0);
+}
+
+#[tokio::test]
+async fn consecutive_routing_refusals_double_to_the_ceiling_and_reset_on_another_outcome() {
+    let (mut session, client, settings) = turn();
+    let mut request = start_lift(&mut session, &settings);
+    let runner = routing_still_starting(&session, 1_000);
+    for expected in [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+        let result = run::run(&runner, None, &request).await;
+        session
+            .summary_finished(&client, &settings, result, now_ms())
+            .await;
+        let wait = &session.account_wait.as_ref().unwrap().refusal;
+        assert_eq!(wait.until_ms - wait.at_ms, expected);
+        wait_passes(&mut session);
+        request = session
+            .decide_notice(&settings)
+            .summary
+            .expect("due after the wait");
+    }
+    fail_lift(&mut session, &client, &settings).await;
+    expire_drain_window(&mut session);
+    let request = session
+        .decide_notice(&settings)
+        .summary
+        .expect("retry after failure");
+    let result = run::run(&runner, None, &request).await;
+    session
+        .summary_finished(&client, &settings, result, now_ms())
+        .await;
+    let wait = &session.account_wait.as_ref().unwrap().refusal;
+    assert_eq!(wait.until_ms - wait.at_ms, 1_000);
+    assert_eq!(session.app.failures, 1);
+}
+
+#[tokio::test]
+async fn emergency_new_history_can_probe_an_account_but_not_routing_readiness() {
+    for routing_wait in [true, false] {
+        let (mut session, client, settings) = head(ready_history());
+        at_usage(&mut session, 95.0);
+        let first = session
+            .decide_notice(&settings)
+            .summary
+            .expect("first emergency attempt");
+        let result = if routing_wait {
+            run::run(&routing_still_starting(&session, 1_000), None, &first).await
+        } else {
+            Err(run::SummaryError::AccountWait(refusal()))
+        };
+        session
+            .summary_finished(&client, &settings, result, now_ms())
+            .await;
+        assert!(
+            session.decide_notice(&settings).summary.is_none(),
+            "one try for unchanged history"
+        );
+        add_step(&mut session, 1);
+        let pass = session.decide_notice(&settings);
+        assert!(pass.rebuild, "the force-band rebuild still lands");
+        if routing_wait {
+            assert!(
+                pass.summary.is_none(),
+                "routing's floor also holds new emergency history"
+            );
+            wait_passes(&mut session);
+            assert!(session.decide_notice(&settings).summary.is_some());
+        } else {
+            assert!(
+                pass.summary.is_some(),
+                "other waits keep their emergency probe"
+            );
+            refuse(&mut session, &client, &settings).await;
+            assert!(
+                session.decide_notice(&settings).summary.is_none(),
+                "at most one probe for the new history"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_published_summary_keeps_the_lift_spent() {
     let (mut session, client, settings) = turn();
@@ -207,10 +367,9 @@ async fn a_failing_summarizer_with_a_restored_lift_is_paced_by_the_drain() {
         due = session.decide_notice(&settings).summary;
     }
     let sends = *runner.sends.lock().unwrap();
-    // At most the full run and one partially funded run; each has up to
-    // three routes. All the remaining passes see the spent quota.
-    assert!((1..=6).contains(&sends), "{sends} sends over eight passes");
-    assert!(session.app.failures <= 2);
+    // The full run and one partially funded run try three routes each.
+    assert_eq!(sends, 6, "model sends over eight passes");
+    assert_eq!(session.app.failures, 2);
     assert!(due.is_none());
     assert_eq!(session.floor_pending_for, Some((1, "m1".into())));
 }
@@ -218,19 +377,31 @@ async fn a_failing_summarizer_with_a_restored_lift_is_paced_by_the_drain() {
 async fn check_no_progress(summary: Option<run::Summarized>) {
     let (mut session, client, settings) = turn();
     let first = start_lift(&mut session, &settings);
+    let spent = if summary.is_some() {
+        session.drain.spent
+    } else {
+        0
+    };
     session
         .summary_finished(&client, &settings, Ok(summary), now_ms())
         .await;
     assert!(session.summarized_through().is_none());
     assert_eq!(session.app.failures, 0);
-    assert_eq!(session.drain.spent, 0);
+    assert_eq!(session.drain.spent, spent);
     assert!(session.floor_lifted_for.is_none());
     assert_eq!(session.floor_pending_for, Some((1, "m1".into())));
     assert!(session.decide_notice(&settings).summary.is_none());
 
-    let mut step = entry(34, Role::Assistant, "more work on the same task".into());
-    step.written_at = session.clock() as u64 + 1;
-    session.index.extend([step]);
+    // Let a charged window reopen so the retry has room to read past the
+    // prompt. An empty read left the current window available already.
+    add_step(
+        &mut session,
+        if spent == 0 {
+            1
+        } else {
+            drain::WINDOW_MS as u64
+        },
+    );
     let retry = session
         .decide_notice(&settings)
         .summary
@@ -248,40 +419,124 @@ async fn an_empty_read_returns_the_lift_without_bypassing_the_no_progress_wait()
 
 #[tokio::test]
 async fn zero_compartments_returns_the_lift_without_bypassing_the_no_progress_wait() {
-    check_no_progress(Some(run::Summarized {
+    check_no_progress(Some(zero_compartments())).await;
+}
+
+fn zero_compartments() -> run::Summarized {
+    run::Summarized {
         validated: Default::default(),
         source: Default::default(),
         telemetry: None,
         continuation: None,
         publication: None,
-    }))
-    .await;
+    }
 }
 
-#[test]
-fn a_denied_reservation_does_not_prevent_the_same_prompt_from_arming_again() {
-    let (mut session, _, settings) = turn();
-    arm_lift(&mut session, &settings);
-    let usage = Usage {
-        now: session.clock(),
-        percentage: 20.0,
-        threshold: 20.0,
-        force: false,
-        usable: 20_000,
-        per_run_cap: crate::summary::trigger::per_run_cap(100_000, 20.0, 20.0),
-    };
-    session.drain.window_started_at = usage.now;
-    session.drain.spent = drain::window_budget(usage.percentage, usage.usable, usage.per_run_cap);
-    assert!(session.decide_notice(&settings).summary.is_none());
-    assert_eq!(session.floor_pending_for, Some((1, "m1".into())));
-
-    // The precheck above refuses before taking the mark. Exercise the state
-    // a reserve refusal after taking the mark would leave, without changing
-    // the production planner to skip that precheck.
-    assert!(session.floor_pending_for.take().is_some());
-    assert!(session.drain.reserve(&usage, 1_000).is_none());
-    assert!(session.run_start.is_none());
-    assert!(session.floor_lifted_for.is_none());
-    expire_drain_window(&mut session);
+#[tokio::test]
+async fn a_pass_with_a_spent_drain_still_rebuilds_until_the_lift_can_run() {
+    let (mut session, client, settings) = turn();
     start_lift(&mut session, &settings);
+    fail_lift(&mut session, &client, &settings).await;
+    assert!(
+        session.decide_notice(&settings).summary.is_some(),
+        "one partially funded run remains"
+    );
+    fail_lift(&mut session, &client, &settings).await;
+
+    for advance in [0, 0, 0, 0, 0, 9 * 60_000] {
+        if advance > 0 {
+            add_step(&mut session, advance);
+        }
+        let pass = session.decide_notice(&settings);
+        assert!(pass.summary.is_none(), "the drain window is still spent");
+        assert!(
+            pass.rebuild,
+            "a lift that cannot run must not hold rebuilds"
+        );
+        assert_eq!(session.floor_pending_for, Some((1, "m1".into())));
+    }
+    add_step(&mut session, 60_000);
+    let pass = session.decide_notice(&settings);
+    assert!(pass.summary.expect("the drain reopened").until > 2);
+    assert!(!pass.rebuild, "an admitted run holds work again");
+    assert_eq!(session.floor_lifted_for.as_deref(), Some("m1"));
+}
+
+#[tokio::test]
+async fn zero_summaries_on_the_same_history_hold_no_rebuild() {
+    let (mut session, client, settings) = turn();
+    start_lift(&mut session, &settings);
+    session
+        .summary_finished(&client, &settings, Ok(Some(zero_compartments())), now_ms())
+        .await;
+    for _ in 0..6 {
+        let pass = session.decide_notice(&settings);
+        assert!(pass.summary.is_none(), "no new history");
+        assert!(pass.rebuild, "the no-progress wait must not hold rebuilds");
+    }
+    assert_eq!(session.floor_pending_for, Some((1, "m1".into())));
+}
+
+#[tokio::test]
+async fn only_lifted_zero_summary_completions_are_paced_by_the_drain() {
+    for lifted in [true, false] {
+        let (mut session, client, settings) = if lifted {
+            turn()
+        } else {
+            head(ready_history())
+        };
+        if lifted {
+            start_lift(&mut session, &settings);
+        } else {
+            assert!(session.decide_notice(&settings).summary.is_some());
+            assert!(session.run_start.as_ref().unwrap().lift.is_none());
+        }
+        let mut runs = 1;
+        session
+            .summary_finished(&client, &settings, Ok(Some(zero_compartments())), now_ms())
+            .await;
+        for _ in 0..8 {
+            add_step(&mut session, 1_000);
+            if session.decide_notice(&settings).summary.is_some() {
+                runs += 1;
+                session
+                    .summary_finished(&client, &settings, Ok(Some(zero_compartments())), now_ms())
+                    .await;
+            }
+        }
+        assert_eq!(runs, if lifted { 2 } else { 9 }, "lifted: {lifted}");
+        assert_eq!(session.drain.spent > 0, lifted);
+        assert_eq!(session.app.failures, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_sent_reply_with_no_summaries_fails_and_keeps_the_reservation() {
+    let (mut session, client, settings) = turn();
+    let first = start_lift(&mut session, &settings);
+    let spent = session.drain.spent;
+    let runner = SendClient::new(Answer::EmptySummary)
+        .with_entries(session.index.entries().to_vec())
+        .with_route_refusal_after(
+            1,
+            RouteError {
+                code: "no_route".into(),
+                message: "no fallback".into(),
+                detail: None,
+            },
+        );
+    let result = run::run(&runner, None, &first).await;
+    assert!(
+        matches!(&result, Err(run::SummaryError::Failed(error))
+        if error.contains("no usable compartments")),
+        "{result:?}"
+    );
+    assert_eq!(*runner.sends.lock().unwrap(), 1);
+    session
+        .summary_finished(&client, &settings, result, now_ms())
+        .await;
+    assert_eq!(session.floor_pending_for, Some((1, "m1".into())));
+    assert!(session.floor_lifted_for.is_none());
+    assert_eq!(session.drain.spent, spent);
+    assert_eq!(session.app.failures, 1);
 }

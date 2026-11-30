@@ -1992,6 +1992,32 @@ async fn lab_review_deadline_bounds_a_stalled_route_selection() {
 }
 
 #[tokio::test]
+async fn lab_routing_not_ready_is_reported_as_a_refusal() {
+    let fixture = Fixture::new();
+    let client = fixture
+        .run_with(fixture.spec_value(), Ends::Reply("unused"), |client| {
+            client
+                .route_script
+                .lock()
+                .unwrap()
+                .push_back(Err(crate::routing::RouteError {
+                    code: "routing_not_ready".into(),
+                    message: "waiting for the daemon's settings view; retry shortly".into(),
+                    detail: Some(serde_json::json!({"retryable": true, "retry_after_ms": 1_000})),
+                }));
+        })
+        .await;
+    let run = fixture.output("run.json");
+    assert!(client.sends.lock().unwrap().is_empty());
+    assert_eq!(run["stop"], "refusal");
+    assert!(run["account_limit_detail"].is_null());
+    assert_eq!(
+        run["error"],
+        "routing_not_ready: waiting for the daemon's settings view; retry shortly"
+    );
+}
+
+#[tokio::test]
 async fn lab_review_account_limit_after_submit_never_starts_a_second_child() {
     use cortexkit_role_llm_runner::run::{states, RunError, RunResult};
     let fixture = Fixture::new();

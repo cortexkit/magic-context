@@ -346,7 +346,7 @@ impl Session {
             "cache_lost"
         } else if self.head_stale {
             "history_changed"
-        } else if self.summary_on_its_way()
+        } else if self.summary_on_its_way(settings)
             || self.summaries.last().is_some_and(|s| {
                 self.baseline
                     .as_ref()

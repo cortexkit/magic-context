@@ -44,6 +44,7 @@ pub const MAX_WAIT_MS: i64 = 6 * 60 * 60 * 1000;
 pub const MAX_ROUTING_WAIT_MS: i64 = 60 * 60 * 1000;
 const MAX_RESELECT_WAIT_MS: i64 = 15 * 60 * 1000;
 pub(super) const MAX_RETRY_HINT: Duration = Duration::from_secs(30);
+pub(crate) const ROUTING_NOT_READY: &str = "routing_not_ready";
 const MAX_REFUSED_ROUTES: usize = 4;
 /// The shortest wait. A hint of zero, or a reset time already past (a
 /// runner with a stale clock or quota record), would otherwise let every
@@ -123,7 +124,7 @@ impl AccountWait {
         send: SendKind,
         now_ms: i64,
     ) -> Option<Self> {
-        if error.code != "routing_not_ready" {
+        if error.code != ROUTING_NOT_READY {
             return None;
         }
         let retry_ms = error
@@ -131,7 +132,8 @@ impl AccountWait {
             .as_ref()
             .and_then(|detail| detail.get("retry_after_ms"))
             .and_then(Value::as_u64)
-            .unwrap_or(1_000);
+            .unwrap_or(1_000)
+            .max(1_000);
         let delay = Duration::from_millis(retry_ms).min(MAX_RETRY_HINT);
         Some(Self {
             code: error.code.clone(),
@@ -140,6 +142,14 @@ impl AccountWait {
             send,
             refusal: None,
         })
+    }
+
+    pub(crate) fn back_off_routing_retry(&mut self, prior_refusals: u8) {
+        let delay = self.until_ms.saturating_sub(self.at_ms);
+        let backed_off = delay
+            .saturating_mul(2_i64.saturating_pow(u32::from(prior_refusals)))
+            .min(MAX_RETRY_HINT.as_millis() as i64);
+        self.until_ms = self.at_ms.saturating_add(backed_off);
     }
 
     /// Routing can refuse before any child starts. A stated recovery time

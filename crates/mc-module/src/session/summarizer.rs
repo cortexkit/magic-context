@@ -151,6 +151,35 @@ impl Session {
         Some(request)
     }
 
+    fn automatic_summary_quota(&self, settings: &Settings) -> (u64, crate::summary::drain::Usage) {
+        let pressure = self.pressure();
+        let window = pass::usable_window(&pressure);
+        let percentage = pass::usage(&pressure).unwrap_or(0.0) * 100.0;
+        let threshold = settings.execute_threshold_percentage;
+        let quota = crate::summary::drain::Usage {
+            now: self.clock(),
+            percentage,
+            threshold,
+            force: pass::in_force_band(&pressure, settings),
+            usable: ((window as f64 * threshold / 100.0).round() as u64).max(1),
+            per_run_cap: trigger::per_run_cap(window, threshold, percentage),
+        };
+        (window, quota)
+    }
+
+    pub(super) fn floor_lift_ready(&self, settings: &Settings) -> bool {
+        if self.floor_pending_for.is_none()
+            || self.has_pending_publication()
+            || self.summaries_wait_for_account()
+        {
+            return false;
+        }
+        let (_, quota) = self.automatic_summary_quota(settings);
+        quota.percentage >= quota.threshold
+            && !self.drain.clone().exhausted(&quota)
+            && !self.same_no_progress_history(quota.force)
+    }
+
     /// Choose the same automatic range for an ordinary run and a stretch
     /// eligibility check. The latter only warms the transcript count caches.
     fn plan_automatic_summary(
@@ -158,8 +187,9 @@ impl Session {
         settings: &Settings,
         probe: bool,
     ) -> Option<AutomaticPlan> {
-        let threshold = settings.execute_threshold_percentage;
-        let usage = pass::usage(&self.pressure()).unwrap_or(0.0) * 100.0;
+        let (window, quota) = self.automatic_summary_quota(settings);
+        let threshold = quota.threshold;
+        let usage = quota.percentage;
         let legacy = self.legacy_summary_scan();
         let cached = !legacy && self.features.summarizer && !self.summarizing;
         let from = self.summarized_through().map_or(1, |ordinal| ordinal + 1);
@@ -202,20 +232,11 @@ impl Session {
         if !self.features.summarizer || self.summarizing {
             return None;
         }
-        let window = pass::usable_window(&self.conditions);
-        let force = pass::in_force_band(&self.pressure(), settings);
+        let force = quota.force;
         let tail = trigger::protected_tail_tokens(window, threshold, usage);
         let entries = self.index.entries();
         let budget = trigger::trigger_budget(window, threshold);
-        let cap = trigger::per_run_cap(window, threshold, usage);
-        let quota = crate::summary::drain::Usage {
-            now: self.clock(),
-            percentage: usage,
-            threshold,
-            force,
-            usable: ((window as f64 * threshold / 100.0).round() as u64).max(1),
-            per_run_cap: cap,
-        };
+        let cap = quota.per_run_cap;
         // At or over the threshold, a pass that starts no summary logs why, so
         // a session that stays over the threshold without summarizing can be
         // explained from the log.
@@ -242,6 +263,17 @@ impl Session {
                 "the drain quota is spent ({} tokens this window)",
                 self.drain.spent
             ));
+            return None;
+        }
+        // A lift blocked by the same-history wait is still for the next run.
+        // Do not take it just to find out whether there is a readable range.
+        let no_progress_reason = "the last run made no progress; waiting for new history";
+        if reading_new
+            && !clear_floor
+            && self.floor_pending_for.is_some()
+            && self.same_no_progress_history(force)
+        {
+            held(format_args!("{no_progress_reason}"));
             return None;
         }
         // The trigger uses the session model; a routed summarizer gets its own
@@ -373,9 +405,7 @@ impl Session {
             self.waits_for_new_history(force)
         };
         if waits_for_history {
-            held(format_args!(
-                "the last run made no progress; waiting for new history"
-            ));
+            held(format_args!("{no_progress_reason}"));
             return None;
         }
         Some(AutomaticPlan {
@@ -526,20 +556,17 @@ impl Session {
     /// newer message, so a failing summary does not pay for the same input on
     /// every pass. In the force band it may try once more.
     pub(super) fn waits_for_new_history(&mut self, force: bool) -> bool {
-        let Some((newest, retried)) = &mut self.no_progress else {
-            return false;
-        };
-        let current = crate::neutral::last_request_entry(self.index.entries())
-            .map(|entry| entry.mid.as_str());
-        if current != Some(newest.as_str()) {
-            self.no_progress = None;
-            return false;
+        let waits = self.same_no_progress_history(force);
+        if !waits {
+            if force && self.same_no_progress_history(false) {
+                if let Some((_, retried)) = &mut self.no_progress {
+                    *retried = true;
+                }
+            } else {
+                self.no_progress = None;
+            }
         }
-        if force && !*retried {
-            *retried = true;
-            return false;
-        }
-        true
+        waits
     }
 
     /// A run published nothing: wait for newer history before the next.
@@ -575,7 +602,11 @@ impl Session {
         if !waiting.holds(now) {
             return Some(AccountAdmit::AfterWait);
         }
-        if usage >= 95.0 && newest.is_some() && waiting.emergency_at != newest {
+        if usage >= 95.0
+            && newest.is_some()
+            && waiting.emergency_at != newest
+            && waiting.refusal.code != crate::summary::account_wait::ROUTING_NOT_READY
+        {
             return Some(AccountAdmit::Emergency(newest));
         }
         if !waiting.skip_logged {
@@ -685,9 +716,18 @@ impl Session {
         &mut self,
         client: &C,
         settings: &Settings,
-        result: Result<Option<run::Summarized>, run::SummaryError>,
+        mut result: Result<Option<run::Summarized>, run::SummaryError>,
         now_ms: i64,
     ) -> Option<run::Continuation> {
+        match &mut result {
+            Err(run::SummaryError::NeverRan(wait))
+                if wait.code == crate::summary::account_wait::ROUTING_NOT_READY =>
+            {
+                wait.back_off_routing_retry(self.routing_not_ready_streak);
+                self.routing_not_ready_streak = self.routing_not_ready_streak.saturating_add(1);
+            }
+            _ => self.routing_not_ready_streak = 0,
+        }
         self.summarizing = false;
         let reservation = self.reservation.take();
         let RunStart { lift, emergency } = self.run_start.take().unwrap_or(RunStart {
@@ -758,7 +798,10 @@ impl Session {
             if let Some(telemetry) = &summarized.telemetry {
                 telemetry.ended_early(None);
             }
-            if let Some(reservation) = reservation {
+            // The validator rejects replies with no compartments and keeps
+            // at least one in every valid reply. If an empty completion is
+            // supplied here, a lifted run still keeps its reservation spent.
+            if let Some(reservation) = reservation.filter(|_| lift.is_none()) {
                 self.drain.release(reservation);
             }
             self.restore_floor_lift(lift);

@@ -722,11 +722,10 @@ impl Session {
         Ok(answer)
     }
 
-    pub(super) fn summary_on_its_way(&self) -> bool {
-        // A floor mark promises a summary on the next notice, which an
-        // account wait would not start: the drops it holds land now instead.
-        self.features.summarizer
-            && (self.summarizing
-                || (self.floor_pending_for.is_some() && !self.summaries_wait_for_account()))
+    pub(super) fn summary_on_its_way(&self, settings: &Settings) -> bool {
+        // A floor mark holds work only if the next current notice can use it.
+        // Leave the mark armed during a wait or a spent drain window, but let
+        // the work land now rather than hold it for a run that cannot start.
+        self.features.summarizer && (self.summarizing || self.floor_lift_ready(settings))
     }
 }

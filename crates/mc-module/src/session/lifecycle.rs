@@ -103,6 +103,7 @@ impl Session {
             stretch_check_pending: false,
             pending_publication: None,
             account_wait: None,
+            routing_not_ready_streak: 0,
             run_start: None,
             last_served_ms: 0,
             fold_due: false,

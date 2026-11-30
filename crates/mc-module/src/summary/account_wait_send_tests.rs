@@ -52,6 +52,7 @@ pub(crate) enum Answer {
     RefuseSend,
     LongAccountLimit,
     Completed,
+    EmptySummary,
     InvalidSummary,
     /// Starts a run that ends with an account wait of 120 s (sample 5, the limit).
     RunEndsRefused,
@@ -97,6 +98,7 @@ impl Answer {
             | Self::RunEndsSelectionRefused
             | Self::RunEndsFinal
             | Self::Completed
+            | Self::EmptySummary
             | Self::InvalidSummary
             | Self::PausedForAccount
             | Self::RunEndsCapacity(_) => None,
@@ -259,16 +261,23 @@ impl RunnerClient for Client {
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
         let sent = self.sent.lock().unwrap();
         let answer = self.answer_at(sent.len().saturating_sub(1));
-        if matches!(answer, Answer::Completed | Answer::InvalidSummary) {
+        if matches!(
+            answer,
+            Answer::Completed | Answer::EmptySummary | Answer::InvalidSummary
+        ) {
             let prompt = sent.last().unwrap().1.prompt.as_deref().unwrap();
             let mut result = RunResult::new("run", states::COMPLETED);
             result.final_message = Some(cortexkit_role_llm_runner::run::FinalMessage {
                 mid: "reply".into(),
                 ordinal: 1,
-                text: if answer == Answer::Completed {
-                    mc_mock_runner::child::turn_one_reply(&mc_mock_runner::child::summarize(prompt))
-                } else {
-                    "not a summary".into()
+                text: match answer {
+                    Answer::Completed => mc_mock_runner::child::turn_one_reply(
+                        &mc_mock_runner::child::summarize(prompt),
+                    ),
+                    Answer::EmptySummary => mc_mock_runner::child::turn_one_reply(
+                        "<output><compartments></compartments></output>",
+                    ),
+                    _ => "not a summary".into(),
                 },
             });
             return Ok(result);

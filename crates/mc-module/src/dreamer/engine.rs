@@ -58,6 +58,7 @@ use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
 use crate::memory_profile::Profile;
 use crate::routing::{Router, DREAM_DEMANDS};
+use crate::summary::account_wait::ROUTING_NOT_READY;
 use crate::workspace_members::{Lookup, WorkspaceMembers};
 
 /// How long a lock lasts without renewal: longer than one batch may take,
@@ -67,6 +68,7 @@ const LOCK_MS: i64 = run::RUN_TIMEOUT.as_millis() as i64 + 5 * 60_000;
 /// How often the engine looks for due tasks. A schedule names minutes, so a
 /// task starts within a minute of its slot.
 pub const TICK: std::time::Duration = std::time::Duration::from_secs(60);
+const NIGHTLY_ROUTING_REFUSAL_LIMIT: u8 = 10;
 
 /// What the engine reads from the person's settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,6 +185,8 @@ pub struct Engine {
     refused: Mutex<HashMap<String, String>>,
     /// Owners with a run in progress in this process.
     running: Mutex<HashSet<OwnerKey>>,
+    /// Consecutive routing readiness refusals for each owner's scheduled task.
+    routing_refusals: Mutex<HashMap<(OwnerKey, String), u8>>,
     /// Workspaces whose schedules a round is checking with Entorhinal.
     checking: Mutex<HashSet<String>>,
     /// The embedding provider the person's settings configure for a
@@ -218,6 +222,7 @@ impl Engine {
             workspaces: Mutex::default(),
             refused: Mutex::default(),
             running: Mutex::default(),
+            routing_refusals: Mutex::default(),
             checking: Mutex::default(),
             embedding: None,
             mural_enabled: None,
@@ -964,7 +969,11 @@ impl Engine {
                         None,
                         now,
                     )
-                    .map(drop)
+                    .map(|settled| {
+                        if settled {
+                            self.clear_routing_refusals(due);
+                        }
+                    })
                 })
             });
             let tasks: Vec<&str> = dues.iter().map(|due| due.task.as_str()).collect();
@@ -1422,15 +1431,17 @@ impl Engine {
         // queued (skipped by a later round, or by another process), that
         // result stands.
         let settle = |settled: Settled| {
-            if let Err(error) =
-                db.with_connection(|conn| store::settle_slot(conn, &due, &settled, None, now_ms()))
+            match db
+                .with_connection(|conn| store::settle_slot(conn, &due, &settled, None, now_ms()))
             {
-                tracing::warn!(
+                Ok(true) => self.clear_routing_refusals(&due),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
                     task = %due.task,
                     owner_id = %due.owner.owner_id,
                     %error,
                     "ck-mc: dreamer: settling a task for its owner failed"
-                );
+                ),
             }
             tell(db, &due.owner);
         };
@@ -1625,9 +1636,36 @@ impl Engine {
         }
     }
 
+    fn routing_refusal_limit_reached(&self, due: &store::Due) -> bool {
+        if due.schedule.is_empty() {
+            return false;
+        }
+        let mut refusals = self
+            .routing_refusals
+            .lock()
+            .expect("dreamer routing refusals");
+        let count = refusals
+            .entry((due.owner.clone(), due.task.clone()))
+            .or_default();
+        *count = count.saturating_add(1);
+        *count >= NIGHTLY_ROUTING_REFUSAL_LIMIT
+    }
+
+    fn clear_routing_refusals(&self, due: &store::Due) {
+        if !due.schedule.is_empty() {
+            self.routing_refusals
+                .lock()
+                .expect("dreamer routing refusals")
+                .remove(&(due.owner.clone(), due.task.clone()));
+        }
+    }
+
     /// Settle a finished run's schedule as its outcome says, then release
     /// the owner's lock.
     fn finish_due(&self, db: &ContextDb, due: &store::Due, end: &RunEnd) {
+        if end.outcome != "waiting" || end.error.as_deref() != Some(ROUTING_NOT_READY) {
+            self.clear_routing_refusals(due);
+        }
         let settled = match end.outcome.as_str() {
             // A run that lost its lock or its role's lease mid-run counts as
             // failed: it stopped with batches left.
@@ -2316,7 +2354,12 @@ impl Engine {
                     write(None)
                 }
                 Err(TaskError::AccountWait(wait, usage)) => {
-                    end.outcome = "waiting".into();
+                    if wait.code == ROUTING_NOT_READY && self.routing_refusal_limit_reached(due) {
+                        end.outcome = "failed".into();
+                        end.failure_class = Some("model".into());
+                    } else {
+                        end.outcome = "waiting".into();
+                    }
                     end.error = Some(wait.code.clone());
                     let (input, output) = record_usage(end, usage.as_deref());
                     end.batches.push(json!({
