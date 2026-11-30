@@ -15,6 +15,9 @@ pub mod refresh_primers;
 pub mod review_user_memories;
 pub mod verify;
 
+#[cfg(test)]
+mod desk_tests;
+
 /// Common eligibility for maintenance tasks that only work on live rows.
 /// Queries using this predicate bind the same `:now` for their entire read.
 const LIVE_MEMORY: &str = "status IN ('active', 'permanent') AND superseded_by_memory_id IS NULL

@@ -281,7 +281,7 @@ fn write_requests(args: &Args) -> Value {
         let task = declaration["id"].as_str().unwrap_or(kind).to_owned();
         let batches = Verify { broad }
             .plan_batches(&TaskContext {
-                db: &db,
+                db: (&db).into(),
                 owner: &owner,
                 profile: &profile,
                 declaration: &declaration,

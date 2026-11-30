@@ -240,12 +240,12 @@ pub(crate) struct Profile {
 }
 
 impl Profile {
+    /// The id of the category this profile declares under `tag`, if any.
     pub fn effective_category(&self, tag: &str) -> Option<&str> {
         list(&self.body, "categories")
             .iter()
             .find(|c| c["tag"] == tag)
             .and_then(|c| c["id"].as_str())
-            .or_else(|| self.body["category_map"][tag].as_str())
     }
 
     pub fn member(&self, entry: &Value, field: &str) -> Result<&str> {
@@ -521,7 +521,6 @@ fn overlay(base: &mut Value, child: &Value) -> Result<()> {
     for key in ["category_ttl_ms", "legacy_ttl_ms"] {
         base["retention"][key] = merge_map(&base["retention"][key], &child["retention"][key])?;
     }
-    base["category_map"] = merge_map(&base["category_map"], &child["category_map"])?;
     let mut examples = list(&base["main_agent"], "memory_examples").to_vec();
     examples.extend_from_slice(list(&child["main_agent"], "memory_examples"));
     base["main_agent"]["memory_examples"] = examples.into();
@@ -867,23 +866,6 @@ fn validate_resolved(p: &Profile) -> Result<()> {
             return Err(refuse(
                 "category_invalid",
                 "retention entry has no category",
-            ));
-        }
-    }
-    for target in r["category_map"]
-        .as_object()
-        .into_iter()
-        .flat_map(|m| m.values())
-    {
-        if !target.is_null()
-            && (!cats.iter().any(|c| c["id"] == *target)
-                || target
-                    .as_str()
-                    .is_some_and(|t| r["category_map"].get(t).is_some()))
-        {
-            return Err(refuse(
-                "category_map_invalid",
-                "category_map target missing or chained",
             ));
         }
     }

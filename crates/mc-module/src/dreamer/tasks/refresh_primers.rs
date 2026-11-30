@@ -5,7 +5,9 @@
 //! reaches agents only through `ctx_search`. Each run first promotes
 //! ([`promote`]): it prunes old candidates, embeds the questions that have
 //! no vector yet when an embedding provider is configured, and clusters the
-//! candidates into primers. It then refreshes at most [`PER_RUN`] stale
+//! candidates into primers. Planning only reads; that promotion is the
+//! run's planning write, committed through the engine's write gate before
+//! the primers to refresh are chosen. It then refreshes at most [`PER_RUN`] stale
 //! primers (an empty answer, never refreshed, or asked again since the last
 //! refresh), the least recently refreshed first, one child each. A child
 //! reads the project's code with the read-only reader tools the run's plan
@@ -18,11 +20,17 @@
 //! guarded by the primer's state as the run read it, so a primer changed
 //! meanwhile is not overwritten.
 
+use std::sync::{Arc, Mutex};
+
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 
+use crate::context_db::ContextDb;
 use crate::dreamer::run::{TaskInput, TaskReply};
-use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Planning, Task, TaskContext};
+use crate::dreamer::task::{
+    task_prompts, AfterWrite, Applied, Batch, Owner, PlanningWrite, RunPlan, RunPlanning, Task,
+    TaskContext,
+};
 use crate::embedding::Provider;
 use crate::memory_profile::FRAMES;
 use crate::memory_writes::now_ms;
@@ -167,33 +175,74 @@ pub(crate) fn parse_answer(reply: &str) -> Result<String, String> {
 pub(crate) struct RefreshPrimers;
 
 impl RefreshPrimers {
-    /// Promote the project's candidates at `now`, after pruning old ones
-    /// and, with `vectors`, storing the question vectors just made (each
-    /// candidate's id with its vector) under `model`.
-    pub(crate) fn promote(
+    /// The planning write of a run at `now` for `project`: prune its old
+    /// candidates, store the question vectors just made (each candidate's
+    /// id with its vector) under `model`, and promote its candidates, in
+    /// that order and in one transaction; and its derivative, which logs
+    /// what was done once the write is committed. Planning only reads, so
+    /// the engine commits this through its write gate before the primers
+    /// to refresh are chosen ([`Task::plan_after_write`]). No write when
+    /// there is nothing to prune, store or promote.
+    pub(crate) fn promotion(
         &self,
         context: &TaskContext<'_>,
         project: &str,
-        vectors: &[(i64, Vec<f32>)],
-        model: Option<&str>,
+        vectors: Vec<(i64, Vec<f32>)>,
+        model: Option<String>,
         now: i64,
-    ) -> Result<promote::Promoted, String> {
-        context
+    ) -> Result<(Option<PlanningWrite>, Option<AfterWrite>), String> {
+        let (expired, candidates) = context
             .db
             .with_connection(|conn| {
-                if let Some(model) = model {
-                    for (id, vector) in vectors {
-                        promote::set_embedding(conn, *id, vector, model)?;
-                    }
-                }
-                promote::promote(conn, project, now)
+                Ok::<_, rusqlite::Error>((
+                    promote::has_expired(conn, project, now)?,
+                    !promote::candidates_for_promotion(conn, project, now)?.is_empty(),
+                ))
             })
-            .map_err(|error| format!("promoting the primers of {project}: {error}"))
+            .map_err(|error| format!("promoting the primers of {project}: {error}"))?;
+        if !expired && !candidates && vectors.is_empty() {
+            log_promotion(project, &promote::Promoted::default());
+            return Ok((None, None));
+        }
+        let done = Arc::new(Mutex::new(None));
+        let written = Arc::clone(&done);
+        let owner = project.to_owned();
+        let write = Box::new(move |tx: &Transaction<'_>| {
+            let pruned = promote::prune_in(tx, &owner, now)
+                .map_err(|error| format!("pruning the primer candidates of {owner}: {error}"))?;
+            if let Some(model) = &model {
+                for (id, vector) in &vectors {
+                    promote::set_embedding(tx, *id, vector, model)
+                        .map_err(|error| format!("promoting the primers of {owner}: {error}"))?;
+                }
+            }
+            let promoted = promote::promote_in(tx, &owner, now)
+                .map_err(|error| format!("promoting the primers of {owner}: {error}"))?;
+            let recorded = pruned + vectors.len() + promoted.promoted + promoted.updated;
+            *written.lock().expect("primer promotion") = Some((pruned, promoted));
+            Ok(recorded)
+        }) as PlanningWrite;
+        let project = project.to_owned();
+        let after_write = Box::new(move |_: &ContextDb| {
+            let Some((pruned, promoted)) = done.lock().expect("primer promotion").take() else {
+                return;
+            };
+            if pruned > 0 {
+                tracing::info!(
+                    %project,
+                    pruned_count = %pruned,
+                    "ck-mc: dreamer: pruned expired primer candidates"
+                );
+            }
+            log_promotion(&project, &promoted);
+        }) as AfterWrite;
+        Ok((Some(write), Some(after_write)))
     }
 
-    /// Prune the project's old candidates at `now`, and return the
-    /// questions of the ones left that have no vector yet.
-    fn prune(
+    /// The questions of the candidates promotion clusters at `now` that have
+    /// no vector yet. The candidates pruning removes are older than those
+    /// promotion clusters, so this reads the same before pruning as after.
+    fn missing(
         &self,
         context: &TaskContext<'_>,
         project: &str,
@@ -202,14 +251,6 @@ impl RefreshPrimers {
         context
             .db
             .with_connection(|conn| {
-                let pruned = promote::prune(conn, project, now)?;
-                if pruned > 0 {
-                    tracing::info!(
-                        %project,
-                        pruned_count = %pruned,
-                        "ck-mc: dreamer: pruned expired primer candidates"
-                    );
-                }
                 Ok::<_, rusqlite::Error>(
                     promote::candidates_for_promotion(conn, project, now)?
                         .into_iter()
@@ -276,29 +317,20 @@ impl RefreshPrimers {
             .collect()
     }
 
-    /// Prune and promote as a run without an embedding provider does:
-    /// questions without a vector cluster by their text.
-    pub(crate) fn promote_by_text(
-        &self,
-        context: &TaskContext<'_>,
-    ) -> Result<promote::Promoted, String> {
+    /// The planning write of a run without an embedding provider
+    /// ([`Self::promotion`]): questions without a vector cluster by their
+    /// text.
+    #[cfg(test)]
+    pub(crate) fn promote_by_text(&self, context: &TaskContext<'_>) -> Result<RunPlan, String> {
         let Owner::Project { id: project, .. } = context.owner else {
             return Err(format!("{KIND} works on a project's primers only"));
         };
-        let now = now_ms();
-        self.prune(context, project, now)?;
-        let promoted = self.promote(context, project, &[], None, now)?;
-        log_promotion(project, &promoted);
-        Ok(promoted)
-    }
-
-    /// A whole run's messages without an embedding provider.
-    pub(crate) fn plan_batches(
-        &self,
-        context: &TaskContext<'_>,
-    ) -> Result<Vec<RefreshBatch>, String> {
-        self.promote_by_text(context)?;
-        self.refresh_batches(context)
+        let (write, after_write) = self.promotion(context, project, Vec::new(), None, now_ms())?;
+        Ok(RunPlan {
+            batches: Vec::new(),
+            write,
+            after_write,
+        })
     }
 }
 
@@ -312,33 +344,39 @@ fn log_promotion(project: &str, promoted: &promote::Promoted) {
     );
 }
 
+fn boxed(batches: Vec<RefreshBatch>) -> Vec<Box<dyn Batch>> {
+    batches
+        .into_iter()
+        .map(|batch| Box::new(batch) as Box<dyn Batch>)
+        .collect()
+}
+
 impl Task for RefreshPrimers {
     fn kind(&self) -> &'static str {
         KIND
     }
 
+    /// The run's refresh messages alone; the promotion before them is the
+    /// planning write [`Task::plan_run`] returns.
     fn batches(&self, context: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
-        Ok(self
-            .plan_batches(context)?
-            .into_iter()
-            .map(|batch| Box::new(batch) as Box<dyn Batch>)
-            .collect())
+        self.refresh_batches(context).map(boxed)
     }
 
     /// With an embedding provider, the candidates without a question vector
     /// get one before they are clustered; when the provider fails they
-    /// cluster by their text.
-    fn plan<'a>(
+    /// cluster by their text. The run's messages are chosen after the
+    /// promotion is written ([`Task::plan_after_write`]).
+    fn plan_run<'a>(
         &'a self,
         context: &'a TaskContext<'a>,
         embedding: Option<&'a Provider>,
-    ) -> Planning<'a> {
+    ) -> RunPlanning<'a> {
         Box::pin(async move {
             let Owner::Project { id: project, .. } = context.owner else {
                 return Err(format!("{KIND} works on a project's primers only"));
             };
             let now = now_ms();
-            let missing = self.prune(context, project, now)?;
+            let missing = self.missing(context, project, now)?;
             let mut vectors = Vec::new();
             if let Some(provider) = embedding.filter(|_| !missing.is_empty()) {
                 let questions: Vec<String> = missing
@@ -360,15 +398,20 @@ impl Task for RefreshPrimers {
                 }
             }
             let model = embedding.map(Provider::model_id);
-            let promoted = self.promote(context, project, &vectors, model.as_deref(), now)?;
-            log_promotion(project, &promoted);
-            let batches: Vec<Box<dyn Batch>> = self
-                .refresh_batches(context)?
-                .into_iter()
-                .map(|batch| Box::new(batch) as Box<dyn Batch>)
-                .collect();
-            Ok::<_, String>(batches)
+            let (write, after_write) = self.promotion(context, project, vectors, model, now)?;
+            Ok::<_, String>(RunPlan {
+                batches: Vec::new(),
+                write,
+                after_write,
+            })
         })
+    }
+
+    /// The primers a run refreshes are chosen once its promotion is
+    /// committed, so a primer the run just promoted is refreshed in the
+    /// same run.
+    fn plan_after_write(&self, context: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+        self.refresh_batches(context).map(boxed)
     }
 }
 

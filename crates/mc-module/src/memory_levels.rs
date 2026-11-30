@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use crate::memory_categories::Categories;
 use crate::memory_profile::MemoryContext;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,8 +25,13 @@ pub struct OriginProfile {
 }
 
 /// What a session's writes record about who wrote a memory, taken from its
-/// memory context once. `None` when the context has no category map: an old
-/// or degraded context, whose writes stay unplaced rather than guessed.
+/// memory context once. `None` only when the context has no frozen
+/// tag-to-id lookup (`category_ids`), as contexts stored by older builds
+/// don't, and its categories are the bundled coding pack's: such a session
+/// writes exactly as one without a memory context, unplaced. Any other
+/// context gives an authority, so its writes take the session's own
+/// categories, and a session that may not write is refused whatever shape
+/// its stored context has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Authority {
     pub project_id: Option<String>,
@@ -42,11 +48,26 @@ pub struct Authority {
     /// render from: the chosen one, or the bundled coding profile when the
     /// context chose none.
     pub category_levels: BTreeMap<String, Vec<String>>,
+    /// The categories of that same profile, and whether the session may
+    /// write memories at all.
+    pub categories: Categories,
 }
 
 impl Authority {
     pub(crate) fn from_context(context: &MemoryContext) -> Option<Self> {
-        let category_ids = context.category_ids.clone()?;
+        let categories = Categories::of_context(context);
+        let category_ids = match context.category_ids.clone() {
+            Some(ids) => ids,
+            // Without an authority a write takes the bundled coding
+            // profile's categories, which only a session whose categories
+            // are those may do. A new row takes its id from the categories,
+            // never from this lookup, so an empty one only leaves the
+            // session's older rows unmatched by tag.
+            None if categories.refused().is_some() || &categories != Categories::bundled() => {
+                BTreeMap::new()
+            }
+            None => return None,
+        };
         let pin = &context.profile;
         let state = pin.state.clone();
         // Only a chosen profile names the writer; a refused choice does not.
@@ -66,7 +87,13 @@ impl Authority {
             state,
             snapshot_digest: context.snapshot_digest.clone(),
             category_ids,
-            category_levels: category_levels(context),
+            // A profile that can't be loaded declares no category, so no
+            // write beyond the project level is allowed.
+            category_levels: categories
+                .all()
+                .map(|category| (category.id.clone(), category.levels.clone()))
+                .collect(),
+            categories,
         })
     }
 
@@ -79,32 +106,15 @@ impl Authority {
     }
 }
 
-/// Each category id's allowed levels in the profile a session with `context`
-/// renders from. A profile that can't be loaded declares none, so no write
-/// beyond the project level is allowed.
-fn category_levels(context: &MemoryContext) -> BTreeMap<String, Vec<String>> {
-    let profile = match crate::memory_profile::prompt_profile(Some(context)) {
-        Ok(profile) => profile,
-        Err(refusal) => {
-            tracing::warn!(?refusal, "ck-mc: memory writes see no allowed levels");
-            return BTreeMap::new();
-        }
-    };
-    profile.body["categories"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|category| {
-            let levels = category["allowed_levels"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(serde_json::Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            Some((category["id"].as_str()?.to_owned(), levels))
-        })
-        .collect()
+/// The memory categories a writer with `authority` files under: the view
+/// its session built when its memory context was set, or the bundled coding
+/// profile's for a session without a memory context (or with one that gave
+/// no authority, whose categories are those).
+pub fn categories(authority: Option<&Authority>) -> &Categories {
+    match authority {
+        Some(authority) => &authority.categories,
+        None => Categories::bundled(),
+    }
 }
 
 /// Who writes new memories, and from which messages.
@@ -114,7 +124,8 @@ pub struct Placer<'a> {
     pub ordinals: &'a [(u64, u64)],
 }
 
-fn refuse(code: &str) -> rusqlite::Error {
+/// A write refused before it changed anything, as `code`.
+pub(crate) fn refuse(code: &str) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(code.to_owned())))
 }
 
@@ -126,15 +137,43 @@ pub fn refusal_code(error: &rusqlite::Error) -> Option<String> {
     }
 }
 
-/// The profile category id of a tag: what the writer's profile maps it to,
-/// or, for a writer with no memory context, the coding profile's map as the
-/// schema migration froze it. A tag no map knows is `mc:unmapped`.
+/// The category id rows that already exist under a tag are stored under:
+/// the id the session's memory context froze for it (`category_ids`), or,
+/// for a tag that lookup lacks (an older name) or a writer with no memory
+/// context, the id the store upgrade froze for it; `mc:unmapped` for a tag
+/// neither knows. This is the persisted id lookup, for reading and editing
+/// stored rows. A new row never takes its id from it: see [`new_row_id`].
 pub fn category_id(tag: &str, authority: Option<&Authority>) -> String {
     authority
         .and_then(|authority| authority.category_ids.get(tag))
         .cloned()
         .unwrap_or_else(|| crate::context_migrations::frozen_category_id(tag).to_owned())
 }
+
+/// The id a newly authored memory under `tag` is filed under: the one the
+/// writer's categories give the fact category written under that tag.
+/// `None` when they declare no such fact category, or when the session may
+/// not write memories at all: no newly authored row may be written then. The
+/// writer's categories are the single source here, the same view the
+/// session's head, prompts and second turn use, so a tag the session shows
+/// as its own is never filed under another pack's id or under `mc:unmapped`.
+/// A row that replaces stored rows (a merge, or the summarizer's
+/// replacement of a memory) is not newly authored: unless the call names a
+/// category, which must be one of the session's, it stays filed where its
+/// sources were, the legacy `mc:unmapped` id included
+/// ([`NewRow::replacing`]); moving legacy rows to a category is the nightly
+/// classify task's job.
+pub fn new_row_id<'a>(tag: &str, authority: Option<&'a Authority>) -> Option<&'a str> {
+    let categories = categories(authority);
+    if categories.refused().is_some() {
+        return None;
+    }
+    categories.fact(tag).map(|category| category.id.as_str())
+}
+
+/// The refusal code of a new row under a tag its writer's categories don't
+/// let it write (see [`new_row_id`]).
+pub const NOT_DECLARED: &str = "category_not_declared";
 
 /// A memory's level and owner.
 pub fn owner_of(conn: &Connection, id: i64) -> rusqlite::Result<Owner> {
@@ -175,14 +214,129 @@ pub struct NewRow {
     pub category_id: String,
     pub origin_profile: Option<OriginProfile>,
     pub source_ordinals_json: Option<String>,
+    /// When the memory stops being shown, which the insert writes.
+    pub expiry: Expiry,
+}
+
+/// When a new local memory stops being shown. Every writer of a new row
+/// decides it here, so each takes its category's default unless the row
+/// replaces others. A row received from another computer, or moved by a
+/// store upgrade, is not a new row: it keeps the date it carries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Expiry {
+    /// It is shown for good.
+    #[default]
+    Never,
+    /// It ends this many milliseconds after it is written: its category's
+    /// default.
+    After(i64),
+    /// It ends at this time (milliseconds since the epoch).
+    At(i64),
+}
+
+impl Expiry {
+    /// The default of a new row under `tag` in the profile whose
+    /// `categories` write it: the category's `retention.category_ttl_ms`,
+    /// else the profile's `default_ttl_ms`, else none.
+    pub fn of_category(categories: &Categories, tag: &str) -> Self {
+        categories
+            .get(tag)
+            .and_then(|category| category.ttl_ms)
+            .map_or(Self::Never, Self::After)
+    }
+
+    /// A row written in place of rows that end at `ends`: the latest of
+    /// them, and none when any of them has none. A replacement neither
+    /// outlives what it replaces nor makes a permanent memory end. Three
+    /// writers make such a row: the memory tool's merge into a new row, and
+    /// curate's merge and split. No coding category has a default end, but
+    /// a coding row can still carry one (a date its text states, or one
+    /// received from another computer), so for coding rows too the row that
+    /// replaces it keeps that end.
+    pub fn replacing(ends: impl IntoIterator<Item = Option<i64>>) -> Self {
+        let mut latest = None;
+        for end in ends {
+            let Some(end) = end else {
+                return Self::Never;
+            };
+            latest = Some(latest.map_or(end, |at: i64| at.max(end)));
+        }
+        latest.map_or(Self::Never, Self::At)
+    }
+
+    /// [`Self::replacing`] the stored rows `ids`.
+    pub fn replacing_rows(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Self> {
+        let mut ends = Vec::with_capacity(ids.len());
+        for id in ids {
+            ends.push(conn.query_row(
+                "SELECT expires_at FROM memories WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<i64>>(0),
+            )?);
+        }
+        Ok(Self::replacing(ends))
+    }
+
+    /// The `expires_at` of a row written at `written`.
+    pub fn at(self, written: i64) -> Option<i64> {
+        match self {
+            Self::Never => None,
+            Self::After(ttl) => Some(written + ttl),
+            Self::At(at) => Some(at),
+        }
+    }
 }
 
 impl NewRow {
+    /// A new row under `tag`, written by `placer`: filed under the id its
+    /// writer's categories give the tag ([`new_row_id`]), with the expiry that
+    /// category sets. Refused as [`NOT_DECLARED`] when they give none, so a
+    /// new row is never filed under an id the session's categories don't
+    /// declare.
     pub fn decide(
         placer: &Placer,
         project: &str,
         owner: Option<&Owner>,
         tag: &str,
+    ) -> rusqlite::Result<Self> {
+        // The level is refused first, as it always was.
+        let mut row = Self::filed(
+            placer,
+            project,
+            owner,
+            String::new(),
+            Expiry::of_category(categories(placer.authority), tag),
+        )?;
+        row.category_id = new_row_id(tag, placer.authority)
+            .ok_or_else(|| refuse(NOT_DECLARED))?
+            .to_owned();
+        Ok(row)
+    }
+
+    /// A new row that takes the place of stored rows, filed under
+    /// `category_id`: the sources' id when the caller names no category, so
+    /// it stays filed where they were whatever the writer's categories are
+    /// (the legacy `mc:unmapped` id of rows the store upgrade could not
+    /// place included), or the id the session's categories give a category
+    /// the caller named. It ends at `expiry`, which the caller works out from
+    /// the rows it replaces. Only a newly authored row must take its id from
+    /// the session's categories ([`Self::decide`]).
+    pub fn replacing(
+        placer: &Placer,
+        project: &str,
+        owner: Option<&Owner>,
+        category_id: String,
+        expiry: Expiry,
+    ) -> rusqlite::Result<Self> {
+        Self::filed(placer, project, owner, category_id, expiry)
+    }
+
+    fn filed(
+        placer: &Placer,
+        project: &str,
+        owner: Option<&Owner>,
+        category_id: String,
+        expiry: Expiry,
     ) -> rusqlite::Result<Self> {
         let owner = owner.cloned().unwrap_or_else(|| Owner {
             kind: "project".into(),
@@ -204,11 +358,12 @@ impl NewRow {
         Ok(Self {
             level: owner.kind,
             owner_id: owner.id,
-            category_id: category_id(tag, placer.authority),
+            category_id,
             origin_profile: placer
                 .authority
                 .and_then(|authority| authority.profile.clone()),
             source_ordinals_json: ordinals,
+            expiry,
         })
     }
 }
@@ -304,7 +459,8 @@ mod tests {
     }
 
     /// A writer with no memory context still files its memory at its
-    /// project, under the frozen category map, naming no profile.
+    /// project, under the id the store upgrade froze for its tag, naming no
+    /// profile.
     #[test]
     fn without_a_context_a_memory_names_no_profile() {
         let db = database("unplaced");
@@ -407,14 +563,71 @@ mod tests {
         });
     }
 
+    /// The bundled coding pack gives no category an end, so a coding
+    /// session's saves never end, whichever category they are under.
+    #[test]
+    fn no_coding_category_ends_and_no_coding_save_gets_an_end() {
+        let categories = crate::memory_categories::Categories::bundled();
+        assert!(categories.all().all(|category| category.ttl_ms.is_none()));
+        let db = database("coding-ends");
+        let authority = Authority::from_context(&context()).unwrap();
+        let who = Writer {
+            harness: "opencode",
+            session: "s1",
+            project: "pj-a",
+            authority: Some(&authority),
+            line: None,
+        };
+        let mut saved = 0;
+        for category in categories.facts() {
+            let content = format!("A {} memory.", category.id);
+            let receipt = db
+                .with_connection(|conn| memory_writes::save(conn, &who, &category.tag, &content))
+                .unwrap();
+            assert!(receipt.inserted, "{}", category.tag);
+            saved += 1;
+        }
+        assert!(saved > 0);
+        let ended: i64 = db.with_connection(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM memories WHERE expires_at IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(ended, 0);
+    }
+
+    #[test]
+    fn a_replacement_ends_with_the_last_of_what_it_replaces() {
+        assert_eq!(
+            Expiry::replacing([Some(5), Some(9), Some(7)]),
+            Expiry::At(9)
+        );
+        assert_eq!(Expiry::replacing([Some(5), None]), Expiry::Never);
+        assert_eq!(Expiry::replacing([]), Expiry::Never);
+        assert_eq!(Expiry::After(10).at(100), Some(110));
+        assert_eq!(Expiry::At(10).at(100), Some(10));
+        assert_eq!(Expiry::Never.at(100), None);
+    }
+
     #[test]
     fn a_refused_profile_names_no_writer() {
         let mut context = context();
         context.profile.state = "conflict".into();
         let authority = Authority::from_context(&context).unwrap();
         assert!(authority.profile.is_none());
-        // A context without a category map leaves writes unplaced.
+        // Without a frozen tag-to-id lookup a refused choice still gives an
+        // authority, so its writes are refused instead of falling back to
+        // the bundled coding categories.
         context.category_ids = None;
+        let refused = Authority::from_context(&context).unwrap();
+        assert!(refused.categories.refused().is_some());
+        assert!(refused.profile.is_none());
+        // A context whose choice was not refused, without the lookup,
+        // leaves writes unplaced.
+        context.profile.state = "resolved".into();
         assert!(Authority::from_context(&context).is_none());
     }
 }

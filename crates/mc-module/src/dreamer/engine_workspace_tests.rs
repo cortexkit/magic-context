@@ -661,3 +661,86 @@ async fn without_a_lift_that_moves_memories_the_curate_keeps_its_slot() {
         crate::dreamer::cron::next_due("0 4 * * 0", before)
     );
 }
+
+/// A workspace's due slot whose projects seen in this process all have
+/// their memory pack refused is skipped once, with the reason, as a
+/// project's and the person's are: none of them can carry its tasks, and
+/// keeping it due would start them all at once later. A workspace none of
+/// whose projects this process has seen keeps its slot due, waiting for one.
+#[test]
+fn a_due_workspace_slot_whose_projects_are_all_refused_is_skipped_once() {
+    let (_dir, db) = store();
+    let engine = Arc::new(Engine::new("this", vec![Box::new(CurateWorkspace)]));
+    let settings = Settings::default();
+    let now = now_ms();
+    let project = "pj-ws-refused";
+    engine.see_project_context(
+        &db,
+        project,
+        env!("CARGO_MANIFEST_DIR"),
+        None,
+        &settings,
+        now,
+    );
+    engine.see_workspace(project, Some("ws-refused"));
+    for workspace in ["ws-refused", "ws-unseen"] {
+        db.with_connection(|conn| {
+            store::ensure_schedule(
+                conn,
+                &OwnerKey::workspace(workspace),
+                "swe:curate-workspace",
+                "0 4 * * *",
+                now,
+            )
+        })
+        .unwrap();
+    }
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE dream_schedules SET next_due_at = 1 WHERE level = 'workspace'",
+            [],
+        )
+    })
+    .unwrap();
+    engine.see_refused_project(
+        project,
+        "This session's memory pack is not on this computer",
+    );
+    let client = Arc::new(Client::new(&[], &[]));
+    // Each workspace slot's owner, last status and error, and next due time.
+    type Slot = (String, Option<String>, Option<String>, Option<i64>);
+    let workspace_slots = || -> Vec<Slot> {
+        db.with_connection(|conn| {
+            conn.prepare(
+                "SELECT owner_id, last_status, last_error, next_due_at FROM dream_schedules
+                  WHERE level = 'workspace' ORDER BY owner_id",
+            )?
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()
+        })
+        .unwrap()
+    };
+
+    engine.tick(&db, &client, &settings, now);
+    let first = workspace_slots();
+    let [(refused, status, error, due), (unseen, unseen_status, _, unseen_due)] = &first[..] else {
+        panic!("{first:?}");
+    };
+    assert_eq!(refused, "ws-refused");
+    assert_eq!(status.as_deref(), Some("skipped"));
+    assert_eq!(
+        error.as_deref(),
+        Some("every project of workspace ws-refused this module has seen has its memory pack refused; the workspace's tasks run with one of its projects that has one")
+    );
+    assert!(due.is_some_and(|due| due > now), "{due:?}");
+    assert_eq!(
+        (unseen.as_str(), unseen_status.as_deref(), *unseen_due),
+        ("ws-unseen", None, Some(1))
+    );
+    // The next round finds the skipped slot no longer due.
+    engine.tick(&db, &client, &settings, now);
+    assert_eq!(workspace_slots(), first);
+    assert!(client.children().is_empty());
+}

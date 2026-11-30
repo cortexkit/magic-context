@@ -17,6 +17,7 @@ use rusqlite::Connection;
 use crate::context_db::StoredMemory;
 use crate::count::Counter;
 use crate::memory;
+use crate::memory_categories::Categories;
 use crate::memory_profile::Profile;
 use crate::memory_render::{select, Budget, Candidate, Decay, Level, Selection};
 
@@ -350,7 +351,7 @@ pub(crate) fn choose(
 /// The memory blocks of `m[0]` for the rows `shown`, each empty when it has
 /// nothing: the user profile (in the order its lines were learned, as the
 /// 0.49 profile listed them), the workspace's memories and the project's,
-/// each grouped by category. A workspace memory's line names no project:
+/// each grouped by category in the order of the session's `categories`. A workspace memory's line names no project:
 /// it holds for every project in the workspace, whichever one it was
 /// learned in.
 pub struct Blocks {
@@ -359,7 +360,7 @@ pub struct Blocks {
     pub project: String,
 }
 
-pub fn render(rows: &[Row], shown: &HashSet<i64>) -> Blocks {
+pub fn render(rows: &[Row], shown: &HashSet<i64>, categories: &Categories) -> Blocks {
     let at = |level: Level| -> Vec<&Row> {
         let mut rows: Vec<&Row> = rows
             .iter()
@@ -374,7 +375,7 @@ pub fn render(rows: &[Row], shown: &HashSet<i64>) -> Blocks {
         .collect();
     let block = |level: Level| -> String {
         let rows: Vec<StoredMemory> = at(level).into_iter().map(Row::stored).collect();
-        memory::render_block(&rows, wrapper(level))
+        memory::render_block(&rows, wrapper(level), categories)
     };
     Blocks {
         user_profile: memory::render_profile(&profile, wrapper(Level::Global)),

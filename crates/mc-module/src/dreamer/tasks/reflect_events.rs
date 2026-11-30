@@ -47,9 +47,11 @@ use serde_json::{json, Value};
 use crate::count::Counter;
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::store::OwnerKey;
-use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Planning, Task, TaskContext};
+use crate::dreamer::task::{
+    task_prompts, Applied, Batch, Owner, PlanningWrite, RunPlan, RunPlanning, Task, TaskContext,
+};
 use crate::embedding::Provider;
-use crate::memory_levels::{NewRow, OriginProfile};
+use crate::memory_levels::{Expiry, NewRow, OriginProfile};
 use crate::memory_profile::{Profile, FRAMES};
 use crate::memory_writes::{
     history_json, history_snapshot, insert_memory, normalized_hash, now_ms, record_history, History,
@@ -641,12 +643,28 @@ pub(crate) struct Prepared {
     /// The newest new event the run read; `None` when none arrived.
     newest: Option<i64>,
     workspace: Option<String>,
+    /// Where the watermark moves without a message: past the new events the
+    /// run read, when no group is worth sending, as there is nothing to
+    /// apply first. The engine writes it ([`Prepared::take_write`]).
+    skip_to: Option<i64>,
 }
 
 impl Prepared {
     /// The text each group's existing memories are compared with.
     pub(crate) fn queries(&self) -> Vec<String> {
         self.groups.iter().map(group_query).collect()
+    }
+
+    /// The planning write that moves the watermark past the new events when
+    /// no group is worth sending; taken out of the plan.
+    pub(crate) fn take_write(&mut self) -> Option<PlanningWrite> {
+        let event = self.skip_to.take()?;
+        let (project, task) = (self.project.clone(), self.task.clone());
+        Some(Box::new(move |tx: &Transaction<'_>| {
+            write_watermark(tx, &project, &task, event)
+                .map_err(|error| format!("moving {task}'s watermark: {error}"))?;
+            Ok(1)
+        }))
     }
 }
 
@@ -656,7 +674,8 @@ pub(crate) struct ReflectEvents;
 impl ReflectEvents {
     /// Read the project's events at `now` and choose the groups worth
     /// sending. When none is, a run that read new events moves the
-    /// watermark past them now: there is nothing to apply first.
+    /// watermark past them: there is nothing to apply first. Planning only
+    /// reads; that move is the plan's write ([`Prepared::take_write`]).
     pub(crate) fn prepare(&self, context: &TaskContext<'_>, now: i64) -> Result<Prepared, String> {
         let Owner::Project { id: project, .. } = context.owner else {
             return Err(format!("{KIND} works on a project's memories only"));
@@ -701,14 +720,7 @@ impl ReflectEvents {
                     .contains(&(kinds[group.kind].tag.clone(), group.value.clone()))
             });
         }
-        if groups.is_empty() {
-            if let Some(newest) = newest {
-                context
-                    .db
-                    .with_connection(|conn| write_watermark(conn, project, &task, newest))
-                    .map_err(|error| format!("moving {task}'s watermark: {error}"))?;
-            }
-        }
+        let skip_to = if groups.is_empty() { newest } else { None };
         let requests = pack(&kinds, &groups, Counter::for_model(None));
         Ok(Prepared {
             project: project.clone(),
@@ -721,6 +733,7 @@ impl ReflectEvents {
                 .workspace
                 .filter(|workspace| workspace.members.len() >= 2)
                 .map(|workspace| workspace.workspace_id.clone()),
+            skip_to,
         })
     }
 
@@ -886,14 +899,15 @@ impl Task for ReflectEvents {
     /// With an embedding provider, each group's existing memories are found
     /// by meaning: its summaries are embedded as a query and compared with
     /// the memories' stored vectors.
-    fn plan<'a>(
+    fn plan_run<'a>(
         &'a self,
         context: &'a TaskContext<'a>,
         embedding: Option<&'a Provider>,
-    ) -> Planning<'a> {
+    ) -> RunPlanning<'a> {
         Box::pin(async move {
             let now = now_ms();
-            let prepared = self.prepare(context, now)?;
+            let mut prepared = self.prepare(context, now)?;
+            let write = prepared.take_write();
             let mut vectors = Vec::new();
             if let Some(provider) = embedding.filter(|_| !prepared.groups.is_empty()) {
                 for query in prepared.queries() {
@@ -906,24 +920,30 @@ impl Task for ReflectEvents {
                 .into_iter()
                 .map(|batch| Box::new(batch) as Box<dyn Batch>)
                 .collect();
-            Ok::<_, String>(batches)
+            Ok::<_, String>(RunPlan {
+                batches,
+                write,
+                after_write: None,
+            })
         })
     }
 }
 
-/// A category a learning may name: its profile id, its tag, and whether it
+/// A category a learning may name: its profile id, its tag, whether it
 /// holds observations about the person (`user-observation`) rather than
-/// project facts.
+/// project facts, and when a new memory of it ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CategoryRef {
     pub id: String,
     pub tag: String,
     pub user: bool,
+    pub expiry: Expiry,
 }
 
 /// The categories `declaration` lets the task write, from `profile`.
 pub(crate) fn categories(profile: &Profile, declaration: &Value) -> Vec<CategoryRef> {
     let declared = strings(&declaration["categories"]);
+    let defaults = crate::memory_categories::Categories::of_profile(profile);
     profile.body["categories"]
         .as_array()
         .into_iter()
@@ -938,9 +958,11 @@ pub(crate) fn categories(profile: &Profile, declaration: &Value) -> Vec<Category
                 "user-observation" => true,
                 _ => return None,
             };
+            let tag = category["tag"].as_str().unwrap_or(id).to_owned();
             Some(CategoryRef {
                 id: id.to_owned(),
-                tag: category["tag"].as_str().unwrap_or(id).to_owned(),
+                expiry: Expiry::of_category(&defaults, &tag),
+                tag,
                 user,
             })
         })
@@ -1226,6 +1248,7 @@ impl ReflectBatch {
             category_id: checked.category.id.clone(),
             origin_profile: Some(self.profile.clone()),
             source_ordinals_json: None,
+            expiry: checked.category.expiry,
         };
         let memory = insert_memory(
             tx,

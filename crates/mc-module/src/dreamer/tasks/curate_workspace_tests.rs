@@ -218,7 +218,7 @@ impl Store {
         CurateWorkspace
             .plan_batches(
                 &TaskContext {
-                    db: &self.db,
+                    db: (&self.db).into(),
                     owner: &owner,
                     profile: &profile,
                     declaration: &declaration,
@@ -459,7 +459,7 @@ fn similar_memories_come_from_the_workspaces_other_parts() {
     let resumed = CurateWorkspace
         .plan_batches(
             &TaskContext {
-                db: &store.db,
+                db: (&store.db).into(),
                 owner: &owner,
                 profile: &profile,
                 declaration: &declaration,

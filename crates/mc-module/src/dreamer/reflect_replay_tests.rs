@@ -114,7 +114,7 @@ fn plan(db: &ContextDb, profile: &Profile, project: &str, now: i64) -> Vec<Refle
         root: String::new(),
     };
     let context = TaskContext {
-        db,
+        db: db.into(),
         owner: &owner,
         profile,
         declaration: &declaration,

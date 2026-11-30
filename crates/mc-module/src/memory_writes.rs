@@ -21,37 +21,6 @@ use serde_json::{json, Map, Value};
 
 use crate::memory_levels::Owner;
 
-/// The categories a memory row may hold; history refuses a snapshot outside them.
-const KNOWN_CATEGORIES: [&str; 12] = [
-    "PROJECT_RULES",
-    "ARCHITECTURE",
-    "CONFIG_VALUES",
-    "ARCHITECTURE_DECISIONS",
-    "CONSTRAINTS",
-    "CONFIG_DEFAULTS",
-    "NAMING",
-    "USER_PREFERENCES",
-    "USER_DIRECTIVES",
-    "ENVIRONMENT",
-    "WORKFLOW_RULES",
-    "KNOWN_ISSUES",
-];
-
-/// Tags the bundled memory profile files memories about the person under,
-/// and the tag of the user memories the 0.50 migration moved to the global
-/// level. Rows under these tags are global, workspace or agent memories; the
-/// person edits them from the apps, so their history must record them too.
-const PROFILE_TAGS: [&str; 8] = [
-    "COMMUNICATION",
-    "PREFERENCES",
-    "BOUNDARIES",
-    "WORKING_STYLE",
-    "IDENTITY",
-    "ENGINEERING_PRACTICE",
-    "DEV_ENVIRONMENT",
-    crate::context_migrations::USER_MEMORY_TAG,
-];
-
 #[path = "memory_writes_person.rs"]
 pub(crate) mod person;
 
@@ -392,10 +361,9 @@ pub(crate) fn history_snapshot(conn: &Connection, id: i64) -> rusqlite::Result<O
     }
     let valid = snapshot["id"].as_i64() > Some(0)
         && snapshot["revision"].as_i64() > Some(0)
-        && {
-            let tag = snapshot["category"].as_str().unwrap_or("");
-            KNOWN_CATEGORIES.contains(&tag) || PROFILE_TAGS.contains(&tag)
-        }
+        // A row may be filed under any profile's tag or an older name, so
+        // only the tag's form is checked, not which profile declares it.
+        && crate::memory_profile::is_category_tag(snapshot["category"].as_str().unwrap_or(""))
         && ["active", "permanent", "archived"].contains(&snapshot["status"].as_str().unwrap_or(""))
         && ["project", "ecosystem", "universe"].contains(&snapshot["scope"].as_str().unwrap_or(""))
         && [Some(0), Some(1)].contains(&snapshot["shareable"].as_i64());
@@ -566,7 +534,7 @@ pub(crate) fn archive(
 }
 
 /// Insert a live memory written under `category` (a tag) in `project`, filed
-/// where `new_row` says.
+/// where `new_row` says, ending when its [`NewRow::expiry`] says.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn insert_memory(
     tx: &Transaction,
@@ -586,9 +554,9 @@ pub(crate) fn insert_memory(
                                source_ordinals_json, content, normalized_hash, importance,
                                source_session_id, source_type, seen_count, retrieval_count,
                                first_seen_at, created_at, updated_at, last_seen_at, status,
-                               verification_status)
+                               verification_status, expires_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 1, 0, ?15, ?15, ?15, ?15,
-                 'active', 'unverified')",
+                 'active', 'unverified', ?16)",
         params![
             new_row.level,
             new_row.owner_id,
@@ -604,22 +572,12 @@ pub(crate) fn insert_memory(
             importance.unwrap_or(50),
             session,
             source_type,
-            now
+            now,
+            new_row.expiry.at(now)
         ],
     )?;
     let id = tx.last_insert_rowid();
     get_memory(tx, id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
-}
-
-/// How long a promoted memory of a category lives, where it does not live
-/// on (`CATEGORY_DEFAULT_TTL`).
-pub(crate) fn category_ttl_ms(category: &str) -> Option<i64> {
-    const DAY: i64 = 24 * 60 * 60 * 1000;
-    match category {
-        "WORKFLOW_RULES" => Some(90 * DAY),
-        "KNOWN_ISSUES" => Some(30 * DAY),
-        _ => None,
-    }
 }
 
 /// Who writes: the session and the project its memories belong to.
@@ -651,6 +609,12 @@ impl Writer<'_> {
     /// one.
     pub fn workspace(&self) -> Option<&str> {
         self.authority?.workspace_id.as_deref()
+    }
+
+    /// The memory categories of the writer's session: its profile's, or the
+    /// bundled coding profile's for a session without a memory context.
+    pub fn categories(&self) -> &crate::memory_categories::Categories {
+        crate::memory_levels::categories(self.authority)
     }
 
     /// Whether the session's tools may read this memory by id or change it:
@@ -719,7 +683,13 @@ pub fn save_at(
         })
     };
     let hash = normalized_hash(content);
-    let category_id = crate::memory_levels::category_id(category, who.authority);
+    // The id the new row would be filed under, so a live memory with the
+    // same text is found where the new row would go. A tag the writer's
+    // categories don't let a new row be filed under saves nothing; the
+    // tool refuses such a tag before it gets here.
+    let category_id = crate::memory_levels::new_row_id(category, who.authority)
+        .ok_or_else(|| crate::memory_levels::refuse(crate::memory_levels::NOT_DECLARED))?
+        .to_owned();
     let owner = match level {
         SaveLevel::Project => project_owner(who.project),
         SaveLevel::Workspace => match who.workspace() {
@@ -942,10 +912,16 @@ pub fn mutate(
     }
     let first = sources[0].clone();
     let category = category.unwrap_or(&first.category).to_owned();
-    // A tag the caller names maps through the writer's profile; keeping the
-    // memory's own tag keeps its category id.
+    // A tag the caller names files the memory under the id the writer's
+    // categories give it (the tool names only one of their fact
+    // categories); keeping the memory's own tag keeps its category id.
     let category_id = match change.category {
-        Some(tag) => crate::memory_levels::category_id(tag, who.authority),
+        Some(tag) => match crate::memory_levels::new_row_id(tag, who.authority) {
+            Some(id) => id.to_owned(),
+            // An archive files nothing anywhere.
+            None if operation == Operation::Archive => first.category_id.clone(),
+            None => return refuse(tx, crate::memory_levels::NOT_DECLARED),
+        },
         None => first.category_id.clone(),
     };
     let hash = content.map(normalized_hash);
@@ -1036,13 +1012,21 @@ pub fn mutate(
                 None => {
                     before.push(None);
                     let placer = who.placer();
-                    let mut new_row = crate::memory_levels::NewRow::decide(
+                    // The new row replaces the sources: it is filed where
+                    // they were (their legacy `mc:unmapped` id included: a
+                    // replacement is not a newly authored memory), or under
+                    // the category the call named, and ends when the last of
+                    // them would, or never if one of them never does.
+                    let new_row = crate::memory_levels::NewRow::replacing(
                         &placer,
                         who.project,
                         merge_owner.as_ref(),
-                        &category,
+                        category_id,
+                        crate::memory_levels::Expiry::replacing_rows(
+                            &tx,
+                            &sources.iter().map(|source| source.id).collect::<Vec<_>>(),
+                        )?,
                     )?;
-                    new_row.category_id = category_id;
                     insert_memory(
                         &tx,
                         &new_row,
@@ -1246,3 +1230,7 @@ impl From<rusqlite::Error> for MutationError {
         MutationError::Store(error.to_string())
     }
 }
+
+#[cfg(test)]
+#[path = "memory_writes_snapshot_tests.rs"]
+mod snapshot_tests;

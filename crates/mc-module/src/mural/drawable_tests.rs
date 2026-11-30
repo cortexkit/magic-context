@@ -73,7 +73,16 @@ const DRAWN_TODAY: [(&str, &str); 9] = [
 fn a_mural_the_font_draws_whole_keeps_its_bytes() {
     let (_dir, db, memories) = store(&DRAWN_TODAY);
     let mural = db
-        .with_connection(|conn| ensure(conn, "pj-mural", &memories, &every_id(&memories), 1))
+        .with_connection(|conn| {
+            ensure(
+                conn,
+                "pj-mural",
+                &memories,
+                &every_id(&memories),
+                Categories::bundled(),
+                1,
+            )
+        })
         .unwrap()
         .expect("a mural");
     assert_eq!(mural.memory_ids.len(), DRAWN_TODAY.len());
@@ -110,7 +119,16 @@ fn a_pool_of_chinese_cues_gives_no_mural() {
         .collect();
     let (_dir, db, memories) = store(&pool);
     let mural = db
-        .with_connection(|conn| ensure(conn, "pj-mural", &memories, &every_id(&memories), 1))
+        .with_connection(|conn| {
+            ensure(
+                conn,
+                "pj-mural",
+                &memories,
+                &every_id(&memories),
+                Categories::bundled(),
+                1,
+            )
+        })
         .unwrap();
     assert_eq!(mural, None);
     let stored: i64 = db.with_connection(|conn| {
@@ -129,7 +147,16 @@ fn no_mural_when_the_font_draws_none_of_the_left_out_cues() {
     let (_dir, db, memories) = store(&pool);
     let left_out: HashSet<i64> = (21..=23).collect();
     let mural = db
-        .with_connection(|conn| ensure(conn, "pj-mural", &memories, &left_out, 1))
+        .with_connection(|conn| {
+            ensure(
+                conn,
+                "pj-mural",
+                &memories,
+                &left_out,
+                Categories::bundled(),
+                1,
+            )
+        })
         .unwrap();
     assert_eq!(mural, None);
 }
@@ -150,9 +177,12 @@ fn a_mixed_pool_draws_only_the_drawable_cues() {
     let (_dir, db, memories) = store(&mixed);
     let all = every_id(&memories);
     let (drawn, plan) = db.with_connection(|conn| {
-        let drawn = ensure(conn, "pj-mural", &memories, &all, 1).unwrap();
+        let drawn = ensure(conn, "pj-mural", &memories, &all, Categories::bundled(), 1).unwrap();
         let cues = read_cues(conn, &all.iter().copied().collect::<Vec<_>>()).unwrap();
-        (drawn, render::plan(&entries(&memories, &cues, &all)))
+        (
+            drawn,
+            render::plan(&entries(&memories, &cues, &all, Categories::bundled())),
+        )
     });
     let drawn = drawn.expect("a mural of the drawable cues");
     assert_eq!(drawn.memory_ids, [1, 3, 6]);
@@ -165,7 +195,16 @@ fn a_mixed_pool_draws_only_the_drawable_cues() {
     let drawable_only = [mixed[0], mixed[2], mixed[5]];
     let (_dir, db, memories) = store(&drawable_only);
     let alone = db
-        .with_connection(|conn| ensure(conn, "pj-mural", &memories, &every_id(&memories), 1))
+        .with_connection(|conn| {
+            ensure(
+                conn,
+                "pj-mural",
+                &memories,
+                &every_id(&memories),
+                Categories::bundled(),
+                1,
+            )
+        })
         .unwrap()
         .expect("a mural");
     assert_eq!(
@@ -186,13 +225,31 @@ fn only_drawable_cues_count_towards_a_mural() {
     };
     let (_dir, db, memories) = store(&pool(2));
     let mural = db
-        .with_connection(|conn| ensure(conn, "pj-mural", &memories, &every_id(&memories), 1))
+        .with_connection(|conn| {
+            ensure(
+                conn,
+                "pj-mural",
+                &memories,
+                &every_id(&memories),
+                Categories::bundled(),
+                1,
+            )
+        })
         .unwrap();
     assert_eq!(mural, None);
 
     let (_dir, db, memories) = store(&pool(15));
     let mural = db
-        .with_connection(|conn| ensure(conn, "pj-mural", &memories, &every_id(&memories), 1))
+        .with_connection(|conn| {
+            ensure(
+                conn,
+                "pj-mural",
+                &memories,
+                &every_id(&memories),
+                Categories::bundled(),
+                1,
+            )
+        })
         .unwrap()
         .expect("a mural");
     assert_eq!(mural.memory_ids, (41..=55).collect::<Vec<i64>>());
@@ -217,7 +274,10 @@ fn accents_and_typographic_punctuation_are_drawn_as_ascii() {
     )]);
     assert_eq!(rescued.undrawable_ids, Vec::<i64>::new());
     assert_eq!(rescued.text, ascii.text);
-    assert_eq!(render::raster(&rescued), render::raster(&ascii));
+    assert_eq!(
+        render::raster(&rescued, crate::memory_categories::Categories::bundled()),
+        render::raster(&ascii, crate::memory_categories::Categories::bundled())
+    );
 }
 
 /// A character the font draws is never rewritten, the em dash included,

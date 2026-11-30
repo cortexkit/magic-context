@@ -101,9 +101,14 @@ impl Store {
             .unwrap();
     }
 
+    /// Plan a run as the engine does: old observations leave review in its
+    /// planning write, written here before its batch.
     fn batches(&self) -> Vec<ReviewBatch> {
         with_context(&self.db, &|_| {}, |context| {
-            ReviewUserMemories.plan_batches(context).unwrap()
+            let now = crate::memory_writes::now_ms();
+            let (write, after_write) = ReviewUserMemories.decay_write(context, now).unwrap();
+            crate::dreamer::task::write_planned_for_tests(&self.db, write, after_write);
+            ReviewUserMemories.plan_at(context, now).unwrap()
         })
     }
 
@@ -256,7 +261,7 @@ fn with_context<T>(
 ) -> T {
     let (profile, declaration) = declaration(adjust);
     body(&TaskContext {
-        db,
+        db: db.into(),
         owner: &Owner::Global,
         profile: &profile,
         declaration: &declaration,
@@ -673,7 +678,7 @@ fn the_task_runs_only_for_the_person_and_once_per_machine() {
     let store = fixture();
     let (profile, declaration) = declaration(&|_| {});
     let refused = ReviewUserMemories.plan_batches(&TaskContext {
-        db: &store.db,
+        db: (&store.db).into(),
         owner: &Owner::Project {
             id: "pj-a".into(),
             root: "/work".into(),
@@ -1044,6 +1049,42 @@ fn a_promotion_needs_a_user_category_the_review_declares_for_global_memories() {
         .iter()
         .all(|category| category.tag != "PROJECT_RULES"));
     assert_eq!(batches[0].categories.len(), 7);
+}
+
+/// A promoted memory ends when its category says in the profile the review
+/// runs with: here the desk test profile, with an end given to one of the
+/// user categories it inherits.
+#[test]
+fn a_promoted_memory_ends_when_its_category_says() {
+    const DAY_MS: i64 = 86_400_000;
+    let mut desk = crate::memory_profile::desk_tests::desk();
+    desk.body["retention"]["category_ttl_ms"]["base:working-style"] = json!(30 * DAY_MS);
+    let store = fixture();
+    let mut batch = store.batch();
+    let (_, declaration) = declaration(&|_| {});
+    batch.categories = categories(&desk, &declaration);
+    let applied = store.apply(
+        &batch,
+        &promotions(
+            r#"{"content": "Plans before coding", "category": "WORKING_STYLE", "candidate_ids": [101, 102, 103]}"#,
+        ),
+        7,
+    );
+    assert_eq!(
+        (applied.applied, applied.dropped.len()),
+        (1, 0),
+        "{applied:?}"
+    );
+    let promoted = *store.memory_ids().last().unwrap();
+    let (created, expires): (i64, Option<i64>) = store.db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT created_at, expires_at FROM memories WHERE id = ?1",
+            [promoted],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(expires, Some(created + 30 * DAY_MS));
 }
 
 #[test]

@@ -424,3 +424,142 @@ async fn the_lift_waits_until_verify_and_curate_have_run_on_the_project() {
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(level(&db, 1), "workspace");
 }
+
+/// The lift checks its project again when it starts: a round that learns,
+/// after the lift was queued, that the project's memory pack was refused
+/// leaves it unsent and unwritten, and records it as skipped, not done.
+#[tokio::test]
+async fn a_queued_lift_whose_project_is_refused_before_it_starts_moves_nothing() {
+    let (_dir, db) = store();
+    let engine = engine(&db, profile(true), "ws-lift-refused");
+    let client = client(
+        Some(listing("ws-lift-refused", &["subc", "magic-context"])),
+        &[Ends::Reply(MOVE_ONE)],
+    );
+    engine.tick(&db, &client, &Settings::default(), now_ms());
+    // Tokio's test runtime runs on one thread, so the queued lift has not
+    // started yet.
+    engine.see_refused_project(
+        PROJECT,
+        "This session's memory pack is not on this computer",
+    );
+    settled(&engine).await;
+
+    assert!(client.sends.lock().unwrap().is_empty());
+    assert!(runs(&db).is_empty());
+    assert_eq!(level(&db, 1), "project");
+    let record = record(&db);
+    assert_eq!(
+        (record.last_status.as_deref(), record.done_for),
+        (Some("skipped"), None)
+    );
+}
+
+/// The lift wrapped so its batch calls `hook` between the engine's last
+/// check after the model answered and the write that moves the rows.
+struct LateLift(Arc<dyn Fn() + Send + Sync>);
+
+struct LateLiftBatch(
+    Box<dyn crate::dreamer::task::Batch>,
+    Arc<dyn Fn() + Send + Sync>,
+);
+
+impl crate::dreamer::task::Task for LateLift {
+    fn kind(&self) -> &'static str {
+        LiftWorkspace.kind()
+    }
+    fn once(&self) -> bool {
+        LiftWorkspace.once()
+    }
+    fn after(&self) -> &'static [&'static str] {
+        LiftWorkspace.after()
+    }
+    fn batches(
+        &self,
+        context: &crate::dreamer::task::TaskContext<'_>,
+    ) -> Result<Vec<Box<dyn crate::dreamer::task::Batch>>, String> {
+        Ok(LiftWorkspace
+            .batches(context)?
+            .into_iter()
+            .map(|batch| {
+                Box::new(LateLiftBatch(batch, Arc::clone(&self.0)))
+                    as Box<dyn crate::dreamer::task::Batch>
+            })
+            .collect())
+    }
+}
+
+impl run::TaskInput for LateLiftBatch {
+    fn system(&self) -> &str {
+        self.0.system()
+    }
+    fn prompt(&self, window: crate::summary::fit::Window, output: u64) -> Option<String> {
+        self.0.prompt(window, output)
+    }
+    fn accepts(&self, reply: &str) -> Result<(), String> {
+        self.0.accepts(reply)
+    }
+}
+
+impl crate::dreamer::task::Batch for LateLiftBatch {
+    fn records_unusable_reply(&self) -> bool {
+        (self.1)();
+        self.0.records_unusable_reply()
+    }
+    fn apply(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        reply: &run::TaskReply,
+        id: i64,
+    ) -> Result<crate::dreamer::task::Applied, String> {
+        self.0.apply(tx, reply, id)
+    }
+}
+
+/// The lift's move goes through the same write gate as every other task's
+/// write: a refusal of its project learned after the model answered, but
+/// before the move is committed, leaves every row where it was and the lift
+/// not done.
+#[tokio::test]
+async fn a_lift_moves_no_row_once_its_project_is_refused() {
+    let (_dir, db) = store();
+    let cell: Arc<std::sync::OnceLock<std::sync::Weak<Engine>>> = Arc::default();
+    let refuse = {
+        let cell = Arc::clone(&cell);
+        Arc::new(move || {
+            cell.get()
+                .and_then(std::sync::Weak::upgrade)
+                .unwrap()
+                .see_refused_project(
+                    PROJECT,
+                    "This session's memory pack is not on this computer",
+                )
+        })
+    };
+    let engine = Arc::new(
+        Engine::new("this", vec![Box::new(LateLift(refuse))])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    cell.set(Arc::downgrade(&engine)).unwrap();
+    let settings = Settings::default();
+    engine.see_project(&db, PROJECT, FOLDER, profile(true), &settings, now_ms());
+    engine.see_workspace(PROJECT, Some("ws-lift-late"));
+    let client = client(
+        Some(listing("ws-lift-late", &["subc", "magic-context"])),
+        &[Ends::Reply(MOVE_ONE)],
+    );
+    engine.tick(&db, &client, &settings, now_ms());
+    settled(&engine).await;
+
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    assert_eq!(
+        (level(&db, 1), level(&db, 2)),
+        ("project".into(), "project".into())
+    );
+    assert_eq!(runs(&db)[0].2.as_deref(), Some("skipped"));
+    let record = record(&db);
+    assert_eq!(
+        (record.last_status.as_deref(), record.done_for),
+        (Some("skipped"), None)
+    );
+}

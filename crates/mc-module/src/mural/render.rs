@@ -12,6 +12,7 @@
 use unicode_normalization::char::{decompose_compatible, is_combining_mark};
 
 use super::font::{self, CELL_HEIGHT, CELL_WIDTH, LINE_PITCH};
+use crate::memory_categories::Categories;
 
 /// The largest image, in pixels each way.
 pub const MAX_SIDE: usize = 1_092;
@@ -29,18 +30,9 @@ const ROWS: usize = MAX_SIDE / LINE_PITCH;
 const BODY_INK: [u8; 3] = [18, 20, 24];
 const PROHIBITION_INK: [u8; 3] = [148, 28, 35];
 const BANNER_INK: [u8; 3] = [255, 255, 255];
+/// The banner colour of a tag whose category has none in the session's
+/// memory profile.
 const OTHER_BANNER: [u8; 3] = [72, 78, 86];
-
-fn banner_color(category: &str) -> [u8; 3] {
-    match category {
-        "PROJECT_RULES" => [24, 58, 112],
-        "ARCHITECTURE" => [0, 88, 92],
-        "CONSTRAINTS" => [126, 76, 16],
-        "CONFIG_VALUES" => [88, 52, 132],
-        "NAMING" => [28, 98, 58],
-        _ => OTHER_BANNER,
-    }
-}
 
 /// One memory's cue, in the order the mural shows them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -538,8 +530,38 @@ fn fill_rect(
     }
 }
 
-/// The mural's RGB pixels, row by row, on white.
-pub fn raster(plan: &Plan) -> Vec<u8> {
+/// The colour a row of the layout is filled with when it is a banner: its
+/// category's in the session's `categories`, else the neutral one. `None`
+/// for a row that is not a banner.
+fn banner_colour(text: &str, categories: &Categories) -> Option<[u8; 3]> {
+    let is_banner = text.contains('<') && text.contains('>');
+    is_banner.then(|| {
+        banner_category(text)
+            .and_then(|category| categories.colour(category))
+            .unwrap_or(OTHER_BANNER)
+    })
+}
+
+/// The colour of every banner `plan` draws with `categories`, once per
+/// banner text, sorted: what the image's pixels take from the categories.
+pub fn banner_colours(plan: &Plan, categories: &Categories) -> Vec<(String, [u8; 3])> {
+    let mut colours: Vec<(String, [u8; 3])> = plan
+        .grid
+        .iter()
+        .flat_map(|rows| rows.iter().take(plan.row_count))
+        .filter_map(|text| {
+            let colour = banner_colour(text, categories)?;
+            Some((banner_category(text).unwrap_or_default().to_owned(), colour))
+        })
+        .collect();
+    colours.sort();
+    colours.dedup();
+    colours
+}
+
+/// The mural's RGB pixels, row by row, on white. Each banner takes its
+/// colour from the session's `categories`.
+pub fn raster(plan: &Plan, categories: &Categories) -> Vec<u8> {
     let (width, height) = (plan.width, plan.height);
     let mut pixels = vec![255u8; width * height * 3];
     let left = (width as i64 - content_width(plan) as i64).div_euclid(2);
@@ -547,9 +569,8 @@ pub fn raster(plan: &Plan) -> Vec<u8> {
         let x = left + (column * (plan.room_width + COLUMN_GAP) * CELL_WIDTH) as i64;
         for (row, text) in rows.iter().take(plan.row_count).enumerate() {
             let y = (row * LINE_PITCH) as i64;
-            let is_banner = text.contains('<') && text.contains('>');
-            if is_banner {
-                let color = banner_category(text).map_or(OTHER_BANNER, banner_color);
+            let banner = banner_colour(text, categories);
+            if let Some(color) = banner {
                 fill_rect(
                     &mut pixels,
                     width,
@@ -558,7 +579,7 @@ pub fn raster(plan: &Plan) -> Vec<u8> {
                     color,
                 );
             }
-            let ink = if is_banner {
+            let ink = if banner.is_some() {
                 BANNER_INK
             } else if text.contains('⊘') {
                 PROHIBITION_INK
@@ -677,7 +698,7 @@ mod tests {
             );
             assert_eq!(plan.rendered_ids, vector.rendered_ids, "{}", vector.name);
             assert_eq!(plan.dropped_ids, vector.dropped_ids, "{}", vector.name);
-            let pixels = raster(&plan);
+            let pixels = raster(&plan, Categories::bundled());
             let digest = format!("{:x}", Sha256::digest(&pixels));
             assert_eq!(digest, vector.pixels_sha256, "{}: pixels", vector.name);
         }
@@ -692,7 +713,7 @@ mod tests {
             cue: "ck-mc → module".into(),
         }];
         let plan = plan(&entries);
-        let pixels = raster(&plan);
+        let pixels = raster(&plan, Categories::bundled());
         let png = encode_png(&pixels, plan.width, plan.height);
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert_eq!(&png[12..16], b"IHDR");

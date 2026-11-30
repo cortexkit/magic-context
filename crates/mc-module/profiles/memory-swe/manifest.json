@@ -1,7 +1,7 @@
 {
   "schema": "ck-package/v1",
   "name": "@cortexkit/memory-swe",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "kind": "memory-profile",
   "summary": "Software-engineering memory profile: project rules, architecture, external constraints, config values and naming, plus the dreamer tasks that verify and curate them against the repository.",
   "license": "MIT",
@@ -687,20 +687,6 @@
         "WORKFLOW_RULES": 7776000000,
         "KNOWN_ISSUES": 2592000000
       }
-    },
-    "category_map": {
-      "PROJECT_RULES": "swe:project-rules",
-      "ARCHITECTURE": "swe:architecture",
-      "CONSTRAINTS": "swe:constraints",
-      "CONFIG_VALUES": "swe:config-values",
-      "NAMING": "swe:naming",
-      "USER_DIRECTIVES": "swe:project-rules",
-      "USER_PREFERENCES": "swe:project-rules",
-      "CONFIG_DEFAULTS": "swe:config-values",
-      "ARCHITECTURE_DECISIONS": "swe:architecture",
-      "ENVIRONMENT": "swe:config-values",
-      "WORKFLOW_RULES": "swe:project-rules",
-      "KNOWN_ISSUES": "swe:constraints"
     },
     "main_agent": {
       "memory_examples": [

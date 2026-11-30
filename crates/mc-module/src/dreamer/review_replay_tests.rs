@@ -171,16 +171,22 @@ fn write_requests(store: &Path, out: &Path) -> Value {
           ORDER BY id",
         &[],
     );
+    let context = TaskContext {
+        db: (&db).into(),
+        owner: &Owner::Global,
+        profile: &profile,
+        declaration: &declaration,
+        workspace: None,
+        guidance: None,
+        branches: &[],
+    };
+    // A run writes the decay before it sends its batch; here, to the copy.
+    let (decay, after_decay) = ReviewUserMemories
+        .decay_write(&context, now)
+        .unwrap_or_else(|error| panic!("planning {task}: {error}"));
+    super::task::write_planned_for_tests(&db, decay, after_decay);
     let batches = ReviewUserMemories
-        .plan_batches(&TaskContext {
-            db: &db,
-            owner: &Owner::Global,
-            profile: &profile,
-            declaration: &declaration,
-            workspace: None,
-            guidance: None,
-            branches: &[],
-        })
+        .plan_at(&context, now)
         .unwrap_or_else(|error| panic!("planning {task}: {error}"));
     let pending = ids(
         &db,

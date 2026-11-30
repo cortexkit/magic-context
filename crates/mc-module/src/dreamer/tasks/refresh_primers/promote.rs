@@ -16,7 +16,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rusqlite::{params, Connection, Transaction, TransactionBehavior};
+#[cfg(test)]
+use rusqlite::TransactionBehavior;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -175,9 +177,18 @@ pub(crate) fn active_primers(conn: &Connection, project: &str) -> rusqlite::Resu
 /// Delete the project's candidates whose source is older than the
 /// clustering window at `now`, keeping one an active primer counts until it
 /// is [`CANDIDATE_MAX_AGE_MS`] old. Returns how many went.
+#[cfg(test)]
 pub(crate) fn prune(conn: &mut Connection, project: &str, now: i64) -> rusqlite::Result<usize> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let kept: BTreeSet<i64> = active_primers(&tx, project)?
+    let pruned = prune_in(&tx, project, now)?;
+    tx.commit()?;
+    Ok(pruned)
+}
+
+/// [`prune`] inside a transaction the caller holds and commits: a nightly
+/// run's planning write, which the engine commits through its write gate.
+pub(crate) fn prune_in(tx: &Connection, project: &str, now: i64) -> rusqlite::Result<usize> {
+    let kept: BTreeSet<i64> = active_primers(tx, project)?
         .into_iter()
         .flat_map(|primer| primer.sources)
         .collect();
@@ -199,8 +210,18 @@ pub(crate) fn prune(conn: &mut Connection, project: &str, now: i64) -> rusqlite:
             )?;
         }
     }
-    tx.commit()?;
     Ok(pruned)
+}
+
+/// Whether the project has a candidate whose source is older than the
+/// clustering window at `now`: one [`prune_in`] may delete.
+pub(crate) fn has_expired(conn: &Connection, project: &str, now: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM primer_candidates
+          WHERE project_path = ?1 AND source_message_time < ?2)",
+        params![project, now - CANDIDATE_TTL_MS],
+        |row| row.get(0),
+    )
 }
 
 /// Store a candidate's question vector, made by the provider whose model id
@@ -491,7 +512,7 @@ pub(crate) fn canonical_question(candidates: &[Candidate]) -> String {
 
 /// Where each of `ids` came from, as a primer records its sources, read
 /// from the candidates that still exist.
-fn provenance(tx: &Transaction<'_>, ids: &[i64]) -> rusqlite::Result<BTreeMap<i64, Value>> {
+fn provenance(tx: &Connection, ids: &[i64]) -> rusqlite::Result<BTreeMap<i64, Value>> {
     Ok(candidates_by_ids(tx, ids)?
         .into_iter()
         .map(|candidate| {
@@ -555,13 +576,22 @@ pub(crate) struct Promoted {
 /// Cluster the project's candidates at `now` and write the result in one
 /// transaction: each cluster that matches an active primer updates it, and
 /// each new cluster that is eligible becomes a primer.
+#[cfg(test)]
 pub(crate) fn promote(
     conn: &mut Connection,
     project: &str,
     now: i64,
 ) -> rusqlite::Result<Promoted> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let candidates = candidates_for_promotion(&tx, project, now)?;
+    let done = promote_in(&tx, project, now)?;
+    tx.commit()?;
+    Ok(done)
+}
+
+/// [`promote`] inside a transaction the caller holds and commits: a nightly
+/// run's planning write, which the engine commits through its write gate.
+pub(crate) fn promote_in(tx: &Connection, project: &str, now: i64) -> rusqlite::Result<Promoted> {
+    let candidates = candidates_for_promotion(tx, project, now)?;
     let mut done = Promoted {
         candidates: candidates.len(),
         ..Promoted::default()
@@ -569,7 +599,7 @@ pub(crate) fn promote(
     if candidates.is_empty() {
         return Ok(done);
     }
-    let primers = active_primers(&tx, project)?;
+    let primers = active_primers(tx, project)?;
     let clusters = build_clusters(&candidates, &primers, CLUSTER_THRESHOLD, CLUSTER_HYSTERESIS);
     for cluster in &clusters {
         if cluster.candidates.is_empty() {
@@ -577,7 +607,7 @@ pub(crate) fn promote(
         }
         let summary = summarize(cluster, now);
         let vector = cluster.centroid.as_deref().map(crate::embedding::encode);
-        let records = provenance(&tx, &summary.sources)?;
+        let records = provenance(tx, &summary.sources)?;
         if let Some(primer) = &cluster.primer {
             // Records of sources pruned since stay, as long as the primer
             // still counts them.
@@ -639,7 +669,6 @@ pub(crate) fn promote(
         )?;
         done.promoted += 1;
     }
-    tx.commit()?;
     Ok(done)
 }
 

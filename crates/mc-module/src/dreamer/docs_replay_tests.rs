@@ -93,7 +93,7 @@ fn plan(db: &ContextDb, profile: &Profile, project: &str, checkout: &str, from: 
     };
     MaintainDocs::default()
         .planned(&TaskContext {
-            db,
+            db: db.into(),
             owner: &owner,
             profile,
             declaration: &declaration,
@@ -102,6 +102,7 @@ fn plan(db: &ContextDb, profile: &Profile, project: &str, checkout: &str, from: 
             branches: &[],
         })
         .unwrap_or_else(|error| panic!("planning the docs task: {error}"))
+        .planned
 }
 
 /// What the run sends, as the runner reads it.

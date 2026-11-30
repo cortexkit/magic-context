@@ -838,6 +838,7 @@ async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_ru
                 &client,
                 &settings,
                 &due,
+                &owner.owner_id,
                 kind,
                 &json!({}),
                 FOLDER,
@@ -940,19 +941,19 @@ fn a_reply_is_not_applied_once_the_lock_passed_to_another_writer() {
         steps: None,
         has_tool_result: false,
     };
-    assert_eq!(
-        apply(
-            &db,
-            std::slice::from_ref(&owner),
-            "this",
-            &FakeBatch(0),
-            Some(&reply),
-            1,
-            &[],
-            &|| Ok(()),
-        ),
-        Ok(Ok(None))
-    );
+    let engine = Engine::new("this", Vec::new());
+    let gate = Gate {
+        owner: &owner,
+        carrier: PROJECT,
+        locks: std::slice::from_ref(&owner),
+        run_id: 1,
+        gens: &[],
+        window: &|| Ok(()),
+    };
+    assert!(matches!(
+        engine.commit(&db, &gate, |tx| FakeBatch(0).apply(tx, &reply, 1)),
+        Gated::LockLost
+    ));
     let written: bool = db
         .with_connection(|conn| {
             conn.query_row(
@@ -1297,19 +1298,18 @@ fn a_batch_the_dreamer_applies_names_its_run_in_the_outbox() {
         steps: None,
         has_tool_result: false,
     };
-    let applied = super::apply(
-        &db,
-        &locks,
-        "this",
-        &RememberingBatch,
-        Some(&reply),
-        9,
-        &[(lease::role(&locks[0]), 3)],
-        &|| Ok(()),
-    )
-    .unwrap()
-    .unwrap();
-    assert!(applied.is_some());
+    let engine = Engine::new("this", Vec::new());
+    let gens = [(lease::role(&locks[0]), 3)];
+    let gate = Gate {
+        owner: &locks[0],
+        carrier: PROJECT,
+        locks: &locks,
+        run_id: 9,
+        gens: &gens,
+        window: &|| Ok(()),
+    };
+    let applied = engine.commit(&db, &gate, |tx| RememberingBatch.apply(tx, &reply, 9));
+    assert!(matches!(applied, Gated::Written(_)));
     let (named, left): (String, i64) = db
         .with_connection(|conn| {
             conn.query_row(
@@ -1322,4 +1322,44 @@ fn a_batch_the_dreamer_applies_names_its_run_in_the_outbox() {
         })
         .unwrap();
     assert_eq!((named.as_str(), left), ("dreamer 9 3", 0));
+}
+
+/// A coding project's calendar and its run, for one fixed input: the slot
+/// it is first due at, nothing before that slot, one run at it. The same
+/// vector as before a project's run was checked against its pack's refusal
+/// before it starts and before it writes.
+#[tokio::test]
+async fn a_coding_projects_schedule_and_run_keep_their_vector() {
+    let (_dir, db) = store();
+    let engine = engine(1);
+    let settings = Settings::default();
+    let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
+    let now = 1_700_000_000_000_i64;
+    engine.see_project_context(&db, PROJECT, FOLDER, None, &settings, now);
+    let first = schedule(&db);
+    assert_eq!(
+        first,
+        (
+            "swe:classify-memories".to_owned(),
+            None,
+            None,
+            cron::next_due(default_schedule("classify-memories"), now)
+        )
+    );
+    engine.tick(&db, &client, &settings, now);
+    settled(&engine).await;
+    assert!(client.children().is_empty());
+    engine.tick(&db, &client, &settings, first.3.unwrap());
+    settled(&engine).await;
+    assert_eq!(client.children().len(), 1);
+    assert_eq!(
+        runs(&db),
+        [(
+            "swe:classify-memories".to_owned(),
+            Some("applied".to_owned()),
+            2,
+            1,
+            Some(json!(["batch 0 dropped one"]).to_string())
+        )]
+    );
 }

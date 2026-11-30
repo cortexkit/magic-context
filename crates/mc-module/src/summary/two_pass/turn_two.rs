@@ -430,18 +430,30 @@ fn fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FactRow> {
 
 /// Every `retryable` fact of this publication, then at most
 /// [`RETRY_BACKLOG_PER_RUN`] of earlier committed publications of the
-/// project, oldest first.
+/// project, oldest first. Only facts under one of `categories`' fact
+/// categories are taken: a fact belongs to the profile whose summarizer
+/// extracted it, and the rest of the project's backlog stays as it is for a
+/// session whose profile has its category.
 fn select_facts(
     conn: &Connection,
     project: &str,
     publication: &str,
+    categories: &crate::memory_categories::Categories,
 ) -> rusqlite::Result<Vec<FactRow>> {
+    let tags = Value::from(
+        categories
+            .facts()
+            .map(|category| category.tag.as_str())
+            .collect::<Vec<_>>(),
+    )
+    .to_string();
     let mut facts: Vec<FactRow> = conn
         .prepare_cached(&format!(
             "SELECT {FACT_COLUMNS} FROM memory_pending_facts f
-             WHERE f.project_path = ?1 AND f.publication_id = ?2 AND f.state = 'retryable' ORDER BY f.id"
+             WHERE f.project_path = ?1 AND f.publication_id = ?2 AND f.state = 'retryable'
+               AND f.category IN (SELECT value FROM json_each(?3)) ORDER BY f.id"
         ))?
-        .query_map(params![project, publication], fact_row)?
+        .query_map(params![project, publication, tags], fact_row)?
         .collect::<Result<_, _>>()?;
     let backlog: Vec<FactRow> = conn
         .prepare_cached(&format!(
@@ -449,10 +461,11 @@ fn select_facts(
              JOIN memory_publications p ON p.publication_id = f.publication_id
              WHERE f.project_path = ?1 AND f.publication_id != ?2 AND f.state = 'retryable'
                AND p.commit_order IS NOT NULL
+               AND f.category IN (SELECT value FROM json_each(?4))
              ORDER BY p.commit_order, f.id LIMIT ?3"
         ))?
         .query_map(
-            params![project, publication, RETRY_BACKLOG_PER_RUN as i64],
+            params![project, publication, RETRY_BACKLOG_PER_RUN as i64, tags],
             fact_row,
         )?
         .collect::<Result<_, _>>()?;
@@ -903,6 +916,21 @@ fn revoke(conn: &mut Connection, stage: &str, items_unsent: bool) -> rusqlite::R
     Ok(true)
 }
 
+/// The member of a stage's stored request that names the memory pack the
+/// session that built it took its categories from.
+const STAGE_PACK: &str = "memoryPack";
+
+/// The memory pack a stage was built under, by name: what its request
+/// records ([`STAGE_PACK`]). A stage that records none was built before
+/// stages recorded it, when the bundled coding pack was the only pack, and
+/// counts as built by it. `None` when the recorded name isn't one.
+fn stage_pack(request: &Value) -> Option<&str> {
+    match request.get(STAGE_PACK) {
+        None => crate::memory_categories::Categories::bundled().pack(),
+        Some(pack) => pack.as_str(),
+    }
+}
+
 /// Every fact the send carried is still held by it, or resolved under its
 /// own receipt.
 fn reservations_intact(conn: &Connection, stage: &str, request: &Value) -> rusqlite::Result<bool> {
@@ -1331,8 +1359,12 @@ impl<C: RunnerClient> Resolver<'_, C> {
         if authority.project_id.is_none() {
             return refused("the session's memory context names no project");
         }
-        let category_id = crate::memory_levels::category_id(&fact.category, Some(authority));
-        if !authority.allows(&category_id, "workspace") {
+        // The level is decided with the id the new row will be filed under
+        // (the session's categories, [`crate::memory_levels::new_row_id`]),
+        // not the stored lookup, which serves rows that already exist.
+        let allowed = crate::memory_levels::new_row_id(&fact.category, Some(authority))
+            .is_some_and(|category_id| authority.allows(category_id, "workspace"));
+        if !allowed {
             return refused(&format!(
                 "the memory profile does not allow {} memories at the workspace level",
                 fact.category
@@ -1911,6 +1943,11 @@ fn reserve(
     if let Some(rule) = rule {
         request["workspace"] = json!(rule.workspace);
     }
+    // The memory pack (the package that declares the categories and prompts
+    // a session writes memories with) this session's categories come from:
+    // the stage was built from its prompts, so only a session of the same
+    // pack may recover it ([`STAGE_PACK`]).
+    request[STAGE_PACK] = json!(crate::memory_levels::categories(job.authority.as_ref()).pack());
     tx.execute(
         "UPDATE memory_stage_attempts SET request_json = ?2 WHERE stage_key = ?1",
         params![stage, request.to_string()],
@@ -1959,9 +1996,12 @@ fn count_visit(conn: &Connection, stage: &str) -> rusqlite::Result<i64> {
 /// Reattach every open second turn of the project that ck-mc sent and no
 /// run of this process is working on: a recorded reply is resolved without
 /// sending again; otherwise the send is made again under its own send id,
-/// which the runner answers with the run it already started. No stage
-/// keeps its facts in flight for ever: an outcome still unknown after three
-/// visits, or a stage nothing can reach for a day, is given up.
+/// which the runner answers with the run it already started. A stage this
+/// session recovers doesn't keep its facts in flight for ever: an outcome
+/// still unknown after three visits, or a stage nothing can reach for a
+/// day, is given up. A stage of another memory pack is left as it is and
+/// counts no visit ([`recover_one`]); within ck-mc nothing bounds how long
+/// it waits for a session of its pack.
 ///
 /// A send that meets an account wait revokes its stage and stops the
 /// recovery: every other stage would ask the same runner for the same
@@ -1990,7 +2030,10 @@ async fn recover<C: RunnerClient>(
         match recover_one(client, db, job, &stage).await {
             Ok(None) => continue,
             Ok(Some(wait)) => return Ok(Some(wait)),
-            Err(error) => {
+            Err(Unrecovered::Unverified(error)) => {
+                tracing::warn!(%stage, %error, "ck-mc: turn two: recovering a stage failed");
+            }
+            Err(Unrecovered::Failed(error)) => {
                 tracing::warn!(%stage, %error, "ck-mc: turn two: recovering a stage failed");
                 let given_up = db
                     .with_connection(|conn| -> rusqlite::Result<bool> {
@@ -2022,16 +2065,48 @@ fn revoke_for_account(db: &ContextDb, stage: &str) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Why recovering a stage stopped short.
+enum Unrecovered {
+    /// What recovery decides by could not be read: nothing is known about
+    /// the stage, so it is left for a later pass and no visit is counted.
+    Unverified(String),
+    /// Recovery failed once it had decided to recover the stage: a visit
+    /// is counted toward giving it up.
+    Failed(String),
+}
+
+impl From<String> for Unrecovered {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
 async fn recover_one<C: RunnerClient>(
     client: &C,
     db: &ContextDb,
     job: &Job,
     stage: &str,
-) -> Result<Option<AccountWait>, String> {
+) -> Result<Option<AccountWait>, Unrecovered> {
     let row = db
         .with_connection(|conn| stage_row(conn, stage))
-        .map_err(|error| error.to_string())?
-        .ok_or("the stage is gone")?;
+        .map_err(|error| Unrecovered::Unverified(error.to_string()))?
+        .ok_or_else(|| Unrecovered::Unverified("the stage is gone".into()))?;
+    if !row.request.is_object() {
+        return Err(Unrecovered::Unverified(
+            "the stage's request is not a JSON object".into(),
+        ));
+    }
+    // A stage is built from the prompts of the memory pack (the categories
+    // and prompts a session writes memories with) its session used, and its
+    // reply can only be resolved under that pack's categories. So only a
+    // session of the same pack, whatever its version, recovers it; for any
+    // other session it is left exactly as it is: not sent again, not
+    // parsed, not charged and not given up. It waits for a session of its
+    // pack.
+    let recovering = crate::memory_levels::categories(job.authority.as_ref()).pack();
+    if recovering.is_none() || stage_pack(&row.request) != recovering {
+        return Ok(None);
+    }
     let give_up = |reason: &str, state: &str| {
         db.with_connection(|conn| charge_stage(conn, stage, reason, state))
             .map(|given_up| {
@@ -2055,6 +2130,7 @@ async fn recover_one<C: RunnerClient>(
         let system = run::two_pass_system(
             &job.continuation.prompts.system,
             carrier.language.as_deref(),
+            &job.continuation.prompts.categories,
         );
         match carrier
             .send(
@@ -2130,6 +2206,15 @@ pub async fn run<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Outc
     if !job.memory_enabled {
         return Outcome::Skipped("memory_disabled");
     }
+    // A session whose categories let it write no memory (its pack was
+    // refused, or can't be written with here) sends nothing and leaves every
+    // fact and send of the project as it is.
+    if crate::memory_levels::categories(job.authority.as_ref())
+        .refused()
+        .is_some()
+    {
+        return Outcome::Skipped("memory_refused");
+    }
     match recover(client, db, job).await {
         Ok(None) => {}
         // This publication's own send would ask for the same accounts.
@@ -2190,7 +2275,14 @@ async fn workspace_rule<C: RunnerClient>(client: &C, job: &Job) -> Option<Rule> 
 async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<Outcome, String> {
     let carrier = Carrier::of(job);
     let facts = db
-        .with_connection(|conn| select_facts(conn, &job.project, &job.continuation.publication_id))
+        .with_connection(|conn| {
+            select_facts(
+                conn,
+                &job.project,
+                &job.continuation.publication_id,
+                crate::memory_levels::categories(job.authority.as_ref()),
+            )
+        })
         .map_err(|error| error.to_string())?;
     let rule = if facts.is_empty() {
         None
@@ -2269,6 +2361,7 @@ async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<
     let system = run::two_pass_system(
         &job.continuation.prompts.system,
         carrier.language.as_deref(),
+        &job.continuation.prompts.categories,
     );
     let reply = match carrier
         .send(
@@ -2346,3 +2439,7 @@ mod workspace_tests;
 #[cfg(test)]
 #[path = "line_tests.rs"]
 mod line_tests;
+
+#[cfg(test)]
+#[path = "profile_tests.rs"]
+mod profile_tests;

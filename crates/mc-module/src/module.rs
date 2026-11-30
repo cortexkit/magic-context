@@ -1374,21 +1374,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             .store
                             .as_ref()
                             .and_then(|store| store.memory_context(&session));
-                        match crate::memory_profile::prompt_profile(context.as_ref()) {
-                            Ok(profile) => engine.see_project(
-                                &db,
-                                &project,
-                                &root,
-                                Arc::new(profile),
-                                &settings,
-                                now,
-                            ),
-                            Err(refusal) => tracing::warn!(
-                                %project,
-                                ?refusal,
-                                "ck-mc: dreamer: the project's memory profile could not load"
-                            ),
-                        }
+                        engine.see_project_context(
+                            &db,
+                            &project,
+                            &root,
+                            context.as_ref(),
+                            &settings,
+                            now,
+                        );
                         engine.see_workspace(
                             &project,
                             context
@@ -1416,13 +1409,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     }
 
     /// Each project with a session set up in this process, with the folder
-    /// its dreamer tasks run in and one of its sessions (the first by key,
-    /// so the choice is stable). The folder is chosen again on every call
+    /// its dreamer tasks run in and the session whose memory context speaks
+    /// for it. The folder is chosen again on every call
     /// from the folders of all the project's sessions
     /// ([`crate::dreamer::branches::project_folder`]): the main checkout of
     /// their repository, rather than the folder of whichever session comes
     /// first, which may be an agent's task checkout deleted since. Each call
     /// runs git once per distinct folder.
+    ///
+    /// The session is the one whose stored memory context was resolved last
+    /// ([`crate::store::Store::latest_memory_context`]), so a pack that
+    /// arrives for a new session is seen, and an old session's refusal no
+    /// longer speaks once a newer session resolved a pack; a session with no
+    /// stored context never speaks over one that has. Without any stored
+    /// context it is the first by key, so the choice is stable. Entorhinal
+    /// keeps no record of a project's pack yet; this rule stands in for one.
     fn projects_with_a_session(&self) -> Vec<(String, String, SessionRef)> {
         let mut projects: std::collections::BTreeMap<String, Vec<(SessionRef, String)>> =
             std::collections::BTreeMap::new();
@@ -1451,7 +1452,14 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                 }
                 let folder = crate::dreamer::branches::project_folder(&roots)?;
-                let (session, _) = sessions.into_iter().next()?;
+                let keys: Vec<SessionRef> =
+                    sessions.into_iter().map(|(session, _)| session).collect();
+                let session = self
+                    .inner
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.latest_memory_context(&keys))
+                    .or_else(|| keys.into_iter().next())?;
                 Some((id, folder, session))
             })
             .collect()

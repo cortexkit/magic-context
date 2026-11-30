@@ -190,7 +190,7 @@ fn with_context<T>(db: &ContextDb, body: impl FnOnce(&TaskContext<'_>) -> T) -> 
         root: "/work/project".into(),
     };
     body(&TaskContext {
-        db,
+        db: db.into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,

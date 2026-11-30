@@ -260,7 +260,7 @@ fn with_context<T>(db: &ContextDb, body: impl FnOnce(&TaskContext<'_>) -> T) -> 
         root: "/work/project".into(),
     };
     body(&TaskContext {
-        db,
+        db: db.into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,
@@ -1015,8 +1015,8 @@ fn a_reply_that_still_carries_scope_and_shareable_writes_only_importance_and_saf
 #[test]
 fn applying_leaves_a_row_the_undo_history_cannot_record_unchanged() {
     let mut rows: Vec<Row> = (1..=10).map(row).collect();
-    // A tag outside the categories history snapshots know.
-    rows[0].tag = "DEV_NOTES";
+    // A tag no profile could declare: history snapshots check a tag's form.
+    rows[0].tag = "dev-notes";
     let store = store(&rows);
     let batch = &store.batches()[0];
     let mut entries = vec![(1, r#"importance="90""#)];

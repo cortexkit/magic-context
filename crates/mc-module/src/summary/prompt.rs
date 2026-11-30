@@ -4,9 +4,9 @@
 //! store, call the clock, or inspect provider state; callers own those integration choices.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 use crate::context_db::{StoredCompartment, StoredMemory};
+use crate::memory_categories::Categories;
 use serde::Deserialize;
 
 /// Permanent seed floor — every historian run receives this many calibration examples.
@@ -22,24 +22,6 @@ pub const SESSION_REF_DIVERSE: usize = 3;
 pub const SESSION_REF_LIMIT: usize = SESSION_REF_WINDOW + SESSION_REF_DIVERSE;
 
 const SEED_BANDS: [(i32, i32); 5] = [(85, 100), (60, 84), (30, 59), (10, 29), (1, 9)];
-
-/// Keep this order byte-identical to the prompt-side memory renderer. The v2 taxonomy is
-/// first; legacy categories remain readable so old memories do not disappear from the
-/// historian's deduplication context.
-pub const HISTORIAN_MEMORY_CATEGORY_PRIORITY: [&str; 12] = [
-    "PROJECT_RULES",
-    "ARCHITECTURE",
-    "CONSTRAINTS",
-    "CONFIG_VALUES",
-    "NAMING",
-    "USER_DIRECTIVES",
-    "USER_PREFERENCES",
-    "CONFIG_DEFAULTS",
-    "ARCHITECTURE_DECISIONS",
-    "ENVIRONMENT",
-    "WORKFLOW_RULES",
-    "KNOWN_ISSUES",
-];
 
 const EXTRACTION_FREE_TOGGLE: &str = "<extraction>disabled</extraction>\nStructural recomp mode: emit compartments and <meta> only. Do NOT emit <facts>, <events>, <user_observations>, or <primer_candidates>.";
 const FACT_EXTRACTION_DISABLED_TOGGLE: &str = "<fact_extraction>disabled</fact_extraction>\nMemory is disabled for this project: do NOT emit a <facts> block. Produce compartments only.";
@@ -103,19 +85,33 @@ pub struct ContentLanguageDirectiveOptions {
 }
 
 /// Build the content-language instruction used by hidden prose-producing agents.
+/// The tags it keeps in English are the fact categories of the session's
+/// memory profile (`categories`), in the profile's order: the reply's fact
+/// blocks are written under them.
 ///
 /// The language-name resolver is generated from the TypeScript `Intl.DisplayNames`
 /// implementation so this text stays byte-identical to the TypeScript source of truth.
 pub fn build_content_language_directive(
     language: Option<&str>,
     options: ContentLanguageDirectiveOptions,
+    categories: &Categories,
 ) -> String {
     let Some(target) = crate::content_language::resolve_language_name(language) else {
         return String::new();
     };
+    let tags = categories
+        .facts()
+        .map(|category| category.tag.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tags = if tags.is_empty() {
+        String::new()
+    } else {
+        format!("{tags};\n")
+    };
 
     let mut directive = format!(
-        "## Output language\n\nWrite human-readable prose you author in: {target}.\n\nDo not translate or rename structural tokens. Copy required output schemas exactly:\n- XML tag names, XML attribute names, JSON keys, tool names, tool-call argument keys, enum values, booleans/null, and required sentinel strings stay in English exactly as shown.\n- Keep code identifiers, file paths, commands, config keys, CLI flags, URLs, commit hashes, model/provider IDs, stack traces, diagnostics, and transcript role markers such as U:, A:, and TC: verbatim.\n- Localize only free-text prose values/content: summaries, memory text, explanations, titles, observations, and answers — unless the prompt says to preserve original wording.\n\nThese literal values must remain English when used:\nPROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING;\ncausal_incident, trajectory_correction;\nfeature, design, docs, release, investigation, bug, refactor, infra;\nmemory, observation; true, false; No relevant memories found.\n\nPreserve the required output shape. Do not add commentary outside the requested XML/JSON/tool output."
+        "## Output language\n\nWrite human-readable prose you author in: {target}.\n\nDo not translate or rename structural tokens. Copy required output schemas exactly:\n- XML tag names, XML attribute names, JSON keys, tool names, tool-call argument keys, enum values, booleans/null, and required sentinel strings stay in English exactly as shown.\n- Keep code identifiers, file paths, commands, config keys, CLI flags, URLs, commit hashes, model/provider IDs, stack traces, diagnostics, and transcript role markers such as U:, A:, and TC: verbatim.\n- Localize only free-text prose values/content: summaries, memory text, explanations, titles, observations, and answers — unless the prompt says to preserve original wording.\n\nThese literal values must remain English when used:\n{tags}causal_incident, trajectory_correction;\nfeature, design, docs, release, investigation, bug, refactor, infra;\nmemory, observation; true, false; No relevant memories found.\n\nPreserve the required output shape. Do not add commentary outside the requested XML/JSON/tool output."
     );
     if options.preserve_user_quotes {
         directive.push_str(&format!(
@@ -135,8 +131,9 @@ pub fn with_content_language_directive<'a>(
     system_prompt: &'a str,
     language: Option<&str>,
     options: ContentLanguageDirectiveOptions,
+    categories: &Categories,
 ) -> Cow<'a, str> {
-    let directive = build_content_language_directive(language, options);
+    let directive = build_content_language_directive(language, options, categories);
     if directive.is_empty() {
         Cow::Borrowed(system_prompt)
     } else {
@@ -480,18 +477,35 @@ pub fn build_reference_blocks(
     }
 }
 
+/// The tags of `memories` in the order the summarizer sees their groups:
+/// the profile's fact categories in the profile's order, then the older
+/// names the profile still knows, by name. A memory under any other tag is
+/// not shown: the block teaches the summarizer which tags exist, and it may
+/// only write under the profile's.
+fn memory_tag_order<'a>(memories: &[StoredMemory], categories: &'a Categories) -> Vec<&'a str> {
+    categories
+        .facts()
+        .map(|category| category.tag.as_str())
+        .chain(categories.older())
+        .filter(|tag| memories.iter().any(|memory| memory.category == *tag))
+        .collect()
+}
+
 /// Return the memories that [`render_historian_memory_block`] renders, in the order
-/// it renders them (by category priority, then input order). Rendering any prefix
-/// of this list reproduces the first lines of the full block, so a caller that must
-/// shrink the block to fit a model window drops the lowest-priority lines by taking
-/// a shorter prefix.
-pub fn order_historian_memories(memories: &[StoredMemory]) -> Vec<StoredMemory> {
+/// it renders them (by category, then input order). A prefix of this list renders
+/// the same memory lines in the same order and leaves out the rest, so a caller that
+/// must shrink the block to fit a model window drops the last lines by taking a
+/// shorter prefix. A prefix that ends inside a category still closes that group.
+pub fn order_historian_memories(
+    memories: &[StoredMemory],
+    categories: &Categories,
+) -> Vec<StoredMemory> {
     let mut ordered = Vec::new();
-    for category in HISTORIAN_MEMORY_CATEGORY_PRIORITY {
+    for category in memory_tag_order(memories, categories) {
         ordered.extend(
             memories
                 .iter()
-                .filter(|memory| memory.category == *category)
+                .filter(|memory| memory.category == category)
                 .cloned(),
         );
     }
@@ -504,28 +518,15 @@ pub fn order_historian_memories(memories: &[StoredMemory]) -> Vec<StoredMemory> 
 /// from the m0/m1 memory render (`#id: fact`) by design: the historian system prompt
 /// uses this block only for content-based fact deduplication and contradiction
 /// reporting — it never addresses a memory by id, while the agent-facing wire needs
-/// ids so `<memory-updates>` corrections can point at baseline lines. The TypeScript
-/// renderer (`renderHistorianMemoryBlock` in inject-compartments.ts) emits the same
-/// bytes; the historian prompt golden pins both lanes to this form.
-pub fn render_historian_memory_block(memories: &[StoredMemory]) -> String {
-    let mut by_category: HashMap<&str, Vec<&StoredMemory>> = HashMap::new();
-    for memory in memories {
-        by_category
-            .entry(memory.category.as_str())
-            .or_default()
-            .push(memory);
-    }
-
+/// ids so `<memory-updates>` corrections can point at baseline lines. For the
+/// coding profile the 0.49 plugin's renderer (`renderHistorianMemoryBlock` in
+/// inject-compartments.ts) emits the same bytes; the historian prompt golden
+/// pins both to this form.
+pub fn render_historian_memory_block(memories: &[StoredMemory], categories: &Categories) -> String {
     let mut sections = Vec::new();
-    for category in HISTORIAN_MEMORY_CATEGORY_PRIORITY {
-        let Some(category_memories) = by_category.get(category) else {
-            continue;
-        };
-        if category_memories.is_empty() {
-            continue;
-        }
+    for category in memory_tag_order(memories, categories) {
         sections.push(format!("<{category}>"));
-        for memory in category_memories {
+        for memory in memories.iter().filter(|memory| memory.category == category) {
             sections.push(format!("- {}", escape_xml_content(&memory.content)));
         }
         sections.push(format!("</{category}>"));
@@ -578,6 +579,33 @@ pub fn build_compartment_agent_prompt(inputs: &CompartmentPromptInputs<'_>) -> S
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    /// A tag a profile declares as a fact category and also lists among its
+    /// older names is one group: its memories are shown once, and the lines
+    /// the summarizer's budget trims from are not doubled.
+    #[test]
+    fn a_tag_declared_and_listed_as_older_is_one_group() {
+        let mut profile = crate::memory_profile::desk_tests::desk();
+        profile.body["retention"]["legacy_ttl_ms"] =
+            serde_json::json!({"PEOPLE": 42, "WORKFLOW_RULES": 57});
+        let categories = Categories::of_profile(&profile);
+        assert_eq!(categories.older().collect::<Vec<_>>(), ["WORKFLOW_RULES"]);
+        let memory = |id: i64, tag: &str| StoredMemory {
+            id,
+            category: tag.into(),
+            content: format!("Memory {id} under {tag}."),
+            ..StoredMemory::default()
+        };
+        let memories = [memory(1, "PEOPLE"), memory(2, "WORKFLOW_RULES")];
+        let text = render_historian_memory_block(&memories, &categories);
+        assert_eq!(text.matches("<PEOPLE>").count(), 1, "{text}");
+        assert_eq!(text.matches("Memory 1 under PEOPLE.").count(), 1, "{text}");
+        let ordered: Vec<i64> = order_historian_memories(&memories, &categories)
+            .iter()
+            .map(|memory| memory.id)
+            .collect();
+        assert_eq!(ordered, [1, 2]);
+    }
 
     #[derive(Deserialize)]
     struct SeedCase {
@@ -895,6 +923,7 @@ mod tests {
                     preserve_user_quotes: case.preserve_user_quotes,
                     retrospective: case.retrospective,
                 },
+                Categories::bundled(),
             );
             assert_eq!(
                 actual, case.directive,
@@ -1048,7 +1077,7 @@ mod tests {
             );
 
             let memories: Vec<StoredMemory> = case.memories.iter().map(memory).collect();
-            let project_memory = render_historian_memory_block(&memories);
+            let project_memory = render_historian_memory_block(&memories, Categories::bundled());
             assert_eq!(
                 project_memory, case.project_memory,
                 "project memory mismatch in '{}'",

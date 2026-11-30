@@ -195,7 +195,7 @@ fn curate_requests() {
         root: folder,
     };
     let context = TaskContext {
-        db: &db,
+        db: (&db).into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,

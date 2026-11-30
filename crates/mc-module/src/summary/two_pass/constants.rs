@@ -59,15 +59,3 @@ pub const CONCRETE_UNITS: &[&str] = &[
 
 /// Abbreviations whose final `.` never ends a clause.
 pub const CLAUSE_ABBREVIATIONS: &[&str] = &["e.g.", "i.e.", "etc.", "vs."];
-
-/// How long a historian-admitted memory of `category` lives before it expires, in
-/// milliseconds; the same values as the TypeScript `CATEGORY_DEFAULT_TTL`. Categories not
-/// listed never expire.
-pub fn category_default_ttl_ms(category: &str) -> Option<i64> {
-    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
-    match category {
-        "WORKFLOW_RULES" => Some(90 * DAY_MS),
-        "KNOWN_ISSUES" => Some(30 * DAY_MS),
-        _ => None,
-    }
-}

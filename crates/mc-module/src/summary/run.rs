@@ -188,10 +188,20 @@ pub struct Continuation {
     pub keep_child: bool,
 }
 
-/// The summarizer's system prompt with `language`'s directive.
-pub(crate) fn two_pass_system(system: &str, language: Option<&str>) -> String {
-    with_content_language_directive(system, language, ContentLanguageDirectiveOptions::default())
-        .into_owned()
+/// The summarizer's system prompt with `language`'s directive, which keeps
+/// the session's fact category tags (`categories`) in English.
+pub(crate) fn two_pass_system(
+    system: &str,
+    language: Option<&str>,
+    categories: &crate::memory_categories::Categories,
+) -> String {
+    with_content_language_directive(
+        system,
+        language,
+        ContentLanguageDirectiveOptions::default(),
+        categories,
+    )
+    .into_owned()
 }
 
 /// Transient provider errors retry this many times on the same model.
@@ -296,7 +306,11 @@ async fn run_inner<C: RunnerClient + Router>(
         }),
     )
     .map_err(|error| format!("reading the summaries shown as references: {error}"))?;
-    let system = two_pass_system(&prompts.system, job.language.as_deref());
+    let system = two_pass_system(
+        &prompts.system,
+        job.language.as_deref(),
+        &prompts.categories,
+    );
     let carrier = format!("ck-mc:{}", job.session.runner);
     // A runner may host several harnesses with different model support. Route
     // against the same harness that will receive every attempt's child send.
@@ -859,6 +873,7 @@ async fn summarize_on<C: RunnerClient>(
                 &prior,
                 options,
                 send.as_ref(),
+                &call.prompts.categories,
             )
             .map_err(|error| error.message)
         })
@@ -869,6 +884,30 @@ async fn summarize_on<C: RunnerClient>(
             Failure::Failed(format!("invalid turn-one reply: {error}"))
         })?;
     super::hashes::sanitize(&mut validated.compartments, &hashes);
+    if !job.memory_enabled {
+        // The request asked for no observations, but a reply can carry them
+        // anyway. With memory admissions off (memory switched off, or the
+        // session's memory pack refused) the session stores nothing about
+        // the person either, so they go before anything is published.
+        validated.user_observations.clear();
+        // A session whose memory pack was refused keeps no primer candidate
+        // either: a stored candidate is input the nightly primer tasks recall
+        // and promote later, and nothing of the session's memory is kept
+        // under a pack it may not write with. A session whose memory the
+        // person switched off keeps them, as it always did: that setting
+        // stops memories and observations, not the project's primers. The
+        // reply's events stay with its summaries in both: they are part of
+        // the session's own history, and a project whose pack is refused runs
+        // no nightly task that reads them.
+        if job
+            .memory_context
+            .as_ref()
+            .and_then(crate::memory_categories::refusal)
+            .is_some()
+        {
+            validated.primer_candidates.clear();
+        }
+    }
     let publication = send
         .clone()
         .zip(records)

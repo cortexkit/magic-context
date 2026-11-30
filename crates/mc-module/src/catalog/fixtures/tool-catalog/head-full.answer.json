@@ -1,6 +1,6 @@
 {
-  "generation": "b43e03fe45b15e5fcf51db2fb68f726cb4e9ae26148be8f7e26679bb196018ac",
-  "catalog_digest": "b43e03fe45b15e5fcf51db2fb68f726cb4e9ae26148be8f7e26679bb196018ac",
+  "generation": "917d51653b54544bf8562bbdc64ceefcec44cf5af33d0818ca2f8acc83506092",
+  "catalog_digest": "917d51653b54544bf8562bbdc64ceefcec44cf5af33d0818ca2f8acc83506092",
   "composition_digest": "c7dd640f65180d13af85feec11f66b90b7a184ef351485c4e68c7b974be5cb1c",
   "tools": [
     {
@@ -149,7 +149,7 @@
     },
     {
       "name": "ctx_memory",
-      "schema_digest": "b3e2c4e45e8b1a30900ca47d892206945655b2f131c6977cbfe4cedb5b9d1e15",
+      "schema_digest": "77a200eeb4cac7125e44be6d1e34e62f91c3ebc344ec5c60f51419c15bad6dfd",
       "semantics": 1,
       "result_ops": [
         "prepend",
@@ -179,13 +179,6 @@
           },
           "category": {
             "type": "string",
-            "enum": [
-              "PROJECT_RULES",
-              "ARCHITECTURE",
-              "CONSTRAINTS",
-              "CONFIG_VALUES",
-              "NAMING"
-            ],
             "description": "Send on every call — the fact's kind for write; on update/merge, the memory's current category to keep it; archive and get ignore it, so pass any valid category."
           },
           "ids": {

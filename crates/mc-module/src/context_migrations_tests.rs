@@ -951,6 +951,7 @@ fn guards_are_gone_and_writes_succeed(path: &std::path::Path) {
                 category_id: "swe:architecture".into(),
                 origin_profile: None,
                 source_ordinals_json: None,
+                expiry: Default::default(),
             };
             crate::memory_writes::insert_memory(
                 &tx,

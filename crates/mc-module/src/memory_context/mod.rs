@@ -75,7 +75,7 @@ pub(crate) async fn read<C: RunnerClient>(
         }
         None => ContextAnswer::NotAnswering,
     };
-    resolve(&project, &agent, &[])
+    resolve(&project, &agent, &crate::memory_profile::installed())
 }
 
 /// The project and workspace Entorhinal places `folder` in now, or `None`

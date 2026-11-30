@@ -132,6 +132,9 @@ pub struct SummaryPrompts {
     /// one run shows. A profile without any shows none.
     pub seeds: Vec<ReferenceSeed>,
     pub seeds_per_call: usize,
+    /// The profile's categories: the fact blocks a reply may use, and the
+    /// order memories are shown to the summarizer in.
+    pub categories: crate::memory_categories::Categories,
 }
 
 impl SummaryPrompts {
@@ -184,6 +187,7 @@ impl SummaryPrompts {
             decisions_end,
             seeds,
             seeds_per_call,
+            categories: crate::memory_categories::Categories::of_profile(&profile),
         });
         // Two runs may render the same profile at once; the first one stored
         // is the one every caller shares.
@@ -217,6 +221,8 @@ impl SummaryPrompts {
             seeds: serde_json::from_str(include_str!("../../testdata/reference-seeds.json"))
                 .expect("parse reference-seeds.json"),
             seeds_per_call: 3,
+            // The plugin's texts are the coding profile's, so are its categories.
+            categories: crate::memory_categories::Categories::bundled().clone(),
         }
     }
 

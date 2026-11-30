@@ -334,6 +334,7 @@ fn new_memory_fields(db: &ContextDb, project: &str) -> Fields {
             category_id: frozen_category_id(tag).to_owned(),
             origin_profile: None,
             source_ordinals_json: None,
+            expiry: Default::default(),
         };
         let memory = insert_memory(
             &tx,
@@ -364,7 +365,7 @@ fn with_context<T>(db: &ContextDb, project: &str, body: impl FnOnce(&TaskContext
         root: format!("/replay/{project}"),
     };
     body(&TaskContext {
-        db,
+        db: db.into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,

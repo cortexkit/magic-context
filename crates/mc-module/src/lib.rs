@@ -57,6 +57,8 @@ pub mod bus;
 mod bus_subject;
 pub mod calibration;
 pub mod catalog;
+#[cfg(test)]
+mod category_names_tests;
 pub mod caveman;
 pub mod child_scopes;
 mod chunk_embedding;
@@ -90,9 +92,15 @@ pub mod lanes;
 /// Moving the 0.49 plugin's project rows to Entorhinal's project ids.
 pub(crate) mod legacy_projects;
 pub mod memory;
+/// The memory categories a session's profile declares.
+pub mod memory_categories;
 /// The bus wake sent after memories a history head can show changed.
 pub(crate) mod memory_changed;
 pub(crate) mod memory_context;
+/// A simulation of the head's memory selection over a store copy, run only
+/// when asked (`--ignored`), and its tests on synthetic stores.
+#[cfg(test)]
+mod memory_desk_tests;
 /// The 0.49 head's memory selection, which tests compare against.
 #[cfg(test)]
 pub(crate) mod memory_legacy;
@@ -101,8 +109,6 @@ pub mod memory_line;
 pub mod memory_profile;
 /// The selection a head's memory blocks show.
 pub(crate) mod memory_render;
-/// A simulation of the head's memory selection over a store copy, run only
-/// when asked (`--ignored`), and its tests on synthetic stores.
 #[cfg(test)]
 mod memory_render_sim_tests;
 pub mod memory_tool;

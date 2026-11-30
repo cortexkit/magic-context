@@ -981,6 +981,9 @@ pub(crate) fn promote(
         category_id: category_id.to_owned(),
         origin_profile: None,
         source_ordinals_json: None,
+        // The person's own promotion from the apps names a category but no
+        // profile, so there is no category default to take.
+        expiry: crate::memory_levels::Expiry::Never,
     };
     let memory = insert_memory(
         &tx,

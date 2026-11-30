@@ -87,7 +87,7 @@ fn the_memory_tool_queues_one_row_per_memory_it_writes() {
         );
         // A global write is an observation for the review.
         mark_sent(conn);
-        tool(conn, json!({"action": "write", "level": "global", "category": "USER_PREFERENCES", "content": "Prefers short answers."}));
+        tool(conn, json!({"action": "write", "level": "global", "category": "PREFERENCES", "content": "Prefers short answers."}));
         assert_eq!(queued(conn), ["observation:1 create"]);
     });
 }

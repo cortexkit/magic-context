@@ -82,7 +82,7 @@ impl Store {
             root: self.dir.path().join("project").to_str().unwrap().to_owned(),
         };
         body(&TaskContext {
-            db: &self.db,
+            db: (&self.db).into(),
             owner: &owner,
             profile: &profile,
             declaration: &declaration,
@@ -92,8 +92,14 @@ impl Store {
         })
     }
 
+    /// Plan a run without an embedding provider as the engine does: its
+    /// promotion is written first, then the primers to refresh are chosen.
     fn plan(&self) -> Vec<RefreshBatch> {
-        self.with_context(|context| RefreshPrimers.plan_batches(context).unwrap())
+        self.with_context(|context| {
+            let plan = RefreshPrimers.promote_by_text(context).unwrap();
+            crate::dreamer::task::write_planned_for_tests(&self.db, plan.write, plan.after_write);
+            RefreshPrimers.refresh_batches(context).unwrap()
+        })
     }
 
     fn write(

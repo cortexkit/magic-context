@@ -69,7 +69,7 @@ impl Fixture {
             root: self.repo.path().to_str().unwrap().to_owned(),
         };
         body(&TaskContext {
-            db: &self.db,
+            db: (&self.db).into(),
             owner: &owner,
             profile: &profile,
             declaration: &declaration,
@@ -79,8 +79,13 @@ impl Fixture {
         })
     }
 
+    /// Plan a run, and write what planning found as the engine does before
+    /// the batch is sent.
     pub(crate) fn plan(&self) -> Planned {
-        self.with_context(|context| self.task.planned(context).unwrap())
+        let mut plan = self.with_context(|context| self.task.planned(context).unwrap());
+        let (write, after_write) = plan.take_write(PROJECT, TASK);
+        crate::dreamer::task::write_planned_for_tests(&self.db, write, after_write);
+        plan.planned
     }
 
     /// The reason planning held the model back.
@@ -376,7 +381,7 @@ fn the_child_reads_the_main_checkout_not_the_worktree_the_session_was_in() {
         root: worktree.to_str().unwrap().to_owned(),
     };
     let context = TaskContext {
-        db: &fixture.db,
+        db: (&fixture.db).into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,
@@ -384,7 +389,7 @@ fn the_child_reads_the_main_checkout_not_the_worktree_the_session_was_in() {
         guidance: None,
         branches: &[],
     };
-    let Planned::Batch(batch) = fixture.task.planned(&context).unwrap() else {
+    let Planned::Batch(batch) = fixture.task.planned(&context).unwrap().planned else {
         panic!("the change is read");
     };
     let main = std::fs::canonicalize(fixture.repo.path()).unwrap();

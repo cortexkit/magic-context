@@ -292,6 +292,7 @@ async fn runs_after_failed_runs_still_send_the_two_turn_first_turn() {
     let system = two_pass_system(
         &crate::summary::prompts::SummaryPrompts::bundled().system,
         None,
+        crate::memory_categories::Categories::bundled(),
     );
     for (child, request) in sends.iter() {
         assert!(

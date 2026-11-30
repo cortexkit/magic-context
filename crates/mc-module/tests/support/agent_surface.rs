@@ -721,8 +721,11 @@ fn surface_unknown_note_actions_and_filters_fall_back_to_read() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A write names one of the categories of the session's memory profile.
+/// The names older builds also accepted are refused like any other unknown
+/// name, and the refusal lists the ones the profile has.
 #[test]
-fn surface_memory_accepts_legacy_categories_at_runtime() {
+fn surface_memory_refuses_a_category_name_the_profile_no_longer_has() {
     let (dir, db) = database();
     let who = crate::memory_writes::Writer {
         harness: "mock",
@@ -741,13 +744,16 @@ fn surface_memory_accepts_legacy_categories_at_runtime() {
         "KNOWN_ISSUES",
     ] {
         let answer = db.with_connection(|conn| crate::memory_tool::run(conn, &who, &json!({"action":"write", "category":category, "content":format!("Remember {category}")})));
-        assert!(
-            answer
-                .as_ref()
-                .is_ok_and(|text| text.starts_with("Saved memory")),
-            "{answer:?}"
+        assert_eq!(
+            answer.unwrap_err(),
+            format!("Error: \"{category}\" is not one of this project's memory categories (PROJECT_RULES, ARCHITECTURE, CONSTRAINTS, CONFIG_VALUES, NAMING); memory was not saved.")
         );
     }
+    let saved: i64 = db.with_connection(|conn| {
+        conn.query_row("SELECT count(*) FROM memories", [], |row| row.get(0))
+            .unwrap()
+    });
+    assert_eq!(saved, 0);
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
 }

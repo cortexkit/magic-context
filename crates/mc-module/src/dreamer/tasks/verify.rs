@@ -1220,6 +1220,7 @@ impl Task for Verify {
                     .map(|batch| Box::new(batch) as Box<dyn Batch>)
                     .collect(),
                 write,
+                after_write: None,
             }
         });
         Box::pin(std::future::ready(plan))

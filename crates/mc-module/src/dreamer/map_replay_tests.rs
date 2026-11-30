@@ -258,7 +258,7 @@ fn write_requests(args: &Args) -> Value {
         .and_then(|checkout| checkout.head().map(str::to_owned));
     let batches = MapMemories
         .plan_batches(&TaskContext {
-            db: &db,
+            db: (&db).into(),
             owner: &owner,
             profile: &profile,
             declaration: &declaration,
@@ -457,7 +457,7 @@ async fn a_request_holds_the_text_and_settings_a_run_sends() {
     let declaration = declaration(&fixture.profile);
     let batches = task
         .batches(&TaskContext {
-            db: &fixture.db,
+            db: (&fixture.db).into(),
             owner: &owner,
             profile: &fixture.profile,
             declaration: &declaration,

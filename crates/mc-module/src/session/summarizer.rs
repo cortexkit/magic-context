@@ -1109,3 +1109,7 @@ impl Session {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "refused_memory_tests.rs"]
+mod refused_memory_tests;

@@ -75,7 +75,7 @@ fn bundled_packages_load_and_base_cannot_be_an_agent() {
     let profile = load_chain(packages).unwrap();
     assert_eq!(
         profile.digest,
-        "f4021571c87f852075fb17b9dd4f8df5414099481469b1475bc1ca5be80bf4a7"
+        "735f1eff0364c198d7f401090756e8facb1b4699fc2d0ddca05a0162920e5ac7"
     );
     assert_eq!(list(&profile.body, "categories").len(), 12);
     let mut facts: Vec<_> = list(&profile.body, "categories")
@@ -85,19 +85,35 @@ fn bundled_packages_load_and_base_cannot_be_an_agent() {
     facts.sort_by_key(|c| c["render_order"].as_i64().unwrap());
     assert_eq!(
         facts.iter().map(|c| text(c, "tag")).collect::<Vec<_>>(),
-        crate::memory::CATEGORY_ORDER
+        [
+            "PROJECT_RULES",
+            "ARCHITECTURE",
+            "CONSTRAINTS",
+            "CONFIG_VALUES",
+            "NAMING"
+        ]
     );
 }
 
 #[test]
 fn every_writer_tag_has_its_effective_category() {
     let p = bundled::swe().unwrap();
-    let expected = [
+    for (tag, id) in [
         ("PROJECT_RULES", "swe:project-rules"),
         ("ARCHITECTURE", "swe:architecture"),
         ("CONSTRAINTS", "swe:constraints"),
         ("CONFIG_VALUES", "swe:config-values"),
         ("NAMING", "swe:naming"),
+    ] {
+        assert_eq!(p.effective_category(tag), Some(id), "{tag}");
+    }
+    assert_eq!(p.effective_category("unmapped"), None);
+    // The profile no longer names the older tags. A row stored under one
+    // still resolves to the id the store upgrade froze for it: this is the
+    // persisted id lookup, not a write the session may still make under it.
+    let authority =
+        crate::memory_levels::Authority::from_context(&outcome(None, vec![], &[])).unwrap();
+    for (tag, id) in [
         ("USER_DIRECTIVES", "swe:project-rules"),
         ("USER_PREFERENCES", "swe:project-rules"),
         ("CONFIG_DEFAULTS", "swe:config-values"),
@@ -105,18 +121,34 @@ fn every_writer_tag_has_its_effective_category() {
         ("ENVIRONMENT", "swe:config-values"),
         ("WORKFLOW_RULES", "swe:project-rules"),
         ("KNOWN_ISSUES", "swe:constraints"),
-    ];
-    for (tag, id) in expected {
-        assert_eq!(p.effective_category(tag), Some(id), "{tag}");
+    ] {
+        assert_eq!(p.effective_category(tag), None, "{tag}");
+        assert_eq!(
+            crate::memory_levels::category_id(tag, Some(&authority)),
+            id,
+            "{tag}"
+        );
     }
-    assert_eq!(p.effective_category("unmapped"), None);
 }
 
 #[test]
-fn known_issues_uses_category_map() {
+fn the_profile_still_knows_its_older_names() {
+    let older: Vec<String> =
+        crate::memory_categories::Categories::of_profile(&bundled::swe().unwrap())
+            .older()
+            .map(str::to_owned)
+            .collect();
     assert_eq!(
-        bundled::swe().unwrap().effective_category("KNOWN_ISSUES"),
-        Some("swe:constraints")
+        older,
+        [
+            "ARCHITECTURE_DECISIONS",
+            "CONFIG_DEFAULTS",
+            "ENVIRONMENT",
+            "KNOWN_ISSUES",
+            "USER_DIRECTIVES",
+            "USER_PREFERENCES",
+            "WORKFLOW_RULES"
+        ]
     );
 }
 
@@ -328,7 +360,7 @@ fn session(pins: Vec<Value>) -> ContextAnswer<SessionContext> {
 }
 
 fn swe_pin() -> Value {
-    json!({"kind":"memory-profile","name":"@cortexkit/memory-swe","version":"1.0.0","manifest_sha256":"d52584cf85eac2bd75507d165767169b8bb6dbc8671c77856e85e262b2bad6e2","archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publisher_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":null})
+    json!({"kind":"memory-profile","name":"@cortexkit/memory-swe","version":"1.1.0","manifest_sha256":"7740dce92ba65bd02ea5d30a54e6f88fca0ea5709d1ca9d5424470a59fe367ed","archive_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","publisher_fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":null})
 }
 
 fn outcome(domain: Option<&str>, pins: Vec<Value>, installed: &[Profile]) -> MemoryContext {
@@ -448,6 +480,88 @@ fn a_pinned_profile_is_loaded_once_not_per_call() {
     assert_eq!(load::chain_loads(), before, "a chain was loaded again");
 }
 
+/// A profile installed on this computer is one the choice by domain may
+/// pick, and a session whose context chose it renders from it again, found
+/// by the name, version and digest its context recorded. A context that
+/// recorded another digest renders from the bundled coding profile.
+#[test]
+fn an_installed_profile_is_chosen_and_found_again_by_its_digest() {
+    let legal = legal();
+    install(legal.clone());
+    let context = resolve(
+        &project(Some("@acme/domain-legal")),
+        &session(vec![]),
+        &installed(),
+    );
+    assert_eq!(context.profile.state, "resolved");
+    assert_eq!(
+        context.profile.resolution.as_deref(),
+        Some("domain_default")
+    );
+    assert_eq!(context.profile.digest.as_ref(), Some(&legal.digest));
+    assert_eq!(prompt_profile(Some(&context)).unwrap().digest, legal.digest);
+
+    let mut other = context.clone();
+    other.profile.digest = Some("0".repeat(64));
+    assert_eq!(
+        prompt_profile(Some(&other)).unwrap().digest,
+        bundled::swe().unwrap().digest
+    );
+}
+
+/// A session keeps the memory context it got at its start. One stored
+/// before the bundled profiles changed names a version and digest no
+/// bundled profile has any more: its prompts and categories come from the
+/// bundled coding profile, while its writes still name the profile it
+/// chose and file older names where the store upgrade froze them.
+#[test]
+fn a_stored_context_whose_profile_changed_falls_back_to_the_bundled_profile() {
+    use crate::memory_categories::Categories;
+    use crate::memory_levels::{category_id, Authority};
+
+    let mut stored = outcome(None, vec![], &[]);
+    resolved(&stored, "bundled_default");
+    stored.profile.version = Some("1.0.0".into());
+    stored.profile.digest =
+        Some("f4021571c87f852075fb17b9dd4f8df5414099481469b1475bc1ca5be80bf4a7".into());
+    // A context of that time also mapped the older names.
+    stored
+        .category_ids
+        .as_mut()
+        .unwrap()
+        .insert("KNOWN_ISSUES".into(), "swe:constraints".into());
+    let stored: MemoryContext =
+        serde_json::from_value(serde_json::to_value(&stored).unwrap()).unwrap();
+    let bundled = bundled::swe().unwrap();
+
+    assert_eq!(
+        prompt_profile(Some(&stored)).unwrap().digest,
+        bundled.digest
+    );
+    let categories = Categories::of_context(&stored);
+    assert_eq!(&categories, Categories::bundled());
+    assert_eq!(categories.refused(), None);
+    let authority = Authority::from_context(&stored).unwrap();
+    assert_eq!(
+        authority
+            .profile
+            .as_ref()
+            .map(|profile| profile.version.as_str()),
+        Some("1.0.0")
+    );
+    assert_eq!(
+        category_id("KNOWN_ISSUES", Some(&authority)),
+        "swe:constraints"
+    );
+
+    // The same version with another digest falls back the same way.
+    let mut other = stored.clone();
+    other.profile.version = Some(bundled.version.clone());
+    other.profile.digest = Some("0".repeat(64));
+    assert_eq!(prompt_profile(Some(&other)).unwrap().digest, bundled.digest);
+    assert_eq!(&Categories::of_context(&other), Categories::bundled());
+}
+
 #[test]
 fn a_kept_profile_is_never_served_for_changed_package_bytes() {
     let bundled = bundled::packages();
@@ -529,17 +643,16 @@ fn not_answering_has_null_snapshot_and_legacy_parity() {
 fn session_category_snapshot_has_fixed_size_and_frozen_lookup() {
     let pin = outcome(None, vec![], &[]);
     let ids = pin.category_ids.as_ref().unwrap();
-    assert_eq!(ids.len(), 19);
+    // The profile's own categories only: the older names stay with the
+    // store upgrade's frozen map.
+    assert_eq!(ids.len(), 12);
     assert_eq!(
         serde_json::to_vec(ids).unwrap().len(),
-        679,
+        416,
         "per-session snapshot byte budget"
     );
     assert_eq!(ids.get("NAMING").map(String::as_str), Some("swe:naming"));
-    assert_eq!(
-        ids.get("KNOWN_ISSUES").map(String::as_str),
-        Some("swe:constraints")
-    );
+    assert_eq!(ids.get("KNOWN_ISSUES"), None);
     let decoded: MemoryContext =
         serde_json::from_value(serde_json::to_value(&pin).unwrap()).unwrap();
     assert_eq!(decoded.category_ids, pin.category_ids);

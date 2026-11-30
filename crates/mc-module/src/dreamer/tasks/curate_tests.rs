@@ -267,7 +267,7 @@ fn with_context<T>(
         root: store.root(),
     };
     body(&TaskContext {
-        db: &store.db,
+        db: (&store.db).into(),
         owner: &owner,
         profile: &profile,
         declaration: &declaration,
@@ -900,6 +900,105 @@ fn a_merge_writes_one_survivor_and_supersedes_its_sources() {
     assert_eq!(store.memory(1).status, "active");
     assert_eq!(store.memory(2).superseded_by, Some(1));
     assert_eq!(store.value::<i64>("SELECT MAX(id) FROM memories"), 20);
+}
+
+/// A memory curate writes in place of others ends with the last of them,
+/// and never when one of them never ends; a part split off a memory ends
+/// when that memory does.
+#[test]
+fn a_merged_or_split_off_memory_ends_with_what_it_replaces() {
+    let (sooner, later) = (3_000_000_000_000_i64, 4_000_000_000_000_i64);
+    let newest_end = |store: &Store| -> Option<i64> {
+        store.value("SELECT expires_at FROM memories WHERE id = (SELECT MAX(id) FROM memories)")
+    };
+    let merged = |ends: [Option<i64>; 2]| {
+        let store = fixture();
+        for (id, end) in [1, 2].into_iter().zip(ends) {
+            store
+                .db
+                .with_connection(|conn| {
+                    conn.execute(
+                        "UPDATE memories SET expires_at = ?2 WHERE id = ?1",
+                        params![id, end],
+                    )
+                })
+                .unwrap();
+        }
+        let batch = store.rules();
+        let applied = store.apply(
+            &batch,
+            &list("<merge ids=\"1,2\">Run `cargo fmt --all` in crates/mc-module before every commit.</merge>"),
+            RUN,
+        );
+        assert_eq!(applied.applied, 1, "{applied:?}");
+        newest_end(&store)
+    };
+    assert_eq!(merged([Some(sooner), Some(later)]), Some(later));
+    assert_eq!(merged([Some(sooner), None]), None);
+
+    let store = fixture();
+    store.execute(&format!(
+        "UPDATE memories SET expires_at = {later} WHERE id = 4"
+    ));
+    let batch = store.rules();
+    let applied = store.apply(
+        &batch,
+        &list("<split id=\"4\"><part>The release checklist lives in docs/release.md and needs 2 sign-offs.</part><part>Release tags use the vX.Y.Z form.</part></split>"),
+        RUN,
+    );
+    assert_eq!(applied.applied, 1, "{applied:?}");
+    assert_eq!(newest_end(&store), Some(later));
+}
+
+/// The same rule changes what is stored for a coding project. No coding
+/// category has a default end, yet a coding memory can carry one (a date its
+/// text states, or one received from another computer). The row curate
+/// merges such memories into, and the part it splits off one, now end when
+/// the memories they replace do; before the rule they never ended. This
+/// pins those two stored values for rows under coding categories.
+#[test]
+fn a_coding_curate_merge_or_split_keeps_the_end_it_replaces() {
+    let end = 4_000_000_000_000_i64;
+    let coding: Vec<String> = crate::memory_categories::Categories::bundled()
+        .facts()
+        .map(|category| category.id.clone())
+        .collect();
+    let newest = |store: &Store| -> (String, Option<i64>) {
+        (
+            store.value("SELECT category FROM memories WHERE id = (SELECT MAX(id) FROM memories)"),
+            store
+                .value("SELECT expires_at FROM memories WHERE id = (SELECT MAX(id) FROM memories)"),
+        )
+    };
+
+    let merged = fixture();
+    merged.execute(&format!(
+        "UPDATE memories SET expires_at = CASE id WHEN 1 THEN {} ELSE {end} END WHERE id IN (1, 2)",
+        end - 100
+    ));
+    let applied = merged.apply(
+        &merged.rules(),
+        &list("<merge ids=\"1,2\">Run `cargo fmt --all` in crates/mc-module before every commit.</merge>"),
+        RUN,
+    );
+    assert_eq!(applied.applied, 1, "{applied:?}");
+    let (category, merged_end) = newest(&merged);
+    assert!(coding.contains(&category), "{category}");
+    assert_eq!(merged_end, Some(end));
+
+    let split = fixture();
+    split.execute(&format!(
+        "UPDATE memories SET expires_at = {end} WHERE id = 4"
+    ));
+    let applied = split.apply(
+        &split.rules(),
+        &list("<split id=\"4\"><part>The release checklist lives in docs/release.md and needs 2 sign-offs.</part><part>Release tags use the vX.Y.Z form.</part></split>"),
+        RUN,
+    );
+    assert_eq!(applied.applied, 1, "{applied:?}");
+    let (category, split_end) = newest(&split);
+    assert!(coding.contains(&category), "{category}");
+    assert_eq!(split_end, Some(end));
 }
 
 #[test]
@@ -1671,7 +1770,7 @@ impl Store {
         Curate
             .plan_batches(
                 &TaskContext {
-                    db: &self.db,
+                    db: (&self.db).into(),
                     owner: &owner,
                     profile: &profile,
                     declaration: &declaration,

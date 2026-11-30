@@ -153,6 +153,7 @@ impl Session {
             .head_classes
             .get_or_insert_with(|| crate::head_memories::classes_for(self.memory_context.as_ref()))
             .clone();
+        let categories = self.memory_categories();
         let model_key = format!(
             "{}/{}",
             self.conditions.model.provider, self.conditions.model.model
@@ -169,6 +170,7 @@ impl Session {
             docs: "",
             rows: &rows,
             classes: &classes,
+            categories: &categories,
             now_ms: now,
             gone: &[],
             history_budget_tokens,
@@ -509,6 +511,17 @@ impl Session {
         }
     }
 
+    /// The categories of the session's memory profile, which order the
+    /// head's memory groups: those its writes check against, or the bundled
+    /// coding profile's for a session without a memory context. A shared
+    /// view, built once for the context: taking it copies nothing.
+    pub(super) fn memory_categories(&self) -> crate::memory_categories::Categories {
+        match &self.memory_categories {
+            Some(categories) => categories.clone(),
+            None => crate::memory_categories::Categories::bundled().clone(),
+        }
+    }
+
     /// The memory mural for a fold, or `None` when it is off, the model
     /// doesn't read images, or there is nothing worth drawing. It shows the
     /// project's own memories among `rows` that the fold's text left out for
@@ -536,9 +549,10 @@ impl Session {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as i64);
+        let categories = self.memory_categories();
         let drawn = db
             .with_connection(|conn| {
-                crate::mural::ensure(conn, &project.id, &memories, left_out, now)
+                crate::mural::ensure(conn, &project.id, &memories, left_out, &categories, now)
             })
             .map_err(|error| error.to_string());
         drawn.unwrap_or_else(|error| {

@@ -33,12 +33,6 @@
         "legacy_ttl_ms": { "type": "object", "maxProperties": 32, "propertyNames": { "$ref": "#/$defs/categoryTag" }, "additionalProperties": { "$ref": "#/$defs/ttl" } }
       }
     },
-    "category_map": {
-      "type": "object",
-      "maxProperties": 64,
-      "propertyNames": { "anyOf": [{ "$ref": "#/$defs/categoryTag" }, { "$ref": "#/$defs/qualifiedId" }] },
-      "additionalProperties": { "anyOf": [{ "$ref": "#/$defs/qualifiedId" }, { "type": "null" }] }
-    },
     "render_slots": { "type": "array", "maxItems": 8, "items": { "$ref": "#/$defs/renderSlot" } },
     "main_agent": {
       "type": "object",
@@ -85,7 +79,7 @@
   "allOf": [
     {
       "if": { "properties": { "extends": { "type": "null" } } },
-      "then": { "required": ["decay_classes", "categories", "extraction", "calibration", "tasks", "retention", "category_map", "render_slots", "main_agent", "prompts"] }
+      "then": { "required": ["decay_classes", "categories", "extraction", "calibration", "tasks", "retention", "render_slots", "main_agent", "prompts"] }
     },
     {
       "if": { "properties": { "abstract": { "const": true } } },

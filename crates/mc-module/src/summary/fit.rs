@@ -216,7 +216,7 @@ pub fn fit(input: &Input<'_>) -> Result<Fit, String> {
     // Anchored facts are compared with memory by the second turn, so the
     // first turn carries no memory block.
     let memories = if input.memory_enabled && !input.anchored_facts {
-        order_historian_memories(input.memories)
+        order_historian_memories(input.memories, &input.prompts.categories)
     } else {
         Vec::new()
     };
@@ -224,7 +224,7 @@ pub fn fit(input: &Input<'_>) -> Result<Fit, String> {
         (
             render_seed_examples_block(&seeds[..seed_count]),
             render_session_references_block_window(references, refs),
-            render_historian_memory_block(&memories[..memory_count]),
+            render_historian_memory_block(&memories[..memory_count], &input.prompts.categories),
         )
     };
     let accept = |refs: usize, memory_count: usize, seed_count: usize, chunk_tokens: u64| {

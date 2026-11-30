@@ -199,7 +199,7 @@ impl Fixture {
         Verify { broad }
             .plan_batches_of(
                 &TaskContext {
-                    db: &self.db,
+                    db: (&self.db).into(),
                     owner: &owner,
                     profile: &self.profile,
                     declaration,
@@ -901,7 +901,7 @@ async fn verify_planning_keeps_the_lease_reader_running() {
             };
             let declaration = fixture.declaration(VERIFY_BROAD);
             let context = TaskContext {
-                db: &fixture.db,
+                db: (&fixture.db).into(),
                 owner: &owner,
                 profile: &fixture.profile,
                 declaration: &declaration,
@@ -1262,7 +1262,7 @@ async fn a_confirmation_whose_cited_lines_are_unchanged_stays_without_a_model() 
         .unwrap();
     let plan = Verify { broad: false }
         .plan_batches(&TaskContext {
-            db: &ran.db,
+            db: (&*ran.db).into(),
             owner: &Owner::Project {
                 id: PROJECT.into(),
                 root: ran.root.clone(),

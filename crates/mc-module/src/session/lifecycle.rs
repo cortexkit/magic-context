@@ -125,6 +125,7 @@ impl Session {
             memory_context: None,
             workspace_write_pending: false,
             authority: None,
+            memory_categories: None,
             head_classes: None,
             unconfirmed: Vec::new(),
             store: None,
@@ -205,22 +206,27 @@ impl Session {
     pub fn set_memory_context(&mut self, context: crate::memory_profile::MemoryContext) {
         if self.memory_context.is_none() {
             self.authority = crate::memory_levels::Authority::from_context(&context);
+            // The authority's categories when there is one, so the view is
+            // built once for the context either way.
+            self.memory_categories = Some(match &self.authority {
+                Some(authority) => authority.categories.clone(),
+                None => crate::memory_categories::Categories::of_context(&context),
+            });
             self.memory_context = Some(context);
             self.head_classes = None;
         }
     }
 
     /// Whether the summarizer may read and admit memories: configured, and
-    /// the session's memory profile was not refused. A refused profile keeps
-    /// existing memories in the head.
+    /// the session's categories let it write memories (its memory profile
+    /// was not refused, and its chosen pack can be written with here). A
+    /// refused profile keeps existing memories in the head.
     pub(super) fn memory_admissions(&self, settings: &Settings) -> bool {
         settings.memory_enabled
-            && !self.memory_context.as_ref().is_some_and(|context| {
-                matches!(
-                    context.profile.state.as_str(),
-                    "unresolved" | "conflict" | "blocked" | "unavailable"
-                )
-            })
+            && !self
+                .memory_categories
+                .as_ref()
+                .is_some_and(|categories| categories.refused().is_some())
     }
 
     /// The memory level a summary's facts can become memories in: today only

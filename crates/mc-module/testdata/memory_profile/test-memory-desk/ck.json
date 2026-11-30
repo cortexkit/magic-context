@@ -1,0 +1,306 @@
+{
+  "schema": "ck-package/v1",
+  "name": "@test/memory-desk",
+  "version": "1.0.0",
+  "kind": "memory-profile",
+  "summary": "Test memory profile for a personal desk: the people, commitments and places in a person's life.",
+  "license": "MIT",
+  "source": "https://example.com/test/memory-desk",
+  "requires": {
+    "capabilities": [],
+    "packages": {
+      "@cortexkit/memory-base": "^1.0.0"
+    }
+  },
+  "files": [
+    {
+      "path": "prompts/categories/commitments.historian.md",
+      "sha256": "d0ad330b90c5d4429001b771af65eafabba637a915dd2890e96a34e49c7cf329",
+      "bytes": 499
+    },
+    {
+      "path": "prompts/categories/people.historian.md",
+      "sha256": "3c91e1185028d0cdd7e150e03b6eb11de0a9078cb0b07d631dd825326c2b523a",
+      "bytes": 509
+    },
+    {
+      "path": "prompts/categories/places.historian.md",
+      "sha256": "1b88976e33fc5bfed674b3de62faee0597ad19d3d274526c14d4d6b316da14ae",
+      "bytes": 473
+    },
+    {
+      "path": "prompts/dreamer/classify-memories/system.md",
+      "sha256": "008cff85d23c4785d9935e4e20c62e151cce05956f831d78f47c68430e86cf0b",
+      "bytes": 2238
+    },
+    {
+      "path": "prompts/dreamer/classify-memories/user.md",
+      "sha256": "07276dfc113771e7f95fc7ff6c11fcfd1fe80afba10811cd42b302423166de06",
+      "bytes": 192
+    },
+    {
+      "path": "prompts/dreamer/curate/system.md",
+      "sha256": "e6a8e263057f19da8af0136d6b2583a19a1bfe2675bd14b8e7ef6229bc75611e",
+      "bytes": 2641
+    },
+    {
+      "path": "prompts/dreamer/curate/user.md",
+      "sha256": "ef09f686b6b021b4e68ace294d2da17c3aa5d0a748360fb31f05057957d247cb",
+      "bytes": 106
+    },
+    {
+      "path": "prompts/dreamer/verify-broad/user.md",
+      "sha256": "b4c41232272e444b2a7f284c5cd3902f1ac0329a06333d5fee6c244a0710cbb2",
+      "bytes": 767
+    },
+    {
+      "path": "prompts/dreamer/verify/system.md",
+      "sha256": "2cb9991082613cb49a607ccd52b293ef29ba64111314283f49e9434ad0c06d36",
+      "bytes": 6092
+    },
+    {
+      "path": "prompts/dreamer/verify/user.diff-evidence.md",
+      "sha256": "241ad74512064230f24e7afe2ca2b34e795503f7a023b965654c9c22f99cdc4d",
+      "bytes": 996
+    }
+  ],
+  "body": {
+    "schema": "mc/memory-profile@1",
+    "abstract": false,
+    "extends": "@cortexkit/memory-base",
+    "serves": [
+      "@test/domain-desk"
+    ],
+    "default_for": [
+      "@test/domain-desk"
+    ],
+    "categories": [
+      {
+        "id": "test.desk:places",
+        "tag": "PLACES",
+        "stream": "fact",
+        "description": "places that matter to the user: where they are, what they are for, how to get in.",
+        "test": "Would I need this to find, reach or use this place again?",
+        "definition_file": "prompts/categories/places.historian.md",
+        "routing_question": "Is this about a place?",
+        "default_level": "project",
+        "allowed_levels": [
+          "project",
+          "workspace"
+        ],
+        "visibility": "own-profile",
+        "decay_class": "drifting",
+        "sensitive": false,
+        "render_order": 2,
+        "fact_shape": "assertion",
+        "guidance_hint": "a place",
+        "guidance_hint_light": "a place",
+        "mural_rgb": [
+          120,
+          84,
+          20
+        ]
+      },
+      {
+        "id": "test.desk:people",
+        "tag": "PEOPLE",
+        "stream": "fact",
+        "description": "who someone in the user's life is: their role, relation to the user and how to reach them.",
+        "test": "Would I need this to recognise or address this person correctly next time?",
+        "definition_file": "prompts/categories/people.historian.md",
+        "routing_question": "Is this about a person?",
+        "default_level": "project",
+        "allowed_levels": [
+          "project"
+        ],
+        "visibility": "own-profile",
+        "decay_class": "stable",
+        "sensitive": false,
+        "render_order": 0,
+        "fact_shape": "assertion",
+        "guidance_hint": "a person",
+        "guidance_hint_light": "a person",
+        "mural_rgb": [
+          150,
+          40,
+          90
+        ]
+      },
+      {
+        "id": "test.desk:commitments",
+        "tag": "COMMITMENTS",
+        "stream": "fact",
+        "description": "promises still to be kept: who owes what to whom, and by when.",
+        "test": "Has the user promised this to someone, or someone to the user, and is it still open?",
+        "definition_file": "prompts/categories/commitments.historian.md",
+        "routing_question": "Is this about a promise?",
+        "default_level": "project",
+        "allowed_levels": [
+          "project",
+          "workspace"
+        ],
+        "visibility": "own-profile",
+        "decay_class": "open_until_resolved",
+        "sensitive": false,
+        "render_order": 1,
+        "fact_shape": "assertion",
+        "guidance_hint": "a promise",
+        "guidance_hint_light": "a promise",
+        "mural_rgb": [
+          20,
+          110,
+          140
+        ]
+      }
+    ],
+    "retention": {
+      "category_ttl_ms": {
+        "test.desk:people": null,
+        "test.desk:commitments": 1209600000,
+        "test.desk:places": null
+      }
+    },
+    "tasks": [
+      {
+        "id": "test.desk:curate",
+        "kind": "curate",
+        "enabled": true,
+        "reads": [
+          "memory-pool"
+        ],
+        "evidence": [
+          "memory-pool"
+        ],
+        "actions": [
+          "merge",
+          "shorten",
+          "split",
+          "archive"
+        ],
+        "categories": [
+          "test.desk:places",
+          "test.desk:people",
+          "test.desk:commitments"
+        ],
+        "prompts": {
+          "system": "dreamer/test.desk:curate/system",
+          "user": "dreamer/test.desk:curate/user"
+        }
+      },
+      {
+        "id": "test.desk:verify",
+        "kind": "verify",
+        "enabled": true,
+        "reads": [
+          "memory-pool",
+          "repo-files",
+          "git"
+        ],
+        "evidence": [
+          "repo-files",
+          "git"
+        ],
+        "actions": [
+          "mark-verified",
+          "update",
+          "archive",
+          "skip"
+        ],
+        "categories": [
+          "test.desk:places",
+          "test.desk:people",
+          "test.desk:commitments"
+        ],
+        "prompts": {
+          "system": "dreamer/test.desk:verify/system",
+          "user": "dreamer/test.desk:verify/user.diff-evidence",
+          "user_without_diff": "dreamer/test.desk:verify/user.broad"
+        }
+      },
+      {
+        "id": "test.desk:classify-memories",
+        "kind": "classify-memories",
+        "enabled": true,
+        "reads": [
+          "memory-pool"
+        ],
+        "evidence": [
+          "memory-pool"
+        ],
+        "actions": [
+          "set-importance",
+          "set-scope",
+          "set-shareable",
+          "set-safety-critical"
+        ],
+        "categories": [
+          "test.desk:places",
+          "test.desk:people",
+          "test.desk:commitments"
+        ],
+        "prompts": {
+          "system": "dreamer/test.desk:classify-memories/system",
+          "user": "dreamer/test.desk:classify-memories/user"
+        }
+      }
+    ],
+    "prompts": {
+      "dreamer/test.desk:curate/system": {
+        "sections": [
+          {
+            "id": "body",
+            "file": "prompts/dreamer/curate/system.md"
+          }
+        ]
+      },
+      "dreamer/test.desk:curate/user": {
+        "sections": [
+          {
+            "id": "body",
+            "file": "prompts/dreamer/curate/user.md"
+          }
+        ]
+      },
+      "dreamer/test.desk:verify/system": {
+        "sections": [
+          {
+            "id": "body",
+            "file": "prompts/dreamer/verify/system.md"
+          }
+        ]
+      },
+      "dreamer/test.desk:verify/user.diff-evidence": {
+        "sections": [
+          {
+            "id": "body",
+            "file": "prompts/dreamer/verify/user.diff-evidence.md"
+          }
+        ]
+      },
+      "dreamer/test.desk:verify/user.broad": {
+        "sections": [
+          {
+            "id": "body",
+            "file": "prompts/dreamer/verify-broad/user.md"
+          }
+        ]
+      },
+      "dreamer/test.desk:classify-memories/system": {
+        "sections": [
+          {
+            "id": "body",
+            "file": "prompts/dreamer/classify-memories/system.md"
+          }
+        ]
+      },
+      "dreamer/test.desk:classify-memories/user": {
+        "sections": [
+          {
+            "id": "body",
+            "file": "prompts/dreamer/classify-memories/user.md"
+          }
+        ]
+      }
+    }
+  }
+}

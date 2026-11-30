@@ -47,15 +47,18 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Resu
 
 fn normalize_categories(raw: Option<String>) -> Vec<String> {
     let Some(raw) = raw else {
-        return vec!["CONSTRAINTS".into()];
+        return vec![crate::context_migrations::WORKSPACE_SHARE_DEFAULT.into()];
     };
     let Ok(mut categories) = serde_json::from_str::<Vec<String>>(&raw) else {
         return Vec::new();
     };
-    if categories
-        .iter()
-        .any(|category| !crate::memory::CATEGORY_ORDER.contains(&category.as_str()))
-    {
+    // The 0.49 dashboard shared only its five categories, the bundled coding
+    // profile's fact categories; a list naming any other tag shares nothing.
+    if categories.iter().any(|category| {
+        crate::memory_categories::Categories::bundled()
+            .fact(category)
+            .is_none()
+    }) {
         return Vec::new();
     }
     categories.sort();
@@ -123,7 +126,7 @@ impl Workspace {
             workspace.share_categories = Some(if !table_exists(conn, "workspaces")? {
                 Vec::new()
             } else if !column_exists(conn, "workspaces", "share_categories")? {
-                vec!["CONSTRAINTS".into()]
+                vec![crate::context_migrations::WORKSPACE_SHARE_DEFAULT.into()]
             } else {
                 let mut statement = conn.prepare(
                     "SELECT workspace.share_categories FROM workspace_members member

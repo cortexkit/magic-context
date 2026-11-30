@@ -52,7 +52,7 @@ use serde_json::{json, Value};
 use super::lease::{self, Clock, Lease, RoleLeases, Standing};
 use super::run::{self, TaskError, TaskReply, TaskRun};
 use super::store::{self, OwnerKey, RunEnd, Settled};
-use super::task::{Batch, Owner, PlanningWrite, RunPlan, Task, TaskContext};
+use super::task::{Batch, Owner, PlanningWrite, ReadStore, RunPlan, Task, TaskContext};
 use super::tasks;
 use crate::client::RunnerClient;
 use crate::context_db::ContextDb;
@@ -173,6 +173,14 @@ pub struct Engine {
     /// runs for, and the workspaces whose shared memories get a schedule
     /// ([`Task::workspace`]). A project in no workspace has no entry.
     workspaces: Mutex<HashMap<String, String>>,
+    /// Projects seen in this process whose memory pack was refused, with the
+    /// sentence that says why. A project's pack is what declares its nightly
+    /// tasks and their texts; with the pack refused nothing says which tasks
+    /// the project has, and running the bundled coding pack's tasks instead
+    /// would silently replace the pack it asked for. Such a project runs no
+    /// nightly task, and carries neither the person's tasks nor a
+    /// workspace's.
+    refused: Mutex<HashMap<String, String>>,
     /// Owners with a run in progress in this process.
     running: Mutex<HashSet<OwnerKey>>,
     /// Workspaces whose schedules a round is checking with Entorhinal.
@@ -208,6 +216,7 @@ impl Engine {
             projects: Mutex::default(),
             global: Mutex::default(),
             workspaces: Mutex::default(),
+            refused: Mutex::default(),
             running: Mutex::default(),
             checking: Mutex::default(),
             embedding: None,
@@ -444,9 +453,15 @@ impl Engine {
         }
     }
 
+    /// Write what a run's planning found ([`RunPlan::write`]) through the
+    /// gate ([`Self::commit`]), after fencing the run's roles. `Err` is the
+    /// outcome the run ends with, and why; a refusal ends it as skipped.
+    #[allow(clippy::too_many_arguments)]
     async fn write_planned(
         &self,
         db: &ContextDb,
+        owner: &OwnerKey,
+        carrier: &str,
         locks: &[OwnerKey],
         run_id: i64,
         leases: &[Lease],
@@ -457,11 +472,76 @@ impl Engine {
         }
         let gens = self.fence(db, run_id, leases).await?;
         let window = || still_acting(leases, &gens, &self.clock);
-        match write_fenced(db, locks, &self.holder, run_id, &gens, &window, write) {
-            Ok(Ok(Some(recorded))) => Ok(recorded),
-            Ok(Ok(None)) => Err(("lock_lost", "the run lost its maintenance lock".into())),
-            Ok(Err(error)) => Err(("failed", error)),
-            Err(reason) => Err(("lease_lost", reason)),
+        let gate = Gate {
+            owner,
+            carrier,
+            locks,
+            run_id,
+            gens: &gens,
+            window: &window,
+        };
+        match self.commit(db, &gate, write) {
+            Gated::Written(recorded) => Ok(recorded),
+            Gated::LockLost => Err(("lock_lost", "the run lost its maintenance lock".into())),
+            Gated::Failed(error) => Err(("failed", error)),
+            Gated::LeaseClosed(reason) => Err(("lease_lost", reason)),
+            Gated::Refused(reason) => Err(("skipped", reason)),
+        }
+    }
+
+    /// The one way a nightly run's durable effects reach the store: a
+    /// batch's answer, what an unusable answer or a step cap leaves behind,
+    /// and what planning found without a model (a watermark, a primer
+    /// promotion, a docs proposal's new status). Planning itself only reads
+    /// ([`super::task::ReadStore`]).
+    ///
+    /// The write runs in one transaction that holds the run's locks, and
+    /// names the run and the role generations its batch was sent under in
+    /// the replica outbox, so the person's other computers can tell who held
+    /// the role. Just before it commits, still inside that transaction, the
+    /// gate checks the acting window of the run's roles and that the project
+    /// the run runs with may still run nightly tasks
+    /// ([`Self::carrier_refused`]): a project whose memory pack (the package
+    /// that declares a project's memory categories and nightly tasks) was
+    /// refused runs none. Nothing is awaited between that check and the
+    /// commit, so a refusal this process learned before the check rolls the
+    /// whole write back, and one learned after it is the same as one
+    /// learned after the commit. When a planning write is refused nothing of
+    /// that plan is stored: the run ends as skipped with the reason, and a
+    /// later run plans again from the watermark it left unchanged. Run rows,
+    /// lease journals, locks and schedule settlement are the run's own
+    /// bookkeeping and are written outside the gate.
+    fn commit<T>(
+        &self,
+        db: &ContextDb,
+        gate: &Gate<'_>,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
+    ) -> Gated<T> {
+        let stopped = std::cell::RefCell::new(None);
+        let written = write_locked(db, gate.locks, &self.holder, |tx| {
+            crate::replica::name_writer(tx, "dreamer", Some(gate.run_id), gate.gens)
+                .map_err(|error| error.to_string())?;
+            let value = write(tx)?;
+            crate::replica::unname_writer(tx).map_err(|error| error.to_string())?;
+            let stop = match (gate.window)() {
+                Err(reason) => Some(Gated::LeaseClosed(reason)),
+                Ok(()) => self
+                    .carrier_refused(gate.owner, gate.carrier)
+                    .map(Gated::Refused),
+            };
+            if let Some(stop) = stop {
+                *stopped.borrow_mut() = Some(stop);
+                return Err("the write was stopped before its commit".into());
+            }
+            Ok(value)
+        });
+        if let Some(stop) = stopped.into_inner() {
+            return stop;
+        }
+        match written {
+            Ok(Some(value)) => Gated::Written(value),
+            Ok(None) => Gated::LockLost,
+            Err(error) => Gated::Failed(error),
         }
     }
 
@@ -527,6 +607,100 @@ impl Engine {
         {
             *carrier = None;
         }
+        drop(carrier);
+        self.refused
+            .lock()
+            .expect("dreamer refused projects")
+            .retain(|project, _| settings.runs_for(project));
+    }
+
+    /// Learn `project` from the memory context of one of its sessions
+    /// (`None` when it has none stored): with the pack the context chose, or
+    /// the bundled coding pack when it chose none, as its prompts render;
+    /// or, when the context's pack choice was refused, as a project that
+    /// runs no nightly task ([`Self::see_refused_project`]).
+    pub fn see_project_context(
+        &self,
+        db: &ContextDb,
+        project: &str,
+        root: &str,
+        context: Option<&crate::memory_profile::MemoryContext>,
+        settings: &Settings,
+        now: i64,
+    ) {
+        if let Some(reason) = context.and_then(crate::memory_categories::refusal) {
+            self.see_refused_project(project, reason);
+            return;
+        }
+        match crate::memory_profile::prompt_profile(context) {
+            Ok(profile) => self.see_project(db, project, root, Arc::new(profile), settings, now),
+            Err(refusal) => tracing::warn!(
+                %project,
+                ?refusal,
+                "ck-mc: dreamer: the project's memory profile could not load"
+            ),
+        }
+    }
+
+    /// Learn that `project`'s memory pack was refused, `reason` saying why.
+    /// Until a session of it has a pack again it runs no nightly task: the
+    /// engine forgets it as a project it runs tasks for, the person's tasks
+    /// it carried move to the next project that declares them, and each of
+    /// its schedules that comes due is skipped with the reason. Its
+    /// schedules stay in the store and run again once it has a pack.
+    pub fn see_refused_project(&self, project: &str, reason: &str) {
+        self.projects
+            .lock()
+            .expect("dreamer projects")
+            .remove(project);
+        self.refused
+            .lock()
+            .expect("dreamer refused projects")
+            .insert(project.to_owned(), reason.to_owned());
+        let carries = self
+            .global
+            .lock()
+            .expect("dreamer global owner")
+            .as_ref()
+            .is_some_and(|(carrier, _)| carrier == project);
+        if !carries {
+            return;
+        }
+        let next = {
+            let projects = self.projects.lock().expect("dreamer projects");
+            let mut eligible: Vec<(&String, &Project)> = projects
+                .iter()
+                .filter(|(_, seen)| {
+                    self.declarations(&seen.profile)
+                        .into_iter()
+                        .any(|declaration| self.is_global(declaration))
+                })
+                .collect();
+            eligible.sort_by(|a, b| a.0.cmp(b.0));
+            eligible
+                .first()
+                .map(|(id, seen)| ((*id).clone(), (*seen).clone()))
+        };
+        *self.global.lock().expect("dreamer global owner") = next;
+    }
+
+    /// Why a run for `owner` that runs with the project `carrier` may not
+    /// start, or write, now: that project's memory pack was refused after
+    /// the run was queued. A run is queued with the project it was learned
+    /// with, and a later round can learn the refusal while the run waits to
+    /// start or between its batches; such a project runs no nightly task,
+    /// and carries neither the person's tasks nor a workspace's, so the run
+    /// writes nothing. `None` while the project may run tasks.
+    fn carrier_refused(&self, owner: &OwnerKey, carrier: &str) -> Option<String> {
+        let refused = self.refused.lock().expect("dreamer refused projects");
+        let reason = refused.get(carrier)?;
+        Some(if owner.level == "project" && owner.owner_id == carrier {
+            format!("{reason}; the project runs no nightly task without its memory pack")
+        } else {
+            format!(
+                "{reason}; {carrier}, the project this task runs with, runs no nightly task without its memory pack"
+            )
+        })
     }
 
     /// Learn `project` from a session set up for it, and schedule its tasks.
@@ -548,6 +722,12 @@ impl Engine {
             profile,
             settings: settings.clone(),
         };
+        // A project whose pack arrives is no longer refused; its schedules
+        // run again from their next slots.
+        self.refused
+            .lock()
+            .expect("dreamer refused projects")
+            .remove(project);
         let unchanged = self
             .projects
             .lock()
@@ -634,26 +814,75 @@ impl Engine {
                 return;
             }
         };
+        let refused = self
+            .refused
+            .lock()
+            .expect("dreamer refused projects")
+            .clone();
+        // Due schedules skipped this round because the project they run
+        // with has its pack refused, by owner, each with why: a project's
+        // own; the person's, when every project seen in this process has
+        // its pack refused; and a workspace's, when every project of it seen
+        // in this process has.
+        let mut skipped: std::collections::BTreeMap<(String, String), (String, Vec<store::Due>)> =
+            std::collections::BTreeMap::new();
+        let mut skip = |due: store::Due, reason: &dyn Fn() -> String| {
+            skipped
+                .entry((due.owner.level.clone(), due.owner.owner_id.clone()))
+                .or_insert_with(|| (reason(), Vec::new()))
+                .1
+                .push(due);
+        };
         for due in due {
+            if due.owner.level == "project" {
+                if let Some(reason) = refused.get(&due.owner.owner_id) {
+                    skip(due, &|| {
+                        format!(
+                            "{reason}; the project runs no nightly task without its memory pack"
+                        )
+                    });
+                    continue;
+                }
+            }
             let carrier = match due.owner.level.as_str() {
                 "project" => self
                     .projects
                     .lock()
                     .expect("dreamer projects")
                     .get(&due.owner.owner_id)
-                    .cloned(),
+                    .cloned()
+                    .map(|project| (due.owner.owner_id.clone(), project)),
                 "global" => self
                     .global
                     .lock()
                     .expect("dreamer global owner")
                     .as_ref()
-                    .map(|(_, project)| project.clone()),
-                "workspace" => self
-                    .workspace_carrier(&due.owner.owner_id, Some(&due.task))
-                    .map(|(_, project)| project),
+                    .cloned(),
+                "workspace" => self.workspace_carrier(&due.owner.owner_id, Some(&due.task)),
                 _ => None,
             };
-            let Some(Project { root, profile, .. }) = carrier else {
+            let Some((carrier, Project { root, profile, .. })) = carrier else {
+                // The person's tasks have no project to run with when every
+                // project seen has its pack refused, and a workspace's have
+                // none when every project of it seen has: the slot is
+                // skipped, not kept due, so they don't all start at once
+                // later. A workspace none of whose projects this process has
+                // seen keeps waiting for one.
+                if due.owner.level == "global"
+                    && !refused.is_empty()
+                    && self.projects.lock().expect("dreamer projects").is_empty()
+                {
+                    skip(due, &|| {
+                        "every project on this computer has its memory pack refused; the person's tasks run with a project that has one".to_owned()
+                    });
+                } else if due.owner.level == "workspace"
+                    && self.workspace_refused(&due.owner.owner_id, &refused)
+                {
+                    let workspace = due.owner.owner_id.clone();
+                    skip(due, &|| {
+                        format!("every project of workspace {workspace} this module has seen has its memory pack refused; the workspace's tasks run with one of its projects that has one")
+                    });
+                }
                 continue;
             };
             if !self
@@ -669,13 +898,77 @@ impl Engine {
             self.spawn(async move {
                 let owner = due.owner.clone();
                 engine
-                    .run_due(&db, &*client, &settings, due, &root, &profile)
+                    .run_due(&db, &*client, &settings, due, &carrier, &root, &profile)
                     .await;
                 engine.running.lock().expect("dreamer runs").remove(&owner);
             });
         }
+        self.skip_refused(db, skipped, now);
         self.start_once(db, client, settings, now);
         self.schedule_workspaces(db, client, settings, now);
+    }
+
+    /// Whether `workspace` has projects this process has seen and every one
+    /// of them is in `refused`, so none can carry its tasks. False for a
+    /// workspace whose projects this process hasn't seen yet.
+    fn workspace_refused(&self, workspace: &str, refused: &HashMap<String, String>) -> bool {
+        let workspaces = self.workspaces.lock().expect("dreamer workspaces");
+        let mut members = workspaces
+            .iter()
+            .filter(|(_, of)| of.as_str() == workspace)
+            .map(|(project, _)| project)
+            .peekable();
+        members.peek().is_some() && members.all(|project| refused.contains_key(project))
+    }
+
+    /// Skip each due schedule in `skipped` (by owner level and id, with why)
+    /// the way a run that can't start here is skipped: its schedule records
+    /// the reason and moves to its next slot, once ([`store::settle_slot`]).
+    /// One line is logged for each owner.
+    fn skip_refused(
+        &self,
+        db: &ContextDb,
+        skipped: std::collections::BTreeMap<(String, String), (String, Vec<store::Due>)>,
+        now: i64,
+    ) {
+        for ((level, id), (reason, dues)) in skipped {
+            let whose = match level.as_str() {
+                "global" => "(the person's)".to_owned(),
+                "workspace" => format!("(workspace {id})"),
+                _ => id,
+            };
+            let settled = db.with_connection(|conn| {
+                dues.iter().try_for_each(|due| {
+                    store::settle_slot(
+                        conn,
+                        due,
+                        &Settled::Skipped {
+                            reason: reason.clone(),
+                        },
+                        None,
+                        now,
+                    )
+                    .map(drop)
+                })
+            });
+            let tasks: Vec<&str> = dues.iter().map(|due| due.task.as_str()).collect();
+            match settled {
+                Ok(()) => tracing::info!(
+                    project = %whose,
+                    tasks = ?tasks,
+                    %reason,
+                    "ck-mc: dreamer: skipped the due tasks of a project whose memory pack was refused"
+                ),
+                Err(error) => tracing::warn!(
+                    project = %whose,
+                    %error,
+                    "ck-mc: dreamer: recording skipped tasks failed"
+                ),
+            }
+            if let Some(due) = dues.first() {
+                tell(db, &due.owner);
+            }
+        }
     }
 
     /// Give each workspace a project seen in this process is in a schedule
@@ -873,6 +1166,43 @@ impl Engine {
         seen: &Project,
         declaration: &Value,
     ) {
+        let kind = declaration["kind"].as_str().unwrap_or_default();
+        let task = declaration["id"].as_str().unwrap_or(kind);
+        let owner = OwnerKey::project(project);
+        // A run that can't act is recorded as one that did not complete, so
+        // the next try waits out the once-task's retry wait
+        // (`once_retry_at`) instead of coming every round.
+        let skip = |reason: String| {
+            tracing::info!(
+                %task,
+                %project,
+                %workspace,
+                %reason,
+                "ck-mc: dreamer: skipped a project task in a workspace"
+            );
+            let end = RunEnd {
+                outcome: "skipped".into(),
+                error: Some(reason),
+                ..RunEnd::default()
+            };
+            if let Err(error) = db.with_connection(|conn| {
+                store::settle_once(conn, &owner, task, workspace, None, &end, now_ms())
+            }) {
+                tracing::warn!(
+                    %task,
+                    %project,
+                    %error,
+                    "ck-mc: dreamer: recording a task for the project failed"
+                );
+            }
+            tell(db, &owner);
+        };
+        // The round that started it learned the project with its pack; a
+        // later one may have learned it was refused since.
+        if let Some(reason) = self.carrier_refused(&owner, project) {
+            skip(reason);
+            return;
+        }
         let members = match crate::workspace_members::workspace_members(client, workspace).await {
             Lookup::Members(members) if members.members.len() >= 2 => members,
             // A workspace of one project has nothing to lift into, and one
@@ -880,9 +1210,6 @@ impl Engine {
             // a later round. None of them counts as done.
             Lookup::Members(_) | Lookup::Unknown | Lookup::NotAnswering => return,
         };
-        let kind = declaration["kind"].as_str().unwrap_or_default();
-        let task = declaration["id"].as_str().unwrap_or(kind);
-        let owner = OwnerKey::project(project);
         // The lift moves rows from the project to the workspace, so it holds
         // both owners' locks, taken together in the one order every run
         // takes them in (`store::lock_order`): workspace, then project.
@@ -899,36 +1226,11 @@ impl Engine {
             }
         };
         // It writes both owners' memories, so it acts only while this
-        // computer holds both roles, taken in the same order. Without them
-        // the lift is recorded as a run that did not complete, so the next
-        // try waits out the once-task's retry wait (`once_retry_at`)
-        // instead of coming every round.
+        // computer holds both roles, taken in the same order.
         let leases = match self.take_leases(&locks).await {
             Ok(leases) => leases,
             Err(reason) => {
-                tracing::info!(
-                    %task,
-                    %project,
-                    %workspace,
-                    %reason,
-                    "ck-mc: dreamer: skipped a project task in a workspace"
-                );
-                let end = RunEnd {
-                    outcome: "skipped".into(),
-                    error: Some(reason),
-                    ..RunEnd::default()
-                };
-                if let Err(error) = db.with_connection(|conn| {
-                    store::settle_once(conn, &owner, task, workspace, None, &end, now_ms())
-                }) {
-                    tracing::warn!(
-                        %task,
-                        %project,
-                        %error,
-                        "ck-mc: dreamer: recording a task for the project failed"
-                    );
-                }
-                tell(db, &owner);
+                skip(reason);
                 return;
             }
         };
@@ -964,6 +1266,13 @@ impl Engine {
             close(leases).await;
             return;
         }
+        // Starting it took time: the project may have lost its pack meanwhile.
+        if let Some(reason) = self.carrier_refused(&owner, project) {
+            skip(reason);
+            release(db);
+            close(leases).await;
+            return;
+        }
         let due = store::Due {
             owner: owner.clone(),
             task: task.to_owned(),
@@ -987,6 +1296,7 @@ impl Engine {
                         client,
                         settings,
                         &due,
+                        project,
                         kind,
                         declaration,
                         &seen.root,
@@ -1078,20 +1388,27 @@ impl Engine {
         }
     }
 
-    /// Run one due task to its end and settle its schedule.
+    /// Run one due task to its end and settle its schedule. `carrier` is the
+    /// project the run runs with: the owner itself for a project's task, the
+    /// project that carries the person's or a workspace's task otherwise.
+    #[allow(clippy::too_many_arguments)]
     async fn run_due<C: RunnerClient + Router>(
         &self,
         db: &ContextDb,
         client: &C,
         settings: &Settings,
         due: store::Due,
+        carrier: &str,
         root: &str,
         profile: &Profile,
     ) {
+        // The slot is settled once: if it was settled since this run was
+        // queued (skipped by a later round, or by another process), that
+        // result stands.
         let settle = |settled: Settled| {
-            if let Err(error) = db.with_connection(|conn| {
-                store::settle(conn, &due.owner, &due.task, &settled, None, now_ms())
-            }) {
+            if let Err(error) =
+                db.with_connection(|conn| store::settle_slot(conn, &due, &settled, None, now_ms()))
+            {
                 tracing::warn!(
                     task = %due.task,
                     owner_id = %due.owner.owner_id,
@@ -1101,6 +1418,19 @@ impl Engine {
             }
             tell(db, &due.owner);
         };
+        let skip_refused = |reason: String| {
+            tracing::info!(
+                task = %due.task,
+                owner_id = %due.owner.owner_id,
+                %reason,
+                "ck-mc: dreamer: skipped a task for its owner"
+            );
+            settle(Settled::Skipped { reason });
+        };
+        if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+            skip_refused(reason);
+            return;
+        }
         let Some(declaration) = self
             .declarations(profile)
             .into_iter()
@@ -1188,6 +1518,14 @@ impl Engine {
             close(leases).await;
             return;
         }
+        // Starting it took time (a reader, the workspace's projects, the
+        // roles, the lock): the project may have lost its pack meanwhile.
+        if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+            skip_refused(reason);
+            self.unlock_owner(db, &due.owner);
+            close(leases).await;
+            return;
+        }
         let end = match begin_run(db, &due, &kind, profile) {
             Ok(run_id) => {
                 self.run_task(
@@ -1195,6 +1533,7 @@ impl Engine {
                     client,
                     settings,
                     &due,
+                    carrier,
                     &kind,
                     &declaration,
                     root,
@@ -1306,9 +1645,13 @@ impl Engine {
                 status: "nothing_to_do",
             },
         };
-        if let Err(error) = db.with_connection(|conn| {
-            store::settle(conn, &due.owner, &due.task, &settled, None, now_ms())
-        }) {
+        // A slot is settled once: a run that ends after its slot was settled
+        // otherwise (skipped by a later round because its project lost its
+        // pack meanwhile, or settled by another process) leaves that result
+        // as it is.
+        if let Err(error) =
+            db.with_connection(|conn| store::settle_slot(conn, due, &settled, None, now_ms()))
+        {
             tracing::warn!(
                 task = %due.task,
                 owner_id = %due.owner.owner_id,
@@ -1340,6 +1683,15 @@ impl Engine {
         kind: &str,
         now: i64,
     ) -> Result<store::Due, RunNowRefused> {
+        // The admission a scheduled run takes: a project whose memory pack
+        // was refused runs no nightly task. Such a project is also forgotten
+        // as seen, and the person is told the same.
+        if self
+            .carrier_refused(&OwnerKey::project(project), project)
+            .is_some()
+        {
+            return Err(RunNowRefused::NotSeen);
+        }
         let (root, profile) = self
             .projects
             .lock()
@@ -1440,6 +1792,13 @@ impl Engine {
                 return Err(RunNowRefused::Store(error.to_string()));
             }
         }
+        // Checked again once the lock is held, as a scheduled run does before
+        // it records its start.
+        if self.carrier_refused(&due.owner, project).is_some() {
+            let _ = db.with_connection(|conn| store::unlock(conn, &due.owner, &self.holder));
+            release(self);
+            return Err(RunNowRefused::NotSeen);
+        }
         let run_id = match begin_run(db, &due, kind, &profile) {
             Ok(run_id) => run_id,
             Err(error) => {
@@ -1481,6 +1840,7 @@ impl Engine {
                                 &*client,
                                 &settings,
                                 &due,
+                                &due.owner.owner_id,
                                 &kind,
                                 &declaration,
                                 &root,
@@ -1514,6 +1874,9 @@ impl Engine {
     }
 
     /// Run one task to its end and record the end in its run's row.
+    /// `carrier` is the project the run runs with ([`Self::carrier_refused`]),
+    /// checked before planning, before each batch, and by the write gate at
+    /// each write ([`Self::commit`]).
     /// `workspace` is what the run is given of its workspace
     /// ([`TaskContext::workspace`]), and `locks` the owners whose locks the
     /// run holds, all of which it renews before each batch and checks before
@@ -1527,6 +1890,7 @@ impl Engine {
         client: &C,
         settings: &Settings,
         due: &store::Due,
+        carrier: &str,
         kind: &str,
         declaration: &Value,
         root: &str,
@@ -1565,6 +1929,23 @@ impl Engine {
                 root: root.to_owned(),
             },
         };
+        // A later round may have learned, while the run was being started,
+        // that the project it runs with lost its pack: it plans nothing. The
+        // gate checks again at every write ([`Self::commit`]).
+        if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+            end.outcome = "skipped".into();
+            end.error = Some(reason);
+            if let Err(error) =
+                db.with_connection(|conn| store::finish_run(conn, run_id, &end, now_ms()))
+            {
+                tracing::warn!(
+                    %run_id,
+                    %error,
+                    "ck-mc: dreamer: recording the end of a run failed"
+                );
+            }
+            return end;
+        }
         let embedding = match (&owner, &self.embedding) {
             (Owner::Project { root, .. }, Some(source)) => source(root),
             _ => None,
@@ -1588,47 +1969,70 @@ impl Engine {
         } else {
             None
         };
-        let planned = if kind == tasks::compress_cues::KIND
+        let branches = settings
+            .branches
+            .get(&due.owner.owner_id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let context = TaskContext {
+            db: ReadStore::new(db),
+            owner: &owner,
+            profile,
+            declaration,
+            workspace,
+            guidance: guidance.as_deref(),
+            branches,
+        };
+        let mural_off = kind == tasks::compress_cues::KIND
             && !self
                 .mural_enabled
                 .as_ref()
-                .is_some_and(|enabled| enabled(root, &due.owner.owner_id))
-        {
+                .is_some_and(|enabled| enabled(root, &due.owner.owner_id));
+        let planned = if mural_off {
             end.error = Some("mural is not enabled".into());
             Ok(RunPlan::default())
         } else {
-            let branches = settings
-                .branches
-                .get(&due.owner.owner_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let context = TaskContext {
-                db,
-                owner: &owner,
-                profile,
-                declaration,
-                workspace,
-                guidance: guidance.as_deref(),
-                branches,
-            };
             task.plan_run(&context, embedding.as_ref()).await
         };
         let batches = match planned {
             Ok(RunPlan {
-                batches,
-                write: Some(write),
-            }) => match self.write_planned(db, locks, run_id, leases, write).await {
-                Ok(recorded) => {
-                    tracing::info!(
-                        %run_id,
-                        recorded_count = %recorded,
-                        "ck-mc: dreamer: recorded changes that needed no model"
-                    );
+                mut batches,
+                write,
+                after_write,
+            }) => {
+                // What planning found is written through the gate before any
+                // batch is sent; the batches a task plans from what that
+                // write stored follow it.
+                let written = match write {
+                    Some(write) => match self
+                        .write_planned(db, &due.owner, carrier, locks, run_id, leases, write)
+                        .await
+                    {
+                        Ok(recorded) => {
+                            tracing::info!(
+                                %run_id,
+                                recorded_count = %recorded,
+                                "ck-mc: dreamer: recorded changes that needed no model"
+                            );
+                            if let Some(after_write) = after_write {
+                                after_write(db);
+                            }
+                            Ok(())
+                        }
+                        Err((outcome, reason)) => Err((outcome, None, reason)),
+                    },
+                    None => Ok(()),
+                };
+                written.and_then(|()| {
+                    if !mural_off {
+                        batches.extend(
+                            task.plan_after_write(&context)
+                                .map_err(|reason| ("failed", Some("input"), reason))?,
+                        );
+                    }
                     Ok(batches)
-                }
-                Err((outcome, reason)) => Err((outcome, None, reason)),
-            },
-            Ok(plan) => Ok(plan.batches),
+                })
+            }
             Err(reason) => Err(("failed", Some("input"), reason)),
         };
         match batches {
@@ -1639,8 +2043,8 @@ impl Engine {
             }
             Ok(batches) => {
                 self.send_batches(
-                    db, client, settings, due, locks, demand, run_id, root, reader, batches,
-                    leases, &mut end,
+                    db, client, settings, due, carrier, locks, demand, run_id, root, reader,
+                    batches, leases, &mut end,
                 )
                 .await
             }
@@ -1680,6 +2084,7 @@ impl Engine {
         client: &C,
         settings: &Settings,
         due: &store::Due,
+        carrier: &str,
         locks: &[OwnerKey],
         demand: &'static crate::routing::DreamDemand,
         run_id: i64,
@@ -1739,6 +2144,17 @@ impl Engine {
             (due.owner.level == "project").then_some(due.owner.owner_id.as_str()),
         );
         for (index, batch) in batches.iter().enumerate() {
+            // A later round may have learned that the project the run runs
+            // with lost its pack: no further batch is sent.
+            if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+                end.outcome = "skipped".into();
+                end.error = Some(format!(
+                    "{reason}; {} of {} batches left unsent",
+                    batches.len() - index,
+                    batches.len()
+                ));
+                return;
+            }
             let used = carried
                 .saturating_add(end.input_tokens)
                 .saturating_add(end.output_tokens);
@@ -1791,6 +2207,22 @@ impl Engine {
                 }),
             };
             let result = run::run(client, &job, batch.as_ref()).await;
+            // Nor is an answer written once that is learned while the batch
+            // ran; what it cost is still counted.
+            if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+                match &result {
+                    Ok(reply) => record_batch(end, reply),
+                    Err(TaskError::Skipped(skipped)) => record_batch(end, &skipped.reply),
+                    _ => {}
+                }
+                end.outcome = "skipped".into();
+                end.error = Some(format!(
+                    "{reason}; the batch's answer was discarded; {} of {} batches left unsent",
+                    batches.len() - index - 1,
+                    batches.len()
+                ));
+                return;
+            }
             let records_unusable = batch.records_unusable_reply();
             if matches!(result, Ok(_) | Err(TaskError::Skipped(_)))
                 || (records_unusable
@@ -1809,22 +2241,35 @@ impl Engine {
                 }
             }
             let window = || still_acting(leases, &gens, &self.clock);
-            let write_fenced = |reply: Option<&TaskReply>| {
-                apply(
-                    db,
-                    locks,
-                    &self.holder,
-                    batch.as_ref(),
-                    reply,
-                    run_id,
-                    &gens,
-                    &window,
-                )
+            let gate = Gate {
+                owner: &due.owner,
+                carrier,
+                locks,
+                run_id,
+                gens: &gens,
+                window: &window,
+            };
+            let write = |reply: Option<&TaskReply>| {
+                self.commit(db, &gate, |tx| match reply {
+                    Some(reply) => batch.apply(tx, reply, run_id),
+                    None => batch.skip(tx, run_id),
+                })
+            };
+            // The project the run runs with may lose its pack between the
+            // check above and the write; the gate then discards the answer.
+            let refused = |end: &mut RunEnd, reason: String| {
+                end.outcome = "skipped".into();
+                end.failure_class = None;
+                end.error = Some(format!(
+                    "{reason}; the batch's answer was discarded; {} of {} batches left unsent",
+                    batches.len() - index - 1,
+                    batches.len()
+                ));
             };
             let written = match result {
                 Ok(reply) => {
                     record_batch(end, &reply);
-                    write_fenced(Some(&reply))
+                    write(Some(&reply))
                 }
                 // The model left the batch undecided at its step cap: it
                 // counts as skipped, and the run goes on to its next batch.
@@ -1843,7 +2288,7 @@ impl Engine {
                         reason = %skipped.reason,
                         "ck-mc: dreamer: a batch reached its step cap without a usable answer, so it counts as skipped"
                     );
-                    write_fenced(None)
+                    write(None)
                 }
                 Err(TaskError::AccountWait(wait, usage)) => {
                     end.outcome = "waiting".into();
@@ -1897,12 +2342,16 @@ impl Engine {
                         }));
                     }
                     if records_unusable && unusable_reply {
-                        let write_error = match write_fenced(None) {
-                            Ok(Ok(Some(_))) => None,
-                            Ok(Ok(None)) => {
+                        let write_error = match write(None) {
+                            Gated::Written(_) => None,
+                            Gated::LockLost => {
                                 Some("the project lock passed to another writer".into())
                             }
-                            Ok(Err(reason)) | Err(reason) => Some(reason),
+                            Gated::Failed(reason) | Gated::LeaseClosed(reason) => Some(reason),
+                            Gated::Refused(reason) => {
+                                refused(end, reason);
+                                return;
+                            }
                         };
                         if let Some(reason) = write_error {
                             error.push_str(&format!(
@@ -1915,7 +2364,7 @@ impl Engine {
                 }
             };
             match written {
-                Ok(Ok(Some(applied))) => {
+                Gated::Written(applied) => {
                     batch.after_commit(db);
                     if applied.applied > 0 && batch.changes_memories() {
                         use crate::app_read::Change;
@@ -1939,7 +2388,7 @@ impl Engine {
                         end.outcome = "applied".into();
                     }
                 }
-                Ok(Ok(None)) => {
+                Gated::LockLost => {
                     end.outcome = "lock_lost".into();
                     end.error = Some(format!(
                         "{} lock passed to another writer",
@@ -1947,13 +2396,17 @@ impl Engine {
                     ));
                     return;
                 }
-                Ok(Err(error)) => {
+                Gated::Failed(error) => {
                     end.outcome = "failed".into();
                     end.failure_class = Some("apply".into());
                     end.error = Some(error);
                     return;
                 }
-                Err(closed) => {
+                Gated::Refused(reason) => {
+                    refused(end, reason);
+                    return;
+                }
+                Gated::LeaseClosed(closed) => {
                     end.outcome = "lease_lost".into();
                     end.error = Some(format!(
                         "{closed}; the batch's answer was discarded; {} of {} batches left unsent",
@@ -1967,52 +2420,33 @@ impl Engine {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply(
-    db: &ContextDb,
-    locks: &[OwnerKey],
-    holder: &str,
-    batch: &dyn Batch,
-    reply: Option<&TaskReply>,
+/// What the write gate ([`Engine::commit`]) checks a run's write against:
+/// the owner the run acts for and the project it runs with, the locks it
+/// holds, its id, and the role generations its batch was sent under with how
+/// to tell their acting windows are still open.
+struct Gate<'a> {
+    owner: &'a OwnerKey,
+    carrier: &'a str,
+    locks: &'a [OwnerKey],
     run_id: i64,
-    gens: &[(String, i64)],
-    window: &dyn Fn() -> Result<(), String>,
-) -> Result<Result<Option<super::task::Applied>, String>, String> {
-    write_fenced(db, locks, holder, run_id, gens, window, |tx| match reply {
-        Some(reply) => batch.apply(tx, reply, run_id),
-        None => batch.skip(tx, run_id),
-    })
+    gens: &'a [(String, i64)],
+    window: &'a dyn Fn() -> Result<(), String>,
 }
 
-/// Commit a dreamer write only while the run holds its local locks and role
-/// generations. The outbox captures `gens` so the other computers can tell
-/// who had the role. If the acting window closes before commit, all changes
-/// roll back and its reason is the outer `Err`.
-fn write_fenced<T>(
-    db: &ContextDb,
-    locks: &[OwnerKey],
-    holder: &str,
-    run_id: i64,
-    gens: &[(String, i64)],
-    window: &dyn Fn() -> Result<(), String>,
-    write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, String>,
-) -> Result<Result<Option<T>, String>, String> {
-    let closed = std::cell::RefCell::new(None);
-    let written = write_locked(db, locks, holder, |tx| {
-        crate::replica::name_writer(tx, "dreamer", Some(run_id), gens)
-            .map_err(|error| error.to_string())?;
-        let applied = write(tx)?;
-        crate::replica::unname_writer(tx).map_err(|error| error.to_string())?;
-        if let Err(reason) = window() {
-            *closed.borrow_mut() = Some(reason.clone());
-            return Err(reason);
-        }
-        Ok(applied)
-    });
-    match closed.into_inner() {
-        Some(reason) => Err(reason),
-        None => Ok(written),
-    }
+/// How a write the gate was asked for ended. Every outcome but `Written`
+/// leaves the store as it was.
+enum Gated<T> {
+    /// Committed.
+    Written(T),
+    /// The run no longer holds one of its owners' locks.
+    LockLost,
+    /// A role's acting window closed before the commit, and why.
+    LeaseClosed(String),
+    /// The project the run runs with may no longer run nightly tasks, and
+    /// why.
+    Refused(String),
+    /// The write itself failed.
+    Failed(String),
 }
 
 /// Whether every role of `leases` still lets the run commit a batch sent
@@ -2063,7 +2497,8 @@ fn write_locked<T>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RunNowRefused {
     /// No session of the project has been set up in this process, so the
-    /// engine doesn't know its folder or profile.
+    /// engine doesn't know its folder or profile; or the project's memory
+    /// pack was refused, so it runs no nightly task.
     NotSeen,
     /// The project's profile declares no task of this kind.
     NotDeclared,
@@ -2273,3 +2708,7 @@ mod workspace_tests;
 #[cfg(test)]
 #[path = "engine_lease_tests.rs"]
 mod lease_tests;
+
+#[cfg(test)]
+#[path = "engine_refused_tests.rs"]
+mod refused_tests;

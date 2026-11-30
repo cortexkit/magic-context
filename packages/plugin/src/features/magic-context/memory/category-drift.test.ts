@@ -21,11 +21,18 @@ describe("historian category vocabulary drift", () => {
         }
     });
 
-    it("keeps the Rust parser's vendored category list in sync", () => {
-        const rust = read("crates/mc-module/src/summary/validate.rs");
-        const list = rust.match(/const HISTORIAN_CATEGORIES: &\[&str\] = &\[([^\]]+)\];/)?.[1];
-        expect(list).toBeDefined();
-        expect([...list!.matchAll(/"([A-Z][A-Z0-9_]*)"/g)].map((m) => m[1])).toEqual(names);
+    // The module has no category list of its own: it takes a session's categories
+    // from its memory pack. The plugin's list must therefore match the fact
+    // categories of the coding pack the module ships, in the pack's order.
+    it("keeps the module's bundled coding pack in sync", () => {
+        const pack = JSON.parse(read("crates/mc-module/profiles/memory-swe/manifest.json")) as {
+            body: { categories: { tag: string; stream: string; render_order: number }[] };
+        };
+        const facts = pack.body.categories
+            .filter((category) => category.stream === "fact")
+            .sort((left, right) => left.render_order - right.render_order)
+            .map((category) => category.tag);
+        expect(facts).toEqual(names);
     });
 
     it("uses the shared list in both ctx_memory schema enums", () => {

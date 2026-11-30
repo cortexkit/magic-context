@@ -722,7 +722,7 @@ fn turn_one_requests() {
         let mut prompts_sent = Vec::new();
         let mut rest = Vec::new();
         for (arm, prompts) in &arms {
-            let system = two_pass_system(&prompts.system, language.as_deref());
+            let system = two_pass_system(&prompts.system, language.as_deref(), &prompts.categories);
             let prompt = turn_one_prompt(&case, prompts, &system);
             rest.push(prompt.replacen(&prompts.turn_one, "", 1));
             write_request(

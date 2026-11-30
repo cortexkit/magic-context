@@ -87,6 +87,18 @@ mod restart_offer_tests;
 #[path = "head_bytes_tests.rs"]
 mod head_bytes_tests;
 
+/// A head session with a project, memories, summaries and a transcript, for
+/// tests elsewhere in the session that need one.
+pub(super) fn head_fixture(dir: &std::path::Path) -> (Session, Settings) {
+    head_bytes_tests::head(dir)
+}
+
+#[path = "memory_desk_head_tests.rs"]
+mod memory_desk_head_tests;
+
+#[path = "head_categories_tests.rs"]
+mod head_categories_tests;
+
 #[path = "head_dates_tests.rs"]
 mod head_dates_tests;
 

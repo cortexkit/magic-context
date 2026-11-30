@@ -5,15 +5,7 @@
 use std::cmp::Ordering;
 
 use crate::context_db::StoredMemory;
-
-/// Render order of the five memory categories.
-pub(crate) const CATEGORY_ORDER: [&str; 5] = [
-    "PROJECT_RULES",
-    "ARCHITECTURE",
-    "CONSTRAINTS",
-    "CONFIG_VALUES",
-    "NAMING",
-];
+use crate::memory_categories::Categories;
 
 fn escape_attr(text: &str) -> String {
     escape_content(text).replace('"', "&quot;")
@@ -24,17 +16,12 @@ pub(crate) fn escape_content(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
-/// The fixed category order, unknown tags after it by name, then id.
-fn tag_order(left: (&str, i64), right: (&str, i64)) -> Ordering {
-    let rank = |tag: &str| CATEGORY_ORDER.iter().position(|category| *category == tag);
-    match (rank(left.0), rank(right.0)) {
-        (Some(left_rank), Some(right_rank)) => {
-            left_rank.cmp(&right_rank).then(left.1.cmp(&right.1))
-        }
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => left.0.cmp(right.0).then(left.1.cmp(&right.1)),
-    }
+/// The session profile's order of category groups
+/// ([`Categories::group_order`]), then id.
+fn tag_order(categories: &Categories, left: (&str, i64), right: (&str, i64)) -> Ordering {
+    categories
+        .group_order(left.0, right.0)
+        .then(left.1.cmp(&right.1))
 }
 
 /// `#id: fact`. Importance decides selection but is left off the line, so
@@ -48,24 +35,30 @@ pub fn render_line(memory: &StoredMemory) -> String {
     format!("#{}: {content}", memory.id)
 }
 
-/// The memories grouped by category inside `<wrapper>`, or nothing.
-pub fn render_block(memories: &[StoredMemory], wrapper: &str) -> String {
+/// The memories grouped by category inside `<wrapper>`, in the order of the
+/// session's `categories`, or nothing.
+pub fn render_block(memories: &[StoredMemory], wrapper: &str, categories: &Categories) -> String {
     render_lines(
         memories
             .iter()
             .map(|memory| (memory.category.clone(), memory.id, render_line(memory)))
             .collect(),
         wrapper,
+        categories,
     )
 }
 
 /// Rendered lines, each with its category tag and memory id, grouped by tag
-/// inside `<wrapper>` in the fixed category order, or nothing.
-fn render_lines(mut lines: Vec<(String, i64, String)>, wrapper: &str) -> String {
+/// inside `<wrapper>` in the order of `categories`, or nothing.
+fn render_lines(
+    mut lines: Vec<(String, i64, String)>,
+    wrapper: &str,
+    categories: &Categories,
+) -> String {
     if lines.is_empty() {
         return String::new();
     }
-    lines.sort_by(|left, right| tag_order((&left.0, left.1), (&right.0, right.1)));
+    lines.sort_by(|left, right| tag_order(categories, (&left.0, left.1), (&right.0, right.1)));
     let mut out = vec![format!("<{wrapper}>")];
     let mut open: Option<&str> = None;
     for (tag, _, line) in &lines {
@@ -173,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn blocks_group_by_category_in_the_fixed_order() {
+    fn blocks_group_by_category_in_the_profiles_order() {
         let block = render_block(
             &[
                 memory(3, "NAMING", "snake case", 50),
@@ -181,10 +174,69 @@ mod tests {
                 memory(2, "PROJECT_RULES", "ask first", 80),
             ],
             "project-memory",
+            Categories::bundled(),
         );
         assert_eq!(
             block,
             "<project-memory>\n<PROJECT_RULES>\n#1: never &lt;push&gt;\n#2: ask first\n</PROJECT_RULES>\n<NAMING>\n#3: snake case\n</NAMING>\n</project-memory>"
+        );
+    }
+
+    /// The groups follow the session profile's order, not a fixed list.
+    #[test]
+    fn a_profile_that_ranks_its_facts_differently_orders_the_groups_its_way() {
+        let mut profile = crate::memory_profile::bundled_swe().unwrap();
+        // Reverse the coding profile's fact order.
+        for category in profile.body["categories"].as_array_mut().unwrap() {
+            if category["stream"] == "fact" {
+                let order = category["render_order"].as_i64().unwrap();
+                category["render_order"] = (10 - order).into();
+            }
+        }
+        let reversed = Categories::of_profile(&profile);
+        let memories = [
+            memory(1, "PROJECT_RULES", "first in the coding profile", 50),
+            memory(2, "NAMING", "last in the coding profile", 50),
+        ];
+        assert_eq!(
+            render_block(&memories, "project-memory", &reversed),
+            "<project-memory>\n<NAMING>\n#2: last in the coding profile\n</NAMING>\n<PROJECT_RULES>\n#1: first in the coding profile\n</PROJECT_RULES>\n</project-memory>"
+        );
+        assert!(
+            render_block(&memories, "project-memory", Categories::bundled())
+                .starts_with("<project-memory>\n<PROJECT_RULES>")
+        );
+    }
+
+    /// An older name, a category about the user and another profile's tag
+    /// come after the profile's fact categories, by name.
+    #[test]
+    fn tags_the_profile_files_no_facts_under_come_last_by_name() {
+        let block = render_block(
+            &[
+                memory(1, "WORKFLOW_RULES", "older", 50),
+                memory(2, "PREFERENCES", "about the user", 50),
+                memory(3, "ARCHITECTURE", "fact", 50),
+                memory(4, "PEOPLE", "another profile", 50),
+                memory(5, "CONSTRAINTS", "fact", 50),
+            ],
+            "workspace-memory",
+            Categories::bundled(),
+        );
+        let groups: Vec<&str> = block
+            .lines()
+            .filter(|line| line.starts_with('<') && !line.starts_with("</"))
+            .skip(1)
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                "<ARCHITECTURE>",
+                "<CONSTRAINTS>",
+                "<PEOPLE>",
+                "<PREFERENCES>",
+                "<WORKFLOW_RULES>"
+            ]
         );
     }
 

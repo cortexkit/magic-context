@@ -287,6 +287,7 @@ fn context_read_memories_reuse_head_selection_including_the_sessions_workspace()
         docs: "",
         rows: &snapshot.memories,
         classes: &crate::head_memories::classes_for(None),
+        categories: crate::memory_categories::Categories::bundled(),
         now_ms: now,
         gone: &[],
         history_budget_tokens: 0,

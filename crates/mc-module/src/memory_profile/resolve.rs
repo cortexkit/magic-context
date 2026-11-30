@@ -22,7 +22,9 @@ pub struct ProfilePin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryContext {
     pub profile: ProfilePin,
-    /// Frozen effective ids, including legacy writer tags from category_map.
+    /// Each tag of the chosen profile's categories and its category id,
+    /// frozen when the session's context was resolved. A context stored by
+    /// an older module also maps the older tag names its profile knew.
     #[serde(default)]
     pub category_ids: Option<std::collections::BTreeMap<String, String>>,
     pub project_id: Option<String>,
@@ -202,28 +204,86 @@ pub(crate) fn resolve(
 
 /// The profile a session's prompts render from: the one its memory context
 /// chose, or the bundled coding profile when it chose none (no context yet, or
-/// a pin that is in conflict, blocked, unavailable or unresolved). The module
-/// installs no profiles of its own yet, so a chosen profile is always one of
-/// the bundled packages.
+/// a pin that is in conflict, blocked, unavailable or unresolved) or chose
+/// a pack that is not bundled and that this computer doesn't have under the
+/// same name, version and digest. A chosen profile is a bundled package or
+/// one of the [`installed`] profiles. The choice never picks an installed
+/// profile under a bundled package's name, so a bundled name is looked up
+/// among the bundled packages only, and by name alone: a context stored
+/// before this build names a bundled pack at the version and digest of its
+/// time, and gets the version this build ships. That is the same pack from
+/// the same publisher, shipped inside the module, not another pack put in
+/// its place.
+///
+/// [`installed`]: super::installed
 pub(crate) fn prompt_profile(context: Option<&MemoryContext>) -> super::Result<Profile> {
-    let chosen = context.and_then(|context| {
-        let pin = &context.profile;
-        let (name, version, digest) = (
-            pin.name.as_ref()?,
-            pin.version.as_ref()?,
-            pin.digest.as_ref()?,
-        );
-        let packages = bundled::packages();
-        let at = packages
-            .iter()
-            .position(|p| p.env["name"] == name.as_str() && p.env["version"] == version.as_str())?;
-        let profile = bundled::kept_chain(&packages[..=at]).ok()?;
-        (&profile.digest == digest).then_some(profile)
-    });
-    match chosen {
+    let Some(pin) = context.map(|context| &context.profile) else {
+        return bundled::swe();
+    };
+    if let Some(at) = pin.name.as_deref().and_then(bundled_position) {
+        return bundled::kept_chain(&bundled::packages()[..=at]);
+    }
+    match installed_pack(pin) {
         Some(profile) => Ok(profile),
         None => bundled::swe(),
     }
+}
+
+/// Where the bundled package named `name` is among the bundled packages.
+/// Bundled names are distinct, so its chain is the packages up to it.
+fn bundled_position(name: &str) -> Option<usize> {
+    bundled::packages()
+        .iter()
+        .position(|package| package.env["name"] == name)
+}
+
+/// The installed profile with exactly the name, version and digest `pin`
+/// names.
+fn installed_pack(pin: &ProfilePin) -> Option<Profile> {
+    let (name, version, digest) = (
+        pin.name.as_ref()?,
+        pin.version.as_ref()?,
+        pin.digest.as_ref()?,
+    );
+    super::installed().into_iter().find(|profile| {
+        (&profile.name, &profile.version, &profile.digest) == (name, version, digest)
+    })
+}
+
+/// Whether `context` chose a pack that is not bundled and that this computer
+/// can't use, exactly as chosen, to write memories, so the session writes
+/// nothing, as for a pack that is not on this computer. Two cases:
+/// - no installed pack has the name, version and digest it names: the
+///   session's prompts render from the bundled coding pack
+///   ([`prompt_profile`]), which must never take the chosen pack's place for
+///   a write;
+/// - the pack is installed, but the tag-to-id lookup frozen with the choice
+///   (`category_ids`) is missing or doesn't give each of its categories its
+///   id: the prompts still render from that pack, but a context in that
+///   shape is not one the choice makes, so it is not trusted to write.
+///
+/// A bundled pack is always on this computer, at the version this build
+/// ships, so a context naming one is never missing it, with or without its
+/// lookup.
+pub(crate) fn chosen_pack_missing(context: &MemoryContext) -> bool {
+    let pin = &context.profile;
+    let Some(name) = pin.name.as_deref() else {
+        return false;
+    };
+    if bundled_position(name).is_some() {
+        return false;
+    }
+    let Some(profile) = installed_pack(pin) else {
+        return true;
+    };
+    let Some(ids) = context.category_ids.as_ref() else {
+        return true;
+    };
+    list(&profile.body, "categories").iter().any(|category| {
+        category["id"]
+            .as_str()
+            .is_some_and(|id| ids.get(text(category, "tag")).map(String::as_str) != Some(id))
+    })
 }
 
 fn select(context: &mut MemoryContext, profile: &Profile, source: &str) {
@@ -236,13 +296,6 @@ fn select(context: &mut MemoryContext, profile: &Profile, source: &str) {
         let tag = text(category, "tag");
         if let Some(id) = profile.effective_category(tag) {
             ids.insert(tag.into(), id.into());
-        }
-    }
-    if let Some(map) = profile.body["category_map"].as_object() {
-        for tag in map.keys() {
-            if let Some(id) = profile.effective_category(tag) {
-                ids.insert(tag.clone(), id.into());
-            }
         }
     }
     context.category_ids = Some(ids);

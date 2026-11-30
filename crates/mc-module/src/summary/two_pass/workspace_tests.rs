@@ -541,3 +541,35 @@ fn a_revision_by_the_second_turn_queues_each_memory_it_writes_once() {
     expected.sort();
     assert_eq!(replaced, expected);
 }
+
+/// Whether a new fact may be stored for the workspace is decided with the
+/// id it will be filed under, from the session's categories, as the agent's
+/// memory tool decides it; not with the stored lookup, which serves rows
+/// that already exist. Here the lookup names an id no level allows, and the
+/// fact is still stored for the workspace.
+#[tokio::test]
+async fn the_workspace_level_is_decided_with_the_id_the_fact_is_filed_under() {
+    let (_dir, db, _, _) = store("ws-live-view");
+    let mut authority = authority(Some("ws-live-view"));
+    authority
+        .category_ids
+        .insert("CONSTRAINTS".into(), "legacy:constraints".into());
+    let client = client(
+        Some(entorhinal("ws-live-view", &["magic-context", "subc"])),
+        Some(reply(json!({"action": "new", "level": "workspace"}))),
+    );
+    assert_eq!(
+        run(&client, &db, &job(Some(authority))).await,
+        Outcome::Resolved
+    );
+    let (_, _, id) = fact(&db);
+    let saved: (String, String) = db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT level, category FROM memories WHERE id = ?1",
+            [id.unwrap()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(saved, ("workspace".into(), "swe:constraints".into()));
+}

@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::memory_categories::Categories;
+
 /// Whether a boundary placed before `boundary` would separate a completed
 /// tool call (at `inv_ordinal`) from its result (at `res_ordinal`).
 fn completed_tool_arc_crosses_boundary(inv_ordinal: u64, res_ordinal: u64, boundary: u64) -> bool {
@@ -399,7 +401,11 @@ fn validation_error(message: impl Into<String>) -> HistorianValidationError {
 pub fn parse_compartment_output(
     text: &str,
 ) -> Result<ParsedCompartmentOutput, HistorianValidationError> {
-    parse_compartment_output_counted(text, &mut FactFilterCounts::default())
+    parse_compartment_output_counted(
+        text,
+        &mut FactFilterCounts::default(),
+        Categories::bundled(),
+    )
 }
 
 #[derive(Default)]
@@ -418,6 +424,7 @@ struct FactFilterCounts {
 fn parse_compartment_output_counted(
     text: &str,
     counts: &mut FactFilterCounts,
+    categories: &Categories,
 ) -> Result<ParsedCompartmentOutput, HistorianValidationError> {
     let Some(root) = output_document_regex().captures(text) else {
         return Err(validation_error(
@@ -526,7 +533,9 @@ fn parse_compartment_output_counted(
     for (category, block) in paired_elements(&facts_scope, category_open_regex()) {
         let items = fact_items(block);
         counts.in_reply += items.len();
-        if !HISTORIAN_CATEGORIES.contains(&category) {
+        // A fact block is admitted under the tags the session's profile
+        // declares for facts; any other block is dropped and counted.
+        if categories.fact(category).is_none() {
             let count = items.len();
             if count == 0 {
                 continue;
@@ -687,7 +696,14 @@ pub fn validate_historian_output(
     prior_compartments: &[StoredCompartmentRange],
     options: ValidateOptions,
 ) -> Result<ValidatedChunk, HistorianValidationError> {
-    validate_historian_output_for_run(text, chunk, prior_compartments, options, None)
+    validate_historian_output_for_run(
+        text,
+        chunk,
+        prior_compartments,
+        options,
+        None,
+        Categories::bundled(),
+    )
 }
 
 pub(super) fn validate_historian_output_for_run(
@@ -696,6 +712,7 @@ pub(super) fn validate_historian_output_for_run(
     prior_compartments: &[StoredCompartmentRange],
     options: ValidateOptions,
     send: Option<&super::two_pass::turn_one::Send>,
+    categories: &Categories,
 ) -> Result<ValidatedChunk, HistorianValidationError> {
     let present_ordinals = chunk_present_ordinals(chunk);
     if let Some(error) = validate_chunk_coverage(chunk) {
@@ -728,7 +745,7 @@ pub(super) fn validate_historian_output_for_run(
     }
 
     let mut fact_counts = FactFilterCounts::default();
-    let mut parsed = parse_compartment_output_counted(text, &mut fact_counts)?;
+    let mut parsed = parse_compartment_output_counted(text, &mut fact_counts, categories)?;
     if parsed.compartments.is_empty() {
         return Err(validation_error(
             "Historian returned no usable compartments.",
@@ -1881,14 +1898,6 @@ fn events_block_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"(?s)<events>(.*?)</events>"#).unwrap())
 }
 
-pub(super) const HISTORIAN_CATEGORIES: &[&str] = &[
-    "PROJECT_RULES",
-    "ARCHITECTURE",
-    "CONSTRAINTS",
-    "CONFIG_VALUES",
-    "NAMING",
-];
-
 fn is_zero(value: &usize) -> bool {
     *value == 0
 }
@@ -2907,6 +2916,7 @@ full narrative
                         ..ValidateOptions::default()
                     },
                     Some(&send),
+                    Categories::bundled(),
                 )
                 .unwrap();
                 assert_eq!(result.facts.len(), kept);

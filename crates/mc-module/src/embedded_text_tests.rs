@@ -96,7 +96,7 @@ fn normalize(path: &Path) -> PathBuf {
 
 // Inline test items are annotated, and rustfmt aligns each closing delimiter
 // with its item. Keep blank lines so diagnostics retain line numbers.
-fn production_source(source: &str) -> String {
+pub(crate) fn production_source(source: &str) -> String {
     let mut production = String::new();
     let mut test_item = None;
     let mut in_body = false;
@@ -132,7 +132,7 @@ fn production_source(source: &str) -> String {
     production
 }
 
-fn rust_sources(dir: &Path, files: &mut Vec<PathBuf>) {
+pub(crate) fn rust_sources(dir: &Path, files: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
