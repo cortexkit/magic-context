@@ -2,17 +2,26 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::Duration;
 
 use cortexkit_role_compaction::read::SessionRef;
 use serde_json::{json, Value};
+use tokio::time::Instant;
 
 use crate::client::RunnerClient;
 use crate::search::lab::PreparedHistory;
 use crate::search::rerank::{self, Pinned, Reranker, Skipped};
 
 type SynapseFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
-type SynapseCall = dyn Fn(SessionRef, String, &'static str, Value) -> SynapseFuture + Send + Sync;
+type SynapseCall =
+    dyn Fn(SessionRef, String, &'static str, Value, Duration) -> SynapseFuture + Send + Sync;
+
+const LAB_SCORE_LIMIT: Duration = Duration::from_secs(5);
+const LAB_QUEUE_LIMIT: Duration = Duration::from_secs(3);
+
+fn timeout() -> Skipped {
+    Skipped("timeout".into())
+}
 
 pub(super) struct Runtime {
     settings: Reranker,
@@ -47,9 +56,13 @@ impl Runtime {
     }
 
     pub(super) fn new(client: Arc<impl RunnerClient>, settings: Reranker) -> Self {
-        let synapse: Box<SynapseCall> = Box::new(move |session, module, method, input| {
+        let synapse: Box<SynapseCall> = Box::new(move |session, module, method, input, timeout| {
             let client = client.clone();
-            Box::pin(async move { client.synapse_call(&session, &module, method, input).await })
+            Box::pin(async move {
+                client
+                    .synapse_lab_call(&session, &module, method, input, timeout)
+                    .await
+            })
         });
         Self {
             settings,
@@ -70,35 +83,52 @@ impl Runtime {
             "pin_failures":self.pin_failures.load(Ordering::Relaxed)})
     }
 
-    pub(super) async fn prepare(&self, query: &str, deadline: Instant) -> Option<Scorer<'_>> {
+    pub(super) async fn prepare(
+        &self,
+        query: &str,
+        deadline: Instant,
+    ) -> Result<Scorer<'_>, Skipped> {
         if !rerank::is_prose_query(query) {
-            return None;
+            return Err(Skipped("not_prose".into()));
         }
         let pinned = match &self.settings {
-            Reranker::Off => return None,
+            Reranker::Off => return Err(Skipped("not_configured".into())),
             Reranker::Remote(_) => None,
             Reranker::Synapse(module) => {
-                let call = self.synapse.as_ref()?;
-                let session = self.session.lock().expect("lab rerank session").clone()?;
-                let catalog = call(session.clone(), module.clone(), "models.list", json!({}));
-                let pin_deadline = deadline.min(Instant::now() + rerank::SYNAPSE_DEADLINE);
-                let result = tokio::time::timeout_at(
-                    pin_deadline.into(),
-                    rerank::pin_synapse(module, catalog),
-                )
-                .await
-                .unwrap_or_else(|_| Err(Skipped("timeout".into())));
+                let call = self
+                    .synapse
+                    .as_ref()
+                    .ok_or_else(|| Skipped("missing_synapse".into()))?;
+                let session = self
+                    .session
+                    .lock()
+                    .expect("lab rerank session")
+                    .clone()
+                    .ok_or_else(|| Skipped("not_bound".into()))?;
+                let now = Instant::now();
+                let pin_deadline = deadline.min(now + rerank::SYNAPSE_DEADLINE);
+                let catalog = call(
+                    session.clone(),
+                    module.clone(),
+                    "models.list",
+                    json!({}),
+                    pin_deadline.saturating_duration_since(now),
+                );
+                let result =
+                    tokio::time::timeout_at(pin_deadline, rerank::pin_synapse(module, catalog))
+                        .await
+                        .unwrap_or_else(|_| Err(timeout()));
                 match result {
                     Ok(pin) => Some((session, pin)),
                     Err(Skipped(reason)) => {
                         self.pin_failures.fetch_add(1, Ordering::Relaxed);
                         rerank::synapse_fell_back(module, &reason);
-                        return None;
+                        return Err(Skipped(reason));
                     }
                 }
             }
         };
-        Some(Scorer {
+        Ok(Scorer {
             runtime: self,
             pinned,
         })
@@ -121,17 +151,27 @@ impl Scorer<'_> {
         prepared: &mut PreparedHistory,
         deadline: Instant,
     ) {
-        // Each group has its own pool and limit. Score them under the same
-        // deadline so a slow group cannot spend the other groups' time.
-        futures_util::future::join_all(prepared.groups.iter_mut().map(|group| async move {
-            if group.documents.is_empty() || Instant::now() >= deadline {
-                return;
+        // Score groups one at a time so a search does not compete with itself
+        // for the scorer. Give the person's words first use of the time budget.
+        for group in prepared.scoring_order() {
+            if group.documents.is_empty() {
+                continue;
+            }
+            let now = Instant::now();
+            let stop = if self.pinned.is_some() {
+                deadline.min(now + LAB_SCORE_LIMIT)
+            } else {
+                deadline
+            };
+            let budget = stop.saturating_duration_since(now);
+            if budget.as_millis() == 0 {
+                group.rerank_skip = Some(timeout().0);
+                continue;
             }
             self.runtime.calls.fetch_add(1, Ordering::Relaxed);
-            let scored =
-                tokio::time::timeout_at(deadline.into(), self.score(query, &group.documents))
-                    .await
-                    .unwrap_or_else(|_| Err(Skipped("timeout".into())));
+            let scored = tokio::time::timeout_at(stop, self.score(query, &group.documents, budget))
+                .await
+                .unwrap_or_else(|_| Err(timeout()));
             match scored {
                 Ok(scores) => {
                     if let Reranker::Synapse(module) = &self.runtime.settings {
@@ -147,13 +187,18 @@ impl Scorer<'_> {
                     } else {
                         rerank::log_fallback(&reason);
                     }
+                    group.rerank_skip = Some(reason);
                 }
             }
-        }))
-        .await;
+        }
     }
 
-    async fn score(&self, query: &str, documents: &[String]) -> Result<Vec<f64>, Skipped> {
+    async fn score(
+        &self,
+        query: &str,
+        documents: &[String],
+        budget: Duration,
+    ) -> Result<Vec<f64>, Skipped> {
         match (&self.runtime.settings, &self.pinned) {
             (Reranker::Synapse(module), Some((session, pin))) => {
                 let call = self
@@ -161,10 +206,18 @@ impl Scorer<'_> {
                     .synapse
                     .as_ref()
                     .expect("a pinned module has a client");
-                let request = rerank::score_request(pin, query, documents);
-                let reply = call(session.clone(), module.clone(), "rerank.score", request)
-                    .await
-                    .map_err(Skipped)?;
+                let mut request = rerank::score_request(pin, query, documents);
+                request["max_queue_ms"] = json!(LAB_QUEUE_LIMIT.min(budget).as_millis() as u64);
+                request["deadline_ms"] = json!(budget.as_millis() as u64);
+                let reply = call(
+                    session.clone(),
+                    module.clone(),
+                    "rerank.score",
+                    request,
+                    budget,
+                )
+                .await
+                .map_err(Skipped)?;
                 rerank::scores(reply, pin, documents.len())
             }
             (Reranker::Remote(remote), _) => rerank::remote_scores(remote, query, documents).await,

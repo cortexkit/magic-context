@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -72,6 +72,7 @@ pub(super) fn submit(
     let mut next = current.verdicts.clone();
     let mut challenges = BTreeMap::new();
     let mut problems = Vec::new();
+    let mut replaced = BTreeSet::new();
     for (index, item) in verdicts.iter().enumerate() {
         let checked = serde_json::from_value::<Entry>(item.clone())
             .map_err(|e| e.to_string())
@@ -103,8 +104,12 @@ pub(super) fn submit(
         match checked {
             Ok(entry) => {
                 let id = entry.id;
+                let previous = current.verdicts.get(&id);
+                if previous.is_some() {
+                    replaced.insert(id);
+                }
                 let (record, challenge) = if confirm_record_removals {
-                    record_removal(current.verdicts.get(&id), item.clone(), &entry)
+                    record_removal(previous, item.clone(), &entry)
                 } else {
                     (
                         Recorded {
@@ -190,6 +195,14 @@ pub(super) fn submit(
             (false, true) => ". Send only the refused facts again.",
             _ => ". Send only the refused verdicts again.",
         });
+    }
+    if !replaced.is_empty() {
+        let ids = replaced
+            .into_iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        reply.push_str(&format!("\nreplaced: {ids}"));
     }
     Ok(Submission { reply, challenges })
 }

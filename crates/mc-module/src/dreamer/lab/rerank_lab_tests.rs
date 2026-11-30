@@ -23,13 +23,14 @@ async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
     let trace = requests.clone();
     lab.ranking = ranking::Runtime::scripted(
         "lab-rerank-fixture",
-        Box::new(move |session, module, method, input| {
+        Box::new(move |session, module, method, input, timeout| {
             let trace = trace.clone();
             Box::pin(async move {
                 assert_eq!(session.session, "rerank-lab");
                 assert_eq!(module, "lab-rerank-fixture");
                 let fingerprint = "a".repeat(64);
                 if method == "models.list" {
+                    assert_eq!(timeout, rerank::SYNAPSE_DEADLINE);
                     return Ok(
                         json!({"result":{"table_epoch":7,"models":[{"model_id":CUDA,"serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
                     );
@@ -37,6 +38,7 @@ async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
                 assert_eq!(method, "rerank.score");
                 assert_eq!(input["model"], CUDA);
                 assert_eq!(input["required_fingerprint"], fingerprint);
+                assert_eq!(timeout, std::time::Duration::from_secs(5));
                 assert_eq!(input["query"], QUERY);
                 let documents = input["candidates"].as_array().unwrap();
                 assert_eq!(documents.len(), 2, "{input}");
@@ -45,7 +47,7 @@ async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
                     .all(|document| document.as_str().unwrap().len() <= 1024));
                 trace.lock().unwrap().push(input.clone());
                 if documents[0].as_str().unwrap().starts_with("message ") {
-                    return Err("test_score_refused".into());
+                    return Ok(json!({"error":{"code":"queue_full"}}));
                 }
                 Ok(json!({"result":{"fingerprint":fingerprint,"table_epoch":7,"scores":[0.1,0.9]}}))
             })
@@ -86,6 +88,14 @@ async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
     {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
+        assert!(requests[0]["candidates"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("message "));
+        for request in requests.iter() {
+            assert_eq!(request["max_queue_ms"], 3000);
+            assert_eq!(request["deadline_ms"], 5000);
+        }
         let summary = requests
             .iter()
             .find(|r| {
@@ -114,7 +124,7 @@ async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
         rows[1]["reranked"],
         json!({"summaries":true,"people":false,"commits":true})
     );
-    assert_eq!(rows[1]["not_reranked"], json!({"people":"unavailable"}));
+    assert_eq!(rows[1]["not_reranked"], json!({"people":"queue_full"}));
     for hit in rows[1]["hits"].as_array().unwrap() {
         if hit["group"] == "people" {
             assert!(hit["score"].is_null() && hit["rank"].is_null());
@@ -151,6 +161,83 @@ async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
 }
 
 #[tokio::test]
+async fn lab_scores_people_then_summaries_before_the_shared_deadline_cuts_commits() {
+    use crate::search::rerank;
+    use tokio::time::{self, Duration};
+    const QUERY: &str = "How does sharedterm work here?";
+    let fixture = Fixture::new();
+    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    conn.execute("INSERT INTO git_commits (sha,project_path,short_sha,message,author,committed_at,indexed_at)
+        VALUES ('old','p','old',?1,'author',1000,1)", [QUERY]).unwrap();
+    drop(conn);
+    let mut spec = fixture.spec_value();
+    spec["tools"] = json!(["history_search"]);
+    let mut lab = Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let trace = order.clone();
+    lab.ranking = ranking::Runtime::scripted(
+        "lab-rerank-deadline-fixture",
+        Box::new(move |_, _, method, input, timeout| {
+            let trace = trace.clone();
+            Box::pin(async move {
+                let fingerprint = "d".repeat(64);
+                if method == "models.list" {
+                    return Ok(
+                        json!({"result":{"table_epoch":7,"models":[{"model_id":rerank::MODEL,"serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
+                    );
+                }
+                let docs = input["candidates"].as_array().unwrap();
+                let first = docs[0].as_str().unwrap();
+                let group = if first.starts_with("message ") {
+                    "people"
+                } else if first.starts_with("compartment ") {
+                    "summaries"
+                } else {
+                    "commits"
+                };
+                trace.lock().unwrap().push((
+                    group,
+                    input["max_queue_ms"].clone(),
+                    input["deadline_ms"].clone(),
+                    timeout,
+                ));
+                time::sleep(Duration::from_secs(4)).await;
+                let scores = vec![1.0; docs.len()];
+                Ok(json!({"result":{"fingerprint":fingerprint,"table_epoch":7,"scores":scores}}))
+            })
+        }),
+    );
+    lab.ranking
+        .bind(&cortexkit_role_compaction::read::SessionRef::new(
+            "ra",
+            "mock",
+            "lab-rerank-deadline",
+        ));
+    time::pause();
+    let deadline = time::Instant::now() + Duration::from_secs(10);
+    Arc::new(lab)
+        .history_search_until(json!({"query":QUERY}), false, deadline)
+        .await
+        .unwrap();
+    let log = fs::read_to_string(fixture.out.join("history-searches.jsonl")).unwrap();
+    let row: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        row["reranked"],
+        json!({"people":true,"summaries":true,"commits":false})
+    );
+    assert_eq!(row["not_reranked"], json!({"commits":"timeout"}));
+    let order = order.lock().unwrap();
+    assert_eq!(
+        order.iter().map(|call| call.0).collect::<Vec<_>>(),
+        ["people", "summaries", "commits"]
+    );
+    let (_, queue, call, transport) = &order[2];
+    assert_eq!(queue, call);
+    assert_eq!(call.as_u64(), Some(transport.as_millis() as u64));
+    assert!((1900..=2000).contains(&call.as_u64().unwrap()), "{call}");
+}
+
+#[tokio::test]
 async fn confirmation_evidence_uses_the_same_prose_reranker_and_log() {
     const QUERY: &str = "Why did we change sharedterm in the project?";
     let fixture = Fixture::new();
@@ -163,7 +250,7 @@ async fn confirmation_evidence_uses_the_same_prose_reranker_and_log() {
     let mut lab = Lab::load(fixture.start(&spec).await.unwrap(), None).unwrap();
     lab.ranking = ranking::Runtime::scripted(
         "lab-confirm-rerank-fixture",
-        Box::new(|_, _, method, input| {
+        Box::new(|_, _, method, input, _| {
             Box::pin(async move {
                 let fingerprint = "b".repeat(64);
                 if method == "models.list" {

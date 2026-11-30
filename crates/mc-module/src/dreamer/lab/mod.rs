@@ -781,6 +781,20 @@ impl Lab {
         input: Value,
         summaries_only: bool,
     ) -> Result<String, String> {
+        self.history_search_until(
+            input,
+            summaries_only,
+            tokio::time::Instant::now() + frozen::SEARCH_LIMIT,
+        )
+        .await
+    }
+
+    async fn history_search_until(
+        self: Arc<Self>,
+        input: Value,
+        summaries_only: bool,
+        deadline: tokio::time::Instant,
+    ) -> Result<String, String> {
         if input.get("order").is_some() {
             return Err(ORDER_REMOVED.into());
         }
@@ -794,29 +808,30 @@ impl Lab {
             .transpose()?
             .filter(|created| *created != 0);
         const TIMEOUT: &str = HISTORY_SEARCH_TIMEOUT;
-        let deadline = Instant::now() + frozen::SEARCH_LIMIT;
         let query = query_text(&input).to_owned();
         let (embedded, scorer, people) = tokio::join!(
-            tokio::time::timeout_at(deadline.into(), embed(self.embedding.as_ref(), &query)),
+            tokio::time::timeout_at(deadline, embed(self.embedding.as_ref(), &query)),
             async {
                 if self.spec.rerank {
                     self.ranking.prepare(&query, deadline).await
                 } else {
-                    None
+                    Err(crate::search::rerank::Skipped("disabled".into()))
                 }
             },
-            self.person_snapshot(deadline),
+            self.person_snapshot(deadline.into_std()),
         );
         let embedded = embedded.map_err(|_| TIMEOUT.to_owned())?;
         let people = people?;
-        let pool = scorer.as_ref().map(ranking::Scorer::pool);
+        let pool = scorer.as_ref().ok().map(ranking::Scorer::pool);
         let mut prepared = self
             .clone()
-            .read_frozen(deadline, TIMEOUT, move |lab, conn| {
+            .read_frozen(deadline.into_std(), TIMEOUT, move |lab, conn| {
                 let mut people = people.lock().expect("lab person snapshot");
                 frozen::search_with_limit(
                     &mut people.index,
-                    deadline.saturating_duration_since(Instant::now()),
+                    deadline
+                        .into_std()
+                        .saturating_duration_since(Instant::now()),
                     TIMEOUT,
                     |people| {
                         lab.history.prepare(
@@ -831,15 +846,12 @@ impl Lab {
                 )
             })
             .await?;
-        if let Some(scorer) = scorer {
-            scorer.apply(&query, &mut prepared, deadline).await;
-        }
-        let reason = if !self.spec.rerank {
-            "disabled"
-        } else if !crate::search::rerank::is_prose_query(&query) {
-            "not_prose"
-        } else {
-            "unavailable"
+        let reason = match &scorer {
+            Ok(scorer) => {
+                scorer.apply(&query, &mut prepared, deadline).await;
+                "no_candidates"
+            }
+            Err(reason) => reason.0.as_str(),
         };
         let mut record = self.history_record.lock().expect("lab history record");
         let result = prepared.render(
@@ -1342,7 +1354,7 @@ Each group lists the most relevant hits first, and under them the newest hits th
         add("history_read", description.as_str(), schema, true)?;
     }
     if spec.tools.contains(&Tool::Submit) {
-        add("submit", "Record verdicts for some lab memories. Every keep says in `checked` what you looked at; every other verdict gives its reasoning. Later calls may replace an earlier verdict for the same id. Use `facts` to report what you found out that other sessions should know.", verdicts::schema(spec.confirm_record_removals, scope.labels().is_some()), false)?;
+        add("submit", "Record verdicts for some lab memories. Every keep says in `checked` what you looked at; every other verdict gives its reasoning. You can send a verdict again; it replaces the earlier verdict for that id, and the reply lists the ids that were replaced. Use `facts` to report what you found out that other sessions should know.", verdicts::schema(spec.confirm_record_removals, scope.labels().is_some()), false)?;
     }
     Ok(tools)
 }

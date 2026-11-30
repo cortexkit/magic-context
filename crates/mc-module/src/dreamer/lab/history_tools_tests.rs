@@ -773,10 +773,14 @@ async fn submit_record_challenges_include_bounded_origins_and_relevant_summaries
         "{second}"
     );
     assert!(!second.contains("confirmation evidence"), "{second}");
+    assert!(
+        second.contains("\nreplaced: 2, 7, 10\nMemory 10"),
+        "{second}"
+    );
     assert!(second.ends_with("Memory 10 is unconfirmed. Send the same verdict with `confirmed: true`, or send a different verdict."), "{second}");
     assert_eq!(
         answer(&replies, 2),
-        "recorded 1; 1 of 4 still open; missing ids: 11"
+        "recorded 1; 1 of 4 still open; missing ids: 11\nreplaced: 10"
     );
     let saved = fixture.output("verdicts.json");
     let states: Vec<_> = saved
@@ -817,10 +821,10 @@ async fn submit_record_merge_resent_without_text_is_unchanged() {
         "{}",
         answer(&replies, 0)
     );
-    assert_eq!(answer(&replies, 1), "recorded 1; 2 of 2 still open; missing ids: 7, 2\nMemory 7 is unconfirmed. Send the same verdict with `confirmed: true`, or send a different verdict.");
+    assert_eq!(answer(&replies, 1), "recorded 1; 2 of 2 still open; missing ids: 7, 2\nreplaced: 7\nMemory 7 is unconfirmed. Send the same verdict with `confirmed: true`, or send a different verdict.");
     assert_eq!(
         answer(&replies, 2),
-        "recorded 1; 1 of 2 still open; missing ids: 2"
+        "recorded 1; 1 of 2 still open; missing ids: 2\nreplaced: 7"
     );
     let saved = fixture.output("verdicts.json");
     assert_eq!(saved[0]["confirmation"], "confirmed");

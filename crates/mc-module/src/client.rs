@@ -310,6 +310,20 @@ pub trait RunnerClient: Send + Sync + 'static {
     ) -> impl Future<Output = Result<serde_json::Value, String>> + Send {
         async { Err("missing_synapse".to_owned()) }
     }
+    /// Timed Synapse call for the offline dreamer lab only. Agent searches
+    /// must use `synapse_call`: its shorter limit is a latency promise.
+    /// The default delegates to `synapse_call`; transports that serve the lab
+    /// override this method to pass its timeout to Synapse.
+    fn synapse_lab_call(
+        &self,
+        session: &SessionRef,
+        module: &str,
+        method: &str,
+        params: serde_json::Value,
+        _timeout: std::time::Duration,
+    ) -> impl Future<Output = Result<serde_json::Value, String>> + Send {
+        self.synapse_call(session, module, method, params)
+    }
     /// One call to a Synapse module's management surface for embeddings
     /// (`models.list`, `embed.query`, `embed.batch`, `embed.result`), on no
     /// session's behalf: upkeep embeds outside any session. The answer must

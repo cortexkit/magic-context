@@ -183,7 +183,7 @@ async fn old_spec_first_message_and_other_tool_schema_bytes_are_pinned() {
             "ef67de06061ac1e59a8f2257fd69d8d60317b336b28748eba967ac8515bd3746"
         ]
     );
-    assert_eq!(description, "Record verdicts for some lab memories. Every keep says in `checked` what you looked at; every other verdict gives its reasoning. Later calls may replace an earlier verdict for the same id. Use `facts` to report what you found out that other sessions should know.");
+    assert_eq!(description, "Record verdicts for some lab memories. Every keep says in `checked` what you looked at; every other verdict gives its reasoning. You can send a verdict again; it replaces the earlier verdict for that id, and the reply lists the ids that were replaced. Use `facts` to report what you found out that other sessions should know.");
     assert_eq!(
         required,
         Some(json!([{"required":["verdicts"]},{"required":["facts"]}]))

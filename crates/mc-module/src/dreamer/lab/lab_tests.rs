@@ -544,7 +544,7 @@ async fn lab_without_sidekick_keeps_its_send_and_request_bytes() {
         pins,
         [
             "d783f1e07f770e8c2cadcffddb512a7e81650db0dd661083b80121152caccbce",
-            "10fa1c628156e693d62c0ee50f4cec725f82b22e5f7dedfc396be8efbaa2b06a",
+            "116180ff362bf2e37ba153580c248ab3cb8375071ec3cd522bcb190a00d15843",
         ]
     );
 }
@@ -2269,6 +2269,39 @@ async fn lab_review_submit_saves_valid_verdicts_and_accepts_only_the_retry() {
         fs::read(fixture.out.join("verdicts.json")).unwrap(),
         fs::read(clean.out.join("verdicts.json")).unwrap()
     );
+}
+
+#[tokio::test]
+async fn submit_names_only_accepted_replacements_and_keeps_guards() {
+    let fixture = Fixture::new();
+    let original_7 = verdict(7, "original seven");
+    let original_2 = verdict(2, "original two");
+    let updated_2 = verdict(2, "updated two");
+    let updated_7 = verdict(7, "updated seven");
+    let mut invalid_7 = updated_7.clone();
+    invalid_7.as_object_mut().unwrap().remove("checked");
+    let client = fixture
+        .run(
+            fixture.spec_value(),
+            Ends::LabTools(vec![
+                submit(&[original_7.clone(), original_2]),
+                submit(&[invalid_7, updated_2.clone()]),
+                submit(&[updated_7.clone(), updated_2.clone()]),
+            ]),
+        )
+        .await;
+    let outputs = client.lab_verdicts_after.lock().unwrap();
+    assert_eq!(outputs[1], json!([original_7, updated_2]));
+    assert_eq!(
+        fixture.output("verdicts.json"),
+        json!([updated_7, updated_2])
+    );
+    let replies = client.lab_tool_results.lock().unwrap();
+    let text = |index: usize| replies[index]["content"][0]["text"].as_str().unwrap();
+    assert!(text(0).lines().all(|line| !line.starts_with("replaced:")));
+    assert!(text(1).contains("verdicts[0] (id 7): checked must not be blank for keep"));
+    assert_eq!(text(1).lines().last(), Some("replaced: 2"));
+    assert_eq!(text(2), "recorded 2; 0 of 2 still open\nreplaced: 2, 7");
 }
 
 #[tokio::test]

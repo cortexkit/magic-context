@@ -303,6 +303,9 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
         .build()
 }
 
+#[cfg(test)]
+type CapturedSynapse = Arc<std::sync::Mutex<Vec<(Vec<u8>, Duration)>>>;
+
 /// Calls a session's runner over its management surface. Connects on first
 /// use.
 pub struct SubcRunnerClient {
@@ -320,6 +323,8 @@ pub struct SubcRunnerClient {
     child_call_replies: std::collections::BTreeMap<&'static str, Value>,
     #[cfg(test)]
     captured_catalogs: Option<Arc<std::sync::Mutex<Vec<Vec<u8>>>>>,
+    #[cfg(test)]
+    captured_synapse: Option<CapturedSynapse>,
 }
 
 /// ck-mc's connection to the daemon as a consumer, made on first use and
@@ -414,6 +419,8 @@ impl SubcRunnerClient {
             child_call_replies: Default::default(),
             #[cfg(test)]
             captured_catalogs: None,
+            #[cfg(test)]
+            captured_synapse: None,
         }
     }
 
@@ -621,6 +628,57 @@ impl SubcRunnerClient {
             consumer: self.consumer.get().await?,
             runtime: &self.consumer.runtime,
         })
+    }
+
+    async fn synapse_call_timed(
+        &self,
+        session: &SessionRef,
+        module: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let body = wire::encode(method, &params);
+        let options = CallOptions {
+            timeout,
+            ..CallOptions::default()
+        };
+        #[cfg(test)]
+        if let Some(calls) = &self.captured_synapse {
+            calls.lock().unwrap().push((body, options.timeout));
+            return Ok(serde_json::json!({}));
+        }
+        let consumer = self
+            .consumer()
+            .await
+            .map_err(|_| "missing_synapse".to_owned())?;
+        let reply = consumer
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: module.to_owned(),
+                },
+                BindIdentity::new("magic-context", session.session.clone()),
+                body,
+                options,
+            )
+            .await
+            .map_err(|error| {
+                // Route-open refusals are NotSent, not Module errors. Keep the
+                // daemon's code so searches can remember an absent Synapse.
+                if error
+                    .route_open_refusal()
+                    .is_some_and(|body| body.code == "unknown_module")
+                {
+                    "unknown_module".to_owned()
+                } else if let Some(body) = error.established_refusal() {
+                    body.code.clone()
+                } else if matches!(error, subc_client_rs::CallError::OutcomeUnknown(_)) {
+                    "deadline_exceeded".to_owned()
+                } else {
+                    "missing_synapse".to_owned()
+                }
+            })?;
+        serde_json::from_slice(&reply).map_err(|_| "validation".to_owned())
     }
 
     async fn routing_provider(&self) -> Result<(RunnerConsumer<'_>, String), RouteError> {
@@ -1139,40 +1197,26 @@ impl RunnerClient for SubcRunnerClient {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
-        let consumer = self
-            .consumer()
+        self.synapse_call_timed(
+            session,
+            module,
+            method,
+            params,
+            crate::search::rerank::SYNAPSE_DEADLINE,
+        )
+        .await
+    }
+
+    async fn synapse_lab_call(
+        &self,
+        session: &SessionRef,
+        module: &str,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.synapse_call_timed(session, module, method, params, timeout)
             .await
-            .map_err(|_| "missing_synapse".to_owned())?;
-        let reply = consumer
-            .call(
-                RouteTarget::ManagementSurface {
-                    module_id: module.to_owned(),
-                },
-                BindIdentity::new("magic-context", session.session.clone()),
-                wire::encode(method, &params),
-                CallOptions {
-                    timeout: crate::search::rerank::SYNAPSE_DEADLINE,
-                    ..CallOptions::default()
-                },
-            )
-            .await
-            .map_err(|error| {
-                // Route-open refusals are NotSent, not Module errors. Keep the
-                // daemon's code so searches can remember an absent Synapse.
-                if error
-                    .route_open_refusal()
-                    .is_some_and(|body| body.code == "unknown_module")
-                {
-                    "unknown_module".to_owned()
-                } else if let Some(body) = error.established_refusal() {
-                    body.code.clone()
-                } else if matches!(error, subc_client_rs::CallError::OutcomeUnknown(_)) {
-                    "deadline_exceeded".to_owned()
-                } else {
-                    "missing_synapse".to_owned()
-                }
-            })?;
-        serde_json::from_slice(&reply).map_err(|_| "validation".to_owned())
     }
 
     /// As [`Self::synapse_call`], but bound to a fixed `embedding` session of
@@ -1362,6 +1406,52 @@ impl RunnerClient for SubcRunnerClient {
 }
 
 /// How long opening a lease watch's route and sending its request may take.
+#[cfg(test)]
+mod synapse_timing_tests {
+    use super::*;
+    use crate::search::rerank::{self, Pinned};
+
+    #[tokio::test]
+    async fn agent_search_score_request_and_transport_timeout_are_pinned() {
+        let mut client = SubcRunnerClient::new(
+            PathBuf::new(),
+            Arc::new(ChildScopes::new("test-synapse-timing")),
+        );
+        let calls: CapturedSynapse = Arc::default();
+        client.captured_synapse = Some(calls.clone());
+        let session = SessionRef::new("mock", "mock", "agent-search");
+        let pin = Pinned {
+            fingerprint: "f".repeat(64),
+            table_epoch: 7,
+        };
+        let params =
+            rerank::score_request(&pin, "Why did the queue stop?", &["A candidate.".into()]);
+        let expected = br#"{"allow_equivalent":false,"candidates":["A candidate."],"deadline_ms":1500,"max_queue_ms":100,"model":"gte-reranker-modernbert-base-metal","query":"Why did the queue stop?","required_fingerprint":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}"#;
+        assert_eq!(serde_json::to_vec(&params).unwrap(), expected);
+        client
+            .synapse_call(&session, "synapse", "rerank.score", params.clone())
+            .await
+            .unwrap();
+        let lab_budget = Duration::from_millis(2345);
+        client
+            .synapse_lab_call(
+                &session,
+                "synapse",
+                "rerank.score",
+                params.clone(),
+                lab_budget,
+            )
+            .await
+            .unwrap();
+        let body = wire::encode("rerank.score", &params);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [(body.clone(), rerank::SYNAPSE_DEADLINE), (body, lab_budget)]
+        );
+        assert_eq!(rerank::SYNAPSE_DEADLINE, Duration::from_millis(1500));
+    }
+}
+
 const LEASE_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The dreamer's role leases ([`crate::dreamer::lease`]) on Entorhinal's

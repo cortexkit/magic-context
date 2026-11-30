@@ -625,7 +625,7 @@ pub(crate) struct SearchResult {
 #[derive(Serialize)]
 pub(crate) struct SearchLog {
     reranked: BTreeMap<&'static str, bool>,
-    not_reranked: BTreeMap<&'static str, &'static str>,
+    not_reranked: BTreeMap<&'static str, String>,
     hits: Vec<LoggedHit>,
 }
 
@@ -642,6 +642,18 @@ struct LoggedHit {
 }
 
 impl PreparedHistory {
+    pub(crate) fn scoring_order(&mut self) -> impl Iterator<Item = &mut Group> {
+        let mut groups: Vec<_> = self.groups.iter_mut().collect();
+        // Keep the model's display and the pooled tie order unchanged.
+        groups.sort_by_key(|group| match group.key {
+            "people" => 0,
+            "summaries" => 1,
+            "commits" => 2,
+            _ => 3,
+        });
+        groups.into_iter()
+    }
+
     pub(crate) fn render(
         self,
         scope: &HistoryScope,
@@ -649,7 +661,7 @@ impl PreparedHistory {
         summaries_only: bool,
         created: Option<i64>,
         status: impl Fn(&str) -> &'static str,
-        unscored_reason: &'static str,
+        unscored_reason: &str,
     ) -> SearchResult {
         const MOST: &str = "Most relevant";
         const NEWEST: &str = "Newest about this";
@@ -669,7 +681,14 @@ impl PreparedHistory {
             let reranked = group.hits.iter().any(|hit| hit.rerank_score.is_some());
             log.reranked.insert(group.key, reranked);
             if !reranked {
-                log.not_reranked.insert(group.key, unscored_reason);
+                log.not_reranked.insert(
+                    group.key,
+                    group
+                        .rerank_skip
+                        .as_deref()
+                        .unwrap_or(unscored_reason)
+                        .to_owned(),
+                );
             }
             let passes = |hit: &Evidence| {
                 hit.rerank_score
@@ -799,6 +818,7 @@ pub(crate) struct Group {
     hits: Vec<Evidence>,
     rerank_candidates: Vec<Evidence>,
     pub(crate) documents: Vec<String>,
+    pub(crate) rerank_skip: Option<String>,
 }
 
 impl Group {
@@ -810,6 +830,7 @@ impl Group {
             hits,
             rerank_candidates: Vec::new(),
             documents: Vec::new(),
+            rerank_skip: None,
         }
     }
 
