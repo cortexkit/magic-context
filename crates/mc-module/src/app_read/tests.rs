@@ -1154,6 +1154,61 @@ fn samples_v25() {
     check_tagged_samples(&testdata, "v25", samples);
 }
 
+#[test]
+fn samples_v26_preview() {
+    use crate::memory_categories::pack_state_tests::{context, reports, PROJECT};
+    use crate::session::Session;
+
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v25"));
+    for (state, expected) in reports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sessions.db");
+        let store = crate::store::Store::open(&path).unwrap();
+        store.keep_memory_context(&key(), context(state, PROJECT));
+        save_fixture(&store, &Session::app_sample_snapshot(), None);
+        let context_path = dir.path().join("context.db");
+        drop(crate::context_db::ContextDb::create_for_tests(&context_path).unwrap());
+
+        let readonly = |path: &std::path::Path| {
+            Some(Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap())
+        };
+        let mut replica = replica(readonly(&context_path));
+        replica.snapshots.clear();
+        replica.store = readonly(&path);
+        replica.load();
+        replica
+            .sharing
+            .set(crate::replica::sharing::State::Disabled);
+        for (name, method, params, pointer) in [
+            (
+                format!("meta-memory-pack-{state}"),
+                "session_data.read",
+                request(json!({"section":"meta"})),
+                "/result/row/memory_packs/project",
+            ),
+            (
+                format!("memories-stats-memory-pack-{state}"),
+                "memories.stats",
+                json!({"level":"project","owner":PROJECT}),
+                "/result/memory_packs/project",
+            ),
+        ] {
+            let mut result = replica.read(method, &params).unwrap();
+            result["as_of_ms"] = json!(1_700_000_000_000_u64);
+            let response: Value =
+                serde_json::from_slice(&reply_bytes(method, result).unwrap()).unwrap();
+            assert_eq!(response.pointer(pointer), Some(&expected), "{name}");
+            let sample = json!({"name":name,"request":{"method":method,"params":params},"response":response});
+            let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap());
+            assert!(samples
+                .insert(format!("{name}.json"), bytes.into_bytes())
+                .is_none());
+        }
+    }
+    check_tagged_samples(&testdata, "v26-preview", samples);
+}
+
 fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_to_string(root.join("SHA256SUMS"))
         .unwrap()
