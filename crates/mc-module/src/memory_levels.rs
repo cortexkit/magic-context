@@ -161,8 +161,8 @@ pub fn category_id(tag: &str, authority: Option<&Authority>) -> String {
 /// replacement of a memory) is not newly authored: unless the call names a
 /// category, which must be one of the session's, it stays filed where its
 /// sources were, the legacy `mc:unmapped` id included
-/// ([`NewRow::replacing`]); moving legacy rows to a category is the nightly
-/// classify task's job.
+/// ([`NewRow::replacing`]). Such a row keeps that id until an update or a
+/// merge names a category for it.
 pub fn new_row_id<'a>(tag: &str, authority: Option<&'a Authority>) -> Option<&'a str> {
     let categories = categories(authority);
     if categories.refused().is_some() {

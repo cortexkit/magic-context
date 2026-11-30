@@ -198,14 +198,17 @@ pub(crate) struct Candidate {
     pub session: String,
 }
 
-/// Every observation no review or person has taken out of review yet,
-/// oldest first.
-pub(crate) fn pending_candidates(conn: &Connection) -> rusqlite::Result<Vec<Candidate>> {
+/// Every observation still in review at `now`, oldest first: no review or
+/// person has taken it out, and it has not waited past [`decay_cutoff`]. One
+/// past the cutoff is never read: the run's decay takes it out of review
+/// unreviewed, so its text is not needed, and a text that can't be decoded
+/// must not fail the run whose decay removes it.
+pub(crate) fn pending_candidates(conn: &Connection, now: i64) -> rusqlite::Result<Vec<Candidate>> {
     conn.prepare(
         "SELECT id, content, proposed_category, session_id FROM memory_observations
-          WHERE consumed_at IS NULL ORDER BY created_at, id",
+          WHERE consumed_at IS NULL AND created_at >= ?1 ORDER BY created_at, id",
     )?
-    .query_map([], |row| {
+    .query_map([decay_cutoff(now)], |row| {
         Ok(Candidate {
             id: row.get(0)?,
             content: row.get(1)?,
@@ -486,6 +489,14 @@ pub(crate) fn parse_verdict(reply: &str) -> Result<Verdict, String> {
     })
 }
 
+/// The creation time before which an observation has waited longer than
+/// [`OBSERVATION_TTL_MS`] at `now`. The one definition both the decay and
+/// the read of the observations still in review use, so an observation is
+/// either taken out of review or read, never both.
+fn decay_cutoff(now: i64) -> i64 {
+    now - OBSERVATION_TTL_MS
+}
+
 /// Take every observation that has waited longer than
 /// [`OBSERVATION_TTL_MS`] at `now` out of review, unreviewed: it is marked,
 /// not deleted. Returns how many left.
@@ -493,7 +504,7 @@ pub(crate) fn decay(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE memory_observations SET consumed_at = ?1
           WHERE consumed_at IS NULL AND created_at < ?2",
-        params![now, now - OBSERVATION_TTL_MS],
+        params![now, decay_cutoff(now)],
     )
 }
 
@@ -503,7 +514,7 @@ fn expired(conn: &Connection, now: i64) -> rusqlite::Result<HashSet<i64>> {
         "SELECT id FROM memory_observations
           WHERE consumed_at IS NULL AND created_at < ?1",
     )?
-    .query_map([now - OBSERVATION_TTL_MS], |row| row.get(0))?
+    .query_map([decay_cutoff(now)], |row| row.get(0))?
     .collect()
 }
 
@@ -613,7 +624,8 @@ impl ReviewUserMemories {
     }
 
     /// [`Self::plan_batches`] at `now`. The observations
-    /// [`Self::decay_write`] takes out of review at `now` are not shown.
+    /// [`Self::decay_write`] takes out of review at `now` are never read
+    /// ([`pending_candidates`]), so none of them is shown.
     pub(crate) fn plan_at(
         &self,
         context: &TaskContext<'_>,
@@ -626,20 +638,12 @@ impl ReviewUserMemories {
             .as_u64()
             .filter(|threshold| *threshold > 0)
             .map_or(PROMOTION_THRESHOLD, |threshold| threshold as usize);
-        let (leaving, memories, candidates) = context
+        let (memories, candidates) = context
             .db
             .with_connection(|conn| {
-                Ok::<_, rusqlite::Error>((
-                    expired(conn, now)?,
-                    live_memories(conn)?,
-                    pending_candidates(conn)?,
-                ))
+                Ok::<_, rusqlite::Error>((live_memories(conn)?, pending_candidates(conn, now)?))
             })
             .map_err(|error| format!("reading the person's memories and observations: {error}"))?;
-        let candidates: Vec<Candidate> = candidates
-            .into_iter()
-            .filter(|candidate| !leaving.contains(&candidate.id))
-            .collect();
         if candidates.len() < threshold && !memories.iter().any(Memory::unsorted) {
             return Ok(Vec::new());
         }

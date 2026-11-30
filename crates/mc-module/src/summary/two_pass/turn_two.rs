@@ -696,8 +696,15 @@ fn neighbours(
     ))
 }
 
-/// How many second-turn sends carried an item: its attempts.
-const ITEM_SENDS: &str = "(SELECT COUNT(*) FROM memory_stage_attempts s, json_each(s.request_json, '$.items') j
+/// How many second-turn sends carried an item: its attempts. Every stage of
+/// the project is read, whichever session or publication it belonged to, so
+/// one request that can't be read must not fail the count for all of them:
+/// a request that isn't well-formed JSON text (other text, or a BLOB, which
+/// SQLite would try to read as its binary JSON) counts as carrying no item,
+/// and its row is left as it is. ck-mc stores every request as JSON text.
+const ITEM_SENDS: &str = "(SELECT COUNT(*) FROM memory_stage_attempts s,
+        json_each(CASE WHEN typeof(s.request_json) = 'text' AND json_valid(s.request_json)
+                       THEN s.request_json ELSE '{}' END, '$.items') j
     WHERE s.project_path = i.project_path AND s.stage = 'turn_two' AND j.value = i.enqueue_sequence)";
 
 /// Agent memories due for scoring: pending, with a stored excerpt, at or

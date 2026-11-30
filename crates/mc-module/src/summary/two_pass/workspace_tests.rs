@@ -12,7 +12,7 @@ use crate::workspace_members::tests::answer;
 
 pub(super) const PROJECT: &str = "project";
 /// The second turn's child: the first turn's.
-const CHILD: &str = "summary-child";
+pub(super) const CHILD: &str = "summary-child";
 
 /// A writer authority as Entorhinal's context gives one for a project with
 /// no domain (the bundled software profile), placed in `workspace`.

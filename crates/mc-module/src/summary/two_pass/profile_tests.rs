@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 
-use super::workspace_tests::{authority, client, job, reply, store, PROJECT};
+use super::workspace_tests::{authority, client, job, reply, store, CHILD, PROJECT};
 use super::*;
 use crate::memory_levels::Authority;
 use crate::memory_profile::desk_tests;
@@ -676,5 +676,131 @@ async fn a_stage_whose_request_cant_be_read_is_left_without_a_visit() {
         assert_eq!(*client.sends.lock().unwrap(), 0, "{unreadable}");
         assert_eq!(stage_row_now(&db, &stage), before, "{unreadable}");
         assert_eq!(fact_state(&db, 1).0, "in_flight", "{unreadable}");
+    }
+}
+
+/// Stored requests that aren't JSON: text, a BLOB, and a BLOB whose first
+/// byte makes SQLite take it for its binary JSON (an object one byte long)
+/// though the byte that follows is no member.
+const NOT_JSON: [&str; 3] = ["'not json'", "X'FE'", "X'1C01'"];
+
+/// The children `client` sent to, in order.
+fn children(client: &crate::summary::run::session_class_tests::Client) -> Vec<String> {
+    client
+        .sends
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(child, _)| child.session.session.clone())
+        .collect()
+}
+
+/// The classification items the second turn of `publication` sent, as its
+/// stored request lists them.
+fn items_sent(db: &ContextDb, publication: &str) -> Option<String> {
+    db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT json_extract(request_json, '$.items') FROM memory_stage_attempts
+              WHERE publication_id = ?1 AND stage = 'turn_two'",
+            [publication],
+            |row| row.get(0),
+        )
+    })
+    .unwrap()
+}
+
+/// A stage left for a later pass holds back nothing else: a fresh
+/// publication's second turn still sends its own fact and the project's
+/// pending scoring item next to a stage whose request can't be read, or one
+/// of a pack this session doesn't have, and leaves that stage as it was.
+/// An item's sends are counted from the requests of every second-turn stage
+/// of the project; a request that isn't JSON counts as carrying none,
+/// instead of failing the count and with it the turn.
+#[tokio::test]
+async fn a_stage_left_for_a_later_pass_holds_back_no_fresh_turn() {
+    let other_pack = "json_set(request_json, '$.memoryPack', 'future:unknown')";
+    for request in NOT_JSON.into_iter().chain([other_pack]) {
+        let (_dir, db, stage) = foreign_stage("sending", None, true);
+        db.with_connection(|conn| -> rusqlite::Result<()> {
+            conn.execute_batch(
+                "INSERT INTO memory_publications(publication_id, project_path, source_session_id, commit_order, committed_at)
+                     VALUES ('fresh', 'project', 'head', 2, 1);
+                 INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content)
+                     VALUES ('project', 'fresh', 0, 'CONSTRAINTS', 'Submit the release form by Tuesday.');
+                 INSERT INTO memory_classification_items(enqueue_sequence, project_path, memory_id, saved_revision,
+                                                         source_session_id, tool_call_part_id, save_ordinal, excerpt)
+                     VALUES (42, 'project', 1, 1, 'desk', 'call', 1, 'The person said Asha keeps the ledger.');",
+            )?;
+            conn.execute(
+                &format!(
+                    "UPDATE memory_stage_attempts SET request_json = {request} WHERE stage_key = ?1"
+                ),
+                [&stage],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let before = (stage_row_now(&db, &stage), fact_state(&db, 1));
+        let client = client(None, Some(new_for(2)));
+        let mut fresh = job(None);
+        fresh.continuation.publication_id = "fresh".into();
+
+        assert_eq!(
+            run(&client, &db, &fresh).await,
+            Outcome::Resolved,
+            "{request}"
+        );
+        assert_eq!(children(&client), [CHILD], "{request}");
+        assert_eq!(
+            items_sent(&db, "fresh").as_deref(),
+            Some("[42]"),
+            "{request}"
+        );
+        assert_eq!(fact_state(&db, 2).0, "applied", "{request}");
+        assert_eq!(
+            (stage_row_now(&db, &stage), fact_state(&db, 1)),
+            before,
+            "{request}"
+        );
+    }
+}
+
+/// The count of an item's sends reads the requests of the project's
+/// finished stages too, whichever publication they belonged to. One whose
+/// request isn't JSON counts as carrying no item, and the next publication
+/// sends its fact and the item as it does next to a readable request.
+#[tokio::test]
+async fn a_finished_stage_whose_request_isnt_json_counts_no_item_sends() {
+    let readable = r#"'{"memoryPack": "future:unknown", "items": []}'"#;
+    for stored in [readable].into_iter().chain(NOT_JSON) {
+        let (_dir, db, memory, _) = store("ws-none");
+        db.with_connection(|conn| {
+            conn.execute_batch(&format!(
+                "INSERT INTO memory_publications(publication_id, project_path, source_session_id, commit_order, committed_at)
+                     VALUES ('other', 'project', 'other-head', 2, 1);
+                 INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt, stage,
+                                                   session_id, harness, child_session_id, carrier, state,
+                                                   classification_watermark, request_json, started_at)
+                     VALUES ('finished', 'project', 'other', 1, 'turn_two', 'other-head', 'pi', 'other-child',
+                             'ck-mc:runner', 'resolved', 0, {stored}, 1);
+                 INSERT INTO memory_classification_items(enqueue_sequence, project_path, memory_id, saved_revision,
+                                                         source_session_id, tool_call_part_id, save_ordinal, excerpt)
+                     VALUES (42, 'project', {memory}, 1, 'head', 'call', 1, 'A release entry from the agent.');"
+            ))
+        })
+        .unwrap();
+        let client = client(None, Some(reply(json!({"action": "new"}))));
+
+        assert_eq!(
+            run(&client, &db, &job(None)).await,
+            Outcome::Resolved,
+            "{stored}"
+        );
+        assert_eq!(children(&client), [CHILD], "{stored}");
+        assert_eq!(
+            items_sent(&db, "publication").as_deref(),
+            Some("[42]"),
+            "{stored}"
+        );
     }
 }

@@ -427,6 +427,146 @@ fn an_open_classification_item_holds_its_memory_back_until_it_is_given_up() {
     assert_eq!(ids(&batches[0]), [1, 2, 4, 5, 6, 7, 8, 9, 10]);
 }
 
+/// The sends are counted from the requests of every second-turn stage of
+/// the project, as the second turn counts them. Only a request stored as
+/// well-formed JSON text is read. Any other (text that isn't JSON, JSON5
+/// text, a BLOB, even one holding JSON text or SQLite's binary JSON) counts
+/// as carrying no item instead of failing the read of the project's
+/// memories: the item is still owed its score, and its memory still waits
+/// for it.
+#[test]
+fn a_stage_request_that_isnt_json_text_counts_as_carrying_no_item() {
+    let held = |store: &Store| -> Vec<i64> {
+        store
+            .live()
+            .iter()
+            .filter(|memory| memory.open_item)
+            .map(|memory| memory.id)
+            .collect()
+    };
+    // The item's send in `MAX_STAGE2_ATTEMPTS` stages, each stored as
+    // `request`.
+    let sent = |request: &str| -> Store {
+        let store = store(&(1..=10).map(row).collect::<Vec<_>>());
+        store.item(3, 0);
+        for attempt in 1..=MAX_STAGE2_ATTEMPTS {
+            store.execute(&format!(
+                "INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+                         stage, session_id, carrier, state, request_json, started_at)
+                 VALUES ('other-{attempt}', '{PROJECT}', 'other', {attempt}, 'turn_two', 'other', 'carrier',
+                         'resolved', {request}, 0)"
+            ));
+        }
+        store
+    };
+    let item = "(SELECT enqueue_sequence FROM memory_classification_items WHERE memory_id = 3)";
+    let listing = format!("json_object('items', json_array({item}))");
+    // Sent its limit of times: given up.
+    assert!(held(&sent(&listing)).is_empty());
+    for unreadable in [
+        "'not json'".to_owned(),
+        "X'FE'".to_owned(),
+        "X'1C01'".to_owned(),
+        format!("'{{items: [' || {item} || '],}}'"),
+        format!("jsonb({listing})"),
+        format!("CAST({listing} AS BLOB)"),
+    ] {
+        let store = sent(&unreadable);
+        assert_eq!(held(&store), [3], "{unreadable}");
+        assert_eq!(
+            ids(&store.batches()[0]),
+            [1, 2, 4, 5, 6, 7, 8, 9, 10],
+            "{unreadable}"
+        );
+    }
+}
+
+/// A nightly run reads the project's memories with the same count, so a
+/// second-turn request that can't be read doesn't fail it either: next to
+/// a pending classification item, the run classifies and sends as it does
+/// next to a readable request.
+#[tokio::test]
+async fn a_stage_request_that_isnt_json_text_doesnt_fail_a_nightly_run() {
+    use std::sync::Arc;
+
+    use crate::dreamer::engine::{Engine, Settings};
+    use crate::dreamer::run::tests::{Client, Ends};
+
+    for stored in [r#"'{"items": []}'"#, "'not json'", "X'FE'"] {
+        let rows: Vec<Row> = (1..=MIN_POOL as i64)
+            .map(|id| Row {
+                classified: id != 1,
+                ..row(id)
+            })
+            .collect();
+        let Store { _dir: dir, db } = store(&rows);
+        let db = Arc::new(db);
+        db.with_connection(|conn| {
+            conn.execute_batch(&format!(
+                "INSERT INTO memory_classification_items(project_path, memory_id, saved_revision,
+                         source_session_id, tool_call_part_id, save_ordinal, excerpt)
+                 VALUES ('{PROJECT}', 2, 1, 'session', 'call-2', 1, 'excerpt');
+                 INSERT INTO memory_stage_attempts(stage_key, project_path, publication_id, run_attempt,
+                         stage, session_id, carrier, state, request_json, started_at)
+                 VALUES ('other', '{PROJECT}', 'other', 1, 'turn_two', 'other', 'carrier', 'resolved',
+                         {stored}, 0);"
+            ))
+        })
+        .unwrap();
+        let engine = Arc::new(
+            Engine::new("this", vec![Box::new(Classify)])
+                .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+        );
+        let settings = Settings::default();
+        let mut profile = prompt_profile(None).unwrap();
+        for declaration in profile.body["tasks"].as_array_mut().unwrap() {
+            if declaration["kind"] == KIND {
+                declaration["enabled"] = serde_json::json!(true);
+            }
+        }
+        let root = dir.path().to_str().unwrap();
+        engine.see_project(&db, PROJECT, root, Arc::new(profile), &settings, 1);
+        db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET next_due_at = 1", []))
+            .unwrap();
+        let client = Arc::new(Client::new(
+            &["p/a"],
+            &[Ends::Reply(
+                r#"<classify><memory id="1" importance="75" scope="project" shareable="false"/></classify>"#,
+            )],
+        ));
+        engine.tick(&db, &client, &settings, crate::memory_writes::now_ms());
+        for _ in 0..500 {
+            if engine.is_idle_for_tests() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let (outcome, error): (String, Option<String>) = db
+            .with_connection(|conn| {
+                conn.query_row("SELECT outcome, error FROM dream_task_runs", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+            })
+            .unwrap();
+        assert_eq!((outcome.as_str(), error), ("applied", None), "{stored}");
+        assert_eq!(client.children().len(), 1, "{stored}");
+        assert_eq!(store_importance(&db, 1), Some(75), "{stored}");
+    }
+}
+
+/// Memory `id`'s importance as stored.
+fn store_importance(db: &ContextDb, id: i64) -> Option<i64> {
+    db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT importance FROM memories WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+    })
+    .unwrap()
+}
+
 #[test]
 fn a_large_pool_goes_in_batches_of_a_hundred_with_the_same_references() {
     let rows: Vec<Row> = (0..245)
