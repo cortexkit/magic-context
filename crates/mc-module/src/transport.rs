@@ -1426,7 +1426,8 @@ mod synapse_timing_tests {
             "serving_admission": "enabled",
             "fingerprints": ["f".repeat(64)],
         }]}}))
-        .unwrap();
+        .unwrap()
+        .expect("the listing admits the Metal lane");
         let params =
             rerank::score_request(&pin, "Why did the queue stop?", &["A candidate.".into()]);
         let expected = br#"{"allow_equivalent":false,"candidates":["A candidate."],"deadline_ms":1500,"max_queue_ms":100,"model":"gte-reranker-modernbert-base-metal","query":"Why did the queue stop?","required_fingerprint":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}"#;

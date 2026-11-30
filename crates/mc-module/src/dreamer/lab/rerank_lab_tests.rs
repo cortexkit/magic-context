@@ -31,7 +31,15 @@ async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
                 assert_eq!(module, "lab-rerank-fixture");
                 let fingerprint = "a".repeat(64);
                 if method == "models.list" {
-                    assert_eq!(timeout, rerank::SYNAPSE_DEADLINE);
+                    // The listing gets what is left of the pin's deadline when
+                    // it is sent: the whole limit, less the instants since the
+                    // deadline was set.
+                    assert!(
+                        timeout <= rerank::SYNAPSE_DEADLINE
+                            && timeout
+                                > rerank::SYNAPSE_DEADLINE - std::time::Duration::from_secs(1),
+                        "{timeout:?}"
+                    );
                     return Ok(
                         json!({"result":{"table_epoch":7,"models":[{"model_id":CUDA,"serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
                     );
