@@ -819,18 +819,30 @@ impl Engine {
             .lock()
             .expect("dreamer refused projects")
             .clone();
-        // Due schedules skipped this round because their project's pack was
-        // refused, by project; and the person's, when every project seen in
-        // this process has its pack refused.
-        let mut skipped: std::collections::BTreeMap<String, Vec<store::Due>> =
+        // Due schedules skipped this round because the project they run
+        // with has its pack refused, by owner, each with why: a project's
+        // own; the person's, when every project seen in this process has
+        // its pack refused; and a workspace's, when every project of it seen
+        // in this process has.
+        let mut skipped: std::collections::BTreeMap<(String, String), (String, Vec<store::Due>)> =
             std::collections::BTreeMap::new();
+        let mut skip = |due: store::Due, reason: &dyn Fn() -> String| {
+            skipped
+                .entry((due.owner.level.clone(), due.owner.owner_id.clone()))
+                .or_insert_with(|| (reason(), Vec::new()))
+                .1
+                .push(due);
+        };
         for due in due {
-            if due.owner.level == "project" && refused.contains_key(&due.owner.owner_id) {
-                skipped
-                    .entry(due.owner.owner_id.clone())
-                    .or_default()
-                    .push(due);
-                continue;
+            if due.owner.level == "project" {
+                if let Some(reason) = refused.get(&due.owner.owner_id) {
+                    skip(due, &|| {
+                        format!(
+                            "{reason}; the project runs no nightly task without its memory pack"
+                        )
+                    });
+                    continue;
+                }
             }
             let carrier = match due.owner.level.as_str() {
                 "project" => self
@@ -851,13 +863,25 @@ impl Engine {
             };
             let Some((carrier, Project { root, profile, .. })) = carrier else {
                 // The person's tasks have no project to run with when every
-                // project seen has its pack refused: the slot is skipped,
-                // not kept due, so they don't all start at once later.
+                // project seen has its pack refused, and a workspace's have
+                // none when every project of it seen has: the slot is
+                // skipped, not kept due, so they don't all start at once
+                // later. A workspace none of whose projects this process has
+                // seen keeps waiting for one.
                 if due.owner.level == "global"
                     && !refused.is_empty()
                     && self.projects.lock().expect("dreamer projects").is_empty()
                 {
-                    skipped.entry(String::new()).or_default().push(due);
+                    skip(due, &|| {
+                        "every project on this computer has its memory pack refused; the person's tasks run with a project that has one".to_owned()
+                    });
+                } else if due.owner.level == "workspace"
+                    && self.workspace_refused(&due.owner.owner_id, &refused)
+                {
+                    let workspace = due.owner.owner_id.clone();
+                    skip(due, &|| {
+                        format!("every project of workspace {workspace} this module has seen has its memory pack refused; the workspace's tasks run with one of its projects that has one")
+                    });
                 }
                 continue;
             };
@@ -879,28 +903,39 @@ impl Engine {
                 engine.running.lock().expect("dreamer runs").remove(&owner);
             });
         }
-        self.skip_refused(db, &refused, skipped, now);
+        self.skip_refused(db, skipped, now);
         self.start_once(db, client, settings, now);
         self.schedule_workspaces(db, client, settings, now);
     }
 
-    /// Skip each due schedule in `skipped` (by project; the person's under
-    /// the empty name) the way a run that can't start here is skipped: its
-    /// schedule records the reason and moves to its next slot. One line is
-    /// logged for each project.
+    /// Whether `workspace` has projects this process has seen and every one
+    /// of them is in `refused`, so none can carry its tasks. False for a
+    /// workspace whose projects this process hasn't seen yet.
+    fn workspace_refused(&self, workspace: &str, refused: &HashMap<String, String>) -> bool {
+        let workspaces = self.workspaces.lock().expect("dreamer workspaces");
+        let mut members = workspaces
+            .iter()
+            .filter(|(_, of)| of.as_str() == workspace)
+            .map(|(project, _)| project)
+            .peekable();
+        members.peek().is_some() && members.all(|project| refused.contains_key(project))
+    }
+
+    /// Skip each due schedule in `skipped` (by owner level and id, with why)
+    /// the way a run that can't start here is skipped: its schedule records
+    /// the reason and moves to its next slot, once ([`store::settle_slot`]).
+    /// One line is logged for each owner.
     fn skip_refused(
         &self,
         db: &ContextDb,
-        refused: &HashMap<String, String>,
-        skipped: std::collections::BTreeMap<String, Vec<store::Due>>,
+        skipped: std::collections::BTreeMap<(String, String), (String, Vec<store::Due>)>,
         now: i64,
     ) {
-        for (project, dues) in skipped {
-            let reason = match refused.get(&project) {
-                Some(reason) => {
-                    format!("{reason}; the project runs no nightly task without its memory pack")
-                }
-                None => "every project on this computer has its memory pack refused; the person's tasks run with a project that has one".to_owned(),
+        for ((level, id), (reason, dues)) in skipped {
+            let whose = match level.as_str() {
+                "global" => "(the person's)".to_owned(),
+                "workspace" => format!("(workspace {id})"),
+                _ => id,
             };
             let settled = db.with_connection(|conn| {
                 dues.iter().try_for_each(|due| {
@@ -917,11 +952,6 @@ impl Engine {
                 })
             });
             let tasks: Vec<&str> = dues.iter().map(|due| due.task.as_str()).collect();
-            let whose = if project.is_empty() {
-                "(the person's)"
-            } else {
-                project.as_str()
-            };
             match settled {
                 Ok(()) => tracing::info!(
                     project = %whose,
