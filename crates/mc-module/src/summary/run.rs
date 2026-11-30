@@ -976,9 +976,7 @@ pub(super) fn summary_run_id(child: &str) -> &str {
 }
 
 pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+    super::account_wait::now_ms()
 }
 
 pub(super) struct FirstTurn<'a> {

@@ -521,9 +521,18 @@ impl Waiting {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_NOW_MS: i64;
+}
+
 /// The wall clock in milliseconds since the Unix epoch, the clock the
 /// runner's reset times use.
 pub fn now_ms() -> i64 {
+    #[cfg(test)]
+    if let Ok(now) = TEST_NOW_MS.try_with(|now| *now) {
+        return now;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_millis() as i64)

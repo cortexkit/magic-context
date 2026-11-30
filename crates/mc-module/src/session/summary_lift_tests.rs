@@ -221,23 +221,27 @@ fn routing_not_ready_honors_only_bounded_integer_hints() {
 
 #[tokio::test]
 async fn a_zero_routing_hint_holds_back_to_back_notices() {
-    let (mut session, client, settings) = turn();
-    let first = start_lift(&mut session, &settings);
-    let runner = routing_still_starting(&session, 0);
-    let mut due = Some(first);
-    for _ in 0..5 {
-        if let Some(request) = due {
-            let result = run::run(&runner, None, &request).await;
-            session
-                .summary_finished(&client, &settings, result, now_ms())
-                .await;
-        }
-        due = session.decide_notice(&settings).summary;
-    }
-    assert_eq!(runner.requests.lock().unwrap().len(), 1);
-    assert_eq!(*runner.sends.lock().unwrap(), 0);
-    assert!(due.is_none());
-    assert_eq!(session.app.failures, 0);
+    crate::summary::account_wait::TEST_NOW_MS
+        .scope(1_000, async {
+            let (mut session, client, settings) = turn();
+            let first = start_lift(&mut session, &settings);
+            let runner = routing_still_starting(&session, 0);
+            let mut due = Some(first);
+            for _ in 0..5 {
+                if let Some(request) = due {
+                    let result = run::run(&runner, None, &request).await;
+                    session
+                        .summary_finished(&client, &settings, result, now_ms())
+                        .await;
+                }
+                due = session.decide_notice(&settings).summary;
+            }
+            assert_eq!(runner.requests.lock().unwrap().len(), 1);
+            assert_eq!(*runner.sends.lock().unwrap(), 0);
+            assert!(due.is_none());
+            assert_eq!(session.app.failures, 0);
+        })
+        .await;
 }
 
 #[tokio::test]
