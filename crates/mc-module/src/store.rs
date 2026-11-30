@@ -1254,8 +1254,13 @@ impl Store {
     /// table a rowid one above the largest there, so the largest rowid is
     /// the context resolved last. VACUUM may renumber the rowids of a table
     /// without an INTEGER PRIMARY KEY (SQLite keeps their order then, though
-    /// it doesn't promise to); nothing in this module vacuums this store. `None` when
-    /// none of them has a context stored.
+    /// it doesn't promise to); nothing in this module vacuums this store.
+    /// A runner rekey moves the row to the session's new key and keeps its
+    /// rowid. An offline move-in does not carry the stored context to the
+    /// destination's key: the moved session resolves its context again at
+    /// its next Setup, and that newer row is then the most recent, which is
+    /// the right answer, as it is the latest resolution. `None` when none of
+    /// them has a context stored.
     pub fn latest_memory_context(&self, keys: &[SessionRef]) -> Option<SessionRef> {
         let connection = self.lock();
         let mut latest: Option<(i64, &SessionRef)> = None;

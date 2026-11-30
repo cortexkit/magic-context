@@ -1996,9 +1996,12 @@ fn count_visit(conn: &Connection, stage: &str) -> rusqlite::Result<i64> {
 /// Reattach every open second turn of the project that ck-mc sent and no
 /// run of this process is working on: a recorded reply is resolved without
 /// sending again; otherwise the send is made again under its own send id,
-/// which the runner answers with the run it already started. No stage
-/// keeps its facts in flight for ever: an outcome still unknown after three
-/// visits, or a stage nothing can reach for a day, is given up.
+/// which the runner answers with the run it already started. A stage this
+/// session recovers doesn't keep its facts in flight for ever: an outcome
+/// still unknown after three visits, or a stage nothing can reach for a
+/// day, is given up. A stage of another memory pack is left as it is and
+/// counts no visit ([`recover_one`]); within ck-mc nothing bounds how long
+/// it waits for a session of its pack.
 ///
 /// A send that meets an account wait revokes its stage and stops the
 /// recovery: every other stage would ask the same runner for the same

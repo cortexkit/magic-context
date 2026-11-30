@@ -1013,9 +1013,10 @@ pub fn mutate(
                     before.push(None);
                     let placer = who.placer();
                     // The new row replaces the sources: it is filed where
-                    // they were, or under the category the call named, and
-                    // ends when the last of them would, or never if one of
-                    // them never does.
+                    // they were (their legacy `mc:unmapped` id included: a
+                    // replacement is not a newly authored memory), or under
+                    // the category the call named, and ends when the last of
+                    // them would, or never if one of them never does.
                     let new_row = crate::memory_levels::NewRow::replacing(
                         &placer,
                         who.project,

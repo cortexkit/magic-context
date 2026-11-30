@@ -150,13 +150,19 @@ pub fn category_id(tag: &str, authority: Option<&Authority>) -> String {
         .unwrap_or_else(|| crate::context_migrations::frozen_category_id(tag).to_owned())
 }
 
-/// The id a new memory under `tag` is filed under: the one the writer's
-/// categories give the fact category written under that tag. `None` when
-/// they declare no such fact category, or when the session may not write
-/// memories at all: no new row may be written then. The writer's categories
-/// are the single source here, the same view the session's head, prompts
-/// and second turn use, so a tag the session shows as its own is never
-/// filed under another pack's id or under `mc:unmapped`.
+/// The id a newly authored memory under `tag` is filed under: the one the
+/// writer's categories give the fact category written under that tag.
+/// `None` when they declare no such fact category, or when the session may
+/// not write memories at all: no newly authored row may be written then. The
+/// writer's categories are the single source here, the same view the
+/// session's head, prompts and second turn use, so a tag the session shows
+/// as its own is never filed under another pack's id or under `mc:unmapped`.
+/// A row that replaces stored rows (a merge, or the summarizer's
+/// replacement of a memory) is not newly authored: unless the call names a
+/// category, which must be one of the session's, it stays filed where its
+/// sources were, the legacy `mc:unmapped` id included
+/// ([`NewRow::replacing`]); moving legacy rows to a category is the nightly
+/// classify task's job.
 pub fn new_row_id<'a>(tag: &str, authority: Option<&'a Authority>) -> Option<&'a str> {
     let categories = categories(authority);
     if categories.refused().is_some() {
@@ -307,10 +313,14 @@ impl NewRow {
         Ok(row)
     }
 
-    /// A new row that takes the place of stored rows filed under
-    /// `category_id`: it stays filed where they were, whatever the writer's
-    /// categories are, and ends at `expiry`, which the caller works out from
-    /// the rows it replaces.
+    /// A new row that takes the place of stored rows, filed under
+    /// `category_id`: the sources' id when the caller names no category, so
+    /// it stays filed where they were whatever the writer's categories are
+    /// (the legacy `mc:unmapped` id of rows the store upgrade could not
+    /// place included), or the id the session's categories give a category
+    /// the caller named. It ends at `expiry`, which the caller works out from
+    /// the rows it replaces. Only a newly authored row must take its id from
+    /// the session's categories ([`Self::decide`]).
     pub fn replacing(
         placer: &Placer,
         project: &str,

@@ -929,3 +929,49 @@ async fn an_agents_merge_ends_with_the_last_of_its_sources() {
         (1, Some(sooner))
     );
 }
+
+/// A merge that names no category replaces its sources where they were
+/// filed, even under the legacy `mc:unmapped` id the store upgrade gives a
+/// row it could not place: a replacement is not a newly authored memory, so
+/// it takes no id from the session's categories. Moving such rows to a
+/// category is the nightly classify task's job.
+#[tokio::test]
+async fn a_merge_without_a_category_keeps_its_sources_unmapped_id() {
+    let (dir, module, route) = module("@cortexkit/domain-software");
+    for text in [
+        "Use one approval for fixes.",
+        "Use two approvals for releases.",
+    ] {
+        let saved = ctx_memory(
+            &module,
+            &route,
+            json!({"action": "write", "category": "ARCHITECTURE", "content": text}),
+        )
+        .await;
+        assert!(saved.starts_with("Saved memory"), "{saved}");
+    }
+    let conn = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+    conn.execute(
+        "UPDATE memories SET category = 'mc:unmapped', origin_category = 'OLD_UNRECOGNIZED_TAG'",
+        [],
+    )
+    .unwrap();
+    let reply = ctx_memory(
+        &module,
+        &route,
+        json!({"action": "merge", "ids": [1, 2], "content": "Approvals vary between fixes and releases."}),
+    )
+    .await;
+    let merged: (String, String) = conn
+        .query_row(
+            "SELECT category, origin_category FROM memories WHERE id = 3",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap_or_else(|error| panic!("{reply}: {error}"));
+    assert_eq!(
+        merged,
+        ("mc:unmapped".into(), "OLD_UNRECOGNIZED_TAG".into()),
+        "{reply}"
+    );
+}
