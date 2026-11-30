@@ -14,6 +14,12 @@ pub(super) struct Persona {
     first_message: GuidanceSet,
 }
 
+pub(super) struct FirstMessage<'a> {
+    pub context_text: &'a str,
+    pub memories_text: &'a str,
+    pub second_look: bool,
+}
+
 impl Persona {
     pub(super) fn load(spec: &Spec, live: &Path) -> Result<Self, String> {
         let file = |path: &Path| {
@@ -78,8 +84,7 @@ impl Persona {
         mut context: RenderContext<()>,
         tools: BTreeMap<String, bool>,
         checkout_paths: &[String],
-        context_text: &str,
-        memories_text: &str,
+        first: FirstMessage<'_>,
         tool_guidance: &BTreeMap<&str, String>,
     ) -> Result<(String, String), String> {
         context.tools = GrantMap(tools.clone());
@@ -120,20 +125,21 @@ impl Persona {
             "tools":{"type":"object","properties":properties},
             "tool_guidance":{"type":"object","properties":guidance_properties},
             "checkout_paths":{"type":"array","items":{"type":"string"}},
-            "context_text":{"type":"string"}, "memories_text":{"type":"string"}
+            "context_text":{"type":"string"}, "memories_text":{"type":"string"},
+            "second_look":{"type":"boolean"}
         }}))
         .map_err(show)?;
         self.first_message.check(&shape).map_err(show)?;
+        let mut first_facts = json!({
+            "tools":tools, "checkout_paths":checkout_paths, "context_text":first.context_text,
+            "memories_text":first.memories_text, "tool_guidance":tool_guidance,
+        });
+        if first.second_look {
+            first_facts["second_look"] = json!(true);
+        }
         let message = self
             .first_message
-            .render(
-                "first-message",
-                &json!({
-                    "tools":tools, "checkout_paths":checkout_paths, "context_text":context_text,
-                    "memories_text":memories_text, "tool_guidance":tool_guidance,
-                }),
-                RenderLimits::default(),
-            )
+            .render("first-message", &first_facts, RenderLimits::default())
             .map_err(show)?
             .text;
         Ok((system, message))

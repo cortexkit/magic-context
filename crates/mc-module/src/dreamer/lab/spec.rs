@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -21,6 +21,9 @@ pub(super) struct Spec {
     pub history_sessions: Option<Vec<String>>,
     pub persona_dir: PathBuf,
     pub context_files: Vec<ContextFile>,
+    #[serde(default)]
+    pub facts_from: Vec<PathBuf>,
+    pub second_look: Option<SecondLook>,
     pub tools: BTreeSet<Tool>,
     #[serde(default)]
     pub confirm_record_removals: bool,
@@ -70,6 +73,12 @@ pub(super) enum Tool {
 pub(super) struct ContextFile {
     pub title: String,
     pub path: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SecondLook {
+    pub verdicts_from: Vec<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -228,8 +237,27 @@ impl Spec {
                 file.sync_all()
             })
             .map_err(|e| format!("reserving out_dir: {e}"))?;
-        Ok(())
+        super::verdicts::write_json(
+            &self.out_dir,
+            "facts.json",
+            &Vec::<super::facts::Fact>::new(),
+        )
     }
+}
+
+pub(super) fn read_prior<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    root: &Path,
+    live: &Path,
+    field: &str,
+) -> Result<T, String> {
+    let read = || {
+        let path = input_inside(path, root, field, false)?;
+        reject_live(&path, live)?;
+        let file = File::open(path).map_err(|error| error.to_string())?;
+        serde_json::from_reader(BufReader::new(file)).map_err(|error| error.to_string())
+    };
+    read().map_err(|error| format!("{}: {error}", path.display()))
 }
 
 pub(super) fn read_text(path: &Path, max: usize) -> Result<String, String> {

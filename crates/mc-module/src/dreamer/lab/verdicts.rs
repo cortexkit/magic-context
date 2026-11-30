@@ -6,7 +6,21 @@ use std::path::Path;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
+use super::facts::{self, Fact};
+
 pub(super) type Verdicts = BTreeMap<i64, Recorded>;
+
+#[derive(Default)]
+pub(super) struct State {
+    pub verdicts: Verdicts,
+    pub facts: Vec<Fact>,
+    pub newest_message: Option<chrono::NaiveDate>,
+}
+
+pub(super) enum HistoryRef<'a> {
+    Origin(i64),
+    Citation(&'a str),
+}
 
 #[derive(Clone)]
 pub(super) struct Recorded {
@@ -27,23 +41,38 @@ pub(super) enum Challenge {
 pub(super) fn submit(
     out: &Path,
     ids: &[i64],
-    current: &mut Verdicts,
+    current: &mut State,
     input: Value,
     confirm_record_removals: bool,
     active: impl Fn(i64) -> Result<bool, String>,
-    history: &impl Fn(i64, Option<&str>) -> Result<(Option<String>, bool), String>,
+    history: &impl Fn(HistoryRef<'_>) -> Result<(Option<String>, bool), String>,
 ) -> Result<Submission, String> {
-    let list = input
+    const NEED_INPUT: &str = "submit needs verdicts, facts, or both";
+    let object = input
         .as_object()
-        .filter(|object| object.len() == 1)
-        .and_then(|object| object.get("verdicts"))
-        .and_then(Value::as_array)
-        .filter(|list| !list.is_empty())
-        .ok_or("submit needs a non-empty verdicts array")?;
-    let mut next = current.clone();
+        .filter(|fields| {
+            fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "verdicts" | "facts"))
+        })
+        .ok_or(NEED_INPUT)?;
+    let list = |name| match object.get(name) {
+        None => Ok(&[][..]),
+        Some(value) => value
+            .as_array()
+            .map(Vec::as_slice)
+            .filter(|list| !list.is_empty())
+            .ok_or(NEED_INPUT),
+    };
+    let verdicts = list("verdicts")?;
+    let facts = list("facts")?;
+    if verdicts.is_empty() && facts.is_empty() {
+        return Err(NEED_INPUT.into());
+    }
+    let mut next = current.verdicts.clone();
     let mut challenges = BTreeMap::new();
     let mut problems = Vec::new();
-    for (index, item) in list.iter().enumerate() {
+    for (index, item) in verdicts.iter().enumerate() {
         let checked = serde_json::from_value::<Entry>(item.clone())
             .map_err(|e| e.to_string())
             .and_then(|entry| {
@@ -75,7 +104,7 @@ pub(super) fn submit(
             Ok(entry) => {
                 let id = entry.id;
                 let (record, challenge) = if confirm_record_removals {
-                    record_removal(current.get(&id), item.clone(), &entry)
+                    record_removal(current.verdicts.get(&id), item.clone(), &entry)
                 } else {
                     (
                         Recorded {
@@ -101,13 +130,39 @@ pub(super) fn submit(
             )),
         }
     }
-    let saved = list.len() - problems.len();
-    if saved == 0 {
+    let refused_verdicts = problems.len();
+    let saved = verdicts.len() - refused_verdicts;
+    let mut next_facts = current.facts.clone();
+    for (index, item) in facts.iter().enumerate() {
+        let checked = Fact::parse(item).and_then(|fact| {
+            fact.check(current.newest_message)?;
+            if fact.reference.starts_with("history:") {
+                opened_citation(history, &fact.reference)?;
+            }
+            Ok(fact)
+        });
+        match checked {
+            Ok(fact) => facts::replace(&mut next_facts, fact),
+            Err(error) => problems.push(format!(
+                "facts[{index}] ({}): {error}",
+                item["subject"].as_str().unwrap_or("null")
+            )),
+        }
+    }
+    let refused_facts = problems.len() - refused_verdicts;
+    let saved_facts = facts.len() - refused_facts;
+    if saved == 0 && saved_facts == 0 {
         return Err(problems.join("; "));
     }
-    write(out, ids, &next)?;
-    *current = next;
-    let missing = missing(ids, current);
+    if saved != 0 {
+        write(out, ids, &next)?;
+        current.verdicts = next;
+    }
+    if next_facts != current.facts {
+        write_json(out, "facts.json", &next_facts)?;
+        current.facts = next_facts;
+    }
+    let missing = missing(ids, &current.verdicts);
     let mut reply = format!(
         "recorded {}; {} of {} still open",
         saved,
@@ -124,10 +179,17 @@ pub(super) fn submit(
                 .join(", ")
         ));
     }
+    if !facts.is_empty() {
+        reply.push_str(&format!("; facts recorded: {saved_facts}"));
+    }
     if !problems.is_empty() {
         reply.push_str("; refused: ");
         reply.push_str(&problems.join("; "));
-        reply.push_str(". Send only the refused verdicts again.");
+        reply.push_str(match (refused_verdicts > 0, refused_facts > 0) {
+            (true, true) => ". Send only the refused verdicts and facts again.",
+            (false, true) => ". Send only the refused facts again.",
+            _ => ". Send only the refused verdicts again.",
+        });
     }
     Ok(Submission { reply, challenges })
 }
@@ -311,9 +373,9 @@ impl Entry {
     fn check_evidence(
         &self,
         confirm: bool,
-        history: &impl Fn(i64, Option<&str>) -> Result<(Option<String>, bool), String>,
+        history: &impl Fn(HistoryRef<'_>) -> Result<(Option<String>, bool), String>,
     ) -> Result<(), String> {
-        let (origin, origin_opened) = history(self.id, None)?;
+        let (origin, origin_opened) = history(HistoryRef::Origin(self.id))?;
         let mut only_origin = !self.evidence.is_empty();
         for evidence in &self.evidence {
             match (evidence.kind, &evidence.scope) {
@@ -326,12 +388,8 @@ impl Entry {
                 _ => {}
             }
             if matches!(evidence.kind, Kind::History) {
-                let (canonical, opened) = history(self.id, Some(&evidence.reference))?;
-                if !opened {
-                    let reference = canonical.as_deref().expect("resolved history citation");
-                    return Err(format!("you cited history ref {reference} but did not open it; read it with history_read and send this verdict again, or remove the citation"));
-                }
-                only_origin &= canonical == origin;
+                let canonical = opened_citation(history, &evidence.reference)?;
+                only_origin &= Some(canonical) == origin;
             } else {
                 only_origin = false;
             }
@@ -360,6 +418,18 @@ impl Entry {
     }
 }
 
+fn opened_citation(
+    history: &impl Fn(HistoryRef<'_>) -> Result<(Option<String>, bool), String>,
+    citation: &str,
+) -> Result<String, String> {
+    let (reference, opened) = history(HistoryRef::Citation(citation))?;
+    let reference = reference.expect("resolved history citation");
+    if !opened {
+        return Err(format!("you cited history ref {reference} but did not open it; read it with history_read and send this verdict again, or remove the citation"));
+    }
+    Ok(reference)
+}
+
 fn repository_scope(scope: &str) -> bool {
     use std::path::Component;
     let scope = scope.trim();
@@ -371,7 +441,7 @@ fn repository_scope(scope: &str) -> bool {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Verdict {
+pub(super) enum Verdict {
     Keep,
     Shorten,
     Rewrite,
@@ -432,8 +502,9 @@ pub(super) fn schema(confirm_record_removals: bool, labelled_history: bool) -> V
         "history:165002-165159"
     };
     let mut schema = json!({
-        "type":"object", "additionalProperties":false, "required":["verdicts"],
-        "properties":{"verdicts":{"type":"array","minItems":1,"description":"List of one or more verdict objects to record for lab memories.","items":{
+        "type":"object", "additionalProperties":false,
+        "anyOf":[{"required":["verdicts"]},{"required":["facts"]}],
+        "properties":{"facts":facts::schema(),"verdicts":{"type":"array","minItems":1,"description":"List of one or more verdict objects to record for lab memories.","items":{
             "type":"object","additionalProperties":false,
             "required":["id","verdict","confidence","life","proof","evidence","note"],
             "properties":{

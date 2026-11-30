@@ -17,6 +17,7 @@ pub(crate) use people::PersonSnapshot;
 
 // Bound the relevance ranking before sorting by date so newest stays about the subject.
 const NEWEST_RANK_LIMIT: usize = 30;
+pub(crate) const MEMORY_SEARCH_DEFAULT_LIMIT: usize = 10;
 pub(crate) const ORDER_REMOVED: &str = "order was removed; every result now lists the most relevant hits and, under them, the newest hits that are about the subject";
 
 pub(crate) fn memory_search(
@@ -26,7 +27,7 @@ pub(crate) fn memory_search(
     semantic: Option<sources::Semantic<'_>>,
 ) -> Result<String, String> {
     let query = checked_query("memory_search", input, &[])?;
-    let limit = limit(input, 10, 20);
+    let limit = limit(input, MEMORY_SEARCH_DEFAULT_LIMIT, 20);
     let mut by_id = conn
         .prepare_cached(
             "SELECT id, category, status = 'archived', created_at, importance, content
@@ -54,29 +55,42 @@ pub(crate) fn memory_search(
         }
     }
 
-    let owners = sources::MemoryOwners {
-        project: Some(project),
-        workspace: None,
-    };
-    let (active, _) = sources::search_memories(
-        conn,
-        owners,
-        query,
-        limit,
-        &BTreeSet::new(),
-        None,
-        semantic,
-        None,
-    );
     let mut hits = Vec::new();
-    for hit in active {
-        hits.extend(lookup(hit.id)?);
+    for id in ranked_memory_ids(conn, project, query, limit, semantic) {
+        hits.extend(lookup(id)?);
     }
     let remaining = limit - hits.len();
     if remaining > 0 {
         hits.extend(archived_matches(conn, project, query, remaining)?);
     }
     Ok(render_memories(hits, query))
+}
+
+/// The live relevance-ranked lane shared with the lab's memory_search tool.
+/// The tool additionally formats records and fills spare slots with archived hits.
+pub(crate) fn ranked_memory_ids(
+    conn: &Connection,
+    project: &str,
+    query: &str,
+    limit: usize,
+    semantic: Option<sources::Semantic<'_>>,
+) -> impl Iterator<Item = i64> {
+    sources::search_memories(
+        conn,
+        sources::MemoryOwners {
+            project: Some(project),
+            workspace: None,
+        },
+        query,
+        limit,
+        &BTreeSet::new(),
+        None,
+        semantic,
+        None,
+    )
+    .0
+    .into_iter()
+    .map(|hit| hit.id)
 }
 
 struct Memory {

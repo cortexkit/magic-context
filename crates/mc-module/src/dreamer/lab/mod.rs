@@ -3,11 +3,13 @@
 //! the record that says which task and project that session's model cost
 //! belongs to ([`crate::attribution`]).
 
+mod facts;
 mod frozen;
 mod git;
 mod history_record;
 mod persona;
 mod ranking;
+mod second_look;
 mod spec;
 #[cfg(test)]
 #[path = "lab_tests.rs"]
@@ -139,7 +141,8 @@ pub(crate) struct Lab {
     embedding: Option<crate::embedding::Provider>,
     ranking: ranking::Runtime,
     tools: Vec<Value>,
-    verdicts: Mutex<verdicts::Verdicts>,
+    submission: Mutex<verdicts::State>,
+    second_look: bool,
     called_tool: AtomicBool,
     stopped: AtomicBool,
 }
@@ -148,6 +151,9 @@ pub(crate) struct Start {
     spec: Spec,
     live: PathBuf,
     related: frozen::Related,
+    prior_facts: Vec<facts::Fact>,
+    earlier: Option<BTreeMap<i64, verdicts::Verdict>>,
+    selection: Option<second_look::Selection>,
     permit: Option<Permit>,
 }
 
@@ -165,6 +171,12 @@ impl Start {
                     .await
                     .map_err(|_| VALIDATION_TIMEOUT.to_owned())?
             })?;
+            let prior_facts = facts::load(&spec.facts_from, &spec.root, &live)?;
+            let earlier = spec
+                .second_look
+                .as_ref()
+                .map(|look| second_look::load(&look.verdicts_from, &spec.root, &live))
+                .transpose()?;
             let related = frozen::Related::load(&spec, deadline.into())?;
             if tokio::time::Instant::now() >= deadline {
                 return Err(VALIDATION_TIMEOUT.into());
@@ -175,6 +187,9 @@ impl Start {
                 spec,
                 live,
                 related,
+                prior_facts,
+                earlier,
+                selection: None,
                 permit: Some(permit),
             })
         })
@@ -205,18 +220,34 @@ impl Start {
         // Keep the reservation until both the artifact writer and scope teardown finish.
         let permit = Arc::new(self.permit.take());
         let out = self.spec.out_dir.clone();
-        let ids = self.spec.memory_ids.clone();
+        let mut ids = self.spec.memory_ids.clone();
         let session_binding = json!({
             "root": self.spec.session_root(),
             "reason": if self.spec.single_checkout().is_some() { "single checkout" } else { "multiple checkouts; use the lab root" },
         });
         let mut observed = Observed::default();
         let mut loaded = None;
+        let mut second_look = None;
         let outcome = tokio::time::timeout_at(deadline, async {
             let search_client = client.clone();
-            let lab = tokio::task::spawn_blocking(move || {
+            let (mut start, embedding, reranker) = tokio::task::spawn_blocking(move || {
                 let (embedding, reranker) = search_settings(&self.spec.root, &self.spec.project);
-                let mut lab = Lab::load(self, embedding)?;
+                (self, embedding, reranker)
+            })
+            .await
+            .map_err(|e| run::LabEnd::Error(e.to_string()))?;
+            start.selection = second_look::select(&start, embedding.as_ref())
+                .await
+                .map_err(run::LabEnd::Refused)?;
+            if let Some(selection) = start.selection.as_ref() {
+                ids.clone_from(&selection.ids);
+                second_look = Some(selection.report.clone());
+                if ids.is_empty() {
+                    return Ok(());
+                }
+            }
+            let lab = tokio::task::spawn_blocking(move || {
+                let mut lab = Lab::load(start, embedding)?;
                 lab.ranking = ranking::Runtime::new(search_client, reranker);
                 Ok::<_, String>(lab)
             })
@@ -245,6 +276,7 @@ impl Start {
                 ("deadline", None)
             }
             Ok(answer) => match answer {
+                Ok(()) if second_look.is_some() && ids.is_empty() => ("no_touched_memories", None),
                 Ok(()) => ("model_finished", None),
                 Err(run::LabEnd::StepCap) => ("step_cap", None),
                 Err(run::LabEnd::AccountLimit(e)) => ("account_limit", Some(e)),
@@ -267,10 +299,11 @@ impl Start {
             let ranking = loaded
                 .as_ref()
                 .map(|lab| lab.ranking.report(lab.spec.rerank));
-            let missing = loaded.map_or(ids, |lab| {
-                verdicts::missing(
-                    &lab.spec.memory_ids,
-                    &lab.verdicts.lock().expect("lab verdicts"),
+            let (missing, facts) = loaded.as_ref().map_or((ids, 0), |lab| {
+                let state = lab.submission.lock().expect("lab submission");
+                (
+                    verdicts::missing(&lab.spec.memory_ids, &state.verdicts),
+                    state.facts.len(),
                 )
             });
             let request_error = observed.write_request(&out).err();
@@ -285,6 +318,10 @@ impl Start {
             result["session_binding"] = session_binding;
             result["history_session_map"] = history_session_map;
             result["origins_outside_scope"] = json!(origins_outside_scope);
+            result["facts"] = json!(facts);
+            if let Some(look) = second_look.as_deref() {
+                result["second_look"] = json!(look);
+            }
             if let Some(skipped) = history_session_ids_skipped {
                 result["history_session_ids_skipped"] = json!(skipped);
             }
@@ -335,9 +372,12 @@ async fn validate_with_limit<T: Send + 'static>(
 impl Lab {
     fn load(start: Start, embedding: Option<crate::embedding::Provider>) -> Result<Self, String> {
         let Start {
-            spec,
+            mut spec,
             live,
             related,
+            prior_facts,
+            earlier,
+            selection,
             ..
         } = start;
         if spec.tools.contains(&Tool::Sidekick) {
@@ -351,8 +391,26 @@ impl Lab {
             spec.history_sessions.as_deref(),
             searches_history(&spec),
         )?;
-        let memories = frozen::memories(&store, &spec, &history.scope, &related)?;
-        let context = spec.context()?;
+        let newest_message = if spec.tools.contains(&Tool::Submit) {
+            facts::newest_message(&store)?
+        } else {
+            None
+        };
+        let second_look = selection.map(|selection| {
+            spec.memory_ids = selection.ids;
+            selection.report
+        });
+        let reasons = second_look
+            .as_ref()
+            .zip(earlier.as_ref())
+            .map(|(report, earlier)| second_look::Reasons {
+                report,
+                earlier,
+                facts: &prior_facts,
+            });
+        let memories = frozen::memories(&store, &spec, &history.scope, &related, reasons.as_ref())?;
+        let mut context = spec.context()?;
+        facts::append_context(&mut context, &prior_facts);
         let persona = persona::Persona::load(&spec, &live)?;
         let tools = tool_definitions(&spec, &history.scope)?;
         Ok(Self {
@@ -367,7 +425,11 @@ impl Lab {
             embedding,
             ranking: ranking::Runtime::default(),
             tools,
-            verdicts: Mutex::default(),
+            submission: Mutex::new(verdicts::State {
+                newest_message,
+                ..verdicts::State::default()
+            }),
+            second_look: second_look.is_some(),
             called_tool: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
         })
@@ -585,8 +647,11 @@ impl Lab {
                 context,
                 tools,
                 &checkout_paths,
-                &owned.context,
-                &owned.memories.text,
+                persona::FirstMessage {
+                    context_text: &owned.context,
+                    memories_text: &owned.memories.text,
+                    second_look: owned.second_look,
+                },
                 &tool_guidance,
             )?;
             if system.trim().is_empty() || prompt.trim().is_empty() {
@@ -696,23 +761,15 @@ impl Lab {
         }
     }
 
-    async fn embed(&self, query: &str) -> Option<(Vec<f32>, String, String)> {
-        match &self.embedding {
-            Some(provider) if !query.is_empty() => provider
-                .embed_search_query_traced(query)
-                .await
-                .0
-                .map(|vector| (vector, provider.model_id(), provider.chunk_model_id())),
-            _ => None,
-        }
-    }
-
     async fn memory_search(self: Arc<Self>, input: Value) -> Result<String, String> {
         const TIMEOUT: &str = "memory_search timed out; narrow the query";
         let deadline = Instant::now() + frozen::SEARCH_LIMIT;
-        let embedded = tokio::time::timeout_at(deadline.into(), self.embed(query_text(&input)))
-            .await
-            .map_err(|_| TIMEOUT.to_owned())?;
+        let embedded = tokio::time::timeout_at(
+            deadline.into(),
+            embed(self.embedding.as_ref(), query_text(&input)),
+        )
+        .await
+        .map_err(|_| TIMEOUT.to_owned())?;
         self.read_frozen(deadline, TIMEOUT, move |lab, conn| {
             crate::search::lab::memory_search(conn, &lab.spec.project, &input, semantic(&embedded))
         })
@@ -740,7 +797,7 @@ impl Lab {
         let deadline = Instant::now() + frozen::SEARCH_LIMIT;
         let query = query_text(&input).to_owned();
         let (embedded, scorer, people) = tokio::join!(
-            tokio::time::timeout_at(deadline.into(), self.embed(&query)),
+            tokio::time::timeout_at(deadline.into(), embed(self.embedding.as_ref(), &query)),
             async {
                 if self.spec.rerank {
                     self.ranking.prepare(&query, deadline).await
@@ -892,7 +949,7 @@ impl Lab {
             mut reply,
             challenges,
         } = tokio::task::spawn_blocking(move || {
-            let mut current = lab.verdicts.lock().expect("lab verdicts");
+            let mut current = lab.submission.lock().expect("lab submission");
             if lab.stopped.load(Ordering::Acquire) {
                 return Err("the dreamer lab has ended".into());
             }
@@ -905,18 +962,18 @@ impl Lab {
                 input,
                 lab.spec.confirm_record_removals,
                 |id| lab.active_merge(&conn, id),
-                &|id, citation| {
-                    let reference = if let Some(citation) = citation {
-                        Some(
+                &|reference| {
+                    let reference = match reference {
+                        verdicts::HistoryRef::Citation(citation) => Some(
                             lab.history
                                 .scope
                                 .citation(&conn, &lab.spec.project, citation)?,
-                        )
-                    } else {
-                        lab.memories
-                            .origins
-                            .get(&id)
-                            .map(|(session, origin)| origin.reference(&lab.history.scope, session))
+                        ),
+                        verdicts::HistoryRef::Origin(id) => {
+                            lab.memories.origins.get(&id).map(|(session, origin)| {
+                                origin.reference(&lab.history.scope, session)
+                            })
+                        }
                     };
                     let opened = reference.as_ref().is_some_and(|reference| {
                         record.opened.contains(reference)
@@ -975,6 +1032,20 @@ impl Lab {
                 "## Summaries\nUnavailable: could not read the frozen memory text.".into(),
             ),
         }
+    }
+}
+
+async fn embed(
+    provider: Option<&crate::embedding::Provider>,
+    query: &str,
+) -> Option<(Vec<f32>, String, String)> {
+    match provider {
+        Some(provider) if !query.is_empty() => provider
+            .embed_search_query_traced(query)
+            .await
+            .0
+            .map(|vector| (vector, provider.model_id(), provider.chunk_model_id())),
+        _ => None,
     }
 }
 
@@ -1271,7 +1342,7 @@ Each group lists the most relevant hits first, and under them the newest hits th
         add("history_read", description.as_str(), schema, true)?;
     }
     if spec.tools.contains(&Tool::Submit) {
-        add("submit", "Record verdicts for some lab memories. Every keep says in `checked` what you looked at; every other verdict gives its reasoning. Later calls may replace an earlier verdict for the same id.", verdicts::schema(spec.confirm_record_removals, scope.labels().is_some()), false)?;
+        add("submit", "Record verdicts for some lab memories. Every keep says in `checked` what you looked at; every other verdict gives its reasoning. Later calls may replace an earlier verdict for the same id. Use `facts` to report what you found out that other sessions should know.", verdicts::schema(spec.confirm_record_removals, scope.labels().is_some()), false)?;
     }
     Ok(tools)
 }

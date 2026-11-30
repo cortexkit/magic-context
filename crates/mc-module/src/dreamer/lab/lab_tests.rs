@@ -10,6 +10,7 @@ use crate::child_scopes::tests::{WORK_NEW, WORK_OLD, WORK_ORDINARY};
 use crate::context_db::ContextDb;
 use crate::dreamer::run::tests::{Client, Ends};
 
+mod facts_tests;
 mod guidance_tests;
 #[path = "history_tools_tests.rs"]
 mod history_tools;
@@ -17,6 +18,7 @@ mod related_tests;
 #[path = "rerank_lab_tests.rs"]
 mod rerank_lab;
 mod round10_tests;
+mod second_look_tests;
 mod sidekick_catalog_tests;
 
 const SYSTEM: &str = include_str!("fixtures/PERSONA.md");
@@ -526,7 +528,8 @@ async fn lab_without_sidekick_keeps_its_send_and_request_bytes() {
     // The child ID includes a PID and wall clock; every other send byte is stable.
     assert_eq!(sent.send_id, sends[0].0.session.session);
     sent.send_id = "mc-dream:fixed:0.0".into();
-    // Restart opt-in is the only new send field; pin the rest to the old bytes.
+    // Ignore restart opt-in in the send pin. The request pin also covers the
+    // submit schema, which is recorded separately from the runner's send.
     assert_eq!(
         sent.runner_params.remove("on_restart"),
         Some(json!("resume"))
@@ -541,7 +544,7 @@ async fn lab_without_sidekick_keeps_its_send_and_request_bytes() {
         pins,
         [
             "d783f1e07f770e8c2cadcffddb512a7e81650db0dd661083b80121152caccbce",
-            "4278e0fc90f9dd27dc55133bf9924bfc5e3fdb758ff0a518a5593ac4a5487ac2",
+            "10fa1c628156e693d62c0ee50f4cec725f82b22e5f7dedfc396be8efbaa2b06a",
         ]
     );
 }

@@ -153,6 +153,7 @@ pub(super) fn memories(
     spec: &Spec,
     scope: &HistoryScope,
     related: &Related,
+    reasons: Option<&super::second_look::Reasons<'_>>,
 ) -> Result<Memories, String> {
     let project = &spec.project;
     let mut memory = conn
@@ -236,6 +237,9 @@ pub(super) fn memories(
                     origins_outside_scope += 1;
                 }
             }
+        }
+        if let Some(reasons) = reasons {
+            reasons.render_memory(&mut text, id);
         }
         writeln!(text, "\n{content}\n").expect("a string is writable");
         if let Some(ids) = spec.related.get(&id) {
