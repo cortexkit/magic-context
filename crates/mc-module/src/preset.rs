@@ -120,7 +120,9 @@ mod tests {
     /// Test-only modules ending in `_tests.rs` may also name presets in the
     /// Setup requests they construct; they do not define production gates.
     /// The dreamer's guidance reader spells `"head"` as core's audience role
-    /// for workspace guidance, which is not a preset of this module.
+    /// for workspace guidance, which is not a preset of this module. The
+    /// retire's `session_agent` rows spell `"head"` as a session's role for
+    /// its agent, a stored value no code branches on.
     #[test]
     fn no_gate_outside_the_preset_tables_names_a_preset() {
         const ALLOWED: &[&str] = &[
@@ -128,6 +130,7 @@ mod tests {
             "catalog.rs",
             "transport.rs",
             "dreamer/guidance.rs",
+            "retire/rows.rs",
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut offenders = Vec::new();
