@@ -1,4 +1,5 @@
 use super::*;
+use crate::search::rerank;
 
 #[tokio::test]
 async fn lab_history_scores_prose_groups_and_logs_group_local_fallbacks() {
@@ -183,7 +184,7 @@ async fn lab_scores_people_then_summaries_before_the_shared_deadline_cuts_commit
                 let fingerprint = "d".repeat(64);
                 if method == "models.list" {
                     return Ok(
-                        json!({"result":{"table_epoch":7,"models":[{"model_id":rerank::MODEL,"serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
+                        json!({"result":{"table_epoch":7,"models":[{"model_id":format!("{}-metal", rerank::MODEL),"serving_admission":"enabled","fingerprints":[fingerprint]}]}}),
                     );
                 }
                 let docs = input["candidates"].as_array().unwrap();

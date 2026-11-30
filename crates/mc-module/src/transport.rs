@@ -1420,10 +1420,13 @@ mod synapse_timing_tests {
         let calls: CapturedSynapse = Arc::default();
         client.captured_synapse = Some(calls.clone());
         let session = SessionRef::new("mock", "mock", "agent-search");
-        let pin = Pinned {
-            fingerprint: "f".repeat(64),
-            table_epoch: 7,
-        };
+        // The pin comes from a listing, as in production: its lane is private.
+        let pin: Pinned = rerank::pin(serde_json::json!({"result": {"table_epoch": 7, "models": [{
+            "model_id": "gte-reranker-modernbert-base-metal",
+            "serving_admission": "enabled",
+            "fingerprints": ["f".repeat(64)],
+        }]}}))
+        .unwrap();
         let params =
             rerank::score_request(&pin, "Why did the queue stop?", &["A candidate.".into()]);
         let expected = br#"{"allow_equivalent":false,"candidates":["A candidate."],"deadline_ms":1500,"max_queue_ms":100,"model":"gte-reranker-modernbert-base-metal","query":"Why did the queue stop?","required_fingerprint":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}"#;
