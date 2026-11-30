@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 use super::{list, load, refuse, text};
 use crate::{app_read, head_memories};
 
+pub(crate) const PACK_CHANGE_PREVIEW: &str = "memory.pack_change_preview";
+
 /// Compare the proposed pack with one project's active project-level rows.
 /// The only pack inputs are published package manifests supplied by the
 /// caller; installed and bundled packs are not consulted. `as_of_ms` is
@@ -61,7 +63,7 @@ pub fn pack_change_preview(
     }
     Ok(json!({
         "schema": 1,
-        "op": "memory.pack_change_preview",
+        "op": PACK_CHANGE_PREVIEW,
         "project_id": project,
         "unmaintained": {"memories": memories, "by_category": by_category},
         "as_of_ms": as_of_ms,

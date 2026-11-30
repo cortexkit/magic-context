@@ -422,6 +422,7 @@ enum Command {
     /// [`Replica::release`].
     Release(SessionRef),
     Read(String, Value, oneshot::Sender<Result<Value, Refusal>>),
+    PackChangePreview(Value, oneshot::Sender<Result<Value, Refusal>>),
     RunnerHead(
         String,
         Value,
@@ -605,6 +606,20 @@ impl AppRead {
                         Command::Read(method, params, reply) => {
                             let _ = reply.send(replica.read(&method, &params));
                         }
+                        Command::PackChangePreview(params, reply) => {
+                            let result = replica
+                                .context
+                                .as_ref()
+                                .ok_or_else(pages::store_unavailable)
+                                .and_then(|conn| {
+                                    crate::memory_profile::pack_change_preview(
+                                        conn,
+                                        &params,
+                                        now_ms(),
+                                    )
+                                });
+                            let _ = reply.send(result);
+                        }
                         Command::RunnerHead(method, params, answer, reply) => {
                             let _ = reply.send(replica.runner_head(&method, &params, answer));
                         }
@@ -688,6 +703,16 @@ impl AppRead {
             .send(Command::Read(method.to_owned(), params, tx))
             .map_err(|_| unavailable())?;
         rx.await.map_err(|_| unavailable())?
+    }
+
+    /// Use the same read-only context connection as app projections, without
+    /// making the preview part of the app dispatch table.
+    pub(crate) async fn pack_change_preview(&self, params: Value) -> Result<Value, Refusal> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(Command::PackChangePreview(params, tx))
+            .map_err(|_| pages::store_unavailable())?;
+        rx.await.map_err(|_| pages::store_unavailable())?
     }
 
     async fn runner_head(

@@ -2,7 +2,7 @@
 //! between module processes): the handler that serves the provider ops, and
 //! the client that calls a session's runner back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -202,6 +202,7 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
     let mut claims = vec![
         subc_protocol::peer::OBSERVED_PEER_CAPABILITY.to_owned(),
         subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_owned(),
+        "memory-pack/v1".to_owned(),
         COMPACTION_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_OMITTED_PARTS_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES.to_owned(),
@@ -1730,6 +1731,7 @@ pub struct Handler {
     bound: Mutex<HashMap<u16, Bound>>,
     app_bound: Mutex<HashMap<u16, AppCaller>>,
     command_bound: Mutex<HashMap<u16, Principal>>,
+    pack_preview_bound: Mutex<HashSet<u16>>,
     local_lab_routes: Mutex<std::collections::HashSet<u16>>,
     context_bound: Mutex<std::collections::HashSet<u16>>,
     /// Every bound `agent-data` route, by channel, with the caller the
@@ -2089,6 +2091,31 @@ impl RouteRole {
 }
 
 impl Handler {
+    async fn pack_preview_dispatch(
+        &self,
+        channel: u16,
+        request: &mut Value,
+    ) -> Option<Result<Value, Refusal>> {
+        use crate::memory_profile::PACK_CHANGE_PREVIEW;
+        let admitted = self
+            .pack_preview_bound
+            .lock()
+            .expect("pack preview routes")
+            .contains(&channel);
+        if !admitted {
+            return (request["method"] == PACK_CHANGE_PREVIEW)
+                .then(|| Err(Refusal::unknown_method(PACK_CHANGE_PREVIEW)));
+        }
+        let params = match crate::app_read::object(request, &["method", "params"])
+            .and_then(|envelope| crate::app_read::string(envelope, "method"))
+        {
+            Ok(PACK_CHANGE_PREVIEW) => request["params"].take(),
+            Ok(other) => return Some(Err(Refusal::unknown_method(other))),
+            Err(error) => return Some(Err(error)),
+        };
+        Some(self.module.app_read().pack_change_preview(params).await)
+    }
+
     pub fn new(module: Module<SubcRunnerClient>) -> Self {
         Self {
             module,
@@ -2096,6 +2123,7 @@ impl Handler {
             bound: Mutex::default(),
             app_bound: Mutex::default(),
             command_bound: Mutex::default(),
+            pack_preview_bound: Mutex::default(),
             local_lab_routes: Mutex::default(),
             context_bound: Mutex::default(),
             agent_data_bound: Mutex::default(),
@@ -2836,6 +2864,10 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("command routes")
             .remove(&request.handle.channel);
+        self.pack_preview_bound
+            .lock()
+            .expect("pack preview routes")
+            .remove(&request.handle.channel);
         self.local_lab_routes
             .lock()
             .expect("lab command routes")
@@ -2859,6 +2891,17 @@ impl ModuleHandler for Handler {
         }
         if matches!(&request.target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
         {
+            // Bind before command and discovery admission: this connection
+            // may preview a pack, not exercise any other management privilege.
+            if cortexkit_role_agent_data::caller_admitted(&principal_text(
+                request.principal.as_ref(),
+            )) {
+                self.pack_preview_bound
+                    .lock()
+                    .expect("pack preview routes")
+                    .insert(request.handle.channel);
+                return BindDecision::accept();
+            }
             let principal = request.principal.clone().unwrap_or(Principal::Unverified);
             self.command_bound
                 .lock()
@@ -3060,9 +3103,33 @@ impl ModuleHandler for Handler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let started = Instant::now();
         let channel = ctx.route_handle().channel;
-        let outcome = if let Some(answer) = self.flow_request(channel, &body).await {
+        let (preview, attribution) = {
+            let mut request = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let attribution = request["method"] == crate::attribution::read::METHOD;
+            let preview = self.pack_preview_dispatch(channel, &mut request).await;
+            (preview, attribution)
+        };
+        let outcome = if let Some(answer) = preview {
+            match answer {
+                Ok(result) => HandlerOutcome::Response(crate::app_read::result_bytes(result)),
+                Err(error) => match error.detail {
+                    Some(detail) => HandlerOutcome::ErrorWithDetail {
+                        code: error.code,
+                        message: error.message,
+                        detail,
+                    },
+                    None => HandlerOutcome::Error {
+                        code: error.code,
+                        message: error.message,
+                    },
+                },
+            }
+        } else if let Some(answer) = self.flow_request(channel, &body).await {
             answer
-        } else if let Some(answer) = self.attribution_read(channel, &body) {
+        } else if let Some(answer) = attribution
+            .then(|| self.attribution_read(channel, &body))
+            .flatten()
+        {
             answer
         } else if let Some(answer) = self.command(channel, &body).await {
             match answer {
@@ -4401,6 +4468,7 @@ mod manifest_tests {
             "compaction-statement-seq/v1",
             "tool-provider/v1",
             "step-transform-provider/v2",
+            "memory-pack/v1",
         ] {
             assert!(provides.contains(&claim), "{claim} missing: {provides:?}");
         }
@@ -4442,6 +4510,10 @@ mod manifest_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "transport_pack_preview_tests.rs"]
+mod pack_preview_route_tests;
 
 #[cfg(test)]
 mod flow_tests {

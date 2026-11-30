@@ -32,6 +32,7 @@ pub(crate) use frames::FRAMES;
 pub(crate) use history::history_settings;
 pub(crate) use load::{load_chain, Package, Profile};
 pub use preview::pack_change_preview;
+pub(crate) use preview::PACK_CHANGE_PREVIEW;
 pub(crate) use render::render;
 pub(crate) use resolve::{
     bundled_identity, chosen_pack_missing, prompt_profile, resolve, stored_project_role_refusal,
