@@ -343,6 +343,8 @@ pub struct Session {
     /// The small pack report published in the app snapshot, not a second
     /// copy of the session's memory context.
     app_memory_packs: Option<Value>,
+    /// The state seen at the last Setup, to avoid repeating its pack log.
+    setup_pack_state: Option<&'static str>,
     workspace_write_pending: bool,
     authority: Option<crate::memory_levels::Authority>,
     /// The categories of the memory profile `memory_context` resolves,

@@ -124,6 +124,7 @@ impl Session {
             image_outputs: std::collections::BTreeMap::new(),
             memory_context: None,
             app_memory_packs: None,
+            setup_pack_state: None,
             workspace_write_pending: false,
             authority: None,
             memory_categories: None,
@@ -551,6 +552,7 @@ impl Session {
         let started = std::time::Instant::now();
         self.app_memory_packs
             .get_or_insert_with(|| crate::app_read::memory_packs(None));
+        self.log_pack_at_setup(route);
         let before = self.runner_reads.counts();
         let late = std::mem::take(&mut self.late_statements);
         self.set_up(client, settings, route, request, features)
@@ -564,6 +566,29 @@ impl Session {
             applied_view = %read.read_back(),
             late_notice_count = %late,
             "ck-mc: session: setup done"
+        );
+    }
+
+    fn log_pack_at_setup(&mut self, route: &Route) {
+        let pack = crate::memory_categories::pack_state(self.memory_context.as_ref());
+        let previous = self.setup_pack_state.replace(pack.state);
+        if previous == Some(pack.state)
+            || (pack.reason.is_none() && previous.is_none_or(|state| state == "chosen"))
+        {
+            return;
+        }
+        let project = route
+            .project
+            .as_ref()
+            .map(|project| project.id.as_str())
+            .or_else(|| self.memory_context.as_ref()?.project_id.as_deref())
+            .unwrap_or("unknown");
+        tracing::info!(
+            session = %self.key.session,
+            %project,
+            state = %pack.state,
+            reason = %pack.reason.unwrap_or("This session's memory pack is usable"),
+            "ck-mc: session: memory pack state"
         );
     }
 

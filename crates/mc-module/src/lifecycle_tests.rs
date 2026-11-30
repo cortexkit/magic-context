@@ -78,6 +78,9 @@ mod signed_floor_tests;
 #[path = "statement_order_tests.rs"]
 mod statement_order_tests;
 
+#[path = "session/pack_log_tests.rs"]
+mod pack_log_tests;
+
 #[path = "statement_order_review_tests.rs"]
 mod statement_order_review_tests;
 

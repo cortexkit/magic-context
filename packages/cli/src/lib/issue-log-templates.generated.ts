@@ -3056,6 +3056,7 @@ const TEMPLATE_DATA = [
 "v2 fork skipped compartment \x01 (\x01-\x01): \x01",
 "v2 model-limit cache warm failed: \x01",
 "wrapup no-op: boundaryDiagnostics=\x01",
+"ck-mc: session: memory pack state",
 "ck-mc: session: turn two finished",
 "current-compaction-id-unavailable",
 "LKG snapshot durable load failed:",
