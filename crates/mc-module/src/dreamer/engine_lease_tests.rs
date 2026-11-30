@@ -439,15 +439,20 @@ async fn a_second_holder_does_not_run_a_slot_it_read_before_the_first_holder_fin
     // store lock. The second asks only after the first has settled the slot.
     let first_due = read_due();
     let second_due = read_due();
+    let carrier = first_due.owner.owner_id.clone();
     first
-        .run_due(&db, &*client, &settings, first_due, FOLDER, &profile)
+        .run_due(
+            &db, &*client, &settings, first_due, &carrier, FOLDER, &profile,
+        )
         .await;
     assert_eq!(runs(&db), 1);
     let after_first = schedule(&db);
     assert_eq!(after_first.0.as_deref(), Some("nothing_to_do"));
 
     second
-        .run_due(&db, &*client, &settings, second_due, FOLDER, &profile)
+        .run_due(
+            &db, &*client, &settings, second_due, &carrier, FOLDER, &profile,
+        )
         .await;
 
     assert_eq!(runs(&db), 1, "the stale slot must not start a second run");

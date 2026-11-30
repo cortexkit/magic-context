@@ -361,3 +361,271 @@ fn a_refused_project_carries_no_workspace_task() {
         Some("pj-b".to_owned())
     );
 }
+
+/// The sentence a project of [`refused`] is refused with.
+fn refusal() -> &'static str {
+    crate::memory_categories::refusal(&refused()).unwrap()
+}
+
+/// A run queued by one round starts only after the round's task is polled,
+/// and a later round can learn meanwhile that the project's pack was
+/// refused: the run then starts nothing and writes nothing, and its slot is
+/// skipped with the reason.
+#[tokio::test]
+async fn a_queued_run_whose_project_is_refused_before_it_starts_runs_nothing() {
+    let (_dir, db) = store();
+    let engine = engine(classify());
+    let settings = Settings::default();
+    let now = now_ms();
+    engine.see_project_context(&db, PROJECT, FOLDER, None, &settings, now);
+    make_due(&db, "project");
+    let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
+    engine.tick(&db, &client, &settings, now);
+    // Tokio's test runtime runs on one thread, so the queued run has not
+    // started yet.
+    engine.see_project_context(&db, PROJECT, FOLDER, Some(&refused()), &settings, now);
+    settled(&engine).await;
+
+    assert!(client.children().is_empty());
+    assert_eq!(runs(&db), 0);
+    assert_eq!(written(&db), (false, 0));
+    let [(_, _, status, error, due)] = &schedules(&db)[..] else {
+        panic!("{:?}", schedules(&db));
+    };
+    assert_eq!(
+        (status.as_deref(), error.as_deref()),
+        (Some("skipped"), Some(REASON))
+    );
+    assert!(due.is_some_and(|due| due > now));
+}
+
+/// The person's tasks run with a project that carries them. A queued run
+/// whose carrier is refused before it starts starts nothing either.
+#[tokio::test]
+async fn a_queued_run_of_the_persons_tasks_whose_carrier_is_refused_runs_nothing() {
+    let (_dir, db) = store();
+    let engine = engine(Writing {
+        kind: "review-user-memories",
+        global: true,
+    });
+    let settings = Settings::default();
+    let now = now_ms();
+    engine.see_project_context(&db, PROJECT, FOLDER, Some(&coding()), &settings, now);
+    make_due(&db, "global");
+    let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
+    engine.tick(&db, &client, &settings, now);
+    engine.see_project_context(&db, PROJECT, FOLDER, Some(&refused()), &settings, now);
+    settled(&engine).await;
+
+    assert!(client.children().is_empty());
+    assert_eq!(runs(&db), 0);
+    assert_eq!(written(&db), (false, 0));
+    let global = schedules(&db)
+        .into_iter()
+        .find(|row| row.0 == "global")
+        .unwrap();
+    assert_eq!(
+        (global.2.as_deref(), global.3),
+        (
+            Some("skipped"),
+            Some(format!(
+                "{}; {PROJECT}, the project this task runs with, runs no nightly task without its memory pack",
+                refusal()
+            ))
+        )
+    );
+}
+
+/// Where a two-batch run's [`Hook`] is called: as a batch's prompt is built
+/// for its send, or as its answer is applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Send(usize),
+    Apply(usize),
+}
+
+type Hook = Arc<dyn Fn(At) + Send + Sync>;
+
+/// A task of two batches, each recording its index in a table of its own
+/// when applied, and calling `hook` as it is sent and applied.
+struct Hooked {
+    hook: Hook,
+}
+
+struct HookedBatch {
+    index: usize,
+    hook: Hook,
+}
+
+impl Task for Hooked {
+    fn kind(&self) -> &'static str {
+        "classify-memories"
+    }
+    fn batches(&self, _: &TaskContext<'_>) -> Result<Vec<Box<dyn Batch>>, String> {
+        Ok((0..2)
+            .map(|index| {
+                Box::new(HookedBatch {
+                    index,
+                    hook: Arc::clone(&self.hook),
+                }) as Box<dyn Batch>
+            })
+            .collect())
+    }
+}
+
+impl run::TaskInput for HookedBatch {
+    fn system(&self) -> &str {
+        "system"
+    }
+    fn prompt(&self, _: Window, _: u64) -> Option<String> {
+        (self.hook)(At::Send(self.index));
+        Some(format!("batch {}", self.index))
+    }
+    fn accepts(&self, reply: &str) -> Result<(), String> {
+        (reply == "ok")
+            .then_some(())
+            .ok_or_else(|| format!("not ok: {reply}"))
+    }
+}
+
+impl Batch for HookedBatch {
+    fn apply(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        _: &TaskReply,
+        _: i64,
+    ) -> Result<Applied, String> {
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS applied_batches(batch INTEGER)")
+            .and_then(|_| {
+                tx.execute(
+                    "INSERT INTO applied_batches(batch) VALUES (?1)",
+                    params![self.index as i64],
+                )
+            })
+            .map_err(|error| error.to_string())?;
+        (self.hook)(At::Apply(self.index));
+        Ok(Applied {
+            proposed: 1,
+            applied: 1,
+            dropped: Vec::new(),
+        })
+    }
+}
+
+/// An engine running [`Hooked`], whose hook calls `then` with the engine
+/// once, at `at`.
+fn hooked(at: At, then: impl Fn(&Arc<Engine>) + Send + Sync + 'static) -> Arc<Engine> {
+    let cell: Arc<std::sync::OnceLock<std::sync::Weak<Engine>>> = Arc::default();
+    let fired = std::sync::atomic::AtomicBool::new(false);
+    let hook: Hook = {
+        let cell = Arc::clone(&cell);
+        Arc::new(move |now| {
+            if now == at && !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                then(&cell.get().and_then(std::sync::Weak::upgrade).unwrap());
+            }
+        })
+    };
+    let engine = Arc::new(
+        Engine::new("this", vec![Box::new(Hooked { hook })])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    cell.set(Arc::downgrade(&engine)).unwrap();
+    engine
+}
+
+fn applied_batches(db: &ContextDb) -> Vec<i64> {
+    db.with_connection(|conn| -> rusqlite::Result<Vec<i64>> {
+        conn.prepare("SELECT batch FROM applied_batches ORDER BY batch")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    })
+    .unwrap()
+}
+
+/// The run's outcome and error.
+fn run_end(db: &ContextDb) -> (Option<String>, Option<String>) {
+    db.with_connection(|conn| {
+        conn.query_row("SELECT outcome, error FROM dream_task_runs", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+    })
+    .unwrap()
+}
+
+/// A running task checks its project again before each batch and before
+/// each write: once a round learns the project's pack was refused, no
+/// further batch is sent and no further answer is written. The run and its
+/// slot end skipped with the reason.
+#[tokio::test]
+async fn a_running_task_whose_project_is_refused_writes_nothing_more() {
+    for (at, sent) in [(At::Apply(0), 1), (At::Send(1), 2)] {
+        let (_dir, db) = store();
+        let engine = hooked(at, |engine| engine.see_refused_project(PROJECT, refusal()));
+        let settings = Settings::default();
+        engine.see_project_context(&db, PROJECT, FOLDER, Some(&coding()), &settings, 1);
+        make_due(&db, "project");
+        let client = Arc::new(Client::new(
+            &["p/a"],
+            &[Ends::Reply("ok"), Ends::Reply("ok")],
+        ));
+        engine.tick(&db, &client, &settings, now_ms());
+        settled(&engine).await;
+
+        assert_eq!(client.children().len(), sent, "{at:?}");
+        assert_eq!(applied_batches(&db), [0], "{at:?}");
+        let (outcome, error) = run_end(&db);
+        assert_eq!(outcome.as_deref(), Some("skipped"), "{at:?}");
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(REASON)),
+            "{error:?}"
+        );
+        let [(_, _, status, error, _)] = &schedules(&db)[..] else {
+            panic!("{:?}", schedules(&db));
+        };
+        assert_eq!(status.as_deref(), Some("skipped"), "{at:?}");
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|error| error.starts_with(REASON)),
+            "{error:?}"
+        );
+    }
+}
+
+/// A slot is settled once. A round that learns the project's pack was
+/// refused skips the due slot while its run is in progress; when the run
+/// ends later (here its pack came back before it wrote again, so it went
+/// on), its finish leaves the skip as it is.
+#[tokio::test]
+async fn a_run_that_ends_after_its_slot_was_skipped_leaves_the_skip() {
+    let (_dir, db) = store();
+    let settings = Settings::default();
+    let client = Arc::new(Client::new(
+        &["p/a"],
+        &[Ends::Reply("ok"), Ends::Reply("ok")],
+    ));
+    let engine = {
+        let (db, client, settings) = (Arc::clone(&db), Arc::clone(&client), settings.clone());
+        hooked(At::Send(1), move |engine| {
+            engine.see_project_context(&db, PROJECT, FOLDER, Some(&refused()), &settings, 1);
+            engine.tick(&db, &client, &settings, now_ms());
+            engine.see_project_context(&db, PROJECT, FOLDER, Some(&coding()), &settings, 1);
+        })
+    };
+    engine.see_project_context(&db, PROJECT, FOLDER, Some(&coding()), &settings, 1);
+    make_due(&db, "project");
+    engine.tick(&db, &client, &settings, now_ms());
+    settled(&engine).await;
+
+    assert_eq!(applied_batches(&db), [0, 1]);
+    assert_eq!(run_end(&db).0.as_deref(), Some("applied"));
+    let [(_, _, status, error, _)] = &schedules(&db)[..] else {
+        panic!("{:?}", schedules(&db));
+    };
+    assert_eq!(
+        (status.as_deref(), error.as_deref()),
+        (Some("skipped"), Some(REASON))
+    );
+}

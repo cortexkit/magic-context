@@ -424,3 +424,33 @@ async fn the_lift_waits_until_verify_and_curate_have_run_on_the_project() {
     assert_eq!(client.sends.lock().unwrap().len(), 1);
     assert_eq!(level(&db, 1), "workspace");
 }
+
+/// The lift checks its project again when it starts: a round that learns,
+/// after the lift was queued, that the project's memory pack was refused
+/// leaves it unsent and unwritten, and records it as skipped, not done.
+#[tokio::test]
+async fn a_queued_lift_whose_project_is_refused_before_it_starts_moves_nothing() {
+    let (_dir, db) = store();
+    let engine = engine(&db, profile(true), "ws-lift-refused");
+    let client = client(
+        Some(listing("ws-lift-refused", &["subc", "magic-context"])),
+        &[Ends::Reply(MOVE_ONE)],
+    );
+    engine.tick(&db, &client, &Settings::default(), now_ms());
+    // Tokio's test runtime runs on one thread, so the queued lift has not
+    // started yet.
+    engine.see_refused_project(
+        PROJECT,
+        "This session's memory pack is not on this computer",
+    );
+    settled(&engine).await;
+
+    assert!(client.sends.lock().unwrap().is_empty());
+    assert!(runs(&db).is_empty());
+    assert_eq!(level(&db, 1), "project");
+    let record = record(&db);
+    assert_eq!(
+        (record.last_status.as_deref(), record.done_for),
+        (Some("skipped"), None)
+    );
+}

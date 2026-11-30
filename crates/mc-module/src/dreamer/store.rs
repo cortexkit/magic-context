@@ -221,6 +221,25 @@ pub fn settle(
     .map(drop)
 }
 
+/// [`settle`] the slot `due` was read at, if the schedule still points to it
+/// ([`same_slot`]). A slot is settled once: when it was settled since (a
+/// later round skipped it while its run was in progress, or another
+/// process settled it), that result stands and nothing changes. True when
+/// this settled it.
+pub fn settle_slot(
+    conn: &Connection,
+    due: &Due,
+    settled: &Settled,
+    watermark: Option<&Value>,
+    now: i64,
+) -> rusqlite::Result<bool> {
+    if !same_slot(conn, due)? {
+        return Ok(false);
+    }
+    settle(conn, &due.owner, &due.task, settled, watermark, now)?;
+    Ok(true)
+}
+
 /// Take `owner`'s lock for `holder` until `expires_at`. Free, lapsed, or
 /// already this holder's: taken. Held by another writer and unexpired:
 /// `false`, and nothing changes.

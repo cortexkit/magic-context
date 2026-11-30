@@ -613,6 +613,25 @@ impl Engine {
         *self.global.lock().expect("dreamer global owner") = next;
     }
 
+    /// Why a run for `owner` that runs with the project `carrier` may not
+    /// start, or write, now: that project's memory pack was refused after
+    /// the run was queued. A run is queued with the project it was learned
+    /// with, and a later round can learn the refusal while the run waits to
+    /// start or between its batches; such a project runs no nightly task,
+    /// and carries neither the person's tasks nor a workspace's, so the run
+    /// writes nothing. `None` while the project may run tasks.
+    fn carrier_refused(&self, owner: &OwnerKey, carrier: &str) -> Option<String> {
+        let refused = self.refused.lock().expect("dreamer refused projects");
+        let reason = refused.get(carrier)?;
+        Some(if owner.level == "project" && owner.owner_id == carrier {
+            format!("{reason}; the project runs no nightly task without its memory pack")
+        } else {
+            format!(
+                "{reason}; {carrier}, the project this task runs with, runs no nightly task without its memory pack"
+            )
+        })
+    }
+
     /// Learn `project` from a session set up for it, and schedule its tasks.
     /// A task of the person's own memories gets one schedule for the whole
     /// machine, however many projects declare it. `root` is the folder its
@@ -748,19 +767,18 @@ impl Engine {
                     .lock()
                     .expect("dreamer projects")
                     .get(&due.owner.owner_id)
-                    .cloned(),
+                    .cloned()
+                    .map(|project| (due.owner.owner_id.clone(), project)),
                 "global" => self
                     .global
                     .lock()
                     .expect("dreamer global owner")
                     .as_ref()
-                    .map(|(_, project)| project.clone()),
-                "workspace" => self
-                    .workspace_carrier(&due.owner.owner_id, Some(&due.task))
-                    .map(|(_, project)| project),
+                    .cloned(),
+                "workspace" => self.workspace_carrier(&due.owner.owner_id, Some(&due.task)),
                 _ => None,
             };
-            let Some(Project { root, profile, .. }) = carrier else {
+            let Some((carrier, Project { root, profile, .. })) = carrier else {
                 // The person's tasks have no project to run with when every
                 // project seen has its pack refused: the slot is skipped,
                 // not kept due, so they don't all start at once later.
@@ -785,7 +803,7 @@ impl Engine {
             self.spawn(async move {
                 let owner = due.owner.clone();
                 engine
-                    .run_due(&db, &*client, &settings, due, &root, &profile)
+                    .run_due(&db, &*client, &settings, due, &carrier, &root, &profile)
                     .await;
                 engine.running.lock().expect("dreamer runs").remove(&owner);
             });
@@ -815,16 +833,16 @@ impl Engine {
             };
             let settled = db.with_connection(|conn| {
                 dues.iter().try_for_each(|due| {
-                    store::settle(
+                    store::settle_slot(
                         conn,
-                        &due.owner,
-                        &due.task,
+                        due,
                         &Settled::Skipped {
                             reason: reason.clone(),
                         },
                         None,
                         now,
                     )
+                    .map(drop)
                 })
             });
             let tasks: Vec<&str> = dues.iter().map(|due| due.task.as_str()).collect();
@@ -1047,6 +1065,43 @@ impl Engine {
         seen: &Project,
         declaration: &Value,
     ) {
+        let kind = declaration["kind"].as_str().unwrap_or_default();
+        let task = declaration["id"].as_str().unwrap_or(kind);
+        let owner = OwnerKey::project(project);
+        // A run that can't act is recorded as one that did not complete, so
+        // the next try waits out the once-task's retry wait
+        // (`once_retry_at`) instead of coming every round.
+        let skip = |reason: String| {
+            tracing::info!(
+                %task,
+                %project,
+                %workspace,
+                %reason,
+                "ck-mc: dreamer: skipped a project task in a workspace"
+            );
+            let end = RunEnd {
+                outcome: "skipped".into(),
+                error: Some(reason),
+                ..RunEnd::default()
+            };
+            if let Err(error) = db.with_connection(|conn| {
+                store::settle_once(conn, &owner, task, workspace, None, &end, now_ms())
+            }) {
+                tracing::warn!(
+                    %task,
+                    %project,
+                    %error,
+                    "ck-mc: dreamer: recording a task for the project failed"
+                );
+            }
+            tell(db, &owner);
+        };
+        // The round that started it learned the project with its pack; a
+        // later one may have learned it was refused since.
+        if let Some(reason) = self.carrier_refused(&owner, project) {
+            skip(reason);
+            return;
+        }
         let members = match crate::workspace_members::workspace_members(client, workspace).await {
             Lookup::Members(members) if members.members.len() >= 2 => members,
             // A workspace of one project has nothing to lift into, and one
@@ -1054,9 +1109,6 @@ impl Engine {
             // a later round. None of them counts as done.
             Lookup::Members(_) | Lookup::Unknown | Lookup::NotAnswering => return,
         };
-        let kind = declaration["kind"].as_str().unwrap_or_default();
-        let task = declaration["id"].as_str().unwrap_or(kind);
-        let owner = OwnerKey::project(project);
         // The lift moves rows from the project to the workspace, so it holds
         // both owners' locks, taken together in the one order every run
         // takes them in (`store::lock_order`): workspace, then project.
@@ -1073,36 +1125,11 @@ impl Engine {
             }
         };
         // It writes both owners' memories, so it acts only while this
-        // computer holds both roles, taken in the same order. Without them
-        // the lift is recorded as a run that did not complete, so the next
-        // try waits out the once-task's retry wait (`once_retry_at`)
-        // instead of coming every round.
+        // computer holds both roles, taken in the same order.
         let leases = match self.take_leases(&locks).await {
             Ok(leases) => leases,
             Err(reason) => {
-                tracing::info!(
-                    %task,
-                    %project,
-                    %workspace,
-                    %reason,
-                    "ck-mc: dreamer: skipped a project task in a workspace"
-                );
-                let end = RunEnd {
-                    outcome: "skipped".into(),
-                    error: Some(reason),
-                    ..RunEnd::default()
-                };
-                if let Err(error) = db.with_connection(|conn| {
-                    store::settle_once(conn, &owner, task, workspace, None, &end, now_ms())
-                }) {
-                    tracing::warn!(
-                        %task,
-                        %project,
-                        %error,
-                        "ck-mc: dreamer: recording a task for the project failed"
-                    );
-                }
-                tell(db, &owner);
+                skip(reason);
                 return;
             }
         };
@@ -1138,6 +1165,13 @@ impl Engine {
             close(leases).await;
             return;
         }
+        // Starting it took time: the project may have lost its pack meanwhile.
+        if let Some(reason) = self.carrier_refused(&owner, project) {
+            skip(reason);
+            release(db);
+            close(leases).await;
+            return;
+        }
         let due = store::Due {
             owner: owner.clone(),
             task: task.to_owned(),
@@ -1161,6 +1195,7 @@ impl Engine {
                         client,
                         settings,
                         &due,
+                        project,
                         kind,
                         declaration,
                         &seen.root,
@@ -1252,20 +1287,27 @@ impl Engine {
         }
     }
 
-    /// Run one due task to its end and settle its schedule.
+    /// Run one due task to its end and settle its schedule. `carrier` is the
+    /// project the run runs with: the owner itself for a project's task, the
+    /// project that carries the person's or a workspace's task otherwise.
+    #[allow(clippy::too_many_arguments)]
     async fn run_due<C: RunnerClient + Router>(
         &self,
         db: &ContextDb,
         client: &C,
         settings: &Settings,
         due: store::Due,
+        carrier: &str,
         root: &str,
         profile: &Profile,
     ) {
+        // The slot is settled once: if it was settled since this run was
+        // queued (skipped by a later round, or by another process), that
+        // result stands.
         let settle = |settled: Settled| {
-            if let Err(error) = db.with_connection(|conn| {
-                store::settle(conn, &due.owner, &due.task, &settled, None, now_ms())
-            }) {
+            if let Err(error) =
+                db.with_connection(|conn| store::settle_slot(conn, &due, &settled, None, now_ms()))
+            {
                 tracing::warn!(
                     task = %due.task,
                     owner_id = %due.owner.owner_id,
@@ -1275,6 +1317,19 @@ impl Engine {
             }
             tell(db, &due.owner);
         };
+        let skip_refused = |reason: String| {
+            tracing::info!(
+                task = %due.task,
+                owner_id = %due.owner.owner_id,
+                %reason,
+                "ck-mc: dreamer: skipped a task for its owner"
+            );
+            settle(Settled::Skipped { reason });
+        };
+        if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+            skip_refused(reason);
+            return;
+        }
         let Some(declaration) = self
             .declarations(profile)
             .into_iter()
@@ -1362,6 +1417,14 @@ impl Engine {
             close(leases).await;
             return;
         }
+        // Starting it took time (a reader, the workspace's projects, the
+        // roles, the lock): the project may have lost its pack meanwhile.
+        if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+            skip_refused(reason);
+            self.unlock_owner(db, &due.owner);
+            close(leases).await;
+            return;
+        }
         let end = match begin_run(db, &due, &kind, profile) {
             Ok(run_id) => {
                 self.run_task(
@@ -1369,6 +1432,7 @@ impl Engine {
                     client,
                     settings,
                     &due,
+                    carrier,
                     &kind,
                     &declaration,
                     root,
@@ -1480,9 +1544,13 @@ impl Engine {
                 status: "nothing_to_do",
             },
         };
-        if let Err(error) = db.with_connection(|conn| {
-            store::settle(conn, &due.owner, &due.task, &settled, None, now_ms())
-        }) {
+        // A slot is settled once: a run that ends after its slot was settled
+        // otherwise (skipped by a later round because its project lost its
+        // pack meanwhile, or settled by another process) leaves that result
+        // as it is.
+        if let Err(error) =
+            db.with_connection(|conn| store::settle_slot(conn, due, &settled, None, now_ms()))
+        {
             tracing::warn!(
                 task = %due.task,
                 owner_id = %due.owner.owner_id,
@@ -1655,6 +1723,7 @@ impl Engine {
                                 &*client,
                                 &settings,
                                 &due,
+                                &due.owner.owner_id,
                                 &kind,
                                 &declaration,
                                 &root,
@@ -1688,6 +1757,8 @@ impl Engine {
     }
 
     /// Run one task to its end and record the end in its run's row.
+    /// `carrier` is the project the run runs with ([`Self::carrier_refused`]),
+    /// checked again before each batch and each write.
     /// `workspace` is what the run is given of its workspace
     /// ([`TaskContext::workspace`]), and `locks` the owners whose locks the
     /// run holds, all of which it renews before each batch and checks before
@@ -1701,6 +1772,7 @@ impl Engine {
         client: &C,
         settings: &Settings,
         due: &store::Due,
+        carrier: &str,
         kind: &str,
         declaration: &Value,
         root: &str,
@@ -1791,16 +1863,21 @@ impl Engine {
             Ok(RunPlan {
                 batches,
                 write: Some(write),
-            }) => match self.write_planned(db, locks, run_id, leases, write).await {
-                Ok(recorded) => {
-                    tracing::info!(
-                        %run_id,
-                        recorded_count = %recorded,
-                        "ck-mc: dreamer: recorded changes that needed no model"
-                    );
-                    Ok(batches)
-                }
-                Err((outcome, reason)) => Err((outcome, None, reason)),
+            }) => match self.carrier_refused(&due.owner, carrier) {
+                // Recording what planning found is a write too: none once
+                // the project the run runs with lost its pack.
+                Some(reason) => Err(("skipped", None, reason)),
+                None => match self.write_planned(db, locks, run_id, leases, write).await {
+                    Ok(recorded) => {
+                        tracing::info!(
+                            %run_id,
+                            recorded_count = %recorded,
+                            "ck-mc: dreamer: recorded changes that needed no model"
+                        );
+                        Ok(batches)
+                    }
+                    Err((outcome, reason)) => Err((outcome, None, reason)),
+                },
             },
             Ok(plan) => Ok(plan.batches),
             Err(reason) => Err(("failed", Some("input"), reason)),
@@ -1813,8 +1890,8 @@ impl Engine {
             }
             Ok(batches) => {
                 self.send_batches(
-                    db, client, settings, due, locks, demand, run_id, root, reader, batches,
-                    leases, &mut end,
+                    db, client, settings, due, carrier, locks, demand, run_id, root, reader,
+                    batches, leases, &mut end,
                 )
                 .await
             }
@@ -1854,6 +1931,7 @@ impl Engine {
         client: &C,
         settings: &Settings,
         due: &store::Due,
+        carrier: &str,
         locks: &[OwnerKey],
         demand: &'static crate::routing::DreamDemand,
         run_id: i64,
@@ -1913,6 +1991,17 @@ impl Engine {
             (due.owner.level == "project").then_some(due.owner.owner_id.as_str()),
         );
         for (index, batch) in batches.iter().enumerate() {
+            // A later round may have learned that the project the run runs
+            // with lost its pack: no further batch is sent.
+            if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+                end.outcome = "skipped".into();
+                end.error = Some(format!(
+                    "{reason}; {} of {} batches left unsent",
+                    batches.len() - index,
+                    batches.len()
+                ));
+                return;
+            }
             let used = carried
                 .saturating_add(end.input_tokens)
                 .saturating_add(end.output_tokens);
@@ -1965,6 +2054,22 @@ impl Engine {
                 }),
             };
             let result = run::run(client, &job, batch.as_ref()).await;
+            // Nor is an answer written once that is learned while the batch
+            // ran; what it cost is still counted.
+            if let Some(reason) = self.carrier_refused(&due.owner, carrier) {
+                match &result {
+                    Ok(reply) => record_batch(end, reply),
+                    Err(TaskError::Skipped(skipped)) => record_batch(end, &skipped.reply),
+                    _ => {}
+                }
+                end.outcome = "skipped".into();
+                end.error = Some(format!(
+                    "{reason}; the batch's answer was discarded; {} of {} batches left unsent",
+                    batches.len() - index - 1,
+                    batches.len()
+                ));
+                return;
+            }
             let records_unusable = batch.records_unusable_reply();
             if matches!(result, Ok(_) | Err(TaskError::Skipped(_)))
                 || (records_unusable
