@@ -1155,7 +1155,7 @@ fn samples_v25() {
 }
 
 #[test]
-fn samples_v26_preview() {
+fn samples_v26() {
     use crate::memory_categories::pack_state_tests::{context, reports, PROJECT};
     use crate::session::Session;
 
@@ -1206,7 +1206,7 @@ fn samples_v26_preview() {
                 .is_none());
         }
     }
-    check_tagged_samples(&testdata, "v26-preview", samples);
+    check_tagged_samples(&testdata, "v26", samples);
 }
 
 fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {

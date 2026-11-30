@@ -1,4 +1,4 @@
-# mc-app-read-samples-v26-preview
+# mc-app-read-samples-v26
 
 `session_data.read` adds `memory_packs` to the `meta` row.
 `memories.stats` adds it to the result for a project owner, not for a
@@ -25,5 +25,5 @@ byte-for-byte. The ten new samples come from app reads against seeded
 temporary stores. To regenerate the samples and sorted `SHA256SUMS`:
 
 ```sh
-MC_REGENERATE_APP_READ_SAMPLES=1 cargo test --locked -p mc-module --lib app_read::tests::samples_v26_preview -- --exact
+MC_REGENERATE_APP_READ_SAMPLES=1 cargo test --locked -p mc-module --lib app_read::tests::samples_v26 -- --exact
 ```
