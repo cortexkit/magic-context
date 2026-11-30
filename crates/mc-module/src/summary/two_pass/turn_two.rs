@@ -916,6 +916,26 @@ fn revoke(conn: &mut Connection, stage: &str, items_unsent: bool) -> rusqlite::R
     Ok(true)
 }
 
+/// Whether every fact `stage` carries is under one of `categories`' fact
+/// categories: the facts its request lists, and those it still reserves.
+fn stage_fits(
+    conn: &Connection,
+    stage: &str,
+    request: &Value,
+    categories: &crate::memory_categories::Categories,
+) -> rusqlite::Result<bool> {
+    let listed = Value::from(sent_attempts(request).into_keys().collect::<Vec<_>>()).to_string();
+    let tags: Vec<String> = conn
+        .prepare_cached(
+            "SELECT DISTINCT category FROM memory_pending_facts
+              WHERE (state = 'in_flight' AND reserved_stage_key = ?1)
+                 OR id IN (SELECT value FROM json_each(?2))",
+        )?
+        .query_map(params![stage, listed], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(tags.iter().all(|tag| categories.fact(tag).is_some()))
+}
+
 /// Every fact the send carried is still held by it, or resolved under its
 /// own receipt.
 fn reservations_intact(conn: &Connection, stage: &str, request: &Value) -> rusqlite::Result<bool> {
@@ -1138,33 +1158,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
             })
             .map_err(|error| error.to_string())?;
         let mut wait = None;
-        let categories = crate::memory_levels::categories(self.authority.as_ref());
         for fact in &facts {
             let attempts = sent.get(&fact.id).copied().unwrap_or(fact.attempts);
             let reservation = self.reservation(fact, stage, attempts);
-            if categories.fact(&fact.category).is_none() {
-                // Another session's send, recovered here, can carry a fact
-                // of a profile this session doesn't have. It goes back as it
-                // was, for a session whose profile has its category.
-                let key = decision_key(&fact.project, fact.id, attempts, None, stage);
-                self.db
-                    .with_connection(|conn| {
-                        applier::resolve(
-                            conn,
-                            &key,
-                            &fact.project,
-                            fact.id,
-                            Some(&reservation),
-                            "turn_two",
-                            Resolution::Returned,
-                            applier::NOT_IN_PROFILE,
-                            None,
-                            None,
-                        )
-                    })
-                    .map_err(|error| error.to_string())?;
-                continue;
-            }
             match self
                 .fact(
                     fact,
@@ -2069,6 +2065,24 @@ async fn recover_one<C: RunnerClient>(
         .with_connection(|conn| stage_row(conn, stage))
         .map_err(|error| error.to_string())?
         .ok_or("the stage is gone")?;
+    // A send another session of the project made can carry facts of a pack
+    // this session doesn't have. It was built from that pack's prompts and
+    // can only be resolved under that pack's categories, so it is left
+    // exactly as it is: not sent again, not parsed, not charged and not
+    // given up. It waits for a session of its pack.
+    let fits = db
+        .with_connection(|conn| {
+            stage_fits(
+                conn,
+                stage,
+                &row.request,
+                crate::memory_levels::categories(job.authority.as_ref()),
+            )
+        })
+        .map_err(|error| error.to_string())?;
+    if !fits {
+        return Ok(None);
+    }
     let give_up = |reason: &str, state: &str| {
         db.with_connection(|conn| charge_stage(conn, stage, reason, state))
             .map(|given_up| {

@@ -138,62 +138,229 @@ async fn a_fact_left_untried_is_applied_by_a_later_session_of_its_profile() {
     assert_eq!(fact_state(&db, 2).0, "applied");
 }
 
-/// A send another session made and this one recovers can carry a fact of a
-/// profile this session doesn't have: whatever the reply decided for it,
-/// the fact goes back untried, rather than being filed under an id the
-/// profile never declared or set aside for good by this session.
-#[tokio::test]
-async fn a_recovered_send_returns_a_fact_of_another_profile_untried() {
-    for action in ["new", "abstain"] {
-        let (dir, db, _, _) = store("ws-none");
-        earlier_fact(&db, "PEOPLE", PERSON);
-        // Stage keys are claimed process-wide, so this one is the test's own.
-        let stage = format!("desk-stage-{}", dir.path().display());
-        let request = json!({
-            "model": {"provider": "provider", "model": "model", "decision": "d", "outputTokens": 1000},
-            "factAttempts": {"2": 0},
-            "items": [],
-            "lexicalOnly": false,
-            "prompt": "prompt",
-        });
-        let decided = json!({"result": {"step": "turn_two", "decisions": [
-            {"action": action, "fact_id": 2, "check": "U settles it at [3]. Passes."}
-        ]}});
-        let replied =
-            json!({"text": decided.to_string(), "lengthCapped": false, "toolActivity": false});
-        db.with_connection(|conn| -> rusqlite::Result<()> {
-            conn.execute(
-                "INSERT INTO memory_stage_attempts
-                    (stage_key, project_path, publication_id, run_attempt, stage, session_id, harness,
-                     child_session_id, carrier, state, classification_watermark, request_json, reply_json, started_at)
-                 VALUES (?1, ?2, 'earlier', 1, 'turn_two', 'desk-head', 'pi', 'desk-child', 'ck-mc:runner',
-                         'replied', 0, ?3, ?4, 0)",
-                rusqlite::params![stage, PROJECT, request.to_string(), replied.to_string()],
-            )?;
-            conn.execute(
-                "UPDATE memory_pending_facts SET state = 'in_flight', reserved_stage_key = ?1 WHERE id = 2",
-                [&stage],
-            )?;
-            // This session's own publication has nothing left to send.
-            conn.execute("UPDATE memory_pending_facts SET state = 'covered' WHERE id = 1", [])?;
-            Ok(())
+/// A stage another session of the project left open after a restart,
+/// reserving fact 1 under a desk category with one attempt spent and a reason
+/// from an earlier try. `state` is the stage's state, `reply` the reply it
+/// recorded, `child` whether it names the child it was sent in. It started
+/// long ago, so a stage nothing can reach would be given up.
+fn foreign_stage(
+    state: &str,
+    reply: Option<&str>,
+    child: bool,
+) -> (tempfile::TempDir, ContextDb, String) {
+    let (dir, db, _, _) = store("ws-none");
+    // Stage keys are claimed process-wide, so this one is the test's own.
+    let stage = format!("desk-stage-{}", dir.path().display());
+    let request = json!({
+        "model": {"provider": "provider", "model": "model", "decision": "decision",
+                  "outputTokens": 1000, "childHarness": "pi"},
+        "factAttempts": {"1": 1},
+        "items": [],
+        "prompt": "Desk-only request: Dana keeps the blue ledger.",
+    });
+    let reply = reply.map(|text| json!({"text": text, "lengthCapped": false}).to_string());
+    db.with_connection(|conn| -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO memory_stage_attempts
+                (stage_key, project_path, publication_id, run_attempt, stage, session_id, harness,
+                 child_session_id, carrier, state, classification_watermark, request_json, reply_json, started_at)
+             VALUES (?1, ?2, 'publication', 1, 'turn_two', 'desk-head', 'pi', ?3, 'ck-mc:runner',
+                     ?4, 0, ?5, ?6, 0)",
+            rusqlite::params![
+                stage,
+                PROJECT,
+                child.then_some("desk-child"),
+                state,
+                request.to_string(),
+                reply
+            ],
+        )?;
+        conn.execute(
+            "UPDATE memory_pending_facts
+                SET category = 'PEOPLE', content = ?1, state = 'in_flight', reserved_stage_key = ?2,
+                    fact_attempts = 1, reason = 'previous_reason'
+              WHERE id = 1",
+            rusqlite::params![PERSON, stage],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let db = ContextDb::open(&dir.path().join("context.db")).unwrap();
+    (dir, db, stage)
+}
+
+/// Everything about `stage` a recovery could change: the stage's state,
+/// request (which counts its recovery visits) and reply, fact 1's state,
+/// and how many decisions were recorded.
+fn stage_snapshot(
+    db: &ContextDb,
+    stage: &str,
+) -> ((String, String, Option<String>), FactState, i64) {
+    let row = db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT state, request_json, reply_json FROM memory_stage_attempts WHERE stage_key = ?1",
+            [stage],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    });
+    let receipts = db.with_connection(|conn| {
+        conn.query_row("SELECT COUNT(*) FROM memory_decision_receipts", [], |row| {
+            row.get(0)
         })
-        .unwrap();
+        .unwrap()
+    });
+    (row, fact_state(db, 1), receipts)
+}
+
+/// A runner whose every send to a child fails, with its outcome unknown or
+/// refused outright, and counts the sends.
+struct Failing {
+    unknown: bool,
+    sends: std::sync::Mutex<usize>,
+}
+
+impl crate::client::RunnerClient for Failing {
+    async fn read(
+        &self,
+        _: &SessionRef,
+        _: cortexkit_role_compaction::read::ReadRequest,
+    ) -> Result<cortexkit_role_compaction::read::ReadPage, crate::client::ClientError> {
+        unreachable!("turn two reads no transcript")
+    }
+
+    async fn apply_view(
+        &self,
+        _: &SessionRef,
+        _: cortexkit_role_compaction::view::ApplyViewRequest,
+    ) -> Result<cortexkit_role_compaction::view::ApplyViewAnswer, crate::client::ClientError> {
+        unreachable!("turn two applies no view")
+    }
+
+    async fn applied_view(
+        &self,
+        _: &SessionRef,
+    ) -> Result<cortexkit_role_compaction::view::AppliedViewAnswer, crate::client::ClientError>
+    {
+        unreachable!("turn two applies no view")
+    }
+
+    async fn send(
+        &self,
+        _: &SessionRef,
+        _: cortexkit_role_llm_runner::send::SendRequest,
+    ) -> Result<cortexkit_role_llm_runner::send::SendReply, crate::client::ClientError> {
+        unreachable!("turn two sends only to children")
+    }
+
+    async fn send_child(
+        &self,
+        _: &crate::client::Child,
+        _: cortexkit_role_llm_runner::send::SendRequest,
+    ) -> Result<cortexkit_role_llm_runner::send::SendReply, crate::client::ClientError> {
+        *self.sends.lock().unwrap() += 1;
+        Err(if self.unknown {
+            crate::client::ClientError::unanswered("no answer came back")
+        } else {
+            crate::client::ClientError::new("the runner is down")
+        })
+    }
+
+    async fn child_result(
+        &self,
+        _: &crate::client::Child,
+        _: cortexkit_role_llm_runner::run::RunResultRequest,
+    ) -> Result<cortexkit_role_llm_runner::run::RunResult, crate::client::ClientError> {
+        Err(crate::client::ClientError::new("no run"))
+    }
+
+    async fn entorhinal_call(
+        &self,
+        _: &SessionRef,
+        _: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
+        None
+    }
+}
+
+/// A send another session made and this one recovers can carry a fact of a
+/// profile this session doesn't have. Whatever the reply decided for it,
+/// the stage is left exactly as it is, for a session of that profile: not
+/// parsed, its fact neither filed nor handed back, its reservation and
+/// reason kept.
+#[tokio::test]
+async fn a_recovered_send_of_another_profile_is_left_as_it_is() {
+    for action in ["new", "abstain"] {
+        let decided = json!({"result": {"step": "turn_two", "decisions": [
+            {"action": action, "fact_id": 1, "check": "U settles it at [3]. Passes."}
+        ]}});
+        let (_dir, db, stage) = foreign_stage("replied", Some(&decided.to_string()), true);
+        let before = stage_snapshot(&db, &stage);
         let client = client(None, None);
         let outcome = run(&client, &db, &job(Some(authority(None)))).await;
         assert_eq!(outcome, Outcome::NothingToSend, "{action}");
+        assert!(client.sends.lock().unwrap().is_empty(), "{action}");
         assert!(stored(&db, PERSON).is_empty(), "{action}");
-        assert_eq!(
-            fact_state(&db, 2),
-            (
-                "retryable".into(),
-                0,
-                None,
-                Some(applier::NOT_IN_PROFILE.into())
-            ),
-            "{action}"
-        );
+        assert_eq!(stage_snapshot(&db, &stage), before, "{action}");
     }
+}
+
+/// After a restart, a stage of another profile that was being sent is not
+/// sent again: its request was built from that profile's prompts.
+#[tokio::test]
+async fn a_recovered_send_of_another_profile_is_not_sent_again() {
+    let (_dir, db, stage) = foreign_stage("sending", None, true);
+    let before = stage_snapshot(&db, &stage);
+    let client = client(None, Some(reply(json!({"action": "new"}))));
+    run(&client, &db, &job(Some(authority(None)))).await;
+    assert!(client.sends.lock().unwrap().is_empty());
+    assert!(stored(&db, PERSON).is_empty());
+    assert_eq!(stage_snapshot(&db, &stage), before);
+}
+
+/// A reply of another profile's stage that can't be parsed spends no attempt
+/// of its fact: this session can't tell what that profile would make of it.
+#[tokio::test]
+async fn a_malformed_reply_of_another_profile_spends_no_attempt() {
+    let (_dir, db, stage) = foreign_stage("replied", Some("not a turn-two envelope"), true);
+    let before = stage_snapshot(&db, &stage);
+    run(&client(None, None), &db, &job(Some(authority(None)))).await;
+    assert_eq!(
+        stage_snapshot(&db, &stage).1,
+        (
+            "in_flight".into(),
+            1,
+            Some(stage.clone()),
+            Some("previous_reason".into())
+        )
+    );
+    assert_eq!(stage_snapshot(&db, &stage), before);
+}
+
+/// The other ways recovery ends a stage don't reach another profile's either:
+/// a send whose outcome stays unknown is not counted toward giving it up, a
+/// send the runner refuses doesn't charge it, and a stage whose child can't
+/// be named is not given up however old it is.
+#[tokio::test]
+async fn recovery_never_gives_up_or_charges_a_stage_of_another_profile() {
+    for unknown in [true, false] {
+        let (_dir, db, stage) = foreign_stage("sending", None, true);
+        let before = stage_snapshot(&db, &stage);
+        let client = Failing {
+            unknown,
+            sends: Default::default(),
+        };
+        for _ in 0..=UNKNOWN_MAX_VISITS {
+            run(&client, &db, &job(Some(authority(None)))).await;
+        }
+        assert_eq!(*client.sends.lock().unwrap(), 0, "unknown: {unknown}");
+        assert_eq!(stage_snapshot(&db, &stage), before, "unknown: {unknown}");
+    }
+    let (_dir, db, stage) = foreign_stage("sending", None, false);
+    let before = stage_snapshot(&db, &stage);
+    run(&client(None, None), &db, &job(Some(authority(None)))).await;
+    assert_eq!(stage_snapshot(&db, &stage), before);
 }
 
 /// Admission itself refuses a new row under a tag the writer's profile

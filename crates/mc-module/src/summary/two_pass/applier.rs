@@ -23,8 +23,8 @@ use crate::memory_writes::{
     normalized_hash, now_ms, record_history, update_content, History,
 };
 
-/// The reason a fact goes back untried: the session's memory profile files
-/// no facts under its category.
+/// The reason admission hands a fact back untried: the session's categories
+/// don't let a new row be filed under its tag.
 pub const NOT_IN_PROFILE: &str = "category_not_in_profile";
 
 /// What a decision did, in the plugin's `ApplierReceipt` shape, so either
@@ -239,10 +239,6 @@ pub enum Resolution {
     Pending,
     /// Sent again later, with one attempt spent.
     Retryable,
-    /// Back to `retryable` with no attempt spent: this session's memory
-    /// profile does not file facts under the fact's category, so the fact
-    /// waits, as it was, for a session whose profile does.
-    Returned,
 }
 
 /// Resolve a fact without touching any memory (`resolveFactDecision`). A
@@ -273,9 +269,6 @@ pub fn resolve(
     };
     let receipt = match resolution {
         Resolution::Retryable => failure(&tx, &request, reason, true)?,
-        Resolution::Returned => {
-            record(&tx, &request, Receipt::new("retryable", reason, None, None))?
-        }
         Resolution::Covered | Resolution::Pending => {
             let state = if resolution == Resolution::Covered {
                 "covered"
