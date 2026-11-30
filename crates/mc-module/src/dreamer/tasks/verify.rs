@@ -1225,6 +1225,14 @@ impl Task for Verify {
         });
         Box::pin(std::future::ready(plan))
     }
+
+    /// None: verify's planning write records the rechecks that needed no
+    /// model, part of its answer rather than what its planning read. A
+    /// failure of it was recorded without a class before the other tasks'
+    /// planning writes went through the engine's gate too, and still is.
+    fn planning_write_failure_class(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// A memory a batch sends, as it read it.

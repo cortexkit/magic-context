@@ -220,6 +220,15 @@ pub(crate) trait Task: Send + Sync {
         let _ = context;
         Ok(Vec::new())
     }
+    /// The failure class a run records when its planning write
+    /// ([`RunPlan::write`]) fails in the store. The default is `input`, the
+    /// class of every other failure while planning: such a write stores what
+    /// planning found (a watermark, a primer promotion, a docs proposal's
+    /// status, the observations that waited too long), and these tasks
+    /// wrote it while planning before it went through the engine's gate.
+    fn planning_write_failure_class(&self) -> Option<&'static str> {
+        Some("input")
+    }
     /// Why the run that just planned for `owner` sends nothing, when its
     /// planning ended on a reason worth recording with the run (a gate that
     /// held the model back). Taking it clears it. The default has none.

@@ -455,7 +455,11 @@ impl Engine {
 
     /// Write what a run's planning found ([`RunPlan::write`]) through the
     /// gate ([`Self::commit`]), after fencing the run's roles. `Err` is the
-    /// outcome the run ends with, and why; a refusal ends it as skipped.
+    /// outcome the run ends with, its failure class and why; a refusal ends
+    /// it as skipped. A write that fails in the store is recorded with
+    /// `failure_class`, the task's class for a failed planning write
+    /// ([`Task::planning_write_failure_class`]); losing a role or a lock is
+    /// not a failure of the write and records none.
     #[allow(clippy::too_many_arguments)]
     async fn write_planned(
         &self,
@@ -466,11 +470,19 @@ impl Engine {
         run_id: i64,
         leases: &[Lease],
         write: PlanningWrite,
-    ) -> Result<usize, (&'static str, String)> {
+        failure_class: Option<&'static str>,
+    ) -> Result<usize, (&'static str, Option<&'static str>, String)> {
         if lease::ENABLED && leases.is_empty() {
-            return Err(("lease_lost", "the run holds no maintenance role".into()));
+            return Err((
+                "lease_lost",
+                None,
+                "the run holds no maintenance role".into(),
+            ));
         }
-        let gens = self.fence(db, run_id, leases).await?;
+        let gens = self
+            .fence(db, run_id, leases)
+            .await
+            .map_err(|(outcome, reason)| (outcome, None, reason))?;
         let window = || still_acting(leases, &gens, &self.clock);
         let gate = Gate {
             owner,
@@ -482,10 +494,14 @@ impl Engine {
         };
         match self.commit(db, &gate, write) {
             Gated::Written(recorded) => Ok(recorded),
-            Gated::LockLost => Err(("lock_lost", "the run lost its maintenance lock".into())),
-            Gated::Failed(error) => Err(("failed", error)),
-            Gated::LeaseClosed(reason) => Err(("lease_lost", reason)),
-            Gated::Refused(reason) => Err(("skipped", reason)),
+            Gated::LockLost => Err((
+                "lock_lost",
+                None,
+                "the run lost its maintenance lock".into(),
+            )),
+            Gated::Failed(error) => Err(("failed", failure_class, error)),
+            Gated::LeaseClosed(reason) => Err(("lease_lost", None, reason)),
+            Gated::Refused(reason) => Err(("skipped", None, reason)),
         }
     }
 
@@ -2005,7 +2021,16 @@ impl Engine {
                 // write stored follow it.
                 let written = match write {
                     Some(write) => match self
-                        .write_planned(db, &due.owner, carrier, locks, run_id, leases, write)
+                        .write_planned(
+                            db,
+                            &due.owner,
+                            carrier,
+                            locks,
+                            run_id,
+                            leases,
+                            write,
+                            task.planning_write_failure_class(),
+                        )
                         .await
                     {
                         Ok(recorded) => {
@@ -2019,7 +2044,7 @@ impl Engine {
                             }
                             Ok(())
                         }
-                        Err((outcome, reason)) => Err((outcome, None, reason)),
+                        Err(stopped) => Err(stopped),
                     },
                     None => Ok(()),
                 };
@@ -2712,3 +2737,7 @@ mod lease_tests;
 #[cfg(test)]
 #[path = "engine_refused_tests.rs"]
 mod refused_tests;
+
+#[cfg(test)]
+#[path = "engine_planning_tests.rs"]
+mod planning_tests;
