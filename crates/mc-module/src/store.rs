@@ -1205,8 +1205,11 @@ impl Store {
     /// It is kept apart from [`Durable`] because a session that only calls
     /// tools has one too.
     pub fn memory_context(&self, key: &SessionRef) -> Option<MemoryContext> {
-        let text: Option<String> = self
-            .lock()
+        Self::memory_context_in(&self.lock(), key)
+    }
+
+    pub(crate) fn memory_context_in(conn: &Connection, key: &SessionRef) -> Option<MemoryContext> {
+        let text: Option<String> = conn
             .query_row(
                 "SELECT context FROM memory_contexts WHERE runner = ?1 AND harness = ?2 AND session = ?3",
                 params![key.runner, key.harness, key.session],
@@ -1262,10 +1265,16 @@ impl Store {
     /// the right answer, as it is the latest resolution. `None` when none of
     /// them has a context stored.
     pub fn latest_memory_context(&self, keys: &[SessionRef]) -> Option<SessionRef> {
-        let connection = self.lock();
+        Self::latest_memory_context_in(&self.lock(), keys)
+    }
+
+    pub(crate) fn latest_memory_context_in<'a>(
+        conn: &Connection,
+        keys: impl IntoIterator<Item = &'a SessionRef>,
+    ) -> Option<SessionRef> {
         let mut latest: Option<(i64, &SessionRef)> = None;
         for key in keys {
-            let rowid: Option<i64> = connection
+            let rowid: Option<i64> = conn
                 .query_row(
                     "SELECT rowid FROM memory_contexts WHERE runner = ?1 AND harness = ?2 AND session = ?3",
                     params![key.runner, key.harness, key.session],

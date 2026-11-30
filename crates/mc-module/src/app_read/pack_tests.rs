@@ -91,3 +91,44 @@ fn session_meta_reason_is_the_reason_ctx_memory_gives_for_both_actions() {
         }
     }
 }
+
+#[test]
+fn project_stats_reports_the_latest_resolved_pack_not_the_first_session() {
+    let fixture = fixture_tests::Fixture::new();
+    let store = crate::store::Store::open(&fixture.dir.path().join("sessions.db")).unwrap();
+    let project = fixture_tests::PROJECT;
+    let no_context = SessionRef::new("runner", "harness", "000-no-context");
+    let method = "memories.stats";
+    let params = json!({"level":"project","owner":project});
+    for (i, (state, expected)) in reports().into_iter().enumerate() {
+        // The newest context sorts after older ones, and a session
+        // without a context sorts before them all.
+        let key = SessionRef::new("runner", "harness", format!("s-{i:04}"));
+        store.keep_memory_context(&key, context(state, project));
+        store.keep_memory_context(
+            &SessionRef::new("runner", "harness", format!("other-{i}")),
+            context("conflict", "pj-other"),
+        );
+        let mut replica = fixture.replica();
+        replica.session_seen(
+            no_context.clone(),
+            project.into(),
+            "/work/sample".into(),
+            "head".into(),
+        );
+        let result = replica.read(method, &params).unwrap();
+        let reply: Value = serde_json::from_slice(&reply_bytes(method, result).unwrap()).unwrap();
+        assert_eq!(
+            reply["result"]["memory_packs"],
+            json!({"project":expected}),
+            "{state}"
+        );
+    }
+    for params in [
+        json!({"level":"global"}),
+        json!({"level":"workspace","owner":"sample-workspace"}),
+    ] {
+        let reply = fixture.replica().read(method, &params).unwrap();
+        assert!(reply.get("memory_packs").is_none());
+    }
+}

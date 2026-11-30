@@ -304,12 +304,10 @@ async fn samples_v19() {
                     .join(format!("{name}.json")),
             );
         } else if method == "memories.stats" {
-            // The live relay carries the member, but v19 predates it.
-            assert!(response["result"]
-                .as_object_mut()
-                .unwrap()
-                .remove("memory_sharing")
-                .is_some());
+            // v19 predates the two additive memory status members.
+            let fields = response["result"].as_object_mut().unwrap();
+            assert!(fields.remove("memory_sharing").is_some());
+            assert!(fields.remove("memory_packs").is_some());
         }
         let bytes = sample(&name, &caller, &request, &response);
         assert!(samples.insert(format!("{name}.json"), bytes).is_none());

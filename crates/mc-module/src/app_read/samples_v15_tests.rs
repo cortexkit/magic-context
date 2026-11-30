@@ -79,11 +79,11 @@ async fn samples_v15() {
         // Freeze the historical envelope while still checking every member it had.
         if method == "memories.stats" {
             if let Ok(value) = &mut response {
-                assert!(value
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("memory_sharing")
-                    .is_some());
+                let fields = value.as_object_mut().unwrap();
+                assert!(fields.remove("memory_sharing").is_some());
+                if params["level"] == "project" {
+                    assert!(fields.remove("memory_packs").is_some());
+                }
             }
         }
         let bytes = sample(name, method, &params, response.clone());

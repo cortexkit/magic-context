@@ -153,6 +153,14 @@ impl Replica {
             "by_category": by_category,
             "total": total,
         });
+        if level == "project" {
+            let context = self.store.as_ref().and_then(|conn| {
+                let project = self.apps.projects.get(&owner)?;
+                let key = crate::store::Store::latest_memory_context_in(conn, &project.sessions)?;
+                crate::store::Store::memory_context_in(conn, &key)
+            });
+            reply["memory_packs"] = super::memory_packs(context.as_ref());
+        }
         if level == "global" {
             let pending: i64 = conn
                 .query_row(
