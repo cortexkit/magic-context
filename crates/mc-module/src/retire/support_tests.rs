@@ -13,13 +13,16 @@ use crate::retire::wire::{ListedSession, Registry, Resolution, SessionsPage};
 use crate::retire::Host;
 use crate::store::Store;
 
+/// An agent and the cursor of one of its pages.
+type PageKey = (String, Option<String>);
+
 /// Entorhinal's answers, scripted per agent. A resolve answer list repeats
 /// its last answer once used up.
 #[derive(Default)]
 pub(crate) struct Scripted {
     pub resolve: Mutex<HashMap<String, VecDeque<Resolution>>>,
     /// Pages by agent and cursor (`None` for the first page).
-    pub pages: Mutex<HashMap<(String, Option<String>), Result<SessionsPage, String>>>,
+    pub pages: Mutex<HashMap<PageKey, Result<SessionsPage, String>>>,
     pub fleet: Mutex<Option<Result<Vec<String>, String>>>,
     pub resolves: AtomicUsize,
     /// Resolve calls that started, before waiting on `gate`.

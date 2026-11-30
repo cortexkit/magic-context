@@ -1,6 +1,6 @@
 //! Deleting a retired agent's chat data.
 //!
-//! When an agent (an "Alfonso") is retired, Magic Context removes what it
+//! When an agent is retired, Magic Context removes what it
 //! stores of that agent's chats on this computer: every row keyed by each
 //! of its sessions in `context.db` ([`tables`] says which go and which stay)
 //! and in `sessions.db`. Project memories, promoted primers and smart notes

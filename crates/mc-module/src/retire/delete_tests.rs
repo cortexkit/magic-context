@@ -459,5 +459,5 @@ fn a_large_session_is_deleted_without_holding_the_lock_past_the_movers_window() 
         removed.longest_phase,
         crate::move_batches::write_window()
     );
-    assert_eq!(removed.rows >= 300_000, true, "{}", removed.rows);
+    assert!(removed.rows >= 300_000, "{}", removed.rows);
 }
