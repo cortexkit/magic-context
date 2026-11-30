@@ -2094,19 +2094,21 @@ impl Handler {
     async fn pack_preview_dispatch(
         &self,
         channel: u16,
-        request: &mut Value,
+        body: &[u8],
     ) -> Option<Result<Value, Refusal>> {
         use crate::memory_profile::PACK_CHANGE_PREVIEW;
-        let admitted = self
+        // Only the dedicated route inspects the body here. Session traffic
+        // can carry large frames and already has its own decoder.
+        if !self
             .pack_preview_bound
             .lock()
             .expect("pack preview routes")
-            .contains(&channel);
-        if !admitted {
-            return (request["method"] == PACK_CHANGE_PREVIEW)
-                .then(|| Err(Refusal::unknown_method(PACK_CHANGE_PREVIEW)));
+            .contains(&channel)
+        {
+            return None;
         }
-        let params = match crate::app_read::object(request, &["method", "params"])
+        let mut request = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        let params = match crate::app_read::object(&request, &["method", "params"])
             .and_then(|envelope| crate::app_read::string(envelope, "method"))
         {
             Ok(PACK_CHANGE_PREVIEW) => request["params"].take(),
@@ -2889,6 +2891,27 @@ impl ModuleHandler for Handler {
             );
             return BindDecision::accept();
         }
+        // Resolve agent-data before app and management admission. When
+        // agent-data is disabled, its internal service is treated as undeclared.
+        if self.module.agent_data_enabled() && agent_data_route(request) {
+            return match agent_data_admission(request) {
+                Ok(caller) => {
+                    self.agent_data_bound
+                        .lock()
+                        .expect("agent-data routes")
+                        .insert(request.handle.channel, caller);
+                    BindDecision::accept()
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target = ?request.target,
+                        principal = ?request.principal,
+                        "ck-mc refused an agent-data route at bind: only reserved:entorhinal may open one"
+                    );
+                    BindDecision::reject(error.code.as_str(), error.message)
+                }
+            };
+        }
         if matches!(&request.target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
         {
             // Bind before command and discovery admission: this connection
@@ -2936,29 +2959,6 @@ impl ModuleHandler for Handler {
                 );
                 return BindDecision::accept();
             }
-        }
-        // First: app admission below takes every other internal-service
-        // route and would judge Entorhinal as an app caller. With moves off
-        // an agent-data route goes on like a route to any service ck-mc
-        // does not declare, and is refused the same way.
-        if self.module.agent_data_enabled() && agent_data_route(request) {
-            return match agent_data_admission(request) {
-                Ok(caller) => {
-                    self.agent_data_bound
-                        .lock()
-                        .expect("agent-data routes")
-                        .insert(request.handle.channel, caller);
-                    BindDecision::accept()
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        target = ?request.target,
-                        principal = ?request.principal,
-                        "ck-mc refused an agent-data route at bind: only reserved:entorhinal may open one"
-                    );
-                    BindDecision::reject(error.code.as_str(), error.message)
-                }
-            };
         }
         if matches!(&request.target, RouteTarget::InternalService { service_id, .. } if service_id == crate::context_read::ROLE.0)
             || request
@@ -3103,13 +3103,7 @@ impl ModuleHandler for Handler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let started = Instant::now();
         let channel = ctx.route_handle().channel;
-        let (preview, attribution) = {
-            let mut request = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let attribution = request["method"] == crate::attribution::read::METHOD;
-            let preview = self.pack_preview_dispatch(channel, &mut request).await;
-            (preview, attribution)
-        };
-        let outcome = if let Some(answer) = preview {
+        let outcome = if let Some(answer) = self.pack_preview_dispatch(channel, &body).await {
             match answer {
                 Ok(result) => HandlerOutcome::Response(crate::app_read::result_bytes(result)),
                 Err(error) => match error.detail {
@@ -3126,10 +3120,7 @@ impl ModuleHandler for Handler {
             }
         } else if let Some(answer) = self.flow_request(channel, &body).await {
             answer
-        } else if let Some(answer) = attribution
-            .then(|| self.attribution_read(channel, &body))
-            .flatten()
-        {
+        } else if let Some(answer) = self.attribution_read(channel, &body) {
             answer
         } else if let Some(answer) = self.command(channel, &body).await {
             match answer {
