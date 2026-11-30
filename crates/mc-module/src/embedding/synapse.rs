@@ -47,10 +47,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::client::RunnerClient;
-
-#[path = "synapse_catalog_diagnostics.rs"]
-pub(crate) mod catalog_diagnostics;
-use catalog_diagnostics::Cause as DiagnosticCause;
+use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCause};
 
 /// The model a Synapse provider embeds with when `embedding.model` names
 /// none, or names one the module's catalog doesn't list. Synapse's own

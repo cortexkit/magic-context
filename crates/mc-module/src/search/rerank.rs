@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use tokio::time::Instant;
 
 use super::Hit;
-use crate::embedding::synapse::catalog_diagnostics::{self, Cause as DiagnosticCause};
+use crate::synapse_catalog::{self as catalog_diagnostics, Cause as DiagnosticCause};
 use crate::vault::{Keyed, Sent};
 
 /// The Synapse module a search reranks with when `rerank.module` names none.
