@@ -56,6 +56,10 @@ pub(crate) fn result_bytes(value: Value) -> Vec<u8> {
     serde_json::to_vec(&json!({"result":value})).expect("app reply JSON")
 }
 
+pub(crate) fn memory_packs(context: Option<&crate::memory_profile::MemoryContext>) -> Value {
+    json!({"project":crate::memory_categories::pack_state(context)})
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
     pub last_model: Option<String>,
@@ -1470,3 +1474,6 @@ mod compact_rows_tests;
 mod row_tests;
 #[cfg(test)]
 mod shared_rows_tests;
+
+#[cfg(test)]
+mod pack_tests;

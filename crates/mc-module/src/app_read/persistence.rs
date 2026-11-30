@@ -284,17 +284,25 @@ pub(crate) fn load(conn: &Connection) -> rusqlite::Result<Vec<Snapshot>> {
 }
 
 fn load_rows(conn: &Connection, key: &SessionRef) -> rusqlite::Result<Option<Snapshot>> {
-    let text: Option<String> = conn
+    let row: Option<(String, Option<String>)> = conn
         .query_row(
-            "SELECT header FROM app_read_headers WHERE runner=?1 AND harness=?2 AND session=?3",
+            "SELECT h.header, m.context FROM app_read_headers h
+               LEFT JOIN memory_contexts m USING (runner, harness, session)
+              WHERE h.runner=?1 AND h.harness=?2 AND h.session=?3",
             params![key.runner, key.harness, key.session],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some(text) = text else { return Ok(None) };
+    let Some((text, context)) = row else {
+        return Ok(None);
+    };
     let mut messages = conn.prepare("SELECT message_id,ordinal,at_ms,row FROM app_read_messages WHERE runner=?1 AND harness=?2 AND session=?3")?;
     let result = (|| -> Result<Snapshot, String> {
-        let h: Header = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let mut h: Header = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        if let Some(meta) = h.meta.as_object_mut() {
+            let context = context.and_then(|text| serde_json::from_str(&text).ok());
+            meta.insert("memory_packs".into(), super::memory_packs(context.as_ref()));
+        }
         let mut loaded = BTreeMap::new();
         let mut rows = messages
             .query(params![key.runner, key.harness, key.session])

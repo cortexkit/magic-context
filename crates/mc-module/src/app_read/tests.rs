@@ -1485,7 +1485,9 @@ async fn schema_four_app_read_snapshots_migrate_without_changing_reads() {
     // Both read the session's summary from the same `context.db`.
     let (_context, context_path, _) = summary_db(1);
     let before = AppRead::new(None, Some(context_path.clone()));
-    before.publish(snapshot.clone());
+    let mut live_snapshot = snapshot.clone();
+    live_snapshot.meta["memory_packs"] = super::memory_packs(None);
+    before.publish(live_snapshot);
     for session in ["s", "another"] {
         let mut saved = snapshot.clone();
         saved.key.session = session.into();

@@ -123,6 +123,7 @@ impl Session {
             reservation: None,
             image_outputs: std::collections::BTreeMap::new(),
             memory_context: None,
+            app_memory_packs: None,
             workspace_write_pending: false,
             authority: None,
             memory_categories: None,
@@ -212,6 +213,7 @@ impl Session {
                 Some(authority) => authority.categories.clone(),
                 None => crate::memory_categories::Categories::of_context(&context),
             });
+            self.app_memory_packs = Some(crate::app_read::memory_packs(Some(&context)));
             self.memory_context = Some(context);
             self.head_classes = None;
         }
@@ -547,6 +549,8 @@ impl Session {
         features: Features,
     ) {
         let started = std::time::Instant::now();
+        self.app_memory_packs
+            .get_or_insert_with(|| crate::app_read::memory_packs(None));
         let before = self.runner_reads.counts();
         let late = std::mem::take(&mut self.late_statements);
         self.set_up(client, settings, route, request, features)

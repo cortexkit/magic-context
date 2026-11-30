@@ -340,6 +340,9 @@ pub struct Session {
     /// first `ctx_memory` call if that comes first, and what its writes
     /// record from it.
     memory_context: Option<crate::memory_profile::MemoryContext>,
+    /// The small pack report published in the app snapshot, not a second
+    /// copy of the session's memory context.
+    app_memory_packs: Option<Value>,
     workspace_write_pending: bool,
     authority: Option<crate::memory_levels::Authority>,
     /// The categories of the memory profile `memory_context` resolves,
