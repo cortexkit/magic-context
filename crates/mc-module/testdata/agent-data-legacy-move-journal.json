@@ -1,0 +1,59 @@
+{
+  "format": "mc-agent-data-journal/1",
+  "cuts": {
+    "0123456789abcdef0123456789abcdef": {
+      "step": "released",
+      "refs": [
+        {
+          "ref_kind": "pi-session",
+          "ref": "s1"
+        }
+      ],
+      "receipts": {
+        "agent_data.export": {
+          "request": "{\"cutId\":\"0123456789abcdef0123456789abcdef\",\"refs\":[{\"ref\":\"s1\",\"ref_kind\":\"pi-session\"}]}",
+          "reply": "{\"items\":[{\"endOffset\":2872,\"sessionRef\":\"ea0ae29bb13b0fe0b53482b22a6fd57f\"}]}"
+        },
+        "agent_data.prepare": {
+          "request": "{\"cutId\":\"0123456789abcdef0123456789abcdef\",\"refs\":[{\"ref\":\"s1\",\"ref_kind\":\"pi-session\"}]}",
+          "reply": "{\"external\":[],\"items\":[{\"digest\":\"0d4716f2b6a7e1f67177d1528a054359afe0dde7b6420b7cb32bda5a83b58ea8\",\"endOffset\":2872,\"format\":\"mc-agent-data-session/1+context.db/113\",\"frozen\":true,\"ref\":\"s1\",\"ref_kind\":\"pi-session\",\"sessionRef\":\"ea0ae29bb13b0fe0b53482b22a6fd57f\",\"stream\":\"reserved:magic-context\"}]}"
+        },
+        "agent_data.release": {
+          "request": "{\"cutId\":\"0123456789abcdef0123456789abcdef\",\"holder\":\"mac-b\",\"holderBox\":\"00112233445566778899aabbccddeeff\",\"refs\":[{\"ref\":\"s1\",\"ref_kind\":\"pi-session\"}]}",
+          "reply": "{\"enforced\":true}"
+        }
+      },
+      "snapshots": {},
+      "undo_images": {},
+      "activate_request": null,
+      "prepared": [
+        {
+          "ref_kind": "pi-session",
+          "ref": "s1",
+          "runner": "thalamus-harness",
+          "harness": "pi",
+          "session": "s1",
+          "session_ref": "ea0ae29bb13b0fe0b53482b22a6fd57f",
+          "start": 0,
+          "end": 2872,
+          "digest": "0d4716f2b6a7e1f67177d1528a054359afe0dde7b6420b7cb32bda5a83b58ea8",
+          "body": "d5ff09f58d2f1ca5ac9d14f7d2c11823aee0706dcbf856e5022ed4c71172f015"
+        }
+      ]
+    }
+  },
+  "sessions": [
+    {
+      "runner": "thalamus-harness",
+      "harness": "pi",
+      "session": "s1",
+      "moving": null,
+      "released": {
+        "cut": "0123456789abcdef0123456789abcdef",
+        "holder": "mac-b",
+        "holder_box": "00112233445566778899aabbccddeeff"
+      },
+      "baseline": "d5ff09f58d2f1ca5ac9d14f7d2c11823aee0706dcbf856e5022ed4c71172f015"
+    }
+  ]
+}

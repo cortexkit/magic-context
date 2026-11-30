@@ -299,6 +299,9 @@ struct Fixture {
 #[path = "source_samples_tests.rs"]
 mod samples;
 
+#[path = "release_tests.rs"]
+mod release_tests;
+
 fn key(session: &str) -> SessionRef {
     SessionRef::new(RUNNER, HARNESS, session)
 }

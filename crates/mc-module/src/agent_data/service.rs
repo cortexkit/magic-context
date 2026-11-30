@@ -476,13 +476,20 @@ async fn run<H: Host>(host: &H, request: &Request, cut: Option<Cut>) -> Result<D
             source::export(host, export.cut_id.as_str(), &cut, &export.refs).await
         }
         Request::Release(release) => {
+            let contract::release::ReleaseTarget::Holder { holder, holder_box } = &release.target
+            else {
+                return Err(ErrorBody::new(
+                    RefusalCode::InvalidRequest,
+                    "This build of ck-mc does not accept archive releases.",
+                ));
+            };
             let cut = cut.expect("the step machine lets release run only after export");
             source::release(
                 host,
                 release.cut_id.as_str(),
                 &cut,
-                &release.holder,
-                release.holder_box.as_deref(),
+                holder,
+                holder_box.as_deref(),
             )
             .await
         }
