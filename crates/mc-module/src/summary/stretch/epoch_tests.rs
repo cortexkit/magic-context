@@ -166,6 +166,8 @@ fn the_113_rollback_forgets_only_the_prompt_epoch() {
     let db = seed(&path, Some("2"));
     assert_eq!(stretches(&db).len(), 5);
     drop(db);
+    // A current store goes back through 114 first.
+    crate::context_db::rollback_context_114(&path).unwrap();
     assert_eq!(crate::context_db::rollback_context_113(&path).unwrap(), 5);
     let conn = rusqlite::Connection::open(&path).unwrap();
     let metadata: Vec<(String, String)> = conn

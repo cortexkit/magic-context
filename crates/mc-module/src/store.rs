@@ -760,6 +760,12 @@ impl Store {
     /// The store's memory of its last save and of the texts it wrote is
     /// dropped too, since both may name rows that are gone.
     pub fn clear_session(&self, key: &SessionRef) -> Result<(), String> {
+        self.clear_session_counted(key).map(|_| ())
+    }
+
+    /// [`Self::clear_session`], returning how many rows went.
+    pub(crate) fn clear_session_counted(&self, key: &SessionRef) -> Result<u64, String> {
+        let mut removed = 0u64;
         let mut saved = self.last_saved.lock().expect("last saved session state");
         let mut cached = self.text_cache.lock().expect("store text cache");
         let mut connection = self.lock();
@@ -778,22 +784,22 @@ impl Store {
             .map_err(|e| e.to_string())?;
         for table in session_tables(&transaction).map_err(|e| e.to_string())? {
             let quoted = table.replace('"', "\"\"");
-            transaction
+            removed += transaction
                 .execute(
                     &format!(
                         "DELETE FROM \"{quoted}\" WHERE runner=?1 AND harness=?2 AND session=?3"
                     ),
                     params![key.runner, key.harness, key.session],
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())? as u64;
         }
         for id in &retired {
-            transaction
+            removed += transaction
                 .execute(
                     "DELETE FROM state_texts WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM state_text_refs WHERE id=?1)",
                     [id],
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())? as u64;
         }
         transaction
             .commit()
@@ -802,7 +808,32 @@ impl Store {
             *saved = None;
         }
         *cached = Default::default();
-        Ok(())
+        Ok(removed)
+    }
+
+    /// The runners under which this store holds a session with `harness`
+    /// and `session`, in any per-session table.
+    pub(crate) fn session_runners(&self, harness: &str, session: &str) -> Vec<String> {
+        let connection = self.lock();
+        let found = (|| {
+            let mut runners = BTreeSet::<String>::new();
+            for table in session_tables(&connection)? {
+                let quoted = table.replace('"', "\"\"");
+                let mut statement = connection.prepare_cached(&format!(
+                    "SELECT DISTINCT runner FROM \"{quoted}\" WHERE harness=?1 AND session=?2"
+                ))?;
+                for runner in statement
+                    .query_map(params![harness, session], |row| row.get::<_, String>(0))?
+                {
+                    runners.insert(runner?);
+                }
+            }
+            rusqlite::Result::Ok(runners.into_iter().collect::<Vec<String>>())
+        })();
+        found.unwrap_or_else(|error: rusqlite::Error| {
+            tracing::warn!(%session, %error, "ck-mc: session: reading which runners hold a session failed");
+            Vec::new()
+        })
     }
 
     pub fn load(&self, key: &SessionRef) -> Option<Durable> {

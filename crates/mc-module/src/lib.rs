@@ -132,6 +132,8 @@ pub mod reads;
 pub mod reduce;
 pub mod rekey;
 pub mod replica;
+/// Deleting a retired agent's chat data.
+pub(crate) mod retire;
 pub mod route;
 pub mod routing;
 pub mod run_ends;

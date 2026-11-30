@@ -1,0 +1,282 @@
+//! Removing copies of a retired session's text from other sessions' records
+//! of the summarizer's second turn.
+//!
+//! A second turn sends one prompt that can carry facts from several
+//! sessions of a project (a session's own and the project's backlog) and
+//! the chat excerpts of classification items, and the carrying session
+//! keeps that prompt and the model's reply in its `memory_stage_attempts`
+//! row (`request_json.prompt`, `reply_json.text`). A decision check keeps
+//! its prompt in `memory_check_attempts` (`request_json.prompt`). When a
+//! retired session's facts and excerpts are deleted, those copies are
+//! cleared too; every other member of the rows stays.
+//!
+//! The order closes every gap: the session's fact and item ids are
+//! collected and saved first ([`Material`]), then the facts are deleted and
+//! the excerpts cleared, and only then are the closed records found by the
+//! saved ids and cleared ([`closed`]). A stage that closed before the
+//! delete is found by that pass; a stage still open then loses a fact or an
+//! excerpt, and its own closing transaction clears it ([`after_close`]).
+//! The ids are saved in the store's metadata, not held in memory, because
+//! a delete cut off after the facts went must still find their copies when
+//! it runs again.
+
+use std::collections::BTreeSet;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The states of a second-turn stage that may still be sent or consumed.
+const OPEN: &str = "('reserved', 'sending', 'replied')";
+
+const SCRUB_STAGE: &str = "UPDATE memory_stage_attempts
+    SET request_json = CASE WHEN json_valid(request_json)
+                            THEN json_replace(request_json, '$.prompt', NULL) ELSE request_json END,
+        reply_json = CASE WHEN json_valid(reply_json)
+                          THEN json_replace(reply_json, '$.text', NULL) ELSE reply_json END";
+
+/// A retired session's material that other records may hold copies of.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Material {
+    pub facts: BTreeSet<i64>,
+    pub items: BTreeSet<i64>,
+    pub projects: BTreeSet<String>,
+}
+
+impl Material {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.facts.is_empty() && self.items.is_empty()
+    }
+}
+
+fn key(harness: &str, session: &str) -> String {
+    format!("retire_scrub:{}", serde_json::json!([harness, session]))
+}
+
+/// The session's facts (of its publications, in any state) and
+/// classification items as they are now, joined with what an earlier,
+/// cut-off run saved.
+pub(crate) fn collect(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Material> {
+    let mut material = saved(conn, harness, session)?.unwrap_or_default();
+    let mut facts = conn.prepare(
+        "SELECT f.id, f.project_path FROM memory_pending_facts f WHERE f.publication_id IN
+            (SELECT publication_id FROM memory_publications WHERE source_session_id = ?1)",
+    )?;
+    let mut rows = facts.query([session])?;
+    while let Some(row) = rows.next()? {
+        material.facts.insert(row.get(0)?);
+        material.projects.insert(row.get(1)?);
+    }
+    let mut items = conn.prepare(
+        "SELECT enqueue_sequence, project_path FROM memory_classification_items WHERE source_session_id = ?1",
+    )?;
+    let mut rows = items.query([session])?;
+    while let Some(row) = rows.next()? {
+        material.items.insert(row.get(0)?);
+        material.projects.insert(row.get(1)?);
+    }
+    Ok(material)
+}
+
+/// What an earlier run saved for the session, if it did.
+pub(crate) fn saved(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Option<Material>> {
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_migrations_meta WHERE key = ?1",
+            [key(harness, session)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(text.and_then(|text| serde_json::from_str(&text).ok()))
+}
+
+/// Save the material before any of it is deleted.
+pub(crate) fn save(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+    material: &Material,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![
+            key(harness, session),
+            serde_json::to_string(material).expect("material is JSON")
+        ],
+    )
+    .map(|_| ())
+}
+
+/// Forget the saved material once every copy is cleared.
+pub(crate) fn forget(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM schema_migrations_meta WHERE key = ?1",
+        [key(harness, session)],
+    )
+    .map(|_| ())
+}
+
+/// The rows to clear: closed second-turn stages of other sessions that
+/// carried one of the material's facts or items, and closed decision checks
+/// of other sessions about one of its facts. Read without the write lock;
+/// `session` and `harness` name the retired session.
+pub(crate) fn closed(
+    conn: &Connection,
+    session: &str,
+    harness: &str,
+    material: &Material,
+) -> rusqlite::Result<(Vec<i64>, Vec<i64>)> {
+    if material.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    // Only stages of the projects the material belongs to can carry it.
+    // Each candidate's lists are read as small values; its prompt is never
+    // copied out.
+    let projects = serde_json::to_string(&material.projects).expect("projects are JSON");
+    let mut stages = Vec::new();
+    let mut statement = conn.prepare(&format!(
+        "SELECT rowid, json_extract(request_json, '$.factAttempts'), json_extract(request_json, '$.items'),
+                json_extract(request_json, '$.itemsHeldForAccount')
+           FROM memory_stage_attempts
+          WHERE stage = 'turn_two' AND state NOT IN {OPEN}
+            AND NOT (session_id = ?1 AND harness = ?2)
+            AND project_path IN (SELECT value FROM json_each(?3))
+            AND json_valid(request_json)
+            AND (json_extract(request_json, '$.prompt') IS NOT NULL
+                 OR (json_valid(reply_json) AND json_extract(reply_json, '$.text') IS NOT NULL))"
+    ))?;
+    let mut rows = statement.query(params![session, harness, projects])?;
+    while let Some(row) = rows.next()? {
+        let carried = carried(
+            row.get::<_, Option<String>>(1)?.as_deref(),
+            row.get::<_, Option<String>>(2)?.as_deref(),
+            row.get::<_, Option<String>>(3)?.as_deref(),
+        );
+        if carried.0.iter().any(|fact| material.facts.contains(fact))
+            || carried.1.iter().any(|item| material.items.contains(item))
+        {
+            stages.push(row.get(0)?);
+        }
+    }
+    let checks = if material.facts.is_empty() {
+        Vec::new()
+    } else {
+        let facts = serde_json::to_string(&material.facts).expect("ids are JSON");
+        conn.prepare(
+            "SELECT rowid FROM memory_check_attempts
+              WHERE state <> 'in_flight' AND NOT (session_id = ?1 AND harness = ?2)
+                AND json_valid(decision_key)
+                AND json_extract(decision_key, '$[1]') IN (SELECT value FROM json_each(?3))
+                AND json_valid(request_json) AND json_extract(request_json, '$.prompt') IS NOT NULL",
+        )?
+        .query_map(params![session, harness, facts], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    Ok((stages, checks))
+}
+
+/// The fact ids and classification item ids a stage's request carried.
+fn carried(
+    fact_attempts: Option<&str>,
+    items: Option<&str>,
+    held: Option<&str>,
+) -> (Vec<i64>, Vec<i64>) {
+    let parse = |text: Option<&str>| text.and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let facts = parse(fact_attempts)
+        .and_then(|value| {
+            value
+                .as_object()
+                .map(|map| map.keys().filter_map(|key| key.parse().ok()).collect())
+        })
+        .unwrap_or_default();
+    let items = [items, held]
+        .into_iter()
+        .filter_map(parse)
+        .filter_map(|value| value.as_array().cloned())
+        .flatten()
+        .filter_map(|item| item.as_i64())
+        .collect();
+    (facts, items)
+}
+
+/// Clear one closed stage's prompt and reply text. Returns whether it
+/// changed; a stage that opened again in between is left alone.
+pub(crate) fn scrub_stage(conn: &Connection, rowid: i64) -> rusqlite::Result<usize> {
+    conn.prepare_cached(&format!(
+        "{SCRUB_STAGE} WHERE rowid = ?1 AND state NOT IN {OPEN}"
+    ))?
+    .execute([rowid])
+}
+
+/// Clear one closed decision check's prompt.
+pub(crate) fn scrub_check(conn: &Connection, rowid: i64) -> rusqlite::Result<usize> {
+    conn.prepare_cached(
+        "UPDATE memory_check_attempts
+            SET request_json = json_replace(request_json, '$.prompt', NULL)
+          WHERE rowid = ?1 AND state <> 'in_flight' AND json_valid(request_json)",
+    )?
+    .execute([rowid])
+}
+
+/// Called in the transaction that closes a second-turn stage: when the
+/// stage lost material of a retired session while it was open (a fact it
+/// sent is gone, or a classification item it carried lost its excerpt),
+/// clear its prompt and reply text, which hold copies of that material.
+/// Nothing else clears a fact or an excerpt, so a stage that lost neither
+/// is left as it is.
+pub(crate) fn after_close(conn: &Connection, stage: &str) -> rusqlite::Result<bool> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.factAttempts') END,
+                    CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.items') END,
+                    CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.itemsHeldForAccount') END
+               FROM memory_stage_attempts WHERE stage_key = ?1 AND stage = 'turn_two'",
+            [stage],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((facts, items, held)) = row else {
+        return Ok(false);
+    };
+    let (facts, items) = carried(facts.as_deref(), items.as_deref(), held.as_deref());
+    let mut lost = false;
+    for fact in facts {
+        let exists: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_pending_facts WHERE id = ?1)",
+            [fact],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            lost = true;
+            break;
+        }
+    }
+    if !lost {
+        for item in items {
+            let cleared: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_classification_items
+                                WHERE enqueue_sequence = ?1 AND excerpt IS NULL)",
+                [item],
+                |row| row.get(0),
+            )?;
+            if cleared {
+                lost = true;
+                break;
+            }
+        }
+    }
+    if !lost {
+        return Ok(false);
+    }
+    conn.execute(&format!("{SCRUB_STAGE} WHERE stage_key = ?1"), [stage])?;
+    Ok(true)
+}

@@ -20,6 +20,13 @@ mod fts;
 /// install's lock measurement reports it beside its transactions.
 #[cfg(all(test, feature = "context-db-timing"))]
 pub(crate) use checkpoints::WRITE_WINDOW;
+pub(crate) use checkpoints::Writer;
+
+/// The mover's write window, for tests that hold other writers to it.
+#[cfg(test)]
+pub(crate) fn write_window() -> std::time::Duration {
+    checkpoints::WRITE_WINDOW
+}
 pub(crate) use fts::ordinal_update;
 
 const BATCH_WRITES: usize = 32;
@@ -27,12 +34,12 @@ const DISCOVERY_ROWS: usize = 512;
 
 // Tests can fix the write-loop clock; production always reads the real clock.
 #[cfg(not(test))]
-fn write_window_open(started: std::time::Instant) -> bool {
+pub(crate) fn write_window_open(started: std::time::Instant) -> bool {
     started.elapsed() < checkpoints::WRITE_WINDOW
 }
 
 #[cfg(test)]
-fn write_window_open(started: std::time::Instant) -> bool {
+pub(crate) fn write_window_open(started: std::time::Instant) -> bool {
     crate::move_in::tests::writer::write_window_open(started, checkpoints::WRITE_WINDOW)
 }
 

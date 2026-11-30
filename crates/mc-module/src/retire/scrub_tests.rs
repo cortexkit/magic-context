@@ -1,0 +1,305 @@
+//! Clearing copies of a retired session's facts and excerpts from other
+//! sessions' second-turn records.
+
+use rusqlite::{params, Connection};
+use serde_json::{json, Value};
+
+use super::fixture_tests::{seed_session, store, GONE, HARNESS, OTHER, PROJECT};
+use crate::retire::delete::{delete_session, interrupt};
+use crate::retire::scrub::after_close;
+
+fn fact(conn: &Connection, session: &str) -> i64 {
+    conn.query_row(
+        "SELECT MIN(id) FROM memory_pending_facts WHERE publication_id = 'pub-' || ?1",
+        [session],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn item(conn: &Connection, session: &str) -> i64 {
+    conn.query_row(
+        "SELECT enqueue_sequence FROM memory_classification_items WHERE source_session_id = ?1",
+        [session],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// A second-turn stage carried by the other session, holding `facts` and
+/// `items`, in `state`.
+fn stage(conn: &Connection, key: &str, state: &str, facts: &[i64], items: &[i64]) {
+    let attempts: serde_json::Map<String, Value> = facts
+        .iter()
+        .map(|fact| (fact.to_string(), json!(0)))
+        .collect();
+    let request = json!({
+        "model": {"id": "m"},
+        "factAttempts": attempts,
+        "items": items,
+        "lexicalOnly": false,
+        "prompt": "facts and excerpts as sent",
+        "memoryPack": "swe",
+    });
+    conn.execute(
+        "INSERT INTO memory_stage_attempts (stage_key, project_path, publication_id, run_attempt, stage,
+             session_id, harness, carrier, state, request_json, reply_json, started_at)
+         VALUES (?1, ?2, ?3,
+                 (SELECT COALESCE(MAX(run_attempt), 0) + 1 FROM memory_stage_attempts WHERE publication_id = ?3),
+                 'turn_two', ?4, ?5, 'ck-mc', ?6, ?7, ?8, 5)",
+        params![
+            key,
+            PROJECT,
+            format!("pub-{OTHER}"),
+            OTHER,
+            HARNESS,
+            state,
+            request.to_string(),
+            json!({"text": "the model's reply", "lengthCapped": false}).to_string()
+        ],
+    )
+    .unwrap();
+}
+
+fn stage_row(conn: &Connection, key: &str) -> (Value, Value) {
+    let (request, reply): (String, String) = conn
+        .query_row(
+            "SELECT request_json, reply_json FROM memory_stage_attempts WHERE stage_key = ?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    (
+        serde_json::from_str(&request).unwrap(),
+        serde_json::from_str(&reply).unwrap(),
+    )
+}
+
+fn raw(conn: &Connection, key: &str) -> String {
+    conn.query_row(
+        "SELECT request_json || reply_json || state FROM memory_stage_attempts WHERE stage_key = ?1",
+        [key],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+fn seeded(dir: &std::path::Path) -> Connection {
+    let conn = store(dir);
+    assert!(seed_session(&conn, GONE, HARNESS, 2).is_empty());
+    assert!(seed_session(&conn, OTHER, HARNESS, 2).is_empty());
+    conn
+}
+
+/// Close a stage the way the second turn's closing paths do: change its
+/// state and clear it in the same transaction.
+fn close(conn: &mut Connection, key: &str, state: &str) -> bool {
+    let tx = conn.transaction().unwrap();
+    tx.execute(
+        "UPDATE memory_stage_attempts SET state = ?2 WHERE stage_key = ?1",
+        params![key, state],
+    )
+    .unwrap();
+    let scrubbed = after_close(&tx, key).unwrap();
+    tx.commit().unwrap();
+    scrubbed
+}
+
+#[test]
+fn a_closed_stage_that_carried_the_sessions_fact_loses_only_its_texts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = seeded(dir.path());
+    let (gone_fact, other_fact) = (fact(&conn, GONE), fact(&conn, OTHER));
+    stage(&conn, "mixed", "resolved", &[gone_fact, other_fact], &[]);
+    stage(&conn, "items", "revoked", &[other_fact], &[item(&conn, GONE)]);
+    stage(&conn, "clean", "resolved", &[other_fact], &[item(&conn, OTHER)]);
+    let (request_before, _) = stage_row(&conn, "mixed");
+    let clean_before = raw(&conn, "clean");
+
+    let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
+    assert_eq!(removed.scrubbed, 2);
+
+    for key in ["mixed", "items"] {
+        let (request, reply) = stage_row(&conn, key);
+        assert_eq!(request["prompt"], Value::Null, "{key}");
+        assert_eq!(reply["text"], Value::Null, "{key}");
+        assert_eq!(reply["lengthCapped"], false, "{key}");
+    }
+    let (request, _) = stage_row(&conn, "mixed");
+    for member in ["model", "factAttempts", "items", "lexicalOnly", "memoryPack"] {
+        assert_eq!(request[member], request_before[member], "{member}");
+    }
+    assert_eq!(raw(&conn, "clean"), clean_before);
+    // The saved ids are gone with the copies.
+    let left: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM schema_migrations_meta WHERE key LIKE 'retire_scrub:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+
+    // Running again changes nothing.
+    let mixed = raw(&conn, "mixed");
+    let again = delete_session(&mut conn, HARNESS, GONE).unwrap();
+    assert_eq!((again.rows, again.scrubbed), (0, 0));
+    assert_eq!(raw(&conn, "mixed"), mixed);
+}
+
+#[test]
+fn an_open_stage_is_left_at_delete_and_cleared_when_it_closes() {
+    for state in ["reserved", "sending", "replied"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = seeded(dir.path());
+        let gone_fact = fact(&conn, GONE);
+        stage(&conn, "open", state, &[gone_fact], &[]);
+        let before = raw(&conn, "open");
+        delete_session(&mut conn, HARNESS, GONE).unwrap();
+        assert_eq!(raw(&conn, "open"), before, "{state}");
+        assert!(close(&mut conn, "open", "revoked"), "{state}");
+        let (request, reply) = stage_row(&conn, "open");
+        assert_eq!(request["prompt"], Value::Null);
+        assert_eq!(reply["text"], Value::Null);
+    }
+}
+
+/// An open stage that held only the session's classification item is
+/// cleared when it closes normally.
+#[test]
+fn an_open_stage_with_only_the_sessions_item_is_cleared_when_it_resolves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = seeded(dir.path());
+    let other_fact = fact(&conn, OTHER);
+    stage(&conn, "open", "replied", &[other_fact], &[item(&conn, GONE)]);
+    delete_session(&mut conn, HARNESS, GONE).unwrap();
+    assert!(close(&mut conn, "open", "resolved"));
+    assert_eq!(stage_row(&conn, "open").0["prompt"], Value::Null);
+}
+
+/// A stage that closes while the delete runs, before the session's facts
+/// are deleted, finds nothing missing when it closes; the pass after the
+/// facts are deleted still finds it by the saved ids.
+#[test]
+fn a_stage_that_closes_before_the_facts_go_is_cleared_by_the_pass_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = seeded(dir.path());
+    let gone_fact = fact(&conn, GONE);
+    stage(&conn, "late", "replied", &[gone_fact], &[]);
+    // Cut the delete off after its first batch: the ids are saved and the
+    // fact links are gone, but the facts themselves are still there.
+    interrupt::after(1);
+    assert_eq!(delete_session(&mut conn, HARNESS, GONE).unwrap_err(), "interrupted");
+    let facts_left: i64 = conn
+        .query_row("SELECT count(*) FROM memory_pending_facts WHERE id = ?1", [gone_fact], |row| row.get(0))
+        .unwrap();
+    assert_eq!(facts_left, 1);
+    // The stage closes now and finds its fact still there.
+    assert!(!close(&mut conn, "late", "resolved"));
+    assert!(stage_row(&conn, "late").0["prompt"].is_string());
+    // The delete runs again, from the top, and clears it.
+    let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
+    assert_eq!(removed.scrubbed, 1);
+    assert_eq!(stage_row(&conn, "late").0["prompt"], Value::Null);
+}
+
+#[test]
+fn a_closed_check_about_the_sessions_fact_loses_its_prompt_and_keeps_its_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = seeded(dir.path());
+    let (gone_fact, other_fact) = (fact(&conn, GONE), fact(&conn, OTHER));
+    for (key, fact, state) in [
+        ("about-gone", gone_fact, "resolved"),
+        ("about-other", other_fact, "resolved"),
+        ("in-flight", gone_fact, "in_flight"),
+    ] {
+        conn.execute(
+            "INSERT INTO memory_check_attempts (check_key, decision_key, session_id, harness, kind,
+                 operand_ids_json, input_hash, request_profile_hash, request_json, reply_json, state, started_at)
+             VALUES (?1, ?2, ?3, ?4, 'merge', '[]', 'h', 'p', ?5, '{\"verdict\":\"yes\"}', ?6, 1)",
+            params![
+                key,
+                json!([PROJECT, fact, 0, 0, [], "stage"]).to_string(),
+                OTHER,
+                HARNESS,
+                json!({"kind": "merge", "prompt": "the fact's text"}).to_string(),
+                state
+            ],
+        )
+        .unwrap();
+    }
+    delete_session(&mut conn, HARNESS, GONE).unwrap();
+    let rows: Vec<(String, String, String)> = conn
+        .prepare("SELECT check_key, request_json, reply_json FROM memory_check_attempts
+          WHERE session_id = ?1 AND check_key IN ('about-gone', 'about-other', 'in-flight') ORDER BY 1")
+        .unwrap()
+        .query_map([OTHER], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let prompt = |row: &(String, String, String)| {
+        serde_json::from_str::<Value>(&row.1).unwrap()["prompt"].clone()
+    };
+    assert_eq!(rows[0].0, "about-gone");
+    assert_eq!(prompt(&rows[0]), Value::Null);
+    assert_eq!(rows[0].2, "{\"verdict\":\"yes\"}");
+    assert_eq!(rows[1].0, "about-other");
+    assert_eq!(prompt(&rows[1]), "the fact's text");
+    assert_eq!(rows[2].0, "in-flight");
+    assert_eq!(prompt(&rows[2]), "the fact's text");
+}
+
+/// A stage of another session that holds a fact of the retired session and
+/// one of its own, open when the delete runs: the delete completes, and when
+/// the stage's reply is checked before being consumed it is revoked without
+/// charging an attempt, its own fact is retryable again, nothing of the
+/// retired session comes back, and its texts are cleared.
+#[test]
+fn the_seconds_turns_revoke_after_a_retire_is_uncharged_and_recreates_nothing() {
+    for state in ["reserved", "sending", "replied"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = seeded(dir.path());
+        let (gone_fact, other_fact) = (fact(&conn, GONE), fact(&conn, OTHER));
+        stage(&conn, "open", state, &[gone_fact, other_fact], &[]);
+        for fact in [gone_fact, other_fact] {
+            conn.execute(
+                "UPDATE memory_pending_facts SET state = 'in_flight', reserved_stage_key = 'open' WHERE id = ?1",
+                [fact],
+            )
+            .unwrap();
+        }
+        let attempts_before: i64 = conn
+            .query_row("SELECT fact_attempts FROM memory_pending_facts WHERE id = ?1", [other_fact], |row| row.get(0))
+            .unwrap();
+        delete_session(&mut conn, HARNESS, GONE).unwrap();
+
+        assert!(
+            crate::summary::two_pass::turn_two::consume_check_for_tests(&mut conn, "open").unwrap(),
+            "{state}"
+        );
+        let (fact_state, attempts): (String, i64) = conn
+            .query_row(
+                "SELECT state, fact_attempts FROM memory_pending_facts WHERE id = ?1",
+                [other_fact],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((fact_state.as_str(), attempts), ("retryable", attempts_before), "{state}");
+        for (table, column) in [
+            ("memory_publications", "source_session_id"),
+            ("memory_fact_blocks", "source_session_id"),
+        ] {
+            let left: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table} WHERE {column} = ?1"), [GONE], |row| row.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "{state}: {table}");
+        }
+        let gone_facts: i64 = conn
+            .query_row("SELECT count(*) FROM memory_pending_facts WHERE publication_id = 'pub-' || ?1", [GONE], |row| row.get(0))
+            .unwrap();
+        assert_eq!(gone_facts, 0, "{state}");
+        let (request, reply) = stage_row(&conn, "open");
+        assert_eq!(request["prompt"], Value::Null, "{state}");
+        assert_eq!(reply["text"], Value::Null, "{state}");
+    }
+}

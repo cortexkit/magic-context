@@ -35,6 +35,15 @@ pub struct MemoryContext {
     pub snapshot_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub catalog_generations: Vec<Value>,
+    /// Entorhinal refused the session's agent as gone (retired or merged)
+    /// when this context was resolved. Such a session is not recorded for
+    /// the agent again ([`crate::retire::record_setup`]): its chats were
+    /// deleted with the agent. Left out of the stored JSON when false, so a
+    /// context stored before this field existed reads and writes the same
+    /// bytes. Set only from a fresh refusal; it goes when the context is
+    /// resolved again from an answer that is not `gone`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_gone: bool,
 }
 
 pub(crate) fn resolve(
@@ -60,6 +69,7 @@ pub(crate) fn resolve(
         stamp: Value::Null,
         snapshot_digest: None,
         catalog_generations: vec![],
+        agent_gone: false,
     };
     let ContextAnswer::Answer(reply) = project else {
         select(

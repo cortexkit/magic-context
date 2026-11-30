@@ -31,6 +31,11 @@ const ROLLBACK_USAGE: &str = "Usage: ck-mc rollback-context-113 --db PATH [--che
                               An older build can still replay a history block containing super summaries until that session's next full rebuild; the apps cannot name those texts until then.\n\
                               --check verifies the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it.\n\
                               Stop every program using the store before running this command.";
+const ROLLBACK_114_USAGE: &str = "Usage: ck-mc rollback-context-114 --db PATH [--check]\n\
+                              Downgrade context.db from schema 114 to 113, dropping the record of which agent each session belongs to; a 114 build records it again.\n\
+                              Run it before rollback-context-113 when going back further.\n\
+                              --check verifies the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it.\n\
+                              Stop every program using the store before running this command.";
 
 /// An error that names a store path a person may need to copy from stderr.
 struct CliPathRefusal(String);
@@ -67,6 +72,18 @@ fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     {
         return Ok(mc_module::summary::history_lab::run(args.skip(1)));
     }
+    if command.as_deref() == Some(std::ffi::OsStr::new("rollback-context-114")) {
+        return Ok(match rollback_context_114(args) {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("ck-mc rollback-context-114: {message}");
+                ExitCode::FAILURE
+            }
+        });
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("rollback-context-113")) {
         return Ok(match rollback_context_113(args) {
             Ok(message) => {
@@ -88,26 +105,9 @@ fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
 fn rollback_context_113(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
     use mc_module::context_db;
 
-    let mut args = args.into_iter();
-    let mut path = None;
-    let mut check = false;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(ROLLBACK_USAGE.into()),
-            Some("--db") if path.is_none() => {
-                let value = args
-                    .next()
-                    .filter(|value| {
-                        !value.is_empty() && !value.as_encoded_bytes().starts_with(b"-")
-                    })
-                    .ok_or(ROLLBACK_USAGE)?;
-                path = Some(PathBuf::from(value));
-            }
-            Some("--check") if !check => check = true,
-            _ => return Err(ROLLBACK_USAGE.into()),
-        }
-    }
-    let path = path.ok_or(ROLLBACK_USAGE)?;
+    let Some((path, check)) = rollback_args(args, ROLLBACK_USAGE)? else {
+        return Ok(ROLLBACK_USAGE.into());
+    };
     if check {
         context_db::check_rollback_context_113(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -123,6 +123,57 @@ fn rollback_context_113(args: impl IntoIterator<Item = OsString>) -> Result<Stri
             path.display()
         ))
     }
+}
+
+fn rollback_context_114(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
+    use mc_module::context_db;
+
+    let Some((path, check)) = rollback_args(args, ROLLBACK_114_USAGE)? else {
+        return Ok(ROLLBACK_114_USAGE.into());
+    };
+    if check {
+        context_db::check_rollback_context_114(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(format!(
+            "{}: would downgrade schema 114 to 113 and drop session_agent",
+            path.display()
+        ))
+    } else {
+        let dropped = context_db::rollback_context_114(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(format!(
+            "{}: downgraded schema 114 to 113; dropped {dropped} session_agent rows",
+            path.display()
+        ))
+    }
+}
+
+/// A rollback command's `--db PATH` and `--check`; `None` when it asked
+/// for help.
+fn rollback_args(
+    args: impl IntoIterator<Item = OsString>,
+    usage: &str,
+) -> Result<Option<(PathBuf, bool)>, String> {
+    let mut args = args.into_iter();
+    let mut path = None;
+    let mut check = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(None),
+            Some("--db") if path.is_none() => {
+                let value = args
+                    .next()
+                    .filter(|value| {
+                        !value.is_empty() && !value.as_encoded_bytes().starts_with(b"-")
+                    })
+                    .ok_or(usage)?;
+                path = Some(PathBuf::from(value));
+            }
+            Some("--check") if !check => check = true,
+            _ => return Err(usage.into()),
+        }
+    }
+    Ok(Some((path.ok_or(usage)?, check)))
 }
 
 fn run_module_cli(started: tokio::time::Instant) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -374,8 +425,12 @@ async fn serve(
     // An install a move started before a crash is finished in every build:
     // its sessions are refused until it is.
     module.spawn_move_recovery();
+    // A retired agent's chats are deleted here; the check follows
+    // Entorhinal's agent-identity marker.
+    let retire_watch = module.spawn_retire(Arc::clone(&bus));
     let result = serve.await;
     drop(registry_watch);
+    drop(retire_watch);
     tokio::join!(bus.close_retiring(), async {
         if let Some(replica) = replica {
             replica.stop().await;
@@ -537,13 +592,30 @@ mod rollback_tests {
     }
 
     #[test]
-    fn rollback_check_on_113_does_not_change_the_store() {
+    fn rollback_check_on_114_then_113_does_not_change_the_store() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.db");
         drop(ContextDb::create(&path).unwrap());
         let before = std::fs::read(&path).unwrap();
         let db = || ["--db".into(), path.clone().into_os_string()];
 
+        let output = rollback_context_114(db().into_iter().chain(["--check".into()])).unwrap();
+        assert!(
+            output.contains("would downgrade schema 114 to 113"),
+            "{output}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let error = rollback_context_113(db().into_iter().chain(["--check".into()])).unwrap_err();
+        assert!(error.contains("found 114"), "{error}");
+
+        let output = rollback_context_114(db()).unwrap();
+        assert!(
+            output.contains("downgraded schema 114 to 113; dropped 0 session_agent rows"),
+            "{output}"
+        );
+        let error = rollback_context_114(db().into_iter().chain(["--check".into()])).unwrap_err();
+        assert!(error.contains("found 113"), "{error}");
+        let before = std::fs::read(&path).unwrap();
         let output = rollback_context_113(db().into_iter().chain(["--check".into()])).unwrap();
         assert!(
             output.contains("would downgrade schema 113 to 112"),
@@ -576,6 +648,13 @@ mod rollback_tests {
 
     #[test]
     fn rollback_without_db_refuses_with_usage() {
+        let error = rollback_context_114([]).unwrap_err();
+        assert!(
+            error.contains("Usage: ck-mc rollback-context-114 --db PATH"),
+            "{error}"
+        );
+        let output = rollback_context_114(["--help".into()]).unwrap();
+        assert!(output.contains("before rollback-context-113"), "{output}");
         let error = rollback_context_113([]).unwrap_err();
         assert!(
             error.contains("Usage: ck-mc rollback-context-113 --db PATH"),

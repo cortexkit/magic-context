@@ -883,8 +883,27 @@ fn charge_stage(
         "UPDATE memory_stage_attempts SET state = ?2 WHERE stage_key = ?1 AND state IN ('reserved', 'sending', 'replied')",
         params![stage, state],
     )?;
+    // A retired session's material it held is gone: its copies go too.
+    crate::retire::scrub::after_close(&tx, stage)?;
     tx.commit()?;
     Ok(true)
+}
+
+/// The checks a reply goes through before it is consumed, and the revoke
+/// it leads to, for the retire's tests: a stage that lost a retired
+/// session's fact is revoked uncharged.
+#[cfg(test)]
+pub(crate) fn consume_check_for_tests(conn: &mut Connection, stage: &str) -> rusqlite::Result<bool> {
+    let request: Value = conn.query_row(
+        "SELECT request_json FROM memory_stage_attempts WHERE stage_key = ?1",
+        params![stage],
+        |row| row.get::<_, String>(0),
+    )
+    .map(|text| serde_json::from_str(&text).unwrap_or(Value::Null))?;
+    if reservations_intact(conn, stage, &request)? {
+        return Ok(false);
+    }
+    revoke(conn, stage, false)
 }
 
 /// Revoke an open stage: its facts go back to `retryable` without spending
@@ -919,6 +938,8 @@ fn revoke(conn: &mut Connection, stage: &str, items_unsent: bool) -> rusqlite::R
          WHERE reserved_stage_key = ?1 AND state = 'in_flight'",
         params![stage],
     )?;
+    // A retired session's material it held is gone: its copies go too.
+    crate::retire::scrub::after_close(&tx, stage)?;
     tx.commit()?;
     Ok(true)
 }
@@ -1208,6 +1229,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         "UPDATE memory_stage_attempts SET state = 'resolved' WHERE stage_key = ?1 AND state = 'replied'",
                         params![stage],
                     )?;
+                    // A retired session's material it held is gone: its
+                    // copies go too.
+                    crate::retire::scrub::after_close(&tx, stage)?;
                 }
                 tx.commit()
             })

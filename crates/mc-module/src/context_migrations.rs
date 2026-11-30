@@ -31,9 +31,10 @@ mod catch_up_tests;
 pub const PLUGIN_SCHEMA_VERSION: u32 = crate::context_db::PLUGIN_SCHEMA_VERSION;
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 113;
+pub const SCHEMA_VERSION: u32 = 114;
 
 const HISTORY_STRETCHES_VERSION: i64 = 113;
+const SESSION_AGENT_VERSION: i64 = 114;
 
 struct Migration {
     version: u32,
@@ -95,7 +96,67 @@ const MIGRATIONS: &[Migration] = &[
         rebuilds_referenced_table: false,
         up: history_stretches_113,
     },
+    Migration {
+        version: SESSION_AGENT_VERSION as u32,
+        description: "which agent each session belongs to",
+        rebuilds_referenced_table: false,
+        up: session_agent_114,
+    },
 ];
+
+/// Check whether the offline rollback from schema 114 to 113 can run.
+pub fn check_rollback_context_114(path: &Path) -> Result<(), String> {
+    let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    check_rollback_114(&tx)
+}
+
+/// Downgrade an existing store from schema 114 to 113, returning the number
+/// of `session_agent` rows dropped. Only the table goes: a 113 build never
+/// reads it, and a later 114 build records its sessions again. Every program
+/// using the store must be stopped.
+pub fn rollback_context_114(path: &Path) -> Result<i64, String> {
+    let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|error| error.to_string())?;
+    check_rollback_114(&tx)?;
+    let rows = tx
+        .query_row("SELECT count(*) FROM session_agent", [], |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    tx.execute("DROP TABLE session_agent", [])
+        .map_err(|error| error.to_string())?;
+    let removed = tx
+        .execute(
+            "DELETE FROM schema_migrations WHERE version = ?1",
+            [SESSION_AGENT_VERSION],
+        )
+        .map_err(|error| error.to_string())?;
+    if removed != 1 {
+        return Err("could not remove schema migration 114".into());
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    Ok(rows)
+}
+
+fn check_rollback_114(conn: &Connection) -> Result<(), String> {
+    let found = live_schema_version(conn).map_err(|error| error.to_string())?;
+    if found != SESSION_AGENT_VERSION {
+        return Err(format!("expected schema version 114, found {found}"));
+    }
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+                            WHERE type = 'table' AND name = 'session_agent')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !has_table {
+        return Err("session_agent is missing".into());
+    }
+    Ok(())
+}
 
 /// Check whether the offline rollback from schema 113 to 112 can run.
 pub fn check_rollback_context_113(path: &Path) -> Result<(), String> {
@@ -1103,6 +1164,34 @@ fn history_stretches_113(tx: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// `session_agent`: which agent each session belongs to, so that when the
+/// agent is retired its chats can be found and deleted without depending
+/// on how long Entorhinal keeps its own list of the agent's sessions
+/// ([`crate::retire`]). One row per session, written once; only a merge
+/// changes `agent_id`. `gone_seen_at` is when a check first saw the agent
+/// retired, null otherwise.
+fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE session_agent (
+             runner TEXT NOT NULL,
+             harness TEXT NOT NULL,
+             session TEXT NOT NULL,
+             agent_id TEXT NOT NULL,
+             -- A record only: every session of a retired agent is deleted
+             -- whatever its role, and no code decides anything by it.
+             role TEXT NOT NULL CHECK (role IN ('head', 'delegated')),
+             first_seen_at INTEGER NOT NULL,
+             gone_seen_at INTEGER,
+             PRIMARY KEY (runner, harness, session)
+         );
+         CREATE INDEX idx_session_agent_agent_id ON session_agent (agent_id);",
+    )
+}
+
+#[cfg(test)]
+#[path = "context_migrations_114_tests.rs"]
+mod tests_114;
+
 #[cfg(test)]
 mod tests_113 {
     use super::*;
@@ -1183,7 +1272,7 @@ mod tests_113 {
             start.elapsed()
         );
         db.with_connection(|conn| {
-            assert_eq!(live_schema_version(conn).unwrap(), 113);
+            assert_eq!(live_schema_version(conn).unwrap(), i64::from(SCHEMA_VERSION));
             assert!(has_table(conn));
             assert_eq!(
                 conn.query_row("SELECT count(*) FROM compartments", [], |row| row
@@ -1199,7 +1288,7 @@ mod tests_113 {
         let dir = tempfile::tempdir().unwrap();
         let db = ContextDb::create(&dir.path().join("context.db")).unwrap();
         db.with_connection(|conn| {
-            assert_eq!(live_schema_version(conn).unwrap(), 113);
+            assert_eq!(live_schema_version(conn).unwrap(), i64::from(SCHEMA_VERSION));
             let columns = conn
                 .prepare(
                     "SELECT name, type, \"notnull\", COALESCE(dflt_value, ''), pk
@@ -1278,7 +1367,7 @@ mod tests_113 {
                 .collect::<rusqlite::Result<Vec<_>>>().unwrap()
         };
         let before = snapshot(&conn);
-        assert_eq!(upgrade(&mut conn, 112).unwrap(), 113);
+        assert_eq!(upgrade_through(&mut conn, 112, 113).unwrap(), 113);
         conn.execute(
             "INSERT INTO history_stretches (session_id, harness, stretch_index, first_sequence,
                 last_sequence, first_message, last_message, members, input_tokens, input_fingerprint,
@@ -1302,24 +1391,25 @@ mod tests_113 {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.db");
         let db = ContextDb::create(&path).unwrap();
-        db.with_connection(|conn| {
-            conn.execute_batch(
+        drop(db);
+        // A current store goes back to 113 first; the 113 rollback runs there.
+        rollback_context_114(&path).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
                 "CREATE TRIGGER refuse_113_delete BEFORE DELETE ON schema_migrations
              WHEN OLD.version = 113 AND NOT EXISTS (
                  SELECT 1 FROM sqlite_schema WHERE name = 'history_stretches'
              ) BEGIN SELECT RAISE(ABORT, 'injected after DROP'); END;",
             )
-        })
-        .unwrap();
-        drop(db);
+            .unwrap();
 
         let error = rollback_context_113(&path).unwrap_err();
         assert!(error.contains("injected after DROP"), "{error}");
-        let db = ContextDb::open_background(&path).unwrap();
-        db.with_connection(|conn| {
-            assert_eq!(live_schema_version(conn).unwrap(), 113);
-            assert!(has_table(conn));
-        });
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(live_schema_version(&conn).unwrap(), 113);
+        assert!(has_table(&conn));
+        check_rollback_context_113(&path).unwrap();
     }
 
     #[test]
@@ -1332,7 +1422,7 @@ mod tests_113 {
         let main_file = std::fs::read(&path).unwrap();
 
         // Keep the writer open so closing its connection cannot checkpoint 113.
-        assert_eq!(upgrade(&mut writer, 112).unwrap(), 113);
+        assert_eq!(upgrade_through(&mut writer, 112, 113).unwrap(), 113);
         assert_eq!(std::fs::read(&path).unwrap(), main_file);
         check_rollback_context_113(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), main_file);
@@ -1345,7 +1435,7 @@ mod tests_113 {
         let mut conn = store_at_112(&path);
         let error = rollback_context_113(&path).unwrap_err();
         assert!(error.contains("found 112"), "{error}");
-        assert_eq!(upgrade(&mut conn, 112).unwrap(), 113);
+        assert_eq!(upgrade_through(&mut conn, 112, 113).unwrap(), 113);
         conn.execute_batch("DROP TABLE history_stretches").unwrap();
         let error = rollback_context_113(&path).unwrap_err();
         assert!(error.contains("history_stretches is missing"), "{error}");
