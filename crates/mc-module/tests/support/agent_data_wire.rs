@@ -678,7 +678,14 @@ async fn start_machine(world: &World, dir: &Path, label: &'static str, moves: bo
         &[],
         dir,
         &dir.join("data"),
-        &[("SUBC_PORT", "0"), ("SUBC_CGROUP_PLACEMENT", "disabled")],
+        &[
+            ("SUBC_PORT", "0"),
+            ("SUBC_CGROUP_PLACEMENT", "disabled"),
+            (
+                "SUBC_TEST_OPERATOR_APP_HARNESS",
+                super::OPERATOR_APP_HARNESS,
+            ),
+        ],
         label,
     )];
     let deadline = Instant::now() + START_TIMEOUT;
@@ -832,22 +839,29 @@ impl Machine {
         .await
     }
 
+    fn app_target() -> RouteTarget {
+        RouteTarget::ManagementSurface {
+            module_id: PROVIDER.into(),
+        }
+    }
+
     /// An app read of a session's meta section, over ck-mc's management
     /// surface: its answer, or the refusal's code and detail.
     async fn app_read(&self, session: &str) -> Result<Value, (String, Option<Value>)> {
-        self.manage(
-            PROVIDER,
-            "session_data.read",
-            &json!({
-                "session": {"runner": RUNNER, "harness": HARNESS, "session": session},
-                "section": "meta",
-            }),
+        let reply = super::call_app_read(
+            &self.consumer().await,
+            Self::app_target(),
+            super::OPERATOR_APP_HARNESS,
+            &SessionRef::new(RUNNER, HARNESS, session),
+            "meta",
+            Duration::from_secs(300),
         )
         .await
         .map_err(|error| match error.established_refusal() {
             Some(body) => (body.code.clone(), body.detail.clone()),
             None => panic!("the app read failed in transport: {error:?}"),
-        })
+        })?;
+        Ok(serde_json::from_slice(&reply).unwrap())
     }
 
     /// Play a short turn of a mock-runner session: its report, or the
@@ -1381,6 +1395,12 @@ async fn a_session_moves_to_another_machine_and_back_over_the_real_wire() {
             .await
             .contains(&contract::PROVIDES.to_owned()));
     }
+    super::assert_unstamped_app_read_refused(
+        &a.consumer().await,
+        Machine::app_target(),
+        &SessionRef::new(RUNNER, HARNESS, MOVED),
+    )
+    .await;
     let source_rows = moved_rows(&a.conn(), MOVED);
     let source_fingerprint = fingerprint(&a.conn(), MOVED);
     assert_eq!(commit_order(&a.conn()), [PUBLICATION]);
