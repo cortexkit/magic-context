@@ -165,7 +165,7 @@ pub(super) fn check_with_open(
         findings.push(finding(
             "store.in_use",
             Severity::Info,
-            "A store is open in another program or was not closed cleanly; the session-state version read from disk may be older than the running version.",
+            "Magic Context's stores are in use or were left open by its last run; the version shown is read from disk and may be older. Nothing to do.",
             in_use,
         ));
     }
