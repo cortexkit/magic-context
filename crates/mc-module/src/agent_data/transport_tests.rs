@@ -194,6 +194,55 @@ async fn with_moves_on_only_entorhinal_binds_agent_data_and_its_requests_go_to_t
 /// With moves off, an agent-data route is refused exactly like a route to
 /// a service ck-mc does not declare, so its requests never reach anything.
 #[tokio::test]
+async fn runner_setup_refuses_an_archive_with_the_archive_id_and_no_holder() {
+    use cortexkit_role_compaction::{
+        rules::{EditCost, ProviderRules, SignedParts},
+        setup::{ModelRef, SetupRequest},
+    };
+
+    const ARCHIVE: &str = "112233445566778899aabbccddeeff00";
+    const CUT: &str = "0123456789abcdef0123456789abcdef";
+    let handler = handler(false);
+    let session = SessionRef::new("thalamus-harness", "pi", "s1");
+    handler
+        .module
+        .journal()
+        .change(|contents| {
+            contents
+                .session_mut(&session.runner, &session.harness, &session.session)
+                .released = Some(crate::agent_data::journal::Released {
+                cut: CUT.into(),
+                holder: String::new(),
+                holder_box: None,
+                archive: Some(cortexkit_role_agent_data::release::ArchiveId::new(ARCHIVE).unwrap()),
+            });
+        })
+        .unwrap();
+    let route = Route {
+        session,
+        project: None,
+        workdir: None,
+        agent_id: None,
+    };
+    let body = serde_json::to_vec(&json!({
+        "method": ops::COMPACTION_SETUP,
+        "params": SetupRequest::new("head", ModelRef::new("test", "model"), 100_000, 1000,
+            ProviderRules::new(SignedParts::None, EditCost::Suffix), vec![], 1),
+    }))
+    .unwrap();
+
+    let refusal = handler.compaction(&route, &body, None).await.unwrap_err();
+    assert_eq!(
+        json!(refusal),
+        json!({
+            "code": "session_moved",
+            "message": format!("Session pi/s1 belongs to an agent that was archived as {ARCHIVE} by agent-data cut {CUT} and is no longer served here."),
+            "detail": {"archive": ARCHIVE},
+        })
+    );
+}
+
+#[tokio::test]
 async fn with_moves_off_an_agent_data_route_is_refused_like_an_unknown_service() {
     let handler = handler(false);
     let refused = format!(

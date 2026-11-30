@@ -38,6 +38,7 @@ fn release(
         cut: cut.to_owned(),
         holder: holder.to_owned(),
         holder_box: holder_box.map(str::to_owned),
+        archive: None,
     });
 }
 
@@ -171,6 +172,62 @@ fn a_move_back_staged_over_a_tombstone_is_moving_and_its_abort_restores_the_tomb
     let gated = journal.gate().check(&key).unwrap_err();
     assert_eq!(gated.code, SESSION_MOVED);
     assert_eq!(gated.detail, Some(json!({"holder": BOX})));
+}
+
+#[test]
+fn an_archive_tombstone_survives_reload_and_does_not_hold_other_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = journal::path(&dir.path().join("context.db"));
+    let archived = SessionRef::new("runner", "pi", "s");
+    let other = SessionRef::new("runner", "pi", "other");
+    let archive = "ffeeddccbbaa99887766554433221100";
+    let bytes = |tombstone: &serde_json::Value| {
+        serde_json::to_vec(&json!({"format": journal::FORMAT, "sessions": [{
+            "runner": "runner", "harness": "pi", "session": "s", "released": tombstone,
+        }]}))
+        .unwrap()
+    };
+    let tombstone = json!({"cut": "out", "holder": "", "archive": archive});
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes(&tombstone)).unwrap();
+    let journal = Journal::load(path.clone());
+    assert!(
+        journal.contents().is_some(),
+        "archive journal must be readable"
+    );
+    assert_eq!(journal.gate().check(&other), Ok(()));
+    let refusal = journal.gate().check(&archived).unwrap_err();
+    assert_eq!(refusal.code, SESSION_MOVED);
+    assert_eq!(refusal.cut.as_deref(), Some("out"));
+    assert_eq!(refusal.detail, Some(json!({"archive": archive})));
+    assert_eq!(
+        refusal.message,
+        format!("Session pi/s belongs to an agent that was archived as {archive} by agent-data cut out and is no longer served here.")
+    );
+
+    // A restore staged over the archive takes precedence; removing the
+    // staging mark, as on abort, reveals the original tombstone again.
+    journal
+        .change(|contents| freeze(contents, &archived, "restore", MovingState::Staged))
+        .unwrap();
+    let journal = Journal::load(path.clone());
+    let staging = journal.gate().check(&archived).unwrap_err();
+    assert_eq!(staging.code, SESSION_MOVING);
+    assert_eq!(staging.detail, Some(json!({"cut": "restore"})));
+    journal
+        .change(|contents| contents.session_mut("runner", "pi", "s").moving = None)
+        .unwrap();
+    let journal = Journal::load(path);
+    assert_eq!(journal.gate().check(&archived), Err(refusal));
+    assert_eq!(journal.gate().check(&other), Ok(()));
+    let persisted = serde_json::to_value(journal.contents().unwrap()).unwrap();
+    assert_eq!(persisted["sessions"][0]["released"], tombstone);
+}
+
+#[test]
+fn an_archive_tombstone_with_a_holder_box_does_not_decode() {
+    let released = json!({"cut": "out", "holder": "", "holder_box": BOX, "archive": BOX});
+    assert!(serde_json::from_value::<Released>(released).is_err());
 }
 
 #[test]

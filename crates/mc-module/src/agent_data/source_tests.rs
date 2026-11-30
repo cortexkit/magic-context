@@ -1116,6 +1116,7 @@ async fn release_tombstones_the_session_and_keeps_its_facts_reserved() {
             cut: CUT.into(),
             holder: "mac-b".into(),
             holder_box: Some(BOX.into()),
+            archive: None,
         })
     );
     // The worker discards what it held once it gets to its last job.
@@ -1263,6 +1264,7 @@ async fn a_release_without_a_holder_box_names_no_computer() {
             cut: CUT.into(),
             holder: "mac-b".into(),
             holder_box: None,
+            archive: None,
         })
     );
     match f.module.notice(&key("s1"), notice(3)) {

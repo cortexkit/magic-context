@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cortexkit_role_agent_data::refs::Refs;
+use cortexkit_role_agent_data::release::ArchiveId;
 use cortexkit_role_agent_data::step::Step;
 use serde::{Deserialize, Serialize};
 
@@ -193,10 +194,9 @@ pub struct SessionEntry {
     /// refused `session_moving`.
     #[serde(default)]
     pub moving: Option<Moving>,
-    /// Set when the session was released to another machine. Without a move
-    /// in flight the session is refused `session_moved`. It stays while a
-    /// move back is staged, so an aborted move back still refuses the
-    /// session with the holder it had.
+    /// Set when the session was released to another machine or an archive.
+    /// It stays while a move back or restore is staged, so aborting still
+    /// refuses the session with the destination it had before.
     #[serde(default)]
     pub released: Option<Released>,
     /// The digest of the session's snapshot body at its last move, which
@@ -242,25 +242,56 @@ impl MovingState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "ReleasedFields")]
 pub struct Released {
     pub cut: String,
     /// The `holder` the release named: an identifier of the receiving
     /// computer's backup author, recorded as the release gave it. It is not
-    /// an address, so no refusal or log line names it.
+    /// an address, so no refusal or log line names it. Empty for an archive.
     pub holder: String,
     /// The `holderBox` the release named: the permanent box id of the
     /// computer that holds the session now. Absent when the driver sent
     /// none, and then nothing here names the computer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub holder_box: Option<String>,
+    /// The archive file's id. Absent for a release to another computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<ArchiveId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename = "Released")]
+struct ReleasedFields {
+    cut: String,
+    holder: String,
+    holder_box: Option<String>,
+    archive: Option<ArchiveId>,
+}
+
+impl TryFrom<ReleasedFields> for Released {
+    type Error = &'static str;
+
+    fn try_from(fields: ReleasedFields) -> Result<Self, Self::Error> {
+        if fields.archive.is_some() && (fields.holder_box.is_some() || !fields.holder.is_empty()) {
+            return Err("an archive tombstone requires an empty holder and no holder_box");
+        }
+        Ok(Self {
+            cut: fields.cut,
+            holder: fields.holder,
+            holder_box: fields.holder_box,
+            archive: fields.archive,
+        })
+    }
 }
 
 impl Released {
-    /// The computer the session moved to, as refusals and logs name it:
-    /// by its box id when the release named one, otherwise unnamed.
+    /// The archive id, or the receiving computer as named by its box id
+    /// when the release supplied one, otherwise unnamed.
     pub fn destination(&self) -> String {
-        destination(self.holder_box.as_deref())
+        match &self.archive {
+            Some(archive) => format!("archive {}", archive.as_str()),
+            None => destination(self.holder_box.as_deref()),
+        }
     }
 }
 

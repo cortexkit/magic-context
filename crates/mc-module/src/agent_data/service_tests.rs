@@ -334,6 +334,45 @@ async fn a_request_that_does_not_decode_is_invalid_request_before_any_state_is_r
     assert_eq!(host.reads(), 0);
 }
 
+#[tokio::test]
+async fn malformed_archive_targets_are_refused_by_the_contract_decoder() {
+    let (_dir, journal) = unreadable_journal();
+    let host = Stand::new(journal);
+    let archive = "112233445566778899aabbccddeeff00";
+    let method = contract::ops::RELEASE;
+    for (target, member) in [
+        (json!({"holder": "mac-b", "archive": archive}), "archive"),
+        (json!({}), "holder"),
+        (
+            json!({"holderBox": archive, "archive": archive}),
+            "holderBox",
+        ),
+        (json!({"archive": archive.to_uppercase()}), "archive"),
+        (json!({"archive": "123"}), "archive"),
+        (json!({"archive": null}), "archive"),
+        (json!({"archive": 42}), "archive"),
+    ] {
+        let mut params = cut_params(CUT, &["r1"]);
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(target.as_object().unwrap().clone());
+        let decoded = Request::decode(method, &params).unwrap_err();
+        assert_eq!(decoded.code, RefusalCode::InvalidRequest);
+        assert!(decoded.message.contains(member), "{decoded:?}");
+        for enabled in [false, true] {
+            let service = Service::with_archive_releases(true, enabled);
+            let refused = call(&service, &host, method, params.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, decoded.code);
+            assert_eq!(refused.message, decoded.message);
+            assert_eq!(refused.detail, None);
+        }
+    }
+    assert_eq!(host.reads(), 0);
+}
+
 /// A vector case's params, with `expand_refs: N` replaced by N refs, as the
 /// vectors' README says.
 fn expanded(case: &Value) -> Value {
@@ -526,8 +565,8 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
         {"name": "indexes", "sync_class": "machine_local"},
     ]);
     assert_eq!(
-        describe().await.unwrap(),
-        json!({"ref_kinds": ["broca-session"], "stores": stores, "external": false})
+        service.handle(&host, ENTORHINAL, &body(contract::ops::DESCRIBE, json!({}))).await.unwrap(),
+        br#"{"external":false,"ref_kinds":["broca-session"],"stores":[{"name":"session-history","sync_class":"agent"},{"name":"session-state","sync_class":"machine_local"},{"name":"project-memory","sync_class":"shared_merged"},{"name":"indexes","sync_class":"machine_local"}]}"#,
     );
     // Computed on every call: the catalog is read again, and what it lists
     // now is what is declared.
@@ -590,6 +629,44 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
         assert_eq!(reply["external"], false);
     }
     assert_eq!(host.catalog_reads.load(Ordering::SeqCst), 8);
+}
+
+#[tokio::test]
+async fn describe_advertises_archive_only_when_release_accepts_it() {
+    let host = Stand::new(Journal::in_memory());
+    for enabled in [false, true] {
+        let service = Service::with_archive_releases(true, enabled);
+        let describe = call(&service, &host, contract::ops::DESCRIBE, json!({}))
+            .await
+            .unwrap();
+        assert_eq!(
+            describe.get("archive"),
+            enabled.then_some(&Value::Bool(true))
+        );
+    }
+}
+
+#[tokio::test]
+async fn busy_reply_bytes_still_omit_detail_for_idle_and_busy_refs() {
+    let host = Stand::new(Journal::in_memory());
+    for session in ["s1", "s2"] {
+        host.bind(
+            "pi-session",
+            session,
+            Some("thalamus-harness"),
+            "pi",
+            session,
+        );
+    }
+    host.historian.lock().unwrap().insert(pi("s2"));
+    let ask = body(contract::ops::BUSY, busy_request(&["s1", "s2"]));
+    for enabled in [false, true] {
+        let service = Service::with_archive_releases(true, enabled);
+        assert_eq!(
+            service.handle(&host, ENTORHINAL, &ask).await.unwrap(),
+            br#"{"refs":[{"state":"idle"},{"reason":"A summarizer run or its second turn is in flight for this session.","reason_code":"historian_running","state":"busy"}]}"#,
+        );
+    }
 }
 
 #[tokio::test]
@@ -1051,6 +1128,7 @@ async fn busy_refuses_a_ref_this_machine_does_not_hold_naming_it() {
                 cut: CUT.into(),
                 holder: "mac-b".into(),
                 holder_box: None,
+                archive: None,
             });
         })
         .unwrap();
