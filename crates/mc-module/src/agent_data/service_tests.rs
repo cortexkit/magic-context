@@ -566,7 +566,7 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
     ]);
     assert_eq!(
         service.handle(&host, ENTORHINAL, &body(contract::ops::DESCRIBE, json!({}))).await.unwrap(),
-        br#"{"external":false,"ref_kinds":["broca-session"],"stores":[{"name":"session-history","sync_class":"agent"},{"name":"session-state","sync_class":"machine_local"},{"name":"project-memory","sync_class":"shared_merged"},{"name":"indexes","sync_class":"machine_local"}]}"#,
+        br#"{"archive":true,"external":false,"ref_kinds":["broca-session"],"stores":[{"name":"session-history","sync_class":"agent"},{"name":"session-state","sync_class":"machine_local"},{"name":"project-memory","sync_class":"shared_merged"},{"name":"indexes","sync_class":"machine_local"}]}"#,
     );
     // Computed on every call: the catalog is read again, and what it lists
     // now is what is declared.

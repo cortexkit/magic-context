@@ -60,7 +60,7 @@ const CATALOG_BUDGET: Duration = Duration::from_secs(5);
 
 /// Turn on writing and advertising together, only after the deployed
 /// rollback build can read an archive tombstone.
-const ARCHIVE_RELEASES: bool = false;
+const ARCHIVE_RELEASES: bool = true;
 
 /// What the service needs from the module it runs in. The module itself
 /// ([`crate::module::Module`]) is the one real host; tests use stand-ins.
