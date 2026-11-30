@@ -397,20 +397,19 @@ pub fn admit(conn: &mut Connection, admission: &Admission<'_>) -> Result<Receipt
     let conflict = admission.operation == "conflict";
     let receipt = 'decide: {
         // A fact belongs to the profile whose summarizer extracted it. One
-        // this session's profile files no facts under (another profile's, or
-        // a name no profile uses any more) would land under an id the
-        // profile never declared, so it goes back, untried, for a session
-        // whose profile has the category.
-        if crate::memory_levels::categories(admission.authority)
-            .fact(admission.category)
-            .is_none()
-        {
+        // whose tag this session's categories don't let a new row be filed
+        // under (another profile's, a name no profile uses any more, or any
+        // tag at all when the session may not write memories) goes back,
+        // untried, for a session whose profile has the category.
+        let Some(category_id) =
+            crate::memory_levels::new_row_id(admission.category, admission.authority)
+        else {
             break 'decide record(
                 &tx,
                 &request,
                 Receipt::new("retryable", NOT_IN_PROFILE, None, None),
             )?;
-        }
+        };
         if !admission.memory_enabled {
             break 'decide pending(&tx, "memory_disabled", None)?;
         }
@@ -438,8 +437,9 @@ pub fn admit(conn: &mut Connection, admission: &Admission<'_>) -> Result<Receipt
             )?;
         }
         let hash = normalized_hash(admission.content);
-        let category_id =
-            crate::memory_levels::category_id(admission.category, admission.authority);
+        // The id a new row would be filed under, so a live memory the fact
+        // repeats is found where the new row would go.
+        let category_id = category_id.to_owned();
         let owner = admission
             .owner
             .cloned()
@@ -792,14 +792,18 @@ pub fn commit_revision(
             authority,
             ordinals: &[],
         };
-        let mut new_row = crate::memory_levels::NewRow::decide(
+        // A replacement stays filed where the memory it replaces was, and
+        // ends when it did.
+        let new_row = crate::memory_levels::NewRow::replacing(
             &placer,
             &decision.project,
             owner.as_ref(),
-            &survivor.category,
+            survivor.category_id.clone(),
+            expires.map_or(
+                crate::memory_levels::Expiry::Never,
+                crate::memory_levels::Expiry::At,
+            ),
         )?;
-        // A replacement stays filed where the memory it replaces was.
-        new_row.category_id = survivor.category_id.clone();
         let inserted = insert_memory(
             &tx,
             &new_row,

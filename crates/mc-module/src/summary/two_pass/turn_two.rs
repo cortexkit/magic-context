@@ -2168,6 +2168,15 @@ pub async fn run<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Outc
     if !job.memory_enabled {
         return Outcome::Skipped("memory_disabled");
     }
+    // A session whose categories let it write no memory (its pack was
+    // refused, or can't be written with here) sends nothing and leaves every
+    // fact and send of the project as it is.
+    if crate::memory_levels::categories(job.authority.as_ref())
+        .refused()
+        .is_some()
+    {
+        return Outcome::Skipped("memory_refused");
+    }
     match recover(client, db, job).await {
         Ok(None) => {}
         // This publication's own send would ask for the same accounts.

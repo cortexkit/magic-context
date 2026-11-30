@@ -335,11 +335,13 @@ fn saved(receipt: &memory_writes::Receipt, category: &str, level: Level) -> Stri
 }
 
 /// Whether the session's memory profile lets a memory under `category` (a
-/// tag) be filed at the workspace level.
+/// tag) be filed at the workspace level: its categories' fact category of
+/// that tag allows it.
 fn workspace_allows(who: &Writer, category: &str) -> bool {
-    let category_id = crate::memory_levels::category_id(category, who.authority);
-    who.authority
-        .is_some_and(|authority| authority.allows(&category_id, "workspace"))
+    who.authority.is_some_and(|authority| {
+        crate::memory_levels::new_row_id(category, Some(authority))
+            .is_some_and(|category_id| authority.allows(category_id, "workspace"))
+    })
 }
 
 fn not_allowed_at_workspace(category: &str) -> String {

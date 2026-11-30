@@ -31,7 +31,7 @@ pub(crate) use frames::FRAMES;
 pub(crate) use history::history_settings;
 pub(crate) use load::{load_chain, Package, Profile};
 pub(crate) use render::render;
-pub(crate) use resolve::{prompt_profile, resolve};
+pub(crate) use resolve::{chosen_pack_missing, prompt_profile, resolve};
 pub use resolve::{MemoryContext, ProfilePin};
 pub(crate) use schema::is_category_tag;
 pub(crate) use stretch_prompts::stretch_prompts;

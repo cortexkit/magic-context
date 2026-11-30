@@ -218,16 +218,15 @@ impl Session {
     }
 
     /// Whether the summarizer may read and admit memories: configured, and
-    /// the session's memory profile was not refused. A refused profile keeps
-    /// existing memories in the head.
+    /// the session's categories let it write memories (its memory profile
+    /// was not refused, and its chosen pack can be written with here). A
+    /// refused profile keeps existing memories in the head.
     pub(super) fn memory_admissions(&self, settings: &Settings) -> bool {
         settings.memory_enabled
-            && !self.memory_context.as_ref().is_some_and(|context| {
-                matches!(
-                    context.profile.state.as_str(),
-                    "unresolved" | "conflict" | "blocked" | "unavailable"
-                )
-            })
+            && !self
+                .memory_categories
+                .as_ref()
+                .is_some_and(|categories| categories.refused().is_some())
     }
 
     /// The memory level a summary's facts can become memories in: today only

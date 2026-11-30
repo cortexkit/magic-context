@@ -244,3 +244,64 @@ fn admission_returns_a_fact_its_profile_does_not_declare_untried() {
         .unwrap();
     assert_eq!(rows, 0);
 }
+
+/// A session's own fact is filed under the id its categories give the tag:
+/// the view the session built for its memory context is the one source of
+/// both the tags it may write and their ids. A lookup on the writer that
+/// lacks the tag changes nothing; the row never lands under `mc:unmapped`.
+#[tokio::test]
+async fn a_new_fact_takes_its_id_from_the_sessions_categories_not_its_lookup() {
+    let (_dir, db, _, _) = store("ws-none");
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_pending_facts SET category = 'PEOPLE', content = ?1 WHERE id = 1",
+            [PERSON],
+        )
+    })
+    .unwrap();
+    let mut desk = desk_job();
+    desk.authority
+        .as_mut()
+        .unwrap()
+        .category_ids
+        .remove("PEOPLE");
+    let client = client(None, Some(reply(json!({"action": "new"}))));
+    let outcome = run(&client, &db, &desk).await;
+    assert_eq!(outcome, Outcome::Resolved);
+    assert_eq!(
+        stored(&db, PERSON),
+        [(
+            "test.desk:people".to_owned(),
+            "PEOPLE".to_owned(),
+            Some("@test/memory-desk".to_owned())
+        )]
+    );
+}
+
+/// A desk session whose chosen pack can't be written with here (its stored
+/// lookup is partial or missing, or the pack it names is gone) runs no
+/// second turn: nothing is sent, no fact is filed under the desk ids or under
+/// the coding ones the bundled fallback has, and every fact stays as it was.
+#[tokio::test]
+async fn a_session_whose_pack_cant_be_written_with_sends_and_saves_nothing() {
+    const CODING_FACT: &str = "Releases need two reviewers.";
+    for (shape, context) in desk_tests::unwritable_contexts() {
+        let (_dir, db, _, _) = store("ws-none");
+        earlier_fact(&db, "PEOPLE", PERSON);
+        let mut job = job(Authority::from_context(&context));
+        job.continuation.prompts =
+            crate::summary::prompts::SummaryPrompts::for_context(Some(&context)).unwrap();
+        let before = (fact_state(&db, 1), fact_state(&db, 2));
+        let decided = json!({"result": {"step": "turn_two", "decisions": [
+            {"action": "new", "fact_id": 1, "check": "U settles it at [3]. Passes."},
+            {"action": "new", "fact_id": 2, "check": "U settles it at [3]. Passes."}
+        ]}});
+        let client = client(None, Some(decided));
+        let outcome = run(&client, &db, &job).await;
+        assert_eq!(outcome, Outcome::Skipped("memory_refused"), "{shape}");
+        assert!(client.sends.lock().unwrap().is_empty(), "{shape}");
+        assert!(stored(&db, PERSON).is_empty(), "{shape}");
+        assert!(stored(&db, CODING_FACT).is_empty(), "{shape}");
+        assert_eq!((fact_state(&db, 1), fact_state(&db, 2)), before, "{shape}");
+    }
+}

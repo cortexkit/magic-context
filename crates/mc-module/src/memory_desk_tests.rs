@@ -358,6 +358,113 @@ async fn a_stored_refused_context_without_its_id_lookup_still_saves_nothing() {
     }
 }
 
+/// A module whose session `route` has `context` stored as its memory
+/// context, as a session set up by an earlier run of the module has.
+fn module_with_stored(
+    dir: &tempfile::TempDir,
+    domain: &'static str,
+    route: &Route,
+    context: crate::memory_profile::MemoryContext,
+) -> Module<Desk> {
+    let store = crate::store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    store.keep_memory_context(&route.session, context);
+    Module::new(
+        Desk { domain },
+        crate::pass::Settings::default(),
+        Some(ContextDb::open(&dir.path().join("context.db")).unwrap()),
+        Some(store),
+    )
+}
+
+/// A stored desk context whose pack can't be written with here (its lookup
+/// is partial or missing, or the pack it names is gone) refuses a write as a
+/// pack that is not on this computer, under a desk category and under a
+/// coding one alike. Its prompts render from the desk pack while that pack
+/// loads, and from the bundled coding pack once it is gone; neither lets a
+/// write through.
+#[tokio::test]
+async fn a_stored_context_whose_pack_cant_be_written_with_saves_nothing() {
+    for (shape, context) in desk_tests::unwritable_contexts() {
+        let (dir, _, route) = module(DOMAIN);
+        let module = module_with_stored(&dir, DOMAIN, &route, context);
+        for category in ["PEOPLE", "ARCHITECTURE"] {
+            let refused = ctx_memory(
+                &module,
+                &route,
+                json!({"action": "write", "category": category, "content": "Dana keeps the ledger."}),
+            )
+            .await;
+            assert_eq!(
+                refused,
+                "Error: This session's memory pack is not on this computer; memory was not saved.",
+                "{shape} {category}"
+            );
+        }
+        assert!(filed(&dir).is_empty(), "{shape}");
+    }
+}
+
+/// A coding session's context stored by an older build keeps writing as it
+/// always did: one naming the coding pack at the version and digest of its
+/// time, and one stored without the tag-to-id lookup. The bundled coding
+/// pack is always on this computer, at the version this build ships, and
+/// the new row is filed under the id its categories give. The row records
+/// the writer it always recorded: the pack the stored context names, at the
+/// version and digest it names, or no writer for a context without the
+/// lookup.
+#[tokio::test]
+async fn a_coding_context_stored_by_an_older_build_still_saves() {
+    let mut answer = desk_tests::project_reply("@cortexkit/domain-software");
+    let coding = crate::memory_profile::resolve(
+        &crate::memory_context::ContextAnswer::Answer(
+            serde_json::from_value(answer["result"].take()).unwrap(),
+        ),
+        &crate::memory_context::ContextAnswer::NotAnswering,
+        &[],
+    );
+    let older_digest = "f".repeat(64);
+    let mut older_pack = coding.clone();
+    older_pack.profile.version = Some("1.0.0".into());
+    older_pack.profile.digest = Some(older_digest.clone());
+    let mut no_lookup = coding;
+    no_lookup.category_ids = None;
+    let recorded = Some((
+        "@cortexkit/memory-swe".to_owned(),
+        "1.0.0".to_owned(),
+        older_digest,
+    ));
+    for (shape, context, recorded) in [
+        ("older pack", older_pack, recorded),
+        ("no lookup", no_lookup, None),
+    ] {
+        let (dir, _, route) = module(DOMAIN);
+        let module = module_with_stored(&dir, DOMAIN, &route, context);
+        let saved = ctx_memory(
+            &module,
+            &route,
+            json!({"action": "write", "category": "ARCHITECTURE", "content": "The head is rendered once per fold."}),
+        )
+        .await;
+        assert!(saved.starts_with("Saved memory [ID:"), "{shape}: {saved}");
+        let conn = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+        let row: (String, Option<(String, String, String)>) = conn
+            .query_row(
+                "SELECT category, origin_profile, origin_profile_version, origin_profile_digest FROM memories",
+                [],
+                |row| {
+                    let name: Option<String> = row.get(1)?;
+                    let writer = match name {
+                        Some(name) => Some((name, row.get(2)?, row.get(3)?)),
+                        None => None,
+                    };
+                    Ok((row.get(0)?, writer))
+                },
+            )
+            .unwrap();
+        assert_eq!(row, ("swe:architecture".to_owned(), recorded), "{shape}");
+    }
+}
+
 /// Run a first turn for `job` whose reply also carries a fact block and an
 /// observation about the person, whatever the request asked for.
 pub(crate) async fn first_turn_with_observation(

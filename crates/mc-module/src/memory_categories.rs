@@ -57,9 +57,10 @@ struct View {
     /// readable.
     older: Vec<String>,
     /// Why the session may not write memories, when its profile choice was
-    /// refused. The list is then the bundled coding profile's, because that
-    /// is the profile the session's prompts render from and its existing
-    /// memories are still shown.
+    /// refused or its chosen pack can't be written with here. The list is
+    /// then the one the session's prompts render from (the bundled coding
+    /// profile's, unless the chosen pack loads but its id lookup doesn't
+    /// cover it), because its existing memories are still shown.
     refused: Option<&'static str>,
 }
 
@@ -246,13 +247,18 @@ impl Categories {
 }
 
 /// Why a session with `context` may not write memories, as the start of a
-/// sentence, when its memory pack choice was refused.
+/// sentence: its memory pack choice was refused, or it chose a pack that is
+/// not bundled and can't be written with here as it was chosen
+/// ([`crate::memory_profile::chosen_pack_missing`]), which is the same as a
+/// pack that is not on this computer.
 pub(crate) fn refusal(context: &MemoryContext) -> Option<&'static str> {
+    const NOT_HERE: &str = "This session's memory pack is not on this computer";
     match context.profile.state.as_str() {
         "unresolved" => Some("This project's category has no memory pack on this computer"),
         "conflict" => Some("More than one memory pack claims this session"),
         "blocked" => Some("This session's memory pack is blocked"),
-        "unavailable" => Some("This session's memory pack is not on this computer"),
+        "unavailable" => Some(NOT_HERE),
+        _ if crate::memory_profile::chosen_pack_missing(context) => Some(NOT_HERE),
         _ => None,
     }
 }

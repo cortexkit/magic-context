@@ -73,6 +73,19 @@ async fn a_refused_sessions_summary_request_admits_no_memory() {
     }
 }
 
+/// A session that chose a pack it can't write with here (its stored lookup
+/// is partial or missing, or the pack it names is gone) admits no memory
+/// either, as a pack that is not on this computer.
+#[tokio::test]
+async fn a_session_whose_pack_cant_be_written_with_admits_no_memory() {
+    for (shape, context) in desk_tests::unwritable_contexts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut session, settings) = session_with(dir.path(), context);
+        let job = session.begin_summary(&settings, 1, 5, true, false);
+        assert!(!job.memory_enabled, "{shape}");
+    }
+}
+
 #[tokio::test]
 async fn a_refused_sessions_summary_keeps_no_fact_and_no_observation() {
     // With its pack chosen, the reply's observation is kept for the review

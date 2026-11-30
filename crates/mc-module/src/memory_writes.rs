@@ -683,7 +683,13 @@ pub fn save_at(
         })
     };
     let hash = normalized_hash(content);
-    let category_id = crate::memory_levels::category_id(category, who.authority);
+    // The id the new row would be filed under, so a live memory with the
+    // same text is found where the new row would go. A tag the writer's
+    // categories don't let a new row be filed under saves nothing; the
+    // tool refuses such a tag before it gets here.
+    let category_id = crate::memory_levels::new_row_id(category, who.authority)
+        .ok_or_else(|| crate::memory_levels::refuse(crate::memory_levels::NOT_DECLARED))?
+        .to_owned();
     let owner = match level {
         SaveLevel::Project => project_owner(who.project),
         SaveLevel::Workspace => match who.workspace() {
@@ -906,10 +912,16 @@ pub fn mutate(
     }
     let first = sources[0].clone();
     let category = category.unwrap_or(&first.category).to_owned();
-    // A tag the caller names maps through the writer's profile; keeping the
-    // memory's own tag keeps its category id.
+    // A tag the caller names files the memory under the id the writer's
+    // categories give it (the tool names only one of their fact
+    // categories); keeping the memory's own tag keeps its category id.
     let category_id = match change.category {
-        Some(tag) => crate::memory_levels::category_id(tag, who.authority),
+        Some(tag) => match crate::memory_levels::new_row_id(tag, who.authority) {
+            Some(id) => id.to_owned(),
+            // An archive files nothing anywhere.
+            None if operation == Operation::Archive => first.category_id.clone(),
+            None => return refuse(tx, crate::memory_levels::NOT_DECLARED),
+        },
         None => first.category_id.clone(),
     };
     let hash = content.map(normalized_hash);
@@ -1000,18 +1012,19 @@ pub fn mutate(
                 None => {
                     before.push(None);
                     let placer = who.placer();
-                    let mut new_row = crate::memory_levels::NewRow::decide(
+                    // The new row replaces the sources: it is filed where
+                    // they were, or under the category the call named, and
+                    // ends when the last of them would, or never if one of
+                    // them never does.
+                    let new_row = crate::memory_levels::NewRow::replacing(
                         &placer,
                         who.project,
                         merge_owner.as_ref(),
-                        &category,
-                    )?;
-                    new_row.category_id = category_id;
-                    // The new row replaces the sources: it ends when the
-                    // last of them would, or never if one of them never does.
-                    new_row.expiry = crate::memory_levels::Expiry::replacing_rows(
-                        &tx,
-                        &sources.iter().map(|source| source.id).collect::<Vec<_>>(),
+                        category_id,
+                        crate::memory_levels::Expiry::replacing_rows(
+                            &tx,
+                            &sources.iter().map(|source| source.id).collect::<Vec<_>>(),
+                        )?,
                     )?;
                     insert_memory(
                         &tx,

@@ -103,3 +103,49 @@ fn the_desk_profile_passes_the_loader_and_is_chosen_for_its_domain() {
     assert_eq!(categories.colour("PEOPLE"), Some([150, 40, 90]));
     assert_eq!(categories.refused(), None);
 }
+
+/// Desk contexts that chose the desk pack but can't be written with here, by
+/// what is wrong with each: its stored tag-to-id lookup lacks a category, it
+/// has no lookup at all, or it names a version of the pack this computer
+/// doesn't have. Each must write nothing, and never fall back to the bundled
+/// coding pack.
+pub(crate) fn unwritable_contexts() -> [(&'static str, MemoryContext); 3] {
+    let mut partial = context();
+    partial
+        .category_ids
+        .as_mut()
+        .expect("a chosen context has its lookup")
+        .remove("PEOPLE");
+    let mut no_lookup = context();
+    no_lookup.category_ids = None;
+    let mut gone = context();
+    gone.profile.version = Some("0.9.0".into());
+    gone.profile.digest = Some("0".repeat(64));
+    [
+        ("partial lookup", partial),
+        ("no lookup", no_lookup),
+        ("pack gone", gone),
+    ]
+}
+
+#[test]
+fn a_desk_context_that_cant_be_written_with_is_refused_as_not_on_this_computer() {
+    for (shape, context) in unwritable_contexts() {
+        assert_eq!(context.profile.state, "resolved", "{shape}");
+        assert_eq!(
+            crate::memory_categories::refusal(&context),
+            Some("This session's memory pack is not on this computer"),
+            "{shape}"
+        );
+        let authority = crate::memory_levels::Authority::from_context(&context)
+            .expect("a refused context still gives an authority");
+        assert!(authority.categories.refused().is_some(), "{shape}");
+        assert_eq!(
+            crate::memory_levels::new_row_id("PEOPLE", Some(&authority)),
+            None,
+            "{shape}"
+        );
+    }
+    // The pack as it was chosen is written with.
+    assert_eq!(crate::memory_categories::refusal(&context()), None);
+}
