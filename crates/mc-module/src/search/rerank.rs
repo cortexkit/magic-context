@@ -613,8 +613,9 @@ impl PinFailure {
     }
 }
 
-/// Pin a lane from the configured Synapse module. Sessions share a one-minute
-/// pin reuse and no-lane hold, and back off when it returns `unknown_module`.
+/// Pin a lane from the configured Synapse module. Sessions reuse a pin for a
+/// minute, wait a minute to retry a listing with no admitted lane, and back
+/// off when `models.list` returns `unknown_module`.
 /// `deadline` bounds only the cause lookup; `call` must bound `models.list`.
 pub(crate) async fn pin_synapse<F: Future<Output = Result<Value, String>>>(
     module: &str,
