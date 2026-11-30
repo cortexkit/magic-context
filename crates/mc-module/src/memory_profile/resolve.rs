@@ -99,8 +99,8 @@ pub(crate) fn resolve(
             }
         }
     }
-    // An agent pack overlays the project's pack. Until overlays are applied,
-    // work on the project's pack as if the agent part were missing.
+    // Agent packs are not applied yet, so resolve the project's pack as if
+    // the agent part were missing.
     let single_pin = pins.len() == 1;
     pins.retain(|pin| {
         if installed_pin(pin, installed).is_some_and(|p| p.role == Some(Role::Agent)) {
@@ -234,8 +234,9 @@ fn installed_pin<'a>(pin: &Value, installed: &'a [Profile]) -> Option<&'a Profil
 /// chose, or the bundled coding profile when it chose none (no context yet, or
 /// a pin that is in conflict, blocked, unavailable or unresolved) or chose
 /// a pack that is not bundled and that this computer doesn't have under the
-/// same name, version and digest. A chosen profile is a bundled package or
-/// one of the [`installed`] profiles. The choice never picks an installed
+/// same name, version and digest, or names an installed pack whose role is
+/// `agent` or `base`. A chosen profile is a bundled package or one of the
+/// [`installed`] profiles. The choice never picks an installed
 /// profile under a bundled package's name, so a bundled name is looked up
 /// among the bundled packages only, and by name alone: a context stored
 /// before this build names a bundled pack at the version and digest of its
