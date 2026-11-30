@@ -562,6 +562,131 @@ fn observations_waiting_over_thirty_days_leave_review_unreviewed() {
     assert_eq!(kept, 1);
 }
 
+/// One due review run through the engine on `db`, in the folder of the one
+/// project seen, its child ending with `ends`. Returns the runner it sent
+/// through and the run's outcome and error.
+async fn engine_run(
+    db: &Arc<ContextDb>,
+    ends: &[crate::dreamer::run::tests::Ends],
+) -> (
+    Arc<crate::dreamer::run::tests::Client>,
+    String,
+    Option<String>,
+) {
+    use crate::dreamer::engine::{Engine, Settings};
+    use crate::dreamer::run::tests::Client;
+
+    let engine = Arc::new(
+        Engine::new("this", vec![Box::new(ReviewUserMemories)])
+            .with_leases(crate::dreamer::lease_double::SampleLeases::granting()),
+    );
+    let settings = Settings::default();
+    // A run starts only in a folder that exists.
+    let folder = tempfile::tempdir().unwrap();
+    engine.see_project(
+        db,
+        "pj-a",
+        folder.path().to_str().unwrap(),
+        Arc::new(prompt_profile(None).unwrap()),
+        &settings,
+        now_ms(),
+    );
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE dream_schedules SET next_due_at = 1 WHERE level = 'global'",
+            [],
+        )
+    })
+    .unwrap();
+    let client = Arc::new(Client::new(&["p/a"], ends));
+    engine.tick(db, &client, &settings, now_ms());
+    for _ in 0..500 {
+        let ended: bool = db
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM dream_task_runs WHERE ended_at IS NOT NULL)
+                        AND NOT EXISTS(SELECT 1 FROM dream_locks)",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        if ended {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (outcome, error) = db
+        .with_connection(|conn| {
+            conn.query_row("SELECT outcome, error FROM dream_task_runs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+        })
+        .unwrap();
+    (client, outcome, error)
+}
+
+/// The observations still in review in `db`, by id.
+fn in_review(db: &ContextDb) -> Vec<i64> {
+    db.with_connection(|conn| {
+        conn.prepare("SELECT id FROM memory_observations WHERE consumed_at IS NULL ORDER BY id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()
+    })
+    .unwrap()
+}
+
+/// An observation that waited past the decay leaves review through the
+/// run's planning write without ever being read, so one whose stored text
+/// can't be decoded doesn't stop the run: the others are reviewed as usual.
+#[tokio::test]
+async fn an_observation_the_decay_takes_out_of_review_is_never_read() {
+    use crate::dreamer::run::tests::Ends;
+
+    let store = fixture();
+    store.observation(106, "Unreadable", None, "ses_ffff", None, false);
+    store.execute(&format!(
+        "UPDATE memory_observations SET content = X'FE', created_at = {} WHERE id = 106",
+        now_ms() - 31 * 24 * 60 * 60 * 1000
+    ));
+    let Store { _dir, db } = store;
+    let db = Arc::new(db);
+
+    let (client, outcome, error) = engine_run(&db, &[Ends::Reply(FULL_REPLY)]).await;
+    assert_eq!((outcome.as_str(), error.as_deref()), ("applied", None));
+    let sent = serde_json::to_string(&client.sends.lock().unwrap()[0].1).unwrap();
+    assert!(
+        sent.contains("Candidate #104") && !sent.contains("Candidate #106"),
+        "{sent}"
+    );
+    // Decayed with the rest of what the run took out of review.
+    assert!(in_review(&db).is_empty());
+}
+
+/// An observation still in review is read, and one whose stored text can't
+/// be decoded fails the run, as it always has: nothing is sent and every
+/// observation stays in review.
+#[tokio::test]
+async fn an_unreadable_observation_still_in_review_fails_the_run() {
+    use crate::dreamer::run::tests::Ends;
+
+    let store = fixture();
+    store.execute("UPDATE memory_observations SET content = X'FE' WHERE id = 102");
+    let Store { _dir, db } = store;
+    let db = Arc::new(db);
+
+    let (client, outcome, error) = engine_run(&db, &[Ends::Reply(FULL_REPLY)]).await;
+    assert_eq!(outcome, "failed");
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains("Invalid column type")),
+        "{error:?}"
+    );
+    assert!(client.children().is_empty());
+    assert_eq!(in_review(&db), [101, 102, 103, 104]);
+}
+
 #[test]
 fn a_message_holds_the_unsorted_lines_then_the_oldest_observations_within_its_budget() {
     let counter = Counter::for_model(None);
@@ -657,7 +782,7 @@ fn a_message_holds_the_unsorted_lines_then_the_oldest_observations_within_its_bu
                     .iter()
                     .map(|memory| counter.count(&memory.content))
                     .sum::<u64>()
-                    + pending_candidates(conn)?
+                    + pending_candidates(conn, now_ms())?
                         .iter()
                         .filter(|candidate| batch.candidates.contains(&candidate.id))
                         .map(|candidate| counter.count(&candidate.content))

@@ -882,7 +882,10 @@ fn an_observation_joins_the_queue_the_global_review_reads() {
     let pending = store
         .db
         .with_connection(|conn| {
-            crate::dreamer::tasks::review_user_memories::pending_candidates(conn)
+            crate::dreamer::tasks::review_user_memories::pending_candidates(
+                conn,
+                crate::memory_writes::now_ms(),
+            )
         })
         .unwrap();
     assert_eq!(pending.len(), 1);
