@@ -30,7 +30,7 @@ mod tests {
         for (text, hash) in [
             (
                 system.to_owned(),
-                "941597eec050b2929179a52cddf72c1c5bbca6f2f90aa28d8383935d34712ae4",
+                "4371806767fcee73065fa96f13a8774a7572eb6420ed43a4bd30714495877980",
             ),
             (
                 first.replace("⟦summaries⟧", "{{ summaries }}"),
