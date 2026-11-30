@@ -18,7 +18,7 @@
 //! assembled from pieces, such as `concat!("ARCHI", "TECTURE")` or
 //! `format!("{}{}", "NA", "MING")`, is not found.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -253,16 +253,33 @@ fn every_rust_file(dir: &Path, files: &mut Vec<PathBuf>) {
 /// declared under `#[cfg(test)]`, and every module those declare in turn,
 /// except a file a production module also declares (directly, or through
 /// other production modules from `lib.rs` or `main.rs`): that file is
-/// compiled for production too.
+/// compiled for production too. A declaration can name a file by another
+/// spelling than the walk of `src` finds it under (`nested/../shared.rs`,
+/// or through a link), so every existing file is known by the walk's
+/// spelling of the same real file: two spellings of one file are one file,
+/// and the set comes back in the walk's spelling.
 fn test_only_files(src: &Path) -> BTreeSet<PathBuf> {
     let mut files = Vec::new();
     every_rust_file(src, &mut files);
+    let spelled: BTreeMap<PathBuf, PathBuf> = files
+        .iter()
+        .filter_map(|file| Some((file.canonicalize().ok()?, file.clone())))
+        .collect();
+    let identity = |path: PathBuf| {
+        path.canonicalize()
+            .ok()
+            .and_then(|real| spelled.get(&real).cloned())
+            .unwrap_or(path)
+    };
     let declared: Vec<(PathBuf, Vec<(PathBuf, bool)>)> = files
-        .into_iter()
+        .iter()
         .map(|file| {
-            let source = fs::read_to_string(&file).unwrap();
-            let modules = declared_modules(&file, &source);
-            (file, modules)
+            let source = fs::read_to_string(file).unwrap();
+            let modules = declared_modules(file, &source)
+                .into_iter()
+                .map(|(module, test)| (identity(module), test))
+                .collect();
+            (file.clone(), modules)
         })
         .collect();
     let mut test_only: BTreeSet<PathBuf> = declared
@@ -449,4 +466,30 @@ fn a_file_production_code_also_declares_is_scanned() {
         !skipped.contains(&root.join("helper/child.rs")),
         "{skipped:?}"
     );
+}
+
+/// Production code can declare the same file under another spelling than a
+/// test-only module does (`nested/../shared.rs` for `shared.rs`): it is one
+/// file, compiled for production, so it is scanned, and a name it spells
+/// with escapes is found.
+#[test]
+fn a_file_production_code_declares_under_another_spelling_is_scanned() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::write(
+        root.join("lib.rs"),
+        "#[cfg(test)]\n#[path = \"shared.rs\"]\nmod helper;\n#[path = \"nested/../shared.rs\"]\nmod production;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("shared.rs"),
+        "pub fn marker() -> &'static str { \"\\u{4E}AMING\" }\n",
+    )
+    .unwrap();
+    let shared = root.join("shared.rs");
+    let literals = string_literals(&fs::read_to_string(&shared).unwrap());
+    assert_eq!(names_in(&literals[0].1), ["NAMING"]);
+    let skipped = test_only_files(root);
+    assert!(!skipped.contains(&shared), "{skipped:?}");
 }
