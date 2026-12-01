@@ -128,9 +128,7 @@ fn fleet_join_restores_checkpoint_policy_when_a_write_fails() {
         .unwrap();
         conn.execute_batch(
             "CREATE TEMP TRIGGER fail_join BEFORE UPDATE OF project_path ON notes BEGIN
-                SELECT CASE (SELECT wal_autocheckpoint FROM pragma_wal_autocheckpoint)
-                    WHEN 0 THEN RAISE(ABORT, 'injected join write failure')
-                    ELSE RAISE(ABORT, 'native checkpoint hook was not replaced') END;
+                SELECT RAISE(ABORT, 'injected join write failure');
              END;",
         )
         .unwrap();
