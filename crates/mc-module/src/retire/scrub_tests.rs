@@ -351,3 +351,94 @@ fn the_seconds_turns_revoke_after_a_retire_is_uncharged_and_recreates_nothing() 
         assert_eq!(reply["text"], Value::Null, "{state}");
     }
 }
+
+fn check_row(conn: &Connection, key: &str, fact: i64, state: &str, reply: &str) {
+    conn.execute(
+        "INSERT INTO memory_check_attempts (check_key, decision_key, session_id, harness, kind,
+             operand_ids_json, input_hash, request_profile_hash, request_json, reply_json, state, started_at)
+         VALUES (?1, ?2, ?3, ?4, 'merge', '[]', 'h', 'p', ?5, ?6, ?7, 1)",
+        params![
+            key,
+            json!([PROJECT, fact, 0, 0, [], "stage"]).to_string(),
+            OTHER,
+            HARNESS,
+            json!({"kind": "merge", "prompt": "secret retired chat text"}).to_string(),
+            reply,
+            state
+        ],
+    )
+    .unwrap();
+}
+
+/// The reviewer's closed-check reply: a verdict's free-text reason quoted
+/// the retired chat. A closed check keeps only what the decision reads.
+#[test]
+fn a_closed_check_loses_its_prompt_and_every_free_text_member_of_its_verdicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = seeded(dir.path());
+    let gone_fact = fact(&conn, GONE);
+    let reply = json!({"verdicts": [{"id": "m1", "verdict": "same", "reason": "secret retired chat text", "quote": "secret"}],
+                       "lengthCapped": false})
+    .to_string();
+    check_row(&conn, "closed", gone_fact, "resolved", &reply);
+    delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+    let (request, reply): (String, String) = conn
+        .query_row(
+            "SELECT request_json, reply_json FROM memory_check_attempts WHERE check_key = 'closed'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(!request.contains("secret") && !reply.contains("secret"), "{request} {reply}");
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["verdicts"], json!([{"id": "m1", "verdict": "same"}]));
+    assert_eq!(reply["lengthCapped"], false);
+    assert_eq!(serde_json::from_str::<Value>(&request).unwrap()["kind"], "merge");
+}
+
+/// The reviewer's open check: another chat's check is in flight when the
+/// fact it decides is deleted; its copies are cleared when it closes.
+#[test]
+fn an_open_check_is_left_at_delete_and_cleared_when_it_closes() {
+    for closed_as in ["resolved", "transport_failed"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = seeded(dir.path());
+        let gone_fact = fact(&conn, GONE);
+        check_row(&conn, "open", gone_fact, "in_flight", "null");
+        crate::retire::rows::insert(
+            &conn,
+            &crate::retire::rows::Row {
+                session: cortexkit_role_compaction::read::SessionRef::new("r", HARNESS, GONE),
+                agent_id: "agent-1".into(),
+                role: crate::retire::rows::Role::Head,
+            },
+            1,
+        )
+        .unwrap();
+        conn.execute("UPDATE session_agent SET state = 'deleted'", [])
+            .unwrap();
+        delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+        let prompt = |conn: &Connection| -> String {
+            conn.query_row(
+                "SELECT request_json FROM memory_check_attempts WHERE check_key = 'open'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert!(prompt(&conn).contains("secret"), "an open check was touched");
+        // It closes the way the second turn closes it.
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "UPDATE memory_check_attempts SET state = ?1, reply_json = ?2 WHERE check_key = 'open'",
+            params![
+                closed_as,
+                json!({"verdicts": [{"id": "m1", "verdict": "same", "reason": "secret"}]}).to_string()
+            ],
+        )
+        .unwrap();
+        assert!(crate::retire::scrub::check_closed(&tx, "open").unwrap());
+        tx.commit().unwrap();
+        assert!(!prompt(&conn).contains("secret"), "{closed_as}");
+    }
+}

@@ -1975,3 +1975,31 @@ mod tests {
 #[cfg(test)]
 #[path = "store_view_decisions_tests.rs"]
 mod view_decisions_tests;
+
+/// Remove the retire feature's mark (`agent_gone`) from every stored memory
+/// context in the `sessions.db` at `path`, as part of rolling `context.db`
+/// back from schema 114: a later 114 build then reads each context as
+/// resolved afresh. Returns how many contexts changed; a missing file
+/// changes nothing. Every program using the store must be stopped.
+pub fn rollback_agent_gone(path: &std::path::Path) -> Result<usize, String> {
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let conn = Connection::open(path).map_err(|error| error.to_string())?;
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_contexts')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !has_table {
+        return Ok(0);
+    }
+    conn.execute(
+        "UPDATE memory_contexts SET context = json_remove(context, '$.agent_gone')
+          WHERE json_valid(context) AND json_type(context, '$.agent_gone') IS NOT NULL",
+        [],
+    )
+    .map_err(|error| error.to_string())
+}

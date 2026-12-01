@@ -284,3 +284,29 @@ fn rollback_114_refuses_the_wrong_version_or_a_missing_table() {
     assert!(error.contains("session_agent is missing"), "{error}");
     assert_eq!(live_schema_version(&conn).unwrap(), 114);
 }
+
+#[test]
+fn rollback_114_clears_the_retire_mark_from_the_stored_memory_contexts() {
+    use cortexkit_role_compaction::read::SessionRef;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sessions.db");
+    let store = crate::store::Store::open(&path).unwrap();
+    let marked = SessionRef::new("r", "pi", "gone");
+    let plain = SessionRef::new("r", "pi", "live");
+    let mut context: crate::memory_profile::MemoryContext =
+        serde_json::from_value(serde_json::json!({"profile": {"state": "resolved"}, "stamp": null}))
+            .unwrap();
+    store.keep_memory_context(&plain, context.clone());
+    context.agent_gone = true;
+    store.keep_memory_context(&marked, context);
+    drop(store);
+    assert_eq!(crate::store::rollback_agent_gone(&path).unwrap(), 1);
+    let store = crate::store::Store::open(&path).unwrap();
+    assert!(!store.memory_context(&marked).unwrap().agent_gone);
+    assert!(!store.memory_context(&plain).unwrap().agent_gone);
+    // A missing store is nothing to roll back.
+    assert_eq!(
+        crate::store::rollback_agent_gone(&dir.path().join("absent.db")).unwrap(),
+        0
+    );
+}

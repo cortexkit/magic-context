@@ -141,8 +141,12 @@ fn rollback_context_114(args: impl IntoIterator<Item = OsString>) -> Result<Stri
     } else {
         let dropped = context_db::rollback_context_114(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        // The stored memory contexts beside it lose the retire's mark too.
+        let sessions = mc_module::storage_paths::store_path(&path)?;
+        let unmarked = mc_module::store::rollback_agent_gone(&sessions)
+            .map_err(|error| format!("{}: {error}", sessions.display()))?;
         Ok(format!(
-            "{}: downgraded schema 114 to 113; dropped {dropped} session_agent rows",
+            "{}: downgraded schema 114 to 113; dropped {dropped} session_agent rows; cleared the retire mark of {unmarked} stored memory contexts",
             path.display()
         ))
     }

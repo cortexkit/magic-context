@@ -1781,10 +1781,15 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         });
                         self.db
                             .with_connection(|conn| {
-                                conn.execute(
+                                let tx = conn.transaction()?;
+                                tx.execute(
                                     "UPDATE memory_check_attempts SET reply_json = ?2, state = 'resolved' WHERE check_key = ?1",
                                     params![key, reply.to_string()],
-                                )
+                                )?;
+                                // A retired chat's fact it decided is gone:
+                                // its copies of that chat's text go too.
+                                crate::retire::scrub::check_closed(&tx, &key)?;
+                                tx.commit()
                             })
                             .map_err(|error| error.to_string())?;
                         reply
@@ -1809,10 +1814,13 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         tracing::warn!(%error, "ck-mc: turn two: check failed to send");
                         self.db
                             .with_connection(|conn| {
-                                conn.execute(
+                                let tx = conn.transaction()?;
+                                tx.execute(
                                     "UPDATE memory_check_attempts SET state = 'transport_failed' WHERE check_key = ?1",
                                     params![key],
-                                )
+                                )?;
+                                crate::retire::scrub::check_closed(&tx, &key)?;
+                                tx.commit()
                             })
                             .map_err(|error| error.to_string())?;
                         return Ok(Ok(Err(("check_transport".into(), true))));

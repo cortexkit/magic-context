@@ -164,6 +164,24 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
         apply(conn, &step, &rows, target, &mut removed)?;
     }
     if reach == Reach::All {
+        // The rescore's records name chats by id alone.
+        let snapshots = super::rescore::snapshots(conn, session).map_err(|e| e.to_string())?;
+        let rescored = batched(conn, "retire/rescore", &snapshots, &mut removed, |tx, rowid| {
+            super::rescore::remove(tx, rowid, session).map_err(|e| e.to_string())
+        })?;
+        removed.rows += rescored;
+        let stray = super::rescore::stray_items(conn, session).map_err(|e| e.to_string())?;
+        let strays = batched(conn, "retire/rescore_items", &stray, &mut removed, |tx, rowid| {
+            tx.execute(
+                "DELETE FROM rescore_items WHERE rowid = ?1 AND target_session_id = ?2",
+                rusqlite::params![rowid, session],
+            )
+            .map(|changed| changed as u64)
+            .map_err(|e| e.to_string())
+        })?;
+        removed.rows += strays;
+    }
+    if reach == Reach::All {
         // Only now, with the facts gone and the excerpts cleared: a stage
         // that closed before this point is found here, and one that closes
         // later finds its material gone in its own closing transaction.

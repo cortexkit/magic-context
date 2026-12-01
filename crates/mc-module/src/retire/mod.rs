@@ -23,6 +23,7 @@
 pub(crate) mod attribution;
 pub(crate) mod delete;
 pub(crate) mod fence;
+pub(crate) mod rescore;
 pub(crate) mod rows;
 pub(crate) mod scrub;
 pub(crate) mod tables;

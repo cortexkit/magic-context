@@ -338,7 +338,7 @@ async fn a_deleted_chat_is_never_recorded_again_whatever_its_later_setups_know()
 /// agent queue one row each; sessions without a stamp queue nothing and
 /// take the same path otherwise.
 #[tokio::test]
-async fn setup_time_with_and_without_the_session_agent_write() {
+async fn setups_with_and_without_an_agent_stamp_queue_one_row_per_stamped_chat_and_report_their_time() {
     const SESSIONS: usize = 200;
     let f = Fixture::new();
     let module = f.module();

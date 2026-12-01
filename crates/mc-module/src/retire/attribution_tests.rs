@@ -220,32 +220,35 @@ async fn a_failing_agent_leaves_the_pass_to_run_again() {
     assert!(!done(&host));
 }
 
-/// Completion is tied to when migration 114 was applied: after a rollback
-/// to 113 and an upgrade, the pass runs again.
+/// Completion is recorded under the store's random retire id: after a
+/// rollback to 113 and an upgrade, the pass runs again, even when the
+/// upgrade happens in the same millisecond as the first one (the reviewer's
+/// case, made certain here by giving both the same applied time).
 #[tokio::test]
-async fn a_rollback_and_upgrade_run_the_pass_again() {
+async fn a_rollback_and_upgrade_in_the_same_millisecond_run_the_pass_again() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let conn = store(dir.path());
     hold(&conn, "s1");
+    let applied: i64 = conn
+        .query_row("SELECT applied_at FROM schema_migrations WHERE version = 114", [], |row| row.get(0))
+        .unwrap();
     let host = Arc::new(TestHost::new(conn, dir.path()));
     let registry = Arc::new(Scripted::default());
     *registry.fleet.lock().unwrap() = Some(Ok(vec!["agent-a".into()]));
-    registry.page(
-        "agent-a",
-        None,
-        page(vec![listed(Some(RUNNER), HARNESS, "s1")], None),
-    );
+    registry.page("agent-a", None, page(vec![listed(Some(RUNNER), HARNESS, "s1")], None));
     attribution::run(&registry, &host).await.unwrap();
     assert!(done(&host));
     drop(host);
 
     crate::context_db::rollback_context_114(&path).unwrap();
-    // Migration 114 is applied again, at another time.
-    std::thread::sleep(std::time::Duration::from_millis(5));
     drop(crate::context_db::ContextDb::open(&path).unwrap());
-    let host = Arc::new(TestHost::new(Connection::open(&path).unwrap(), dir.path()));
+    let conn = Connection::open(&path).unwrap();
+    conn.execute("UPDATE schema_migrations SET applied_at = ?1 WHERE version = 114", [applied])
+        .unwrap();
+    let host = Arc::new(TestHost::new(conn, dir.path()));
     assert!(recorded(&host).is_empty());
+    assert!(!done(&host));
     attribution::run(&registry, &host).await.unwrap();
     assert_eq!(recorded(&host).len(), 1);
 }

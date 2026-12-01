@@ -400,7 +400,7 @@ fn two_thousand_observations_queue_two_thousand_outbox_deletes() {
 /// the delete, and the longest the other writer waited for the lock.
 #[test]
 #[ignore = "large-store measurement: run by name with --ignored"]
-fn a_large_session_is_deleted_without_holding_the_lock_past_the_movers_window() {
+fn a_large_session_delete_reports_its_longest_transaction_and_another_writers_longest_wait() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let conn = store(dir.path());

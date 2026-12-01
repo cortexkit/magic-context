@@ -175,8 +175,7 @@ pub(crate) fn closed(
             "SELECT rowid FROM memory_check_attempts
               WHERE state <> 'in_flight' AND NOT (session_id = ?1 AND harness = ?2)
                 AND json_valid(decision_key)
-                AND json_extract(decision_key, '$[1]') IN (SELECT value FROM json_each(?3))
-                AND json_valid(request_json) AND json_extract(request_json, '$.prompt') IS NOT NULL",
+                AND json_extract(decision_key, '$[1]') IN (SELECT value FROM json_each(?3))",
         )?
         .query_map(params![session, harness, facts], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?
@@ -217,14 +216,88 @@ pub(crate) fn scrub_stage(conn: &Connection, rowid: i64) -> rusqlite::Result<usi
     .execute([rowid])
 }
 
-/// Clear one closed decision check's prompt.
+/// Clear one closed decision check's copies of chat text: its prompt, and
+/// every member of its reply's verdicts but the two the decision reads (the
+/// id judged and the verdict). The check stays a valid cached decision.
+/// Returns whether it changed; an open check is left alone.
 pub(crate) fn scrub_check(conn: &Connection, rowid: i64) -> rusqlite::Result<usize> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT request_json, reply_json FROM memory_check_attempts
+              WHERE rowid = ?1 AND state <> 'in_flight'",
+            [rowid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((request, reply)) = row else {
+        return Ok(0);
+    };
+    let (request, reply) = (scrubbed_request(request), scrubbed_reply(reply));
     conn.prepare_cached(
-        "UPDATE memory_check_attempts
-            SET request_json = json_replace(request_json, '$.prompt', NULL)
-          WHERE rowid = ?1 AND state <> 'in_flight' AND json_valid(request_json)",
+        "UPDATE memory_check_attempts SET request_json = ?2, reply_json = ?3
+          WHERE rowid = ?1 AND (request_json IS NOT ?2 OR reply_json IS NOT ?3)",
     )?
-    .execute([rowid])
+    .execute(params![rowid, request, reply])
+}
+
+fn scrubbed_request(request: Option<String>) -> Option<String> {
+    let text = request?;
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(mut object)) => {
+            if object.contains_key("prompt") {
+                object.insert("prompt".into(), Value::Null);
+            }
+            Some(Value::Object(object).to_string())
+        }
+        _ => Some(text),
+    }
+}
+
+/// A check's reply as the decision reads it: each verdict's `id` and
+/// `verdict`, and the reply's own flags; free text in a verdict (a reason,
+/// a quote) goes.
+fn scrubbed_reply(reply: Option<String>) -> Option<String> {
+    let text = reply?;
+    let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(&text) else {
+        return Some(text);
+    };
+    if let Some(Value::Array(verdicts)) = object.get_mut("verdicts") {
+        for verdict in verdicts.iter_mut() {
+            *verdict = match verdict {
+                Value::Object(entry) => Value::Object(
+                    entry
+                        .iter()
+                        .filter(|(key, _)| matches!(key.as_str(), "id" | "verdict"))
+                        .map(|(key, value)| (key.clone(), value.clone()))
+                        .collect(),
+                ),
+                _ => Value::Null,
+            };
+        }
+    }
+    Some(Value::Object(object).to_string())
+}
+
+/// Called in the transaction that closes a decision check (`check_key`):
+/// when the fact it decides was deleted with a retired chat while the
+/// check was open, clear its copies of that chat's text as a closed check's
+/// are cleared ([`scrub_check`]).
+pub(crate) fn check_closed(conn: &Connection, check_key: &str) -> rusqlite::Result<bool> {
+    let rowid: Option<i64> = conn
+        .query_row(
+            "SELECT c.rowid FROM memory_check_attempts c
+              WHERE c.check_key = ?1 AND c.state <> 'in_flight' AND json_valid(c.decision_key)
+                AND NOT EXISTS (SELECT 1 FROM memory_pending_facts f
+                                 WHERE f.id = json_extract(c.decision_key, '$[1]'))
+                AND EXISTS (SELECT 1 FROM session_agent a WHERE a.state <> 'recorded')",
+            [check_key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match rowid {
+        Some(rowid) => Ok(scrub_check(conn, rowid)? > 0),
+        None => Ok(false),
+    }
 }
 
 /// Called in the transaction that closes a second-turn stage: when the

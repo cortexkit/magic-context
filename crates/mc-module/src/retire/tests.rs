@@ -13,6 +13,8 @@ mod fence_tests;
 pub(crate) mod fixture_tests;
 #[path = "inflight_tests.rs"]
 mod inflight_tests;
+#[path = "rescore_tests.rs"]
+mod rescore_tests;
 #[path = "scrub_tests.rs"]
 mod scrub_tests;
 #[path = "setup_tests.rs"]

@@ -7,8 +7,8 @@
 //! retired before this pass ran: Entorhinal's fleet lists live agents only.
 //! For each it reads the agent's sessions (`agent.sessions`, paged) and
 //! records those this computer holds rows for. Completion is remembered in
-//! the store's metadata, tied to the time migration 114 was applied, so a
-//! rollback and upgrade runs it again. Any failure leaves it to run again at
+//! the store's metadata under this store's random retire id, so a rollback
+//! and upgrade runs it again. Any failure leaves it to run again at
 //! the next start; rows it already recorded stay.
 
 use std::collections::BTreeSet;
@@ -226,15 +226,16 @@ async fn sessions<R: Registry>(
 }
 
 /// The value the pass's completion is recorded with, or `None` when it is
-/// recorded already: the time migration 114 was applied, so a store rolled
-/// back to 113 and upgraded again runs the pass again.
+/// recorded already: this store's random retire id, written when migration
+/// 114 was applied. A store rolled back to 113 and upgraded again gets a new
+/// id, so the pass runs again; a timestamp could repeat.
 fn done_stamp(conn: &Connection) -> rusqlite::Result<Option<String>> {
-    let applied: i64 = conn.query_row(
-        "SELECT applied_at FROM schema_migrations WHERE version = 114",
+    let id: String = conn.query_row(
+        "SELECT value FROM schema_migrations_meta WHERE key = 'retire_store_id'",
         [],
         |row| row.get(0),
     )?;
-    let stamp = format!("migration-114-applied-at:{applied}");
+    let stamp = format!("retire-store:{id}");
     let done: Option<String> = conn
         .query_row(
             "SELECT value FROM schema_migrations_meta WHERE key = ?1",
