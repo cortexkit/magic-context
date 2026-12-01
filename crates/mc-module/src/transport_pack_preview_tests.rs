@@ -281,22 +281,37 @@ async fn other_routes_bypass_preview_dispatch_even_after_channel_reuse() {
 async fn other_surfaces_keep_their_own_refusals_for_the_preview_method() {
     let temp = tempfile::tempdir().unwrap();
     let handler = handler(&temp, true);
-    for (target, principal, harness, expected) in [
+    // A local app is admitted only with the daemon's desktop stamp, on the
+    // management surface too, so both direct callers carry it; a caller
+    // relayed by Callosum needs none.
+    for (target, principal, harness, stamped, expected) in [
         (
             management(),
             Principal::Direct,
             "operator",
+            true,
             "unknown_method",
         ),
-        (app(), Principal::Direct, "operator", "app_op_unavailable"),
+        (
+            app(),
+            Principal::Direct,
+            "operator",
+            true,
+            "app_op_unavailable",
+        ),
         (
             app(),
             reserved("callosum"),
             "fed-app:desktop",
+            false,
             "unknown_method",
         ),
     ] {
-        accept(&handler, &bind(target, Some(principal), harness)).await;
+        let mut route = bind(target, Some(principal), harness);
+        if stamped {
+            route = super::operator_app_tests::with_desktop_stamp(route);
+        }
+        accept(&handler, &route).await;
         assert!(handler
             .pack_preview_dispatch(CHANNEL, PREVIEW_BODY)
             .await
