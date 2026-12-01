@@ -289,12 +289,15 @@ async fn fleet_join_rolls_back_replacement_and_retirement_together() {
     assert!(a.replica.publish().await.is_err());
     let before =
         a.texts("SELECT json_array(id, revision, owner, frozen) FROM replica_outbox ORDER BY id");
+    // The coordinator update runs after capture and retirement in the same
+    // move batch. Abort here even if neither outbox write ran.
     a.execute(&format!(
-        "CREATE TRIGGER stop_join BEFORE DELETE ON replica_outbox WHEN OLD.owner = '{OLD}'
-        BEGIN SELECT RAISE(ABORT, 'crash while retiring the old snapshot'); END"
+        "INSERT INTO git_sweep_coordinator(project_path) VALUES ('{NEW}');
+         CREATE TRIGGER stop_join BEFORE UPDATE ON git_sweep_coordinator WHEN NEW.project_path = '{NEW}'
+         BEGIN SELECT RAISE(ABORT, 'crash after moving the memory'); END"
     ));
     let error = joins::apply_one_batch(&a.db, &done(), 1).unwrap_err();
-    assert!(error.to_string().contains("crash while retiring"));
+    assert!(error.to_string().contains("crash after moving"));
     assert_eq!(owns(&a, OLD), 1);
     assert_eq!(
         a.texts("SELECT json_array(id, revision, owner, frozen) FROM replica_outbox ORDER BY id"),
@@ -302,13 +305,18 @@ async fn fleet_join_rolls_back_replacement_and_retirement_together() {
     );
     assert_eq!(a.replica.round(&gate(&a), Some(HUB)).await.unwrap(), None);
     a.execute("DROP TRIGGER stop_join");
-    joins::apply(&a.db, &done()).unwrap();
+    assert!(joins::apply_one_batch(&a.db, &done(), 1).unwrap());
     assert_eq!(owns(&a, NEW), 1);
-    assert_eq!(old_outbox(&a), 0);
+    assert_eq!(
+        old_outbox(&a),
+        0,
+        "the committed batch must leave no old snapshot beside its replacement"
+    );
     assert_eq!(
         a.value::<i64>("SELECT count(*) FROM replica_outbox WHERE state = 'pending'"),
         1
     );
+    joins::apply(&a.db, &done()).unwrap();
 }
 
 #[tokio::test]
