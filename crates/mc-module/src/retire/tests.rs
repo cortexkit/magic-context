@@ -1,6 +1,8 @@
 //! Tests of the retire: the check's guards, the decision, the delete and
 //! the Setup write.
 
+#[path = "calls_tests.rs"]
+mod calls_tests;
 #[path = "check_tests.rs"]
 mod check_tests;
 #[path = "decide_tests.rs"]
@@ -15,6 +17,8 @@ mod fence_tests;
 pub(crate) mod fixture_tests;
 #[path = "inflight_tests.rs"]
 mod inflight_tests;
+#[path = "interruption_tests.rs"]
+mod interruption_tests;
 #[path = "marker_tests.rs"]
 mod marker_tests;
 #[path = "replica_tests.rs"]

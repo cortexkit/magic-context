@@ -376,3 +376,31 @@ fn regenerate(stores: &[(&str, &Connection)]) -> String {
     }
     out
 }
+
+/// The fence's triggers with their tables, as the upgrade rehearsal reads
+/// them (`scripts/lib/upgrade-schema.ts`). Regenerate with
+/// `MC_REGENERATE_RETIRE_FENCE=<path>` and review the change.
+#[test]
+fn the_pinned_list_of_fence_triggers_matches_the_fence() {
+    let list = crate::context_migrations::retire_114::triggers_with_tables();
+    let text = serde_json::to_string_pretty(&list).unwrap() + "\n";
+    if let Some(out) = std::env::var_os("MC_REGENERATE_RETIRE_FENCE") {
+        std::fs::write(out, &text).unwrap();
+    }
+    assert_eq!(
+        include_str!("../../testdata/retire-fence-triggers.json"),
+        text
+    );
+    // And every listed trigger is one the fence creates on that table.
+    let dir = tempfile::tempdir().unwrap();
+    let (context, _) = stores(dir.path());
+    crate::context_migrations::retire_114::create_fence(&context).unwrap();
+    let created: Vec<(String, String)> = context
+        .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'retire_fence_%' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(created, list);
+}

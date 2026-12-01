@@ -315,3 +315,21 @@ pub(crate) fn triggers() -> Vec<String> {
         .chain(EXCERPT_FENCE.iter().map(|(name, _)| (*name).to_owned()))
         .collect()
 }
+
+/// Every trigger of the fence with the table it is on, sorted. Pinned in
+/// `testdata/retire-fence-triggers.json`, which the upgrade rehearsal's
+/// schema check reads, so a store copied between a retire and the next
+/// start is accepted there.
+pub(crate) fn triggers_with_tables() -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = FENCED
+        .iter()
+        .map(|(table, ..)| (fence_trigger(table), (*table).to_owned()))
+        .chain(
+            EXCERPT_FENCE
+                .iter()
+                .map(|(name, _)| ((*name).to_owned(), "memory_classification_items".to_owned())),
+        )
+        .collect();
+    all.sort();
+    all
+}
