@@ -22,7 +22,7 @@ const DISPOSITIONS: &[&str] = &[
     "cleared",
     // Rows stay as the project's property or bookkeeping.
     "kept",
-    // The retire's own records (session_agent, retire_chats).
+    // The retire's own records (session_agent, retire_chats, retire_refs).
     "own",
     // Holds nothing of any chat.
     "unrelated",
@@ -322,6 +322,7 @@ fn regenerate(stores: &[(&str, &Connection)]) -> String {
     const SPECIAL: &[(&str, &str, &str)] = &[
         ("context", "session_agent", "own|the agent each chat was stamped for at its Setup; ids only"),
         ("context", "retire_chats", "own|what a retire decided for a chat id; ids and a reason only"),
+        ("context", "retire_refs", "own|moved chats a retired agent's list names that hold nothing here; refs only"),
         ("context", "replica_outbox", "cleared|a sent change of a deleted observation loses its snapshot; tombstones stay"),
         ("context", "replica_passed", "cleared|an arrival passed over for a deleted observation goes"),
         ("context", "rescore_snapshots", "cleared|loses the chat's entries; goes when it named only the chat"),
@@ -445,7 +446,7 @@ fn a_store_with_every_historic_table_passes_the_guard() {
 /// A store built the way a 0.49 user's store is (the released plugin's
 /// schema, version 95) and taken through this build's migrations holds only
 /// tables the inventory names, so a retire there is not stopped by
-/// `unknown_table`. It prints what the upgrade leaves beyond a fresh store.
+/// `store_not_known`. It prints what the upgrade leaves beyond a fresh store.
 #[test]
 fn a_store_upgraded_from_the_released_plugin_schema_holds_only_tables_the_inventory_names() {
     let dir = tempfile::tempdir().unwrap();

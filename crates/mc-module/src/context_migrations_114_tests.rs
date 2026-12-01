@@ -86,8 +86,10 @@ fn migration_114_adds_its_tables_and_their_indexes_and_no_fence() {
         "index idx_session_agent_session".to_owned(),
         "index sqlite_autoindex_session_agent_1".to_owned(),
         "index sqlite_autoindex_retire_chats_1".to_owned(),
+        "index sqlite_autoindex_retire_refs_1".to_owned(),
         "table session_agent".to_owned(),
         "table retire_chats".to_owned(),
+        "table retire_refs".to_owned(),
     ];
     expected.sort();
     assert_eq!(added, expected);
@@ -119,6 +121,28 @@ fn migration_114_upgrades_a_populated_113_store_and_keeps_every_row() {
         assert!(added[0].starts_with("[\"m\",114,"), "{added:?}");
         assert!(before.iter().all(|row| after.contains(row)));
     });
+}
+
+#[test]
+fn migration_114_fresh_store_and_an_upgraded_113_store_have_the_same_retire_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut upgraded = store_at_113(&dir.path().join("upgraded.db"));
+    assert_eq!(upgrade(&mut upgraded, 113).unwrap(), 114);
+    let fresh = ContextDb::create(&dir.path().join("fresh.db")).unwrap();
+    let retire_schema = |conn: &Connection| -> Vec<(String, String, Option<String>)> {
+        conn.prepare(
+            "SELECT type, name, sql FROM sqlite_schema
+              WHERE tbl_name IN ('session_agent', 'retire_chats', 'retire_refs') ORDER BY type, name",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    let from_upgrade = retire_schema(&upgraded);
+    assert_eq!(from_upgrade.len(), 8, "{from_upgrade:?}");
+    fresh.with_connection(|conn| assert_eq!(retire_schema(conn), from_upgrade));
 }
 
 #[test]
@@ -190,7 +214,7 @@ fn migration_114_fresh_store_has_the_session_agent_schema() {
         };
         assert!(
             decide("s1", "recorded", None).is_err(),
-            "a state other than the three"
+            "a state other than the four"
         );
         assert!(
             decide("s2", "left_stored", None).is_err(),
@@ -201,12 +225,33 @@ fn migration_114_fresh_store_has_the_session_agent_schema() {
             "an unknown reason"
         );
         assert!(
-            decide("s4", "deleted", Some("unknown_table")).is_err(),
+            decide("s4", "deleted", Some("store_not_known")).is_err(),
             "a reason on a delete"
         );
         assert!(decide("", "deleted", None).is_err(), "an empty chat id");
-        decide("s5", "left_stored", Some("unknown_table")).unwrap();
+        for (n, reason) in [
+            "not_caught_up",
+            "held_by_another",
+            "record_disagrees",
+            "store_not_known",
+            "list_unknown",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            decide(&format!("s5-{n}"), "left_stored", Some(reason)).unwrap();
+        }
         decide("s6", "deleting", None).unwrap();
+        decide("s7", "parked", None).unwrap();
+        let found = |reference: &str, found: &str| {
+            conn.execute(
+                "INSERT INTO retire_refs (ref_kind, ref, found, seen_at) VALUES ('pi-session', ?1, ?2, 1)",
+                rusqlite::params![reference, found],
+            )
+        };
+        found("r1", "nothing_stored_here").unwrap();
+        found("r2", "journal_unreadable").unwrap();
+        assert!(found("r3", "deleted").is_err(), "an unknown finding");
     });
 }
 
@@ -226,6 +271,8 @@ fn rollback_114_removes_the_table_its_fences_and_every_retire_record_and_nothing
              VALUES ('thalamus', 'opencode', 'ses_1', 'agent_1', 'head', 5);
          INSERT INTO retire_chats (session, agent_id, state, state_at)
              VALUES ('ses_2', 'agent_1', 'deleted', 6);
+         INSERT INTO retire_refs (ref_kind, ref, found, seen_at)
+             VALUES ('pi-session', 'ref_3', 'nothing_stored_here', 7);
          INSERT INTO schema_migrations_meta (key, value) VALUES
              ('retire_scrub:[\"s1\"]', '{}');",
     )

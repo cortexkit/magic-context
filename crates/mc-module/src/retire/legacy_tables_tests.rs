@@ -60,7 +60,7 @@ fn rows_of(conn: &Connection, sql: &str, session: &str) -> i64 {
 }
 
 /// On a store with every leftover table, a retire deletes the chat (not
-/// `unknown_table`): its recalls and old notes go, another chat's stay, and
+/// `store_not_known`): its recalls and old notes go, another chat's stay, and
 /// the kept tables are untouched. On a fresh store without them the same
 /// retire deletes the chat too.
 #[tokio::test]
@@ -89,7 +89,7 @@ async fn a_retire_deletes_on_a_store_with_the_historic_tables_and_on_one_without
         });
         let host = Arc::new(TestHost::new(conn, dir.path()));
         keep_state(&host.store, &SessionRef::new(RUNNER, HARNESS, GONE));
-        let retire = Retire::new(Arc::clone(&host));
+        let retire = Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host));
         super::support_tests::delete_recorded(&retire, AGENT).await;
         let conn = host.conn.lock().unwrap();
         assert_eq!(

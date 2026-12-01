@@ -134,7 +134,7 @@ fn every_listed_table_exists_and_its_scope_fits_its_columns() {
 
 /// Every table of this build's schema with a column that names a chat is
 /// known to the retire: deleted from, kept, or its own. Otherwise every
-/// retire would leave every chat stored (`unknown_table`).
+/// retire would leave every chat stored (`store_not_known`).
 #[test]
 fn this_builds_schema_has_no_table_the_retire_does_not_know() {
     let conn = ContextDb::fresh_in_memory();

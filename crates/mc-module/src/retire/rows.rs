@@ -1,6 +1,7 @@
 //! The retire's records: `session_agent` (the agent each chat was started
-//! under, as its Setup named it; written once and never changed) and
-//! `retire_chats` (what a retire decided for a chat id).
+//! under, as its Setup named it; written once and never changed),
+//! `retire_chats` (what a retire decided for a chat id) and `retire_refs`
+//! (moved chats Entorhinal lists that hold nothing here).
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -103,11 +104,13 @@ pub(crate) fn deleting(conn: &Connection) -> rusqlite::Result<Vec<(String, Strin
     .collect()
 }
 
-/// Every chat id closed on this computer: being deleted or deleted, with
-/// its state. Read at start, before anything is served.
+/// Every chat id closed on this computer: being deleted, deleted, or with
+/// its delete parked, with its state. Read at start, before anything is
+/// served.
 pub(crate) fn closed(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
     conn.prepare(
-        "SELECT session, state FROM retire_chats WHERE state IN ('deleting', 'deleted') ORDER BY session",
+        "SELECT session, state FROM retire_chats WHERE state IN ('deleting', 'deleted', 'parked')
+          ORDER BY session",
     )?
     .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
     .collect()
@@ -115,8 +118,8 @@ pub(crate) fn closed(conn: &Connection) -> rusqlite::Result<Vec<(String, String)
 
 /// Mark chat id `session` `deleting` for `agent` and raise the fence, in one
 /// savepoint, so a chat is never `deleting` without it, even across a crash.
-/// A chat already decided is left as it is; returns whether it is now
-/// `deleting`.
+/// A chat left stored before is decided again; one being deleted, deleted
+/// or parked is left as it is. Returns whether it is now `deleting`.
 pub(crate) fn begin_delete(
     conn: &Connection,
     session: &str,
@@ -126,8 +129,12 @@ pub(crate) fn begin_delete(
     conn.execute_batch("SAVEPOINT retire_begin_delete")?;
     let begun = (|| {
         conn.execute(
-            "INSERT OR IGNORE INTO retire_chats (session, agent_id, state, state_at)
-             VALUES (?1, ?2, 'deleting', ?3)",
+            "INSERT INTO retire_chats (session, agent_id, state, state_at)
+             VALUES (?1, ?2, 'deleting', ?3)
+             ON CONFLICT (session) DO UPDATE
+                SET agent_id = excluded.agent_id, state = 'deleting', reason = NULL,
+                    state_at = excluded.state_at
+              WHERE retire_chats.state = 'left_stored'",
             params![session, agent, now_ms],
         )?;
         let state: Option<String> = conn
@@ -204,8 +211,10 @@ pub(crate) fn discarded(
     Ok(())
 }
 
-/// Record that chat id `session` was left stored for `agent`, for `reason`,
-/// with nothing else changed. A chat already decided keeps its record.
+/// Record that chat id `session` of retired agent `agent` is left stored,
+/// for `reason`, with nothing else changed. A chat being deleted, deleted
+/// or parked keeps its record; one left stored before takes the new reason.
+/// Writes only when the record changes. Returns whether it did.
 pub(crate) fn leave_stored(
     conn: &Connection,
     session: &str,
@@ -213,12 +222,96 @@ pub(crate) fn leave_stored(
     reason: &str,
     now_ms: i64,
 ) -> rusqlite::Result<bool> {
+    let current: Option<(String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT state, reason, agent_id FROM retire_chats WHERE session = ?1",
+            [session],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    match current {
+        Some((state, _, _)) if state != "left_stored" => return Ok(false),
+        Some((_, Some(was), named)) if was == reason && named == agent => return Ok(false),
+        _ => {}
+    }
     conn.execute(
-        "INSERT OR IGNORE INTO retire_chats (session, agent_id, state, reason, state_at)
-         VALUES (?1, ?2, 'left_stored', ?3, ?4)",
+        "INSERT INTO retire_chats (session, agent_id, state, reason, state_at)
+         VALUES (?1, ?2, 'left_stored', ?3, ?4)
+         ON CONFLICT (session) DO UPDATE
+            SET agent_id = excluded.agent_id, reason = excluded.reason,
+                state_at = excluded.state_at
+          WHERE retire_chats.state = 'left_stored'",
         params![session, agent, reason, now_ms],
     )
-    .map(|added| added == 1)
+    .map(|changed| changed == 1)
+}
+
+/// Every chat id recorded as left stored, with its reason.
+pub(crate) fn left_stored(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    conn.prepare(
+        "SELECT session, reason FROM retire_chats WHERE state = 'left_stored' ORDER BY session",
+    )?
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
+/// Forget that chat id `session` was left stored: Entorhinal's list no
+/// longer names it, or a read found every condition of its delete to hold.
+pub(crate) fn forget_left_stored(conn: &Connection, session: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM retire_chats WHERE session = ?1 AND state = 'left_stored'",
+        [session],
+    )
+}
+
+/// What a read found for a moved chat that was never opened here, by the
+/// ref of its move.
+pub(crate) type FoundRefs = std::collections::BTreeMap<(String, String), &'static str>;
+
+/// Make `retire_refs` hold exactly `found`, stamped `now_ms` where a ref is
+/// new or its finding changed. Writes only when something changes.
+pub(crate) fn replace_refs(conn: &Connection, found: &FoundRefs, now_ms: i64) -> rusqlite::Result<()> {
+    let stored: FoundRefs = conn
+        .prepare("SELECT ref_kind, ref, found FROM retire_refs")?
+        .query_map([], |row| {
+            Ok((
+                (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|(key, value)| {
+            let known = if value == super::round::JOURNAL_UNREADABLE {
+                super::round::JOURNAL_UNREADABLE
+            } else {
+                super::round::NOTHING_STORED_HERE
+            };
+            (key, known)
+        })
+        .collect();
+    if stored == *found {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for key in stored.keys() {
+        if !found.contains_key(key) {
+            tx.execute(
+                "DELETE FROM retire_refs WHERE ref_kind = ?1 AND ref = ?2",
+                params![key.0, key.1],
+            )?;
+        }
+    }
+    for (key, value) in found {
+        if stored.get(key) != Some(value) {
+            tx.execute(
+                "INSERT INTO retire_refs (ref_kind, ref, found, seen_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (ref_kind, ref) DO UPDATE SET found = excluded.found, seen_at = excluded.seen_at",
+                params![key.0, key.1, value, now_ms],
+            )?;
+        }
+    }
+    tx.commit()
 }
 
 /// Mark chat id `session` deleted, the last step of deleting its data, and
@@ -246,7 +339,7 @@ pub(crate) fn finish_delete(
 }
 
 /// Whether chat id `session` is closed on this computer: a retire is
-/// deleting or deleted it. A store without the table closes nothing.
+/// deleting it, deleted it, or parked its delete. A store without the table closes nothing.
 pub(crate) fn closed_chat(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
     let present: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')",
@@ -257,7 +350,8 @@ pub(crate) fn closed_chat(conn: &Connection, session: &str) -> rusqlite::Result<
         return Ok(false);
     }
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM retire_chats WHERE session = ?1 AND state IN ('deleting', 'deleted'))",
+        "SELECT EXISTS(SELECT 1 FROM retire_chats WHERE session = ?1
+            AND state IN ('deleting', 'deleted', 'parked'))",
         [session],
         |row| row.get(0),
     )

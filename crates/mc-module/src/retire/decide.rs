@@ -1,15 +1,15 @@
 //! Whether the stores are ones this build fully knows. A chat is deleted
-//! only from stores whose every table this build knows: a table it does not
-//! know may hold a chat's rows, or a reference to them, that the delete
-//! would leave behind.
+//! only from stores whose every table this build knows, with exactly the
+//! columns it expects: anything else may hold a chat's rows, or a reference
+//! to them, that the delete would leave behind, or stop the delete half way.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::Connection;
 
 /// Why a chat was left stored: a store holds a table this build does not
-/// know. `ck doctor` shows the name to people.
-pub(crate) const UNKNOWN_TABLE: &str = "unknown_table";
+/// fully know. `ck doctor` shows the name to people.
+pub(crate) const STORE_NOT_KNOWN: &str = "store_not_known";
 
 /// The schema inventory: every table of both stores this build creates,
 /// with what a retire does to it. A test keeps it equal to a fresh store.
@@ -35,29 +35,41 @@ pub(crate) fn historic_tables() -> BTreeSet<&'static str> {
 }
 
 /// Every table a store of this product can hold in `store` (`context` or
-/// `sessions`), by exact name: what this build creates, with the full-text
-/// indexes' own shadow tables, and the historic leftovers of earlier plugin
-/// versions ([`historic_tables`]). Tests keep the inventory equal to a
-/// fresh store's tables, and to a store upgraded from the last released
-/// plugin schema.
-pub(crate) fn known_tables(store: &str) -> BTreeSet<&'static str> {
+/// `sessions`), by exact name, with the exact set of its columns: what this
+/// build creates, with the full-text indexes' own shadow tables, and the
+/// historic leftovers of earlier plugin versions ([`historic_tables`]).
+/// Tests keep the inventory equal to a fresh store's tables, and to a store
+/// upgraded from the last released plugin schema.
+pub(crate) fn known_tables(store: &str) -> BTreeMap<&'static str, BTreeSet<&'static str>> {
     SCHEMA_INVENTORY
         .lines()
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| {
             let mut fields = line.split(' ');
-            (fields.next() == Some(store))
-                .then(|| fields.next())
-                .flatten()
+            if fields.next() != Some(store) {
+                return None;
+            }
+            let table = fields.next()?;
+            let _disposition = fields.next()?;
+            let columns = fields
+                .next()
+                .unwrap_or_default()
+                .split(',')
+                .filter(|column| !column.is_empty())
+                .collect();
+            Some((table, columns))
         })
         .collect()
 }
 
-/// The tables of a store that this build does not know, by exact name,
-/// whatever their columns. A table this build does not know may hold a
-/// chat's rows, or a reference to them, that the delete would leave behind,
-/// so no chat is deleted from a store that has one ([`UNKNOWN_TABLE`]).
-/// SQLite's own tables (`sqlite_*`) are not the store's.
+/// The tables of a store that this build does not fully know: a table it
+/// does not know by exact name, whatever its columns, and a table it knows
+/// whose columns (hidden and generated ones included) are not exactly the
+/// ones it expects. Such a table may hold a chat's rows, or a reference to
+/// them, that the delete would leave behind, or make the delete stop half
+/// way, so no chat is deleted from a store that has one
+/// ([`STORE_NOT_KNOWN`]). SQLite's own tables (`sqlite_*`) are not the
+/// store's.
 pub(crate) fn unknown_tables_in(conn: &Connection, store: &str) -> rusqlite::Result<Vec<String>> {
     let known = known_tables(store);
     let tables: Vec<String> = conn
@@ -67,10 +79,23 @@ pub(crate) fn unknown_tables_in(conn: &Connection, store: &str) -> rusqlite::Res
         )?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    Ok(tables
-        .into_iter()
-        .filter(|table| !known.contains(table.as_str()))
-        .collect())
+    let mut columns = conn.prepare("SELECT name FROM pragma_table_xinfo(?1)")?;
+    let mut unknown = Vec::new();
+    for table in tables {
+        let Some(expected) = known.get(table.as_str()) else {
+            unknown.push(table);
+            continue;
+        };
+        let found: BTreeSet<String> = columns
+            .query_map([&table], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if found.len() != expected.len()
+            || !found.iter().all(|column| expected.contains(column.as_str()))
+        {
+            unknown.push(table);
+        }
+    }
+    Ok(unknown)
 }
 
 /// [`unknown_tables_in`] for `context.db`.

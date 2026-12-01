@@ -1412,6 +1412,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             store: self.inner.store.clone(),
             gate: Arc::clone(self.inner.journal.gate()),
             stop: Box::new(move |session| module.stop_retired(session)),
+            journal: Arc::clone(&self.inner.journal),
             discard: {
                 let client = Arc::clone(&self.inner.client);
                 Box::new(move |session_ref| {
@@ -1431,9 +1432,16 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     }
 
     /// The retire over this module's stores and workers.
-    pub(crate) fn retire(&self) -> Option<Arc<crate::retire::Retire<crate::retire::ModuleHost>>> {
+    pub(crate) fn retire(
+        &self,
+    ) -> Option<
+        Arc<crate::retire::Retire<crate::retire::listing::NotRead, crate::retire::ModuleHost>>,
+    > {
         let host = self.retire_host()?;
-        Some(crate::retire::Retire::new(host))
+        Some(crate::retire::Retire::new(
+            crate::retire::listing::NotRead,
+            host,
+        ))
     }
 
     /// Whether the watch on Entorhinal's change markers is up.

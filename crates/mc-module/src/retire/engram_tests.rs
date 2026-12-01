@@ -26,7 +26,7 @@ fn refusal(code: &str) -> DoorRefusal {
 /// The retired chat held in `sessions.db` under one runner and stamped
 /// under another harness, already deleted.
 async fn deleted() -> (
-    Arc<Retire<Arc<TestHost>>>,
+    Arc<Retire<Arc<super::support_tests::Listed>, Arc<TestHost>>>,
     Arc<TestHost>,
     tempfile::TempDir,
 ) {
@@ -49,7 +49,7 @@ async fn deleted() -> (
     }
     let host = Arc::new(TestHost::new(conn, dir.path()));
     keep_state(&host.store, &SessionRef::new(RUNNER, HARNESS, GONE));
-    let retire = Retire::new(Arc::clone(&host));
+    let retire = Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host));
     super::support_tests::delete_recorded(&retire, AGENT).await;
     assert_eq!(
         rows::decided(&host.conn.lock().unwrap(), GONE)
@@ -175,7 +175,7 @@ async fn a_chat_left_stored_is_never_discarded() {
     conn.execute_batch("CREATE TABLE mystery (session_id TEXT)").unwrap();
     let before = super::fixture_tests::dump_without_retire(&conn);
     let host = Arc::new(TestHost::new(conn, dir.path()));
-    let retire = Retire::new(Arc::clone(&host));
+    let retire = Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host));
     super::support_tests::delete_recorded(&retire, AGENT).await;
     assert_eq!(
         super::fixture_tests::dump_without_retire(&host.conn.lock().unwrap()),

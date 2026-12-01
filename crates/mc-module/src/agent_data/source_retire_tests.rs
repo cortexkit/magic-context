@@ -126,8 +126,12 @@ async fn a_move_that_started_first_keeps_the_chat_from_a_retire() {
     let moving = tokio::spawn(async move { source::prepare(&host, CUT, &names).await });
     paused.notified().await;
 
-    let retire = crate::retire::Retire::new(f.module.retire_host().unwrap());
-    retire.delete_chat(AGENT, "s1").await.unwrap();
+    let retire = crate::retire::Retire::new(
+        crate::retire::tests::support_tests::nothing_listed(),
+        f.module.retire_host().unwrap(),
+    );
+    let named = std::collections::BTreeSet::from([AGENT.to_owned()]);
+    retire.delete_chat(AGENT, "s1", &named).await.unwrap();
     assert_eq!(
         decided(&f),
         None,

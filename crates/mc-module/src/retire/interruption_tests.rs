@@ -94,7 +94,7 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
             false
         }));
     }
-    let reference = Retire::new(Arc::clone(&reference_host));
+    let reference = Retire::new(super::support_tests::nothing_listed(), Arc::clone(&reference_host));
     super::support_tests::delete_recorded(&reference, OLD).await;
     let total = commits.load(Ordering::SeqCst);
     {
@@ -127,7 +127,7 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
                 seen_hook.fetch_add(1, Ordering::SeqCst) + 1 == cut
             }));
         }
-        super::support_tests::delete_recorded(&Retire::new(Arc::clone(&host)), OLD).await;
+        super::support_tests::delete_recorded(&Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host)), OLD).await;
         {
             let mut conn = host.conn.lock().unwrap();
             let _ = conn.commit_hook(None::<fn() -> bool>);
@@ -149,7 +149,7 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
             let mut conn = restarted.conn.lock().unwrap();
             crate::context_migrations::retire_114::settle(&mut conn).unwrap();
         }
-        Retire::new(Arc::clone(&restarted))
+        Retire::new(super::support_tests::nothing_listed(), Arc::clone(&restarted))
             .resume()
             .await;
         assert_eq!(
@@ -195,7 +195,7 @@ async fn a_retire_cut_between_the_stores_resumes_and_clears_sessions_db() {
     let host = Arc::new(TestHost::new(conn, dir.path()));
     keep_state(&host.store, &key);
     assert!(host.store.memory_context(&key).is_some());
-    Retire::new(Arc::clone(&host))
+    Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host))
         .resume()
         .await;
     assert!(host.store.memory_context(&key).is_none());

@@ -17,7 +17,9 @@
 pub(crate) mod decide;
 pub(crate) mod delete;
 pub(crate) mod fence;
+pub(crate) mod listing;
 pub(crate) mod rescore;
+pub(crate) mod round;
 pub(crate) mod rows;
 pub(crate) mod scrub;
 pub(crate) mod tables;
@@ -25,8 +27,9 @@ pub(crate) mod tables;
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cortexkit_role_compaction::read::SessionRef;
@@ -72,6 +75,9 @@ pub(crate) trait Host: Send + Sync + 'static {
     /// Ask Engram to discard this module's stream in a session
     /// (`session.discard {sessionRef}`): the reply's result, or the refusal.
     fn discard(&self, session_ref: String) -> Discarding;
+    /// The sessions the move journal's activated imports installed here,
+    /// with the refs of their moves.
+    fn imports(&self) -> crate::agent_data::journal::Imports;
 }
 
 /// The answer [`Host::discard`] waits for.
@@ -140,14 +146,32 @@ pub(crate) fn usable_agent(agent: &str) -> bool {
 /// The retire's work, one round at a time: woken at start and by each
 /// change of the agent-identity marker, with changes during a round folded
 /// into one more.
-pub(crate) struct Retire<H> {
+///
+/// A chat is deleted only when two complete reads of Entorhinal's list,
+/// at least [`REPEAT_AFTER`] apart on this process's monotonic clock, both
+/// meet every condition of [`round`]. The first sighting of each chat is
+/// kept in memory only, so a restart starts every proof over.
+pub(crate) struct Retire<L, H> {
+    pub(crate) source: L,
     pub(crate) host: H,
     wake: Notify,
     /// A round is due.
     full: AtomicBool,
     /// An Engram discard got an answer this build does not know since start.
     discard_warned: AtomicBool,
+    /// The first read that met every condition for a chat id: when it was
+    /// made, and the retired agent it named.
+    sightings: Mutex<HashMap<String, (tokio::time::Instant, String)>>,
+    /// When the next round a sighting waits for is due, if one is set.
+    timer: Mutex<Option<tokio::time::Instant>>,
+    /// The list was found unknown since start (logged once).
+    list_warned: AtomicBool,
+    repeat_after: Duration,
 }
+
+/// How long the second read that lets a chat be deleted comes after the
+/// first, at least.
+pub(crate) const REPEAT_AFTER: Duration = Duration::from_secs(60);
 
 /// How dealing with one chat ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,13 +184,22 @@ pub(crate) enum Done {
     Later,
 }
 
-impl<H: Host> Retire<H> {
-    pub(crate) fn new(host: H) -> Arc<Self> {
+impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
+    pub(crate) fn new(source: L, host: H) -> Arc<Self> {
+        Self::with_repeat(source, host, REPEAT_AFTER)
+    }
+
+    pub(crate) fn with_repeat(source: L, host: H, repeat_after: Duration) -> Arc<Self> {
         Arc::new(Self {
+            source,
             host,
             wake: Notify::new(),
             full: AtomicBool::new(false),
             discard_warned: AtomicBool::new(false),
+            sightings: Mutex::default(),
+            timer: Mutex::default(),
+            list_warned: AtomicBool::new(false),
+            repeat_after,
         })
     }
 
@@ -239,11 +272,14 @@ impl<H: Host> Retire<H> {
         }
     }
 
-    /// One round: finish the deletes a restart or an error cut off, then ask
-    /// Engram for the discards still due.
+    /// One round: finish the deletes a restart or an error cut off, ask
+    /// Engram for the discards still due, then read Entorhinal's list and
+    /// act on it ([`round`]).
     pub(crate) async fn check(self: &Arc<Self>) {
         self.resume().await;
         self.discard_pending().await;
+        let listing = self.source.read().await;
+        self.decide(listing).await;
     }
 
     /// Finish every delete a restart or an error cut off. A chat in
@@ -268,17 +304,20 @@ impl<H: Host> Retire<H> {
         }
     }
 
-    /// Delete chat id `session` of retired agent `agent`, which the caller
-    /// decided is to be deleted: hold it, drain its running work, check that
-    /// both stores are ones this build fully knows, mark it `deleting` in one
-    /// store transaction, then delete it whole. A chat a move holds is left
-    /// for a later round; a store this build does not fully know leaves it
-    /// stored, untouched.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Delete chat id `session` of retired agent `agent`, which a round
+    /// found listed twice with every condition met: hold it, drain its
+    /// running work, then, in one store transaction, check once more that
+    /// both stores are ones this build fully knows and that every record of
+    /// who started the chat names an agent of `named` (the agents
+    /// Entorhinal's entries for it name), mark it `deleting`, and delete it
+    /// whole. The check is made again under the hold because a Setup may
+    /// have written a record since the round read them. A chat a move holds
+    /// is left for a later round; a failed check leaves it stored, untouched.
     pub(crate) async fn delete_chat(
         self: &Arc<Self>,
         agent: &str,
         session: &str,
+        named: &BTreeSet<String>,
     ) -> Result<Done, String> {
         let decided = {
             let session = session.to_owned();
@@ -326,9 +365,10 @@ impl<H: Host> Retire<H> {
             }
         };
         // 3. Mark it `deleting` in one transaction, unless a store is not
-        // one this build fully knows.
+        // one this build fully knows or a record names another agent.
         let decision = {
             let (session, agent) = (session.to_owned(), agent.to_owned());
+            let named = named.clone();
             let now = now_ms();
             on_writer(&self.host, move |conn| {
                 let tx = conn
@@ -344,7 +384,19 @@ impl<H: Host> Retire<H> {
                             .map(|table| format!("sessions.{table}")),
                     )
                     .collect();
-                let done = if unknown.is_empty() {
+                let records = rows::stamps(&tx, &session).map_err(|e| e.to_string())?;
+                let disagrees = records
+                    .iter()
+                    .any(|(_, _, started)| !named.contains(started));
+                let done = if !unknown.is_empty() {
+                    rows::leave_stored(&tx, &session, &agent, decide::STORE_NOT_KNOWN, now)
+                        .map_err(|e| e.to_string())?;
+                    Done::LeftStored(decide::STORE_NOT_KNOWN)
+                } else if disagrees {
+                    rows::leave_stored(&tx, &session, &agent, round::RECORD_DISAGREES, now)
+                        .map_err(|e| e.to_string())?;
+                    Done::LeftStored(round::RECORD_DISAGREES)
+                } else {
                     rows::begin_delete(&tx, &session, &agent, now).map_err(|e| e.to_string())?;
                     // Engram is asked to discard this module's stream in
                     // every session the chat was held in, once it is deleted
@@ -353,19 +405,14 @@ impl<H: Host> Retire<H> {
                         .iter()
                         .map(|(runner, harness)| engram_ref(runner, harness, &session))
                         .chain(
-                            rows::stamps(&tx, &session)
-                                .map_err(|e| e.to_string())?
-                                .into_iter()
-                                .map(|(runner, harness, _)| engram_ref(&runner, &harness, &session)),
+                            records
+                                .iter()
+                                .map(|(runner, harness, _)| engram_ref(runner, harness, &session)),
                         )
                         .collect();
                     let refs: Vec<String> = refs.into_iter().collect();
                     rows::record_discards(&tx, &session, &refs).map_err(|e| e.to_string())?;
                     Done::Deleted
-                } else {
-                    rows::leave_stored(&tx, &session, &agent, decide::UNKNOWN_TABLE, now)
-                        .map_err(|e| e.to_string())?;
-                    Done::LeftStored(decide::UNKNOWN_TABLE)
                 };
                 tx.commit().map_err(|e| e.to_string())?;
                 Ok((done, unknown))
@@ -384,10 +431,15 @@ impl<H: Host> Retire<H> {
                 self.host.hold(session, Retired::Deleting);
                 self.finish(agent, session).await?;
             }
-            _ => {
+            Done::LeftStored(reason) if !unknown.is_empty() => {
                 self.host.release(session);
-                tracing::info!(agent = %agent, session = %session, unknown_tables = %unknown.join(","), "ck-mc: retire: a retired agent's chat was left stored, whole: a store holds tables this build does not know");
+                tracing::info!(agent = %agent, session = %session, reason = %reason, unknown_tables = %unknown.join(","), "ck-mc: retire: a retired agent's chat was left stored, whole: a store holds tables this build does not fully know");
             }
+            Done::LeftStored(reason) => {
+                self.host.release(session);
+                tracing::info!(agent = %agent, session = %session, reason = %reason, "ck-mc: retire: a retired agent's chat was left stored, whole: a condition of its delete does not hold");
+            }
+            Done::Later => self.host.release(session),
         }
         Ok(done)
     }
@@ -530,6 +582,7 @@ pub(crate) struct ModuleHost {
     pub gate: Arc<crate::agent_data::gate::Gate>,
     pub stop: Box<dyn Fn(&str) -> Stopped + Send + Sync>,
     pub discard: Box<dyn Fn(String) -> Discarding + Send + Sync>,
+    pub journal: Arc<crate::agent_data::Journal>,
 }
 
 impl Host for ModuleHost {
@@ -585,5 +638,9 @@ impl Host for ModuleHost {
 
     fn discard(&self, session_ref: String) -> Discarding {
         (self.discard)(session_ref)
+    }
+
+    fn imports(&self) -> crate::agent_data::journal::Imports {
+        self.journal.activated_imports()
     }
 }

@@ -14,8 +14,8 @@ fn the_left_stored_finding_names_the_unknown_tables_of_both_stores() {
     conn.execute_batch(
         "CREATE TABLE summary_quotes (compartment_id INTEGER, quote TEXT);
          INSERT INTO retire_chats (session, agent_id, state, reason, state_at)
-             VALUES ('ses_a', 'agent-a', 'left_stored', 'unknown_table', 1),
-                    ('ses_b', 'agent-a', 'left_stored', 'row_other_agent', 1);",
+             VALUES ('ses_a', 'agent-a', 'left_stored', 'store_not_known', 1),
+                    ('ses_b', 'agent-a', 'left_stored', 'held_by_another', 1);",
     )
     .unwrap();
     let mut findings = Vec::new();
@@ -36,7 +36,7 @@ fn the_left_stored_finding_names_no_table_without_an_unknown_table_reason() {
     crate::retire::tests::fixture_tests::add_legacy_tables(&conn);
     conn.execute(
         "INSERT INTO retire_chats (session, agent_id, state, reason, state_at)
-             VALUES ('ses_b', 'agent-a', 'left_stored', 'row_other_agent', 1)",
+             VALUES ('ses_b', 'agent-a', 'left_stored', 'held_by_another', 1)",
         [],
     )
     .unwrap();

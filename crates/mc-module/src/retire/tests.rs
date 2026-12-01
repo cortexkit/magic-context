@@ -1,6 +1,8 @@
 //! Tests of the retire: the delete, the record a Setup writes, and what
 //! the retire touches around them.
 
+#[path = "decision_tests.rs"]
+mod decision_tests;
 #[path = "delete_tests.rs"]
 mod delete_tests;
 #[path = "engram_tests.rs"]
@@ -17,6 +19,8 @@ mod inflight_tests;
 mod interruption_tests;
 #[path = "legacy_tables_tests.rs"]
 mod legacy_tables_tests;
+#[path = "listing_tests.rs"]
+mod listing_tests;
 #[path = "marker_tests.rs"]
 mod marker_tests;
 #[path = "record_tests.rs"]

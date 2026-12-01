@@ -109,11 +109,18 @@ fn the_fence_comes_with_the_first_delete_and_goes_at_a_start_with_none_unfinishe
     let mut conn = store(dir.path());
     record(&conn, RUNNER, HARNESS, AGENT);
     assert_eq!(missing_fence(&conn).unwrap(), triggers());
-    // A chat id already decided (left stored) is not marked, and nothing is
+    // A chat id already deleted is not marked again, and nothing is
     // created.
-    rows::leave_stored(&conn, "decided", AGENT, "unknown_table", 4).unwrap();
+    conn.execute(
+        "INSERT INTO retire_chats (session, agent_id, state, state_at) VALUES ('decided', ?1, 'deleted', 4)",
+        [AGENT],
+    )
+    .unwrap();
     assert!(!rows::begin_delete(&conn, "decided", AGENT, 5).unwrap());
     assert_eq!(missing_fence(&conn).unwrap(), triggers());
+    // One left stored before may be decided again: a later read can find
+    // every condition of its delete met.
+    rows::leave_stored(&conn, GONE, AGENT, "store_not_known", 4).unwrap();
     assert!(rows::begin_delete(&conn, GONE, AGENT, 5).unwrap());
     assert!(missing_fence(&conn).unwrap().is_empty());
     // A restored store lost a trigger while the delete is unfinished.
@@ -271,7 +278,7 @@ async fn the_fence_is_a_backstop_that_fires_only_for_a_forced_late_write() {
                 seed_row(conn, "tags", GONE, HARNESS, 77).unwrap();
             }));
         }
-        let retire = Retire::new(Arc::clone(&host));
+        let retire = Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host));
         super::support_tests::delete_recorded(&retire, AGENT).await;
         let conn = host.conn.lock().unwrap();
         assert_eq!(count(&conn, "compartments"), 0, "late: {late}");
@@ -354,7 +361,7 @@ fn the_nightly_write_gate_discards_a_run_that_started_before_a_chat_was_deleted(
     use crate::retire::fence::{chat_closed_since, mark_run};
     let dir = tempfile::tempdir().unwrap();
     let conn = store(dir.path());
-    rows::leave_stored(&conn, "kept", AGENT, "unknown_table", 1).unwrap();
+    rows::leave_stored(&conn, "kept", AGENT, "store_not_known", 1).unwrap();
     mark_run(&conn, 9_001).unwrap();
     // A chat left stored is not a reason to discard.
     assert_eq!(chat_closed_since(&conn, 9_001).unwrap(), None);

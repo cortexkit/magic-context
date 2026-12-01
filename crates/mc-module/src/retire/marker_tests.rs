@@ -203,7 +203,7 @@ async fn no_marker_in_the_text_columns_of_the_chats_context_rows_is_left_in_eith
     assert!(!holding(&sessions).is_empty());
     assert!(holding(&host.conn.lock().unwrap()).len() > 30);
 
-    let retire = Retire::new(Arc::clone(&host));
+    let retire = Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host));
     super::support_tests::delete_recorded(&retire, AGENT).await;
     assert_eq!(
         rows::decided(&host.conn.lock().unwrap(), GONE)

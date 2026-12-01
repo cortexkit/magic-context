@@ -1,6 +1,7 @@
 //! Migration 114: `session_agent`, the agent each chat was started under,
 //! as its Setup named it; `retire_chats`, what a retire decided for a chat
-//! id; and the one list of the fence that keeps a chat's rows from being written while a
+//! id; `retire_refs`, moved chats Entorhinal lists that hold nothing here;
+//! and the one list of the fence that keeps a chat's rows from being written while a
 //! retire deletes it ([`crate::retire`]).
 //!
 //! The fence's triggers cost every live write of every chat (they nearly
@@ -9,7 +10,7 @@
 //! module start with no delete left unfinished: [`create_fence`] runs in
 //! the transaction that marks a chat `deleting`, and [`settle`] at start
 //! drops them, or restores them while a delete is unfinished. While they
-//! exist they cover chats `deleting` and `deleted`, because a job that
+//! exist they cover chats `deleting`, `deleted` and `parked`, because a job that
 //! started before a delete can still try to write after it finished. A test
 //! fails when a table a retire deletes from is missing from [`FENCED`].
 
@@ -145,7 +146,7 @@ pub(crate) fn fence_sql(table: &str, keyed: Keyed, filter: &str) -> String {
     let chat = chat(keyed);
     let deleting = format!(
         "EXISTS (SELECT 1 FROM retire_chats r WHERE r.session = {chat}
-                  AND r.state IN ('deleting', 'deleted'))"
+                  AND r.state IN ('deleting', 'deleted', 'parked'))"
     );
     let filter = if filter.is_empty() {
         String::new()
@@ -157,7 +158,7 @@ pub(crate) fn fence_sql(table: &str, keyed: Keyed, filter: &str) -> String {
     } else {
         format!(
             "UPDATE retire_chats SET fenced_writes = fenced_writes + 1
-              WHERE session = {chat} AND state IN ('deleting', 'deleted');"
+              WHERE session = {chat} AND state IN ('deleting', 'deleted', 'parked');"
         )
     };
     format!(
@@ -186,20 +187,20 @@ fn excerpt_fence_sql(name: &str, on: &str) -> String {
     format!(
         "CREATE TRIGGER IF NOT EXISTS {name} {on}
          WHEN NEW.excerpt IS NOT NULL AND EXISTS (SELECT 1 FROM retire_chats r
-              WHERE r.session = NEW.source_session_id AND r.state IN ('deleting', 'deleted'))
+              WHERE r.session = NEW.source_session_id AND r.state IN ('deleting', 'deleted', 'parked'))
          BEGIN
              UPDATE retire_chats SET fenced_writes = fenced_writes + 1
-              WHERE session = NEW.source_session_id AND state IN ('deleting', 'deleted');
+              WHERE session = NEW.source_session_id AND state IN ('deleting', 'deleted', 'parked');
              UPDATE memory_classification_items SET excerpt = NULL WHERE rowid = NEW.rowid;
          END;"
     )
 }
 
 /// The tables migration 114 creates, which its rollback drops.
-pub(crate) const TABLES: &[&str] = &["session_agent", "retire_chats"];
+pub(crate) const TABLES: &[&str] = &["session_agent", "retire_chats", "retire_refs"];
 
-/// `session_agent`, the agent each chat was started under, and
-/// `retire_chats`, what a retire decided for a chat id. The fence is not
+/// `session_agent`, the agent each chat was started under; `retire_chats`,
+/// what a retire decided for a chat id; and `retire_refs`. The fence is not
 /// created here ([`create_fence`]).
 pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(
@@ -208,7 +209,8 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
              harness TEXT NOT NULL,
              session TEXT NOT NULL,
              agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
-             -- A record only: no code decides anything by it.
+             -- Written once, at the chat's first Setup, and never changed.
+             -- The role is a record only: no code decides anything by it.
              role TEXT NOT NULL CHECK (role IN ('head', 'delegated')),
              first_seen_at INTEGER NOT NULL,
              PRIMARY KEY (runner, harness, session)
@@ -217,16 +219,20 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
          CREATE INDEX idx_session_agent_session ON session_agent (session);
          -- One row per chat id a retire decided about, ids and a reason only.
          -- deleting: its rows are being deleted; deleted: they are gone and
-         -- the chat id is closed on this computer for ever; left_stored: it
-         -- could not be shown to be all the retired agent's and nothing was
-         -- changed.
+         -- the chat id is closed on this computer for ever; parked: its delete
+         -- failed the same way at three starts in a row and is no longer
+         -- tried, the chat id staying closed; left_stored: Entorhinal lists it
+         -- as a retired agent's chat but a condition of the delete does not
+         -- hold, with the reason, which a later read may change.
          CREATE TABLE retire_chats (
              session TEXT PRIMARY KEY CHECK (length(trim(session)) > 0),
+             -- The retired agent Entorhinal's list named for the chat.
              agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
-             state TEXT NOT NULL CHECK (state IN ('deleting', 'deleted', 'left_stored')),
+             state TEXT NOT NULL CHECK (state IN ('deleting', 'deleted', 'parked', 'left_stored')),
              reason TEXT CHECK (
                  (state = 'left_stored' AND reason IS NOT NULL AND reason IN
-                     ('stamp_other_agent', 'row_other_agent', 'harness_not_attributed', 'unknown_table'))
+                     ('not_caught_up', 'held_by_another', 'record_disagrees',
+                      'store_not_known', 'list_unknown'))
                  OR (state <> 'left_stored' AND reason IS NULL)),
              state_at INTEGER NOT NULL,
              -- Rows the fence dropped while the chat was being deleted.
@@ -235,7 +241,23 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
              -- was held under) whose stream of this module Engram is still
              -- to discard once the chat is deleted; a JSON array, null when
              -- none is left.
-             discards TEXT
+             discards TEXT,
+             -- How many module starts in a row finishing the delete failed
+             -- with the same error, and that error.
+             failed_starts INTEGER NOT NULL DEFAULT 0,
+             last_error TEXT
+         );
+         -- Chats Entorhinal lists for a retired agent that were moved to this
+         -- computer and never opened here, named by the ref of their move,
+         -- for which the module found nothing to delete: no activated import
+         -- of the ref (nothing_stored_here), or a move journal it could not
+         -- read (journal_unreadable). Refs and times only.
+         CREATE TABLE retire_refs (
+             ref_kind TEXT NOT NULL,
+             ref TEXT NOT NULL,
+             found TEXT NOT NULL CHECK (found IN ('nothing_stored_here', 'journal_unreadable')),
+             seen_at INTEGER NOT NULL,
+             PRIMARY KEY (ref_kind, ref)
          );",
     )
 }

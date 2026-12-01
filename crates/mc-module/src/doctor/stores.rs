@@ -278,9 +278,10 @@ fn read_context(
     Ok(())
 }
 
-/// Chats of a retired agent this computer left stored, whole, because not
-/// everything stored under their chat id could be shown to be that agent's;
-/// one count with the count of each reason.
+/// Chats of a retired agent Entorhinal lists that this computer left
+/// stored, whole, because a condition of their delete does not hold: one
+/// count with the count of each reason. Apart from them, the moved chats it
+/// lists that hold nothing here ([`retire_refs`]).
 fn retire_left_stored(
     conn: &Connection,
     sessions_unknown: &[String],
@@ -294,6 +295,7 @@ fn retire_left_stored(
     if !present {
         return Ok(());
     }
+    retire_refs(conn, findings)?;
     let reasons: Vec<(String, u64)> = conn
         .prepare(
             "SELECT reason, COUNT(*) FROM retire_chats WHERE state = 'left_stored'
@@ -311,7 +313,7 @@ fn retire_left_stored(
         // not know: name the tables, so the inventory can name them.
         if reasons
             .iter()
-            .any(|(reason, _)| reason == crate::retire::decide::UNKNOWN_TABLE)
+            .any(|(reason, _)| reason == crate::retire::decide::STORE_NOT_KNOWN)
         {
             let tables = crate::retire::decide::unknown_tables(conn)?
                 .into_iter()
@@ -331,7 +333,38 @@ fn retire_left_stored(
         findings.push(finding(
             "retire.left_stored",
             Severity::Info,
-            "Some chats of a retired Alfonso were left stored on this computer, because not everything stored under their id could be shown to be that Alfonso's.",
+            "Some chats of a retired Alfonso were left stored on this computer, because a condition of their delete does not hold.",
+            details,
+        ));
+    }
+    Ok(())
+}
+
+/// Moved chats of a retired agent that were never opened here and for which
+/// this computer holds nothing to delete, by what was found.
+fn retire_refs(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_refs')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !present {
+        return Ok(());
+    }
+    let found: Vec<(String, u64)> = conn
+        .prepare("SELECT found, COUNT(*) FROM retire_refs GROUP BY found ORDER BY found")?
+        .query_map([], |row| {
+            Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let total: u64 = found.iter().map(|(_, n)| n).sum();
+    if total > 0 {
+        let mut details = vec![count("count", total)];
+        details.extend(found.iter().map(|(found, n)| count(found, *n)));
+        findings.push(finding(
+            "retire.moved_chats_not_here",
+            Severity::Info,
+            "Some moved chats of a retired Alfonso were never opened on this computer and nothing of them was found to delete here.",
             details,
         ));
     }
