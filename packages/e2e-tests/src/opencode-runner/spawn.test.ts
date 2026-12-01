@@ -2,7 +2,9 @@
 import { createTestTempDirFromPath } from "../../../plugin/src/shared/test-temp-dir";
 
 import { afterEach, describe, expect, it } from "bun:test";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadPluginConfigDetailed } from "../../../plugin/src/config";
@@ -96,6 +98,68 @@ describe("opencode configuration", () => {
 });
 
 describe("opencode readiness", () => {
+    it("reports a listening port and counts session timeouts when it never answers", async () => {
+        const sockets = new Set<Socket>();
+        const listener = createServer((socket) => sockets.add(socket));
+        try {
+            await new Promise<void>((ready, reject) => {
+                listener.once("error", reject);
+                listener.listen(0, "127.0.0.1", ready);
+            });
+            const address = listener.address();
+            if (!address || typeof address === "string") throw new Error("fixture has no TCP address");
+            await expect(
+                waitForReady(`http://127.0.0.1:${address.port}`, "/isolated/workdir", 20),
+            ).rejects.toThrow(/failedStage=session[\s\S]*readinessErrors=\{"timed out":1\}[\s\S]*portProbe=accepts connections/);
+        } finally {
+            for (const socket of sockets) socket.destroy();
+            listener.close();
+        }
+    });
+
+    it("abandons readiness when the child exits while a session request is in flight", async () => {
+        const child = spawn(process.execPath, ["-e", `
+            console.log("announced listener");
+            await Bun.stdin.text();
+            console.error("startup crashed");
+            process.exit(23);
+        `]);
+        const closed = new Promise<void>((done) => child.once("close", () => done()));
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString(); });
+        child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+
+        const sockets = new Set<Socket>();
+        const listener = createServer((socket) => {
+            sockets.add(socket);
+            socket.once("data", () => child.stdin.end());
+        });
+        try {
+            await new Promise<void>((ready, reject) => {
+                listener.once("error", reject);
+                listener.listen(0, "127.0.0.1", ready);
+            });
+            const address = listener.address();
+            if (!address || typeof address === "string") throw new Error("fixture has no TCP address");
+            const started = performance.now();
+            await expect(
+                waitForReady(`http://127.0.0.1:${address.port}`, "/isolated/workdir", 10_000, {
+                    host: { child, stdout: () => stdout, stderr: () => stderr },
+                }),
+            ).rejects.toThrow(new RegExp(
+                `opencode serve exited before becoming ready[\\s\\S]*pid=${child.pid} exitCode=23 signalCode=null` +
+                "[\\s\\S]*portProbe=accepts connections[\\s\\S]*stdout tail:\\nannounced listener[\\s\\S]*stderr tail:\\nstartup crashed",
+            ));
+            expect(performance.now() - started).toBeLessThan(4_000);
+        } finally {
+            child.stdin.end();
+            for (const socket of sockets) socket.destroy();
+            listener.close();
+            await closed;
+        }
+    }, 15_000);
+
     it("waits for the session API after the documentation endpoint responds", async () => {
         let sessionAttempts = 0;
         let toolAttempts = 0;
