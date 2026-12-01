@@ -12,12 +12,18 @@ const MAX_CONTEXT: usize = 2 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub(super) struct Spec {
     pub project: String,
+    /// Entorhinal's workspace id for this experiment, supplied because the
+    /// frozen context store does not contain the session's memory context.
+    pub workspace: Option<String>,
     pub root: PathBuf,
     pub store: PathBuf,
     pub checkouts: BTreeMap<String, PathBuf>,
     pub memory_ids: Vec<i64>,
     #[serde(default)]
     pub related: BTreeMap<i64, Vec<i64>>,
+    /// Pairs written together, named by the experiment rather than inferred
+    /// by the lab. Presence also selects the combined related-memory layout.
+    pub twins: Option<BTreeMap<i64, Vec<i64>>>,
     pub history_sessions: Option<Vec<String>>,
     pub persona_dir: PathBuf,
     pub context_files: Vec<ContextFile>,
@@ -111,6 +117,9 @@ impl Spec {
         if spec.project.trim().is_empty() {
             return Err("project must not be blank".into());
         }
+        if spec.workspace.as_deref().is_some_and(str::is_empty) {
+            return Err("workspace must not be empty".into());
+        }
         if spec.memory_ids.is_empty() || spec.memory_ids.len() > 5000 {
             return Err("memory_ids must contain between 1 and 5000 ids".into());
         }
@@ -128,8 +137,39 @@ impl Spec {
                     related.len()
                 ));
             }
-            if let Some(in_set) = related.iter().find(|id| judged.contains(id)) {
-                return Err(format!("related: memory {in_set} is in memory_ids and cannot be listed under memory {id}"));
+            if spec.twins.is_none() {
+                if let Some(in_set) = related.iter().find(|id| judged.contains(id)) {
+                    return Err(format!("related: memory {in_set} is in memory_ids and cannot be listed under memory {id}"));
+                }
+            } else if related.contains(id) {
+                return Err(format!(
+                    "related: memory {id} cannot list itself as a related memory"
+                ));
+            }
+        }
+        if let Some(twins) = &spec.twins {
+            for (id, twins) in twins {
+                if !judged.contains(id) {
+                    return Err(format!("twins: memory {id} is not in memory_ids"));
+                }
+                if twins.len() > 8 {
+                    return Err(format!(
+                        "twins: memory {id} lists {} twin memories (at most 8)",
+                        twins.len()
+                    ));
+                }
+                if twins.contains(id) {
+                    return Err(format!("twins: memory {id} cannot list itself as a twin"));
+                }
+                if let Some(duplicate) = twins.iter().find(|twin| {
+                    spec.related
+                        .get(id)
+                        .is_some_and(|related| related.contains(twin))
+                }) {
+                    return Err(format!(
+                        "memory {id} lists memory {duplicate} as both related and twin"
+                    ));
+                }
             }
         }
         if spec.context_files.len() > 64 {

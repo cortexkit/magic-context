@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -50,11 +50,17 @@ struct RelatedMemory {
     category: String,
     created: i64,
     content: String,
+    workspace: bool,
 }
 
 impl Related {
     pub(super) fn load(spec: &Spec, deadline: Instant) -> Result<Self, String> {
-        if spec.related.values().all(Vec::is_empty) {
+        if spec.related.values().all(Vec::is_empty)
+            && spec
+                .twins
+                .as_ref()
+                .is_none_or(|twins| twins.values().all(Vec::is_empty))
+        {
             return Ok(Self::default());
         }
         let mut conn = open(&spec.store)?;
@@ -64,11 +70,21 @@ impl Related {
             super::VALIDATION_TIMEOUT,
             |conn| {
                 let mut entries = BTreeMap::new();
-                let owners = workspace_owners(conn, &spec.project)?;
                 let mut memory = conn.prepare(
                 "SELECT level, owner_id, category, created_at, content FROM memories WHERE id = ?1",
             ).map_err(|e| format!("reading related memories: {e}"))?;
-                for &id in spec.related.values().flatten() {
+                for (id, kind) in spec
+                    .related
+                    .values()
+                    .flatten()
+                    .map(|id| (*id, "related"))
+                    .chain(
+                        spec.twins
+                            .iter()
+                            .flat_map(|twins| twins.values().flatten())
+                            .map(|id| (*id, "twin")),
+                    )
+                {
                     let std::collections::btree_map::Entry::Vacant(entry) = entries.entry(id)
                     else {
                         continue;
@@ -82,16 +98,31 @@ impl Related {
                                     category: row.get(2)?,
                                     created: row.get(3)?,
                                     content: row.get(4)?,
+                                    workspace: false,
                                 },
                             ))
                         })
                         .optional()
                         .map_err(|e| format!("reading related memory {id}: {e}"))?;
-                    let memory = row.filter(|(level, owner, _)| {
-                    (level == "project" && owner == &spec.project) || (level == "workspace" && owners.contains(owner))
-                }).map(|(_, _, memory)| memory).ok_or_else(|| {
-                    format!("related memory {id} does not exist in the frozen store for project {:?} or its workspace", spec.project)
-                })?;
+                    let missing = || {
+                        format!("{kind} memory {id} does not exist in the frozen store for project {:?} or its workspace", spec.project)
+                    };
+                    let (level, owner, mut memory) = row.ok_or_else(&missing)?;
+                    match level.as_str() {
+                        "project" if owner == spec.project => {}
+                        "workspace" => {
+                            let workspace = spec.workspace.as_deref().ok_or_else(|| {
+                                format!("{kind} memory {id} is at workspace level, but the spec names no workspace")
+                            })?;
+                            if owner != workspace {
+                                return Err(format!(
+                                    "{kind} memory {id} belongs to workspace {owner:?}, not the spec's workspace {workspace:?}"
+                                ));
+                            }
+                            memory.workspace = true;
+                        }
+                        _ => return Err(missing()),
+                    }
                     entry.insert(memory);
                 }
                 Ok(Self(entries))
@@ -120,6 +151,7 @@ impl Related {
                     category,
                     created,
                     content,
+                    workspace: _,
                 } = &self.0[id];
                 let day = chrono::DateTime::from_timestamp_millis(*created)
                     .map_or_else(|| created.to_string(), |dt| dt.date_naive().to_string());
@@ -129,23 +161,66 @@ impl Related {
         }
         text.push('\n');
     }
-}
 
-fn workspace_owners(conn: &Connection, project: &str) -> Result<Vec<String>, String> {
-    let error = |e| format!("reading frozen workspace membership: {e}");
-    let has_members: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_members')",
-        [], |row| row.get(0),
-    ).map_err(error)?;
-    if !has_members {
-        return Ok(Vec::new());
+    fn render_twins(&self, text: &mut String, ids: &[i64], set: &BTreeSet<i64>) {
+        if ids.is_empty() {
+            return;
+        }
+        writeln!(text, "Written at the same moment from the same work:")
+            .expect("a string is writable");
+        for id in ids {
+            Self::write_full(text, *id, &self.0[id], set.contains(id), false);
+        }
+        text.push('\n');
     }
-    conn.prepare("SELECT CAST(workspace_id AS TEXT) FROM workspace_members WHERE project_path = ?1")
-        .map_err(error)?
-        .query_map([project], |row| row.get(0))
-        .map_err(error)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(error)
+
+    fn render_related(
+        &self,
+        text: &mut String,
+        parent: i64,
+        ids: &[i64],
+        set: &BTreeSet<i64>,
+        first_shown: &mut BTreeMap<i64, i64>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        writeln!(text, "Related memories:").expect("a string is writable");
+        for id in ids {
+            let in_set = set.contains(id);
+            // A pointer to a set memory's own entry would hide the text this
+            // memory needs for comparison. Only outside memories get pointers.
+            if !in_set {
+                if let Some(first_parent) = first_shown.get(id) {
+                    writeln!(text, "#{id} (shown under memory {first_parent})")
+                        .expect("a string is writable");
+                    continue;
+                }
+                first_shown.insert(*id, parent);
+            }
+            Self::write_full(text, *id, &self.0[id], in_set, true);
+        }
+        text.push('\n');
+    }
+
+    fn write_full(text: &mut String, id: i64, memory: &RelatedMemory, in_set: bool, dated: bool) {
+        write!(text, "#{id} ").expect("a string is writable");
+        if in_set {
+            text.push_str("(in your set) ");
+        } else if memory.workspace {
+            text.push_str("(workspace) ");
+        }
+        if dated {
+            let created = memory.created;
+            let day = chrono::DateTime::from_timestamp_millis(created)
+                .map_or_else(|| created.to_string(), |dt| dt.date_naive().to_string());
+            writeln!(text, "{} ({day}): {}", memory.category, memory.content)
+                .expect("a string is writable");
+        } else {
+            writeln!(text, "{}: {}", memory.category, memory.content)
+                .expect("a string is writable");
+        }
+    }
 }
 
 pub(super) fn memories(
@@ -172,6 +247,7 @@ pub(super) fn memories(
     let mut creation_times = BTreeMap::new();
     let mut origins_outside_scope = 0;
     let mut first_shown = BTreeMap::new();
+    let set = spec.memory_ids.iter().copied().collect::<BTreeSet<_>>();
     for &id in &spec.memory_ids {
         let row = memory
             .query_row(params![id, project], |row| {
@@ -242,8 +318,20 @@ pub(super) fn memories(
             reasons.render_memory(&mut text, id);
         }
         writeln!(text, "\n{content}\n").expect("a string is writable");
-        if let Some(ids) = spec.related.get(&id) {
-            related.render(&mut text, id, ids, &mut first_shown);
+        match &spec.twins {
+            None => {
+                if let Some(ids) = spec.related.get(&id) {
+                    related.render(&mut text, id, ids, &mut first_shown);
+                }
+            }
+            Some(twins) => {
+                if let Some(ids) = twins.get(&id) {
+                    related.render_twins(&mut text, ids, &set);
+                }
+                if let Some(ids) = spec.related.get(&id) {
+                    related.render_related(&mut text, id, ids, &set, &mut first_shown);
+                }
+            }
         }
     }
     Ok(Memories {
