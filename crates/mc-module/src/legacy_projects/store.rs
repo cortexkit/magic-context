@@ -408,7 +408,7 @@ pub(super) fn log(
 /// collision. It is compared by key, not `row`: a planned copy already names
 /// `to`, so where the project column is part of the key, the copy's key and
 /// the target row's key are the same.
-fn collision(
+pub(super) fn collision(
     conn: &Connection,
     table: &Table,
     row: &Row,

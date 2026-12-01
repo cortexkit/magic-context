@@ -42,6 +42,7 @@ mod key;
 mod memories;
 mod pace;
 mod pool;
+mod pre_read;
 mod store;
 pub(crate) use store::keys_with_rows;
 
@@ -49,6 +50,8 @@ pub(crate) use store::keys_with_rows;
 mod pool_size_tests;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(test)]
+mod pre_read_tests;
 #[cfg(test)]
 mod round_tests;
 #[cfg(test)]

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection};
 
-use super::{pace, pool, ContextDb, BETWEEN_BATCHES};
+use super::{pace, pool, pre_read, ContextDb, BETWEEN_BATCHES};
 use crate::app_read::Change;
 use crate::replica::join_history::{self, FinishedJoin, JoinHistoryReader};
 use crate::replica::join_outbox;
@@ -95,6 +95,10 @@ pub(super) struct Move<'a> {
     cleanup_at: usize,
     settling: bool,
     pace: pace::Pace,
+    pre_read: pre_read::PreRead,
+    /// Whether each write's pages are read before it takes the lock. Only
+    /// tests that compare against the write on its own turn this off.
+    reading: bool,
 }
 
 impl<'a> Move<'a> {
@@ -116,6 +120,8 @@ impl<'a> Move<'a> {
             cleanup_at: 0,
             settling: false,
             pace: pace::Pace::default(),
+            pre_read: pre_read::PreRead::default(),
+            reading: true,
         })
     }
 
@@ -134,6 +140,17 @@ impl<'a> Move<'a> {
                 }
                 self.cleanup_at = 0;
                 self.settling = false;
+                let batch = pool::Pair {
+                    from: &pair.old_id,
+                    to: &pair.new_id,
+                    join_kind: Some(pair.kind),
+                };
+                if self.reading {
+                    let started = Instant::now();
+                    self.pre_read
+                        .batch(conn, progress, batch, &selected, super::now_ms())?;
+                    self.pace.pre_read += started.elapsed();
+                }
                 // The folder-key move refuses to combine projects of two
                 // workspaces, because it infers its pairs from local folders.
                 // A join's pairs come from Entorhinal's registry, which has
@@ -141,17 +158,7 @@ impl<'a> Move<'a> {
                 // that refusal does not apply here.
                 let (count, time) = pace::join_write(conn, |tx| {
                     let before = tx.total_changes();
-                    let batch = pool::move_batch(
-                        tx,
-                        progress,
-                        pool::Pair {
-                            from: &pair.old_id,
-                            to: &pair.new_id,
-                            join_kind: Some(pair.kind),
-                        },
-                        super::now_ms(),
-                        &selected,
-                    )?;
+                    let batch = pool::move_batch(tx, progress, batch, super::now_ms(), &selected)?;
                     let work = batch.work(tx.total_changes() - before);
                     Ok((batch.count, work))
                 })?;
@@ -172,6 +179,11 @@ impl<'a> Move<'a> {
                     continue;
                 }
                 let limit = fixed_limit.unwrap_or_else(|| self.pace.limit());
+                if self.reading {
+                    let started = Instant::now();
+                    self.pre_read.cleanup(conn, &pair.old_id, limit)?;
+                    self.pace.pre_read += started.elapsed();
+                }
                 let (cleaned, time) = pace::join_write(conn, |tx| {
                     let before = tx.total_changes();
                     crate::upkeep::move_chunk_cursor(tx, &pair.old_id, &pair.new_id)?;
@@ -238,6 +250,17 @@ impl<'a> Move<'a> {
     pub(super) fn step(&mut self, conn: &mut Connection, limit: usize) -> rusqlite::Result<Step> {
         self.step_with(conn, Some(limit), || {})
     }
+
+    #[cfg(test)]
+    pub(super) fn set_reading(&mut self, reading: bool) {
+        self.reading = reading;
+    }
+
+    /// Page reads inside this move's write transactions so far.
+    #[cfg(test)]
+    pub(super) fn write_reads(&self) -> Option<u64> {
+        self.pace.reads
+    }
 }
 
 #[derive(Default)]
@@ -247,10 +270,26 @@ pub(crate) struct Timing {
     pub longest_commit: Duration,
     pub(super) longest_work: pace::Work,
     pub(super) over_100_ms: usize,
+    /// Time spent reading each write's pages before it took the lock.
+    pub pre_read: Duration,
+    /// Pages read from the file inside all write transactions, and inside
+    /// the one that held the lock longest; `None` where they can't be
+    /// counted.
+    pub write_reads: Option<u64>,
+    pub slowest_write_reads: Option<u64>,
 }
 
 impl std::fmt::Debug for Timing {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Count(Option<u64>);
+        impl std::fmt::Debug for Count {
+            fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self.0 {
+                    Some(count) => write!(out, "{count}"),
+                    None => out.write_str("unavailable"),
+                }
+            }
+        }
         out.debug_struct("JoinTiming")
             .field("total", &self.total)
             .field("longest_write_lock", &self.longest_write_lock)
@@ -262,6 +301,12 @@ impl std::fmt::Debug for Timing {
                 &self.longest_work.dependent_and_auxiliary_row_changes,
             )
             .field("transactions_over_100_ms", &self.over_100_ms)
+            .field("pre_read", &self.pre_read)
+            .field("page_reads_inside_writes", &Count(self.write_reads))
+            .field(
+                "page_reads_inside_slowest_write",
+                &Count(self.slowest_write_reads),
+            )
             .finish()
     }
 }
@@ -304,8 +349,20 @@ pub(crate) fn apply_with(
     join: &FinishedJoin,
     before_marker: impl FnOnce(),
 ) -> rusqlite::Result<Timing> {
+    apply_reading(db, join, before_marker, true)
+}
+
+/// The join applied with each write's pages read before it or, for a test
+/// comparing the two, without.
+fn apply_reading(
+    db: &ContextDb,
+    join: &FinishedJoin,
+    before_marker: impl FnOnce(),
+    reading: bool,
+) -> rusqlite::Result<Timing> {
     let started = Instant::now();
     let mut movement = Move::new(db, join)?;
+    movement.reading = reading;
     let mut before_marker = Some(before_marker);
     let mut notices = Notices::default();
     loop {
@@ -335,10 +392,21 @@ pub(crate) fn apply_with(
                     longest_commit: movement.pace.longest_commit,
                     longest_work: movement.pace.longest.work,
                     over_100_ms: movement.pace.over_100_ms,
+                    pre_read: movement.pace.pre_read,
+                    write_reads: movement.pace.reads,
+                    slowest_write_reads: movement.pace.longest.reads,
                 });
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn apply_without_pre_read(
+    db: &ContextDb,
+    join: &FinishedJoin,
+) -> rusqlite::Result<Timing> {
+    apply_reading(db, join, || {}, false)
 }
 
 #[cfg(test)]

@@ -43,7 +43,7 @@ const FIXED_PROJECT: &str = "CASE
     WHEN o.kind = 'observation' AND json_valid(o.frozen) THEN json_extract(o.frozen, '$.project_id')
 END";
 
-pub(super) fn fixed_project() -> &'static str {
+pub(crate) fn fixed_project() -> &'static str {
     FIXED_PROJECT
 }
 
