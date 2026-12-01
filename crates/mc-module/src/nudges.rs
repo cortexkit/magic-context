@@ -94,15 +94,15 @@ const SLOT_MAX: i64 = 100_000_000;
 const BODIES: [(&str, &str); 5] = [
     (
         "gentle",
-        "Housekeeping: reclaimable now: {summary}. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.",
+        "Housekeeping: {summary} are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.",
     ),
     (
         "firm",
-        "Reclaimable now: {summary}. Make a ctx_reduce pass now over what you've already used, then continue.",
+        "{summary} are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.",
     ),
     (
         "urgent",
-        "Still unstamped: {summary}. Call ctx_reduce now, before your next tool call, on everything you've already used.",
+        "{summary} are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.",
     ),
     (
         "again",
@@ -110,7 +110,7 @@ const BODIES: [(&str, &str); 5] = [
     ),
     (
         "ceiling",
-        "Your next step: call ctx_reduce on what you've already used. Reclaimable now: {summary}. Then continue your task.",
+        "Your next step: call ctx_reduce on what you've already used. Reclaimable: {summary}. Then continue your task.",
     ),
 ];
 const NOTICE_EXPLANATION: &str = " A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.";
@@ -128,9 +128,9 @@ pub fn templates() -> Vec<Template> {
                 ]);
                 let summary = if variant == "n1" {
                     slots.insert("notices".into(), integer(0));
-                    "outputs: {count} · notices: {notices} · ~{tokens_k}k tokens"
+                    "~{tokens_k}k tokens (outputs: {count} · notices: {notices})"
                 } else {
-                    "outputs: {count} · ~{tokens_k}k tokens"
+                    "~{tokens_k}k tokens (outputs: {count})"
                 };
                 let mut text = format!("<system-reminder>\n{}", body.replace("{summary}", summary));
                 if variant == "n1" {
@@ -676,7 +676,7 @@ mod tests {
         assert_eq!(measurement.t, 80_150);
         assert_eq!(
             actual,
-            "<system-reminder>\nStill unstamped: outputs: 0 · notices: 3 · ~56k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: §8§ · §7§ · §9§.\n</system-reminder>"
+            "<system-reminder>\n~56k tokens (outputs: 0 · notices: 3) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: §8§ · §7§ · §9§.\n</system-reminder>"
         );
         assert_eq!(measurement.u, 56_000);
         assert_eq!(measurement.outputs, 0);
@@ -788,7 +788,7 @@ mod tests {
             let template = reminder("gentle", &measurement);
             assert_eq!(template.id, "mc.ctx_reduce.gentle.n0.h0.v2");
             assert_eq!(text(Some(template)), format!(
-                "<system-reminder>\nHousekeeping: reclaimable now: outputs: {outputs} · ~0k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\n</system-reminder>"
+                "<system-reminder>\nHousekeeping: ~0k tokens (outputs: {outputs}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\n</system-reminder>"
             ));
         }
         for notices in [1, 12] {
@@ -799,7 +799,7 @@ mod tests {
             let template = reminder("gentle", &measurement);
             assert_eq!(template.id, "mc.ctx_reduce.gentle.n1.h0.v2");
             assert_eq!(text(Some(template)), format!(
-                "<system-reminder>\nHousekeeping: reclaimable now: outputs: 0 · notices: {notices} · ~{}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>",
+                "<system-reminder>\nHousekeeping: ~{}k tokens (outputs: 0 · notices: {notices}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>",
                 notices * 100 / 1000
             ));
         }
@@ -1017,7 +1017,7 @@ mod tests {
         let mut state = State::default();
         let first = state.decide(&at(30_000, 100_000), false, 1, false);
         assert!(text(first.tool_result)
-            .contains("Housekeeping: reclaimable now: outputs: 3 · ~30k tokens"));
+            .contains("Housekeeping: ~30k tokens (outputs: 3) are reclaimable."));
         assert_eq!(
             state.decide(&at(31_000, 100_000), false, 1, false),
             Reminders::default()
@@ -1070,7 +1070,7 @@ mod tests {
         let first = state.decide(&at(80_000, 100_000), false, 1, false);
         assert_eq!(
             text(first.ceiling),
-            "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: 3 · ~80k tokens. Then continue your task.\nreclaimable, for example: §12§.\n</system-reminder>"
+            "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~80k tokens (outputs: 3). Then continue your task.\nreclaimable, for example: §12§.\n</system-reminder>"
         );
         assert_eq!(first.tool_result, None);
         assert_eq!(

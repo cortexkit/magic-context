@@ -4052,7 +4052,7 @@ async fn a_reduce_reminder_rides_the_next_tool_result_once_and_a_reduce_quiets_i
     let reminder = &delivered[9][0];
     assert!(
         reminder.starts_with(
-            "<system-reminder>\nStill unstamped: outputs: 6 · ~42k tokens. \
+            "<system-reminder>\n~42k tokens (outputs: 6) are still unstamped. \
              Call ctx_reduce now, before your next tool call, on everything you've already used.\n\
              reclaimable, for example: §3§ · §5§ · §7§ · §9§.\n</system-reminder>"
         ),

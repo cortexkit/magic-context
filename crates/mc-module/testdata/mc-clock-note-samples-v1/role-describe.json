@@ -33,7 +33,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nHousekeeping: reclaimable now: outputs: {count} · ~{tokens_k}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\n</system-reminder>"
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.gentle.n0.h1.v2",
@@ -52,7 +52,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nHousekeeping: reclaimable now: outputs: {count} · ~{tokens_k}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\nreclaimable, for example: {tag0}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.gentle.n0.h2.v2",
@@ -74,7 +74,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nHousekeeping: reclaimable now: outputs: {count} · ~{tokens_k}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.gentle.n0.h3.v2",
@@ -99,7 +99,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nHousekeeping: reclaimable now: outputs: {count} · ~{tokens_k}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.gentle.n0.h4.v2",
@@ -127,7 +127,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nHousekeeping: reclaimable now: outputs: {count} · ~{tokens_k}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.gentle.n1.h0.v2",
@@ -148,7 +148,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nHousekeeping: reclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.gentle.n1.h1.v2",
@@ -172,7 +172,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nHousekeeping: reclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.gentle.n1.h2.v2",
@@ -199,7 +199,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nHousekeeping: reclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.gentle.n1.h3.v2",
@@ -229,7 +229,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nHousekeeping: reclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.gentle.n1.h4.v2",
@@ -262,7 +262,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nHousekeeping: reclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+          "text": "<system-reminder>\nHousekeeping: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.firm.n0.h0.v2",
@@ -278,7 +278,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nReclaimable now: outputs: {count} · ~{tokens_k}k tokens. Make a ctx_reduce pass now over what you've already used, then continue.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.firm.n0.h1.v2",
@@ -297,7 +297,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nReclaimable now: outputs: {count} · ~{tokens_k}k tokens. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.firm.n0.h2.v2",
@@ -319,7 +319,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nReclaimable now: outputs: {count} · ~{tokens_k}k tokens. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.firm.n0.h3.v2",
@@ -344,7 +344,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nReclaimable now: outputs: {count} · ~{tokens_k}k tokens. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.firm.n0.h4.v2",
@@ -372,7 +372,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nReclaimable now: outputs: {count} · ~{tokens_k}k tokens. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.firm.n1.h0.v2",
@@ -393,7 +393,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nReclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.firm.n1.h1.v2",
@@ -417,7 +417,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nReclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.firm.n1.h2.v2",
@@ -444,7 +444,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nReclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.firm.n1.h3.v2",
@@ -474,7 +474,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nReclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.firm.n1.h4.v2",
@@ -507,7 +507,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nReclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are reclaimable. Make a ctx_reduce pass now over what you've already used, then continue. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.urgent.n0.h0.v2",
@@ -523,7 +523,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · ~{tokens_k}k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.urgent.n0.h1.v2",
@@ -542,7 +542,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · ~{tokens_k}k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.urgent.n0.h2.v2",
@@ -564,7 +564,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · ~{tokens_k}k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.urgent.n0.h3.v2",
@@ -589,7 +589,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · ~{tokens_k}k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.urgent.n0.h4.v2",
@@ -617,7 +617,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · ~{tokens_k}k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.urgent.n1.h0.v2",
@@ -638,7 +638,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.urgent.n1.h1.v2",
@@ -662,7 +662,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.urgent.n1.h2.v2",
@@ -689,7 +689,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.urgent.n1.h3.v2",
@@ -719,7 +719,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.urgent.n1.h4.v2",
@@ -752,7 +752,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+          "text": "<system-reminder>\n~{tokens_k}k tokens (outputs: {count} · notices: {notices}) are still unstamped. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.again.n0.h0.v2",
@@ -768,7 +768,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · ~{tokens_k}k tokens. Stamp the ones you've used with ctx_reduce now.\n</system-reminder>"
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count}). Stamp the ones you've used with ctx_reduce now.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.again.n0.h1.v2",
@@ -787,7 +787,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · ~{tokens_k}k tokens. Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count}). Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.again.n0.h2.v2",
@@ -809,7 +809,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · ~{tokens_k}k tokens. Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count}). Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.again.n0.h3.v2",
@@ -834,7 +834,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · ~{tokens_k}k tokens. Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count}). Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.again.n0.h4.v2",
@@ -862,7 +862,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · ~{tokens_k}k tokens. Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count}). Stamp the ones you've used with ctx_reduce now.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.again.n1.h0.v2",
@@ -883,7 +883,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.again.n1.h1.v2",
@@ -907,7 +907,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.again.n1.h2.v2",
@@ -934,7 +934,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.again.n1.h3.v2",
@@ -964,7 +964,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.again.n1.h4.v2",
@@ -997,7 +997,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nStill unstamped: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+          "text": "<system-reminder>\nStill unstamped: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Stamp the ones you've used with ctx_reduce now. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.ceiling.n0.h0.v2",
@@ -1013,7 +1013,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: {count} · ~{tokens_k}k tokens. Then continue your task.\n</system-reminder>"
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count}). Then continue your task.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.ceiling.n0.h1.v2",
@@ -1032,7 +1032,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: {count} · ~{tokens_k}k tokens. Then continue your task.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count}). Then continue your task.\nreclaimable, for example: {tag0}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.ceiling.n0.h2.v2",
@@ -1054,7 +1054,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: {count} · ~{tokens_k}k tokens. Then continue your task.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count}). Then continue your task.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.ceiling.n0.h3.v2",
@@ -1079,7 +1079,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: {count} · ~{tokens_k}k tokens. Then continue your task.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count}). Then continue your task.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.ceiling.n0.h4.v2",
@@ -1107,7 +1107,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: {count} · ~{tokens_k}k tokens. Then continue your task.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count}). Then continue your task.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.ceiling.n1.h0.v2",
@@ -1128,7 +1128,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.ceiling.n1.h1.v2",
@@ -1152,7 +1152,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.ceiling.n1.h2.v2",
@@ -1179,7 +1179,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.ceiling.n1.h3.v2",
@@ -1209,7 +1209,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_reduce.ceiling.n1.h4.v2",
@@ -1242,7 +1242,7 @@
               "type": "integer"
             }
           },
-          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: {count} · notices: {notices} · ~{tokens_k}k tokens. Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
+          "text": "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~{tokens_k}k tokens (outputs: {count} · notices: {notices}). Then continue your task. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: {tag0} · {tag1} · {tag2} · {tag3}.\n</system-reminder>"
         },
         {
           "id": "mc.ctx_keep.v1",
@@ -1276,7 +1276,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "60347c059f999a98c4c5b43bb84248c00a8b6ee60fbc5886dd604a7461d50d5a",
+        "digest": "b1524d8d389decb464404434a2644f34a7a60c401bfc4abdacf6bfc88d83324e",
         "id": "mc.ctx_reduce.gentle.n0.h0.v2"
       },
       {
@@ -1284,7 +1284,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "1ff472cf979017af73d043ce5a65175956ccd5ecf0d7397c408435d3781ca5bf",
+        "digest": "8d2240f8bcbae645ae0e364b5d2e358863e89932a75cf7837674e8ec1e39c9fe",
         "id": "mc.ctx_reduce.gentle.n0.h1.v2"
       },
       {
@@ -1292,7 +1292,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "7b44067470040ba22277fd1f0139deb3ffc1fbb7d5eee12e44c5041635b184ac",
+        "digest": "a1b81526cad4299088c0f089dc1d076f64955fe0b66ba180d1011deb005b7947",
         "id": "mc.ctx_reduce.gentle.n0.h2.v2"
       },
       {
@@ -1300,7 +1300,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "550a88c8807ad054bc42091bf3f8c3a64f1e57916685391212f93f3efb816927",
+        "digest": "a3372d4d191465c96b0ec3504e37dd62f627d218950677563a1a277a53c3e40d",
         "id": "mc.ctx_reduce.gentle.n0.h3.v2"
       },
       {
@@ -1308,7 +1308,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "3546299f5f7439155dcc35da6a2a0085531bc6c400f8279358403159ea7bcae6",
+        "digest": "c3270a714028b045064a58e281efac7d9de80118f4ce0ec602b6f5eb1977fa93",
         "id": "mc.ctx_reduce.gentle.n0.h4.v2"
       },
       {
@@ -1316,7 +1316,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "2ae4228a183bc9bc8c1dfe05bf518222713cefaaaa0228023a5207cbee28f30b",
+        "digest": "8c8c628c710e6be12e0c7bacdfbabf5187ed7180041ff239cf736c17c27f0b49",
         "id": "mc.ctx_reduce.gentle.n1.h0.v2"
       },
       {
@@ -1324,7 +1324,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "df81a43e1c505193bff54e9c386b36cfe2ec7454e596b7c4db602eea073ff66e",
+        "digest": "f709245d8fd233f2c0d931a19d76f1c5076e82fd6505b715945d577981614710",
         "id": "mc.ctx_reduce.gentle.n1.h1.v2"
       },
       {
@@ -1332,7 +1332,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "9932d907dcc4434bdb282edf0bed559f1a755eca27aadcd8964044cadf3a5ced",
+        "digest": "89869cf68ae3777d5fc374518038a322162594ffee25b5f833bd9c4dec781db0",
         "id": "mc.ctx_reduce.gentle.n1.h2.v2"
       },
       {
@@ -1340,7 +1340,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "f3608e51f7edffaf9173b8a89a842341e04035ef31626954331a8cb9132bb562",
+        "digest": "0c45889c151ec14074a5ab60daf543b086538388e924f01b28e3f8a014deb37f",
         "id": "mc.ctx_reduce.gentle.n1.h3.v2"
       },
       {
@@ -1348,7 +1348,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "acd50fc71dfb3c70311567d6e4aee46ec776b6d5d37715e960ff8ed2d1bfe188",
+        "digest": "d62bab8b37bbf59cc914e26dc824846092ff9d386761555ab50f79ee9ee39dec",
         "id": "mc.ctx_reduce.gentle.n1.h4.v2"
       },
       {
@@ -1356,7 +1356,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "c6efbb1a49345f2ce4ed2ac4023224186332b72c6ce13c3aa52904e378e5ce3d",
+        "digest": "c3474f3126323574707b1ad715b4453fa8c0a247ea09e06efd7ff271ab64ce71",
         "id": "mc.ctx_reduce.firm.n0.h0.v2"
       },
       {
@@ -1364,7 +1364,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "3acaf3de295172126d8beb2d3a4bb177625dbe53d3ccf81cf8c42a6bd9ce8481",
+        "digest": "333b9f1017704f11fe5c8fafd5956f11bbcb293e588df3c6c0ce69e88ea68d5c",
         "id": "mc.ctx_reduce.firm.n0.h1.v2"
       },
       {
@@ -1372,7 +1372,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "704d992ea8346078d8e6fd9b385d10ff32780e2b2cdd0c6f0962fc635657194b",
+        "digest": "1df32e40b4a4b813d05894ff22a0a6e1c442e3ebd28cb8d2e11b79fcd3b97b16",
         "id": "mc.ctx_reduce.firm.n0.h2.v2"
       },
       {
@@ -1380,7 +1380,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "f3b2d133910ad7cb725a9867cd1de10b4cebc5b8628ab18fa7add67cd229ee98",
+        "digest": "4d3de07c844184bccdd4737943166ace7a5b76a300e57d0084d063c11deeac46",
         "id": "mc.ctx_reduce.firm.n0.h3.v2"
       },
       {
@@ -1388,7 +1388,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "cb969b7a723ef57ffbbd6ad52f9e745e0885b240c2e36b486e1d0d69ffd58e37",
+        "digest": "3384b5c250df6cd3f723f0cb29c3ad8c0b4d74d3a672a9a4d6bd54081170f80f",
         "id": "mc.ctx_reduce.firm.n0.h4.v2"
       },
       {
@@ -1396,7 +1396,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "e1193535c0c1e96a4154269fb42ae1bbf800f6a1237402c4f0a4fa20df5ced60",
+        "digest": "64345a760632056c7183d24aa766d8de33d9f49a8d3e78c25cd6fc4819a1bd9d",
         "id": "mc.ctx_reduce.firm.n1.h0.v2"
       },
       {
@@ -1404,7 +1404,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "9baf751669d4f2fde1c0ea4aa7549ac494e47a5ef23db60833811ad1c09eb0ca",
+        "digest": "acc48d847dd7af59d7b380ae45659550948f5be53118e96d6de657133acc90a5",
         "id": "mc.ctx_reduce.firm.n1.h1.v2"
       },
       {
@@ -1412,7 +1412,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "788e3ee311ae218d94a05c5f3538b7a7d8c50c17122ba47c646f3747ac338d8e",
+        "digest": "ed4b298376fde8415b0b79004e7130568f198404e3a95b1e49dc4cb740f4f9f4",
         "id": "mc.ctx_reduce.firm.n1.h2.v2"
       },
       {
@@ -1420,7 +1420,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "4aefa54885871bee7027c844f008b3f77f21e325f2c1ac71637bdc0c21ca6146",
+        "digest": "ad0e6d0d95604734fde96f948c88b62f44e8e77b081307b77d0c69706cd4e16d",
         "id": "mc.ctx_reduce.firm.n1.h3.v2"
       },
       {
@@ -1428,7 +1428,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "2a559286cf83eab2e7536e50de8fb9f7b75932360868079f7c67717a851ad7c5",
+        "digest": "6816321b38be79f0748d2f164a66426d0e580f67dcfd1a7748af5fa7b640275f",
         "id": "mc.ctx_reduce.firm.n1.h4.v2"
       },
       {
@@ -1436,7 +1436,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "59e5ff96f34f151ac8a92c24cb7bbb749bf6d12ed8a3fdce5f2f75da8e66c94b",
+        "digest": "279525698905a8306a549efb6edc12bf72df7a9040b8cb3021d48a6c363b7abb",
         "id": "mc.ctx_reduce.urgent.n0.h0.v2"
       },
       {
@@ -1444,7 +1444,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "a84b19b33bb7a4c7b4418a7597adb34e33b2e2b0f01ae14e9c4de688ed686545",
+        "digest": "e22be9ec584dc69074afd93d6b0f040ca1d6fe8a17b5bda3f659d63fa5b5f1fc",
         "id": "mc.ctx_reduce.urgent.n0.h1.v2"
       },
       {
@@ -1452,7 +1452,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "b773e56b6e651a2fd46e0a7687f8cbd17ac2c0812fb0545617e712e965caaccb",
+        "digest": "89523954b94ee62cf9aba2bd811e4cc9bacb66b3962172a178eafd80ebe768db",
         "id": "mc.ctx_reduce.urgent.n0.h2.v2"
       },
       {
@@ -1460,7 +1460,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "c46eb4efea6894f41b77065df44ab3878e0381e210564f8a59f2a01a94159a2a",
+        "digest": "06e480f4ac68002f3030a82bed62d7eae557f0cea1ef64d051e8f509f9387e42",
         "id": "mc.ctx_reduce.urgent.n0.h3.v2"
       },
       {
@@ -1468,7 +1468,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "43e02ffc96e85dfcd305a6ec7b21e6a09d2da07ff8e528970b789159aafe7a43",
+        "digest": "effd054d19da1a6bc5232779a534a15a3b7b28baca5cffa8702582f02bfd54ce",
         "id": "mc.ctx_reduce.urgent.n0.h4.v2"
       },
       {
@@ -1476,7 +1476,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "f7f16690dc5e1cfa093ee31fa0e63f2ae5b4b596f9628de2607c07ceaa520c4b",
+        "digest": "3ccd9d93cb961c585205ce0a231ddc9c4d788f4fbfbe03ad129cfb886410a62b",
         "id": "mc.ctx_reduce.urgent.n1.h0.v2"
       },
       {
@@ -1484,7 +1484,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "ac3cd425464b167d671de37792053bfa92c55b15e40dc9bb67f064b6a0420c75",
+        "digest": "0fe0c31e7acbebc1e0d8c518bcde3e16ac3376989c89e9178b17b4624450559f",
         "id": "mc.ctx_reduce.urgent.n1.h1.v2"
       },
       {
@@ -1492,7 +1492,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "dadda0dab691c0d73d8b098533ea7e04e7513e94ce2fd62c2c3d1c8346e9a9d4",
+        "digest": "fdb4b36c8e1ff361ea48432fd431360eaa00eda5a935ef65e70a76ec0e75f182",
         "id": "mc.ctx_reduce.urgent.n1.h2.v2"
       },
       {
@@ -1500,7 +1500,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "852eb1e3b21dedc97a6647cd31ea5d6aa5e503d1fbc74ca43a4e4e8cd1869ad0",
+        "digest": "e087063ec5f3ef718fc32ee9b7d462417ac534e7bb6b2ada818f20367f7a79bd",
         "id": "mc.ctx_reduce.urgent.n1.h3.v2"
       },
       {
@@ -1508,7 +1508,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "f7059d24381f0b864077b9e847385c80111bb0e13a4b3d4bbc4c5ee61d4f1c09",
+        "digest": "7e115e17b42c1002accb63d426c376c3bb4dfc3eff19413e21684ecf0304ce7b",
         "id": "mc.ctx_reduce.urgent.n1.h4.v2"
       },
       {
@@ -1516,7 +1516,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "a6304e2303eabcc9439bf1b1771ed72efa0d0fa8d56c2938fb47bd2c6637d12c",
+        "digest": "9577618468ded3e381e09302d2b4c3d83495f26df545021ca6060369e0905a97",
         "id": "mc.ctx_reduce.again.n0.h0.v2"
       },
       {
@@ -1524,7 +1524,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "4f712e5625010209b5d0e031118d14f01193db1d2078a9b346d116939d30b6f6",
+        "digest": "39e5e0c845ecfc78081af5f9cf5335d224abc24f4b75ccb87b6743e0469d85c0",
         "id": "mc.ctx_reduce.again.n0.h1.v2"
       },
       {
@@ -1532,7 +1532,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "575dedde2800ca08d948d9b4d63359225125260935d3c33037022d230b7829f9",
+        "digest": "204a0ceaad76c441003baf26a1cb5f2d6bfce63891accce9e29e501664d1983d",
         "id": "mc.ctx_reduce.again.n0.h2.v2"
       },
       {
@@ -1540,7 +1540,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "ab03fb39630010a09b6361b0588407f68ea034a0092fa2bdc8c0ede0bba9012f",
+        "digest": "7e84531a97282398f1c1444b9966dceef896a0d6b8dc61d05e14da5c279f7188",
         "id": "mc.ctx_reduce.again.n0.h3.v2"
       },
       {
@@ -1548,7 +1548,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "5981a44c8da25f5e455d496a6873d210cdc014e174f73b954c9f91f056595f1e",
+        "digest": "4291584ba0daba1841f0ba1e8e0d39104b2eeb5120b82b205fe03c30d71422d5",
         "id": "mc.ctx_reduce.again.n0.h4.v2"
       },
       {
@@ -1556,7 +1556,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "d57370f19a8ad504a2b8eb0b829f4c0619dda24c6393f4bfb9f1a2cc7f834498",
+        "digest": "e9b68a0cf1850bce520d557655f29538fb0ba61122fc1b5f13f6602abf6ea133",
         "id": "mc.ctx_reduce.again.n1.h0.v2"
       },
       {
@@ -1564,7 +1564,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "c8239643fe309a7f4f3fe2daa9491c3400ad0b437ad3e42f61d54ea43499e369",
+        "digest": "d6358cc9f0ae19ae9f987f70d2bef8220b939b27a132f48b508647556121db9e",
         "id": "mc.ctx_reduce.again.n1.h1.v2"
       },
       {
@@ -1572,7 +1572,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "8555f554394c6f42c4522fcea7cc298e4bef4c1a4b2936f94b63c7125aa853ee",
+        "digest": "feaf2cf12c1553c788b6bab487103317288e3d33b48f377a9544d34edaa79c7a",
         "id": "mc.ctx_reduce.again.n1.h2.v2"
       },
       {
@@ -1580,7 +1580,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "715c48109010806a6c8c1263e95291a73e1bd0990b4bdc94812621270910af5a",
+        "digest": "8b3710bbd70586df629924430f5c4d56b0f56554adff3859587b656c2e747582",
         "id": "mc.ctx_reduce.again.n1.h3.v2"
       },
       {
@@ -1588,7 +1588,7 @@
           "turn_system_cleared",
           "tool_result"
         ],
-        "digest": "37064867ae6157704e1f9dd02fd399f1461f8a4ee0262c8ad07c26468b1dd4d7",
+        "digest": "ff474592f5b7960bbaa1f39866d3a81ec91301daf466c0eee96b2f66ba59e061",
         "id": "mc.ctx_reduce.again.n1.h4.v2"
       },
       {
@@ -1596,7 +1596,7 @@
           "turn_system_cleared",
           "steer"
         ],
-        "digest": "dc5782ace260a31e5649136c7b75bd97596f8e2d400a91d7ec968af93e38516c",
+        "digest": "f08918396fac142948f09f7ab9cab3d8fe7fc476a9b1f6bc1f0e48a0cd6da32c",
         "id": "mc.ctx_reduce.ceiling.n0.h0.v2"
       },
       {
@@ -1604,7 +1604,7 @@
           "turn_system_cleared",
           "steer"
         ],
-        "digest": "ce4ca9bfcbe1c3ddea0b111b5d330d69ec04c2087d43a3a8e975ab4425c85527",
+        "digest": "15411863cd8249add26bc0c5042e4a10e5669f33b08c37d759325ebf6b84e3a8",
         "id": "mc.ctx_reduce.ceiling.n0.h1.v2"
       },
       {
@@ -1612,7 +1612,7 @@
           "turn_system_cleared",
           "steer"
         ],
-        "digest": "395b0da274438a32344a600e834a5f1fbcb61b913835c4d5d026272833b3cb06",
+        "digest": "c88d4d93c1a75b8c596e7d19c62118a894b3cfcd06c11a4e2560f1608575ae83",
         "id": "mc.ctx_reduce.ceiling.n0.h2.v2"
       },
       {
@@ -1620,7 +1620,7 @@
           "turn_system_cleared",
           "steer"
         ],
-        "digest": "5c768430a7201c964efab52be1732c7e4429969840158c20615da712493c424d",
+        "digest": "d9b5123fb8104234f75f6ba33822d1bfc4aa6e7c6776421fdcb9e5063158d121",
         "id": "mc.ctx_reduce.ceiling.n0.h3.v2"
       },
       {
@@ -1628,7 +1628,7 @@
           "turn_system_cleared",
           "steer"
         ],
-        "digest": "db27352b8e510791d1ae656b85fea13a157cea370a47fb6442930067e0dda511",
+        "digest": "6c4beabb7b027e3fab1db1a23ea214a7206056611b2cec71b1f5cc89d0ef0e25",
         "id": "mc.ctx_reduce.ceiling.n0.h4.v2"
       },
       {
@@ -1636,7 +1636,7 @@
           "turn_system_cleared",
           "steer"
         ],
-        "digest": "638c2eb2ba4ac738a4f6578342663795ea0338f4b76c7ac67b1043a19585ce97",
+        "digest": "6f4c80a36500b230469191e7379516dd0da1590783f4ecbd915db9d65ee4b3a1",
         "id": "mc.ctx_reduce.ceiling.n1.h0.v2"
       },
       {
@@ -1644,7 +1644,7 @@
           "turn_system_cleared",
           "steer"
         ],
-        "digest": "e7becafeaabeb06389275fb891d84504c3063f5cb463ecedca4bcd7b3c807c8c",
+        "digest": "05c97c9e5b8cb6838f7d96303422e68760dd1636cc0bedb95f3462411531ccd5",
         "id": "mc.ctx_reduce.ceiling.n1.h1.v2"
       },
       {
@@ -1652,7 +1652,7 @@
           "turn_system_cleared",
           "steer"
         ],
-        "digest": "ac5772c012739cc9bbba073ae1cd6a8e350a2f4e7d0152df84d794ad298b0748",
+        "digest": "52b10cc0281fd4a4b1e587c603943168494287ed32ba6a86a0259612272d92fe",
         "id": "mc.ctx_reduce.ceiling.n1.h2.v2"
       },
       {
@@ -1660,7 +1660,7 @@
           "turn_system_cleared",
           "steer"
         ],
-        "digest": "2b8fcc1e36da8ffe5585257af8e1d95572dbd62e2117706fec45aa7f98bc08c7",
+        "digest": "238e3eb731042848368aaebee6ea0d49bd9a87be43d843d53ddea37b32fc0e9f",
         "id": "mc.ctx_reduce.ceiling.n1.h3.v2"
       },
       {
@@ -1668,7 +1668,7 @@
           "turn_system_cleared",
           "steer"
         ],
-        "digest": "10f72b6d8704e25aab46e9d07d4c98a98283a36cd5ad0af3e577394875aca567",
+        "digest": "8e16ed5dc020864b077639b8a234ff8e40533ce992f7f4b140dd35da5e51095b",
         "id": "mc.ctx_reduce.ceiling.n1.h4.v2"
       },
       {
