@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
-import * as replayV3 from "../fold/native-replay-v3";
 import { forgetNativeFoldProvenance } from "../fold/native-replay";
+import * as replayV3 from "../fold/native-replay-v3";
 import { foldDigest } from "../fold/owner";
 import {
     installBusyAdmission,
@@ -139,8 +139,10 @@ function legacyValidators() {
         rejected,
         install() {
             spies = [
-                spyOn(replayV3, "validReplayState").mockImplementation(((value: unknown) =>
-                    legacyReplay(value) && validReplayState(value)) as typeof validReplayState),
+                spyOn(replayV3, "validReplayState").mockImplementation(
+                    ((value: unknown) =>
+                        legacyReplay(value) && validReplayState(value)) as typeof validReplayState,
+                ),
                 spyOn(replayV3, "validAdmissionV3").mockImplementation(((value: unknown) => {
                     const replay = (value as { replay?: unknown } | undefined)?.replay;
                     if (!legacyReplay(replay)) rejected.push("admission");
@@ -324,7 +326,8 @@ test("a notice the old release kept sending stays through the rebuild after the 
     const f = await oc2ContextFixture(11551, options);
     try {
         const notice = "A covered unmarked notice before an old-release checkpoint.";
-        const served = "An unmarked notice after the summary boundary the old release kept sending.";
+        const served =
+            "An unmarked notice after the summary boundary the old release kept sending.";
         await legacyCheckpoint(f, [notice], served);
         await f.restart();
         const first = await f.pass();
