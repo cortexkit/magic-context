@@ -233,16 +233,15 @@ pub struct Context<'a> {
     pub signed_floor: Option<u64>,
 }
 
-/// Whether the runner already leaves `part` out of every request: signed
-/// reasoning in an entry at or before the signed floor, the entry the runner
-/// marked when the session's tool set changed on a model whose signed
-/// reasoning is bound to the request prefix. The provider rejects kept
-/// thinking after a tool-list change, so the runner strips that reasoning
-/// itself (compaction contract W3.5). No lane counts it, holds for it or
-/// drops it: none of it is sent.
-/// The signed floor is a view rule, separate from parts the host omits on its own.
+/// The runner already leaves bound parts at or before the signed floor out
+/// of every request: the tool-set change that moved the floor invalidated
+/// them. They neither count against the budget nor need a view edit. Like
+/// the view library, the module treats host omissions separately from the
+/// floor and includes both bound seals, regardless of part kind.
 pub fn stripped_by_floor(floor: Option<u64>, entry: &Entry, part: &Part) -> bool {
-    part.seal == Seal::Signed && floor.is_some_and(|floor| entry.ordinal <= floor)
+    floor.is_some_and(|floor| entry.ordinal <= floor)
+        && crate::neutral::carries_part(part)
+        && crate::neutral::seal_binds_prefix(&part.seal)
 }
 
 /// How a lane wants a tool part dropped.

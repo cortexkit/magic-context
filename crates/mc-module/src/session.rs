@@ -408,7 +408,7 @@ pub struct Session {
     /// waits for the runner's next report.
     reoffer_pending: bool,
     /// The entry id of the runner's signed floor, as ck-mc last took it
-    /// (see the `signed_floor` module). The runner strips signed reasoning at or before it.
+    /// (see the `signed_floor` module). The runner strips bound parts at or before it.
     signed_floor: Option<String>,
     /// A floor a refusal showed the runner does not apply, while the
     /// runner's conditions keep naming it. Not saved.
@@ -938,13 +938,14 @@ fn list(tags: &[u64]) -> String {
 
 pub use crate::nudges::KEEP_KIND;
 
-/// Roughly what dropping `covered` frees: the parts not already changed by
-/// an earlier view.
+/// Roughly what dropping `covered` frees: the parts still sent after earlier
+/// views and the runner's signed floor.
 fn freed_tokens(context: &lanes::Context, covered: &[lanes::PartKey]) -> u64 {
     covered
         .iter()
         .filter(|(mid, part)| !context.edited.covers(mid, part))
         .filter_map(|(mid, part)| context.index.find(mid, part))
+        .filter(|(entry, part)| !lanes::stripped_by_floor(context.signed_floor, entry, part))
         .map(|(_, part)| tokens::part(part))
         .sum()
 }

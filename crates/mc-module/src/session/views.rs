@@ -725,10 +725,10 @@ impl Session {
         context: &lanes::Context<'_>,
         budget: u64,
     ) -> Vec<(lanes::PartKey, lanes::Shape)> {
-        // Signed reasoning allows omitting an oldest run, but kept bound
-        // encrypted reasoning requires the earlier request unchanged. Even
-        // removing a signed block from that prefix invalidates it.
-        if self.reasoning_is_bound() && self.keeps_encrypted_reasoning() {
+        // Signed reasoning allows omitting an oldest run, but any kept bound
+        // encrypted part requires the earlier request unchanged. Even an
+        // oldest-run age drop from that prefix invalidates it.
+        if self.reasoning_is_bound() && self.keeps_encrypted_part(context.signed_floor) {
             return Vec::new();
         }
         let model = &self.conditions.model;
@@ -736,8 +736,8 @@ impl Session {
         lanes::reasoning_over_budget(context, budget, anthropic)
     }
 
-    fn keeps_encrypted_reasoning(&self) -> bool {
-        // A successor view carries or advances the accepted cut, so reasoning
+    fn keeps_encrypted_part(&self, signed_floor: Option<u64>) -> bool {
+        // A successor view carries or advances the accepted cut, so parts
         // at or before it leaves with the same view as any age drops.
         let mut encrypted = self
             .index
@@ -746,9 +746,9 @@ impl Session {
             .filter(|entry| self.cut.is_none_or(|cut| entry.ordinal > cut))
             .flat_map(|entry| {
                 crate::neutral::carried_parts(entry)
-                    .filter(|part| {
+                    .filter(move |part| {
                         part.seal == Seal::Encrypted
-                            && matches!(part.body, PartBody::Reasoning { .. })
+                            && !lanes::stripped_by_floor(signed_floor, entry, part)
                     })
                     .map(move |part| (entry, part))
             })

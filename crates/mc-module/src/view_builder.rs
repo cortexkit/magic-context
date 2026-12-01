@@ -16,6 +16,8 @@ use std::sync::Arc;
 
 use cortexkit_compaction_view::render::{self as view, edits_for_transcript};
 use cortexkit_compaction_view::rules;
+use cortexkit_role_compaction::part::Seal;
+use cortexkit_role_compaction::rules::SignedParts;
 use cortexkit_role_compaction::view::{Edit, EditOp, View, ViewRefusal};
 
 /// Positive certificates for inserted payloads. The full planner still checks
@@ -226,8 +228,8 @@ impl ValidationCache {
         // check that a view never removes the request's final turn looks for
         // the newest entry with parts, so a projection without it would
         // judge some earlier entry to be the end. All edits remain,
-        // preserving duplicate-ID and cross-edit checks. Provider signed-part
-        // rules need every signed entry and the policy anchor too, and the
+        // preserving duplicate-ID and cross-edit checks. Provider binding
+        // rules need every bound entry and the policy anchor too, and the
         // signed floor's entry, without which the floor covers nothing. A
         // trailing system note also protects the newest non-system turn.
         let final_turn = entries
@@ -252,8 +254,11 @@ impl ValidationCache {
                     || Some(e.ordinal) == final_non_system
                     || candidate.built_through.as_ref() == Some(&e.mid)
                     || floor.mid() == Some(e.mid.as_str())
-                    || crate::neutral::carried_parts(e)
-                        .any(|part| part.seal == cortexkit_role_compaction::part::Seal::Signed)
+                    || crate::neutral::carried_parts(e).any(|part| {
+                        part.seal == Seal::Signed
+                            || (rules.signed_parts != SignedParts::None
+                                && part.seal == Seal::Encrypted)
+                    })
             })
             .cloned()
             .collect();
@@ -320,11 +325,9 @@ pub(crate) struct ViewPolicy<'a> {
     pub built_through: Option<String>,
     pub new_signed: Option<String>,
     /// The entry id of the runner's signed floor, if it has one. After a
-    /// tool-set change on a model whose signed reasoning is bound to the
-    /// request prefix, the runner strips the signed reasoning at or before
-    /// that entry from every request (compaction contract W3.5). No edit can
-    /// invalidate it and it needs no drop, so every signed-part check gets
-    /// the floor; signed parts after it are checked as before.
+    /// tool-set change on a model that binds reasoning to the request prefix,
+    /// the runner strips bound parts at or before that entry from every
+    /// request. They need no drop, so every binding check gets the floor.
     pub signed_floor: Option<String>,
 }
 
@@ -585,10 +588,55 @@ pub(crate) fn next_view_with_riders(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cortexkit_role_compaction::part::{Part, PartBody, Seal};
+    use cortexkit_role_compaction::part::{Part, PartBody};
     use cortexkit_role_compaction::read::Role;
-    use cortexkit_role_compaction::rules::{EditCost, SignedParts};
+    use cortexkit_role_compaction::rules::{EditCost, RuleBreak};
     use serde_json::json;
+
+    #[test]
+    fn bounded_validation_checks_kept_encrypted_parts_not_named_by_an_edit() {
+        let text = |id| Part::new(id, PartBody::Text { text: "ok".into() });
+        let entries = [
+            Entry::new(1, "start", Role::User, 1, vec![text("t1"), text("t2")]),
+            Entry::new(
+                2,
+                "reasoning",
+                Role::Assistant,
+                2,
+                vec![Part::new(
+                    "r",
+                    PartBody::Reasoning {
+                        text: None,
+                        text_bytes: None,
+                    },
+                )
+                .with_seal(Seal::Encrypted)],
+            ),
+            Entry::new(3, "tail", Role::User, 3, vec![text("t3")]),
+        ];
+        let proposed = View::seal(
+            1,
+            vec![Edit::new(
+                1,
+                EditOp::Drop {
+                    mid: "start".into(),
+                    part: Some("t1".into()),
+                },
+            )],
+        );
+        assert_eq!(
+            ValidationCache::default().check(
+                &entries,
+                &proposed,
+                &ProviderRules::new(SignedParts::Bound, EditCost::Suffix),
+                rules::Floor::none(),
+            ),
+            Err(ViewRefusal::Rule(RuleBreak::SignedPartInvalid {
+                mid: "reasoning".into(),
+                part: "r".into(),
+            })),
+        );
+    }
 
     /// The caches share one copy of each edit they hold, the history head
     /// among them, and keep it across builds that leave the edit as it was.

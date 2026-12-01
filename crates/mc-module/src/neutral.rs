@@ -15,6 +15,12 @@ pub(crate) fn carries_part(part: &Part) -> bool {
     !part.omitted
 }
 
+/// Under `signed_parts: bound`, these seals require the earlier request to
+/// stay unchanged. Unknown seals are protected from replacement, not bound.
+pub(crate) fn seal_binds_prefix(seal: &Seal) -> bool {
+    matches!(seal, Seal::Signed | Seal::Encrypted)
+}
+
 pub(crate) const OMITTED_PART_LABEL: &str = "(not sent to the model)";
 
 pub(crate) fn all_parts(entry: &Entry) -> std::slice::Iter<'_, Part> {

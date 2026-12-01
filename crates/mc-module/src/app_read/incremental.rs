@@ -49,9 +49,8 @@ struct PartInfo {
     source: Source,
     runner_tokens: Option<cortexkit_role_compaction::tokens::PartTokens>,
     origin: PartOrigin,
-    /// Signed reasoning, which the runner strips at or before its signed
-    /// floor.
-    signed: bool,
+    /// A carried bound seal the runner strips at or before its signed floor.
+    floor_strippable: bool,
 }
 #[derive(Clone)]
 struct Cached {
@@ -146,8 +145,8 @@ pub(crate) struct Projection {
     pending_rows: BTreeMap<u64, IndexRow>,
     revert_from: Option<u64>,
     revert_dirty: Option<u64>,
-    /// The signed floor's ordinal the rows were last made with: signed
-    /// reasoning at or before it is not sent, so it counts as dropped.
+    /// The signed floor's ordinal the rows were last made with: bound parts
+    /// at or before it are not sent, so they count as dropped.
     signed_floor: Option<u64>,
     #[cfg(test)]
     pub(crate) rebuilt_rows: usize,
@@ -475,7 +474,8 @@ impl Session {
                             item_tokens,
                             source,
                             runner_tokens: part.tokens,
-                            signed: part.seal == cortexkit_role_compaction::part::Seal::Signed,
+                            floor_strippable: crate::neutral::carries_part(part)
+                                && crate::neutral::seal_binds_prefix(&part.seal),
                             origin: if let Some(fact) = crate::neutral::host_part(entry, part) {
                                 PartOrigin::Host(fact.host_code.as_deref().map(Into::into))
                             } else if matches!(part.body, PartBody::Text { .. })
@@ -663,7 +663,7 @@ impl Session {
             p.dirty.extend(
                 p.live
                     .range(..=end)
-                    .filter(|(_, row)| row.parts.iter().any(|part| part.signed))
+                    .filter(|(_, row)| row.parts.iter().any(|part| part.floor_strippable))
                     .map(|(_, row)| row.mid.clone()),
             );
             p.signed_floor = signed_floor;
@@ -1114,8 +1114,8 @@ fn message(
         .first()
         .map(|pending| &pending.before.queued);
     let cut = cut.is_some_and(|cut| ordinal <= cut);
-    // The runner strips signed reasoning at or before its signed floor, so
-    // the model never sees it: it counts like reasoning a view dropped.
+    // The runner strips bound parts at or before its signed floor, so the
+    // model never sees them: they count like parts a view dropped.
     let floor = session.signed_floor().is_some_and(|floor| ordinal <= floor);
     for part in &cached.parts {
         tagged += u64::from(!part.omitted && part.tag.is_some());
@@ -1123,7 +1123,7 @@ fn message(
         let removed = cut
             || messages.contains(&cached.mid)
             || dropped.contains(&key)
-            || (floor && part.signed && part.kind == Kind::Reasoning);
+            || (floor && part.floor_strippable);
         let queued = !part.omitted
             && (session.queued.contains(&key)
                 || before.is_some_and(|queued| queued.contains(&key)));

@@ -207,7 +207,7 @@ pub const HOLD_CAP_POINTS: f64 = 10.0;
 ///
 /// `signed_floor` is the ordinal of the runner's signed floor when ck-mc
 /// holds that entry ([`lanes::stripped_by_floor`]). The runner already
-/// strips the signed reasoning of every step at or before it, so those steps
+/// strips the bound reasoning of every step at or before it, so those steps
 /// have nothing left for the hold to protect.
 pub fn signed_thinking_hold(
     entries: &[Entry],
@@ -273,20 +273,20 @@ pub(crate) fn heavy_signed_turn_in_view(
         .filter(|entry| !signed_floor.is_some_and(|floor| entry.ordinal <= floor))
         .any(|entry| {
             // The step's usage is an aggregate; we can't tell how much of
-            // it belongs to a surviving signed block after a partial drop.
-            let all_signed_removed = edited.is_some_and(|edited| {
-                let mut signed = crate::neutral::carried_parts(entry)
+            // it belongs to a surviving bound block after a partial drop.
+            let all_bound_removed = edited.is_some_and(|edited| {
+                let mut bound = crate::neutral::carried_parts(entry)
                     .filter(|part| {
-                        part.seal == cortexkit_role_compaction::part::Seal::Signed
+                        crate::neutral::seal_binds_prefix(&part.seal)
                             && matches!(
                                 part.body,
                                 cortexkit_role_compaction::part::PartBody::Reasoning { .. }
                             )
                     })
                     .peekable();
-                signed.peek().is_some() && signed.all(|part| edited.covers(&entry.mid, &part.id))
+                bound.peek().is_some() && bound.all(|part| edited.covers(&entry.mid, &part.id))
             });
-            !all_signed_removed && lanes::step_reasoning_tokens(entry) > HEAVY_REASONING_TOKENS
+            !all_bound_removed && lanes::step_reasoning_tokens(entry) > HEAVY_REASONING_TOKENS
         })
 }
 

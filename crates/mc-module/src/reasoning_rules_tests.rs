@@ -29,13 +29,7 @@ fn anchor_view(model: &str, rules: SignedParts, anchor: bool) -> View {
     let mut session = Session::new(&route, &setup, Features::NONE, None);
     session.index.extend([
         text(1, "prompt"),
-        Entry::new(
-            2,
-            "thinking",
-            Role::Assistant,
-            2,
-            vec![reasoning("r", Seal::Encrypted, None)],
-        ),
+        reasoning_reply(2, "thinking", Seal::Encrypted),
     ]);
     session.seal(vec![drop("prompt", "p")], &[]).unwrap()
 }
@@ -169,7 +163,7 @@ fn only_applied_view_drops_release_the_encrypted_age_guard() {
 }
 
 #[test]
-fn omitted_encrypted_reasoning_and_encrypted_text_do_not_disable_age_clearing() {
+fn host_omitted_encrypted_reasoning_does_not_disable_age_clearing() {
     let (mut session, settings) = age_fixture(
         "openai",
         "gpt-6.2",
@@ -186,7 +180,7 @@ fn omitted_encrypted_reasoning_and_encrypted_text_do_not_disable_age_clearing() 
             5,
             vec![
                 omitted,
-                Part::new("text", PartBody::Text { text: "ok".into() }).with_seal(Seal::Encrypted),
+                Part::new("text", PartBody::Text { text: "ok".into() }),
             ],
         ),
         text(6, "latest"),
@@ -195,6 +189,29 @@ fn omitted_encrypted_reasoning_and_encrypted_text_do_not_disable_age_clearing() 
     let view = session.build(&settings, None, false, None).0.unwrap();
     assert_eq!(view.edits.len(), 1);
     assert_eq!(view.edits[0].op, drop("think-2", "r"));
+}
+
+#[test]
+fn kept_bound_encrypted_text_disables_age_clearing() {
+    let (mut session, settings) = age_fixture(
+        "openai",
+        "gpt-6.2",
+        SignedParts::Bound,
+        &[Seal::Signed, Seal::Signed],
+    );
+    session.index.extend([
+        Entry::new(
+            5,
+            "encrypted-text",
+            Role::Assistant,
+            5,
+            vec![Part::new("text", PartBody::Text { text: "ok".into() })
+                .with_seal(Seal::Encrypted)],
+        ),
+        text(6, "latest"),
+    ]);
+    assert_eq!(session.usage_after_drops(&settings, 90.0), None);
+    assert!(session.build(&settings, None, false, None).0.is_none());
 }
 
 #[test]
@@ -323,6 +340,248 @@ fn bound_encrypted_reasoning_uses_the_same_hold_bounds() {
             session.signed_thinking_held(&session.conditions, &settings),
             held,
             "reasoning {reasoning_tokens}, execute {execute}, used {used}"
+        );
+    }
+}
+
+#[test]
+fn floor_matches_the_encrypted_view_library_vectors() {
+    use cortexkit_compaction_view::vectors::{call, Vector};
+
+    // Both floor cases from the view library's published vectors. The plan
+    // deliberately keeps floor-covered parts; the runner strips them itself.
+    let vectors: Vec<Vector> =
+        serde_json::from_str(include_str!("../testdata/encrypted-floor-vectors.json")).unwrap();
+    for vector in vectors {
+        assert_eq!(call(&vector.function, vector.input.clone()), vector.output);
+        let entries: Vec<Entry> = serde_json::from_value(vector.input["entries"].clone()).unwrap();
+        let through = vector.input["signed_floor"].as_str().unwrap();
+        let floor = entries
+            .iter()
+            .find(|entry| entry.mid == through)
+            .map(|entry| entry.ordinal);
+        let stripped: Vec<_> = entries
+            .iter()
+            .flat_map(|entry| entry.parts.iter().map(move |part| (entry, part)))
+            .filter(|(entry, part)| lanes::stripped_by_floor(floor, entry, part))
+            .map(|(entry, part)| (entry.mid.as_str(), part.id.as_str()))
+            .collect();
+        assert_eq!(stripped, [("a1", "r1")], "{}", vector.name);
+    }
+}
+
+#[test]
+fn floor_is_not_credited_for_omitted_parts_or_unknown_seals() {
+    let mut omitted = reasoning("omitted", Seal::Encrypted, None);
+    omitted.omitted = true;
+    let entry = Entry::new(
+        2,
+        "reply",
+        Role::Assistant,
+        2,
+        vec![
+            omitted,
+            reasoning("unknown", Seal::parse("future-seal"), None),
+        ],
+    );
+    for part in &entry.parts {
+        assert!(!lanes::stripped_by_floor(Some(2), &entry, part));
+    }
+}
+
+#[test]
+fn encrypted_reasoning_through_the_floor_neither_blocks_nor_funds_age_drops() {
+    let (mut session, settings) = age_fixture(
+        "openai",
+        "gpt-6.2",
+        SignedParts::Bound,
+        &[Seal::Encrypted, Seal::Signed, Seal::Signed],
+    );
+    session.signed_floor = Some("think-2".into());
+    let expected = 90.0 * (1.0 - 2_000.0 / 4_003.0);
+    assert_eq!(session.usage_after_drops(&settings, 90.0), Some(expected));
+    let view = session.build(&settings, None, false, None).0.unwrap();
+    assert_eq!(view.edits.len(), 1);
+    assert_eq!(view.edits[0].op, drop("think-3", "r"));
+}
+
+#[test]
+fn projected_savings_exclude_queued_drops_the_floor_already_strips() {
+    let (mut session, _, _, _, mut settings) = fixture();
+    session.conditions.rules.signed_parts = SignedParts::Bound;
+    settings.protected_tokens = Some(0);
+    let mut sealed = Part::new(
+        "sealed",
+        PartBody::Text {
+            text: "sealed content".into(),
+        },
+    )
+    .with_seal(Seal::Encrypted);
+    sealed.tag = Some(2);
+    session.index.extend([
+        text(1, "task"),
+        Entry::new(2, "reply", Role::Assistant, 2, vec![sealed]),
+        text(3, "tail"),
+    ]);
+    session.queued.insert(("reply".into(), "sealed".into()));
+    assert!(session.usage_after_drops(&settings, 90.0).is_some());
+    session.signed_floor = Some("reply".into());
+    assert_eq!(session.usage_after_drops(&settings, 90.0), None);
+}
+
+#[test]
+fn hold_keeps_a_step_until_its_last_bound_reasoning_is_no_longer_sent() {
+    for seals in [vec![Seal::Encrypted], vec![Seal::Signed, Seal::Encrypted]] {
+        let (mut session, _, _, _, mut settings) = fixture();
+        session.conditions.model = ModelRef::new("openai", "gpt-6.2");
+        session.conditions.rules.signed_parts = SignedParts::Bound;
+        session.conditions.output_reserve = 0;
+        session.conditions.last_prompt_tokens = Some(70_000);
+        settings.execute_threshold_percentage = 65.0;
+        let mut parts = vec![Part::new("reply", PartBody::Text { text: "ok".into() })];
+        let mut ops = Vec::new();
+        for seal in seals {
+            let id = seal.as_str();
+            ops.push(drop("think", id));
+            parts.push(reasoning(id, seal.clone(), None));
+        }
+        let mut step = Entry::new(2, "think", Role::Assistant, 2, parts);
+        step.usage = Some(StepUsage::default().with_reasoning_tokens(1_501));
+        session.index.extend([text(1, "task"), step]);
+        let held = |session: &Session| session.signed_thinking_held(&session.conditions, &settings);
+        assert!(held(&session));
+        session.signed_floor = Some("think".into());
+        assert!(!held(&session));
+        session.signed_floor = None;
+
+        if ops.len() == 2 {
+            let partial = session.seal_unchecked(vec![ops.remove(0)]);
+            session.accept(partial.clone());
+            session.settle_unconfirmed(Some(&partial.applied()), &[]);
+            assert!(held(&session), "the encrypted part still survives");
+        }
+        let cleared = session.seal_unchecked(ops);
+        session.accept(cleared.clone());
+        assert!(held(&session), "the runner has not applied the drop yet");
+        session.settle_unconfirmed(Some(&cleared.applied()), &[]);
+        assert!(
+            !held(&session),
+            "no bound reasoning survives the applied drop"
+        );
+    }
+}
+
+fn reasoning_reply(ordinal: u64, mid: &str, seal: Seal) -> Entry {
+    Entry::new(
+        ordinal,
+        mid,
+        Role::Assistant,
+        ordinal,
+        vec![
+            reasoning("r", seal, None),
+            Part::new("reply", PartBody::Text { text: "ok".into() }),
+        ],
+    )
+}
+
+#[test]
+fn bound_view_strips_encrypted_reasoning_only_after_a_changed_prefix() {
+    use cortexkit_compaction_view::{render, rules};
+
+    for (binding, change_before, strips) in [
+        (SignedParts::Bound, true, true),
+        (SignedParts::Bound, false, false),
+        (SignedParts::None, true, false),
+    ] {
+        let (_, _, route, mut setup, _) = fixture();
+        setup.model = ModelRef::new("openai", "gpt-6.2");
+        setup.rules.signed_parts = binding.clone();
+        setup.view_anchor = Some(true);
+        let mut session = Session::new(&route, &setup, Features::NONE, None);
+        session.index.extend([
+            text(1, "prompt"),
+            reasoning_reply(2, "kept", Seal::Encrypted),
+            text(3, "anchor"),
+        ]);
+        let drop_target = if change_before { "prompt" } else { "kept" };
+        let part = if change_before { "p" } else { "reply" };
+        let view = session.seal(vec![drop(drop_target, part)], &[]).unwrap();
+        assert_eq!(view.built_through.as_deref(), Some("anchor"));
+        assert_eq!(
+            view.new_signed.as_deref(),
+            (binding == SignedParts::Bound).then_some("strip")
+        );
+        assert_eq!(
+            view.edits.iter().any(|edit| edit.op == drop("kept", "r")),
+            strips
+        );
+
+        // This step raced with the earlier edit. In the unchanged-prefix
+        // case it instead saw the view already in force when it reasoned.
+        let mut newer = reasoning_reply(4, "newer", Seal::Encrypted);
+        if !change_before {
+            newer = newer.with_generated_under(view.applied());
+        }
+        session.index.extend([newer]);
+        let rendered = render::apply_with_rules(
+            session.index.entries(),
+            &view,
+            &setup.rules,
+            rules::Floor::none(),
+        )
+        .unwrap();
+        assert_eq!(
+            rendered
+                .iter()
+                .flat_map(|message| &message.parts)
+                .filter(|part| part.seal == Seal::Encrypted)
+                .count(),
+            if strips { 0 } else { 2 }
+        );
+    }
+}
+
+#[test]
+fn view_companion_drops_follow_the_kept_parts_seals() {
+    for (seals, dropped, expected) in [
+        (
+            [Seal::Signed, Seal::Encrypted, Seal::Signed],
+            0,
+            &[0_usize, 1, 2][..],
+        ),
+        (
+            [Seal::Encrypted, Seal::Signed, Seal::Signed],
+            0,
+            &[0_usize, 1, 2][..],
+        ),
+        (
+            [Seal::Encrypted, Seal::Signed, Seal::Signed],
+            1,
+            &[1_usize][..],
+        ),
+    ] {
+        let (mut session, _, _, _, _) = fixture();
+        session.conditions.rules.signed_parts = SignedParts::Bound;
+        let ids = ["first", "second", "third"];
+        session.index.extend(
+            std::iter::once(text(1, "prompt")).chain(
+                seals
+                    .into_iter()
+                    .zip(ids)
+                    .enumerate()
+                    .map(|(i, (seal, mid))| reasoning_reply(i as u64 + 2, mid, seal)),
+            ),
+        );
+        let view = session.seal(vec![drop(ids[dropped], "r")], &[]).unwrap();
+        assert_eq!(
+            view.edits
+                .into_iter()
+                .map(|edit| edit.op)
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|&i| drop(ids[i], "r"))
+                .collect::<Vec<_>>()
         );
     }
 }

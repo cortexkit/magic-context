@@ -1,0 +1,38 @@
+[
+  {
+    "name": "dropping floor-covered encrypted reasoning does not change history",
+    "function": "check_rules",
+    "input": {
+      "entries": [
+        {"digest":"07f2eb956eceb87b39b4c7e504915d1321473db9f0f3ffa7d2bdf7d9484f18f2","mid":"u1","ordinal":0,"parts":[{"digest":"72ac909f4d941de1bffaec43a1d47f64b8861d2850bc2dfff7e8b3dce370568b","id":"t1","kind":"text","tag":1,"text":"start"}],"role":"user","written_at":0},
+        {"digest":"f6bb0f1118c739d9e2b8af7dcdc43aa1622cffd7c2e58b945f371e2a81b00f10","generated_under":{"checksum":"b14a557c42f11d5828a24cc7aa91b1c8df02fb927beab941aec8e9bb5d493d03","version":0},"mid":"a1","ordinal":1,"parts":[{"digest":"2c504e69c50540aa2dc7c28a4e13d67349e3c99fa9e88eb00cdd51a63ee2313f","id":"r1","kind":"reasoning","seal":"encrypted","text":"thinking","text_bytes":8},{"digest":"b09a72d8ca37526ff70c730a4fb9735db60193ceb7a9190ebb927ed1f5b6ebef","id":"t2","kind":"text","tag":2,"text":"one"},{"attachments":[{"id":"img-1","kind":"file","mime":"image/png","size":2048,"transport":"inline"}],"call_id":"call-k1","digest":"197f24250ac8f43412ce21043a13491bcaa0c8a7d68789571301bb7ea44f3728","id":"k1","input":{"count":3,"old_string":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","path":"a.rs"},"kind":"tool","name":"edit","output":"done","output_bytes":4,"status":"completed","tag":3}],"role":"assistant","written_at":1000},
+        {"digest":"745a5c9a7e950ff520b6f72e41ff6fea79fcc9260450a6cb00b9098700066626","mid":"u2","ordinal":2,"parts":[{"digest":"fee71d8d56ba11a98ac7b74263ccfe695abe1bae4acf039d86d832f5f1146f1d","id":"t4","kind":"text","tag":4,"text":"more"}],"role":"user","written_at":2000},
+        {"digest":"be463f37b5f1e2cc067997d8ff576c27979aa22323ac1494e46af9054a798723","generated_under":{"checksum":"b14a557c42f11d5828a24cc7aa91b1c8df02fb927beab941aec8e9bb5d493d03","version":0},"mid":"a3","ordinal":3,"parts":[{"digest":"2c504e69c50540aa2dc7c28a4e13d67349e3c99fa9e88eb00cdd51a63ee2313f","id":"r3","kind":"reasoning","seal":"encrypted","text":"thinking","text_bytes":8},{"digest":"343145624d83aaa968a1362769f49b7e8e55cd2a8588d4e113c9dd06894128e1","id":"t5","kind":"text","tag":5,"text":"two"}],"role":"assistant","written_at":3000},
+        {"digest":"d5ab387635e4addd5cab002d926d22e9ec5811619d87ec84b0d59402812843dc","mid":"u4","ordinal":4,"parts":[{"digest":"fee71d8d56ba11a98ac7b74263ccfe695abe1bae4acf039d86d832f5f1146f1d","id":"t6","kind":"text","tag":6,"text":"more"}],"role":"user","written_at":4000},
+        {"digest":"271592439d4eec410400a2ae88d3dc16c5d865c34c663bae50f93000bb7a9ef4","generated_under":{"checksum":"e615510e918d655c957a3c7f89dc77177d10aba205cfa7cec43e22555c1eb27e","version":1},"mid":"a5","ordinal":5,"parts":[{"digest":"2c504e69c50540aa2dc7c28a4e13d67349e3c99fa9e88eb00cdd51a63ee2313f","id":"r5","kind":"reasoning","seal":"encrypted","text":"thinking","text_bytes":8},{"digest":"008391af4b2d5c615fbdce74e6fdbe0f80cc222e1d2eab8d678a1703094bcff0","id":"t7","kind":"text","tag":7,"text":"three"}],"role":"assistant","written_at":5000}
+      ],
+      "edits": [{"mid":"a1","op":"drop","part":"r1","since":1}],
+      "rules": {"history_edit_cost":"suffix","signed_parts":"bound"},
+      "signed_floor": "a1"
+    },
+    "output": {"ok":null}
+  },
+  {
+    "name": "an edit before the floor invalidates only later encrypted reasoning generated without it",
+    "function": "check_rules",
+    "input": {
+      "entries": [
+        {"digest":"07f2eb956eceb87b39b4c7e504915d1321473db9f0f3ffa7d2bdf7d9484f18f2","mid":"u1","ordinal":0,"parts":[{"digest":"72ac909f4d941de1bffaec43a1d47f64b8861d2850bc2dfff7e8b3dce370568b","id":"t1","kind":"text","tag":1,"text":"start"}],"role":"user","written_at":0},
+        {"digest":"f6bb0f1118c739d9e2b8af7dcdc43aa1622cffd7c2e58b945f371e2a81b00f10","generated_under":{"checksum":"b14a557c42f11d5828a24cc7aa91b1c8df02fb927beab941aec8e9bb5d493d03","version":0},"mid":"a1","ordinal":1,"parts":[{"digest":"2c504e69c50540aa2dc7c28a4e13d67349e3c99fa9e88eb00cdd51a63ee2313f","id":"r1","kind":"reasoning","seal":"encrypted","text":"thinking","text_bytes":8},{"digest":"b09a72d8ca37526ff70c730a4fb9735db60193ceb7a9190ebb927ed1f5b6ebef","id":"t2","kind":"text","tag":2,"text":"one"},{"attachments":[{"id":"img-1","kind":"file","mime":"image/png","size":2048,"transport":"inline"}],"call_id":"call-k1","digest":"197f24250ac8f43412ce21043a13491bcaa0c8a7d68789571301bb7ea44f3728","id":"k1","input":{"count":3,"old_string":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","path":"a.rs"},"kind":"tool","name":"edit","output":"done","output_bytes":4,"status":"completed","tag":3}],"role":"assistant","written_at":1000},
+        {"digest":"745a5c9a7e950ff520b6f72e41ff6fea79fcc9260450a6cb00b9098700066626","mid":"u2","ordinal":2,"parts":[{"digest":"fee71d8d56ba11a98ac7b74263ccfe695abe1bae4acf039d86d832f5f1146f1d","id":"t4","kind":"text","tag":4,"text":"more"}],"role":"user","written_at":2000},
+        {"digest":"be463f37b5f1e2cc067997d8ff576c27979aa22323ac1494e46af9054a798723","generated_under":{"checksum":"b14a557c42f11d5828a24cc7aa91b1c8df02fb927beab941aec8e9bb5d493d03","version":0},"mid":"a3","ordinal":3,"parts":[{"digest":"2c504e69c50540aa2dc7c28a4e13d67349e3c99fa9e88eb00cdd51a63ee2313f","id":"r3","kind":"reasoning","seal":"encrypted","text":"thinking","text_bytes":8},{"digest":"343145624d83aaa968a1362769f49b7e8e55cd2a8588d4e113c9dd06894128e1","id":"t5","kind":"text","tag":5,"text":"two"}],"role":"assistant","written_at":3000},
+        {"digest":"d5ab387635e4addd5cab002d926d22e9ec5811619d87ec84b0d59402812843dc","mid":"u4","ordinal":4,"parts":[{"digest":"fee71d8d56ba11a98ac7b74263ccfe695abe1bae4acf039d86d832f5f1146f1d","id":"t6","kind":"text","tag":6,"text":"more"}],"role":"user","written_at":4000},
+        {"digest":"271592439d4eec410400a2ae88d3dc16c5d865c34c663bae50f93000bb7a9ef4","generated_under":{"checksum":"e615510e918d655c957a3c7f89dc77177d10aba205cfa7cec43e22555c1eb27e","version":1},"mid":"a5","ordinal":5,"parts":[{"digest":"2c504e69c50540aa2dc7c28a4e13d67349e3c99fa9e88eb00cdd51a63ee2313f","id":"r5","kind":"reasoning","seal":"encrypted","text":"thinking","text_bytes":8},{"digest":"008391af4b2d5c615fbdce74e6fdbe0f80cc222e1d2eab8d678a1703094bcff0","id":"t7","kind":"text","tag":7,"text":"three"}],"role":"assistant","written_at":5000}
+      ],
+      "edits": [{"at":"start","message":{"id":"m0","role":"user","texts":["<session-history>summary</session-history>"]},"op":"insert","since":1}],
+      "rules": {"history_edit_cost":"suffix","signed_parts":"bound"},
+      "signed_floor": "a1"
+    },
+    "output": {"refused":{"mid":"a3","part":"r3","rule":"signed_part_invalid"}}
+  }
+]

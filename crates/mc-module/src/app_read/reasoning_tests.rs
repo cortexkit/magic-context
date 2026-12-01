@@ -259,21 +259,51 @@ fn app_read_reasoning_drops_and_applied_summary_cuts_cost_zero() {
 
 #[test]
 fn app_read_reasoning_leaves_out_signed_reasoning_at_or_before_the_floor() {
+    app_read_reasoning_floor(Seal::Signed);
+}
+
+#[test]
+fn app_read_reasoning_leaves_out_encrypted_reasoning_at_or_before_the_floor() {
+    app_read_reasoning_floor(Seal::Encrypted);
+}
+
+#[test]
+fn app_read_signed_floor_also_leaves_out_encrypted_text() {
     let mut session = session();
-    let signed = |id: &str| {
+    let encrypted = Part::new(
+        "sealed",
+        PartBody::Text {
+            text: "context".into(),
+        },
+    )
+    .with_seal(Seal::Encrypted);
+    session.index.extend([assistant(201, vec![encrypted])]);
+    let before = session.app_snapshot();
+    assert_eq!(before.messages["m201"].row["items"][0]["state"], "live");
+    session.conditions.signed_floor = Some(cortexkit_role_compaction::SignedFloor::new("m201"));
+    session.take_signed_floor();
+    let snapshot = session.app_snapshot();
+    let item = &snapshot.messages["m201"].row["items"][0];
+    assert_eq!(item["tokens"], 0);
+    assert_eq!(item["state"], "dropped");
+}
+
+fn app_read_reasoning_floor(seal: Seal) {
+    let mut session = session();
+    let bound = |id: &str| {
         let mut part = reasoning(id, Some(400));
-        part.seal = Seal::Signed;
+        part.seal = seal.clone();
         part
     };
-    let mut early = assistant(201, vec![signed("a")]);
+    let mut early = assistant(201, vec![bound("a")]);
     early.reasoning_tokens = Some(ReasoningTokens::new(300, true));
-    let mut late = assistant(202, vec![signed("b")]);
+    let mut late = assistant(202, vec![bound("b")]);
     late.reasoning_tokens = Some(ReasoningTokens::new(500, true));
     session
         .index
         .extend_counted([early, late], Some("claude-v5/1"));
     assert_eq!(part_tokens(&session.app_snapshot(), "reasoning"), 800);
-    // A tool-set change: the runner strips signed reasoning through m201.
+    // A tool-set change: the runner strips bound reasoning through m201.
     session.conditions.signed_floor = Some(cortexkit_role_compaction::SignedFloor::new("m201"));
     session.take_signed_floor();
     let moved = session.app_update();
@@ -284,7 +314,7 @@ fn app_read_reasoning_leaves_out_signed_reasoning_at_or_before_the_floor() {
     assert_eq!(items(&snapshot, "m201")[0]["tokens"], 0);
     assert_eq!(items(&snapshot, "m201")[0]["state"], "dropped");
     assert_eq!(items(&snapshot, "m202")[0]["tokens"], 500);
-    // The floor moves on to m202, and nothing signed is sent any more.
+    // The floor moves on to m202, and none of that reasoning is sent any more.
     session.conditions.signed_floor = Some(cortexkit_role_compaction::SignedFloor::new("m202"));
     session.take_signed_floor();
     assert_eq!(part_tokens(&session.app_snapshot(), "reasoning"), 0);

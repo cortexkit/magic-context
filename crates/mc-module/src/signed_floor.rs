@@ -1,12 +1,11 @@
 //! The runner's signed floor.
 //!
-//! On a model whose signed reasoning is bound to the request prefix (the
+//! On a model whose reasoning is bound to the request prefix (the
 //! rules report `signed_parts: bound`), any change to the request's tool set
-//! invalidates the signed reasoning already in the transcript, and the
-//! provider rejects a request that keeps it. The runner then records a
-//! floor at the session's newest entry and, from the first request carrying
-//! the new tools, strips every signed reasoning part in entries at or before
-//! it (runner contract §11.1.1). A host relaunch with a changed tool set
+//! invalidates the bound parts already in the transcript. The runner then
+//! records a floor at the session's newest entry and, from the first request
+//! carrying the new tools, strips every bound part in entries at or before
+//! it. A host relaunch with a changed tool set
 //! moves it too. ck-mc declares `compaction-signed-floor/v1`, so Setup and
 //! every notice's or ride's conditions name the floor's entry
 //! (compaction contract W3.5).
@@ -230,7 +229,7 @@ impl Session {
     }
 
     /// The ordinal of the signed floor's entry, when the index holds it.
-    /// Every signed reasoning part at or before it is stripped by the runner.
+    /// Every bound part at or before it is stripped by the runner.
     pub(crate) fn signed_floor(&self) -> Option<u64> {
         self.index.ordinal_of(self.signed_floor.as_deref()?)
     }
