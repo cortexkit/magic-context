@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "bun:test";
 import { CALIBRATION_TABLE_REVISION } from "../../hooks/magic-context/tokenizer-calibration";
+import calibrationSeeds from "../../hooks/magic-context/tokenizer-calibration-seeds.json";
 import { Database } from "../../shared/sqlite";
 import {
     HYGIENE_PROVIDER_UNITS_VERSION,
@@ -47,6 +48,149 @@ function frozenFableState(): string {
         },
     });
 }
+
+const neutralRatios = { systemRatio: 1, toolsRatio: 1, proseRatio: 1 };
+
+function ratios({ systemRatio, toolsRatio, proseRatio }: typeof neutralRatios) {
+    return { systemRatio, toolsRatio, proseRatio };
+}
+
+function readState(db: Database, sessionId: string): string {
+    return db
+        .prepare("SELECT deferred_execute_state FROM session_meta WHERE session_id = ?")
+        .get(sessionId)!.deferred_execute_state as string;
+}
+
+describe("model-name calibration readback", () => {
+    it("keeps every listed ratio and reuses the ratio adopted for unlisted providers", () => {
+        // Expected values for unlisted providers come from the named seed, not the resolver.
+        const unlisted = [
+            ["gateway/gemini-3.9-flash", "google/gemini-3.8-flash"],
+            ["azure/gpt-6.2-sol", "openai/gpt-6.1-sol"],
+            ["google-vertex/claude-fable-5-2", "anthropic/claude-fable-5-1"],
+            ["opencode-zen/claude-opus-5", "anthropic/claude-opus-5"],
+            ["gateway/claude-sonnet-5", "anthropic/claude-sonnet-5"],
+            ["gateway/claude-haiku-4-5", "anthropic/claude-haiku-4-5"],
+            ["gateway/grok-4-latest", "xai/grok-4-latest"],
+            ["gateway/grok-code-fast-1", "xai/grok-code-fast-1"],
+            ["gateway/qwen-3-235b", "cerebras/qwen-3-235b"],
+            ["gateway/zai-glm-4.7", "cerebras/zai-glm-4.7"],
+            ["gateway/gpt-oss-120b", "cerebras/gpt-oss-120b"],
+            [
+                "gateway/accounts/fireworks/models/glm-5p1",
+                "fireworks-ai/accounts/fireworks/models/glm-5p1",
+            ],
+            [
+                "gateway/accounts/fireworks/models/deepseek-v3p2",
+                "fireworks-ai/accounts/fireworks/models/deepseek-v3p2",
+            ],
+            ["gateway/glm-4.7", "zai/glm-4.7"],
+            ["gateway/kimi-k2.6", "opencode-go/kimi-k2.6"],
+            ["gateway/kimi-for-coding", "moonshot/kimi-for-coding"],
+            ["gateway/muse-spark", "meta/muse-spark"],
+        ] as const;
+        const table = new Map(
+            calibrationSeeds.map((seed) => [
+                seed.prefix,
+                ratios({ ...seed, proseRatio: seed.proseRatio ?? 1 }),
+            ]),
+        );
+        const cases = [
+            ...table,
+            ...unlisted.map(([modelKey, seed]) => {
+                const expected = table.get(seed);
+                if (!expected) throw new Error(`Missing expected calibration seed: ${seed}`);
+                return [modelKey, expected] as const;
+            }),
+            ["gateway/unknown-model", neutralRatios] as const,
+            // Listed providers with no matching model and prefixed Bedrock ids stay neutral.
+            ["opencode/claude-opus-5", neutralRatios] as const,
+            ["opencode/gpt-6-astra", neutralRatios] as const,
+            ["amazon-bedrock/anthropic.claude-opus-5", neutralRatios] as const,
+            ["google/claude-opus-5", neutralRatios] as const,
+            ["github-copilot/gpt-6-astra", neutralRatios] as const,
+            ["openrouter/gpt-6-astra", neutralRatios] as const,
+        ];
+        const db = createDb();
+        try {
+            const insert = db.prepare("INSERT INTO session_meta (session_id) VALUES (?)");
+            const actual = cases.map(([modelKey]) => {
+                insert.run(modelKey);
+                const before = sessionDecisionCalibration(db, modelKey);
+                const adopted = sessionDecisionCalibration(db, modelKey, {
+                    modelKey,
+                    bustPermitted: true,
+                });
+                const after = sessionDecisionCalibration(db, modelKey);
+                return {
+                    modelKey,
+                    before: ratios(before),
+                    adopted: ratios(adopted),
+                    after: ratios(after),
+                };
+            });
+            expect(actual).toEqual(
+                cases.map(([modelKey, expected]) => ({
+                    modelKey,
+                    before: neutralRatios,
+                    adopted: expected,
+                    after: expected,
+                })),
+            );
+            db.exec(`CREATE TRIGGER reject_state_rewrite
+                BEFORE UPDATE OF deferred_execute_state ON session_meta
+                BEGIN SELECT RAISE(FAIL, 'calibration state was rewritten'); END`);
+            for (const [modelKey] of cases) {
+                sessionDecisionCalibration(db, modelKey, { bustPermitted: true, modelKey });
+            }
+        } finally {
+            db.close();
+        }
+    });
+
+    it("does not read or rewrite an unmarked model-name entry on defer", () => {
+        const db = createDb();
+        try {
+            const state = frozenFableState()
+                .replace('"anthropic"', '"gateway"')
+                .replace('"seed"', '"model-id"');
+            const modelKey = "gateway/claude-fable-5-1";
+            db.prepare(
+                "INSERT INTO session_meta (session_id, cached_m0_model_key, deferred_execute_state) VALUES (?, ?, ?)",
+            ).run("session", modelKey, state);
+            const defer = sessionDecisionCalibration(db, "session", {
+                bustPermitted: false,
+                modelKey,
+            });
+            expect(ratios(defer)).toEqual(neutralRatios);
+            expect(readState(db, "session")).toBe(state);
+        } finally {
+            db.close();
+        }
+    });
+
+    it("logs the first adoption of a known ratio once", () => {
+        const db = createDb();
+        try {
+            const logs: string[] = [];
+            for (const modelKey of ["anthropic/claude-fable-5-1", "gateway/claude-fable-5-1"]) {
+                db.prepare("INSERT INTO session_meta (session_id) VALUES (?)").run(modelKey);
+                const pass = {
+                    bustPermitted: true,
+                    modelKey,
+                    bustReason: "force",
+                    onAdopt: (message: string) => logs.push(message),
+                };
+                sessionDecisionCalibration(db, modelKey, pass);
+                expect(logs.splice(0)).toEqual([
+                    `calibration revision unfrozen → ${CALIBRATION_TABLE_REVISION} adopted (bust=force)`,
+                ]);
+            }
+        } finally {
+            db.close();
+        }
+    });
+});
 
 describe("session decision calibration freeze", () => {
     it("replays the frozen revision across defer restart and adopts the table only on bust", () => {

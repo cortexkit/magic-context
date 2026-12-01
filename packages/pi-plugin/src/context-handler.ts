@@ -14421,6 +14421,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						: args.schedulerDecision === "execute"
 							? "execute"
 							: "unknown";
+	// Earlier reclaim decisions use the previously frozen ratio. Adopt only
+	// after work proves the Pi pass rebuilt; the next pass starts with the new ratio.
 	const activeCalibration = sessionDecisionCalibration(
 		args.db,
 		args.sessionId,
