@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use super::{pace, pool, ContextDb, BETWEEN_BATCHES};
+use crate::app_read::Change;
 use crate::replica::join_outbox;
 use crate::replica::join_status::{FinishedJoin, IdChange, JoinStatus, JoinStatusReader, Kind};
 
@@ -255,6 +256,35 @@ pub(crate) fn apply(db: &ContextDb, join: &FinishedJoin) -> rusqlite::Result<Tim
     apply_with(db, join, || {})
 }
 
+#[derive(Default)]
+pub(super) struct Notices(BTreeMap<String, Instant>);
+
+impl Notices {
+    pub fn changed(&mut self, change: Change, now: Instant, emit: impl FnOnce(Change)) {
+        if let Change::Memories { level, owner } = &change {
+            if level == "project" {
+                // Apps can reread project memories while rows are arriving.
+                // Sending every batch would repeatedly wake the same views.
+                if self
+                    .0
+                    .get(owner)
+                    .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(5))
+                {
+                    return;
+                }
+                self.0.insert(owner.clone(), now);
+            }
+        }
+        emit(change);
+    }
+
+    pub fn finish(self, mut emit: impl FnMut(Change)) {
+        for project in self.0.into_keys() {
+            emit(Change::project_memories(&project));
+        }
+    }
+}
+
 pub(crate) fn apply_with(
     db: &ContextDb,
     join: &FinishedJoin,
@@ -263,21 +293,25 @@ pub(crate) fn apply_with(
     let started = Instant::now();
     let mut movement = Move::new(db, join)?;
     let mut before_marker = Some(before_marker);
+    let mut notices = Notices::default();
     loop {
         let step = db.with_connection(|conn| {
             movement.step_with(conn, None, || before_marker.take().expect("mark once")())
         })?;
         match step {
             Step::Moved { project, restored } => {
+                let mut changed =
+                    |change| notices.changed(change, Instant::now(), |event| db.changed(event));
                 if let Some(project) = project {
-                    db.changed(crate::app_read::Change::project_memories(&project));
+                    changed(Change::project_memories(&project));
                 }
                 for change in restored {
-                    db.changed(change);
+                    changed(change);
                 }
                 std::thread::sleep(BETWEEN_BATCHES);
             }
             Step::Settled { newly_applied } => {
+                notices.finish(|event| db.changed(event));
                 if newly_applied {
                     db.wake_replica();
                 }

@@ -51,6 +51,35 @@ fn count(conn: &Connection, sql: &str, key: &str) -> i64 {
 }
 
 #[test]
+fn fleet_join_project_notices_are_spaced_and_every_moved_project_gets_one_final_notice() {
+    use crate::app_read::Change;
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let mut notices = joins::Notices::default();
+    let mut sent = Vec::new();
+    for (millis, project) in [
+        (0, "pj-one"),
+        (1, "pj-two"),
+        (2, "pj-one"),
+        (4999, "pj-one"),
+        (5000, "pj-one"),
+        (5001, "pj-one"),
+    ] {
+        notices.changed(
+            Change::project_memories(project),
+            start + Duration::from_millis(millis),
+            |event| sent.push(event),
+        );
+    }
+    let one = Change::project_memories("pj-one");
+    let two = Change::project_memories("pj-two");
+    assert_eq!(sent, [one.clone(), two.clone(), one.clone()]);
+    notices.finish(|event| sent.push(event));
+    assert_eq!(sent, [one.clone(), two.clone(), one.clone(), one, two]);
+}
+
+#[test]
 fn fleet_join_settle_scan_finds_a_row_inserted_behind_the_walk() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
