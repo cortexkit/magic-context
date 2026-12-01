@@ -1909,7 +1909,29 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         }
                     }
                 };
-                let mut job = job;
+                let mut job = match job {
+                    Job::SummaryLab { from, until, reply } => {
+                        // Reading benchmark inputs must not wake stretch work,
+                        // resume a carry, or reset the session's quiet time.
+                        let input = match session.as_ref().filter(|session| session.compacting()) {
+                            Some(session) if inner.journal.gate().check(&held_key).is_ok() => {
+                                let (root, model, usable) = session.config_inputs_for(None);
+                                let settings = inner.config.resolve_for_project(
+                                    root,
+                                    session.config_project_id(),
+                                    &model,
+                                    usable,
+                                );
+                                Ok(session.summary_lab_input(&settings, from, until))
+                            }
+                            Some(_) => Err("the session is being moved".into()),
+                            None => Err("the worker does not hold a compacting session".into()),
+                        };
+                        let _ = reply.send(input);
+                        continue;
+                    }
+                    job => job,
+                };
                 if !matches!(job, Job::Stretch(_)) {
                     quiet_from = None;
                     stretches.wake();
@@ -2092,7 +2114,6 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::PreUser { .. }
                         | Job::AppCheckpoint { .. }
                         | Job::Recent { .. }
-                        | Job::SummaryLab { .. }
                         | Job::Stretch(_)
                         | Job::StretchOrdinaryEnded
                 );
@@ -2507,15 +2528,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // A read: nothing to publish or save.
                         continue;
                     }
-                    Job::SummaryLab { from, until, reply } => {
-                        let input = session
-                            .as_ref()
-                            .filter(|session| session.compacting())
-                            .map(|session| session.summary_lab_input(settings, from, until))
-                            .ok_or_else(|| "the worker does not hold a compacting session".into());
-                        let _ = reply.send(input);
-                        continue;
-                    }
+                    Job::SummaryLab { .. } => unreachable!("lab input reads bypass work dispatch"),
                     Job::Idle(reply) => {
                         if retry_save {
                             retry_save = !retry_checkpoint(
