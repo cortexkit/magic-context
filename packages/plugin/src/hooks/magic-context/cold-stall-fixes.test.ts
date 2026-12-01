@@ -128,10 +128,14 @@ test("oversized indexing uses short identity chunks, records its omission, and l
         };
         await indexSingleMessageOffThread(db, "chunks", message);
         const measured = getIndexWorkerMeasurements(db, "chunks");
-        if (!measured) throw new Error("worker timing missing");
+        if (!measured) throw new Error("worker measurements missing");
         expect(measured.skipped).toBe(true);
-        expect(measured.holdMs.length).toBeGreaterThan(2);
-        expect(Math.max(...measured.holdMs)).toBeLessThan(100);
+        const content = getIndexableContent(message.role, message.parts);
+        // Expect one commit per 256 KiB of normalized UTF-8, plus two: the first marks the
+        // message index dirty from this message, so an interrupted run is picked up later,
+        // and the last publishes the final identity.
+        const identityChunks = Math.ceil(Buffer.byteLength(content) / (256 * 1024));
+        expect(measured.commitMs).toHaveLength(identityChunks + 2);
         const record = JSON.parse(
             (
                 db
@@ -140,9 +144,7 @@ test("oversized indexing uses short identity chunks, records its omission, and l
             ).value,
         );
         expect(record).toMatchObject({ reason: "oversized", complete: true });
-        const hash = createHash("sha256")
-            .update(getIndexableContent(message.role, message.parts))
-            .digest("hex");
+        const hash = createHash("sha256").update(content).digest("hex");
         expect(record.contentHash).toBe(hash);
         expect(getLastIndexedOrdinal(db, "chunks")).toBe(1);
         expect(db.prepare("SELECT COUNT(*) AS n FROM message_history_fts").get()).toEqual({ n: 0 });
