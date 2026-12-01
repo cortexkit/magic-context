@@ -360,7 +360,10 @@ export class NativeFoldReplay {
         const retiredBefore = instructionRetirement(previous.replay);
         const retiredNow = instructionRetirement(replay);
         return reader
-            .instructionRowsThrough(sessionID, Math.min(previous.replay.floor.after, coveredThrough))
+            .instructionRowsThrough(
+                sessionID,
+                Math.min(previous.replay.floor.after, coveredThrough),
+            )
             .some((row) => !retiredBefore(row) && !retiredNow(row));
     }
 
