@@ -65,6 +65,8 @@ pub enum SendKind {
     FactCheck,
     /// A dreamer task's run (`crate::dreamer`).
     Dream,
+    /// An owner-started summarizer benchmark, never a scheduled run.
+    Bench,
 }
 
 impl SendKind {
@@ -74,6 +76,7 @@ impl SendKind {
             Self::TurnTwo => "summary turn two",
             Self::FactCheck => "memory fact check",
             Self::Dream => "dreamer task",
+            Self::Bench => "summary benchmark",
         }
     }
 
@@ -84,6 +87,7 @@ impl SendKind {
         match self {
             Self::TurnOne | Self::TurnTwo | Self::FactCheck => "summary",
             Self::Dream => "dream",
+            Self::Bench => "bench",
         }
     }
 }

@@ -236,6 +236,11 @@ enum Job {
         budget: u64,
         reply: oneshot::Sender<Result<Value, cortexkit_role_compaction::wire::Refusal>>,
     },
+    SummaryLab {
+        from: u64,
+        until: u64,
+        reply: oneshot::Sender<Result<run::lab::SessionInput, String>>,
+    },
 }
 
 /// How long a session's worker waits without a job before it frees the
@@ -1585,6 +1590,66 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         Ok(reply)
     }
 
+    pub(crate) async fn summary_lab_command(
+        &self,
+        body: &[u8],
+    ) -> Result<Value, subc_protocol::ErrorBody> {
+        let path = crate::user_commands::dreamer::lab_path(body)?;
+        let source = self
+            .inner
+            .db
+            .as_ref()
+            .map(|db| db.path.clone())
+            .ok_or_else(|| {
+                subc_protocol::ErrorBody::new("unavailable", "context.db is unavailable")
+            })?;
+        let spec = tokio::task::spawn_blocking(move || run::lab::Spec::load(&path))
+            .await
+            .map_err(|error| subc_protocol::ErrorBody::new("unavailable", error.to_string()))?
+            .map_err(|error| subc_protocol::ErrorBody::new("invalid_params", error))?;
+        let reply = serde_json::json!({"outcome":"started", "out_dir":spec.out_dir});
+        let module = self.clone();
+        tokio::spawn(async move {
+            run::lab::execute(module.inner.client.as_ref(), &module, &source, spec).await;
+        });
+        Ok(reply)
+    }
+
+    pub(crate) async fn summary_lab_session(
+        &self,
+        case: &run::lab::Case,
+    ) -> Result<run::lab::SessionInput, String> {
+        let key = {
+            let workers = self.inner.workers.lock().expect("worker map");
+            let mut matching = workers.iter().filter(|(key, slot)| {
+                key.session == case.session
+                    && key.harness == case.harness
+                    && matches!(slot, Slot::Running(_))
+            });
+            let (key, _) = matching
+                .next()
+                .ok_or("the module does not hold a running worker for this session")?;
+            if matching.next().is_some() {
+                return Err("the session matches more than one runner".into());
+            }
+            key.clone()
+        };
+        let (reply, answer) = oneshot::channel();
+        self.send_running(
+            &key,
+            Job::SummaryLab {
+                from: case.from,
+                until: case.until,
+                reply,
+            },
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        tokio::time::timeout(Duration::from_secs(30), answer)
+            .await
+            .map_err(|_| "worker did not answer")?
+            .map_err(|_| "worker stopped")?
+    }
+
     pub(crate) async fn command_request(
         &self,
         principal: &subc_protocol::Principal,
@@ -2027,6 +2092,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         | Job::PreUser { .. }
                         | Job::AppCheckpoint { .. }
                         | Job::Recent { .. }
+                        | Job::SummaryLab { .. }
                         | Job::Stretch(_)
                         | Job::StretchOrdinaryEnded
                 );
@@ -2441,6 +2507,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         // A read: nothing to publish or save.
                         continue;
                     }
+                    Job::SummaryLab { from, until, reply } => {
+                        let input = session
+                            .as_ref()
+                            .filter(|session| session.compacting())
+                            .map(|session| session.summary_lab_input(settings, from, until))
+                            .ok_or_else(|| "the worker does not hold a compacting session".into());
+                        let _ = reply.send(input);
+                        continue;
+                    }
                     Job::Idle(reply) => {
                         if retry_save {
                             retry_save = !retry_checkpoint(
@@ -2696,6 +2771,10 @@ fn hold(
             let _ = reply.send(Err(gated.refusal()));
             None
         }
+        Job::SummaryLab { reply, .. } => {
+            let _ = reply.send(Err("the session is being moved".into()));
+            None
+        }
         Job::Idle(_)
         | Job::Busy(_)
         | Job::Resume
@@ -2741,6 +2820,7 @@ fn job_kind(job: &Job) -> &'static str {
         Job::AccountWait(_) => "account_wait",
         Job::Workspace { .. } => "workspace",
         Job::Recent { .. } => "recent",
+        Job::SummaryLab { .. } => "summary_lab",
     }
 }
 

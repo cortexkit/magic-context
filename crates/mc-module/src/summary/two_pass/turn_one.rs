@@ -139,7 +139,7 @@ pub fn allocate(
 }
 
 /// A random UUID v4 in its canonical text form.
-fn uuid() -> String {
+pub(in crate::summary) fn uuid() -> String {
     let bytes: [u8; 16] = rand_bytes();
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     format!(

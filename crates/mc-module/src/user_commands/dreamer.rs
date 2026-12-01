@@ -17,9 +17,10 @@ use crate::memory_writes::person::{self, LeftAlone, OwnerRef};
 type Stamp<'s> = &'s dyn Fn(Value) -> String;
 
 const LAB_RUN: &str = "dreamer_lab_run";
+pub(crate) const SUMMARY_LAB: &str = "summary_lab_run";
 
 /// Recognize only the envelope; admission must precede decoding any path.
-pub(crate) fn lab_requested(body: &[u8]) -> bool {
+pub(crate) fn lab_requested(body: &[u8]) -> Option<&'static str> {
     #[derive(serde::Deserialize)]
     struct Method {
         method: String,
@@ -29,8 +30,13 @@ pub(crate) fn lab_requested(body: &[u8]) -> bool {
     struct Id {
         id: String,
     }
-    serde_json::from_slice::<Method>(body)
-        .is_ok_and(|request| request.method == "commands.run" && request.params.id == LAB_RUN)
+    let request = serde_json::from_slice::<Method>(body).ok()?;
+    if request.method != "commands.run" {
+        return None;
+    }
+    [LAB_RUN, SUMMARY_LAB]
+        .into_iter()
+        .find(|id| *id == request.params.id)
 }
 
 pub(crate) fn lab_path(body: &[u8]) -> Result<std::path::PathBuf, ErrorBody> {

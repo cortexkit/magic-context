@@ -849,6 +849,18 @@ fn sent_items(request: &Value) -> Vec<i64> {
         .unwrap_or_default()
 }
 
+fn reserved_facts(db: &ContextDb, stage: &str) -> Result<Vec<FactRow>, String> {
+    db.with_connection(|conn| {
+        conn.prepare_cached(&format!(
+            "SELECT {FACT_COLUMNS} FROM memory_pending_facts f
+             WHERE f.state = 'in_flight' AND f.reserved_stage_key = ?1 ORDER BY f.id"
+        ))?
+        .query_map(params![stage], fact_row)?
+        .collect::<Result<Vec<_>, _>>()
+    })
+    .map_err(|error| error.to_string())
+}
+
 /// Charge every fact `stage` still reserves one attempt and move the stage
 /// to `state`, in one transaction (`consumeStageAttempts`). False when the
 /// stage was no longer open.
@@ -1046,6 +1058,20 @@ enum Stopped {
     AccountWait(AccountWait),
 }
 
+enum RevisionPreparation {
+    AlreadyResolved,
+    Pending,
+    Refused {
+        revision: Revision,
+        reason: &'static str,
+        retryable: bool,
+    },
+    Ready {
+        revision: Revision,
+        plan: gates::Plan,
+    },
+}
+
 impl<C: RunnerClient> Resolver<'_, C> {
     fn reservation(&self, fact: &FactRow, stage: &str, attempts: i64) -> Reservation {
         Reservation {
@@ -1153,17 +1179,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
         if !extra.is_empty() {
             tracing::info!(extra_ids = ?extra, "ck-mc: turn two: ignored extra fact ids");
         }
-        let facts: Vec<FactRow> = self
-            .db
-            .with_connection(|conn| {
-                conn.prepare_cached(&format!(
-                    "SELECT {FACT_COLUMNS} FROM memory_pending_facts f
-                     WHERE f.state = 'in_flight' AND f.reserved_stage_key = ?1 ORDER BY f.id"
-                ))?
-                .query_map(params![stage], fact_row)?
-                .collect::<Result<Vec<_>, _>>()
-            })
-            .map_err(|error| error.to_string())?;
+        let facts = reserved_facts(self.db, stage)?;
         let mut wait = None;
         for fact in &facts {
             let attempts = sent.get(&fact.id).copied().unwrap_or(fact.attempts);
@@ -1508,16 +1524,15 @@ impl<C: RunnerClient> Resolver<'_, C> {
             .map_err(|error| error.to_string())
     }
 
-    /// `edit`, `replaces`, `merge`: the gates, then the narrow checks, then
-    /// the commit (`resolveRevision`, `applyHistorianRevision`).
-    async fn revision(
+    /// Read a proposed revision's receipt, operands and evidence and run its
+    /// gates without resolving it or contacting a model.
+    fn prepare_revision(
         &self,
         fact: &FactRow,
-        reservation: &Reservation,
         key: &str,
         decision: &Decision,
         workspace: Option<&str>,
-    ) -> Result<Result<(), Stopped>, String> {
+    ) -> Result<RevisionPreparation, String> {
         let expected: Vec<(i64, i64)> = if decision.action == "merge" {
             decision.sources.clone().unwrap_or_default()
         } else {
@@ -1586,9 +1601,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                 || distinct.len() != named.len()
                 || named.iter().any(|entry| !expected_kept.contains(entry))
             {
-                return self
-                    .pending(fact, reservation, key, "kept_mismatch", None, None)
-                    .map(Ok);
+                return Ok(RevisionPreparation::Pending);
             }
         }
         let revision = Revision {
@@ -1612,27 +1625,12 @@ impl<C: RunnerClient> Resolver<'_, C> {
             .with_connection(|conn| applier::read_receipt(conn, key))
             .map_err(|error| error.to_string())?;
         if existing.is_some() {
-            return Ok(Ok(()));
+            return Ok(RevisionPreparation::AlreadyResolved);
         }
         let sources = self
             .db
             .with_connection(|conn| applier::sources(conn, &expected))
             .map_err(|error| error.to_string())?;
-        let failed = |reason: &str, retryable: bool| {
-            self.db
-                .with_connection(|conn| {
-                    applier::revision_failed(
-                        conn,
-                        &revision,
-                        fact.id,
-                        Some(reservation),
-                        reason,
-                        retryable,
-                    )
-                })
-                .map(|_| Ok(()))
-                .map_err(|error| error.to_string())
-        };
         // A source of the project (or of the workspace the request showed)
         // archived or revised since the decision read it: the decision is
         // stale, not wrong, so it is retried.
@@ -1643,7 +1641,11 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     && (source.status == "archived" || source.revision != *revision)
             })
         }) {
-            return failed("cas_loss", true);
+            return Ok(RevisionPreparation::Refused {
+                revision,
+                reason: "cas_loss",
+                retryable: true,
+            });
         }
         let blocks: Vec<EvidenceBlock> = self
             .db
@@ -1659,14 +1661,59 @@ impl<C: RunnerClient> Resolver<'_, C> {
             blocks: &blocks,
             sources: &sources,
         };
-        let plan = match gates::plan(&revision, &context) {
-            Ok(plan) => plan,
-            Err(reason) => return failed(reason, false),
+        Ok(match gates::plan(&revision, &context) {
+            Ok(plan) => RevisionPreparation::Ready { revision, plan },
+            Err(reason) => RevisionPreparation::Refused {
+                revision,
+                reason,
+                retryable: false,
+            },
+        })
+    }
+
+    /// `edit`, `replaces`, `merge`: the gates, then the narrow checks, then
+    /// the commit (`resolveRevision`, `applyHistorianRevision`).
+    async fn revision(
+        &self,
+        fact: &FactRow,
+        reservation: &Reservation,
+        key: &str,
+        decision: &Decision,
+        workspace: Option<&str>,
+    ) -> Result<Result<(), Stopped>, String> {
+        let failed = |revision: &Revision, reason: &str, retryable: bool| {
+            self.db
+                .with_connection(|conn| {
+                    applier::revision_failed(
+                        conn,
+                        revision,
+                        fact.id,
+                        Some(reservation),
+                        reason,
+                        retryable,
+                    )
+                })
+                .map(|_| Ok(()))
+                .map_err(|error| error.to_string())
+        };
+        let (revision, plan) = match self.prepare_revision(fact, key, decision, workspace)? {
+            RevisionPreparation::AlreadyResolved => return Ok(Ok(())),
+            RevisionPreparation::Pending => {
+                return self
+                    .pending(fact, reservation, key, "kept_mismatch", None, None)
+                    .map(Ok)
+            }
+            RevisionPreparation::Refused {
+                revision,
+                reason,
+                retryable,
+            } => return failed(&revision, reason, retryable),
+            RevisionPreparation::Ready { revision, plan } => (revision, plan),
         };
         for check in &plan.checks {
             match self.check(key, check).await? {
                 Err(stopped) => return Ok(Err(stopped)),
-                Ok(Err((reason, retryable))) => return failed(&reason, retryable),
+                Ok(Err((reason, retryable))) => return failed(&revision, &reason, retryable),
                 Ok(Ok(())) => {}
             }
         }
@@ -1830,9 +1877,9 @@ fn person_wrote(block: &EvidenceBlock) -> bool {
 }
 
 /// What a send reserved.
-struct Reserved {
-    stage: String,
-    prompt: String,
+pub(in crate::summary) struct Reserved {
+    pub(in crate::summary) stage: String,
+    pub(in crate::summary) prompt: String,
     scoring_only: bool,
 }
 
@@ -2241,8 +2288,8 @@ pub async fn run<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Outc
 
 /// The workspace rule a send carries, and the workspace it names.
 #[derive(Clone, Debug)]
-struct Rule {
-    workspace: String,
+pub(in crate::summary) struct Rule {
+    pub(in crate::summary) workspace: String,
     text: WorkspaceRule,
 }
 
@@ -2251,7 +2298,10 @@ struct Rule {
 /// memory context's workspace and Entorhinal's list of that workspace's
 /// projects. Without an answer from Entorhinal no rule is sent, so every
 /// new memory stays with its project; that is logged once per workspace.
-async fn workspace_rule<C: RunnerClient>(client: &C, job: &Job) -> Option<Rule> {
+pub(in crate::summary) async fn workspace_rule<C: RunnerClient>(
+    client: &C,
+    job: &Job,
+) -> Option<Rule> {
     let workspace = job.authority.as_ref()?.workspace_id.clone()?;
     match crate::workspace_members::workspace_members(client, &workspace).await {
         Lookup::Members(members) if members.members.len() >= 2 => Some(Rule {
@@ -2284,28 +2334,107 @@ async fn workspace_rule<C: RunnerClient>(client: &C, job: &Job) -> Option<Rule> 
     }
 }
 
-async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<Outcome, String> {
-    let carrier = Carrier::of(job);
-    let facts = db
-        .with_connection(|conn| {
-            select_facts(
-                conn,
-                &job.project,
-                &job.continuation.publication_id,
-                crate::memory_levels::categories(job.authority.as_ref()),
-            )
-        })
-        .map_err(|error| error.to_string())?;
-    let rule = if facts.is_empty() {
-        None
-    } else {
-        workspace_rule(client, job).await
+fn turn_facts(db: &ContextDb, job: &Job) -> Result<Vec<FactRow>, String> {
+    db.with_connection(|conn| {
+        select_facts(
+            conn,
+            &job.project,
+            &job.continuation.publication_id,
+            crate::memory_levels::categories(job.authority.as_ref()),
+        )
+    })
+    .map_err(|error| error.to_string())
+}
+
+pub(in crate::summary) async fn prepare_lab(
+    db: &ContextDb,
+    job: &Job,
+    rule: Option<&Rule>,
+    source: &std::path::Path,
+) -> Result<Option<Reserved>, String> {
+    let facts = turn_facts(db, job)?;
+    let rule = rule.filter(|_| !facts.is_empty());
+    prepare(db, job, &Carrier::of(job), &facts, rule, Some(source)).await
+}
+
+pub(in crate::summary) fn lab_verdict<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+    prepared: &Reserved,
+    reply: &run::Reply,
+) -> Result<Value, String> {
+    let envelope = match envelope::parse(&reply.text, reply.length_capped, false) {
+        Ok(envelope) => envelope,
+        Err(reason) => return Ok(json!({"outcome":"invalid","reason":reason.as_str()})),
     };
+    let stage = db
+        .with_connection(|conn| stage_row(conn, &prepared.stage))
+        .map_err(|error| error.to_string())?
+        .ok_or("turn-two stage was not prepared")?;
+    let sent = sent_attempts(&stage.request);
+    let items = sent_items(&stage.request);
+    let resolver = Resolver {
+        client,
+        db,
+        carrier: Carrier::of(job),
+        memory_enabled: job.memory_enabled,
+        auto_promote: job.auto_promote,
+        authority: job.authority.clone(),
+        line: None,
+    };
+    let facts = reserved_facts(db, &prepared.stage)?;
+    let mut admitted = 0;
+    let mut local = 0;
+    let mut checks = 0;
+    for fact in &facts {
+        let Some(Entry::Decision(decision)) = envelope.decisions.get(&fact.id) else {
+            continue;
+        };
+        admitted += 1;
+        match decision.action.as_str() {
+            "edit" | "replaces" | "merge" => {
+                let attempts = sent.get(&fact.id).copied().unwrap_or(fact.attempts);
+                let key = decision_key(
+                    &fact.project,
+                    fact.id,
+                    attempts,
+                    Some(decision),
+                    &prepared.stage,
+                );
+                let workspace = stage.request["workspace"].as_str();
+                if let RevisionPreparation::Ready { plan, .. } =
+                    resolver.prepare_revision(fact, &key, decision, workspace)?
+                {
+                    checks += plan.checks.len();
+                    local += usize::from(plan.checks.is_empty());
+                }
+            }
+            "new" | "conflict" | "covered" => local += 1,
+            _ => {}
+        }
+    }
+    Ok(
+        json!({"outcome":"complete","decisionsForSentFacts":admitted,
+        "scoresForSentItems":envelope.scores.iter().filter(|score| items.contains(&score.item)).count(),
+        "decisionsOfferedToLocalResolution":local,"plannedFactChecks":checks,
+        "decisionsApplied":0,"factChecksSent":0}),
+    )
+}
+
+async fn prepare(
+    db: &ContextDb,
+    job: &Job,
+    carrier: &Carrier,
+    facts: &[FactRow],
+    rule: Option<&Rule>,
+    neighbour_source: Option<&std::path::Path>,
+) -> Result<Option<Reserved>, String> {
     let workspace = rule.as_ref().map(|rule| rule.workspace.as_str());
     // One query embedding per fact, under the provider's current model.
     let mut prompt_facts = BTreeMap::new();
     let mut lexical_only = false;
-    for fact in &facts {
+    for fact in facts {
         let vector = match &job.embedding {
             Some(provider) => provider.embed_query(&fact.content).await,
             None => None,
@@ -2314,10 +2443,26 @@ async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<
         let query = vector.as_deref().zip(model.as_deref());
         let (blocks, session, (neighbours, lexical)) = db
             .with_connection(|conn| -> rusqlite::Result<_> {
+                // FTS ranks with statistics from its whole corpus. Use the
+                // original corpus read-only, not a rebuilt per-project index.
+                let source = neighbour_source
+                    .map(|path| {
+                        Connection::open_with_flags(
+                            path,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                        )
+                    })
+                    .transpose()?;
                 Ok((
                     fact_blocks(conn, fact.id)?,
                     publication_session(conn, &fact.publication)?,
-                    neighbours(conn, &job.project, workspace, &fact.content, query)?,
+                    neighbours(
+                        source.as_ref().unwrap_or(conn),
+                        &job.project,
+                        workspace,
+                        &fact.content,
+                        query,
+                    )?,
                 ))
             })
             .map_err(|error| error.to_string())?;
@@ -2346,19 +2491,19 @@ async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<
             },
         );
     }
-    let reserved = db
-        .with_connection(|conn| {
-            reserve(
-                conn,
-                job,
-                &carrier,
-                &facts,
-                &prompt_facts,
-                lexical_only,
-                rule.as_ref(),
-            )
-        })
-        .map_err(|error| error.to_string())?;
+    db.with_connection(|conn| reserve(conn, job, carrier, facts, &prompt_facts, lexical_only, rule))
+        .map_err(|error| error.to_string())
+}
+
+async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<Outcome, String> {
+    let carrier = Carrier::of(job);
+    let facts = turn_facts(db, job)?;
+    let rule = if facts.is_empty() {
+        None
+    } else {
+        workspace_rule(client, job).await
+    };
+    let reserved = prepare(db, job, &carrier, &facts, rule.as_ref(), None).await?;
     let Some(reserved) = reserved else {
         return Ok(Outcome::NothingToSend);
     };

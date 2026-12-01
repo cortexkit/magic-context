@@ -428,8 +428,6 @@ impl Session {
         emergency: bool,
         force_keep_last_compartment: bool,
     ) -> run::Request {
-        let memory_enabled =
-            self.memory_admissions(settings) && self.writable_memory_level().is_some();
         let requested: u64 = self
             .index
             .entries()
@@ -445,6 +443,25 @@ impl Session {
             requested_tokens = %requested,
             "ck-mc: session: summary started over a message range"
         );
+        self.summary_request(
+            settings,
+            from,
+            until,
+            emergency,
+            force_keep_last_compartment,
+        )
+    }
+
+    fn summary_request(
+        &self,
+        settings: &Settings,
+        from: u64,
+        until: u64,
+        emergency: bool,
+        force_keep_last_compartment: bool,
+    ) -> run::Request {
+        let memory_enabled =
+            self.memory_admissions(settings) && self.writable_memory_level().is_some();
         run::Request {
             limits: self.limits,
             session: self.key.clone(),
@@ -465,6 +482,20 @@ impl Session {
             memory_context: self.memory_context.clone(),
             keep_subagents: settings.keep_subagents,
             agent_id: self.agent_id.clone(),
+        }
+    }
+
+    /// Take the same inputs as an ordinary run without marking the session busy.
+    pub(crate) fn summary_lab_input(
+        &self,
+        settings: &Settings,
+        from: u64,
+        until: u64,
+    ) -> run::lab::SessionInput {
+        run::lab::SessionInput {
+            request: self.summary_request(settings, from, until, false, false),
+            embedding: settings.embedding.clone(),
+            authority: self.authority.clone(),
         }
     }
 

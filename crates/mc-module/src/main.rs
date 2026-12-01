@@ -217,11 +217,13 @@ fn lab_run() -> Result<String, String> {
 
     let mut args = std::env::args_os().skip(2);
     let verb = args.next();
+    let command = match verb.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("run") => "dreamer_lab_run",
+        Some("summary") => "summary_lab_run",
+        _ => return Err("expected run or summary followed by an absolute spec path".into()),
+    };
     let spec = args.next().map(PathBuf::from);
-    if verb.as_deref() != Some(std::ffi::OsStr::new("run"))
-        || spec.is_none()
-        || args.next().is_some()
-    {
+    if spec.is_none() || args.next().is_some() {
         return Err("expected run followed by an absolute spec path".into());
     }
     let spec = spec.expect("checked spec argument");
@@ -238,7 +240,7 @@ fn lab_run() -> Result<String, String> {
             .await
             .map_err(|_| "could not connect to the local daemon socket")?;
         let request = serde_json::to_vec(&json!({"method":"commands.run","params":{
-            "id":"dreamer_lab_run","args":{"spec":spec}
+            "id":command,"args":{"spec":spec}
         }}))
         .expect("lab command serializes");
         let reply = consumer

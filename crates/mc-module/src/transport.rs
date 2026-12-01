@@ -3201,18 +3201,20 @@ impl Handler {
             .get(&channel)
             .cloned();
         if let Some(principal) = principal {
-            if crate::user_commands::dreamer::lab_requested(body) {
+            if let Some(id) = crate::user_commands::dreamer::lab_requested(body) {
                 let local = self
                     .local_lab_routes
                     .lock()
                     .expect("lab command routes")
                     .contains(&channel);
-                let result = if local {
+                let result = if local && id == crate::user_commands::dreamer::SUMMARY_LAB {
+                    self.module.summary_lab_command(body).await
+                } else if local {
                     self.module.lab_command(body).await
                 } else {
                     Err(subc_protocol::ErrorBody::new(
                         "caller_not_admitted",
-                        "dreamer_lab_run requires an unscoped local owner connection",
+                        format!("{id} requires an unscoped local owner connection"),
                     ))
                 };
                 return Some(result);
@@ -4181,7 +4183,10 @@ mod user_commands_tests {
     #[test]
     fn dreamer_lab_rejects_an_unknown_outer_envelope_field() {
         let body = br#"{"method":"commands.run","fork_id":"stray","params":{"id":"dreamer_lab_run","args":{"spec":"/example/spec.json"}}}"#;
-        assert!(crate::user_commands::dreamer::lab_requested(body));
+        assert_eq!(
+            crate::user_commands::dreamer::lab_requested(body),
+            Some("dreamer_lab_run")
+        );
         let error = crate::user_commands::dreamer::lab_path(body).unwrap_err();
         assert_eq!(error.code, "invalid_params");
         assert!(error.message.contains("fork_id"));

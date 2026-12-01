@@ -363,6 +363,37 @@ fn store_with_candidates() -> (tempfile::TempDir, ContextDb, Job) {
     (dir, db, job)
 }
 
+#[tokio::test]
+async fn summary_lab_snapshot_prepares_the_live_turn_two_prompt_byte_for_byte() {
+    let (_dir, db, job) = store_with_candidates();
+    db.with_connection(|conn| conn.execute_batch(
+        "INSERT INTO memories(id,category,origin_category,content,normalized_hash, first_seen_at,created_at,updated_at,last_seen_at,level,owner_id)
+         VALUES(1,'swe:constraints','CONSTRAINTS','Releases need two reviewers.','first',1,1,1,1,'project','project'),
+               (2,'swe:constraints','CONSTRAINTS','Crates are named mc-two.','other',1,1,1,1,'project','another');
+         INSERT INTO memory_classification_items(project_path,memory_id,saved_revision,source_session_id,tool_call_part_id,save_ordinal,excerpt)
+         VALUES('project',1,1,'head','item',3,'These releases need two reviewers.');"
+    )).unwrap();
+    let (snapshot, _) =
+        run::lab_store::snapshot(&db.path, &job.project, None, run::lab_store::SNAPSHOT_MAX)
+            .unwrap();
+    let prepared = prepare_lab(&snapshot, &job, None, &db.path)
+        .await
+        .unwrap()
+        .unwrap();
+    let client = run::session_class_tests::Client::new(true);
+    let _ = send(&client, &db, &job).await.unwrap();
+    let sent = client.sends.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        prepared.prompt.as_bytes(),
+        sent[0].1.prompt.as_deref().unwrap().as_bytes()
+    );
+    assert!(prepared.prompt.contains("Releases need two reviewers."));
+    assert!(prepared
+        .prompt
+        .contains("These releases need two reviewers."));
+}
+
 /// Each candidate fact's state, attempts and reserving stage.
 type FactLedger = Vec<(String, i64, Option<String>)>;
 

@@ -467,6 +467,10 @@ impl ContextDb {
                 .execute_batch("PRAGMA synchronous=NORMAL;")
                 .map_err(|error| error.to_string())?;
         }
+        Self::from_connection(path, connection)
+    }
+
+    fn from_connection(path: &Path, connection: Connection) -> Result<Self, String> {
         #[cfg(feature = "context-db-timing")]
         let (connection, timing) = {
             let mut connection = connection;
@@ -495,12 +499,20 @@ impl ContextDb {
     /// with the module's migrations applied, as a migrated store has it.
     #[cfg(test)]
     pub(crate) fn fresh_in_memory() -> Connection {
-        let mut connection = Connection::open_in_memory().expect("in-memory store");
+        Self::in_memory_connection().expect("in-memory store")
+    }
+
+    fn in_memory_connection() -> Result<Connection, String> {
+        let mut connection = Connection::open_in_memory().map_err(|error| error.to_string())?;
         initialize_fresh_schema(&mut connection, &FRESH_SCHEMA.replace(":applied_at", "0"))
-            .expect("fresh schema");
-        crate::context_migrations::upgrade(&mut connection, i64::from(PLUGIN_SCHEMA_VERSION))
-            .expect("module migrations");
-        connection
+            .map_err(|error| error.to_string())?;
+        crate::context_migrations::upgrade(&mut connection, i64::from(PLUGIN_SCHEMA_VERSION))?;
+        Ok(connection)
+    }
+
+    /// A disposable store for bench publications, with no app or bus writers.
+    pub(crate) fn in_memory_lab() -> Result<Self, String> {
+        Self::from_connection(Path::new(":memory:"), Self::in_memory_connection()?)
     }
 
     /// Create the store on a machine that has none, then open it. The schema

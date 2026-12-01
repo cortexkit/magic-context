@@ -734,28 +734,37 @@ fn truncate_to(text: &str, budget: u64, counter: crate::count::Counter) -> Strin
     format!("{}{TRUNCATION_MARKER}", &text[..boundaries[best]])
 }
 
-/// Summarize on one model: fit the prompt to its window and ask. The prompt
-/// is checked against the model's window right before it is sent. `usage`
-/// adds up what every call reported. With `records`, the send is recorded
-/// before it goes out and the result carries its publication.
-async fn summarize_on<C: RunnerClient>(
-    client: &C,
+struct BuiltTurnOne {
+    chunk: chunk::Chunk,
+    input: String,
+    prompt: String,
+}
+
+/// Build the first turn before any send or publication can take place.
+fn build_turn_one(
     job: &Request,
     entries: &[cortexkit_role_compaction::read::Entry],
     call: &Call<'_>,
-    records: Option<&Records<'_>>,
-    usage: &mut Vec<(String, StepUsage)>,
-    telemetry: Option<&super::telemetry::Record>,
-) -> Result<Option<Summarized>, Failure> {
+) -> Result<Option<BuiltTurnOne>, Failure> {
+    // A quarter of the routed model's window. Exact vocabularies use that
+    // budget directly; estimates convert it with the prose/tool calibration.
+    let window = call.window;
+    let requested = ((window.context_window as f64 * CHUNK_SHARE).round() as u64)
+        .clamp(CHUNK_MIN_TOKENS, CHUNK_MAX_TOKENS);
+    let requested = window.counter.local_budget(requested as f64) as u64;
+    build_turn_one_with_budget(job, entries, call, requested)
+}
+
+fn build_turn_one_with_budget(
+    job: &Request,
+    entries: &[cortexkit_role_compaction::read::Entry],
+    call: &Call<'_>,
+    requested: u64,
+) -> Result<Option<BuiltTurnOne>, Failure> {
     let (target, window, system) = (call.target, call.window, call.system);
     // Facts carry anchors only when memory is on: with memory off the
     // prompt asks for none.
     let anchored = job.memory_enabled;
-    // A quarter of the routed model's window. Exact vocabularies use that
-    // budget directly; estimates convert it with the prose/tool calibration.
-    let requested = ((window.context_window as f64 * CHUNK_SHARE).round() as u64)
-        .clamp(CHUNK_MIN_TOKENS, CHUNK_MAX_TOKENS);
-    let requested = window.counter.local_budget(requested as f64) as u64;
     let fitted = fit::fit(&fit::Input {
         session_id: &job.session.session,
         chunk_start: job.from,
@@ -785,14 +794,6 @@ async fn summarize_on<C: RunnerClient>(
     };
     // The first message is always taken, even past the budget.
     let input = truncate_to(&chunk.input, fitted.chunk_tokens, window.counter);
-    if let Some(telemetry) = telemetry {
-        telemetry.chunk(
-            chunk.validation.start_index,
-            chunk.validation.end_index,
-            chunk.messages,
-            &input,
-        );
-    }
     let prompt = build_compartment_agent_prompt(&CompartmentPromptInputs {
         seed_examples: &fitted.seed_examples,
         session_references: &fitted.session_references,
@@ -808,31 +809,51 @@ async fn summarize_on<C: RunnerClient>(
     if chunk.marks_mid_turn {
         prompt.push_str("\n\n`U (mid-turn):` marks words the person spoke during an ongoing turn. Include them in the preceding compartment: do not start a compartment or set `<unprocessed_from>` at that message unless it is the first message in this chunk.");
     }
+    Ok(Some(BuiltTurnOne {
+        chunk,
+        input,
+        prompt,
+    }))
+}
+
+/// Summarize on one model: fit the prompt to its window and ask. The prompt
+/// is checked against the model's window right before it is sent. `usage`
+/// adds up what every call reported. With `records`, the send is recorded
+/// before it goes out and the result carries its publication.
+async fn summarize_on<C: RunnerClient>(
+    client: &C,
+    job: &Request,
+    entries: &[cortexkit_role_compaction::read::Entry],
+    call: &Call<'_>,
+    records: Option<&Records<'_>>,
+    usage: &mut Vec<(String, StepUsage)>,
+    telemetry: Option<&super::telemetry::Record>,
+) -> Result<Option<Summarized>, Failure> {
+    let (target, window, system) = (call.target, call.window, call.system);
+    let anchored = job.memory_enabled;
+    let Some(BuiltTurnOne {
+        chunk,
+        input,
+        prompt,
+    }) = build_turn_one(job, entries, call)?
+    else {
+        return Ok(None);
+    };
+    if let Some(telemetry) = telemetry {
+        telemetry.chunk(
+            chunk.validation.start_index,
+            chunk.validation.end_index,
+            chunk.messages,
+            &input,
+        );
+    }
     // The model is part of the child's name, so a fallback model never
     // continues another model's conversation.
     let range = format!(
         "{}-{}:{}",
         chunk.validation.start_index, chunk.validation.end_index, target.decision_id
     );
-    let prior: Vec<StoredCompartmentRange> = job
-        .summaries
-        .iter()
-        .map(|summary| StoredCompartmentRange {
-            start_message: summary.start_message as u64,
-            end_message: summary.end_message as u64,
-        })
-        .collect();
-    let options = ValidateOptions {
-        sequence_offset: job
-            .summaries
-            .last()
-            .map_or(0, |summary| summary.sequence as u64 + 1),
-        memory_enabled: job.memory_enabled,
-        auto_promote: job.auto_promote,
-        in_emergency: job.emergency,
-        force_keep_last_compartment: job.force_keep_last_compartment && !chunk.has_more,
-        ..ValidateOptions::default()
-    };
+    let (prior, options) = validation_inputs(job, &chunk);
     if !window.admits(target.output_tokens, system, &prompt) {
         return Err(Failure::NotSent(
             "prompt_over_window: the summarizer prompt does not fit the model".into(),
@@ -957,6 +978,32 @@ async fn summarize_on<C: RunnerClient>(
         publication,
         continuation,
     }))
+}
+
+fn validation_inputs(
+    job: &Request,
+    chunk: &chunk::Chunk,
+) -> (Vec<StoredCompartmentRange>, ValidateOptions) {
+    let prior = job
+        .summaries
+        .iter()
+        .map(|summary| StoredCompartmentRange {
+            start_message: summary.start_message as u64,
+            end_message: summary.end_message as u64,
+        })
+        .collect();
+    let options = ValidateOptions {
+        sequence_offset: job
+            .summaries
+            .last()
+            .map_or(0, |summary| summary.sequence as u64 + 1),
+        memory_enabled: job.memory_enabled,
+        auto_promote: job.auto_promote,
+        in_emergency: job.emergency,
+        force_keep_last_compartment: job.force_keep_last_compartment && !chunk.has_more,
+        ..ValidateOptions::default()
+    };
+    (prior, options)
 }
 
 /// The child session of attempt `retry` of the call `label` names.
@@ -1379,6 +1426,8 @@ pub(crate) async fn send_and_wait_stepped<C: RunnerClient>(
 /// received a terminal result. Aggregate usage may have come from an earlier poll.
 #[derive(Default)]
 pub(crate) struct ObservedSend {
+    pub(super) bench_request: Option<Value>,
+    pub(super) bench_terminal: Option<Value>,
     pub accepted: bool,
     pub run_id: Option<String>,
     pub submission_id: Option<String>,
@@ -1492,12 +1541,23 @@ async fn send_and_wait_inner<C: RunnerClient>(
             .runner_params
             .insert("on_restart".into(), serde_json::json!("resume"));
     }
+    if how.send == SendKind::Bench && how.creates_child {
+        request
+            .runner_params
+            .insert("context_management".into(), json!("none"));
+    }
     if !how.continuation {
         request.plan = how.plan.map(|plan| plan.plan.clone());
     }
     // The routing decision is a typed send field: the runner fixes it
     // for the run and forwards it when it gets an account from routing.
     request.route_decision_id = Some(how.decision_id.to_owned());
+    if let Some(observed) = reported
+        .as_deref_mut()
+        .filter(|_| how.send == SendKind::Bench)
+    {
+        observed.bench_request = Some(serde_json::to_value(&request).expect("send serializes"));
+    }
     // Registered before the first send, so a run-end event that arrives
     // while a send is being answered ends the next pause at once.
     let watch = client.run_ends().map(|ends| ends.watch(&child.session));
@@ -1604,7 +1664,10 @@ async fn send_and_wait_inner<C: RunnerClient>(
             // non-delivery. Only that proof permits a new id; an unknown
             // outcome must not duplicate a prompt that may already have run.
             let delay = backoff(0);
-            if resent || tokio::time::Instant::now() + delay >= how.deadline {
+            if how.send == SendKind::Bench
+                || resent
+                || tokio::time::Instant::now() + delay >= how.deadline
+            {
                 return Err(never_ran(send_states::NOT_DELIVERED, how.send).into());
             }
             tokio::time::sleep(delay).await;
@@ -1657,6 +1720,13 @@ async fn send_and_wait_inner<C: RunnerClient>(
         observe_withdrawal(reported.as_deref_mut(), error);
     }
     let result = result?;
+    if let Some(observed) = reported
+        .as_deref_mut()
+        .filter(|_| how.send == SendKind::Bench)
+    {
+        observed.bench_terminal =
+            Some(serde_json::to_value(&result).expect("run status serializes"));
+    }
     if result.state != states::COMPLETED {
         if let Some(observed) = reported.as_deref_mut() {
             // Runner and provider error messages/codes can quote the prompt.
@@ -1821,6 +1891,12 @@ fn never_ran(code: &str, send: SendKind) -> SummaryError {
 #[cfg(test)]
 #[path = "session_class_tests.rs"]
 pub(crate) mod session_class_tests;
+
+#[path = "lab.rs"]
+pub(crate) mod lab;
+
+#[path = "lab_store.rs"]
+pub(super) mod lab_store;
 
 #[cfg(test)]
 #[path = "pending_send_tests.rs"]
@@ -2046,7 +2122,7 @@ pub(crate) fn backoff(retry: usize) -> Duration {
 }
 
 /// The messages from `job.from` up to `job.until`, in full.
-async fn read_range<C: RunnerClient>(
+pub(super) async fn read_range<C: RunnerClient>(
     client: &C,
     job: &Request,
 ) -> Result<Vec<cortexkit_role_compaction::read::Entry>, String> {
