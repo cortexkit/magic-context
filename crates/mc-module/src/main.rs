@@ -378,7 +378,11 @@ async fn serve(
     let _serving = mc_module::serving_lock::acquire(&context_path, mc_module::serving_lock::WAIT_BOUND)
         .await
         .map_err(|error| {
-            tracing::error!(%error, "ck-mc: the serving lock is held by another process; this one does not serve");
+            if error.starts_with("serving_lock_held") {
+                tracing::error!(%error, "ck-mc: the serving lock is held by another process; this one does not serve");
+            } else {
+                tracing::error!(%error, "ck-mc: the serving lock could not be taken; this one does not serve");
+            }
             error
         })?;
     // With managed settings, a 0.49-shaped user file is converted once,

@@ -56,3 +56,20 @@ async fn review4_serving_lock_blocks_second_process_through_symlinked_context_db
         "a second process took the serving lock through a symlinked context.db"
     );
 }
+
+/// Probe 9: on a new machine the data folder does not exist yet; the lock
+/// creates it instead of failing.
+#[tokio::test]
+async fn review4_serving_lock_acquires_on_a_fresh_uncreated_data_directory() {
+    let xdg = tempfile::tempdir().unwrap();
+    let fresh_context_path = xdg
+        .path()
+        .join("cortexkit")
+        .join("magic-context")
+        .join("context.db");
+    let acquired = crate::serving_lock::acquire(&fresh_context_path, Duration::ZERO).await;
+    assert!(
+        acquired.is_ok(),
+        "the serving lock failed on a data folder that does not exist yet: {acquired:?}"
+    );
+}

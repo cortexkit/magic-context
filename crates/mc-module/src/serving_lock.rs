@@ -69,6 +69,15 @@ pub fn path(context_db: &Path) -> Result<PathBuf, String> {
 /// the file names one). `Err` names the lock and the holder when the bound
 /// passes.
 pub async fn acquire(context_db: &Path, bound: Duration) -> Result<ServingLock, String> {
+    // On a new machine the data folder does not exist yet; the store would
+    // create it when it opens, which comes after the lock.
+    if let Some(folder) = context_db
+        .parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(folder)
+            .map_err(|error| format!("serving_lock: {}: {error}", folder.display()))?;
+    }
     let path = path(context_db)?;
     let mut file = open(&path)?;
     let started = tokio::time::Instant::now();
