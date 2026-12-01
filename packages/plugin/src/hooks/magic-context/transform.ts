@@ -803,6 +803,8 @@ export interface TransformDeps {
     onPassPermission?: (sessionId: string, prefixMutationPermitted: boolean) => void;
     /** The covered row immediately before the host's restored raw window, for diagnostics only. */
     restoredAfterSummaryBoundary?: (sessionId: string) => string | undefined;
+    /** Observe durable history publication without changing this pass's rewrite decision. */
+    onHistoryPublished?: (sessionId: string) => void;
     /** Stage host-owned row edits on shared permission; commit after dependent thinking omissions. */
     reclaimHostRows?: (
         sessionId: string,
@@ -2602,6 +2604,7 @@ export function createTransform(deps: TransformDeps) {
                     onCompartmentStatePublished: (sid) => {
                         deferredHistoryRefreshSessions.add(sid);
                         deferredMaterializationSessions.add(sid);
+                        deps.onHistoryPublished?.(sid);
                     },
                 },
                 undefined,
@@ -3478,6 +3481,7 @@ export function createTransform(deps: TransformDeps) {
             onCompartmentStatePublished: (sid) => {
                 deferredHistoryRefreshSessions.add(sid);
                 deferredMaterializationSessions.add(sid);
+                deps.onHistoryPublished?.(sid);
             },
         });
         pendingCompartmentInjection = compartmentPhase.pendingCompartmentInjection;
