@@ -128,6 +128,12 @@ const historyDigest = (reader: V2StoreReader, sessionID: string, through: number
 const admissionKey = (sessionID: string) => `native-fold/v2/${encodeURIComponent(sessionID)}`;
 const capturedReplayKey = (sessionID: string) =>
     `native-fold-state/v3/${encodeURIComponent(sessionID)}`;
+// Names the one admission whose first served pass must rebuild the request,
+// because the record it replaced could not say which covered instruction rows
+// the last request carried. Kept apart from the record so that the record's
+// shape, which older releases validate with a closed key list, is unchanged.
+const instructionRebuildKey = (sessionID: string) =>
+    `native-fold-rebuild/v3/${encodeURIComponent(sessionID)}`;
 
 export async function forgetNativeFoldProvenance(
     storage: V2Context["storage"],
@@ -142,6 +148,7 @@ export async function forgetNativeFoldProvenance(
         await remove(admissionKey(sessionID));
         await remove(`native-fold/v3/${encodeURIComponent(sessionID)}`);
         await remove(capturedReplayKey(sessionID));
+        await remove(instructionRebuildKey(sessionID));
     }
     if (!storage.scan) return;
     let after: string | undefined;
@@ -302,6 +309,59 @@ export class NativeFoldReplay {
             this.floorCovered(sessionID, admission.replay.floor, coverage, admission.replay)
             ? admission.replay.reclaimCoveredInstructionsThrough
             : undefined;
+    }
+
+    /** Whether the first served pass after checkpoint `cut` must rebuild the request. */
+    async instructionRebuildDue(sessionID: string, cut: StoreRow<"compaction">): Promise<boolean> {
+        return (await this.pendingInstructionRebuild(sessionID)) === cut.id;
+    }
+
+    /** A permitted pass served the rebuild that checkpoint `admissionID` needed. */
+    async completeInstructionRebuild(sessionID: string, admissionID: string): Promise<void> {
+        if ((await this.pendingInstructionRebuild(sessionID)) === admissionID)
+            await this.removeInstructionRebuild(sessionID);
+    }
+
+    private async pendingInstructionRebuild(sessionID: string): Promise<string | undefined> {
+        const value = (await this.admissions?.get(instructionRebuildKey(sessionID))) as
+            | { admissionID?: unknown }
+            | null
+            | undefined;
+        return typeof value?.admissionID === "string" ? value.admissionID : undefined;
+    }
+
+    private async removeInstructionRebuild(sessionID: string): Promise<void> {
+        if ((await this.admissions?.get(instructionRebuildKey(sessionID))) == null) return;
+        if (this.admissions?.remove) await this.admissions.remove(instructionRebuildKey(sessionID));
+        else await this.admissions?.set(instructionRebuildKey(sessionID), null);
+    }
+
+    /**
+     * Whether the checkpoint being admitted with `replay` must rebuild its first
+     * served request. A record without the covered-row coordinate (written by
+     * 0.49.95 or 0.49.96) hid the system rows at or before its floor without
+     * recording them as retired. The new coordinate would bring them back on a
+     * pass without rebuild permission, and the old record cannot say whether
+     * the last request carried them, so the next pass rebuilds instead. A need
+     * that no served pass has met yet passes on to the next checkpoint.
+     */
+    private async instructionRebuildNeeded(
+        sessionID: string,
+        reader: V2StoreReader,
+        replay: ReplayStateV3,
+    ): Promise<boolean> {
+        const coveredThrough = replay.reclaimCoveredInstructionsThrough;
+        if (coveredThrough === undefined) return false;
+        const previous = await this.readV3(sessionID);
+        if (!previous) return false;
+        if ((await this.pendingInstructionRebuild(sessionID)) === previous.proof.admissionID)
+            return true;
+        if (previous.replay.reclaimCoveredInstructionsThrough !== undefined) return false;
+        const retiredBefore = instructionRetirement(previous.replay);
+        const retiredNow = instructionRetirement(replay);
+        return reader
+            .instructionRowsThrough(sessionID, Math.min(previous.replay.floor.after, coveredThrough))
+            .some((row) => !retiredBefore(row) && !retiredNow(row));
     }
 
     /** A deliberate host compaction rebuilds history but must keep unsummarized conversation. */
@@ -1768,6 +1828,7 @@ export class NativeFoldReplay {
                         ...new Set([...(replay.retiredInstructionIDs ?? []), ...absentRetired]),
                     ],
                 };
+            const rebuild = await this.instructionRebuildNeeded(draft.sessionID, reader, replay);
             const model = `${draft.model.providerID}/${draft.model.id}`;
             if (!args.manual && this.tail(draft.sessionID)?.model !== model)
                 this.storage.replaceRows(
@@ -1811,6 +1872,13 @@ export class NativeFoldReplay {
                 },
             };
             const payload = encodeAdmissionV3(value);
+            // Written before the record that replaces the old one: a key left
+            // without that record names an admission that never completes and
+            // is ignored, while the reverse order could lose the need.
+            if (rebuild)
+                await this.admissions?.set(instructionRebuildKey(draft.sessionID), {
+                    admissionID: running.id,
+                });
             if (args.manual) {
                 const keys = [
                     capturedReplayKey(draft.sessionID),
@@ -1862,12 +1930,14 @@ export class NativeFoldReplay {
                         summary: stored,
                     }),
                 );
+                if (!rebuild) await this.removeInstructionRebuild(draft.sessionID);
                 return true;
             }
             await this.admissions?.set(this.admissionKey(draft.sessionID), {
                 payload,
                 digest: foldDigest(payload),
             });
+            if (!rebuild) await this.removeInstructionRebuild(draft.sessionID);
             return true;
         }
         const tail = this.tail(draft.sessionID);
