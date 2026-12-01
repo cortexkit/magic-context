@@ -1528,6 +1528,12 @@ async function setupContext(
             {
                 ...context.session,
                 createHolder: (input) => context.session.create(input),
+                // The pinned SDK types only know title updates. Newer hosts accept
+                // an archive-only update, so don't resend or change the title.
+                archiveHolder: (input) =>
+                    (
+                        context.session.update as unknown as (update: typeof input) => Promise<void>
+                    ).call(context.session, input),
                 watchModelActivity: (sessionID, onOutput) =>
                     hiddenModelActivity.watch(sessionID, onOutput),
                 get: async (input) => {

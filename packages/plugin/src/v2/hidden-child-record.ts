@@ -43,6 +43,7 @@ interface CreatedHiddenSession {
     parentID?: string;
     location?: { directory: string };
     metadata?: Record<string, unknown>;
+    time?: { created?: number; archived?: number };
 }
 
 export interface HiddenChildHost {
@@ -52,6 +53,7 @@ export interface HiddenChildHost {
         location: { directory: string };
         metadata: { magic_context: "background-holder" };
     }): Promise<CreatedHiddenSession>;
+    archiveHolder?(input: { sessionID: string; archived: true }): Promise<void>;
     create(input: {
         id?: string;
         title: string;
