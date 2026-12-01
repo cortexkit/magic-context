@@ -120,6 +120,11 @@ pub(crate) struct TestHost {
     /// Run when a chat is stopped, before the wait ends: a test writes the
     /// late rows of an in-flight job here.
     pub on_stop: Mutex<Option<LateWrite>>,
+    /// Engram's answers to `session.discard`, in order; `{floor: 0}` once
+    /// used up.
+    pub discard_answers: Mutex<VecDeque<Result<serde_json::Value, crate::client::DoorRefusal>>>,
+    /// Every session ref a discard was asked for.
+    pub discarded: Mutex<Vec<String>>,
 }
 
 /// Rows a test writes as an in-flight job of a chat being stopped would.
@@ -134,6 +139,8 @@ impl TestHost {
             dropped: Mutex::default(),
             gate: crate::agent_data::gate::Gate::default(),
             on_stop: Mutex::default(),
+            discard_answers: Mutex::default(),
+            discarded: Mutex::default(),
         }
     }
 }
@@ -176,6 +183,17 @@ impl Host for Arc<TestHost> {
 
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
         self.store.session_holders(session)
+    }
+
+    fn discard(&self, session_ref: String) -> crate::retire::Discarding {
+        self.discarded.lock().unwrap().push(session_ref);
+        let answer = self
+            .discard_answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Ok(serde_json::json!({"floor": 0})));
+        Box::pin(async move { answer })
     }
 }
 

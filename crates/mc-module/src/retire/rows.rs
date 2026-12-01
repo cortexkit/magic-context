@@ -218,6 +218,45 @@ pub(crate) fn begin_delete(
     }
 }
 
+/// Record, with the decision to delete chat id `session`, the Engram session
+/// refs to discard once it is deleted.
+pub(crate) fn record_discards(conn: &Connection, session: &str, refs: &[String]) -> rusqlite::Result<()> {
+    if refs.is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE retire_chats SET discards = ?2 WHERE session = ?1 AND state = 'deleting'",
+        params![session, serde_json::to_string(refs).expect("refs are JSON")],
+    )?;
+    Ok(())
+}
+
+/// Every deleted chat id with the Engram session refs still to discard.
+pub(crate) fn pending_discards(conn: &Connection) -> rusqlite::Result<Vec<(String, Vec<String>)>> {
+    conn.prepare(
+        "SELECT session, discards FROM retire_chats
+          WHERE state = 'deleted' AND discards IS NOT NULL ORDER BY session",
+    )?
+    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+    .map(|row| {
+        row.map(|(session, refs)| (session, serde_json::from_str(&refs).unwrap_or_default()))
+    })
+    .collect()
+}
+
+/// Engram discarded `session_ref` of chat id `session`: it is no longer
+/// pending.
+pub(crate) fn discarded(conn: &Connection, session: &str, session_ref: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE retire_chats SET discards = (
+             SELECT CASE WHEN count(*) = 0 THEN NULL ELSE json_group_array(value) END
+               FROM json_each(retire_chats.discards) WHERE value <> ?2)
+          WHERE session = ?1 AND discards IS NOT NULL",
+        params![session, session_ref],
+    )?;
+    Ok(())
+}
+
 /// Record that chat id `session` was left stored for `agent`, for `reason`,
 /// with nothing else changed. A chat already decided keeps its record.
 pub(crate) fn leave_stored(

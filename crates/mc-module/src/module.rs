@@ -1413,6 +1413,21 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             store: self.inner.store.clone(),
             gate: Arc::clone(self.inner.journal.gate()),
             stop: Box::new(move |session| module.stop_retired(session)),
+            discard: {
+                let client = Arc::clone(&self.inner.client);
+                Box::new(move |session_ref| {
+                    let client = Arc::clone(&client);
+                    Box::pin(async move {
+                        client
+                            .door_call(
+                                "session.discard",
+                                serde_json::json!({"sessionRef": session_ref}),
+                                Duration::from_secs(10),
+                            )
+                            .await
+                    })
+                })
+            },
         })
     }
 

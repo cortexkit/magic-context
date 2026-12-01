@@ -9,6 +9,8 @@ mod check_tests;
 mod decide_tests;
 #[path = "delete_tests.rs"]
 mod delete_tests;
+#[path = "engram_tests.rs"]
+mod engram_tests;
 #[path = "fence_cost_tests.rs"]
 mod fence_cost_tests;
 #[path = "fence_tests.rs"]

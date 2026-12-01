@@ -1,0 +1,226 @@
+//! After a chat is deleted, Engram is asked to discard this module's stream
+//! in each session the chat was held in (`session.discard`), retried until
+//! it succeeds, never for a chat left stored, and never undoing the delete.
+
+use std::sync::Arc;
+
+use cortexkit_role_compaction::read::SessionRef;
+use serde_json::{json, Value};
+
+use super::fixture_tests::{seed_session, store, AGENT, GONE, HARNESS, OTHER};
+use super::support_tests::{keep_state, Scripted, TestHost};
+use crate::client::DoorRefusal;
+use crate::retire::rows::{self, Role, Row};
+use crate::retire::{discard_outcome, engram_ref, Discard, Retire};
+
+const RUNNER: &str = "thalamus-harness";
+
+fn refusal(code: &str) -> DoorRefusal {
+    DoorRefusal {
+        code: code.into(),
+        message: code.into(),
+        detail: None,
+    }
+}
+
+/// The retired chat held in `sessions.db` under one runner and stamped
+/// under another harness, already deleted.
+async fn deleted() -> (Arc<Retire<Arc<Scripted>, Arc<TestHost>>>, Arc<TestHost>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    for session in [GONE, OTHER] {
+        assert!(seed_session(&conn, session, HARNESS, 1).is_empty());
+    }
+    for (runner, harness) in [(RUNNER, HARNESS), ("broca", HARNESS)] {
+        rows::insert(
+            &conn,
+            &Row {
+                session: SessionRef::new(runner, harness, GONE),
+                agent_id: AGENT.into(),
+                role: Role::Head,
+            },
+            1,
+        )
+        .unwrap();
+    }
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    keep_state(&host.store, &SessionRef::new(RUNNER, HARNESS, GONE));
+    let retire = Retire::new(Arc::new(Scripted::default()), Arc::clone(&host));
+    retire.delete_agent(AGENT).await;
+    assert_eq!(
+        rows::decided(&host.conn.lock().unwrap(), GONE).unwrap().map(|(state, _)| state).as_deref(),
+        Some("deleted")
+    );
+    (retire, host, dir)
+}
+
+fn pending(host: &TestHost) -> Vec<(String, Vec<String>)> {
+    rows::pending_discards(&host.conn.lock().unwrap()).unwrap()
+}
+
+fn refs() -> Vec<String> {
+    let mut refs = vec![engram_ref(RUNNER, HARNESS, GONE), engram_ref("broca", HARNESS, GONE)];
+    refs.sort();
+    refs
+}
+
+#[tokio::test]
+async fn a_deleted_chat_is_discarded_in_every_session_it_was_held_in_once() {
+    let (retire, host, _dir) = deleted().await;
+    // Recorded with the decision, asked only once the chat is deleted.
+    assert_eq!(pending(&host), [(GONE.to_owned(), refs())]);
+    assert!(host.discarded.lock().unwrap().is_empty());
+    retire.discard_pending().await;
+    let mut asked = host.discarded.lock().unwrap().clone();
+    asked.sort();
+    assert_eq!(asked, refs());
+    assert!(pending(&host).is_empty());
+    // Nothing is asked again.
+    retire.discard_pending().await;
+    assert_eq!(host.discarded.lock().unwrap().len(), 2);
+}
+
+/// A refusal Engram's contract says to retry (an unreleased cut, a lease
+/// being acquired, the door not serving), or no answer in time, leaves the
+/// discard pending; a later round succeeds. The delete stays done.
+#[tokio::test]
+async fn a_discard_refused_for_now_stays_pending_and_succeeds_later() {
+    for code in ["trim_cut_reserved", "lease_acquiring", "unavailable"] {
+        let (retire, host, _dir) = deleted().await;
+        host.discard_answers
+            .lock()
+            .unwrap()
+            .extend([Err(refusal(code)), Err(refusal(code))]);
+        retire.discard_pending().await;
+        assert_eq!(pending(&host), [(GONE.to_owned(), refs())], "{code}");
+        assert_eq!(
+            rows::decided(&host.conn.lock().unwrap(), GONE).unwrap().map(|(state, _)| state).as_deref(),
+            Some("deleted")
+        );
+        retire.discard_pending().await;
+        assert!(pending(&host).is_empty(), "{code}");
+    }
+}
+
+/// Before Engram's build with the method is placed, its door refuses an
+/// unknown method: the discard stays pending, and the warning is logged
+/// once per start, not once per attempt.
+#[tokio::test]
+async fn an_answer_this_build_does_not_know_stays_pending_and_is_logged_once_per_start() {
+    let (retire, host, _dir) = deleted().await;
+    let unknown = || {
+        Err(DoorRefusal {
+            code: "invalid_request".into(),
+            message: "unknown method session.discard".into(),
+            detail: Some(json!({"method": "session.discard", "service": "session-door"})),
+        })
+    };
+    host.discard_answers
+        .lock()
+        .unwrap()
+        .extend([unknown(), unknown(), unknown(), unknown(), Ok(json!({"floorless": true}))]);
+    let log = crate::test_log::capture();
+    retire.discard_pending().await;
+    retire.discard_pending().await;
+    assert_eq!(
+        log.count("gave an answer this build does not know"),
+        1,
+        "{}",
+        log.text()
+    );
+    assert_eq!(pending(&host), [(GONE.to_owned(), refs())]);
+    retire.discard_pending().await;
+    assert_eq!(pending(&host).len(), 1, "a reply without a floor is not a success");
+}
+
+/// A chat left stored asks Engram for nothing.
+#[tokio::test]
+async fn a_chat_left_stored_is_never_discarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    assert!(seed_session(&conn, GONE, HARNESS, 1).is_empty());
+    for (runner, agent) in [(RUNNER, AGENT), ("broca", "agent-live")] {
+        rows::insert(
+            &conn,
+            &Row {
+                session: SessionRef::new(runner, HARNESS, GONE),
+                agent_id: agent.into(),
+                role: Role::Head,
+            },
+            1,
+        )
+        .unwrap();
+    }
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    let registry = Arc::new(Scripted::default());
+    registry.answer("agent-live", [crate::retire::wire::Resolution::Live]);
+    let retire = Retire::new(registry, Arc::clone(&host));
+    retire.delete_agent(AGENT).await;
+    retire.discard_pending().await;
+    assert!(pending(&host).is_empty());
+    assert!(host.discarded.lock().unwrap().is_empty());
+}
+
+fn sample(text: &str) -> Value {
+    serde_json::from_str(text).unwrap()
+}
+
+/// Engram's nine `session.discard` contract samples, pinned with their
+/// checksums. Each discard reply or refusal is classified as the contract
+/// says: a floor is done; `trim_cut_reserved` and `lease_acquiring` are
+/// retried; a malformed request is not recognised and stays pending.
+#[test]
+fn engrams_discard_samples_are_pinned_and_classified() {
+    let files: [(&str, &str); 10] = [
+        ("01-empty.json", include_str!("../../testdata/engram-session-discard-v1/01-empty.json")),
+        ("02-populated.json", include_str!("../../testdata/engram-session-discard-v1/02-populated.json")),
+        ("03-repeated.json", include_str!("../../testdata/engram-session-discard-v1/03-repeated.json")),
+        ("04-read-below-floor.json", include_str!("../../testdata/engram-session-discard-v1/04-read-below-floor.json")),
+        ("05-admit-at-end.json", include_str!("../../testdata/engram-session-discard-v1/05-admit-at-end.json")),
+        ("06-cut-with-stream.json", include_str!("../../testdata/engram-session-discard-v1/06-cut-with-stream.json")),
+        ("07-cut-without-stream.json", include_str!("../../testdata/engram-session-discard-v1/07-cut-without-stream.json")),
+        ("08-lease-acquiring.json", include_str!("../../testdata/engram-session-discard-v1/08-lease-acquiring.json")),
+        ("09-invalid-session-ref.json", include_str!("../../testdata/engram-session-discard-v1/09-invalid-session-ref.json")),
+        ("README.md", include_str!("../../testdata/engram-session-discard-v1/README.md")),
+    ];
+    let sums = include_str!("../../testdata/engram-session-discard-v1/SHA256SUMS");
+    for (name, text) in files {
+        use sha2::{Digest, Sha256};
+        let line = format!("{:x}  {name}", Sha256::digest(text.as_bytes()));
+        assert!(sums.lines().any(|sum| sum == line), "{name} does not match SHA256SUMS");
+    }
+    assert_eq!(sums.lines().count(), files.len());
+    let expected = [
+        Some(Discard::Done),
+        Some(Discard::Done),
+        Some(Discard::Done),
+        None,
+        None,
+        Some(Discard::Later),
+        Some(Discard::Done),
+        Some(Discard::Later),
+        Some(Discard::Unrecognised(String::new())),
+    ];
+    for ((name, text), expected) in files.iter().zip(expected) {
+        let record = sample(text);
+        let answer = match (&record["reply"], &record["error"]) {
+            (Value::Object(reply), _) => Ok(reply["result"].clone()),
+            (_, Value::Object(error)) => Err(DoorRefusal {
+                code: error["code"].as_str().unwrap().into(),
+                message: error["message"].as_str().unwrap().into(),
+                detail: error.get("detail").cloned(),
+            }),
+            _ => panic!("{name}: neither a reply nor an error"),
+        };
+        let Some(expected) = expected else {
+            // A read or an admit: other methods of the door.
+            assert_ne!(record["method"], "session.discard", "{name}");
+            continue;
+        };
+        assert_eq!(record["method"], "session.discard", "{name}");
+        match (discard_outcome(&answer), expected) {
+            (Discard::Unrecognised(_), Discard::Unrecognised(_)) => {}
+            (found, expected) => assert_eq!(found, expected, "{name}"),
+        }
+    }
+}

@@ -231,7 +231,12 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
                  OR (state <> 'left_stored' AND reason IS NULL)),
              state_at INTEGER NOT NULL,
              -- Rows the fence dropped while the chat was being deleted.
-             fenced_writes INTEGER NOT NULL DEFAULT 0
+             fenced_writes INTEGER NOT NULL DEFAULT 0,
+             -- The Engram session refs (one per runner and harness the chat
+             -- was held under) whose stream of this module Engram is still
+             -- to discard once the chat is deleted; a JSON array, null when
+             -- none is left.
+             discards TEXT
          );
          -- Agents whose retire is settled on this computer: a complete list of
          -- their chats was read and every one is deleted or left stored. A

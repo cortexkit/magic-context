@@ -125,7 +125,7 @@ context rescore_items cleared attempt_id,batch_id,compartment_id,id,job_id,skipp
 context rescore_jobs cleared blocking_job_id,consecutive_failed_batches,created_at,cutoff,heartbeat_at,id,last_error,model_profile,originating_harness,owner_generation,pause_reason,project_path,rubric_version,snapshot_id,state,updated_at goes with a snapshot that named only the chat
 context rescore_snapshots cleared cost_estimate,created_at,cutoff,id,items,model_profile,project_path,rubric_version,scope,scope_key,seed_policy,superseded_at,target_sessions loses the chat's entries; goes when it named only the chat
 context retire_agents own agent_id,settled_at agents whose retire is settled on this computer; ids only
-context retire_chats own agent_id,fenced_writes,reason,session,state,state_at what a retire decided for a chat id; ids and a reason only
+context retire_chats own agent_id,discards,fenced_writes,reason,session,state,state_at what a retire decided for a chat id; ids and a reason only
 context retrospective_processed_windows unrelated processed_at,project_path,window_key holds nothing of a chat
 context schema_migrations unrelated applied_at,description,version holds nothing of a chat
 context schema_migrations_meta unrelated key,value holds nothing of a chat

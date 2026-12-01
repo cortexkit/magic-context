@@ -82,6 +82,34 @@ pub(crate) trait Host: Send + Sync + 'static {
     fn clear_sessions_db(&self, runner: &str, harness: &str, session: &str) -> Result<u64, String>;
     /// The chats with this id in `sessions.db`: `(runner, harness)`.
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String>;
+    /// Ask Engram to discard this module's stream in a session
+    /// (`session.discard {sessionRef}`): the reply's result, or the refusal.
+    fn discard(&self, session_ref: String) -> Discarding;
+}
+
+/// The answer [`Host::discard`] waits for.
+pub(crate) type Discarding = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<serde_json::Value, crate::client::DoorRefusal>>
+            + Send,
+    >,
+>;
+
+/// How long one `session.discard` may take.
+const DISCARD_BUDGET: Duration = Duration::from_secs(10);
+
+/// Engram refusals that mean "try again later" (its session writer
+/// contract): the session is reserved by an unreleased cut, the stream's
+/// history is still being verified, or the door is not serving.
+const DISCARD_RETRY: &[&str] = &["trim_cut_reserved", "lease_acquiring", "unavailable"];
+
+/// The Engram session ref of a chat held under `runner` and `harness`.
+pub(crate) fn engram_ref(runner: &str, harness: &str, session: &str) -> String {
+    cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+        runner,
+        harness,
+        session,
+    })
 }
 
 /// The wait [`Host::stop`] returns.
@@ -149,6 +177,8 @@ pub(crate) struct Retire<R, H> {
     warned: Mutex<HashSet<String>>,
     /// The list of retired agents was found unreadable since start.
     list_warned: AtomicBool,
+    /// An Engram discard got an answer this build does not know since start.
+    discard_warned: AtomicBool,
     repeat_after: Duration,
     /// Wall-clock milliseconds, for the displayed `gone_seen_at` only.
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
@@ -181,9 +211,52 @@ impl<R: Registry, H: Host> Retire<R, H> {
             next_sighting: AtomicU64::new(1),
             warned: Mutex::default(),
             list_warned: AtomicBool::new(false),
+            discard_warned: AtomicBool::new(false),
             repeat_after,
             clock,
         })
+    }
+
+    /// Ask Engram to discard this module's stream in every session of a
+    /// deleted chat that still waits for it. A discard never blocks or undoes
+    /// the local delete: one refused or unanswered stays pending and is asked
+    /// again at the next start or marker change. A session where this module
+    /// wrote no stream answers success with floor 0, so no record of which
+    /// sessions have a stream is kept.
+    pub(crate) async fn discard_pending(&self) {
+        let pending = match on_writer(&self.host, |conn| {
+            rows::pending_discards(conn).map_err(|e| e.to_string())
+        })
+        .await
+        {
+            Ok(pending) => pending,
+            Err(error) => {
+                tracing::warn!(%error, "ck-mc: retire: reading the Engram discards still to do failed; they are tried at the next check");
+                return;
+            }
+        };
+        for (session, refs) in pending {
+            for session_ref in refs {
+                let answer = tokio::time::timeout(DISCARD_BUDGET, self.host.discard(session_ref.clone()))
+                    .await
+                    .unwrap_or_else(|_| Err(crate::client::DoorRefusal::unavailable("no answer in time")));
+                match discard_outcome(&answer) {
+                    Discard::Done => {
+                        let (session, session_ref) = (session.clone(), session_ref.clone());
+                        let _ = on_writer(&self.host, move |conn| {
+                            rows::discarded(conn, &session, &session_ref).map_err(|e| e.to_string())
+                        })
+                        .await;
+                    }
+                    Discard::Later => {}
+                    Discard::Unrecognised(why) => {
+                        if !self.discard_warned.swap(true, Ordering::SeqCst) {
+                            tracing::warn!(session = %session, reason = %why, "ck-mc: retire: Engram did not discard a deleted chat's stream and gave an answer this build does not know; it stays pending and is asked again at the next start or change");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Entorhinal's agent-identity marker changed: check again. A change
@@ -223,6 +296,7 @@ impl<R: Registry, H: Host> Retire<R, H> {
     pub(crate) async fn check(self: &Arc<Self>) {
         // A delete cut off by a restart or an error is finished first.
         self.resume().await;
+        self.discard_pending().await;
         let agents = match self.agents_to_ask().await {
             Ok(agents) => agents,
             Err(error) => {
@@ -659,6 +733,10 @@ impl<R: Registry, H: Host> Retire<R, H> {
             let listed = listed_harnesses.clone();
             let now = now_ms();
             on_writer(&self.host, move |conn| {
+                let mut refs: BTreeSet<String> = holders
+                    .iter()
+                    .map(|(runner, harness)| engram_ref(runner, harness, &session))
+                    .collect();
                 let mut held: BTreeSet<String> =
                     holders.into_iter().map(|(_, harness)| harness).collect();
                 held.extend(
@@ -672,6 +750,17 @@ impl<R: Registry, H: Host> Retire<R, H> {
                 match decision {
                     decide::Decision::Delete => {
                         rows::begin_delete(&tx, &session, &agent, now).map_err(|e| e.to_string())?;
+                        // Engram is asked to discard this module's stream in
+                        // every session the chat was held in, once it is
+                        // deleted ([`Retire::discard_pending`]).
+                        refs.extend(
+                            rows::stamps(&tx, &session)
+                                .map_err(|e| e.to_string())?
+                                .into_iter()
+                                .map(|(runner, harness, _)| engram_ref(&runner, &harness, &session)),
+                        );
+                        let refs: Vec<String> = refs.into_iter().collect();
+                        rows::record_discards(&tx, &session, &refs).map_err(|e| e.to_string())?;
                     }
                     decide::Decision::LeaveStored(reason) => {
                         rows::leave_stored(&tx, &session, &agent, reason, now)
@@ -754,6 +843,30 @@ impl<R: Registry, H: Host> Retire<R, H> {
         );
         // A per-chat follow-up after the local delete is recorded here.
         Ok(())
+    }
+}
+
+/// What one `session.discard` answer means.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Discard {
+    /// Discarded (`{floor}`).
+    Done,
+    /// A refusal Engram's contract says to retry later.
+    Later,
+    /// An answer this build does not know (an unknown method among them):
+    /// kept pending.
+    Unrecognised(String),
+}
+
+/// Classify a `session.discard` answer.
+pub(crate) fn discard_outcome(
+    answer: &Result<serde_json::Value, crate::client::DoorRefusal>,
+) -> Discard {
+    match answer {
+        Ok(result) if result.get("floor").is_some_and(serde_json::Value::is_u64) => Discard::Done,
+        Ok(result) => Discard::Unrecognised(format!("a reply without a floor: {result}")),
+        Err(refusal) if DISCARD_RETRY.contains(&refusal.code.as_str()) => Discard::Later,
+        Err(refusal) => Discard::Unrecognised(format!("refused {}: {}", refusal.code, refusal.message)),
     }
 }
 
@@ -846,6 +959,7 @@ pub(crate) struct ModuleHost {
     pub store: Option<Arc<crate::store::Store>>,
     pub gate: Arc<crate::agent_data::gate::Gate>,
     pub stop: Box<dyn Fn(&str) -> Stopped + Send + Sync>,
+    pub discard: Box<dyn Fn(String) -> Discarding + Send + Sync>,
 }
 
 impl Host for ModuleHost {
@@ -890,5 +1004,9 @@ impl Host for ModuleHost {
             Some(store) => store.session_holders(session),
             None => Ok(Vec::new()),
         }
+    }
+
+    fn discard(&self, session_ref: String) -> Discarding {
+        (self.discard)(session_ref)
     }
 }
