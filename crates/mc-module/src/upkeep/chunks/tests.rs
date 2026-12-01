@@ -103,6 +103,93 @@ fn row_dump(db: &ContextDb, id: i64) -> Vec<String> {
     })
 }
 
+fn cursor(db: &ContextDb, project: &str) -> Option<i64> {
+    db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key = ?1",
+            [format!("ck_mc_chunk_cursor:{project}")],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap()
+    })
+}
+
+#[tokio::test]
+async fn fleet_join_moves_the_chunk_cursor_without_reembedding_current_windows() {
+    for keep_cursor in [false, true] {
+        let (_dir, db) = database();
+        let (provider, inputs) = endpoint(Box::new(|| {})).await;
+        let owned = || {
+            (0..=10)
+                .map(|i| ("opencode".into(), format!("managed-{i}")))
+                .collect()
+        };
+        let last = (0..10)
+            .map(|i| {
+                compartment(
+                    &db,
+                    &format!("managed-{i}"),
+                    &format!("Indexed summary {i}."),
+                )
+            })
+            .last()
+            .unwrap();
+        let next = compartment(&db, "managed-10", "A new summary after the cursor.");
+        assert_eq!(embed(&db, "project", &provider, &|| 1, &owned).await, 10);
+        assert_eq!(cursor(&db, "project"), Some(last));
+        assert_eq!(inputs.lock().unwrap().len(), 10);
+        inputs.lock().unwrap().clear();
+
+        crate::legacy_projects::joins::apply_project_join_for_test(&db, "project", "pj-joined");
+        if keep_cursor {
+            assert_eq!(cursor(&db, "pj-joined"), Some(last));
+            assert_eq!(cursor(&db, "project"), None);
+        } else {
+            db.with_connection(|conn| {
+                conn.execute(
+                    "DELETE FROM schema_migrations_meta WHERE key = 'ck_mc_chunk_cursor:pj-joined'",
+                    [],
+                )
+            })
+            .unwrap();
+        }
+        let saved = embed(&db, "pj-joined", &provider, &|| 2, &owned).await;
+        let requests = inputs.lock().unwrap();
+        println!("chunk upkeep (cursor carried: {keep_cursor}): {} embedding requests, {saved} chunks saved", requests.len());
+        if keep_cursor {
+            assert_eq!(cursor(&db, "pj-joined"), Some(next));
+            assert_eq!(saved, 1);
+            assert_eq!(
+                *requests,
+                [vec!["History\nA new summary after the cursor.".to_owned()]]
+            );
+        } else {
+            assert_eq!(cursor(&db, "pj-joined"), Some(last));
+            assert_eq!(saved, 0);
+            assert!(requests.is_empty());
+        }
+    }
+}
+
+#[test]
+fn fleet_join_keeps_the_earlier_chunk_cursor_when_both_projects_have_one() {
+    for (old, new) in [("9", "20"), ("20", "9")] {
+        let (_dir, db) = database();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO schema_migrations_meta(key, value)
+             VALUES ('ck_mc_chunk_cursor:project', ?1), ('ck_mc_chunk_cursor:pj-joined', ?2)",
+                [old, new],
+            )
+        })
+        .unwrap();
+        crate::legacy_projects::joins::apply_project_join_for_test(&db, "project", "pj-joined");
+        assert_eq!(cursor(&db, "pj-joined"), Some(9));
+        assert_eq!(cursor(&db, "project"), None);
+    }
+}
+
 #[tokio::test]
 async fn upkeep_chunk_rows_match_search_and_leave_standalone_sessions_untouched() {
     let (_dir, db) = database();

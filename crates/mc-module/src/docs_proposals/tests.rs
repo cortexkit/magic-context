@@ -132,12 +132,39 @@ fn events_get_serves_the_stored_body_in_every_state() {
     // Published: the time shows.
     fixture
         .db
-        .with_connection(|conn| mark_published(conn, id, 42))
+        .with_connection(|conn| mark_published(conn, &by_id(conn, id)?.unwrap(), 42))
         .unwrap();
     assert_eq!(
         events_get(&fixture, params).unwrap()["result"]["published_at"],
         42
     );
+}
+
+#[test]
+fn fleet_join_publish_ack_requires_both_the_sent_project_and_the_sent_body() {
+    let (fixture, id) = proposed();
+    let sent = fixture.proposal(id);
+    fixture.db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE docs_proposals SET project = 'pj-changed' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        mark_published(conn, &sent, 1).unwrap();
+        assert_eq!(by_id(conn, id).unwrap().unwrap().published_at, None);
+
+        conn.execute(
+            "UPDATE docs_proposals SET project = ?2, body = '{}' WHERE id = ?1",
+            params![id, sent.project],
+        )
+        .unwrap();
+        mark_published(conn, &sent, 2).unwrap();
+        let changed = by_id(conn, id).unwrap().unwrap();
+        assert_eq!(changed.published_at, None);
+
+        mark_published(conn, &changed, 3).unwrap();
+        assert_eq!(by_id(conn, id).unwrap().unwrap().published_at, Some(3));
+    });
 }
 
 #[test]

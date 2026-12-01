@@ -201,13 +201,35 @@ pub(crate) fn unpublished(conn: &Connection, limit: usize) -> rusqlite::Result<V
     .collect()
 }
 
-/// Record that the notice of proposal `id` is on the bus, at `now`.
-pub(crate) fn mark_published(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<()> {
+/// Acknowledge only the notice we sent. If its project or body changed
+/// while the notice was in flight, leave the new version for the next round.
+pub(crate) fn mark_published(conn: &Connection, sent: &Proposal, now: i64) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE docs_proposals SET published_at = ?2 WHERE id = ?1 AND published_at IS NULL",
-        params![id, now],
+        "UPDATE docs_proposals SET published_at = ?2
+           WHERE id = ?1 AND published_at IS NULL AND project = ?3 AND body = ?4",
+        params![sent.id, now, sent.project, sent.body],
     )
     .map(drop)
+}
+
+/// Move a proposal without changing the bytes of a notice already published.
+pub(crate) fn move_joined(conn: &Connection, id: i64, to: &str, now: i64) -> rusqlite::Result<()> {
+    // The target's pending proposal wins its unique slot. Keep the source
+    // proposal as a stale record instead of deleting it on collision.
+    conn.execute(
+        "UPDATE docs_proposals SET status = 'stale', status_at = ?3
+         WHERE id = ?1 AND status = 'pending'
+           AND EXISTS (SELECT 1 FROM docs_proposals WHERE project = ?2 AND status = 'pending')",
+        params![id, to, now],
+    )?;
+    conn.execute(
+        "UPDATE docs_proposals SET project = ?2,
+           body = CASE WHEN published_at IS NULL AND status = 'pending'
+                       THEN json_set(body, '$.project_id', ?2) ELSE body END
+         WHERE id = ?1",
+        params![id, to],
+    )?;
+    Ok(())
 }
 
 /// The event body of a proposal: what the app read shows of it (its id,

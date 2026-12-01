@@ -6,6 +6,27 @@ use crate::chunk_embedding::{self, FtsRow, Window};
 const COMPARTMENTS_PER_RUN: i64 = 10;
 const VECTOR_BATCH: usize = 16;
 
+fn cursor_key(project: &str) -> String {
+    format!("ck_mc_chunk_cursor:{project}")
+}
+
+/// Move the scan position after the project's chunk rows have reached the
+/// target. The lower position keeps work between the two cursors in the next
+/// sweep; rechecking a chunk with matching hashes does not re-embed it.
+pub(crate) fn move_chunk_cursor(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<()> {
+    let from = cursor_key(from);
+    let to = cursor_key(to);
+    if conn.execute(
+        "INSERT INTO schema_migrations_meta(key, value)
+         SELECT ?2, value FROM schema_migrations_meta WHERE key = ?1
+         ON CONFLICT(key) DO UPDATE SET value = MIN(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER))",
+        params![from, to],
+    )? != 0 {
+        conn.execute("DELETE FROM schema_migrations_meta WHERE key = ?1", [&from])?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Source {
     id: i64,
@@ -125,7 +146,7 @@ pub(super) async fn embed(
     if scope.is_empty() {
         return 0;
     }
-    let cursor_key = format!("ck_mc_chunk_cursor:{project}");
+    let cursor_key = cursor_key(project);
     let candidates = db.with_connection(|conn| -> rusqlite::Result<Vec<i64>> {
         let cursor: i64 = conn.query_row("SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key = ?1", [&cursor_key], |r| r.get(0)).optional()?.unwrap_or(0);
         let scope = serde_json::to_string(&scope).expect("session scope serializes");

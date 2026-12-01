@@ -186,6 +186,7 @@ pub(crate) async fn run_project_scoped(
 }
 
 mod chunks;
+pub(crate) use chunks::move_chunk_cursor;
 
 fn missing_root(project: &str, root: &Path) -> bool {
     // Removed worktrees can remain active until their last session expires.

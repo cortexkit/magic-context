@@ -586,7 +586,7 @@ pub(crate) async fn publish_pending(
                 "ck-mc: bus: a docs proposal notice was already on the bus"
             );
         }
-        db.with_connection(|conn| proposals::mark_published(conn, row.id, now_ms()))
+        db.with_connection(|conn| proposals::mark_published(conn, &row, now_ms()))
             .map_err(|error| format!("recording proposal {}'s notice: {error}", row.id))?;
         published += 1;
     }

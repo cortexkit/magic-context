@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, TransactionBehavior};
 
-use super::{pool, ContextDb, BETWEEN_BATCHES};
+use super::{pace, pool, ContextDb, BETWEEN_BATCHES};
 use crate::replica::join_outbox;
 use crate::replica::join_status::{FinishedJoin, IdChange, JoinStatus, JoinStatusReader, Kind};
 
@@ -31,13 +31,9 @@ pub(crate) fn recorded(conn: &Connection) -> rusqlite::Result<Vec<FinishedJoin>>
     .collect()
 }
 
-fn plan(old: &[FinishedJoin], current: &FinishedJoin) -> rusqlite::Result<Vec<IdChange>> {
+fn plan<'a>(joins: impl IntoIterator<Item = &'a FinishedJoin>) -> rusqlite::Result<Vec<IdChange>> {
     let mut links = BTreeMap::new();
-    for pair in old
-        .iter()
-        .chain([current])
-        .flat_map(|join| &join.id_changes)
-    {
+    for pair in joins.into_iter().flat_map(|join| &join.id_changes) {
         if pair.old_id.is_empty()
             || pair.new_id.is_empty()
             || pair.old_id == pair.new_id
@@ -70,6 +66,12 @@ fn plan(old: &[FinishedJoin], current: &FinishedJoin) -> rusqlite::Result<Vec<Id
         .collect()
 }
 
+pub(crate) fn is_project_alias(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<bool> {
+    Ok(plan(&recorded(conn)?)?
+        .iter()
+        .any(|pair| pair.kind == Kind::Project && pair.old_id == from && pair.new_id == to))
+}
+
 pub(super) enum Step {
     Moved { project: Option<String> },
     Settled { newly_applied: bool },
@@ -78,6 +80,9 @@ pub(super) enum Step {
 pub(super) struct Move<'a> {
     join: &'a FinishedJoin,
     pairs: Vec<(IdChange, pool::Progress)>,
+    cleanup_at: usize,
+    settling: bool,
+    pace: pace::Pace,
 }
 
 impl<'a> Move<'a> {
@@ -85,76 +90,171 @@ impl<'a> Move<'a> {
         let old = db.with_connection(|conn| recorded(conn))?;
         Ok(Self {
             join,
-            pairs: plan(&old, join)?
+            pairs: plan(old.iter().chain([join]))?
                 .into_iter()
                 .map(|pair| (pair, pool::Progress::default()))
                 .collect(),
+            cleanup_at: 0,
+            settling: false,
+            pace: pace::Pace::default(),
         })
     }
 
-    pub(super) fn step(&mut self, conn: &mut Connection, limit: usize) -> rusqlite::Result<Step> {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for (pair, progress) in &mut self.pairs {
-            // Legacy membership guards a local guess. A confirmed join has
-            // an authoritative target, including the target's workspace.
-            let batch = pool::move_batch(
-                &tx,
-                progress,
-                pool::Pair {
-                    from: &pair.old_id,
-                    to: &pair.new_id,
-                    join_kind: Some(pair.kind),
-                },
-                super::now_ms(),
-                limit,
-            )?;
-            if batch.count != 0 {
-                tx.commit()?;
-                let project = (pair.kind == Kind::Project).then(|| pair.new_id.clone());
+    fn step_with(
+        &mut self,
+        conn: &mut Connection,
+        fixed_limit: Option<usize>,
+        before_marker: impl FnOnce(),
+    ) -> rusqlite::Result<Step> {
+        loop {
+            let limit = fixed_limit.unwrap_or_else(|| self.pace.limit());
+            for (pair, progress) in &mut self.pairs {
+                let selected = progress.find(conn, &pair.old_id, Some(pair.kind), false, limit)?;
+                if selected.is_empty() {
+                    continue;
+                }
+                self.cleanup_at = 0;
+                self.settling = false;
+                // Legacy membership guards moves inferred from local
+                // folders. A confirmed join came from the identity registry,
+                // which already assigned the target and its workspace.
+                let (count, time) = pace::measured(Instant::now, || {
+                    let before = conn.total_changes();
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let batch = pool::move_batch(
+                        &tx,
+                        progress,
+                        pool::Pair {
+                            from: &pair.old_id,
+                            to: &pair.new_id,
+                            join_kind: Some(pair.kind),
+                        },
+                        super::now_ms(),
+                        &selected,
+                    )?;
+                    let work = batch.work(tx.total_changes() - before);
+                    tx.commit()?;
+                    Ok((batch.count, work))
+                })?;
+                self.pace.observe(time);
+                let project =
+                    (count != 0 && pair.kind == Kind::Project).then(|| pair.new_id.clone());
                 return Ok(Step::Moved { project });
             }
-            if pair.kind == Kind::Project
-                && join_outbox::clean_step(&tx, &pair.old_id, &pair.new_id, limit)?
-            {
-                tx.commit()?;
-                return Ok(Step::Moved {
-                    project: Some(pair.new_id.clone()),
-                });
+            if self.settling {
+                break;
             }
+            while let Some((pair, _)) = self.pairs.get(self.cleanup_at) {
+                if pair.kind != Kind::Project {
+                    self.cleanup_at += 1;
+                    continue;
+                }
+                let limit = fixed_limit.unwrap_or_else(|| self.pace.limit());
+                let (changed, time) = pace::measured(Instant::now, || {
+                    let before = conn.total_changes();
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    crate::upkeep::move_chunk_cursor(&tx, &pair.old_id, &pair.new_id)?;
+                    let cleaned = join_outbox::clean_step(&tx, &pair.old_id, &pair.new_id, limit)?;
+                    let changes = tx.total_changes() - before;
+                    let work = match cleaned {
+                        Some((table, rows)) => pace::Work::new(vec![table.into()], rows, changes),
+                        None if changes != 0 => {
+                            pace::Work::new(vec!["schema_migrations_meta".into()], 0, changes)
+                        }
+                        None => pace::Work::new(
+                            vec!["replica_ids".into(), "replica_outbox".into()],
+                            0,
+                            changes,
+                        ),
+                    };
+                    tx.commit()?;
+                    Ok((cleaned.is_some(), work))
+                })?;
+                self.pace.observe(time);
+                if changed {
+                    return Ok(Step::Moved {
+                        project: Some(pair.new_id.clone()),
+                    });
+                }
+                self.cleanup_at += 1;
+            }
+            // A writer may have put a row behind a cursor while we walked.
+            // Scan from the beginning once the row and outbox work is done.
+            for (_, progress) in &mut self.pairs {
+                progress.restart_scan();
+            }
+            self.settling = true;
         }
-        // The last check and the marker must be indivisible: the replica
-        // opens on the marker and must never observe it ahead of the edits.
-        let newly_applied = !applied(&tx, self.join)?;
-        if newly_applied {
-            tx.execute(
-                "INSERT INTO context_store_meta(key, value) VALUES (?1, ?2)",
-                params![
-                    key(self.join),
-                    serde_json::to_string(self.join).expect("a join serializes"),
-                ],
+        // The marker says the first move and outbox cleanup finished. A row
+        // written after the scan waits until the next round: the replica
+        // opens on the marker but claim and reset still skip old owners.
+        if applied(conn, self.join)? {
+            return Ok(Step::Settled {
+                newly_applied: false,
+            });
+        }
+        before_marker();
+        let (newly_applied, time) = pace::measured(Instant::now, || {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let written = tx.execute(
+                "INSERT INTO context_store_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+                params![key(self.join), serde_json::to_string(self.join).expect("a join serializes")],
             )?;
-        }
-        tx.commit()?;
+            tx.commit()?;
+            Ok((
+                written != 0,
+                pace::Work::new(vec!["context_store_meta".into()], 0, written as u64),
+            ))
+        })?;
+        self.pace.observe(time);
         Ok(Step::Settled { newly_applied })
+    }
+
+    #[cfg(test)]
+    pub(super) fn step(&mut self, conn: &mut Connection, limit: usize) -> rusqlite::Result<Step> {
+        self.step_with(conn, Some(limit), || {})
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct Timing {
     pub total: Duration,
     pub longest: Duration,
+    pub(super) longest_work: pace::Work,
+    pub(super) over_100_ms: usize,
+}
+
+impl std::fmt::Debug for Timing {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("JoinTiming")
+            .field("total", &self.total)
+            .field("longest", &self.longest)
+            .field("slowest_tables", &self.longest_work.tables)
+            .field("slowest_source_rows", &self.longest_work.source_rows)
+            .field(
+                "slowest_dependent_and_auxiliary_row_changes",
+                &self.longest_work.dependent_and_auxiliary_row_changes,
+            )
+            .field("transactions_over_100_ms", &self.over_100_ms)
+            .finish()
+    }
 }
 
 pub(crate) fn apply(db: &ContextDb, join: &FinishedJoin) -> rusqlite::Result<Timing> {
+    apply_with(db, join, || {})
+}
+
+pub(crate) fn apply_with(
+    db: &ContextDb,
+    join: &FinishedJoin,
+    before_marker: impl FnOnce(),
+) -> rusqlite::Result<Timing> {
     let started = Instant::now();
     let mut movement = Move::new(db, join)?;
-    let mut longest = Duration::ZERO;
+    let mut before_marker = Some(before_marker);
     loop {
         let step = db.with_connection(|conn| {
-            let before = Instant::now();
-            let step = movement.step(conn, pool::BATCH);
-            longest = longest.max(before.elapsed());
-            step
+            movement.step_with(conn, None, || before_marker.take().expect("mark once")())
         })?;
         match step {
             Step::Moved { project } => {
@@ -169,11 +269,30 @@ pub(crate) fn apply(db: &ContextDb, join: &FinishedJoin) -> rusqlite::Result<Tim
                 }
                 return Ok(Timing {
                     total: started.elapsed(),
-                    longest,
+                    longest: movement.pace.longest.elapsed,
+                    longest_work: movement.pace.longest.work,
+                    over_100_ms: movement.pace.over_100_ms,
                 });
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn apply_project_join_for_test(db: &ContextDb, from: &str, to: &str) {
+    apply(
+        db,
+        &FinishedJoin {
+            hub_id: "cd".repeat(32),
+            done_at_ms: 700,
+            id_changes: vec![IdChange {
+                kind: Kind::Project,
+                old_id: from.into(),
+                new_id: to.into(),
+            }],
+        },
+    )
+    .unwrap();
 }
 
 #[cfg(test)]

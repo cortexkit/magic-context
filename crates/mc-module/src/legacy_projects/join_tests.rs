@@ -50,6 +50,121 @@ fn count(conn: &Connection, sql: &str, key: &str) -> i64 {
     conn.query_row(sql, [key], |r| r.get(0)).unwrap()
 }
 
+#[test]
+fn fleet_join_settle_scan_finds_a_row_inserted_behind_the_walk() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let db = ContextDb::create_for_tests(&path).unwrap();
+    let other = Connection::open(&path).unwrap();
+    other.execute("INSERT INTO notes (id, type, content, project_path, created_at, updated_at) VALUES (10, 'smart', 'first', ?1, 1, 1)", [OLD]).unwrap();
+    let stamp = join();
+    let mut movement = joins::Move::new(&db, &stamp).unwrap();
+    assert!(matches!(
+        db.with_connection(|conn| movement.step(conn, 1)).unwrap(),
+        joins::Step::Moved { .. }
+    ));
+    other.execute("INSERT INTO notes (id, type, content, project_path, created_at, updated_at) VALUES (5, 'smart', 'late', ?1, 1, 1)", [OLD]).unwrap();
+    assert!(matches!(
+        db.with_connection(|conn| movement.step(conn, 1)).unwrap(),
+        joins::Step::Moved { .. }
+    ));
+    assert!(!joins::applied(&other, &stamp).unwrap());
+    assert_eq!(
+        count(
+            &other,
+            "SELECT count(*) FROM notes WHERE project_path = ?1",
+            NEW
+        ),
+        2
+    );
+    assert!(matches!(
+        db.with_connection(|conn| movement.step(conn, 1)).unwrap(),
+        joins::Step::Settled {
+            newly_applied: true
+        }
+    ));
+}
+
+#[test]
+#[ignore = "file-store timing with large filing ledgers"]
+fn fleet_join_measure_filing_ledger_batches() {
+    use std::{
+        collections::BTreeMap,
+        time::{Duration, Instant},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        conn.execute_batch(&format!(
+            "BEGIN;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 50000)
+             INSERT INTO memory_decision_receipts (decision_key, project_path, receipt_json, resolved_at)
+               SELECT 'decision-' || i, CASE WHEN i <= 6000 THEN 'other' ELSE '{OLD}' END,
+                      json_object('state', 'applied', 'reason', 'synthetic data'), i FROM n;
+             INSERT INTO memory_journal (project_path, decision_key, operation, receipt_json, applied_at, before_json, after_json)
+               SELECT project_path, decision_key, 'new', receipt_json, resolved_at,
+                      json_object('text', printf('%03072d', resolved_at)),
+                      json_object('text', printf('%03072d', resolved_at)) FROM memory_decision_receipts;
+             COMMIT;"
+        )).unwrap();
+    });
+    let total = Instant::now();
+    let mut longest = BTreeMap::<String, Duration>::new();
+    let mut progress = pool::Progress::default();
+    let mut discovery = Duration::ZERO;
+    loop {
+        let result = db.with_connection(|conn| {
+            let started = Instant::now();
+            let selected = progress
+                .find(conn, OLD, Some(Kind::Project), false, pool::BATCH)
+                .unwrap();
+            discovery += started.elapsed();
+            if selected.is_empty() {
+                return None;
+            }
+            let started = Instant::now();
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let batch = pool::move_batch(
+                &tx,
+                &mut progress,
+                pool::Pair {
+                    from: OLD,
+                    to: NEW,
+                    join_kind: Some(Kind::Project),
+                },
+                701,
+                &selected,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            Some((batch, started.elapsed()))
+        });
+        let Some((batch, elapsed)) = result else {
+            break;
+        };
+        for table in batch.rows[NEW].keys() {
+            let max = longest.entry(table.clone()).or_default();
+            *max = (*max).max(elapsed);
+        }
+    }
+    println!(
+        "filing ledger batches: {:?} total (no pauses), {discovery:?} plain reads, {:?} longest writes by table",
+        total.elapsed(),
+        longest
+    );
+    db.with_connection(|conn| {
+        for table in ["memory_journal", "memory_decision_receipts"] {
+            let sql = format!("SELECT count(*) FROM {table} WHERE project_path = ?1");
+            assert_eq!(count(conn, &sql, NEW), 44_000);
+            assert_eq!(count(conn, &sql, OLD), 0);
+            assert_eq!(count(conn, &sql, "other"), 6_000);
+        }
+    });
+}
+
 #[tokio::test]
 async fn fleet_join_moves_project_and_agent_rows_at_start_and_keeps_history() {
     let dir = tempfile::tempdir().unwrap();

@@ -40,6 +40,7 @@ mod join_tests;
 pub(crate) mod joins;
 mod key;
 mod memories;
+mod pace;
 mod pool;
 mod store;
 pub(crate) use store::keys_with_rows;
@@ -322,13 +323,17 @@ fn settle(
 ) -> Settled {
     let mut settled = Settled::default();
     let mut progress = pool::Progress::default();
+    let mut pace = pace::Pace::default();
     loop {
         let step = db.with_connection(|conn| match projects.first() {
             Some(project) if projects.len() == 1 => {
-                pool::move_step(conn, &mut progress, key, project, group, now, pool::BATCH)
+                pool::move_step(conn, &mut progress, key, project, group, now, pace.limit())
             }
-            _ => pool::copy_step(conn, &mut progress, key, projects, now, pool::BATCH),
+            _ => pool::copy_step(conn, &mut progress, key, projects, now, pace.limit()),
         });
+        if let Some(transaction) = progress.transaction.take() {
+            pace.observe(transaction);
+        }
         match step {
             Ok(pool::Outcome::Done(batch)) => {
                 for (project, rows) in batch {

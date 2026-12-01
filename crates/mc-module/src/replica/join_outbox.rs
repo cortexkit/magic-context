@@ -72,7 +72,7 @@ pub(crate) fn clean_step(
     old: &str,
     new: &str,
     limit: usize,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<Option<(&'static str, usize)>> {
     let ids: Vec<(String, String, Option<String>)> = tx.prepare_cached(
         "SELECT global_id, kind, level FROM replica_ids
           WHERE owner = ?1 AND subject IS NOT NULL AND (kind = 'primer' OR (kind = 'memory' AND level = 'project'))
@@ -80,6 +80,7 @@ pub(crate) fn clean_step(
     )?.query_map(params![old, limit as i64], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
       .collect::<rusqlite::Result<_>>()?;
     if !ids.is_empty() {
+        let count = ids.len();
         for (global, kind, level) in ids {
             let subject = wire::subject(&kind, level.as_deref(), new)
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
@@ -88,7 +89,7 @@ pub(crate) fn clean_step(
             )?
             .execute(params![global, new, subject])?;
         }
-        return Ok(true);
+        return Ok(Some(("replica_ids", count)));
     }
 
     type Entry = (i64, String, i64, Option<String>, bool);
@@ -111,7 +112,7 @@ pub(crate) fn clean_step(
                 .execute([id])?;
         }
     }
-    Ok(!entries.is_empty())
+    Ok((!entries.is_empty()).then_some(("replica_outbox", entries.len())))
 }
 
 fn replace_delete(

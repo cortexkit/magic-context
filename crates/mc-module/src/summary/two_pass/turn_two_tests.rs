@@ -1191,6 +1191,66 @@ async fn send_reply_contract_recovered_turn_two_applies_the_paused_runs_reply_on
 }
 
 #[tokio::test(start_paused = true)]
+async fn fleet_join_recovers_an_unfinished_filing_stage_by_its_original_key() {
+    use crate::summary::run::never_ran_tests::{
+        active, completed, restart_reply, restart_result, Client,
+    };
+    let (_dir, db, mut job) = store_with_candidates();
+    let mut before = Client::new(vec![active()], vec![]);
+    before.lose_ack_at = Some(1);
+    assert_eq!(run(&before, &db, &job).await, Outcome::InFlight);
+    let stage = before.sends.lock().unwrap()[0].1.send_id.clone();
+    assert_eq!(
+        serde_json::from_str::<Value>(&stage).unwrap()[0],
+        job.project
+    );
+
+    crate::legacy_projects::joins::apply_project_join_for_test(&db, &job.project, "pj-joined");
+    job.project = "pj-joined".into();
+    assert_eq!(
+        ledger(&db).0,
+        vec![("in_flight".into(), 0, Some(stage.clone())); 2]
+    );
+    db.with_connection(|conn| {
+        let moved: String = conn
+            .query_row(
+                "SELECT project_path FROM memory_stage_attempts WHERE stage_key = ?1",
+                [&stage],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved, job.project);
+    });
+
+    let reply = json!({"result": {"step": "turn_two", "decisions": [
+        {"fact_id": 1, "action": "new", "check": "new fact"},
+        {"fact_id": 2, "action": "new", "check": "new fact"}
+    ]}})
+    .to_string();
+    let after = Client::new(
+        vec![restart_reply()],
+        vec![restart_result(), completed(reply)],
+    );
+    for _ in 0..2 {
+        assert_eq!(recover(&after, &db, &job).await.unwrap(), None);
+        assert_recovery_applied_once(&db);
+    }
+    let sends = after.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_same_send(&before.sends.lock().unwrap()[0], &sends[0]);
+    db.with_connection(|conn| {
+        let owners: Vec<String> = conn
+            .prepare("SELECT owner_id FROM memories ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(owners, [job.project.as_str(), job.project.as_str()]);
+    });
+}
+
+#[tokio::test(start_paused = true)]
 async fn send_reply_contract_recovered_fact_check_applies_the_paused_runs_verdict_once() {
     use crate::summary::run::never_ran_tests::{
         active, completed, restart_reply, restart_result, Client,

@@ -37,27 +37,8 @@ const MEMORY_LINKS: &[(&str, &str, &str)] = &[
     ("memory_conflict_links", "left_id", "right_id"),
 ];
 
-fn memories_table(conn: &Connection) -> rusqlite::Result<Table> {
+pub(super) fn memories_table(conn: &Connection) -> rusqlite::Result<Table> {
     shape(conn, "memories", "owner_id", None)
-}
-
-/// The next `limit` memories of the project at a key, by id.
-pub(super) fn batch(
-    conn: &Connection,
-    level: &str,
-    owner: &str,
-    limit: usize,
-) -> rusqlite::Result<Vec<Row>> {
-    super::store::rows(
-        conn,
-        &memories_table(conn)?,
-        "level = ? AND owner_id = ? ORDER BY id LIMIT ?",
-        &[
-            Value::Text(level.to_owned()),
-            Value::Text(owner.to_owned()),
-            Value::Integer(limit as i64),
-        ],
-    )
 }
 
 /// What `to` held of its own before this pool reached it, which the 0.49

@@ -300,6 +300,44 @@ async fn fleet_join_replaces_a_frozen_snapshot_even_when_the_local_row_already_m
 }
 
 #[tokio::test]
+async fn fleet_join_write_between_settle_scan_and_marker_waits_for_the_next_round() {
+    let old_hub = InMemoryHub::named("previous stream");
+    let old = Computer::new(&old_hub, 1);
+    old.sync().await;
+    let dir = old.copy();
+    let writer = rusqlite::Connection::open(dir.path().join("context.db")).unwrap();
+    let new_hub = InMemoryHub::named("new stream");
+    let a = Computer::open(&new_hub, 1, dir);
+    let gate = gate(&a);
+    assert!(!gate.may_use_stream(Some(HUB)).await);
+
+    joins::apply_with(&a.db, &done(), || {
+        assert!(!joins::applied(&writer, &done()).unwrap());
+        writer.execute(
+            "INSERT INTO memories (level, owner_id, category, origin_category, content, normalized_hash,
+                                    first_seen_at, created_at, updated_at, last_seen_at)
+             VALUES ('project', ?1, 'swe:naming', 'NAMING', 'Written in the marker gap', ?2, 1, 1, 1, 1)",
+            rusqlite::params![OLD, crate::memory_writes::normalized_hash("Written in the marker gap")],
+        ).unwrap();
+    }).unwrap();
+    assert!(joins::applied(&writer, &done()).unwrap());
+    assert_eq!(owns(&a, OLD), 1);
+    assert!(gate.may_use_stream(Some(HUB)).await);
+    drain(&a, &gate).await;
+    assert!(new_hub.messages().is_empty());
+
+    joins::apply(&a.db, &done()).unwrap();
+    drain(&a, &gate).await;
+    assert_eq!(owns(&a, OLD), 0);
+    assert_eq!(owns(&a, NEW), 1);
+    assert_eq!(new_hub.messages().len(), 1);
+    assert_eq!(
+        new_hub.messages()[0].subject,
+        wire::subject("memory", Some("project"), NEW).unwrap()
+    );
+}
+
+#[tokio::test]
 async fn fleet_join_late_old_rows_do_not_starve_other_owners_or_get_queued_by_reset() {
     let old_hub = InMemoryHub::named("first stream");
     let old_machine = Computer::new(&old_hub, 1);

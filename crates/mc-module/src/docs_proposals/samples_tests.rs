@@ -50,7 +50,7 @@ fn in_state(state: &str) -> (Fixture, i64) {
     let (fixture, id) = proposed();
     fixture
         .db
-        .with_connection(|conn| mark_published(conn, id, PUBLISHED_AT))
+        .with_connection(|conn| mark_published(conn, &by_id(conn, id)?.unwrap(), PUBLISHED_AT))
         .unwrap();
     match state {
         PENDING => {}

@@ -175,6 +175,109 @@ fn copy_all(conn: &mut Connection, to: &[&str], limit: usize) -> Outcome {
 }
 
 #[test]
+fn all_batch_sizes_preserve_the_same_legacy_and_join_results() {
+    use super::joins::{Move, Step};
+    use crate::replica::join_status::{FinishedJoin, IdChange, Kind};
+    let mut baseline = None;
+    for limit in 1..=pool::BATCH {
+        let (_dir, db) = store();
+        let copied = db.with_connection(|conn| {
+            legacy_project(conn);
+            memory(conn, "pj-a", "The head is frozen between folds.", "active");
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 100)
+                 INSERT INTO notes (type, content, session_id, project_path, created_at, updated_at)
+                 SELECT 'smart', 'Test note ' || i, 'ses-1', ?1, 1, 1 FROM n",
+                [KEY],
+            )
+            .unwrap();
+            copy_all(conn, &["pj-a", "pj-b"], limit)
+        });
+        let stamp = FinishedJoin {
+            hub_id: "hub".into(),
+            done_at_ms: 8,
+            id_changes: vec![IdChange {
+                kind: Kind::Project,
+                old_id: "pj-a".into(),
+                new_id: "pj-fleet".into(),
+            }],
+        };
+        let mut movement = Move::new(&db, &stamp).unwrap();
+        db.with_connection(|conn| {
+            while matches!(movement.step(conn, limit).unwrap(), Step::Moved { .. }) {}
+            let dump = |sql| {
+                conn.prepare(sql).unwrap().query_map([], |r| r.get::<_, String>(0)).unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+            };
+            let result = (copied,
+                dump("SELECT json_array(owner_id, content, status, superseded_by_memory_id, seen_count) FROM memories ORDER BY id"),
+                dump("SELECT json_array(project_path, type, content) FROM notes ORDER BY project_path, content"),
+                dump("SELECT json_array(project_path, sha, model_id, hex(embedding)) FROM git_commit_embeddings ORDER BY project_path"),
+                dump("SELECT json_array(project_path, session_id) FROM session_projects ORDER BY session_id"),
+            );
+            if let Some(baseline) = &baseline {
+                assert_eq!(&result, baseline, "source-row cap {limit}");
+            } else {
+                baseline = Some(result);
+            }
+        });
+    }
+}
+
+#[test]
+fn a_table_walk_uses_the_last_rowid_even_while_earlier_rows_still_match() {
+    let (_dir, db) = store();
+    db.with_connection(|conn| {
+        let first = note(conn, "smart", KEY, "First row");
+        let second = note(conn, "smart", KEY, "Second row");
+        let table = store::shape(conn, "notes", "project_path", None).unwrap();
+        assert_eq!(
+            store::next_ids(conn, &table, "1", KEY, Some(first), 1).unwrap(),
+            [second]
+        );
+    });
+}
+
+#[test]
+fn a_selected_row_that_changed_owners_is_not_moved() {
+    let (_dir, db) = store();
+    db.with_connection(|conn| {
+        let id = note(conn, "smart", KEY, "The chosen row changed owners");
+        let mut progress = pool::Progress::default();
+        let selected = progress.find(conn, KEY, None, false, 1).unwrap();
+        assert_eq!(selected.len(), 1);
+        conn.execute(
+            "UPDATE notes SET project_path = 'pj-other' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        let moved = pool::move_batch(
+            &tx,
+            &mut progress,
+            pool::Pair {
+                from: KEY,
+                to: "pj-target",
+                join_kind: None,
+            },
+            1,
+            &selected,
+        )
+        .unwrap();
+        assert_eq!(moved.count, 0);
+        tx.commit().unwrap();
+        assert_eq!(
+            count(
+                conn,
+                "SELECT count(*) FROM notes WHERE project_path = ?1",
+                "pj-other"
+            ),
+            1
+        );
+    });
+}
+
+#[test]
 fn a_key_one_project_claims_moves_whole_and_a_rerun_moves_nothing() {
     let (_dir, db) = store();
     db.with_connection(|conn| {

@@ -123,6 +123,217 @@ async fn a_pending_proposal_is_published_once_and_marked() {
     assert_eq!(served["published_at"], json!(published_at));
 }
 
+const JOINED_PROJECT: &str = "pj-joined";
+
+fn get_proposal_event(
+    db: &ContextDb,
+    project: &str,
+    id: i64,
+) -> Result<Value, subc_protocol::ErrorBody> {
+    proposals::flow::events_get(
+        Some(db),
+        &json!({"event_key": format!("{project}:{id}"), "event_name": "docs_proposal", "version": 1}),
+    )
+}
+
+#[tokio::test]
+async fn fleet_join_publishes_an_unsent_proposal_once_under_the_new_project() {
+    let (fixture, id) = proposed();
+    let publisher = Recording::default();
+    crate::legacy_projects::joins::apply_project_join_for_test(
+        &fixture.db,
+        PROJECT,
+        JOINED_PROJECT,
+    );
+    fixture.db.with_connection(|conn| {
+        assert!(proposals::pending_of(conn, PROJECT).unwrap().is_none());
+        assert_eq!(
+            proposals::pending_of(conn, JOINED_PROJECT)
+                .unwrap()
+                .unwrap()
+                .id,
+            id
+        );
+    });
+    assert_eq!(
+        publish_pending(&fixture.db, &account(), &publisher)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        publish_pending(&fixture.db, &account(), &publisher)
+            .await
+            .unwrap(),
+        0
+    );
+    let sent = publisher.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1, format!("{JOINED_PROJECT}:{id}"));
+    assert_eq!(sent[0].3["project_id"], JOINED_PROJECT);
+    let served = get_proposal_event(&fixture.db, JOINED_PROJECT, id).unwrap();
+    let body = served["body"].as_str().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(body).unwrap()["project_id"],
+        JOINED_PROJECT
+    );
+    assert_eq!(ContentDigest::of_bytes(body.as_bytes()), sent[0].2);
+}
+
+#[tokio::test]
+async fn fleet_join_keeps_a_published_proposals_original_event_readable() {
+    let (fixture, id) = proposed();
+    let publisher = Recording::default();
+    assert_eq!(
+        publish_pending(&fixture.db, &account(), &publisher)
+            .await
+            .unwrap(),
+        1
+    );
+    let before = get_proposal_event(&fixture.db, PROJECT, id).unwrap();
+    crate::legacy_projects::joins::apply_project_join_for_test(
+        &fixture.db,
+        PROJECT,
+        JOINED_PROJECT,
+    );
+    assert_eq!(fixture.proposal(id).project, JOINED_PROJECT);
+    assert_eq!(
+        get_proposal_event(&fixture.db, PROJECT, id).unwrap(),
+        before
+    );
+    let new_key = get_proposal_event(&fixture.db, JOINED_PROJECT, id).unwrap();
+    assert_eq!(new_key["event_key"], format!("{JOINED_PROJECT}:{id}"));
+    assert_eq!(new_key["body"], before["body"]);
+    assert_eq!(
+        new_key["digest"],
+        publisher.sent.lock().unwrap()[0].2.to_string()
+    );
+    assert_eq!(
+        get_proposal_event(&fixture.db, "pj-unrelated", id)
+            .unwrap_err()
+            .code,
+        "event_not_visible"
+    );
+    assert_eq!(
+        publish_pending(&fixture.db, &account(), &publisher)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn fleet_join_stales_only_the_source_when_both_projects_have_pending_proposals() {
+    let (fixture, id) = proposed();
+    let target = fixture.db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO docs_proposals(project, created_at, checkout, base_commit,
+                changes_json, dropped_json, status, status_at, body)
+             VALUES (?1, 1, '/absent', 'tip', '[]', '[]', 'pending', 1, '{}')",
+            [JOINED_PROJECT],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    });
+    crate::legacy_projects::joins::apply_project_join_for_test(
+        &fixture.db,
+        PROJECT,
+        JOINED_PROJECT,
+    );
+    let source = fixture.proposal(id);
+    assert_eq!(source.project, JOINED_PROJECT);
+    assert_eq!(source.status, proposals::STALE);
+    assert!(source.status_at > source.created_at);
+    assert_eq!(fixture.proposal(target).status, proposals::PENDING);
+    let publisher = Recording::default();
+    assert_eq!(
+        publish_pending(&fixture.db, &account(), &publisher)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        publisher.sent.lock().unwrap()[0].1,
+        format!("{JOINED_PROJECT}:{target}")
+    );
+    assert!(fixture.proposal(id).published_at.is_none());
+}
+
+struct MoveDuringPublish<'a> {
+    db: &'a ContextDb,
+    sent: Recording,
+    lose_ack: bool,
+}
+
+#[async_trait]
+impl EventPublisher for MoveDuringPublish<'_> {
+    async fn publish(
+        &self,
+        subject: &str,
+        id: &str,
+        digest: ContentDigest,
+        headers: Headers,
+    ) -> Result<PublishReceipt, String> {
+        let receipt = self.sent.publish(subject, id, digest, headers).await?;
+        crate::legacy_projects::joins::apply_project_join_for_test(
+            self.db,
+            PROJECT,
+            JOINED_PROJECT,
+        );
+        if self.lose_ack {
+            return Err("ack_lost".into());
+        }
+        Ok(receipt)
+    }
+}
+
+#[tokio::test]
+async fn fleet_join_an_in_flight_or_lost_ack_does_not_suppress_the_corrected_notice() {
+    for lose_ack in [false, true] {
+        let (fixture, id) = proposed();
+        let racing = MoveDuringPublish {
+            db: &fixture.db,
+            sent: Recording::default(),
+            lose_ack,
+        };
+        let first = publish_pending(&fixture.db, &account(), &racing).await;
+        assert_eq!(
+            first,
+            if lose_ack {
+                Err("ack_lost".into())
+            } else {
+                Ok(1)
+            }
+        );
+        assert_eq!(fixture.proposal(id).published_at, None);
+
+        let publisher = Recording::default();
+        assert_eq!(
+            publish_pending(&fixture.db, &account(), &publisher)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            publish_pending(&fixture.db, &account(), &publisher)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(fixture.proposal(id).published_at.is_some());
+        let old = get_proposal_event(&fixture.db, PROJECT, id).unwrap();
+        let new = get_proposal_event(&fixture.db, JOINED_PROJECT, id).unwrap();
+        assert_ne!(
+            old["digest"],
+            racing.sent.sent.lock().unwrap()[0].2.to_string()
+        );
+        let sent = publisher.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1, format!("{JOINED_PROJECT}:{id}"));
+        assert_eq!(new["digest"], sent[0].2.to_string());
+    }
+}
+
 #[tokio::test]
 async fn the_in_memory_bus_takes_the_notice_and_a_retry_is_a_duplicate() {
     use cortexkit_bus_inmemory::{InMemoryBus, InMemoryConfig};

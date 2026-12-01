@@ -165,7 +165,8 @@ pub(super) fn shape(
     for (index, is_unique, partial) in indexes {
         // A partial index holds only some rows, so a lookup on its columns
         // alone could report a collision that isn't one and delete a row.
-        // None of the project-keyed tables has one.
+        // The docs proposal mover handles its partial index by staling a
+        // pending source only when the target's pending slot is taken.
         if !is_unique || partial {
             continue;
         }
@@ -244,9 +245,19 @@ pub(super) fn rows(
     filter: &str,
     params: &[Value],
 ) -> rusqlite::Result<Vec<Row>> {
+    matching_rows(conn, table, "", filter, params)
+}
+
+fn matching_rows(
+    conn: &Connection,
+    table: &Table,
+    index_hint: &str,
+    filter: &str,
+    params: &[Value],
+) -> rusqlite::Result<Vec<Row>> {
     let rowid = if table.keys.is_empty() { "rowid, " } else { "" };
     let mut statement = conn.prepare_cached(&format!(
-        "SELECT {rowid}* FROM {} WHERE {filter}",
+        "SELECT {rowid}* FROM {} {index_hint} WHERE {filter}",
         quoted(&table.name)
     ))?;
     let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
@@ -265,23 +276,58 @@ pub(super) fn run(
     conn.prepare_cached(sql)?.execute(params)
 }
 
-/// The next `limit` rows of `table` keyed `from` that `filter` selects, in
-/// rowid order.
-pub(super) fn batch(
+/// Find the next source ids before opening the write transaction. A table
+/// without an owner-leading index still walks each rowid range only once.
+pub(super) fn next_ids(
     conn: &Connection,
     table: &Table,
     filter: &str,
     from: &str,
+    after: Option<i64>,
     limit: usize,
+) -> rusqlite::Result<Vec<i64>> {
+    let tail = if after.is_some() {
+        "AND rowid > ?3"
+    } else {
+        ""
+    };
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT rowid FROM {} WHERE {} = ?1 AND ({filter}) {tail} ORDER BY rowid LIMIT ?2",
+        quoted(&table.name),
+        quoted(&table.column),
+    ))?;
+    let mut bound: Vec<&dyn rusqlite::ToSql> = vec![&from, &limit];
+    if let Some(after) = &after {
+        bound.push(after);
+    }
+    let found = statement
+        .query_map(bound.as_slice(), |row| row.get(0))?
+        .collect();
+    found
+}
+
+/// The selected ids may have changed owner while the writer was being
+/// acquired. Read the current rows, and only those still owned by `from`.
+pub(super) fn selected_rows(
+    conn: &Connection,
+    table: &Table,
+    filter: &str,
+    from: &str,
+    ids: &[i64],
 ) -> rusqlite::Result<Vec<Row>> {
-    rows(
+    matching_rows(
         conn,
         table,
+        "NOT INDEXED",
         &format!(
-            "{} = ? AND ({filter}) ORDER BY rowid LIMIT ?",
-            quoted(&table.column)
+            "rowid IN (SELECT value FROM json_each(?)) AND {} = ? AND ({filter}) ORDER BY rowid",
+            quoted(&table.column),
         ),
-        &[Value::Text(from.to_owned()), Value::Integer(limit as i64)],
+        &[
+            Value::Text(serde_json::to_string(ids).expect("ids serialize")),
+            Value::Text(from.to_owned()),
+        ],
     )
 }
 

@@ -183,12 +183,24 @@ pub(crate) fn events_get(db: Option<&ContextDb>, params: &Value) -> Result<Value
     };
     let db = db.ok_or_else(unavailable)?;
     let proposal = db
-        .with_connection(|conn| super::by_id(conn, id))
+        .with_connection(|conn| -> rusqlite::Result<_> {
+            let Some(proposal) = super::by_id(conn, id)? else {
+                return Ok(None);
+            };
+            // A flow may still hold the original key of a notice that went
+            // out before a join. Serve the same bytes and digest under it.
+            let visible = proposal.project == project
+                || crate::legacy_projects::joins::is_project_alias(
+                    conn,
+                    project,
+                    &proposal.project,
+                )?;
+            Ok(visible.then_some(proposal))
+        })
         .map_err(|error| {
             tracing::warn!(%error, "ck-mc: events_get failed");
             unavailable()
         })?
-        .filter(|proposal| proposal.project == project)
         .ok_or_else(not_visible)?;
     Ok(json!({
         "body": proposal.body,
