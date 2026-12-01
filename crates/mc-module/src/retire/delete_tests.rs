@@ -57,7 +57,6 @@ fn a_retire_deletes_the_sessions_rows_and_keeps_project_property_and_other_sessi
     let removed = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
     let after = dump(&conn);
     assert!(removed.rows > 0);
-    assert_eq!(removed.kept_rows, 0);
 
     // No session-keyed row of the retired session is left, except the
     // smart note, which belongs to the project.
@@ -151,7 +150,7 @@ fn every_deleted_tables_rows_were_seeded_so_the_test_above_proves_them() {
     let mut empty = Vec::new();
     for table in DELETED {
         let sql = match table.scope {
-            Scope::Harness(_) | Scope::Session | Scope::MessageText | Scope::SessionAndAgent => {
+            Scope::Harness(_) | Scope::Session | Scope::MessageText => {
                 format!("SELECT count(*) FROM \"{}\" WHERE session_id = ?1", table.name)
             }
             Scope::Publication | Scope::SourceSession => format!(
@@ -177,60 +176,35 @@ fn every_deleted_tables_rows_were_seeded_so_the_test_above_proves_them() {
     );
 }
 
+/// A chat goes whole: its rows under every harness, keyed by the chat id.
 #[test]
-fn a_harness_reach_delete_keeps_rows_keyed_by_the_chat_id_alone() {
+fn a_delete_removes_the_chat_under_every_harness() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());
     seed_session(&conn, GONE, HARNESS, 2);
     seed_session(&conn, GONE, "opencode", 2);
+    seed_session(&conn, OTHER, HARNESS, 2);
     let before = dump(&conn);
-    let target = crate::retire::delete::Target {
-        reach: crate::retire::delete::Reach::Harness,
-        ..everything(HARNESS, GONE)
-    };
-    let removed = delete_session(&mut conn, target).unwrap();
-    assert!(removed.kept_rows > 0);
-    let after = dump(&conn);
-    for table in DELETED {
-        let rows_before = before.get(table.name).cloned().unwrap_or_default();
-        let rows_after = after.get(table.name).cloned().unwrap_or_default();
-        match table.scope {
-            // Rows keyed by harness: only this harness's go.
-            Scope::Harness(_) => {
-                let opencode: Vec<&String> = rows_before
-                    .iter()
-                    .filter(|row| row.contains("'opencode'"))
-                    .collect();
-                let left: Vec<&String> = rows_after.iter().collect();
-                assert!(
-                    opencode.iter().all(|row| left.contains(row)),
-                    "{} lost a row of the other harness",
-                    table.name
-                );
-                assert!(
-                    !rows_after.iter().any(|row| {
-                        row.contains(&format!("'{HARNESS}'"))
-                            && mentions(row, GONE)
-                            && !row.contains("'smart'")
-                    }),
-                    "{} keeps a row of the retired harness",
-                    table.name
-                );
-            }
-            // The retired agent's observations go at any reach.
-            Scope::SessionAndAgent => {}
-            // Everything else names the session id alone and stays, apart
-            // from the counters the deleted rows' triggers bump.
-            _ if !matches!(
-                table.name,
-                "memory_stage_attempts" | "compartment_history_versions" | "session_meta"
-            ) =>
-            {
-                assert_eq!(rows_after, rows_before, "{}", table.name)
-            }
-            _ => {}
-        }
+    delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+    for (table, _) in session_tables(&conn) {
+        let left: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM \"{table}\" WHERE session_id = ?1"),
+                [GONE],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // The smart note stays, as project property.
+        let expected = i64::from(table == "notes");
+        assert_eq!(left, expected, "{table} keeps {left} rows of the chat");
     }
+    let after = dump(&conn);
+    let (mut kept_before, mut kept_after) = (others(&before), others(&after));
+    for table in WRITTEN_BY_THE_DELETE {
+        kept_before.remove(*table);
+        kept_after.remove(*table);
+    }
+    assert_eq!(kept_after, kept_before);
 }
 
 /// A delete cut off after any of its write transactions, then run again,
@@ -289,11 +263,16 @@ fn an_interrupted_delete_resumes_to_the_same_end_state() {
 }
 
 #[test]
-fn an_empty_session_id_is_refused() {
+fn an_empty_chat_id_or_agent_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());
     assert!(delete_session(&mut conn, everything(HARNESS, "")).is_err());
-    assert!(delete_session(&mut conn, everything("", GONE)).is_err());
+    assert!(delete_session(&mut conn, everything(HARNESS, "  ")).is_err());
+    let no_agent = crate::retire::delete::Target {
+        agent: " ",
+        ..everything(HARNESS, GONE)
+    };
+    assert!(delete_session(&mut conn, no_agent).is_err());
 }
 
 /// Every observation of the session goes, read by the review or not, and

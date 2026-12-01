@@ -113,11 +113,12 @@ pub fn check_rollback_context_114(path: &Path) -> Result<(), String> {
 
 /// Downgrade an existing store from schema 114 to 113, returning the number
 /// of `session_agent` rows dropped. Everything the retire feature wrote to
-/// the store goes: the table and its indexes, the fence triggers on the
-/// chat tables, and its records in `schema_migrations_meta` (this store's
-/// retire id, the attribution mark and saved scrub ids). A 113 build reads
-/// none of them, and a later 114 build starts the feature afresh. Every
-/// program using the store must be stopped.
+/// the store goes: its three tables (`session_agent`, `retire_chats`,
+/// `retire_agents`) with their indexes, the fence triggers on the chat
+/// tables when a delete left them, and its records in
+/// `schema_migrations_meta` (saved scrub ids). A 113 build reads none of
+/// them, and a later 114 build starts the feature afresh. Every program
+/// using the store must be stopped.
 pub fn rollback_context_114(path: &Path) -> Result<i64, String> {
     let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = conn
@@ -131,8 +132,10 @@ pub fn rollback_context_114(path: &Path) -> Result<i64, String> {
         tx.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{trigger}\""))
             .map_err(|error| error.to_string())?;
     }
-    tx.execute("DROP TABLE session_agent", [])
-        .map_err(|error| error.to_string())?;
+    for table in ["session_agent", "retire_chats", "retire_agents"] {
+        tx.execute_batch(&format!("DROP TABLE {table}"))
+            .map_err(|error| error.to_string())?;
+    }
     tx.execute(
         "DELETE FROM schema_migrations_meta WHERE key LIKE 'retire\\_%' ESCAPE '\\'",
         [],
@@ -156,16 +159,18 @@ fn check_rollback_114(conn: &Connection) -> Result<(), String> {
     if found != SESSION_AGENT_VERSION {
         return Err(format!("expected schema version 114, found {found}"));
     }
-    let has_table: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
-                            WHERE type = 'table' AND name = 'session_agent')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| error.to_string())?;
-    if !has_table {
-        return Err("session_agent is missing".into());
+    for table in ["session_agent", "retire_chats", "retire_agents"] {
+        let has_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+                                WHERE type = 'table' AND name = ?1)",
+                [table],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if !has_table {
+            return Err(format!("{table} is missing"));
+        }
     }
     Ok(())
 }

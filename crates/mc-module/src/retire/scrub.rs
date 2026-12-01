@@ -60,14 +60,9 @@ impl Material {
     }
 }
 
-/// The memory-sharing ids of the chat's observations the delete removes:
-/// every one of the chat when `all`, else only those `agent` wrote.
-pub(crate) fn observations(
-    conn: &Connection,
-    session: &str,
-    agent: &str,
-    all: bool,
-) -> rusqlite::Result<BTreeSet<String>> {
+/// The memory-sharing ids of the chat's observations, which the delete
+/// removes.
+pub(crate) fn observations(conn: &Connection, session: &str) -> rusqlite::Result<BTreeSet<String>> {
     // A store without memory sharing has no sharing ids.
     let shared: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memory_observations') WHERE name = 'global_id')
@@ -80,9 +75,9 @@ pub(crate) fn observations(
     }
     conn.prepare(
         "SELECT global_id FROM memory_observations
-          WHERE session_id = ?1 AND global_id IS NOT NULL AND (?3 OR agent_id = ?2)",
+          WHERE session_id = ?1 AND global_id IS NOT NULL",
     )?
-    .query_map(params![session, agent, all], |row| row.get(0))?
+    .query_map([session], |row| row.get(0))?
     .collect()
 }
 
@@ -118,8 +113,8 @@ pub(crate) fn replica_copies(
     Ok((outbox, passed))
 }
 
-fn key(harness: &str, session: &str) -> String {
-    format!("retire_scrub:{}", serde_json::json!([harness, session]))
+fn key(session: &str) -> String {
+    format!("retire_scrub:{}", serde_json::json!([session]))
 }
 
 /// The session's facts (of its publications, in any state) and
@@ -127,10 +122,9 @@ fn key(harness: &str, session: &str) -> String {
 /// cut-off run saved.
 pub(crate) fn collect(
     conn: &Connection,
-    harness: &str,
     session: &str,
 ) -> rusqlite::Result<Material> {
-    let mut material = saved(conn, harness, session)?.unwrap_or_default();
+    let mut material = saved(conn, session)?.unwrap_or_default();
     let mut facts = conn.prepare(
         "SELECT f.id, f.project_path FROM memory_pending_facts f WHERE f.publication_id IN
             (SELECT publication_id FROM memory_publications WHERE source_session_id = ?1)",
@@ -154,13 +148,12 @@ pub(crate) fn collect(
 /// What an earlier run saved for the session, if it did.
 pub(crate) fn saved(
     conn: &Connection,
-    harness: &str,
     session: &str,
 ) -> rusqlite::Result<Option<Material>> {
     let text: Option<String> = conn
         .query_row(
             "SELECT value FROM schema_migrations_meta WHERE key = ?1",
-            [key(harness, session)],
+            [key(session)],
             |row| row.get(0),
         )
         .optional()?;
@@ -170,7 +163,6 @@ pub(crate) fn saved(
 /// Save the material before any of it is deleted.
 pub(crate) fn save(
     conn: &Connection,
-    harness: &str,
     session: &str,
     material: &Material,
 ) -> rusqlite::Result<()> {
@@ -178,7 +170,7 @@ pub(crate) fn save(
         "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![
-            key(harness, session),
+            key(session),
             serde_json::to_string(material).expect("material is JSON")
         ],
     )
@@ -186,10 +178,10 @@ pub(crate) fn save(
 }
 
 /// Forget the saved material once every copy is cleared.
-pub(crate) fn forget(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<()> {
+pub(crate) fn forget(conn: &Connection, session: &str) -> rusqlite::Result<()> {
     conn.execute(
         "DELETE FROM schema_migrations_meta WHERE key = ?1",
-        [key(harness, session)],
+        [key(session)],
     )
     .map(|_| ())
 }
@@ -197,11 +189,10 @@ pub(crate) fn forget(conn: &Connection, harness: &str, session: &str) -> rusqlit
 /// The rows to clear: closed second-turn stages of other sessions that
 /// carried one of the material's facts or items, and closed decision checks
 /// of other sessions about one of its facts. Read without the write lock;
-/// `session` and `harness` name the retired session.
+/// `session` names the retired chat.
 pub(crate) fn closed(
     conn: &Connection,
     session: &str,
-    harness: &str,
     material: &Material,
 ) -> rusqlite::Result<(Vec<i64>, Vec<i64>)> {
     if material.is_empty() {
@@ -217,13 +208,13 @@ pub(crate) fn closed(
                 json_extract(request_json, '$.itemsHeldForAccount')
            FROM memory_stage_attempts
           WHERE stage = 'turn_two' AND state NOT IN {OPEN}
-            AND NOT (session_id = ?1 AND harness = ?2)
-            AND project_path IN (SELECT value FROM json_each(?3))
+            AND session_id <> ?1
+            AND project_path IN (SELECT value FROM json_each(?2))
             AND json_valid(request_json)
             AND (json_extract(request_json, '$.prompt') IS NOT NULL
                  OR (json_valid(reply_json) AND json_extract(reply_json, '$.text') IS NOT NULL))"
     ))?;
-    let mut rows = statement.query(params![session, harness, projects])?;
+    let mut rows = statement.query(params![session, projects])?;
     while let Some(row) = rows.next()? {
         let carried = carried(
             row.get::<_, Option<String>>(1)?.as_deref(),
@@ -242,11 +233,11 @@ pub(crate) fn closed(
         let facts = serde_json::to_string(&material.facts).expect("ids are JSON");
         conn.prepare(
             "SELECT rowid FROM memory_check_attempts
-              WHERE state <> 'in_flight' AND NOT (session_id = ?1 AND harness = ?2)
+              WHERE state <> 'in_flight' AND session_id <> ?1
                 AND json_valid(decision_key)
-                AND json_extract(decision_key, '$[1]') IN (SELECT value FROM json_each(?3))",
+                AND json_extract(decision_key, '$[1]') IN (SELECT value FROM json_each(?2))",
         )?
-        .query_map(params![session, harness, facts], |row| row.get(0))?
+        .query_map(params![session, facts], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?
     };
     Ok((stages, checks))
@@ -358,7 +349,7 @@ pub(crate) fn check_closed(conn: &Connection, check_key: &str) -> rusqlite::Resu
               WHERE c.check_key = ?1 AND c.state <> 'in_flight' AND json_valid(c.decision_key)
                 AND NOT EXISTS (SELECT 1 FROM memory_pending_facts f
                                  WHERE f.id = json_extract(c.decision_key, '$[1]'))
-                AND EXISTS (SELECT 1 FROM session_agent a WHERE a.state <> 'recorded')",
+                AND EXISTS (SELECT 1 FROM retire_chats r WHERE r.state IN ('deleting', 'deleted'))",
             [check_key],
             |row| row.get(0),
         )

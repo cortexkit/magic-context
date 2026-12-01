@@ -186,7 +186,7 @@ async fn a_chat_being_deleted_is_unknown_to_context_reads_and_left_out_of_app_li
             1,
         )
         .unwrap();
-        assert!(rows::begin_delete(&conn, &key, AGENT, 2, 5).unwrap());
+        assert!(rows::begin_delete(&conn, &key.session, AGENT, 5).unwrap());
         interrupt::after(1);
         let res = delete_session(&mut conn, everything(HARNESS, GONE));
         interrupt::clear();
@@ -211,9 +211,9 @@ async fn a_chat_being_deleted_is_unknown_to_context_reads_and_left_out_of_app_li
         agent_id: Some("agent-live".into()),
     };
     module.setup(sibling_route, setup_req).unwrap();
-    // A restarted module holds the chats `session_agent` says are being
-    // deleted before it serves anything.
-    module.hold_deleting_chats();
+    // A restarted module holds the chat ids a retire closed before it
+    // serves anything.
+    assert_eq!(module.hold_closed_chats().unwrap(), 1);
 
     // Context and app reads answer as for a chat the module does not hold.
     let refused = module
@@ -360,6 +360,12 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
                     }
                 }))
                 .unwrap())),
+                // The retired agent's listing names no chat: the stamp alone
+                // makes the chat a candidate.
+                "agent.sessions" => Some(Ok(serde_json::to_vec(&json!({
+                    "result": {"incarnation": "i", "next_cursor": null, "sessions": []}
+                }))
+                .unwrap())),
                 "context.session" => match self.context_session_answer.lock().unwrap().clone()? {
                     Ok(val) => Some(Ok(serde_json::to_vec(&json!({"result": val})).unwrap())),
                     Err(code) => Some(Err(EntorhinalRefusal {
@@ -489,11 +495,8 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
             let retire = Arc::clone(&retire);
             async move { retire.delete_agent(AGENT).await }
         });
-        while rows::state(&Connection::open(&ctx_path).unwrap(), &key)
-            .unwrap()
-            .as_deref()
-            != Some("deleting")
-        {
+        // The retire holds the chat id first, then waits for its work.
+        while retire.host.gate.retired(&key.session).is_none() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         // Meanwhile the chat is refused: a new notice is turned away.
@@ -520,7 +523,10 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
         );
         assert!(Store::open(&ses_path).unwrap().load(&key).is_none());
         assert_eq!(
-            rows::state(&conn, &key).unwrap().as_deref(),
+            rows::decided(&conn, &key.session)
+                .unwrap()
+                .map(|(state, _)| state)
+                .as_deref(),
             Some("deleted")
         );
     }
@@ -593,11 +599,8 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
             let retire = Arc::clone(&retire);
             async move { retire.delete_agent(AGENT).await }
         });
-        while rows::state(&Connection::open(&ctx_path).unwrap(), &key)
-            .unwrap()
-            .as_deref()
-            != Some("deleting")
-        {
+        // The retire holds the chat id first, then waits for its work.
+        while retire.host.gate.retired(&key.session).is_none() {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         runner.pause_child.store(false, Ordering::SeqCst);
@@ -621,7 +624,10 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
             );
         }
         assert_eq!(
-            rows::state(&conn, &key).unwrap().as_deref(),
+            rows::decided(&conn, &key.session)
+                .unwrap()
+                .map(|(state, _)| state)
+                .as_deref(),
             Some("deleted")
         );
     }

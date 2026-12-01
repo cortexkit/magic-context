@@ -411,18 +411,8 @@ fn an_open_check_is_left_at_delete_and_cleared_when_it_closes() {
         let mut conn = seeded(dir.path());
         let gone_fact = fact(&conn, GONE);
         check_row(&conn, "open", gone_fact, "in_flight", "null");
-        crate::retire::rows::insert(
-            &conn,
-            &crate::retire::rows::Row {
-                session: cortexkit_role_compaction::read::SessionRef::new("r", HARNESS, GONE),
-                agent_id: "agent-1".into(),
-                role: crate::retire::rows::Role::Head,
-            },
-            1,
-        )
-        .unwrap();
-        conn.execute("UPDATE session_agent SET state = 'deleted'", [])
-            .unwrap();
+        crate::retire::rows::begin_delete(&conn, GONE, "agent-1", 1).unwrap();
+        crate::retire::rows::finish_delete(&conn, GONE, 2).unwrap();
         delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
         let prompt = |conn: &Connection| -> String {
             conn.query_row(

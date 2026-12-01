@@ -1,10 +1,10 @@
-//! Tests of the retire: the check's guards, the delete, the attribution
-//! pass and the Setup write.
+//! Tests of the retire: the check's guards, the decision, the delete and
+//! the Setup write.
 
-#[path = "attribution_tests.rs"]
-mod attribution_tests;
 #[path = "check_tests.rs"]
 mod check_tests;
+#[path = "decide_tests.rs"]
+mod decide_tests;
 #[path = "delete_tests.rs"]
 mod delete_tests;
 #[path = "fence_cost_tests.rs"]
@@ -15,8 +15,8 @@ mod fence_tests;
 pub(crate) mod fixture_tests;
 #[path = "inflight_tests.rs"]
 mod inflight_tests;
-#[path = "moved_tests.rs"]
-mod moved_tests;
+#[path = "marker_tests.rs"]
+mod marker_tests;
 #[path = "replica_tests.rs"]
 mod replica_tests;
 #[path = "rescore_tests.rs"]

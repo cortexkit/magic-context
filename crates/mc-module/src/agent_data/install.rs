@@ -185,77 +185,7 @@ pub(crate) fn steps(
             steps.push(insert(table, row, harness, session, cut));
         }
     }
-    if let Some(agent) = &incoming.header.agent {
-        steps.extend(record_agent(
-            &incoming.header.runner,
-            harness,
-            session,
-            agent,
-        ));
-    }
     Ok(steps)
-}
-
-/// Record the moved chat's agent as the source recorded it, so a retire of
-/// that agent finds the chat here before it is ever opened. The row is
-/// unconfirmed until the chat's first Setup here, whose scope stamp decides
-/// ([`crate::retire::rows::insert`]). An empty agent id is never recorded;
-/// a chat this store deleted for its retired agent is not recorded again;
-/// a chat recorded here from `context.db` alone is re-keyed to the runner.
-/// Every statement is safe to repeat.
-fn record_agent(
-    runner: &str,
-    harness: &str,
-    session: &str,
-    agent: &super::snapshot::MovedAgent,
-) -> Vec<Step> {
-    if agent.id.trim().is_empty() || runner.trim().is_empty() {
-        tracing::warn!(%harness, %session, "ck-mc: agent-data cut: the snapshot names an empty agent or runner; the moved chat is installed without its agent");
-        return Vec::new();
-    }
-    let role = if agent.role == "delegated" {
-        "delegated"
-    } else {
-        "head"
-    };
-    let args = |extra: &[&str]| -> Vec<SqlValue> {
-        [runner, harness, session]
-            .iter()
-            .chain(extra)
-            .map(|value| SqlValue::Text((*value).to_owned()))
-            .collect()
-    };
-    let now = SqlValue::Integer(crate::memory_writes::now_ms());
-    let mut insert = args(&[agent.id.as_str(), role]);
-    insert.push(now);
-    vec![
-        Step {
-            phase: "session_agent".into(),
-            sql: "UPDATE session_agent SET runner = ?1
-                   WHERE runner = '' AND harness = ?2 AND session = ?3 AND state = 'recorded'
-                     AND NOT EXISTS (SELECT 1 FROM session_agent
-                                      WHERE runner = ?1 AND harness = ?2 AND session = ?3)"
-                .into(),
-            args: args(&[]),
-        },
-        Step {
-            phase: "session_agent".into(),
-            sql: "UPDATE session_agent SET agent_id = ?4, role = ?5, confirmed = 0
-                   WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND state = 'recorded'"
-                .into(),
-            args: args(&[agent.id.as_str(), role]),
-        },
-        Step {
-            phase: "session_agent".into(),
-            sql: "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at, confirmed)
-                  SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0
-                   WHERE NOT EXISTS (SELECT 1 FROM session_agent
-                                      WHERE harness = ?2 AND session = ?3
-                                        AND (runner = ?1 OR (runner = '' AND state = 'deleted' AND agent_id = ?4)))"
-                .into(),
-            args: insert,
-        },
-    ]
 }
 
 /// One delete per row in `scope`, each of one row, so a plan unit stays at

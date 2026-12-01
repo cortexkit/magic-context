@@ -71,7 +71,7 @@ fn schema(conn: &Connection) -> Vec<String> {
 }
 
 #[test]
-fn migration_114_adds_the_table_two_indexes_and_a_store_id_and_no_fence() {
+fn migration_114_adds_three_tables_and_their_indexes_and_no_fence() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let mut conn = store_at_113(&path);
@@ -85,18 +85,14 @@ fn migration_114_adds_the_table_two_indexes_and_a_store_id_and_no_fence() {
         "index idx_session_agent_agent_id".to_owned(),
         "index idx_session_agent_session".to_owned(),
         "index sqlite_autoindex_session_agent_1".to_owned(),
+        "index sqlite_autoindex_retire_chats_1".to_owned(),
+        "index sqlite_autoindex_retire_agents_1".to_owned(),
         "table session_agent".to_owned(),
+        "table retire_chats".to_owned(),
+        "table retire_agents".to_owned(),
     ];
     expected.sort();
     assert_eq!(added, expected);
-    let id: String = conn
-        .query_row(
-            "SELECT value FROM schema_migrations_meta WHERE key = 'retire_store_id'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(id.len(), 32, "{id}");
 }
 
 #[test]
@@ -119,15 +115,10 @@ fn migration_114_upgrades_a_populated_113_store_and_keeps_every_row() {
         assert_eq!(live_schema_version(conn).unwrap(), 114);
         assert!(has_table(conn));
         let after = rows(conn);
-        // Every earlier row is unchanged; the history gains migration 114
-        // and the store its retire id.
+        // Every earlier row is unchanged; the history gains migration 114.
         let added: Vec<&String> = after.iter().filter(|row| !before.contains(row)).collect();
-        assert_eq!(added.len(), 2, "{added:?}");
-        assert!(
-            added[0].starts_with("[\"k\",\"retire_store_id\","),
-            "{added:?}"
-        );
-        assert!(added[1].starts_with("[\"m\",114,"), "{added:?}");
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert!(added[0].starts_with("[\"m\",114,"), "{added:?}");
         assert!(before.iter().all(|row| after.contains(row)));
     });
 }
@@ -167,11 +158,6 @@ fn migration_114_fresh_store_has_the_session_agent_schema() {
                 "role TEXT 1  0",
                 "first_seen_at INTEGER 1  0",
                 "gone_seen_at INTEGER 0  0",
-                "state TEXT 1 'recorded' 0",
-                "state_at INTEGER 0  0",
-                "reach INTEGER 1 0 0",
-                "fenced_writes INTEGER 1 0 0",
-                "confirmed INTEGER 1 1 0",
             ]
         );
         let index = conn
@@ -184,18 +170,31 @@ fn migration_114_fresh_store_has_the_session_agent_schema() {
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        assert_eq!(index, ["agent_id", "session", "harness"]);
-        let insert = |agent: &str, role: &str, state: &str| {
+        assert_eq!(index, ["agent_id", "session"]);
+        let insert = |agent: &str, role: &str| {
             conn.execute(
-                "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at, state)
-                 VALUES ('r', 'h', 's', ?1, ?2, 1, ?3)",
-                rusqlite::params![agent, role, state],
+                "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
+                 VALUES ('r', 'h', 's', ?1, ?2, 1)",
+                rusqlite::params![agent, role],
             )
         };
-        assert!(insert("a", "worker", "recorded").is_err(), "a role other than head or delegated");
-        assert!(insert("a", "head", "gone").is_err(), "a state other than the three");
-        assert!(insert("", "head", "recorded").is_err(), "an empty agent id");
-        assert!(insert("  ", "head", "recorded").is_err(), "a blank agent id");
+        assert!(insert("a", "worker").is_err(), "a role other than head or delegated");
+        assert!(insert("", "head").is_err(), "an empty agent id");
+        assert!(insert("  ", "head").is_err(), "a blank agent id");
+        let decide = |session: &str, state: &str, reason: Option<&str>| {
+            conn.execute(
+                "INSERT INTO retire_chats (session, agent_id, state, reason, state_at)
+                 VALUES (?1, 'a', ?2, ?3, 1)",
+                rusqlite::params![session, state, reason],
+            )
+        };
+        assert!(decide("s1", "recorded", None).is_err(), "a state other than the three");
+        assert!(decide("s2", "left_stored", None).is_err(), "left stored without a reason");
+        assert!(decide("s3", "left_stored", Some("guess")).is_err(), "an unknown reason");
+        assert!(decide("s4", "deleted", Some("unknown_table")).is_err(), "a reason on a delete");
+        assert!(decide("", "deleted", None).is_err(), "an empty chat id");
+        decide("s5", "left_stored", Some("unknown_table")).unwrap();
+        decide("s6", "deleting", None).unwrap();
     });
 }
 
@@ -213,9 +212,11 @@ fn rollback_114_removes_the_table_its_fences_and_every_retire_record_and_nothing
     conn.execute_batch(
         "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
              VALUES ('thalamus', 'opencode', 'ses_1', 'agent_1', 'head', 5);
+         INSERT INTO retire_chats (session, agent_id, state, state_at)
+             VALUES ('ses_2', 'agent_1', 'deleted', 6);
+         INSERT INTO retire_agents (agent_id, settled_at) VALUES ('agent_1', 7);
          INSERT INTO schema_migrations_meta (key, value) VALUES
-             ('retire_session_agent_attributed', 'done'),
-             ('retire_scrub:[\"pi\",\"s1\"]', '{}');",
+             ('retire_scrub:[\"s1\"]', '{}');",
     )
     .unwrap();
     drop(conn);

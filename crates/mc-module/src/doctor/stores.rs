@@ -257,6 +257,40 @@ fn read_context(
         // A session-store sidecar means the module may still be running, so
         // report sharing state only when neither store has signs of an active writer.
         sharing(conn, unix_ms, findings)?;
+        retire_left_stored(conn, findings)?;
+    }
+    Ok(())
+}
+
+/// Chats of a retired agent this computer left stored, whole, because not
+/// everything stored under their chat id could be shown to be that agent's;
+/// one count with the count of each reason.
+fn retire_left_stored(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
+    let present: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !present {
+        return Ok(());
+    }
+    let reasons: Vec<(String, u64)> = conn
+        .prepare(
+            "SELECT reason, COUNT(*) FROM retire_chats WHERE state = 'left_stored'
+              GROUP BY reason ORDER BY reason",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let total: u64 = reasons.iter().map(|(_, n)| n).sum();
+    if total > 0 {
+        let mut details = vec![count("count", total)];
+        details.extend(reasons.iter().map(|(reason, n)| count(reason, *n)));
+        findings.push(finding(
+            "retire.left_stored",
+            Severity::Info,
+            "Some chats of a retired Alfonso were left stored on this computer, because not everything stored under their id could be shown to be that Alfonso's.",
+            details,
+        ));
     }
     Ok(())
 }

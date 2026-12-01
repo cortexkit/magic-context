@@ -1,11 +1,10 @@
-//! Reading Entorhinal's answers: `agent.resolve`, `agent.sessions` and
-//! `agent.fleet_identity`.
+//! Reading Entorhinal's answers: `agent.resolve` and `agent.sessions`.
 
 use serde_json::{json, Value};
 
 use crate::client::EntorhinalRefusal;
 use crate::retire::rows::Role;
-use crate::retire::wire::{classify, decode_fleet, decode_sessions, ListedSession, Resolution};
+use crate::retire::wire::{classify, decode_sessions, ListedSession, Resolution};
 
 fn records(text: &str) -> Vec<Value> {
     serde_json::from_str(text).unwrap()
@@ -273,25 +272,6 @@ fn sessions_pages_read_only_what_a_retire_uses() {
         assert!(decode_sessions(&bytes(broken.clone())).is_err(), "{broken}");
     }
     assert!(decode_sessions(b"not json").is_err());
-}
-
-#[test]
-fn entorhinal_fleet_vector_lists_its_agents() {
-    let fleet = records(include_str!(
-        "../../testdata/entorhinal-retire-v1/fleet-identity.json"
-    ));
-    let agents = decode_fleet(&serde_json::to_vec(&fleet[0]["reply"]).unwrap()).unwrap();
-    assert_eq!(
-        agents,
-        [
-            "agent_0000000000000001",
-            "agent_0000000000000002",
-            "agent_0000000000000003"
-        ]
-    );
-    // An unchanged answer lists none: the pass never sends a token.
-    assert!(decode_fleet(&serde_json::to_vec(&fleet[1]["reply"]).unwrap()).is_err());
-    assert!(decode_fleet(&serde_json::to_vec(&fleet[2]["reply"]).unwrap()).is_err());
 }
 
 #[test]

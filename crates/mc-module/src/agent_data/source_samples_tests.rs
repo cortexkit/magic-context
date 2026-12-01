@@ -27,29 +27,5 @@ async fn agent_data_samples_v1_source() {
         );
         samples.refusal(&name, &serde_json::to_value(refusal).unwrap());
     }
-    // A chat the source records an agent for travels in the snapshot format
-    // that names it.
-    let fixture = Fixture::new();
-    seed(&fixture.conn(), "sample-agent-head", "content");
-    fixture
-        .conn()
-        .execute(
-            "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
-             VALUES (?1, ?2, 'sample-agent-head', 'agent_0000000000000101', 'head', 1)",
-            rusqlite::params![RUNNER, HARNESS],
-        )
-        .unwrap();
-    fixture.bind("sample-agent-head");
-    fixture.settle("sample-agent-head").await;
-    let params = cut_params(CUT, &["sample-agent-head"]);
-    samples.request("source-prepare-agent", "agent_data.prepare", params);
-    let prepared = fixture.prepare(CUT, &["sample-agent-head"]).await.unwrap();
-    assert!(
-        prepared
-            .to_string()
-            .contains("mc-agent-data-session/2+context.db/"),
-        "{prepared}"
-    );
-    samples.reply("source-prepare-agent", "prepare", &prepared);
     samples.finish("source-");
 }

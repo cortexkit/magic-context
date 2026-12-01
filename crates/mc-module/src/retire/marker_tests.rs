@@ -1,0 +1,196 @@
+//! The guard that proves the delete: every text column of every row the
+//! delete covers carries a marker of one chat, the real retire runs, and
+//! then no table or column of either store holds the marker, apart from
+//! what is kept by rule (project property).
+
+use std::sync::Arc;
+
+use cortexkit_role_compaction::read::SessionRef;
+use rusqlite::{params, Connection};
+
+use super::fixture_tests::{seed_session, store, AGENT, GONE, HARNESS, OTHER};
+use super::support_tests::{keep_state, Scripted, TestHost};
+use crate::retire::rows::{self, Role, Row};
+use crate::retire::tables::{Scope, DELETED};
+use crate::retire::Retire;
+
+/// A word no seeded row holds by chance.
+const MARKER: &str = "zqretiredmarkerzq";
+
+/// Columns that name the chat, its agent or link rows, which a marker
+/// would break.
+fn key_column(column: &str) -> bool {
+    matches!(
+        column,
+        "session_id"
+            | "source_session_id"
+            | "harness"
+            | "publication_id"
+            | "runner"
+            | "session"
+            | "agent_id"
+    )
+}
+
+/// Every table and column, with how the chat's rows of it are selected.
+fn text_columns(conn: &Connection, table: &str) -> Vec<String> {
+    conn.prepare("SELECT name, upper(type) FROM pragma_table_xinfo(?1) WHERE hidden = 0")
+        .unwrap()
+        .query_map([table], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .into_iter()
+        .filter(|(name, kind)| !key_column(name) && (kind.contains("TEXT") || kind.is_empty()))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+fn rows_of(scope: Scope) -> Option<&'static str> {
+    Some(match scope {
+        Scope::Harness(_) | Scope::Session | Scope::MessageText => "session_id = ?1",
+        Scope::Publication | Scope::SourceSession => "source_session_id = ?1",
+        Scope::OfPublication => "publication_id = 'pub-' || ?1",
+        Scope::FactLink => return None,
+    })
+}
+
+/// Put the marker into every text column of the chat's rows of every
+/// table the delete covers, where the column takes it (a column with a
+/// CHECK or a JSON shape refuses it and keeps its value). Returns how many
+/// columns took it.
+fn mark(conn: &Connection) -> usize {
+    let mut marked = 0;
+    for table in DELETED {
+        let Some(filter) = rows_of(table.scope) else {
+            continue;
+        };
+        for column in text_columns(conn, table.name) {
+            // A column the delete selects rows by keeps its value.
+            if let Scope::Harness(filter) = table.scope {
+                if filter.contains(column.as_str()) {
+                    continue;
+                }
+            }
+            // Smart notes stay as project property; only the chat's own
+            // session notes are marked.
+            let extra = if table.name == "notes" {
+                " AND type = 'session'"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "UPDATE \"{}\" SET \"{column}\" = COALESCE(\"{column}\", '') || ' {MARKER}'
+                  WHERE {filter}{extra}",
+                table.name
+            );
+            if conn.execute(&sql, [GONE]).map(|n| n > 0).unwrap_or(false) {
+                marked += 1;
+            }
+        }
+    }
+    // The excerpt a kept classification item keeps until the delete clears it.
+    conn.execute(
+        "UPDATE memory_classification_items SET excerpt = excerpt || ?2 WHERE source_session_id = ?1",
+        params![GONE, format!(" {MARKER}")],
+    )
+    .unwrap();
+    marked
+}
+
+/// Every table and column of a store holding the marker, except a full-text
+/// index's segment data, which keeps a deleted row's words until the index
+/// next merges its segments.
+fn holding(conn: &Connection) -> Vec<String> {
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let mut found = Vec::new();
+    for table in tables {
+        if table.ends_with("_data") || table.ends_with("_idx") {
+            continue;
+        }
+        let columns: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_xinfo(?1)")
+            .unwrap()
+            .query_map([&table], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for column in columns {
+            let sql = format!(
+                "SELECT count(*) FROM \"{table}\" WHERE instr(CAST(\"{column}\" AS TEXT), ?1) > 0"
+            );
+            let Ok(count) = conn.query_row(&sql, [MARKER], |row| row.get::<_, i64>(0)) else {
+                continue;
+            };
+            if count > 0 {
+                found.push(format!("{table}.{column} ({count})"));
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn no_marker_of_a_deleted_chat_is_left_in_either_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    for session in [GONE, OTHER] {
+        assert!(seed_session(&conn, session, HARNESS, 3).is_empty());
+    }
+    let marked = mark(&conn);
+    assert!(marked > 60, "only {marked} columns took the marker");
+    rows::insert(
+        &conn,
+        &Row {
+            session: SessionRef::new("thalamus-harness", HARNESS, GONE),
+            agent_id: AGENT.into(),
+            role: Role::Head,
+        },
+        1,
+    )
+    .unwrap();
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    keep_state(&host.store, &SessionRef::new("thalamus-harness", HARNESS, GONE));
+    let sessions = Connection::open(dir.path().join("sessions.db")).unwrap();
+    for table in ["memory_contexts", "session_states"] {
+        let _ = sessions.execute(
+            &format!("UPDATE {table} SET context = context WHERE session = ?1"),
+            [GONE],
+        );
+    }
+    sessions
+        .execute(
+            "UPDATE memory_contexts SET context = json_set(context, '$.note', ?2) WHERE session = ?1",
+            params![GONE, MARKER],
+        )
+        .unwrap();
+    assert!(!holding(&sessions).is_empty());
+    assert!(holding(&host.conn.lock().unwrap()).len() > 30);
+
+    let retire = Retire::new(Arc::new(Scripted::default()), Arc::clone(&host));
+    retire.delete_agent(AGENT).await;
+    assert_eq!(
+        rows::decided(&host.conn.lock().unwrap(), GONE).unwrap().map(|(state, _)| state).as_deref(),
+        Some("deleted")
+    );
+    assert_eq!(holding(&host.conn.lock().unwrap()), Vec::<String>::new());
+    assert_eq!(holding(&sessions), Vec::<String>::new());
+    // What full-text segment data still holds, for the report.
+    let segments: i64 = host
+        .conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM message_history_fts_data WHERE instr(CAST(block AS TEXT), ?1) > 0",
+            [MARKER],
+            |row| row.get(0),
+        )
+        .unwrap_or(-1);
+    eprintln!("full-text segment blocks still holding the marker's word: {segments}");
+}

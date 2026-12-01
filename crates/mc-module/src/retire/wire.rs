@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cortexkit_agent_identity::{
-    AgentFleetIdentityParams, AgentFleetIdentityReply, AgentResolveParams, AgentResolveReply,
-    AgentSessionsParams, AgentSessionsReply, AgentStatus, GoneReason, Outcome, Presence,
+    AgentResolveParams, AgentResolveReply, AgentSessionsParams, AgentSessionsReply, AgentStatus,
+    GoneReason, Outcome,
     RefusalCode, Request, SessionRole,
 };
 
@@ -67,8 +67,20 @@ pub(crate) trait Registry: Send + Sync + 'static {
         agent: &str,
         cursor: Option<&str>,
     ) -> impl Future<Output = Result<SessionsPage, String>> + Send;
-    /// The ids of the live agents.
-    fn fleet(&self) -> impl Future<Output = Result<Vec<String>, String>> + Send;
+    /// Every agent Entorhinal's fleet-wide identity list names `gone`
+    /// (`agent.list {include_gone: true}`), read in full; `Err` when the list
+    /// could not be read to its end.
+    fn gone_list(&self) -> impl Future<Output = Result<Vec<(String, ListedGone)>, String>> + Send;
+}
+
+/// Why `agent.list` names an agent gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ListedGone {
+    /// Retired: its chats are deleted once two `agent.resolve` answers say
+    /// so.
+    Deleted,
+    /// Merged into the named agent, whose chats its chats now are.
+    Merged(String),
 }
 
 /// [`Registry`] over the module's route to Entorhinal's management surface.
@@ -115,17 +127,12 @@ impl<C: RunnerClient + Send + Sync + 'static> Registry for Entorhinal<C> {
         }
     }
 
-    async fn fleet(&self) -> Result<Vec<String>, String> {
-        let request = Request::new(
-            "agent.fleet_identity",
-            AgentFleetIdentityParams::new(Presence::Missing),
-        );
-        let body = serde_json::to_vec(&request).expect("a fleet request is JSON");
-        match self.call(body).await {
-            Some(Ok(bytes)) => decode_fleet(&bytes),
-            Some(Err(refusal)) => Err(format!("refused: {} ({})", refusal.code, refusal.message)),
-            None => Err("no answer".into()),
-        }
+    async fn gone_list(&self) -> Result<Vec<(String, ListedGone)>, String> {
+        // `agent.list` has no typed request and reply in
+        // cortexkit-agent-identity 0.1.6, and its wire shape is not written
+        // by hand here: until the typed read ships, the list is unavailable
+        // and the check asks about stamped agents alone.
+        Err("agent.list is not available in this build".into())
     }
 }
 
@@ -206,19 +213,29 @@ pub(crate) fn decode_sessions(bytes: &[u8]) -> Result<SessionsPage, String> {
     })
 }
 
-/// The ids of the agents `agent.fleet_identity` lists.
-pub(crate) fn decode_fleet(bytes: &[u8]) -> Result<Vec<String>, String> {
-    match serde_json::from_slice::<Outcome<AgentFleetIdentityReply>>(bytes) {
-        Ok(Outcome::Success(success)) => match success.result.agents {
-            // An empty or blank id names no agent and is left out.
-            Presence::Present(agents) => Ok(agents
-                .into_iter()
-                .map(|agent| agent.agent_id)
-                .filter(|agent| super::usable_agent(agent))
-                .collect()),
-            _ => Err("the answer lists no agents".into()),
-        },
-        Ok(Outcome::Refusal(refusal)) => Err(format!("refused: {}", refusal.message)),
-        Ok(_) | Err(_) => Err("the answer does not decode".into()),
+/// Every chat Entorhinal lists for `agent`, following its pages to the end,
+/// at most [`SESSIONS_PAGES`] of them. A cursor that comes back again, or
+/// more pages than that, fails the whole read: a retire acts on a complete
+/// list or not at all.
+pub(crate) async fn all_sessions<R: Registry>(
+    registry: &R,
+    agent: &str,
+) -> Result<Vec<ListedSession>, String> {
+    let mut found = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..SESSIONS_PAGES {
+        let page = registry.sessions(agent, cursor.as_deref()).await?;
+        found.extend(page.sessions);
+        match page.next_cursor {
+            None => return Ok(found),
+            Some(next) => {
+                if !seen.insert(next.clone()) {
+                    return Err("Entorhinal returned a cursor it returned before".into());
+                }
+                cursor = Some(next);
+            }
+        }
     }
+    Err(format!("the agent has more than {SESSIONS_PAGES} pages of chats"))
 }

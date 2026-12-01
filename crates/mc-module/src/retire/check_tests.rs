@@ -13,7 +13,8 @@ use crate::retire::rows::{self, Role, Row};
 use crate::retire::wire::Resolution;
 use crate::retire::{delete, Retire, REPEAT_AFTER};
 
-const AGENT: &str = "agent-retired";
+/// The retired agent: the agent the fixture's observations name.
+const AGENT: &str = super::fixture_tests::AGENT;
 const OTHER_AGENT: &str = "agent-live";
 /// A session nobody recorded an agent for.
 const UNATTRIBUTED: &str = "ses_unattributed";
@@ -100,16 +101,19 @@ impl Fixture {
     fn recorded(&self, session: &str) -> Option<(String, Option<i64>)> {
         let conn = self.host.conn.lock().unwrap();
         conn.query_row(
-            "SELECT agent_id, gone_seen_at FROM session_agent WHERE session = ?1 AND state <> 'deleted'",
+            "SELECT agent_id, gone_seen_at FROM session_agent WHERE session = ?1
+               AND session NOT IN (SELECT session FROM retire_chats WHERE state <> 'left_stored')",
             [session],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .ok()
     }
 
-    /// The chat's state in `session_agent`, if it has a row.
+    /// What a retire decided for the chat id, if anything.
     fn state(&self, session: &str) -> Option<String> {
-        crate::retire::rows::state(&self.host.conn.lock().unwrap(), &key(session)).unwrap()
+        crate::retire::rows::decided(&self.host.conn.lock().unwrap(), session)
+            .unwrap()
+            .map(|(state, _)| state)
     }
 
     fn state_kept(&self, session: &str) -> bool {
@@ -204,9 +208,9 @@ async fn two_gone_answers_a_minute_apart_delete_only_that_agents_sessions() {
     assert_eq!(f.rows_of(GONE), 0);
     assert!(!f.state_kept(GONE));
     assert_eq!(f.recorded(GONE), None);
-    // The row stays as a record of ids, so the chat is never recorded again.
+    // The decision stays as a record of ids, and closes the chat id here.
     assert_eq!(f.state(GONE).as_deref(), Some("deleted"));
-    assert_eq!(*f.host.dropped.lock().unwrap(), [key(GONE)]);
+    assert!(f.host.dropped.lock().unwrap().iter().all(|stopped| stopped == GONE));
     // The live agent's session and the unattributed one are untouched.
     for session in [OTHER, UNATTRIBUTED] {
         assert!(f.rows_of(session) > 0, "{session}");
@@ -237,7 +241,7 @@ async fn a_merge_repoints_the_sessions_and_deletes_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_frozen_session_is_skipped_and_deleted_at_a_later_check() {
     let f = fixture();
-    f.host.frozen.lock().unwrap().insert(key(GONE));
+    f.host.frozen.lock().unwrap().insert(GONE.into());
     f.registry.answer(AGENT, [Resolution::Deleted]);
     f.retire.check().await;
     f.advance(REPEAT_AFTER).await;
@@ -308,14 +312,22 @@ async fn an_interrupted_deletion_is_finished_by_the_next_check() {
     assert_eq!(f.rows_of(GONE), 0);
     assert!(!f.state_kept(GONE));
     assert_eq!(f.state(GONE).as_deref(), Some("deleted"));
-    assert!(f.host.gate.check(&key(GONE)).is_ok());
-    // Finishing asked nothing about the chat's agent, which is now only
-    // recorded as deleted.
+    // The chat id stays closed here, under any runner.
+    let refused = f.host.gate.check(&key(GONE)).unwrap_err();
+    assert_eq!(refused.code, crate::agent_data::gate::SESSION_MOVED);
+    assert!(f
+        .host
+        .gate
+        .check(&SessionRef::new("broca", "opencode", GONE))
+        .is_err());
+    // Finishing waited for no answer: the delete was finished first, then
+    // the check asked about each agent once (the retired one is not settled,
+    // since its round was cut off).
     assert_eq!(
         f.registry
             .resolves
             .load(std::sync::atomic::Ordering::SeqCst),
-        asked + 1
+        asked + 2
     );
 }
 
@@ -477,11 +489,11 @@ async fn a_merge_target_is_asked_about_in_the_same_pass() {
     assert_eq!(f.state(GONE).as_deref(), Some("deleted"));
 }
 
-/// An empty or blank agent id is never recorded, attributed, asked about or
-/// deleted for, whatever Entorhinal answers.
+/// An empty or blank agent id is never recorded, asked about or deleted
+/// for, whatever Entorhinal answers.
 #[tokio::test(start_paused = true)]
 async fn an_empty_or_blank_agent_id_is_refused_at_every_entry() {
-    use crate::retire::wire::{classify, decode_fleet};
+    use crate::retire::wire::classify;
     for blank in ["", "  "] {
         // The row insert refuses it, and so does the table.
         let f = fixture();
@@ -514,27 +526,20 @@ async fn an_empty_or_blank_agent_id_is_refused_at_every_entry() {
         f.registry.answer(AGENT, [Resolution::Merged(blank.into())]);
         f.retire.check().await;
         assert_eq!(f.recorded(GONE), Some((AGENT.into(), None)));
+        // The list of retired agents naming it asks nothing about it.
+        f.registry.list_retired(&[blank]);
+        let agents = f.retire.agents_to_ask().await.unwrap();
+        assert!(agents.iter().all(|(agent, _)| !agent.trim().is_empty()));
     }
-    // The fleet list drops it.
-    let mut fleet: serde_json::Value = serde_json::from_str::<Vec<serde_json::Value>>(
-        include_str!("../../testdata/entorhinal-retire-v1/fleet-identity.json"),
-    )
-    .unwrap()[0]["reply"]
-        .clone();
-    fleet["result"]["agents"][0]["agentId"] = "".into();
-    let agents = decode_fleet(&serde_json::to_vec(&fleet).unwrap()).unwrap();
-    assert!(agents.iter().all(|agent| !agent.is_empty()), "{agents:?}");
-    assert_eq!(agents.len(), 2);
 }
 
-/// The reviewer's cross-harness case: the retired chat runs under one
-/// harness and a live agent's chat with the same id under another, holding
-/// only an observation, a classification excerpt, its `session_agent` row
-/// and its state. Rows keyed by the chat id alone can't be told apart, so
-/// they are kept; only the retired agent's own observations and the rows
-/// keyed by the retired harness go.
+/// The second review's cross-harness case: the retired chat runs under one
+/// harness and a live agent's chat with the same id under another. The
+/// chat id is not all the retired agent's, so it is left stored, whole:
+/// nothing in either store changes, the chat id is served again, and the
+/// decision is recorded with its reason.
 #[tokio::test(start_paused = true)]
-async fn a_chat_id_shared_with_another_harness_keeps_the_live_agents_rows() {
+async fn a_chat_id_another_agent_is_stamped_for_is_left_stored_whole() {
     let f = fixture();
     let live = SessionRef::new("broca", "opencode", GONE);
     {
@@ -562,44 +567,26 @@ async fn a_chat_id_shared_with_another_harness_keeps_the_live_agents_rows() {
     f.registry
         .answer(AGENT, [Resolution::Deleted, Resolution::Deleted]);
     f.retire.check().await;
+    // Taken after the first sighting, which only records when it was seen.
+    let before = super::fixture_tests::dump(&f.host.conn.lock().unwrap());
     f.advance(REPEAT_AFTER).await;
     f.retire.step().await;
     let conn = f.host.conn.lock().unwrap();
-    let observed = |agent: &str| -> i64 {
-        conn.query_row(
-            "SELECT count(*) FROM memory_observations WHERE session_id = ?1 AND agent_id = ?2",
-            params![GONE, agent],
-            |row| row.get(0),
-        )
-        .unwrap()
-    };
-    assert_eq!(observed(OTHER_AGENT), 1);
-    assert_eq!(observed(AGENT), 0);
-    let excerpt: Option<String> = conn
+    assert_eq!(
+        super::fixture_tests::dump_without_retire(&conn),
+        super::fixture_tests::without_retire(&before)
+    );
+    let reason: String = conn
         .query_row(
-            "SELECT excerpt FROM memory_classification_items WHERE source_session_id = ?1",
+            "SELECT reason FROM retire_chats WHERE session = ?1 AND state = 'left_stored'",
             [GONE],
             |row| row.get(0),
         )
         .unwrap();
-    assert!(excerpt.is_some(), "a kept chat's excerpt was cleared");
-    // The retired harness's rows went.
-    let summaries: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM compartments WHERE session_id = ?1 AND harness = ?2",
-            params![GONE, HARNESS],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(summaries, 0);
-    let reach: i64 = conn
-        .query_row(
-            "SELECT reach FROM session_agent WHERE session = ?1 AND harness = ?2",
-            params![GONE, HARNESS],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(reach, 1);
+    assert_eq!(reason, crate::retire::decide::STAMP_OTHER_AGENT);
     drop(conn);
     assert!(f.host.store.memory_context(&live).is_some());
+    assert!(f.host.store.memory_context(&key(GONE)).is_some());
+    assert!(f.host.gate.check(&key(GONE)).is_ok());
+    assert!(f.host.gate.check(&live).is_ok());
 }

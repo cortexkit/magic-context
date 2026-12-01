@@ -106,7 +106,6 @@ fn every_listed_table_exists_and_its_scope_fits_its_columns() {
         let fits = match table.scope {
             Scope::Harness(_) => has("session_id") && has("harness"),
             Scope::Session => has("session_id") && !has("harness"),
-            Scope::SessionAndAgent => has("session_id") && has("agent_id") && !has("harness"),
             Scope::MessageText => table.name == "message_history_fts",
             Scope::Publication => table.name == "memory_publications",
             Scope::OfPublication => has("publication_id"),
@@ -130,28 +129,39 @@ fn every_listed_table_exists_and_its_scope_fits_its_columns() {
     }
 }
 
-/// Every column that names an agent is read by the attribution pass, so an
-/// agent retired before the pass ran is still found through the module's
-/// own rows. A new such column fails here until it is added there or named.
+/// Every column of a table the delete covers that names an agent is read
+/// by the decision, so a chat with a row of another agent is left stored. A
+/// new such column fails here until it is listed in
+/// [`crate::retire::decide::AGENT_COLUMNS`].
 #[test]
-fn every_agent_id_column_is_read_by_the_attribution_pass() {
+fn every_agent_column_of_a_deleted_table_is_read_by_the_decision() {
     let conn = ContextDb::fresh_in_memory();
-    let read = crate::retire::attribution::AGENT_IDS;
     let mut missing = Vec::new();
-    for table in tables(&conn) {
-        if table == "session_agent" {
-            continue;
-        }
-        for column in columns(&conn, &table) {
-            if column.ends_with("agent_id") && !read.contains(&format!("{column} FROM {table}")) {
-                missing.push(format!("{table}.{column}"));
+    for table in DELETED {
+        for column in columns(&conn, table.name) {
+            if column.ends_with("agent_id")
+                && !crate::retire::decide::AGENT_COLUMNS
+                    .iter()
+                    .any(|(t, c)| *t == table.name && *c == column)
+            {
+                missing.push(format!("{}.{column}", table.name));
             }
         }
     }
     assert!(
         missing.is_empty(),
-        "agent id columns the attribution pass does not read: {missing:?}"
+        "agent id columns the decision does not read: {missing:?}"
     );
-    // And the query itself runs on the current schema.
-    conn.prepare(read).unwrap();
+}
+
+/// Every table of this build's schema with a column that names a chat is
+/// known to the retire: deleted from, kept, or its own. Otherwise every
+/// retire would leave every chat stored (`unknown_table`).
+#[test]
+fn this_builds_schema_has_no_table_the_retire_does_not_know() {
+    let conn = ContextDb::fresh_in_memory();
+    assert_eq!(
+        crate::retire::decide::unknown_tables(&conn).unwrap(),
+        Vec::<String>::new()
+    );
 }

@@ -1,26 +1,28 @@
 //! Deleting a retired agent's chat data.
 //!
-//! When an agent is retired, Magic Context removes what it
-//! stores of that agent's chats on this computer: every row keyed by each
-//! of its sessions in `context.db` ([`tables`] says which go and which stay)
-//! and in `sessions.db`. Project memories, promoted primers and smart notes
-//! belong to the project and stay. A merge only moves the sessions to the
-//! agent it was merged into.
+//! When an agent is retired, Magic Context removes what it stores of that
+//! agent's chats on this computer, whole: every row the list in [`tables`]
+//! covers in `context.db`, and the chat's state in `sessions.db`. Project
+//! memories, promoted primers and smart notes belong to the project and
+//! stay. A merge only moves the chats to the agent it was merged into.
 //!
-//! Which agent a session belongs to is recorded here (`session_agent`), at
-//! the session's Setup ([`record_setup`]) and, once per store, for the
-//! sessions that existed before ([`attribution`]), so deleting does not
-//! depend on how long Entorhinal keeps its own list of an agent's sessions.
+//! Which chats are the agent's comes from two exact sources and no others:
+//! the stamp a chat's Setup records ([`record_setup`]), and Entorhinal's
+//! list of the agent's chats (`agent.sessions`), read when the retire is
+//! proven. A chat is deleted only when everything stored under its chat id
+//! is the retired agent's ([`decide`]); otherwise it is left stored, whole.
+//! A deleted chat id is closed on this computer for ever: Setup, moves in
+//! and moves out are refused.
 //!
 //! The check ([`Retire::run`]) asks Entorhinal (`agent.resolve`) about every
-//! recorded agent at start and whenever Entorhinal's agent-identity marker
-//! changes. Deleting needs two `gone`/`deleted` answers a minute apart: a
-//! registry that is still catching up with the shared log can answer wrongly
-//! for a moment, and a deletion can't be undone. Any other answer, an
-//! error, a timeout or an answer that does not hang together deletes
-//! nothing.
+//! agent [`Retire::agents_to_ask`] names, at start and whenever Entorhinal's
+//! agent-identity marker changes. Deleting needs two `retired` answers a
+//! minute apart: a registry that is still catching up with the shared log
+//! can answer wrongly for a moment, and a deletion can't be undone. Any
+//! other answer, an error, a timeout or an answer that does not hang
+//! together deletes nothing.
 
-pub(crate) mod attribution;
+pub(crate) mod decide;
 pub(crate) mod delete;
 pub(crate) mod fence;
 pub(crate) mod rescore;
@@ -30,9 +32,9 @@ pub(crate) mod tables;
 pub(crate) mod wire;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,6 +43,7 @@ use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::Connection;
 use tokio::sync::{oneshot, Notify};
 
+use crate::agent_data::gate::Retired;
 use crate::search::background::ContextWriter;
 use rows::{Role, Row};
 use wire::{Registry, Resolution};
@@ -58,32 +61,31 @@ pub(crate) trait Host: Send + Sync + 'static {
     /// Queue `job` on the background writer's connection to `context.db`.
     /// `false` when the writer has stopped.
     fn write(&self, job: crate::search::background::ContextJob) -> bool;
-    /// Whether an unfinished move holds the chat (frozen, staged or being
-    /// installed), or the move journal can't be read.
-    fn frozen(&self, session: &SessionRef) -> bool;
-    /// Refuse every surface for the chat from now on, without a store read:
-    /// it is being deleted. `shared_rows` says the delete reaches the rows
-    /// every runner of its harness and id shares.
-    fn hold(&self, session: &SessionRef, shared_rows: bool);
-    /// Serve the chat again (as a new chat): its delete has finished.
-    fn release(&self, session: &SessionRef);
-    /// Stop the chat's worker and wait until it and every summary or filing
-    /// run it started have ended, so none of them writes after this returns.
-    fn stop(&self, session: &SessionRef) -> Stopped;
-    /// Delete the chat's rows in `sessions.db`; how many went.
-    fn clear_sessions_db(&self, session: &SessionRef) -> Result<u64, String>;
+    /// Whether an unfinished move holds chat id `session` under any runner
+    /// or harness (frozen, staged or being installed), or the move journal
+    /// can't be read.
+    fn frozen(&self, session: &str) -> bool;
+    /// Hold chat id `session` under every runner and harness, unless a
+    /// move's prepare is working on it; returns whether it is held. From now
+    /// on no Setup, notice or move starts for it.
+    fn hold_deciding(&self, session: &str) -> bool;
+    /// Hold chat id `session` as `state` (being deleted or deleted).
+    fn hold(&self, session: &str, state: Retired);
+    /// Serve chat id `session` again: it was left stored.
+    fn release(&self, session: &str);
+    /// Stop every loaded chat with this id and wait until its worker and
+    /// every summary or filing run it started have ended, so none of them
+    /// writes after this returns.
+    fn stop(&self, session: &str) -> Stopped;
+    /// Delete the state of `(runner, harness, session)` in `sessions.db`;
+    /// how many rows went.
+    fn clear_sessions_db(&self, runner: &str, harness: &str, session: &str) -> Result<u64, String>;
     /// The chats with this id in `sessions.db`: `(runner, harness)`.
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String>;
-    /// The runners of every chat `sessions.db` holds, read at once.
-    fn all_runners(&self) -> Result<SessionRunners, String>;
 }
 
 /// The wait [`Host::stop`] returns.
 pub(crate) type Stopped = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
-
-/// Runners by harness and session id.
-pub(crate) type SessionRunners =
-    std::collections::HashMap<(String, String), std::collections::BTreeSet<String>>;
 
 /// Run `job` on the background writer and wait for its result.
 pub(crate) async fn on_writer<H: Host, T: Send + 'static>(
@@ -105,7 +107,7 @@ pub(crate) async fn on_writer<H: Host, T: Send + 'static>(
         .map_err(|_| "the background writer dropped the job".to_owned())?
 }
 
-/// Wall-clock milliseconds, as `session_agent` keeps times.
+/// Wall-clock milliseconds, as the retire's tables keep times.
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -145,13 +147,15 @@ pub(crate) struct Retire<R, H> {
     next_sighting: AtomicU64,
     /// Agents already warned about since start.
     warned: Mutex<HashSet<String>>,
+    /// The list of retired agents was found unreadable since start.
+    list_warned: AtomicBool,
     repeat_after: Duration,
     /// Wall-clock milliseconds, for the displayed `gone_seen_at` only.
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
 }
 
 /// Whether `agent` is a usable agent id: not empty and not only blanks. An
-/// unusable id is never recorded, attributed, asked about or deleted.
+/// unusable id is never recorded, asked about or deleted for.
 pub(crate) fn usable_agent(agent: &str) -> bool {
     !agent.trim().is_empty()
 }
@@ -176,6 +180,7 @@ impl<R: Registry, H: Host> Retire<R, H> {
             sightings: Mutex::default(),
             next_sighting: AtomicU64::new(1),
             warned: Mutex::default(),
+            list_warned: AtomicBool::new(false),
             repeat_after,
             clock,
         })
@@ -188,13 +193,12 @@ impl<R: Registry, H: Host> Retire<R, H> {
         self.wake.notify_one();
     }
 
-    /// The one-time attribution pass, then a check, then a check after each
-    /// change of the marker, for as long as the module runs.
+    /// A check at start, then a check after each change of the marker, for
+    /// as long as the module runs.
     pub(crate) async fn run(self: Arc<Self>) {
         // A delete a restart cut off is finished first: its chat is fenced
         // and must not stay half deleted.
         self.resume().await;
-        attribution::run(&self.registry, &self.host).await;
         self.bump();
         loop {
             self.wake.notified().await;
@@ -214,16 +218,12 @@ impl<R: Registry, H: Host> Retire<R, H> {
         }
     }
 
-    /// Ask about every recorded agent once, and about every agent a merge
-    /// moves chats to in this pass.
+    /// Ask about every agent [`Self::agents_to_ask`] names once, and about
+    /// every agent a merge moves chats to in this pass.
     pub(crate) async fn check(self: &Arc<Self>) {
         // A delete cut off by a restart or an error is finished first.
         self.resume().await;
-        let agents = match on_writer(&self.host, |conn| {
-            rows::agents(conn).map_err(|error| error.to_string())
-        })
-        .await
-        {
+        let agents = match self.agents_to_ask().await {
             Ok(agents) => agents,
             Err(error) => {
                 tracing::warn!(%error, "ck-mc: retire: reading the recorded agents failed; the check runs again at the next change or start");
@@ -417,32 +417,144 @@ impl<R: Registry, H: Host> Retire<R, H> {
             this.wake.notify_one();
         });
     }
+    /// The agents the check asks about: the agents chats here are stamped
+    /// for, and the agents Entorhinal's fleet-wide identity list names
+    /// retired (`gone`, reason `deleted`), less those whose retire is
+    /// settled here. This decides only who gets an `agent.resolve`: whose
+    /// chat is whose still comes only from stamps and the agent's listing,
+    /// read once the retire is proven. When the list can't be read in full,
+    /// the stamps alone are asked about and the next check reads it again.
+    pub(crate) async fn agents_to_ask(&self) -> Result<Vec<(String, Option<i64>)>, String> {
+        let mut agents = on_writer(&self.host, |conn| {
+            rows::stamped_agents(conn).map_err(|error| error.to_string())
+        })
+        .await?;
+        match self.registry.gone_list().await {
+            Ok(gone) => {
+                let known: HashSet<String> = agents.iter().map(|(agent, _)| agent.clone()).collect();
+                let gone: Vec<String> = gone
+                    .into_iter()
+                    .filter(|(agent, why)| {
+                        *why == wire::ListedGone::Deleted
+                            && usable_agent(agent)
+                            && !known.contains(agent)
+                    })
+                    .map(|(agent, _)| agent)
+                    .collect();
+                let unsettled = on_writer(&self.host, move |conn| {
+                    let mut unsettled = Vec::new();
+                    for agent in gone {
+                        if !rows::settled(conn, &agent).map_err(|e| e.to_string())? {
+                            unsettled.push(agent);
+                        }
+                    }
+                    Ok(unsettled)
+                })
+                .await?;
+                agents.extend(unsettled.into_iter().map(|agent| (agent, None)));
+            }
+            Err(error) => {
+                if !self.list_warned.swap(true, Ordering::SeqCst) {
+                    tracing::info!(%error, "ck-mc: retire: Entorhinal's list of retired agents could not be read; only agents with chats stamped here are checked");
+                }
+            }
+        }
+        Ok(agents)
+    }
 
-    /// Delete every chat recorded for `agent`, which Entorhinal answered
-    /// retired twice. A chat a move holds is left for a later check.
+    /// Retire `agent`, which Entorhinal answered retired twice: read the
+    /// complete list of its chats, and of the chats of every agent merged
+    /// into it (a merge writes no binding, so their chats stay listed under
+    /// them), then decide and delete each candidate chat (listed, or stamped
+    /// here for `agent`). Nothing is deleted when a list of chats can't be
+    /// read to its end. The agent's retire is settled here once every
+    /// candidate is deleted or left stored and the fleet's list of gone
+    /// agents was read in full in the same round, so no merged predecessor
+    /// was missed; the check then stops asking about it.
     pub(crate) async fn delete_agent(self: &Arc<Self>, agent: &str) {
-        // The sighting stays: a chat skipped here because a move holds it is
-        // deleted by a later `retired` answer in this process, and any other
-        // answer forgets the sighting.
+        // The sighting stays: a chat a move holds is deleted by a later
+        // `retired` answer in this process, and any other answer forgets it.
+        let (predecessors, fleet_read) = match self.registry.gone_list().await {
+            Ok(gone) => (merged_into(&gone, agent), true),
+            Err(_) => (Vec::new(), false),
+        };
+        let mut candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for owner in std::iter::once(agent.to_owned()).chain(predecessors) {
+            let listed = match wire::all_sessions(&self.registry, &owner).await {
+                Ok(listed) => listed,
+                Err(error) => {
+                    tracing::warn!(agent = %agent, listed_for = %owner, %error, "ck-mc: retire: Entorhinal's list of a retired agent's chats could not be read in full; nothing is deleted for it this round");
+                    return;
+                }
+            };
+            for listed in listed {
+                // A listed row with no chat id names no chat of this computer.
+                if let Some(session) = listed.session {
+                    let harnesses = candidates.entry(session).or_default();
+                    harnesses.extend(listed.harness);
+                }
+            }
+        }
         let owned = agent.to_owned();
-        let sessions = match on_writer(&self.host, move |conn| {
-            rows::sessions_of(conn, &owned).map_err(|e| e.to_string())
+        let stamped = match on_writer(&self.host, move |conn| {
+            rows::stamped_sessions(conn, &owned).map_err(|e| e.to_string())
         })
         .await
         {
-            Ok(sessions) => sessions,
+            Ok(stamped) => stamped,
             Err(error) => {
-                tracing::warn!(agent = %agent, %error, "ck-mc: retire: reading a retired agent's sessions failed; they are deleted at the next check");
+                tracing::warn!(agent = %agent, %error, "ck-mc: retire: reading a retired agent's stamped chats failed; nothing is deleted for it this round");
                 return;
             }
         };
-        for session in sessions {
-            self.delete_one(agent, &session).await;
+        for session in stamped {
+            candidates.entry(session).or_default();
+        }
+        let mut settled = fleet_read;
+        for (session, listed_harnesses) in candidates {
+            match self.retire_chat(agent, &session, &listed_harnesses).await {
+                Ok(Done::Settled) => {}
+                Ok(Done::Later) => settled = false,
+                Err(error) => {
+                    settled = false;
+                    tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: a retired agent's chat could not be dealt with; it is tried again at the next check");
+                }
+            }
+        }
+        if settled {
+            let owned = agent.to_owned();
+            let now = now_ms();
+            let _ = on_writer(&self.host, move |conn| {
+                rows::settle(conn, &owned, now).map_err(|e| e.to_string())
+            })
+            .await;
         }
     }
 
-    /// Finish every delete a restart cut off. A chat in `deleting` was
-    /// already proven retired and is partly deleted and fenced: it is
+    /// Whether agent `other` is now `agent`: Entorhinal answers it merged,
+    /// directly or through a chain of merges, into `agent`. `None` when an
+    /// answer could not be had (asked again in a later round).
+    async fn merged_into_agent(&self, other: &str, agent: &str) -> Option<bool> {
+        let mut current = other.to_owned();
+        let mut seen = HashSet::from([current.clone()]);
+        for _ in 0..MERGE_STEPS {
+            match self.registry.resolve(&current).await {
+                Resolution::Merged(into) if into == agent => return Some(true),
+                // A loop names no agent this one is.
+                Resolution::Merged(into) if !seen.insert(into.clone()) => return Some(false),
+                Resolution::Merged(into) => current = into,
+                Resolution::Failed(_) => return None,
+                Resolution::Live | Resolution::Unknown | Resolution::Deleted => {
+                    return Some(false)
+                }
+            }
+        }
+        // A chain this long names no agent this one is.
+        Some(false)
+    }
+
+    /// Finish every delete a restart or an error cut off. A chat in
+    /// `deleting` was decided and is partly deleted and fenced: it is
     /// finished without asking again.
     pub(crate) async fn resume(self: &Arc<Self>) {
         let deleting = match on_writer(&self.host, |conn| {
@@ -456,209 +568,234 @@ impl<R: Registry, H: Host> Retire<R, H> {
                 return;
             }
         };
-        for (session, agent, _) in deleting {
-            self.delete_one(&agent, &session).await;
-        }
-    }
-
-    async fn delete_one(self: &Arc<Self>, agent: &str, session: &SessionRef) {
-        let session = &match self.context_only(session).await {
-            Ok(Some(session)) => session,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::warn!(agent = %agent, harness = %session.harness, session = %session.session, %error, "ck-mc: retire: reading which runners hold a chat failed; it is deleted at a later check");
-                return;
+        for (session, agent) in deleting {
+            if let Err(error) = self.finish(&agent, &session).await {
+                tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: finishing a chat's delete failed; it is tried again at the next check");
             }
-        };
-        if self.host.frozen(session) {
-            tracing::info!(agent = %agent, runner = %session.runner, harness = %session.harness, session = %session.session, "ck-mc: retire: a move holds a retired agent's session; it is deleted at a later check");
-            return;
-        }
-        if let Err(error) = self.delete_session(agent, session).await {
-            tracing::warn!(agent = %agent, runner = %session.runner, harness = %session.harness, session = %session.session, %error, "ck-mc: retire: deleting a retired agent's session failed; it is finished at the next check");
         }
     }
 
-    /// The chat to delete for `session`. A chat recorded under no runner
-    /// (held only in `context.db` when it was attributed) that a real runner
-    /// now holds in `sessions.db` is re-keyed to that runner first, and
-    /// deleted under it; when several runners or recorded rows hold it, its
-    /// own row is forgotten and theirs decide. `None` when nothing is left
-    /// to delete under this row.
-    async fn context_only(&self, session: &SessionRef) -> Result<Option<SessionRef>, String> {
-        if !session.runner.is_empty() {
-            return Ok(Some(session.clone()));
-        }
-        let runners: Vec<String> = self
-            .host
-            .holders(&session.session)?
-            .into_iter()
-            .filter(|(_, harness)| harness == &session.harness)
-            .map(|(runner, _)| runner)
-            .collect();
-        if runners.is_empty() {
-            return Ok(Some(session.clone()));
-        }
-        let key = session.clone();
-        let rekeyed = on_writer(&self.host, move |conn| {
-            let state = rows::state(conn, &key).map_err(|e| e.to_string())?;
-            if state.as_deref() != Some("recorded") {
-                // Already being deleted, or deleted: carry on under it.
-                return Ok(Some(key));
-            }
-            if let [runner] = runners.as_slice() {
-                if rows::rekey_context_only(conn, &key.harness, &key.session, runner)
-                    .map_err(|e| e.to_string())?
-                {
-                    return Ok(Some(SessionRef::new(
-                        runner.clone(),
-                        key.harness,
-                        key.session,
-                    )));
-                }
-            }
-            rows::forget_context_only(conn, &key.harness, &key.session)
-                .map_err(|e| e.to_string())?;
-            Ok(None)
-        })
-        .await?;
-        Ok(rekeyed)
-    }
-
-    /// How far the chat's delete reaches ([`delete::Reach`]), from the
-    /// other chats with the same id in `session_agent`, in `sessions.db` and
-    /// in `context.db`'s rows keyed by harness.
-    async fn reach(&self, session: &SessionRef) -> Result<delete::Reach, String> {
-        let key = session.clone();
-        let (recorded, other_harness_rows) = on_writer(&self.host, move |conn| {
-            Ok((
-                rows::sharing(conn, &key).map_err(|e| e.to_string())?,
-                delete::other_harness_rows(conn, &key.harness, &key.session)?,
-            ))
-        })
-        .await?;
-        let mut sharing = recorded;
-        sharing.extend(self.host.holders(&session.session)?.into_iter().filter(
-            |(runner, harness)| !(runner == &session.runner && harness == &session.harness),
-        ));
-        if sharing
-            .iter()
-            .any(|(_, harness)| harness == &session.harness)
-        {
-            Ok(delete::Reach::Own)
-        } else if !sharing.is_empty() || other_harness_rows {
-            Ok(delete::Reach::Harness)
-        } else {
-            Ok(delete::Reach::All)
-        }
-    }
-
-    /// Delete one chat: mark it `deleting` (fenced from then on), stop and
-    /// wait for everything that writes for it, delete its rows in both
-    /// stores, then mark it `deleted`. Each step can run again.
-    async fn delete_session(
+    /// Decide about chat id `session` of `agent` and act: hold it, drain its
+    /// running work, decide (in one store transaction that writes the
+    /// decision), then delete it whole or release it.
+    async fn retire_chat(
         self: &Arc<Self>,
         agent: &str,
-        session: &SessionRef,
-    ) -> Result<(), String> {
-        let started = Instant::now();
-        let resuming = {
-            let key = session.clone();
+        session: &str,
+        listed_harnesses: &BTreeSet<String>,
+    ) -> Result<Done, String> {
+        let decided = {
+            let session = session.to_owned();
             on_writer(&self.host, move |conn| {
-                rows::state(conn, &key).map_err(|e| e.to_string())
+                rows::decided(conn, &session).map_err(|e| e.to_string())
             })
             .await?
-                == Some("deleting".to_owned())
         };
-        let reach = self.reach(session).await?;
-        // Refuse every surface before the state is committed, so nothing is
-        // served between the commit and the hold.
-        self.host.hold(session, reach >= delete::Reach::Harness);
-        // A move that froze the chat before the hold keeps it: the chat is
-        // deleted at a later check. A move started after the hold refuses it.
-        if !resuming && self.host.frozen(session) {
-            self.host.release(session);
-            return Ok(());
+        match decided {
+            Some((state, _)) if state == "deleting" => {
+                self.finish(agent, session).await?;
+                return Ok(Done::Settled);
+            }
+            // Deleted or left stored, for this agent or another: decided.
+            Some(_) => return Ok(Done::Settled),
+            None => {}
         }
-        let begun = {
-            let (key, agent) = (session.clone(), agent.to_owned());
-            let now = now_ms();
+        // 1. Hold the chat id: from here no Setup, notice or move starts for
+        // it under any runner or harness. A move's prepare working on it
+        // keeps it; it is tried again at a later check.
+        if !self.host.hold_deciding(session) {
+            return Ok(Done::Later);
+        }
+        if self.host.frozen(session) {
+            self.host.release(session);
+            tracing::info!(agent = %agent, session = %session, "ck-mc: retire: a move holds a retired agent's chat; it is dealt with at a later check");
+            return Ok(Done::Later);
+        }
+        // 2. Drain the work already admitted for it.
+        self.host.stop(session).await;
+        // 3. Every other agent a stamp or row of the chat names may be one
+        // merged into this one: Entorhinal is asked now, under the hold, so
+        // the decision never rests on an answer from before it.
+        let others = {
+            let (session, agent) = (session.to_owned(), agent.to_owned());
             on_writer(&self.host, move |conn| {
-                rows::begin_delete(conn, &key, &agent, reach as i64, now).map_err(|e| e.to_string())
+                decide::other_agents(conn, &session, &agent).map_err(|e| e.to_string())
             })
             .await
         };
-        // A chat already being deleted stays held whatever happens here.
-        match begun {
-            Ok(true) => {}
-            Ok(false) => {
-                if !resuming {
-                    self.host.release(session);
-                }
-                return Ok(());
-            }
+        let others = match others {
+            Ok(others) => others,
             Err(error) => {
-                if !resuming {
-                    self.host.release(session);
-                }
+                self.host.release(session);
                 return Err(error);
             }
+        };
+        let mut same = BTreeSet::new();
+        for other in others {
+            match self.merged_into_agent(&other, agent).await {
+                Some(true) => {
+                    same.insert(other);
+                }
+                Some(false) => {}
+                None => {
+                    // No answer about it today: nothing is decided, and a
+                    // later round asks again.
+                    self.host.release(session);
+                    tracing::info!(agent = %agent, session = %session, other = %other, "ck-mc: retire: Entorhinal gave no usable answer about another agent a retired agent's chat names; it is decided at a later check");
+                    return Ok(Done::Later);
+                }
+            }
         }
+        // 4. Decide, and write the decision in one transaction.
+        let holders = match self.host.holders(session) {
+            Ok(holders) => holders,
+            Err(error) => {
+                self.host.release(session);
+                return Err(error);
+            }
+        };
+        let decision = {
+            let (session, agent) = (session.to_owned(), agent.to_owned());
+            let listed = listed_harnesses.clone();
+            let now = now_ms();
+            on_writer(&self.host, move |conn| {
+                let mut held: BTreeSet<String> =
+                    holders.into_iter().map(|(_, harness)| harness).collect();
+                held.extend(
+                    decide::context_harnesses(conn, &session).map_err(|e| e.to_string())?,
+                );
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|e| e.to_string())?;
+                let decision = decide::decide(&tx, &session, &agent, &same, &listed, &held)
+                    .map_err(|e| e.to_string())?;
+                match decision {
+                    decide::Decision::Delete => {
+                        rows::begin_delete(&tx, &session, &agent, now).map_err(|e| e.to_string())?;
+                    }
+                    decide::Decision::LeaveStored(reason) => {
+                        rows::leave_stored(&tx, &session, &agent, reason, now)
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+                Ok(decision)
+            })
+            .await
+        };
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(error) => {
+                self.host.release(session);
+                return Err(error);
+            }
+        };
+        match decision {
+            decide::Decision::LeaveStored(reason) => {
+                self.host.release(session);
+                tracing::info!(agent = %agent, session = %session, reason = %reason, "ck-mc: retire: a retired agent's chat was left stored, whole: not everything stored under its id could be shown to be that agent's");
+                Ok(Done::Settled)
+            }
+            decide::Decision::Delete => {
+                self.host.hold(session, Retired::Deleting);
+                self.finish(agent, session).await?;
+                Ok(Done::Settled)
+            }
+        }
+    }
+
+    /// Delete chat id `session`, already `deleting`, whole: its `context.db`
+    /// rows, then its state in `sessions.db` under every runner and harness,
+    /// then mark it `deleted`. Every step can run again.
+    async fn finish(self: &Arc<Self>, agent: &str, session: &str) -> Result<(), String> {
+        let started = Instant::now();
+        self.host.hold(session, Retired::Deleting);
         self.host.stop(session).await;
         let removed = {
-            let (key, agent) = (session.clone(), agent.to_owned());
+            let (session, agent) = (session.to_owned(), agent.to_owned());
             on_writer(&self.host, move |conn| {
                 delete::delete_session(
                     conn,
                     delete::Target {
-                        harness: &key.harness,
-                        session: &key.session,
+                        session: &session,
                         agent: &agent,
-                        reach,
                     },
                 )
             })
             .await?
         };
-        let state_rows = self.host.clear_sessions_db(session)?;
+        let mut state_rows = 0;
+        for (runner, harness) in self.host.holders(session)? {
+            state_rows += self.host.clear_sessions_db(&runner, &harness, session)?;
+        }
         let fenced = {
-            let (key, agent) = (session.clone(), agent.to_owned());
+            let session = session.to_owned();
             let now = now_ms();
             on_writer(&self.host, move |conn| {
-                rows::finish_delete(conn, &key, &agent, now).map_err(|e| e.to_string())
+                rows::finish_delete(conn, &session, now).map_err(|e| e.to_string())
             })
             .await?
         };
-        self.host.release(session);
+        self.host.hold(session, Retired::Deleted);
         if fenced > 0 {
-            tracing::warn!(agent = %agent, runner = %session.runner, harness = %session.harness, session = %session.session, fenced_writes = fenced, "ck-mc: retire: writes reached a chat while it was being deleted and were dropped");
+            tracing::warn!(agent = %agent, session = %session, fenced_writes = fenced, "ck-mc: retire: writes reached a chat while it was being deleted and were dropped");
         }
         tracing::info!(
             agent = %agent,
-            runner = %session.runner,
-            harness = %session.harness,
-            session = %session.session,
-            reach = reach as i64,
+            session = %session,
             context_rows = removed.rows,
             excerpts_cleared = removed.excerpts,
-            rows_kept_shared = removed.kept_rows,
+            copies_cleared = removed.scrubbed,
             sessions_rows = state_rows,
             transactions = removed.transactions,
             longest_transaction_ms = removed.longest.as_millis() as u64,
             elapsed_ms = started.elapsed().as_millis() as u64,
-            "ck-mc: retire: deleted a retired agent's chat data for one session"
+            "ck-mc: retire: deleted a retired agent's chat data for one chat"
         );
+        // A per-chat follow-up after the local delete is recorded here.
         Ok(())
     }
 }
 
-/// Record, once per loaded session, which agent it belongs to: the agent
-/// the route's scope names, with the session's role from its preset. The row
-/// is written by the background writer, so Setup waits for nothing. A chat
-/// whose row says it was deleted is never recorded again (the insert keeps
-/// the existing row), whatever the Setup knows: with or without a folder,
-/// whether or not its identity read answered. A session whose memory context
-/// says Entorhinal reported its agent gone is not recorded either.
+/// How many merges a chain from one agent to another may take.
+const MERGE_STEPS: usize = 8;
+
+/// The agents `gone` names as merged, directly or through a chain, into
+/// `agent`.
+fn merged_into(gone: &[(String, wire::ListedGone)], agent: &str) -> Vec<String> {
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    let mut frontier = vec![agent.to_owned()];
+    for _ in 0..MERGE_STEPS {
+        let mut next = Vec::new();
+        for (id, why) in gone {
+            if let wire::ListedGone::Merged(into) = why {
+                if frontier.contains(into) && id != agent && usable_agent(id) && found.insert(id.clone()) {
+                    next.push(id.clone());
+                }
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    found.into_iter().collect()
+}
+
+/// How dealing with one chat ended.
+enum Done {
+    /// Deleted, left stored, or decided before.
+    Settled,
+    /// A move holds it, or a move's prepare is working on it: later.
+    Later,
+}
+
+/// Record, once per loaded chat, which agent it belongs to: the agent the
+/// route's scope names (the stamp), with the chat's role from its preset.
+/// The row is written by the background writer, so Setup waits for nothing.
+/// A chat id a retire closed is refused at Setup and never gets here; a
+/// chat whose memory context says Entorhinal reported its agent gone is not
+/// recorded either.
 pub(crate) fn record_setup(
     writer: Option<&ContextWriter>,
     route: &crate::route::Route,
@@ -708,7 +845,7 @@ pub(crate) struct ModuleHost {
     pub writer: ContextWriter,
     pub store: Option<Arc<crate::store::Store>>,
     pub gate: Arc<crate::agent_data::gate::Gate>,
-    pub stop: Box<dyn Fn(&SessionRef) -> Stopped + Send + Sync>,
+    pub stop: Box<dyn Fn(&str) -> Stopped + Send + Sync>,
 }
 
 impl Host for ModuleHost {
@@ -716,34 +853,34 @@ impl Host for ModuleHost {
         self.writer.run(job)
     }
 
-    fn frozen(&self, session: &SessionRef) -> bool {
-        // context.db rows are shared by every runner of a harness and id, so
-        // a hold under any runner keeps them. A session already released to
-        // another computer is no longer served here and its leftover rows go.
-        match self
-            .gate
-            .check_moves_any_runner(&session.harness, &session.session)
-        {
+    fn frozen(&self, session: &str) -> bool {
+        // A chat already released to another computer is no longer served
+        // here and its leftover rows go; any other move hold keeps it.
+        match self.gate.check_moves_session(session) {
             Ok(()) => false,
             Err(gated) => gated.code != crate::agent_data::gate::SESSION_MOVED,
         }
     }
 
-    fn hold(&self, session: &SessionRef, shared_rows: bool) {
-        self.gate.hold_deleting(session, shared_rows);
+    fn hold_deciding(&self, session: &str) -> bool {
+        self.gate.try_hold_deciding(session)
     }
 
-    fn release(&self, session: &SessionRef) {
-        self.gate.release_deleting(session);
+    fn hold(&self, session: &str, state: Retired) {
+        self.gate.hold_retired(session, state);
     }
 
-    fn stop(&self, session: &SessionRef) -> Stopped {
+    fn release(&self, session: &str) {
+        self.gate.release_retired(session);
+    }
+
+    fn stop(&self, session: &str) -> Stopped {
         (self.stop)(session)
     }
 
-    fn clear_sessions_db(&self, session: &SessionRef) -> Result<u64, String> {
+    fn clear_sessions_db(&self, runner: &str, harness: &str, session: &str) -> Result<u64, String> {
         match &self.store {
-            Some(store) => store.clear_session_counted(session),
+            Some(store) => store.clear_session_counted(&SessionRef::new(runner, harness, session)),
             None => Ok(0),
         }
     }
@@ -752,13 +889,6 @@ impl Host for ModuleHost {
         match &self.store {
             Some(store) => store.session_holders(session),
             None => Ok(Vec::new()),
-        }
-    }
-
-    fn all_runners(&self) -> Result<SessionRunners, String> {
-        match &self.store {
-            Some(store) => store.all_session_runners(),
-            None => Ok(SessionRunners::new()),
         }
     }
 }

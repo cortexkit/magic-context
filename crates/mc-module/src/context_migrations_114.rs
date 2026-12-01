@@ -1,6 +1,8 @@
-//! Migration 114: `session_agent`, which agent each chat belongs to, and the
-//! one list of the fence that keeps a chat's rows from being written while
-//! its retired agent's chats are deleted ([`crate::retire`]).
+//! Migration 114: `session_agent`, the agent each chat was stamped for at
+//! its Setup; `retire_chats`, what a retire decided for a chat id;
+//! `retire_agents`, agents whose retire is settled on this computer; and the
+//! one list of the fence that keeps a chat's rows from being written while a
+//! retire deletes it ([`crate::retire`]).
 //!
 //! The fence's triggers cost every live write of every chat (they nearly
 //! double a worker pass's write time), for an event that happens a few
@@ -14,23 +16,13 @@
 
 use rusqlite::{Connection, Transaction};
 
-/// How a fenced table's rows name their chat. The fence engages only for
-/// the rows the delete will really remove, which depends on how far the
-/// delete reaches (`session_agent.reach`): 0 when another runner holds a
-/// chat with the same harness and id, so the shared `context.db` rows stay;
-/// 1 when only another harness holds the same id, so rows keyed by harness
-/// go and rows keyed by the chat id alone stay; 2 when no other chat has
-/// the id.
+/// How a fenced table's rows name their chat. The fence is keyed by the
+/// chat id alone, across every runner and harness, as a retire is.
 #[derive(Clone, Copy)]
 pub(crate) enum Keyed {
-    /// `session_id` and `harness`.
-    Harness,
-    /// `session_id` alone.
+    /// `session_id` (with or without a harness column).
     Session,
-    /// `session_id` and the writing agent (`memory_observations`): a row of
-    /// the retired agent goes at any reach.
-    SessionAndAgent,
-    /// `source_session_id` alone.
+    /// `source_session_id`.
     SourceSession,
     /// `publication_id` of one of the chat's publications.
     Publication,
@@ -45,57 +37,57 @@ pub(crate) const FENCED: &[(&str, Keyed, &str)] = &[
     ("memory_pending_facts", Keyed::Publication, ""),
     ("memory_fact_blocks", Keyed::Publication, ""),
     ("memory_activity_ledger", Keyed::Publication, ""),
-    ("memory_stage_attempts", Keyed::Harness, ""),
-    ("memory_check_attempts", Keyed::Harness, ""),
+    ("memory_stage_attempts", Keyed::Session, ""),
+    ("memory_check_attempts", Keyed::Session, ""),
     ("memory_publications", Keyed::SourceSession, ""),
     ("memory_tool_proposals", Keyed::SourceSession, ""),
     ("message_fts_rowid_map", Keyed::Session, ""),
-    ("message_history_source", Keyed::Harness, ""),
-    ("message_history_index", Keyed::Harness, ""),
+    ("message_history_source", Keyed::Session, ""),
+    ("message_history_index", Keyed::Session, ""),
     ("synapse_batch_ledger", Keyed::Session, ""),
     ("embedding_measurement_corpus", Keyed::Session, ""),
-    ("pending_ops", Keyed::Harness, ""),
-    ("source_contents", Keyed::Harness, ""),
+    ("pending_ops", Keyed::Session, ""),
+    ("source_contents", Keyed::Session, ""),
     ("tool_owner_backfill_state", Keyed::Session, ""),
-    ("tags", Keyed::Harness, ""),
+    ("tags", Keyed::Session, ""),
     ("session_meta_chunks", Keyed::Session, ""),
     ("session_meta_collection_revisions", Keyed::Session, ""),
     ("session_render_cache", Keyed::Session, ""),
     ("temporal_decisions", Keyed::Session, ""),
     ("session_replay_decisions", Keyed::Session, ""),
-    ("session_meta", Keyed::Harness, ""),
-    ("session_projects", Keyed::Harness, ""),
-    ("compartment_chunk_embeddings", Keyed::Harness, ""),
-    ("history_stretches", Keyed::Harness, ""),
-    ("compartment_events", Keyed::Harness, ""),
+    ("session_meta", Keyed::Session, ""),
+    ("session_projects", Keyed::Session, ""),
+    ("compartment_chunk_embeddings", Keyed::Session, ""),
+    ("history_stretches", Keyed::Session, ""),
+    ("compartment_events", Keyed::Session, ""),
     ("compartment_score_selections", Keyed::Session, ""),
     ("compartment_score_revisions", Keyed::Session, ""),
-    ("compartments", Keyed::Harness, ""),
+    ("compartments", Keyed::Session, ""),
     ("compartment_history_versions", Keyed::Session, ""),
     ("compartment_state_lease", Keyed::Session, ""),
-    ("compression_depth", Keyed::Harness, ""),
-    ("session_facts", Keyed::Harness, ""),
-    ("notes", Keyed::Harness, "NEW.type = 'session'"),
-    ("recomp_compartments", Keyed::Harness, ""),
-    ("recomp_facts", Keyed::Harness, ""),
-    ("primer_candidates", Keyed::Harness, ""),
-    ("memory_observations", Keyed::SessionAndAgent, ""),
-    ("memory_agent_fragments", Keyed::Harness, ""),
-    ("memory_applied_rows", Keyed::Harness, ""),
-    ("memory_applied_snapshots", Keyed::Harness, ""),
+    ("compression_depth", Keyed::Session, ""),
+    ("session_facts", Keyed::Session, ""),
+    ("notes", Keyed::Session, "NEW.type = 'session'"),
+    ("recomp_compartments", Keyed::Session, ""),
+    ("recomp_facts", Keyed::Session, ""),
+    ("primer_candidates", Keyed::Session, ""),
+    ("memory_observations", Keyed::Session, ""),
+    ("memory_agent_fragments", Keyed::Session, ""),
+    ("memory_applied_rows", Keyed::Session, ""),
+    ("memory_applied_snapshots", Keyed::Session, ""),
     ("m0_mutation_log", Keyed::Session, ""),
     ("lkg_slots", Keyed::Session, ""),
     ("lkg_slot_chunks", Keyed::Session, ""),
     ("lkg_served_markers", Keyed::Session, ""),
     ("plugin_messages", Keyed::Session, ""),
-    ("host_runner_entries", Keyed::Harness, ""),
-    ("host_runner_ids", Keyed::Harness, ""),
-    ("host_runner_views", Keyed::Harness, ""),
-    ("host_runner_state", Keyed::Harness, ""),
-    ("historian_runs", Keyed::Harness, ""),
-    ("subagent_invocations", Keyed::Harness, ""),
-    ("transform_decisions", Keyed::Harness, ""),
-    ("pending_session_cleanup", Keyed::Harness, ""),
+    ("host_runner_entries", Keyed::Session, ""),
+    ("host_runner_ids", Keyed::Session, ""),
+    ("host_runner_views", Keyed::Session, ""),
+    ("host_runner_state", Keyed::Session, ""),
+    ("historian_runs", Keyed::Session, ""),
+    ("subagent_invocations", Keyed::Session, ""),
+    ("transform_decisions", Keyed::Session, ""),
+    ("pending_session_cleanup", Keyed::Session, ""),
 ];
 
 /// Tables a delete writes through its own triggers: deleting a tag rewrites
@@ -115,75 +107,36 @@ pub(crate) fn fence_trigger(table: &str) -> String {
     format!("retire_fence_{table}")
 }
 
-/// The condition under which a new row of a table keyed `keyed` belongs to
-/// a chat whose rows are being deleted, and the chat id expression the
-/// count is kept under.
-fn condition(keyed: Keyed) -> (String, String) {
-    const DELETING: &str = "a.state IN ('deleting', 'deleted')";
+/// The chat id expression of a new row of a table keyed `keyed`.
+fn chat(keyed: Keyed) -> &'static str {
     match keyed {
-        Keyed::Harness => (
-            format!(
-                "EXISTS (SELECT 1 FROM session_agent a WHERE a.session = NEW.session_id
-                    AND a.harness = NEW.harness AND {DELETING} AND a.reach >= 1)"
-            ),
-            "NEW.session_id".into(),
-        ),
-        Keyed::Session => (
-            format!(
-                "EXISTS (SELECT 1 FROM session_agent a WHERE a.session = NEW.session_id
-                    AND {DELETING} AND a.reach = 2)"
-            ),
-            "NEW.session_id".into(),
-        ),
-        Keyed::SessionAndAgent => (
-            format!(
-                "EXISTS (SELECT 1 FROM session_agent a WHERE a.session = NEW.session_id
-                    AND {DELETING} AND (a.reach = 2 OR a.agent_id = NEW.agent_id))"
-            ),
-            "NEW.session_id".into(),
-        ),
-        Keyed::SourceSession => (
-            format!(
-                "EXISTS (SELECT 1 FROM session_agent a WHERE a.session = NEW.source_session_id
-                    AND {DELETING} AND a.reach = 2)"
-            ),
-            "NEW.source_session_id".into(),
-        ),
+        Keyed::Session => "NEW.session_id",
+        Keyed::SourceSession => "NEW.source_session_id",
         Keyed::Publication => {
-            let chat = "(SELECT p.source_session_id FROM memory_publications p
-                          WHERE p.publication_id = NEW.publication_id)";
-            (
-                format!(
-                    "EXISTS (SELECT 1 FROM session_agent a WHERE a.session = {chat}
-                        AND {DELETING} AND a.reach = 2)"
-                ),
-                chat.into(),
-            )
+            "(SELECT p.source_session_id FROM memory_publications p
+               WHERE p.publication_id = NEW.publication_id)"
         }
         Keyed::FactLink => {
-            let chat = "COALESCE(
+            "COALESCE(
                  (SELECT p.source_session_id FROM memory_pending_facts f
                     JOIN memory_publications p ON p.publication_id = f.publication_id
                    WHERE f.id = NEW.fact_id),
                  (SELECT p.source_session_id FROM memory_fact_blocks b
                     JOIN memory_publications p ON p.publication_id = b.publication_id
-                   WHERE b.id = NEW.block_id))";
-            (
-                format!(
-                    "EXISTS (SELECT 1 FROM session_agent a WHERE a.session = {chat}
-                        AND {DELETING} AND a.reach = 2)"
-                ),
-                chat.into(),
-            )
+                   WHERE b.id = NEW.block_id))"
         }
     }
 }
 
 /// The fence on one table: a row written for a chat being deleted is
 /// dropped (`RAISE(IGNORE)` skips that row and keeps the rest of the
-/// writer's transaction), and counted on the chat's `session_agent` row.
+/// writer's transaction), and counted on the chat's `retire_chats` row.
 pub(crate) fn fence_sql(table: &str, keyed: Keyed, filter: &str) -> String {
-    let (deleting, chat) = condition(keyed);
+    let chat = chat(keyed);
+    let deleting = format!(
+        "EXISTS (SELECT 1 FROM retire_chats r WHERE r.session = {chat}
+                  AND r.state IN ('deleting', 'deleted'))"
+    );
     let filter = if filter.is_empty() {
         String::new()
     } else {
@@ -193,7 +146,7 @@ pub(crate) fn fence_sql(table: &str, keyed: Keyed, filter: &str) -> String {
         String::new()
     } else {
         format!(
-            "UPDATE session_agent SET fenced_writes = fenced_writes + 1
+            "UPDATE retire_chats SET fenced_writes = fenced_writes + 1
               WHERE session = {chat} AND state IN ('deleting', 'deleted');"
         )
     };
@@ -222,20 +175,18 @@ pub(crate) const EXCERPT_FENCE: &[(&str, &str)] = &[
 fn excerpt_fence_sql(name: &str, on: &str) -> String {
     format!(
         "CREATE TRIGGER IF NOT EXISTS {name} {on}
-         WHEN NEW.excerpt IS NOT NULL AND EXISTS (SELECT 1 FROM session_agent a
-              WHERE a.session = NEW.source_session_id AND a.state IN ('deleting', 'deleted')
-                AND a.reach = 2)
+         WHEN NEW.excerpt IS NOT NULL AND EXISTS (SELECT 1 FROM retire_chats r
+              WHERE r.session = NEW.source_session_id AND r.state IN ('deleting', 'deleted'))
          BEGIN
-             UPDATE session_agent SET fenced_writes = fenced_writes + 1
+             UPDATE retire_chats SET fenced_writes = fenced_writes + 1
               WHERE session = NEW.source_session_id AND state IN ('deleting', 'deleted');
              UPDATE memory_classification_items SET excerpt = NULL WHERE rowid = NEW.rowid;
          END;"
     )
 }
 
-/// `session_agent`, its indexes, and this store's random retire id, which
-/// the one-time attribution pass records its completion under, so a store
-/// rolled back and upgraded again runs the pass again. The fence is not
+/// `session_agent`, the agent each chat was stamped for at its Setup, and
+/// `retire_chats`, what a retire decided for a chat id. The fence is not
 /// created here ([`create_fence`]).
 pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(
@@ -244,34 +195,41 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
              harness TEXT NOT NULL,
              session TEXT NOT NULL,
              agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
-             -- A record only: every chat of a retired agent is deleted
-             -- whatever its role, and no code decides anything by it.
+             -- A record only: no code decides anything by it.
              role TEXT NOT NULL CHECK (role IN ('head', 'delegated')),
              first_seen_at INTEGER NOT NULL,
              -- When a check first saw the agent retired, for people to read;
              -- the proof itself is kept in memory on a monotonic clock.
              gone_seen_at INTEGER,
-             -- recorded: the chat belongs to the agent. deleting: its rows
-             -- are being deleted and nothing writes or serves for it.
-             -- deleted: its rows are gone; the row stays, ids only, so the
-             -- chat is never recorded for an agent again.
-             state TEXT NOT NULL DEFAULT 'recorded'
-                 CHECK (state IN ('recorded', 'deleting', 'deleted')),
-             state_at INTEGER,
-             -- How far the delete reaches: 0 own state only, 1 rows keyed by
-             -- harness too, 2 rows keyed by the chat id alone too.
-             reach INTEGER NOT NULL DEFAULT 0 CHECK (reach IN (0, 1, 2)),
-             -- Rows the fence dropped while the chat was being deleted.
-             fenced_writes INTEGER NOT NULL DEFAULT 0,
-             -- 0 for a row a move brought, until the chat's first Setup
-             -- here confirms or corrects its agent; 1 otherwise.
-             confirmed INTEGER NOT NULL DEFAULT 1 CHECK (confirmed IN (0, 1)),
              PRIMARY KEY (runner, harness, session)
          );
          CREATE INDEX idx_session_agent_agent_id ON session_agent (agent_id);
-         CREATE INDEX idx_session_agent_session ON session_agent (session, harness);
-         INSERT OR REPLACE INTO schema_migrations_meta (key, value)
-             VALUES ('retire_store_id', lower(hex(randomblob(16))));",
+         CREATE INDEX idx_session_agent_session ON session_agent (session);
+         -- One row per chat id a retire decided about, ids and a reason only.
+         -- deleting: its rows are being deleted; deleted: they are gone and
+         -- the chat id is closed on this computer for ever; left_stored: it
+         -- could not be shown to be all the retired agent's and nothing was
+         -- changed.
+         CREATE TABLE retire_chats (
+             session TEXT PRIMARY KEY CHECK (length(trim(session)) > 0),
+             agent_id TEXT NOT NULL CHECK (length(trim(agent_id)) > 0),
+             state TEXT NOT NULL CHECK (state IN ('deleting', 'deleted', 'left_stored')),
+             reason TEXT CHECK (
+                 (state = 'left_stored' AND reason IS NOT NULL AND reason IN
+                     ('stamp_other_agent', 'row_other_agent', 'harness_not_attributed', 'unknown_table'))
+                 OR (state <> 'left_stored' AND reason IS NULL)),
+             state_at INTEGER NOT NULL,
+             -- Rows the fence dropped while the chat was being deleted.
+             fenced_writes INTEGER NOT NULL DEFAULT 0
+         );
+         -- Agents whose retire is settled on this computer: a complete list of
+         -- their chats was read and every one is deleted or left stored. A
+         -- retired agent can no longer move, so no chat of it arrives later,
+         -- and the check does not ask about it again.
+         CREATE TABLE retire_agents (
+             agent_id TEXT PRIMARY KEY CHECK (length(trim(agent_id)) > 0),
+             settled_at INTEGER NOT NULL
+         );",
     )
 }
 
@@ -327,7 +285,7 @@ pub enum Fence {
 pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let deleting: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_agent WHERE state = 'deleting')",
+        "SELECT EXISTS(SELECT 1 FROM retire_chats WHERE state = 'deleting')",
         [],
         |row| row.get(0),
     )?;

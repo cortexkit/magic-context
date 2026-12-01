@@ -833,38 +833,6 @@ impl Store {
         found.map_err(|error: rusqlite::Error| error.to_string())
     }
 
-    /// For every session this store holds, by harness and session id, the
-    /// runners it is held under: one read of each per-session table.
-    pub(crate) fn all_session_runners(
-        &self,
-    ) -> Result<std::collections::HashMap<(String, String), BTreeSet<String>>, String> {
-        let connection = self.lock();
-        let mut found: std::collections::HashMap<(String, String), BTreeSet<String>> =
-            std::collections::HashMap::new();
-        for table in session_tables(&connection).map_err(|e| e.to_string())? {
-            let quoted = table.replace('"', "\"\"");
-            let mut statement = connection
-                .prepare(&format!(
-                    "SELECT DISTINCT runner, harness, session FROM \"{quoted}\""
-                ))
-                .map_err(|e| e.to_string())?;
-            let rows = statement
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })
-                .map_err(|e| e.to_string())?;
-            for row in rows {
-                let (runner, harness, session) = row.map_err(|e| e.to_string())?;
-                found.entry((harness, session)).or_default().insert(runner);
-            }
-        }
-        Ok(found)
-    }
-
     pub fn load(&self, key: &SessionRef) -> Option<Durable> {
         let connection = self.lock();
         let text: Option<String> = connection

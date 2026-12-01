@@ -1179,13 +1179,6 @@ impl ReflectBatch {
                 None => return Ok(Err(format!("e{id} is not an event of this message"))),
             }
         }
-        // Nothing is learned from a chat whose rows a retire deleted, or is
-        // deleting, since the events were read.
-        if !crate::retire::fence::events_live(tx, &learning.events)? {
-            return Ok(Err(
-                "a cited event's chat was deleted with its retired agent".into(),
-            ));
-        }
         let days = cited
             .iter()
             .map(|shown| shown.day)

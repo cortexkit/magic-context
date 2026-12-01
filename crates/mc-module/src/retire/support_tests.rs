@@ -1,5 +1,5 @@
-//! Stand-ins for Entorhinal and the module that the retire's check and
-//! attribution pass run against in tests.
+//! Stand-ins for Entorhinal and the module that the retire's check runs
+//! against in tests.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -9,7 +9,7 @@ use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::Connection;
 
 use crate::retire::rows::Role;
-use crate::retire::wire::{ListedSession, Registry, Resolution, SessionsPage};
+use crate::retire::wire::{ListedGone, ListedSession, Registry, Resolution, SessionsPage};
 use crate::retire::Host;
 use crate::store::Store;
 
@@ -23,7 +23,10 @@ pub(crate) struct Scripted {
     pub resolve: Mutex<HashMap<String, VecDeque<Resolution>>>,
     /// Pages by agent and cursor (`None` for the first page).
     pub pages: Mutex<HashMap<PageKey, Result<SessionsPage, String>>>,
-    pub fleet: Mutex<Option<Result<Vec<String>, String>>>,
+    /// `agent.list`'s gone agents; unavailable unless a test sets it.
+    pub gone: Mutex<Option<Result<Vec<(String, ListedGone)>, String>>>,
+    pub sessions_calls: AtomicUsize,
+    pub list_calls: AtomicUsize,
     pub resolves: AtomicUsize,
     /// Resolve calls that started, before waiting on `gate`.
     pub entered: AtomicUsize,
@@ -53,6 +56,16 @@ impl Scripted {
     }
 }
 
+impl Scripted {
+    /// `agent.list` names these agents retired, and nothing else gone.
+    pub(crate) fn list_retired(&self, agents: &[&str]) {
+        *self.gone.lock().unwrap() = Some(Ok(agents
+            .iter()
+            .map(|agent| ((*agent).to_owned(), ListedGone::Deleted))
+            .collect()));
+    }
+}
+
 impl Registry for Arc<Scripted> {
     async fn resolve(&self, agent: &str) -> Resolution {
         self.entered.fetch_add(1, Ordering::SeqCst);
@@ -72,6 +85,7 @@ impl Registry for Arc<Scripted> {
 
     async fn sessions(&self, agent: &str, cursor: Option<&str>) -> Result<SessionsPage, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.sessions_calls.fetch_add(1, Ordering::SeqCst);
         self.pages
             .lock()
             .unwrap()
@@ -83,20 +97,25 @@ impl Registry for Arc<Scripted> {
             }))
     }
 
-    async fn fleet(&self) -> Result<Vec<String>, String> {
+    async fn gone_list(&self) -> Result<Vec<(String, ListedGone)>, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.fleet.lock().unwrap().clone().unwrap_or(Ok(Vec::new()))
+        self.list_calls.fetch_add(1, Ordering::SeqCst);
+        self.gone
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(Err("agent.list is not available".into()))
     }
 }
 
 /// The module's side: a `context.db` connection the writer jobs run on,
-/// a real `sessions.db`, the sessions a move holds, the move Gate the
-/// chats being deleted are held in, and the chats the check stopped.
+/// a real `sessions.db`, the chat ids a move holds, the move Gate the chats
+/// a retire holds are held in, and the chat ids the check stopped.
 pub(crate) struct TestHost {
     pub conn: Arc<Mutex<Connection>>,
     pub store: Arc<Store>,
-    pub frozen: Mutex<HashSet<SessionRef>>,
-    pub dropped: Mutex<Vec<SessionRef>>,
+    pub frozen: Mutex<HashSet<String>>,
+    pub dropped: Mutex<Vec<String>>,
     pub gate: crate::agent_data::gate::Gate,
     /// Run when a chat is stopped, before the wait ends: a test writes the
     /// late rows of an in-flight job here.
@@ -126,36 +145,37 @@ impl Host for Arc<TestHost> {
         true
     }
 
-    fn frozen(&self, session: &SessionRef) -> bool {
+    fn frozen(&self, session: &str) -> bool {
         self.frozen.lock().unwrap().contains(session)
     }
 
-    fn hold(&self, session: &SessionRef, shared_rows: bool) {
-        self.gate.hold_deleting(session, shared_rows);
+    fn hold_deciding(&self, session: &str) -> bool {
+        self.gate.try_hold_deciding(session)
     }
 
-    fn release(&self, session: &SessionRef) {
-        self.gate.release_deleting(session);
+    fn hold(&self, session: &str, state: crate::agent_data::gate::Retired) {
+        self.gate.hold_retired(session, state);
     }
 
-    fn stop(&self, session: &SessionRef) -> crate::retire::Stopped {
-        self.dropped.lock().unwrap().push(session.clone());
+    fn release(&self, session: &str) {
+        self.gate.release_retired(session);
+    }
+
+    fn stop(&self, session: &str) -> crate::retire::Stopped {
+        self.dropped.lock().unwrap().push(session.to_owned());
         if let Some(late) = self.on_stop.lock().unwrap().as_mut() {
             late(&self.conn.lock().unwrap());
         }
         Box::pin(async {})
     }
 
-    fn clear_sessions_db(&self, session: &SessionRef) -> Result<u64, String> {
-        self.store.clear_session_counted(session)
+    fn clear_sessions_db(&self, runner: &str, harness: &str, session: &str) -> Result<u64, String> {
+        self.store
+            .clear_session_counted(&SessionRef::new(runner, harness, session))
     }
 
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
         self.store.session_holders(session)
-    }
-
-    fn all_runners(&self) -> Result<crate::retire::SessionRunners, String> {
-        self.store.all_session_runners()
     }
 }
 

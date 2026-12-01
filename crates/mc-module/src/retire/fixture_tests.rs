@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use rusqlite::{params, types::Value as Sql, Connection};
 
 use crate::context_db::ContextDb;
-use crate::retire::delete::{Reach, Target};
+use crate::retire::delete::Target;
 
 /// The session a test retires, and its harness.
 pub(crate) const GONE: &str = "ses_retired";
@@ -17,14 +17,12 @@ pub(crate) const PROJECT: &str = "proj-1";
 /// The agent the seeded observations name.
 pub(crate) const AGENT: &str = "agent-1";
 
-/// A delete of chat (`harness`, `session`) of [`AGENT`] that no other chat
-/// shares, so it reaches every row of the chat.
-pub(crate) fn everything<'a>(harness: &'a str, session: &'a str) -> Target<'a> {
+/// A delete of chat id `session` of [`AGENT`]. The chat goes whole, under
+/// every harness; `_harness` names the one the test seeded.
+pub(crate) fn everything<'a>(_harness: &'a str, session: &'a str) -> Target<'a> {
     Target {
-        harness,
         session,
         agent: AGENT,
-        reach: Reach::All,
     }
 }
 
@@ -443,4 +441,22 @@ pub(crate) fn dump(conn: &Connection) -> BTreeMap<String, Vec<String>> {
         all.insert(table, rows);
     }
     all
+}
+
+/// The retire's own records, which a decision writes.
+const RETIRE_TABLES: &[&str] = &["retire_chats", "retire_agents"];
+
+/// [`dump`] without the retire's own records.
+pub(crate) fn dump_without_retire(conn: &Connection) -> BTreeMap<String, Vec<String>> {
+    without_retire(&dump(conn))
+}
+
+/// `dump` without the retire's own records.
+pub(crate) fn without_retire(
+    dump: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, Vec<String>> {
+    dump.iter()
+        .filter(|(table, _)| !RETIRE_TABLES.contains(&table.as_str()))
+        .map(|(table, rows)| (table.clone(), rows.clone()))
+        .collect()
 }

@@ -33,9 +33,8 @@ pub struct Gated {
     /// unreadable, so no cut is known.
     pub cut: Option<String>,
     pub message: String,
-    /// The chat is held because its agent was retired and its rows are being
-    /// deleted, not by a move.
-    pub deleting: bool,
+    /// The chat id is held by a retire of its agent, not by a move.
+    pub retired: bool,
     /// `{"cut": ...}` for a moving session. For a moved one, `{"holder":
     /// ...}` naming the receiving computer's box id when the release named
     /// one, and `{}` when it named none. Nothing for an unreadable journal.
@@ -85,15 +84,27 @@ struct Index {
     holds: HashMap<String, Vec<Hold>>,
 }
 
-/// A chat held while a retire deletes its rows ([`crate::retire`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Deleting {
-    runner: String,
-    harness: String,
-    /// The delete reaches the `context.db` rows every runner of this harness
-    /// and id shares, so reads that name no runner are refused too. False
-    /// when another runner's chat shares them and they stay.
-    shared_rows: bool,
+/// How a retire of its agent holds a chat id, under every runner and
+/// harness ([`crate::retire`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retired {
+    /// The retire is deciding whether the chat is all the retired agent's;
+    /// it may still be left stored and served again.
+    Deciding,
+    /// Its rows are being deleted.
+    Deleting,
+    /// Its rows are gone: the chat id is closed on this computer for ever.
+    Deleted,
+}
+
+impl Retired {
+    fn name(self) -> &'static str {
+        match self {
+            Retired::Deciding => "deciding",
+            Retired::Deleting => "deleting",
+            Retired::Deleted => "deleted",
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -102,11 +113,15 @@ pub struct Gate {
     /// check is this one load and nothing else.
     any: AtomicBool,
     index: RwLock<Index>,
-    /// False while no chat is being deleted.
-    any_deleting: AtomicBool,
-    /// Chats being deleted, by chat id. Kept apart from the journal's holds,
-    /// which [`Self::rebuild`] replaces.
-    deleting: RwLock<HashMap<String, Vec<Deleting>>>,
+    /// False while a retire holds no chat id.
+    any_retired: AtomicBool,
+    /// Chat ids a retire holds. Kept apart from the journal's holds, which
+    /// [`Self::rebuild`] replaces.
+    retired: RwLock<HashMap<String, Retired>>,
+    /// Chat ids a move's prepare is working on before its freeze makes the
+    /// journal hold them. Taken and checked under `retired`'s write lock, so
+    /// a retire and a move never both start on one chat id.
+    move_claims: std::sync::Mutex<HashMap<String, usize>>,
 }
 
 impl Gate {
@@ -131,16 +146,11 @@ impl Gate {
     /// session.
     pub fn held_sessions(&self) -> Option<Vec<(String, String)>> {
         let mut held = Vec::new();
-        if self.any_deleting.load(Ordering::Acquire) {
-            let deleting = self.deleting.read().expect("agent-data gate");
-            for (session, holds) in deleting.iter() {
-                held.extend(
-                    holds
-                        .iter()
-                        .filter(|hold| hold.shared_rows)
-                        .map(|hold| (hold.harness.clone(), session.clone())),
-                );
-            }
+        if self.any_retired.load(Ordering::Acquire) {
+            // A retire holds the chat id under every harness: an empty
+            // harness stands for any.
+            let retired = self.retired.read().expect("agent-data gate");
+            held.extend(retired.keys().map(|session| (String::new(), session.clone())));
         }
         if !self.any.load(Ordering::Acquire) {
             return Some(held);
@@ -159,76 +169,144 @@ impl Gate {
 
     fn check_with(&self, harness: &str, session: &str, runner: Option<&str>) -> Result<(), Gated> {
         self.check_moves(harness, session, runner)?;
-        self.check_deleting(harness, session, runner)
+        self.check_retired(session)
     }
 
-    /// [`Self::check_any_runner`] for move holds only, ignoring chats held
-    /// because they are being deleted.
-    pub fn check_moves_any_runner(&self, harness: &str, session: &str) -> Result<(), Gated> {
-        self.check_moves(harness, session, None)
+    /// Whether an unfinished move holds chat id `session` under any runner
+    /// or harness: `Err` with [`SESSION_MOVING`] when one does or the journal
+    /// can't be read, with [`SESSION_MOVED`] when it was released elsewhere.
+    /// Retire holds are ignored.
+    pub fn check_moves_session(&self, session: &str) -> Result<(), Gated> {
+        if !self.any.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let harnesses: Vec<String> = {
+            let index = self.index.read().expect("agent-data gate");
+            if index.unreadable.is_none() {
+                index
+                    .holds
+                    .get(session)
+                    .map(|holds| holds.iter().map(|hold| hold.harness.clone()).collect())
+                    .unwrap_or_default()
+            } else {
+                vec![String::new()]
+            }
+        };
+        let mut moved = None;
+        for harness in harnesses {
+            match self.check_moves(&harness, session, None) {
+                Ok(()) => {}
+                Err(gated) if gated.code == SESSION_MOVED => moved = Some(gated),
+                Err(gated) => return Err(gated),
+            }
+        }
+        moved.map_or(Ok(()), Err)
     }
 
-    fn check_deleting(
-        &self,
-        harness: &str,
-        session: &str,
-        runner: Option<&str>,
-    ) -> Result<(), Gated> {
-        if !self.any_deleting.load(Ordering::Acquire) {
-            return Ok(());
+    /// Whether a retire holds chat id `session`.
+    pub fn retired(&self, session: &str) -> Option<Retired> {
+        if !self.any_retired.load(Ordering::Acquire) {
+            return None;
         }
-        let deleting = self.deleting.read().expect("agent-data gate");
-        let held = deleting.get(session).is_some_and(|holds| {
-            holds.iter().any(|hold| {
-                hold.harness == harness
-                    && match runner {
-                        // A delete that reaches the rows every runner of
-                        // the chat shares refuses every runner, and one under
-                        // no runner (a chat held only in context.db) too.
-                        Some(runner) => hold.runner == runner || hold.shared_rows,
-                        None => hold.shared_rows,
-                    }
-            })
-        });
-        if !held {
+        self.retired
+            .read()
+            .expect("agent-data gate")
+            .get(session)
+            .copied()
+    }
+
+    fn check_retired(&self, session: &str) -> Result<(), Gated> {
+        let Some(state) = self.retired(session) else {
             return Ok(());
-        }
-        Err(Gated {
-            code: SESSION_MOVING,
-            cut: None,
-            message: format!(
-                "Session {harness}/{session} is being deleted because its agent was retired; it is served again only as a new chat once the delete has finished."
-            ),
-            deleting: true,
-            detail: Some(json!({"deleting": true})),
+        };
+        let detail = Some(json!({"retired": state.name()}));
+        Err(match state {
+            // It may still be left stored: ask again later.
+            Retired::Deciding => Gated {
+                code: SESSION_MOVING,
+                cut: None,
+                message: format!(
+                    "Chat {session} is held while a retire of its agent decides whether to delete it."
+                ),
+                retired: true,
+                detail,
+            },
+            // From `deleting` on the chat id is closed on this computer, as
+            // one moved away is.
+            Retired::Deleting | Retired::Deleted => Gated {
+                code: SESSION_MOVED,
+                cut: None,
+                message: format!(
+                    "Chat {session} belonged to a retired agent and its data is {} on this computer; it is not served here again.",
+                    if state == Retired::Deleting { "being deleted" } else { "deleted" }
+                ),
+                retired: true,
+                detail,
+            },
         })
     }
 
-    /// Hold the chat while a retire deletes its rows; `shared_rows` says
-    /// the delete reaches the rows every runner of its harness and id shares.
-    pub fn hold_deleting(&self, key: &SessionRef, shared_rows: bool) {
-        let mut deleting = self.deleting.write().expect("agent-data gate");
-        let holds = deleting.entry(key.session.clone()).or_default();
-        holds.retain(|hold| !(hold.runner == key.runner && hold.harness == key.harness));
-        holds.push(Deleting {
-            runner: key.runner.clone(),
-            harness: key.harness.clone(),
-            shared_rows,
-        });
-        self.any_deleting.store(true, Ordering::Release);
+    /// Hold chat id `session` for a retire, under every runner and harness.
+    pub fn hold_retired(&self, session: &str, state: Retired) {
+        self.retired
+            .write()
+            .expect("agent-data gate")
+            .insert(session.to_owned(), state);
+        self.any_retired.store(true, Ordering::Release);
     }
 
-    /// Stop holding the chat: its delete has finished.
-    pub fn release_deleting(&self, key: &SessionRef) {
-        let mut deleting = self.deleting.write().expect("agent-data gate");
-        if let Some(holds) = deleting.get_mut(&key.session) {
-            holds.retain(|hold| !(hold.runner == key.runner && hold.harness == key.harness));
-            if holds.is_empty() {
-                deleting.remove(&key.session);
-            }
+    /// Start a retire's decision about chat id `session`: hold it
+    /// ([`Retired::Deciding`]) unless a move's prepare is working on it.
+    /// Returns whether it is held.
+    pub fn try_hold_deciding(&self, session: &str) -> bool {
+        let mut retired = self.retired.write().expect("agent-data gate");
+        if self
+            .move_claims
+            .lock()
+            .expect("agent-data gate")
+            .contains_key(session)
+        {
+            return false;
         }
-        self.any_deleting
-            .store(!deleting.is_empty(), Ordering::Release);
+        retired
+            .entry(session.to_owned())
+            .or_insert(Retired::Deciding);
+        self.any_retired.store(true, Ordering::Release);
+        true
+    }
+
+    /// Claim chat id `session` for a move's prepare until the returned guard
+    /// is dropped (after the freeze, which makes the journal hold it). A
+    /// chat id a retire holds is refused with the retire's reason.
+    pub fn claim_for_move(&self, session: &str) -> Result<MoveClaim<'_>, Gated> {
+        let retired = self.retired.write().expect("agent-data gate");
+        if retired.contains_key(session) {
+            drop(retired);
+            return Err(self
+                .check_retired(session)
+                .expect_err("a held chat id is refused"));
+        }
+        *self
+            .move_claims
+            .lock()
+            .expect("agent-data gate")
+            .entry(session.to_owned())
+            .or_default() += 1;
+        drop(retired);
+        Ok(MoveClaim {
+            gate: self,
+            session: session.to_owned(),
+        })
+    }
+
+    /// Serve chat id `session` again: the retire left it stored. A chat
+    /// being deleted or deleted is never released.
+    pub fn release_retired(&self, session: &str) {
+        let mut retired = self.retired.write().expect("agent-data gate");
+        if retired.get(session) == Some(&Retired::Deciding) {
+            retired.remove(session);
+        }
+        self.any_retired.store(!retired.is_empty(), Ordering::Release);
     }
 
     fn check_moves(&self, harness: &str, session: &str, runner: Option<&str>) -> Result<(), Gated> {
@@ -243,7 +321,7 @@ impl Gate {
                 message: format!(
                     "The agent-data move journal cannot be read, so no session is served until it is repaired or restored ({reason})."
                 ),
-                deleting: false,
+                retired: false,
                 detail: None,
             });
         }
@@ -263,7 +341,7 @@ impl Gate {
                     state.describe(),
                     hold.cut
                 ),
-                deleting: false,
+                retired: false,
                 detail: Some(json!({"cut": hold.cut})),
             },
             Kind::Moved { holder_box } => Gated {
@@ -274,7 +352,7 @@ impl Gate {
                     journal::destination(holder_box.as_deref()),
                     hold.cut
                 ),
-                deleting: false,
+                retired: false,
                 // `holder` is the llm-runner contract's name for the box id
                 // of the computer that holds the session now.
                 detail: Some(match holder_box {
@@ -326,5 +404,23 @@ impl Gate {
             holds: HashMap::new(),
         };
         self.any.store(true, Ordering::Release);
+    }
+}
+
+/// A move's claim on a chat id ([`Gate::claim_for_move`]); released on drop.
+pub struct MoveClaim<'a> {
+    gate: &'a Gate,
+    session: String,
+}
+
+impl Drop for MoveClaim<'_> {
+    fn drop(&mut self) {
+        let mut claims = self.gate.move_claims.lock().expect("agent-data gate");
+        if let Some(count) = claims.get_mut(&self.session) {
+            *count -= 1;
+            if *count == 0 {
+                claims.remove(&self.session);
+            }
+        }
     }
 }

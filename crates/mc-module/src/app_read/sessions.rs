@@ -351,7 +351,7 @@ impl Replica {
                 sql.push_str(
                     " AND NOT (type = 'session' AND EXISTS (
                          SELECT 1 FROM json_each(?) held
-                          WHERE json_extract(held.value, '$[0]') = notes.harness
+                          WHERE json_extract(held.value, '$[0]') IN ('', notes.harness)
                             AND json_extract(held.value, '$[1]') = notes.session_id))",
                 );
                 binds.push(Sql::Text(json!(held).to_string()));

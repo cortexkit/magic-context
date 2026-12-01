@@ -327,6 +327,21 @@ fn lab_run() -> Result<String, String> {
     })
 }
 
+/// Settle the retire's fence before anything writes; an error stops the
+/// module before it serves.
+fn settle_retire_fence(db: &ContextDb) -> Result<(), Box<dyn Error + Send + Sync>> {
+    match db.settle_retire_fence() {
+        Ok(fence) => {
+            tracing::debug!(?fence, "ck-mc: retire: fence settled at start");
+            Ok(())
+        }
+        Err(error) => {
+            tracing::error!(%error, "ck-mc: retire: the fence could not be settled at start; the module does not serve");
+            Err(format!("the retire's fence could not be settled at start: {error}").into())
+        }
+    }
+}
+
 async fn serve(
     dreamer: &tokio::runtime::Handle,
     started: tokio::time::Instant,
@@ -349,14 +364,10 @@ async fn serve(
     };
     let db = open_context_db(&context_path).map_err(CliPathRefusal)?;
     // Before anything writes: the fence of an earlier process's retire goes
-    // once no delete is unfinished, and is made complete while one is.
-    match db.settle_retire_fence() {
-        Ok(fence) => tracing::debug!(?fence, "ck-mc: retire: fence settled at start"),
-        Err(error) => tracing::error!(
-            %error,
-            "ck-mc: retire: the fence could not be settled at start; it stays as it was"
-        ),
-    }
+    // once no delete is unfinished, and is made complete while one is. A
+    // fence that can't be settled may leave a chat being deleted open to
+    // writes, so the module does not serve.
+    settle_retire_fence(&db)?;
     let store = Store::open(&sessions_path).map_err(CliPathRefusal)?;
     if let Err(error) = db.mark_stretch_rewrites(mc_module::summary::account_wait::now_ms()) {
         tracing::error!(
@@ -398,6 +409,12 @@ async fn serve(
         journal,
         agent_data,
     );
+    // Chat ids a retire closed are refused from the first request on. An
+    // unread list may name any chat, so the module does not serve without it.
+    if let Err(error) = module.hold_closed_chats() {
+        tracing::error!(%error, "ck-mc: retire: the module does not serve");
+        return Err(error.into());
+    }
     // Share one bus connection: ck-bus revokes the module's old credential
     // whenever it issues a new credential. The dreamer announces docs proposals,
     // memory changes wake other modules, Entorhinal sends change markers, and
@@ -679,6 +696,34 @@ mod rollback_tests {
 #[cfg(test)]
 mod tests {
     use super::CliPathRefusal;
+    use super::{settle_retire_fence, ContextDb};
+
+    /// A store with a chat being deleted whose fence lost a trigger, while
+    /// another program holds its write lock: the fence can't be restored, so
+    /// the module stops before it serves rather than run with a chat open to
+    /// writes.
+    #[test]
+    fn the_module_does_not_serve_when_the_retire_fence_cannot_be_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        drop(ContextDb::create(&path).unwrap());
+        let blocker = rusqlite::Connection::open(&path).unwrap();
+        blocker
+            .execute_batch(
+                "INSERT INTO retire_chats (session, agent_id, state, state_at)
+                     VALUES ('ses_retired', 'agent-1', 'deleting', 1);",
+            )
+            .unwrap();
+        let db = ContextDb::open(&path).unwrap();
+        // The first settle restores the fence.
+        settle_retire_fence(&db).unwrap();
+        blocker
+            .execute_batch("DROP TRIGGER retire_fence_tags; BEGIN IMMEDIATE;")
+            .unwrap();
+        let error = settle_retire_fence(&db).unwrap_err().to_string();
+        assert!(error.contains("could not be settled"), "{error}");
+        blocker.execute_batch("ROLLBACK").unwrap();
+    }
 
     #[test]
     fn store_refusal_quotes_the_message_and_keeps_controls_escaped() {

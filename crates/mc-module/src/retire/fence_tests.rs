@@ -1,5 +1,5 @@
-//! The fence: while a chat is being deleted nothing writes or serves for it,
-//! and a chat that shares its id stays untouched.
+//! The fence: while a chat id is being deleted nothing writes or serves for
+//! it, and other chat ids are untouched.
 
 use std::sync::Arc;
 
@@ -13,8 +13,11 @@ use crate::retire::rows::{self, Role, Row};
 use crate::retire::wire::Resolution;
 use crate::retire::{Retire, REPEAT_AFTER};
 
-const AGENT: &str = "agent-retired";
+/// The retired agent: the agent the fixture's observations name.
+const AGENT: &str = super::fixture_tests::AGENT;
 const RUNNER: &str = "thalamus-harness";
+/// A chat id no retire touches.
+const LIVE: &str = "ses_live";
 
 fn record(conn: &Connection, runner: &str, harness: &str, agent: &str) {
     rows::insert(
@@ -39,7 +42,7 @@ fn count(conn: &Connection, table: &str) -> i64 {
 
 fn fenced_writes(conn: &Connection) -> i64 {
     conn.query_row(
-        "SELECT COALESCE(SUM(fenced_writes), 0) FROM session_agent WHERE session = ?1",
+        "SELECT COALESCE(SUM(fenced_writes), 0) FROM retire_chats WHERE session = ?1",
         [GONE],
         |row| row.get(0),
     )
@@ -65,7 +68,7 @@ fn every_fenced_table_drops_and_counts_a_late_write_for_a_chat_being_deleted() {
     };
     let before = totals(&conn);
     assert!(
-        rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 2, 5).unwrap()
+        rows::begin_delete(&conn, GONE, AGENT, 5).unwrap()
     );
     let mut written = 0;
     for (table, ..) in FENCED {
@@ -82,11 +85,11 @@ fn every_fenced_table_drops_and_counts_a_late_write_for_a_chat_being_deleted() {
     assert!(fenced_writes(&conn) > 0);
     // Deleted, while the fence stands (until the next start): a job that
     // started before the delete still finds its writes dropped.
-    rows::finish_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 6).unwrap();
+    rows::finish_delete(&conn, GONE, 6).unwrap();
     seed_row(&conn, "compartments", GONE, HARNESS, 901).unwrap();
     assert_eq!(totals(&conn), before, "a late write reached a deleted chat");
-    // The next start drops the fence: the chat is served as a new chat and
-    // its writes land.
+    // The next start drops the fence; from then on the move Gate alone keeps
+    // the closed chat id from being served (no writer reaches it).
     let mut conn = conn;
     assert_eq!(
         crate::context_migrations::retire_114::settle(&mut conn).unwrap(),
@@ -109,25 +112,19 @@ fn the_fence_comes_with_the_first_delete_and_goes_at_a_start_with_none_unfinishe
     let mut conn = store(dir.path());
     record(&conn, RUNNER, HARNESS, AGENT);
     assert_eq!(missing_fence(&conn).unwrap(), triggers());
-    // A failed state change creates nothing.
-    assert!(!rows::begin_delete(
-        &conn,
-        &SessionRef::new(RUNNER, HARNESS, "absent"),
-        AGENT,
-        2,
-        5
-    )
-    .unwrap());
+    // A chat id already decided (left stored) is not marked, and nothing is
+    // created.
+    rows::leave_stored(&conn, "decided", AGENT, "unknown_table", 4).unwrap();
+    assert!(!rows::begin_delete(&conn, "decided", AGENT, 5).unwrap());
     assert_eq!(missing_fence(&conn).unwrap(), triggers());
-    let key = SessionRef::new(RUNNER, HARNESS, GONE);
-    assert!(rows::begin_delete(&conn, &key, AGENT, 2, 5).unwrap());
+    assert!(rows::begin_delete(&conn, GONE, AGENT, 5).unwrap());
     assert!(missing_fence(&conn).unwrap().is_empty());
     // A restored store lost a trigger while the delete is unfinished.
     conn.execute_batch("DROP TRIGGER retire_fence_tags")
         .unwrap();
     assert_eq!(settle(&mut conn).unwrap(), Fence::Kept);
     assert!(missing_fence(&conn).unwrap().is_empty());
-    rows::finish_delete(&conn, &key, AGENT, 6).unwrap();
+    rows::finish_delete(&conn, GONE, 6).unwrap();
     assert_eq!(settle(&mut conn).unwrap(), Fence::Dropped);
     assert_eq!(missing_fence(&conn).unwrap(), triggers());
 }
@@ -161,7 +158,7 @@ fn other_connections_and_a_vacuum_copy_see_the_fence() {
         )
         .unwrap();
     assert!(
-        rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 2, 5).unwrap()
+        rows::begin_delete(&conn, GONE, AGENT, 5).unwrap()
     );
     let again: i64 = reader
         .query_row(
@@ -201,23 +198,19 @@ fn other_connections_and_a_vacuum_copy_see_the_fence() {
     assert_eq!(tags, 1);
 }
 
-/// Chat A under runner 1 is being deleted; a live chat with the same harness
-/// and id under runner 2 shares every `context.db` row keyed by them, so the
-/// delete reaches only A's own state and the fence drops none of the live
-/// chat's writes.
+/// While one chat id is being deleted, another chat id writes every kind of
+/// row and none of its writes is dropped.
 #[test]
-fn a_live_chat_with_the_same_harness_and_id_under_another_runner_keeps_every_write() {
+fn another_chat_ids_writes_land_while_a_chat_id_is_being_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let conn = store(dir.path());
     record(&conn, RUNNER, HARNESS, AGENT);
-    record(&conn, "broca", HARNESS, "agent-live");
-    assert!(
-        rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 0, 5).unwrap()
-    );
+    super::fixture_tests::seed_publication(&conn, LIVE, HARNESS, &format!("pub-{LIVE}"));
+    assert!(rows::begin_delete(&conn, GONE, AGENT, 5).unwrap());
     let mut written = 0;
     for (table, ..) in FENCED {
         let before = count(&conn, table);
-        if seed_row(&conn, table, GONE, HARNESS, 900).is_ok() {
+        if seed_row(&conn, table, LIVE, HARNESS, 900).is_ok() {
             assert_eq!(
                 count(&conn, table),
                 before + 1,
@@ -227,21 +220,6 @@ fn a_live_chat_with_the_same_harness_and_id_under_another_runner_keeps_every_wri
         }
     }
     assert!(written > 40, "{written}");
-    // Its observations name its own agent and land.
-    conn.execute(
-        "INSERT INTO memory_observations (content, session_id, agent_id, created_at) VALUES ('live', ?1, 'agent-live', 1)",
-        [GONE],
-    )
-    .unwrap();
-    assert_eq!(
-        conn.query_row(
-            "SELECT count(*) FROM memory_observations WHERE session_id = ?1 AND agent_id = 'agent-live'",
-            [GONE],
-            |row| row.get::<_, i64>(0)
-        )
-        .unwrap(),
-        1
-    );
     assert_eq!(fenced_writes(&conn), 0);
 }
 
@@ -253,7 +231,7 @@ fn the_message_indexer_writes_no_text_for_a_chat_being_deleted() {
     let mut conn = store(dir.path());
     record(&conn, RUNNER, HARNESS, AGENT);
     assert!(
-        rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 2, 5).unwrap()
+        rows::begin_delete(&conn, GONE, AGENT, 5).unwrap()
     );
     use cortexkit_role_compaction::part::{Part, PartBody};
     use cortexkit_role_compaction::read::{Entry, Role as Speaker};
@@ -314,113 +292,78 @@ async fn the_fence_is_a_backstop_that_fires_only_for_a_forced_late_write() {
         assert_eq!(count(&conn, "tags"), 0, "late: {late}");
         assert_eq!(fenced_writes(&conn) > 0, late);
         assert_eq!(
-            rows::state(&conn, &SessionRef::new(RUNNER, HARNESS, GONE))
-                .unwrap()
-                .as_deref(),
+            rows::decided(&conn, GONE).unwrap().map(|(state, _)| state).as_deref(),
             Some("deleted")
         );
     }
 }
 
-/// While a chat is being deleted every surface is refused through the move
-/// Gate, with the retryable code a move uses and a detail that says why;
-/// once deleted, the chat is served again (as a new chat).
+/// A retire holds a chat id under every runner and harness. While it
+/// decides, every surface is refused with the retryable code a move uses;
+/// from `deleting` on, with the code of a chat moved away, naming the
+/// retire. A chat left stored is served again; a deleted one never is.
 #[test]
-fn the_gate_refuses_a_chat_being_deleted_with_the_retryable_code() {
-    let gate = crate::agent_data::gate::Gate::default();
+fn the_gate_holds_a_chat_id_under_every_runner_and_harness() {
+    use crate::agent_data::gate::{Gate, Retired, SESSION_MOVED, SESSION_MOVING};
+    let gate = Gate::default();
     let chat = SessionRef::new(RUNNER, HARNESS, GONE);
-    let live = SessionRef::new("broca", HARNESS, GONE);
-    gate.hold_deleting(&chat, false);
-    let refused = gate.check(&chat).unwrap_err();
-    assert_eq!(refused.code, crate::agent_data::gate::SESSION_MOVING);
-    assert!(refused.deleting);
-    assert_eq!(refused.detail, Some(serde_json::json!({"deleting": true})));
-    // Another runner's chat with the same harness and id shares the rows the
-    // delete leaves alone: it is served, and so are reads naming no runner.
-    assert!(gate.check(&live).is_ok());
-    assert!(gate.check_any_runner(HARNESS, GONE).is_ok());
-    assert_eq!(gate.held_sessions(), Some(vec![]));
-    gate.hold_deleting(&chat, true);
-    assert!(gate.check_any_runner(HARNESS, GONE).is_err());
-    assert_eq!(
-        gate.held_sessions(),
-        Some(vec![(HARNESS.into(), GONE.into())])
-    );
-    // A move check ignores it.
-    assert!(gate.check_moves_any_runner(HARNESS, GONE).is_ok());
-    gate.release_deleting(&chat);
+    let other_runner = SessionRef::new("broca", "opencode", GONE);
+    assert!(gate.try_hold_deciding(GONE));
+    for key in [&chat, &other_runner] {
+        let refused = gate.check(key).unwrap_err();
+        assert_eq!(refused.code, SESSION_MOVING);
+        assert!(refused.retired);
+        assert_eq!(refused.detail, Some(serde_json::json!({"retired": "deciding"})));
+    }
+    assert!(gate.check_any_runner("opencode", GONE).is_err());
+    assert_eq!(gate.held_sessions(), Some(vec![(String::new(), GONE.into())]));
+    // Left stored: served again.
+    gate.release_retired(GONE);
     assert!(gate.check(&chat).is_ok());
     assert_eq!(gate.held_sessions(), Some(vec![]));
+    // Deleted: closed for ever; a release does not open it.
+    gate.hold_retired(GONE, Retired::Deleted);
+    gate.release_retired(GONE);
+    let refused = gate.check(&other_runner).unwrap_err();
+    assert_eq!(refused.code, SESSION_MOVED);
+    assert_eq!(refused.detail, Some(serde_json::json!({"retired": "deleted"})));
+    // A move check ignores retire holds.
+    assert!(gate.check_moves_session(GONE).is_ok());
 }
 
-/// The nightly reflection read a chat's summary events before a retire and
-/// writes what it learned after: its write gate drops the learning once the
-/// chat is being deleted or its events are gone, and keeps one about events
-/// a chat wrote after it was deleted and started again.
+/// A move's prepare claims the chat id before it reads anything: a retire
+/// cannot start on a claimed chat id, and a move cannot claim one a retire
+/// holds. The claim ends with the prepare.
 #[test]
-fn the_nightly_reflection_drops_a_learning_whose_chat_left_recorded_since_it_read() {
-    use crate::retire::fence::events_live;
-    let dir = tempfile::tempdir().unwrap();
-    let conn = store(dir.path());
-    record(&conn, RUNNER, HARNESS, AGENT);
-    seed_row(&conn, "compartment_events", GONE, HARNESS, 1).unwrap();
-    let event: i64 = conn
-        .query_row(
-            "SELECT id FROM compartment_events WHERE session_id = ?1",
-            [GONE],
-            |row| row.get(0),
-        )
-        .unwrap();
-    // Read while recorded: live.
-    assert!(events_live(&conn, &[event]).unwrap());
-    // The retire starts: the learning is dropped.
-    let key = SessionRef::new(RUNNER, HARNESS, GONE);
-    assert!(rows::begin_delete(&conn, &key, AGENT, 2, 5).unwrap());
-    assert!(!events_live(&conn, &[event]).unwrap());
-    // The events are deleted and the chat marked deleted: still dropped.
-    conn.execute("DELETE FROM compartment_events WHERE id = ?1", [event])
-        .unwrap();
-    rows::finish_delete(&conn, &key, AGENT, 6).unwrap();
-    assert!(!events_live(&conn, &[event]).unwrap());
-    // After the next start drops the fence, the chat started again as a
-    // new chat: its new events count.
-    let mut conn = conn;
-    crate::context_migrations::retire_114::settle(&mut conn).unwrap();
-    seed_row(&conn, "compartment_events", GONE, HARNESS, 2).unwrap();
-    let fresh: i64 = conn
-        .query_row(
-            "SELECT id FROM compartment_events WHERE session_id = ?1",
-            [GONE],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(events_live(&conn, &[fresh]).unwrap());
+fn a_move_claim_and_a_retire_hold_exclude_each_other() {
+    use crate::agent_data::gate::{Gate, Retired};
+    let gate = Gate::default();
+    let claim = gate.claim_for_move(GONE).unwrap();
+    assert!(!gate.try_hold_deciding(GONE));
+    assert!(gate.check(&SessionRef::new(RUNNER, HARNESS, GONE)).is_ok());
+    drop(claim);
+    assert!(gate.try_hold_deciding(GONE));
+    assert!(gate.claim_for_move(GONE).is_err());
+    gate.hold_retired(GONE, Retired::Deleting);
+    assert!(gate.claim_for_move(GONE).is_err());
 }
 
-/// Primer promotion reads no candidate of a chat being deleted, so nothing
-/// of it becomes project property during the delete.
+/// A nightly run that started before a retire closed a chat id, and writes
+/// after it, has its whole result discarded by the write gate; a run that
+/// started after the retire writes.
 #[test]
-fn primer_promotion_reads_no_candidate_of_a_chat_being_deleted() {
-    use crate::dreamer::tasks::refresh_primers::promote::candidates_for_promotion;
+fn the_nightly_write_gate_discards_a_run_that_started_before_a_chat_was_deleted() {
+    use crate::retire::fence::{chat_closed_since, mark_run};
     let dir = tempfile::tempdir().unwrap();
     let conn = store(dir.path());
-    record(&conn, RUNNER, HARNESS, AGENT);
-    seed_row(&conn, "primer_candidates", GONE, HARNESS, 1).unwrap();
-    conn.execute(
-        "UPDATE primer_candidates SET source_message_time = 1000",
-        [],
-    )
-    .unwrap();
-    let project = super::fixture_tests::PROJECT;
-    assert_eq!(
-        candidates_for_promotion(&conn, project, 1000)
-            .unwrap()
-            .len(),
-        1
-    );
-    let key = SessionRef::new(RUNNER, HARNESS, GONE);
-    assert!(rows::begin_delete(&conn, &key, AGENT, 2, 5).unwrap());
-    assert!(candidates_for_promotion(&conn, project, 1000)
-        .unwrap()
-        .is_empty());
+    rows::leave_stored(&conn, "kept", AGENT, "unknown_table", 1).unwrap();
+    mark_run(&conn, 9_001).unwrap();
+    // A chat left stored is not a reason to discard.
+    assert_eq!(chat_closed_since(&conn, 9_001).unwrap(), None);
+    assert!(rows::begin_delete(&conn, GONE, AGENT, 5).unwrap());
+    assert!(chat_closed_since(&conn, 9_001).unwrap().is_some());
+    rows::finish_delete(&conn, GONE, 6).unwrap();
+    assert!(chat_closed_since(&conn, 9_001).unwrap().is_some());
+    mark_run(&conn, 9_002).unwrap();
+    assert_eq!(chat_closed_since(&conn, 9_002).unwrap(), None);
 }

@@ -277,7 +277,7 @@ impl Reader {
         self.gate
             .check_any_runner(harness, session)
             .map_err(|gated| {
-                if gated.deleting {
+                if gated.retired {
                     unknown_session()
                 } else {
                     gated.refusal()

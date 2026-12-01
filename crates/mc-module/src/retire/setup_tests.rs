@@ -1,5 +1,5 @@
 //! The Setup write, the stored mark of an agent Entorhinal reports gone, and
-//! the whole sequence of a retired agent's session that keeps running.
+//! a retired agent's chat that keeps sending Setups after its delete.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -172,12 +172,11 @@ impl Fixture {
         Store::open(&self.dir.path().join("sessions.db")).unwrap()
     }
 
-    /// The chats recorded for an agent, not counting those deleted.
-    /// Every `session_agent` row: chat, agent and state.
+    /// What a retire decided per chat id: chat, agent and state.
     fn states(&self) -> Vec<(String, String, String)> {
         Connection::open(self.dir.path().join("context.db"))
             .unwrap()
-            .prepare("SELECT session, agent_id, state FROM session_agent ORDER BY session")
+            .prepare("SELECT session, agent_id, state FROM retire_chats ORDER BY session")
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .unwrap()
@@ -185,11 +184,13 @@ impl Fixture {
             .unwrap()
     }
 
+    /// The stamps of chats a retire has not closed: chat, agent and role.
     fn rows(&self) -> Vec<(String, String, String)> {
         Connection::open(self.dir.path().join("context.db"))
             .unwrap()
             .prepare(
-                "SELECT session, agent_id, role FROM session_agent WHERE state <> 'deleted'
+                "SELECT session, agent_id, role FROM session_agent
+                  WHERE session NOT IN (SELECT session FROM retire_chats WHERE state = 'deleted')
                   ORDER BY session",
             )
             .unwrap()
@@ -284,13 +285,13 @@ fn a_stored_context_without_the_mark_reads_and_writes_the_same_bytes() {
     );
 }
 
-/// A chat of an agent keeps sending Setups while its agent is retired and
-/// its rows are deleted: it is deleted once, and the row that stays marks it
-/// deleted, so no later Setup records it for the agent again: not one whose
-/// identity read answers `gone`, not one whose identity read gets no
-/// answer, not one with no folder, and not after a restart.
+/// A chat of an agent keeps sending Setups after its agent was retired and
+/// its rows deleted: the chat id is closed on this computer, so every later
+/// Setup is refused with the refusal a moved chat gets, naming the retire,
+/// under any runner or harness, with or without a folder, and after a
+/// restart. Nothing of the chat is written again.
 #[tokio::test]
-async fn a_deleted_chat_is_never_recorded_again_whatever_its_later_setups_know() {
+async fn a_deleted_chat_id_is_refused_at_every_later_setup() {
     let f = Fixture::new();
     let session = route("head-1", Some(AGENT)).session;
     let module = f.module();
@@ -299,8 +300,12 @@ async fn a_deleted_chat_is_never_recorded_again_whatever_its_later_setups_know()
     assert_eq!(f.rows().len(), 1);
     assert!(f.store().memory_context(&session).is_some());
 
-    // The agent was proven retired; the check deletes its chats.
-    f.client.answer("context.session", Err("gone"));
+    // The agent was proven retired; the check deletes its chats. Its
+    // listing names none, so the stamp alone makes the chat a candidate.
+    f.client.answer(
+        "agent.sessions",
+        Ok(json!({"incarnation": "0123456789abcdef", "next_cursor": null, "sessions": []})),
+    );
     let retire = module.retire().unwrap();
     retire.delete_agent(AGENT).await;
     assert!(f.rows().is_empty());
@@ -310,27 +315,38 @@ async fn a_deleted_chat_is_never_recorded_again_whatever_its_later_setups_know()
     );
     assert!(f.store().memory_context(&session).is_none());
 
-    // The chat keeps running: Setups whose identity read answers `gone`.
-    for _ in 0..2 {
-        set_up(&module, "head-1", Some(AGENT), "head").await;
-    }
-    flush(&module).await;
-    assert!(f.rows().is_empty());
-    assert!(f.store().memory_context(&session).unwrap().agent_gone);
-
-    // A Setup whose identity read gets no answer, and one with no folder.
+    let refused = |module: &Module<Client>, route: Route| {
+        let Err(crate::module::ModuleError::Gated(refusal)) = module.setup(route, request("head"))
+        else {
+            panic!("a Setup of a deleted chat id was not refused by the gate");
+        };
+        assert_eq!(refusal.code, crate::agent_data::gate::SESSION_MOVED);
+        assert_eq!(refusal.detail, Some(json!({"retired": "deleted"})));
+    };
+    refused(&module, route("head-1", Some(AGENT)));
+    refused(
+        &module,
+        Route {
+            session: SessionRef::new("broca", "opencode", "head-1"),
+            ..route("head-1", Some("agent-other"))
+        },
+    );
+    refused(
+        &module,
+        Route {
+            workdir: None,
+            ..route("head-1", Some(AGENT))
+        },
+    );
+    // After a restart: the closed chat ids are held before anything is
+    // served.
     drop(module);
-    f.client.answers.lock().unwrap().remove("context.session");
-    f.store().clear_session(&session).unwrap();
     let module = f.module();
-    set_up(&module, "head-1", Some(AGENT), "head").await;
+    assert_eq!(module.hold_closed_chats().unwrap(), 1);
+    refused(&module, route("head-1", None));
     flush(&module).await;
     assert!(f.rows().is_empty());
-    drop(module);
-    let module = f.module();
-    set_up_folderless(&module, "head-1", Some(AGENT)).await;
-    flush(&module).await;
-    assert!(f.rows().is_empty());
+    assert!(f.store().memory_context(&session).is_none());
     assert_eq!(f.states().len(), 1);
 }
 
@@ -365,4 +381,19 @@ async fn setups_with_and_without_an_agent_stamp_queue_one_row_per_stamped_chat_a
     flush(&module).await;
     eprintln!("Setup per session (first Setup, worker preset): {timed:?}");
     assert_eq!(f.rows().len(), 2 * SESSIONS);
+}
+
+/// The list of chat ids a retire closed can't be read: the module reports
+/// an error, and its start (`serve`) stops before it serves, since an
+/// unread list may name any chat.
+#[tokio::test]
+async fn an_unreadable_list_of_closed_chats_is_an_error_at_start() {
+    let f = Fixture::new();
+    Connection::open(f.dir.path().join("context.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE retire_chats")
+        .unwrap();
+    let module = f.module();
+    let error = module.hold_closed_chats().unwrap_err();
+    assert!(error.contains("could not be read"), "{error}");
 }

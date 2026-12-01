@@ -17,19 +17,20 @@
 //! after the table whose trigger writes it. Publications come after the rows
 //! that hang off them, since those are found through them.
 //!
-//! A table in the schema with a `session_id` column that neither list names
-//! is still deleted ([`super::delete`] reads the schema at run time), and a
-//! test fails until it is named here with its reason.
+//! The delete touches these tables and no others. A table in the schema
+//! with a column that names a chat that no list here names stops a retire:
+//! the chat is left stored ([`super::decide::unknown_tables`]), and a test
+//! fails until the table is named here with its reason.
 
-/// How the session's rows of a table are found, on the session id and its
-/// harness.
+/// How the chat's rows of a table are found. The chat id alone decides,
+/// under every harness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Scope {
-    /// `session_id` and `harness`, and this extra filter when not empty.
+    /// `session_id`, in a table with a `harness` column (which tells the
+    /// retire under which harnesses the chat is held), and this extra filter
+    /// when not empty.
     Harness(&'static str),
-    /// `session_id` alone: the table has no harness column. Skipped when
-    /// another harness holds rows under the same session id
-    /// ([`super::delete`]), since these rows can't be told apart.
+    /// `session_id`, in a table with no harness column.
     Session,
     /// The full-text message index, through its rowid map, a page at a time.
     /// Each full-text row goes with its map row in the same transaction.
@@ -42,8 +43,6 @@ pub(crate) enum Scope {
     FactLink,
     /// `source_session_id` alone.
     SourceSession,
-    /// `session_id` and the writing agent (`memory_observations`).
-    SessionAndAgent,
 }
 
 /// One table whose session rows a retire deletes.
@@ -148,7 +147,7 @@ pub(crate) const DELETED: &[Deleted] = &[
     ),
     deleted(
         "memory_observations",
-        Scope::SessionAndAgent,
+        Scope::Session,
         "what the summarizer noticed about the person, read by the review or not; the user memories made from it stay. The replica sends each delete to the user's other computers, whose copies carry no session id",
     ),
     deleted("memory_agent_fragments", H, STATE),
@@ -194,5 +193,31 @@ pub(crate) const KEPT: &[Kept] = &[
     Kept {
         name: "primers",
         reason: "promoted primers are project property; their source ids then point at nothing",
+    },
+];
+
+/// Tables with a column that names a chat that are neither deleted from nor
+/// kept as project property, because the retire owns them or handles them
+/// apart.
+pub(crate) const OTHER: &[Kept] = &[
+    Kept {
+        name: "session_agent",
+        reason: "the retire's own record of the agent each chat was stamped for; ids only",
+    },
+    Kept {
+        name: "retire_chats",
+        reason: "the retire's own record of what it decided for a chat id; ids only",
+    },
+    Kept {
+        name: "rescore_items",
+        reason: "the summary rescore's items; the chat's go with its rescore records (retire/rescore.rs)",
+    },
+    Kept {
+        name: "message_history_orphan_sweep",
+        reason: "a global sweep cursor that may name a chat id; no chat text",
+    },
+    Kept {
+        name: "message_time_backfill_state",
+        reason: "a global backfill cursor that may name a chat id; no chat text",
     },
 ];

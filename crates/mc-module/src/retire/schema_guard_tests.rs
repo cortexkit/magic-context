@@ -22,7 +22,7 @@ const DISPOSITIONS: &[&str] = &[
     "cleared",
     // Rows stay as the project's property or bookkeeping.
     "kept",
-    // The retire's own record (session_agent).
+    // The retire's own records (session_agent, retire_chats, retire_agents).
     "own",
     // Holds nothing of any chat.
     "unrelated",
@@ -60,7 +60,8 @@ fn schema(conn: &Connection) -> BTreeMap<String, (Vec<String>, BTreeSet<String>)
         .into_iter()
         .map(|table| {
             let mut columns: Vec<String> = conn
-                .prepare("SELECT name FROM pragma_table_info(?1)")
+                // Generated and hidden columns count too.
+                .prepare("SELECT name FROM pragma_table_xinfo(?1)")
                 .unwrap()
                 .query_map([&table], |row| row.get(0))
                 .unwrap()
@@ -217,10 +218,11 @@ fn every_table_and_column_of_both_stores_is_named_with_what_a_retire_does_to_it(
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
-/// The four shapes the earlier guard missed, each caught.
+/// The shapes earlier guards missed, each caught: the first review's four
+/// and the second review's generated column, which `table_info` hides.
 #[test]
-fn the_four_shapes_the_earlier_guard_missed_are_caught() {
-    let shapes: [(&str, &str, &str); 4] = [
+fn the_shapes_earlier_guards_missed_are_caught() {
+    let shapes: [(&str, &str, &str); 5] = [
         (
             "a table keyed by a column named session",
             "CREATE TABLE chat_transcript_cache (session TEXT, body TEXT)",
@@ -234,6 +236,12 @@ fn the_four_shapes_the_earlier_guard_missed_are_caught() {
         (
             "a new column on a kept table",
             "ALTER TABLE memory_classification_items ADD COLUMN raw_turn_text TEXT",
+            "",
+        ),
+        (
+            "a generated column on a kept table",
+            "ALTER TABLE memory_classification_items ADD COLUMN excerpt_copy TEXT
+                 GENERATED ALWAYS AS (excerpt) VIRTUAL",
             "",
         ),
         (
@@ -293,7 +301,9 @@ fn every_table_a_retire_deletes_from_is_in_the_fences_one_list() {
 /// schema give it, for a person to review when the schema changes.
 fn regenerate(stores: &[(&str, &Connection)]) -> String {
     const SPECIAL: &[(&str, &str, &str)] = &[
-        ("context", "session_agent", "own|which agent each chat belongs to; a deleted chat's row stays, ids only"),
+        ("context", "session_agent", "own|the agent each chat was stamped for at its Setup; ids only"),
+        ("context", "retire_chats", "own|what a retire decided for a chat id; ids and a reason only"),
+        ("context", "retire_agents", "own|agents whose retire is settled on this computer; ids only"),
         ("context", "replica_outbox", "cleared|a sent change of a deleted observation loses its snapshot; tombstones stay"),
         ("context", "replica_passed", "cleared|an arrival passed over for a deleted observation goes"),
         ("context", "rescore_snapshots", "cleared|loses the chat's entries; goes when it named only the chat"),
