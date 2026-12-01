@@ -428,7 +428,6 @@ pub fn search_available_corpora_for_session_with_diagnostics(
             && options.to_ms.is_none_or(|to| timestamp <= to)
     };
     let mut ranked = Vec::new();
-    let mut suppressed_visible_memory_ids = Vec::new();
     if options.include_memories {
         for memory in store.search_visible_memory_contents_in_range(
             project_path,
@@ -440,10 +439,6 @@ pub fn search_available_corpora_for_session_with_diagnostics(
                 continue;
             }
             if first_match(&memory.content, query).is_none() {
-                continue;
-            }
-            if options.excluded_memory_ids.contains(&memory.id) {
-                suppressed_visible_memory_ids.push(memory.id);
                 continue;
             }
             ranked.push(memory_search_hit(memory, query));
@@ -490,10 +485,25 @@ pub fn search_available_corpora_for_session_with_diagnostics(
             .then_with(|| right.recency.cmp(&left.recency))
             .then_with(|| left.result.id.cmp(&right.result.id))
     });
-    ranked.truncate(options.limit);
-    suppressed_visible_memory_ids.sort_unstable();
+    let is_visible = |hit: &RankedSearchResult| {
+        hit.result.source_kind == MemorySearchSourceKind::Memory
+            && options.excluded_memory_ids.contains(&hit.result.id)
+    };
+    // The note counts the best memory matches, even when other sources also return hits.
+    let suppressed_visible_memory_ids = ranked
+        .iter()
+        .filter(|hit| hit.result.source_kind == MemorySearchSourceKind::Memory)
+        .take(options.limit)
+        .filter(|hit| is_visible(hit))
+        .map(|hit| hit.result.id)
+        .collect();
     Ok(MemorySearchOutcome {
-        results: ranked.into_iter().map(|ranked| ranked.result).collect(),
+        results: ranked
+            .into_iter()
+            .filter(|hit| !is_visible(hit))
+            .take(options.limit)
+            .map(|hit| hit.result)
+            .collect(),
         diagnostics: MemorySearchDiagnostics {
             suppressed_visible_memory_ids,
         },
@@ -1327,6 +1337,80 @@ mod tests {
             limited[1].source_kind,
             MemorySearchSourceKind::CompartmentTitle
         );
+    }
+
+    #[test]
+    fn keyword_search_reports_only_visible_memories_in_the_combined_top_ranks() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let project = "git:suppression-search";
+        let seed = |label, updated_at| {
+            insert(
+                &store,
+                project,
+                "CONSTRAINTS",
+                &format!("needle {label}"),
+                updated_at,
+            )
+        };
+        let old = seed("visible old", 1);
+        let hidden_second = seed("hidden second", 2);
+        let hidden_first = seed("hidden first", 3);
+        let runner_up = seed("visible runner up", 3);
+        let best = seed("visible best", 4);
+        let excluded = BTreeSet::from([old, runner_up, best]);
+        let run = |limit| {
+            search_available_corpora_for_session_with_diagnostics(
+                &store,
+                project,
+                "session-suppression",
+                "needle",
+                MemorySearchOptions {
+                    limit,
+                    include_memories: true,
+                    include_messages: false,
+                    include_notes: false,
+                    excluded_memory_ids: &excluded,
+                    from_ms: None,
+                    to_ms: None,
+                },
+            )
+            .unwrap()
+        };
+
+        let outcome = run(3);
+        assert_eq!(
+            outcome
+                .results
+                .iter()
+                .map(|hit| (
+                    hit.id,
+                    hit.score_hundredths,
+                    hit.source_kind,
+                    hit.snippet.as_str()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    hidden_first,
+                    100,
+                    MemorySearchSourceKind::Memory,
+                    "needle hidden first"
+                ),
+                (
+                    hidden_second,
+                    100,
+                    MemorySearchSourceKind::Memory,
+                    "needle hidden second"
+                ),
+            ]
+        );
+        assert_eq!(
+            outcome.diagnostics.suppressed_visible_memory_ids,
+            vec![best, runner_up]
+        );
+        // The hidden memory wins the update-time tie at the limit boundary.
+        assert_eq!(run(2).diagnostics.suppressed_visible_memory_ids, vec![best]);
     }
 
     #[test]

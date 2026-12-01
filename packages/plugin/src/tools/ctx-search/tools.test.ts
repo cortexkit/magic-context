@@ -216,6 +216,8 @@ describe("createCtxSearchTools", () => {
             });
             expect(memory.id).toBe(id);
         }
+        // Equal FTS scores break ties by update time, not by insertion speed.
+        db.prepare("UPDATE memories SET updated_at = id").run();
         const visibleIds = [3, 4, 54, 5, 7, 49, 53, 6, 50, 51, 52, 55];
         db.prepare("INSERT INTO session_meta (session_id, memory_block_ids) VALUES (?, ?)").run(
             "ses-reporter",
@@ -235,7 +237,7 @@ describe("createCtxSearchTools", () => {
         );
 
         expect(result).toBe(
-            'No hidden results found for "Odoo".\n\nMemories: 7 matches found, all already visible in your project-memory block (ids 3, 6, 7, 49, 50, 51, 55).',
+            'No hidden results found for "Odoo".\n\nMemories: 7 matches found, all already visible in your project-memory block (ids 55, 51, 50, 49, 7, 6, 3).',
         );
     });
 
@@ -247,6 +249,7 @@ describe("createCtxSearchTools", () => {
                 content: `Aurora ${label}`,
             }),
         );
+        db.prepare("UPDATE memories SET updated_at = id").run();
         db.prepare("INSERT INTO session_meta (session_id, memory_block_ids) VALUES (?, ?)").run(
             "ses-mixed",
             JSON.stringify([memories[0]?.id, memories[1]?.id]),
@@ -267,7 +270,7 @@ describe("createCtxSearchTools", () => {
         expect(result).toContain(`id=${memories[2]?.id}`);
         expect(result).not.toContain(`id=${memories[0]?.id} `);
         expect(result).toContain(
-            `Memories: 2 additional matches suppressed because they are already visible in your project-memory block (ids ${memories[0]?.id}, ${memories[1]?.id}).`,
+            `Memories: 2 additional matches suppressed because they are already visible in your project-memory block (ids ${memories[1]?.id}, ${memories[0]?.id}).`,
         );
     });
 
