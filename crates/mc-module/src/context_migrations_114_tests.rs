@@ -71,7 +71,7 @@ fn schema(conn: &Connection) -> Vec<String> {
 }
 
 #[test]
-fn migration_114_adds_the_table_two_indexes_a_store_id_and_one_fence_per_fenced_table() {
+fn migration_114_adds_the_table_two_indexes_and_a_store_id_and_no_fence() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let mut conn = store_at_113(&path);
@@ -87,7 +87,6 @@ fn migration_114_adds_the_table_two_indexes_a_store_id_and_one_fence_per_fenced_
         "index sqlite_autoindex_session_agent_1".to_owned(),
         "table session_agent".to_owned(),
     ];
-    expected.extend(retire_114::triggers().into_iter().map(|name| format!("trigger {name}")));
     expected.sort();
     assert_eq!(added, expected);
     let id: String = conn
@@ -310,4 +309,31 @@ fn rollback_114_clears_the_retire_mark_from_the_stored_memory_contexts() {
         crate::store::rollback_agent_gone(&dir.path().join("absent.db")).unwrap(),
         0
     );
+}
+
+/// Rollback from 114, and its check, work with the retire's fence present
+/// (a delete ran since the last start) and absent.
+#[test]
+fn rollback_114_and_its_check_work_with_the_fence_present_and_absent() {
+    for fenced in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        let db = ContextDb::create(&path).unwrap();
+        if fenced {
+            db.with_connection(|conn| retire_114::create_fence(conn)).unwrap();
+        }
+        drop(db);
+        check_rollback_context_114(&path).unwrap();
+        rollback_context_114(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(live_schema_version(&conn).unwrap(), 113);
+        let triggers: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger' AND name LIKE 'retire_fence%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 0, "fenced: {fenced}");
+    }
 }

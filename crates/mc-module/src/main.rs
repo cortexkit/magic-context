@@ -348,6 +348,15 @@ async fn serve(
         settings.managed(&data_dir)
     };
     let db = open_context_db(&context_path).map_err(CliPathRefusal)?;
+    // Before anything writes: the fence of an earlier process's retire goes
+    // once no delete is unfinished, and is made complete while one is.
+    match db.settle_retire_fence() {
+        Ok(fence) => tracing::debug!(?fence, "ck-mc: retire: fence settled at start"),
+        Err(error) => tracing::error!(
+            %error,
+            "ck-mc: retire: the fence could not be settled at start; it stays as it was"
+        ),
+    }
     let store = Store::open(&sessions_path).map_err(CliPathRefusal)?;
     if let Err(error) = db.mark_stretch_rewrites(mc_module::summary::account_wait::now_ms()) {
         tracing::error!(

@@ -223,27 +223,31 @@ fn the_four_shapes_the_earlier_guard_missed_are_caught() {
     }
 }
 
-/// Every table a retire deletes rows from carries the store's fence, so a
-/// late write of a chat being deleted is dropped (the full-text table, a
-/// virtual table, is fenced by its writer instead).
+/// Every table a retire deletes rows from is in the fence's one list, so
+/// its trigger is created with the first `deleting` chat and a late write
+/// of a chat being deleted is dropped (the full-text table, a virtual
+/// table, is fenced by its writer instead). A fresh store has no fence; a
+/// created one has every trigger; a dropped one has none.
 #[test]
-fn every_table_a_retire_deletes_from_carries_its_fence() {
+fn every_table_a_retire_deletes_from_is_in_the_fences_one_list() {
+    use crate::context_migrations::retire_114::{create_fence, drop_fence, missing_fence, triggers};
     let dir = tempfile::tempdir().unwrap();
     let (context, _) = stores(dir.path());
-    let triggers: BTreeSet<String> = context
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
+    let listed = triggers();
     for table in DELETED.iter().filter(|t| t.name != "message_history_fts") {
         assert!(
-            triggers.contains(&crate::context_migrations::retire_114::fence_trigger(table.name)),
-            "{} has no fence",
+            listed.contains(&crate::context_migrations::retire_114::fence_trigger(table.name)),
+            "{} is not in the fence's list",
             table.name
         );
     }
+    assert_eq!(missing_fence(&context).unwrap(), listed);
+    create_fence(&context).unwrap();
+    assert!(missing_fence(&context).unwrap().is_empty());
+    // Creating it again is harmless.
+    create_fence(&context).unwrap();
+    drop_fence(&context).unwrap();
+    assert_eq!(missing_fence(&context).unwrap(), listed);
 }
 
 /// The inventory as the lists in `retire/tables.rs` and the stores'

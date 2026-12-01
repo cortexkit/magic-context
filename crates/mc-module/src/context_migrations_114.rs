@@ -1,12 +1,18 @@
 //! Migration 114: `session_agent`, which agent each chat belongs to, and the
-//! fence that keeps a chat's rows from being written while its retired
-//! agent's chats are deleted ([`crate::retire`]).
+//! one list of the fence that keeps a chat's rows from being written while
+//! its retired agent's chats are deleted ([`crate::retire`]).
 //!
-//! The list of fenced tables is frozen here, as every migration is: a table
-//! a later migration adds that a retire deletes from gets its fence in that
-//! migration, and a test fails until it has one.
+//! The fence's triggers cost every live write of every chat (they nearly
+//! double a worker pass's write time), for an event that happens a few
+//! times a year, so they exist only from the first delete until the next
+//! module start with no delete left unfinished: [`create_fence`] runs in
+//! the transaction that marks a chat `deleting`, and [`settle`] at start
+//! drops them, or restores them while a delete is unfinished. While they
+//! exist they cover chats `deleting` and `deleted`, because a job that
+//! started before a delete can still try to write after it finished. A test
+//! fails when a table a retire deletes from is missing from [`FENCED`].
 
-use rusqlite::Transaction;
+use rusqlite::{Connection, Transaction};
 
 /// How a fenced table's rows name their chat. The fence engages only for
 /// the rows the delete will really remove, which depends on how far the
@@ -113,7 +119,7 @@ pub(crate) fn fence_trigger(table: &str) -> String {
 /// a chat whose rows are being deleted, and the chat id expression the
 /// count is kept under.
 fn condition(keyed: Keyed) -> (String, String) {
-    const DELETING: &str = "a.state = 'deleting'";
+    const DELETING: &str = "a.state IN ('deleting', 'deleted')";
     match keyed {
         Keyed::Harness => (
             format!(
@@ -188,11 +194,11 @@ pub(crate) fn fence_sql(table: &str, keyed: Keyed, filter: &str) -> String {
     } else {
         format!(
             "UPDATE session_agent SET fenced_writes = fenced_writes + 1
-              WHERE session = {chat} AND state = 'deleting';"
+              WHERE session = {chat} AND state IN ('deleting', 'deleted');"
         )
     };
     format!(
-        "CREATE TRIGGER {trigger} BEFORE INSERT ON {table}
+        "CREATE TRIGGER IF NOT EXISTS {trigger} BEFORE INSERT ON {table}
          WHEN {filter}{deleting}
          BEGIN {count} SELECT RAISE(IGNORE); END;",
         trigger = fence_trigger(table),
@@ -212,20 +218,22 @@ pub(crate) const EXCERPT_FENCE: &[(&str, &str)] = &[
 
 fn excerpt_fence_sql(name: &str, on: &str) -> String {
     format!(
-        "CREATE TRIGGER {name} {on}
+        "CREATE TRIGGER IF NOT EXISTS {name} {on}
          WHEN NEW.excerpt IS NOT NULL AND EXISTS (SELECT 1 FROM session_agent a
-              WHERE a.session = NEW.source_session_id AND a.state = 'deleting' AND a.reach = 2)
+              WHERE a.session = NEW.source_session_id AND a.state IN ('deleting', 'deleted')
+                AND a.reach = 2)
          BEGIN
              UPDATE session_agent SET fenced_writes = fenced_writes + 1
-              WHERE session = NEW.source_session_id AND state = 'deleting';
+              WHERE session = NEW.source_session_id AND state IN ('deleting', 'deleted');
              UPDATE memory_classification_items SET excerpt = NULL WHERE rowid = NEW.rowid;
          END;"
     )
 }
 
-/// `session_agent`, its indexes, the fence, and this store's random retire
-/// id, which the one-time attribution pass records its completion under,
-/// so a store rolled back and upgraded again runs the pass again.
+/// `session_agent`, its indexes, and this store's random retire id, which
+/// the one-time attribution pass records its completion under, so a store
+/// rolled back and upgraded again runs the pass again. The fence is not
+/// created here ([`create_fence`]).
 pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(
         "CREATE TABLE session_agent (
@@ -261,17 +269,77 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
          CREATE INDEX idx_session_agent_session ON session_agent (session, harness);
          INSERT OR REPLACE INTO schema_migrations_meta (key, value)
              VALUES ('retire_store_id', lower(hex(randomblob(16))));",
-    )?;
+    )
+}
+
+/// Create the fence's triggers that are missing, in the caller's
+/// transaction.
+pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
     for (table, keyed, filter) in FENCED {
-        tx.execute_batch(&fence_sql(table, *keyed, filter))?;
+        conn.execute_batch(&fence_sql(table, *keyed, filter))?;
     }
     for (name, on) in EXCERPT_FENCE {
-        tx.execute_batch(&excerpt_fence_sql(name, on))?;
+        conn.execute_batch(&excerpt_fence_sql(name, on))?;
     }
     Ok(())
 }
 
-/// The names of every trigger migration 114 creates.
+/// Drop every trigger of the fence that exists.
+pub(crate) fn drop_fence(conn: &Connection) -> rusqlite::Result<()> {
+    for name in triggers() {
+        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{name}\""))?;
+    }
+    Ok(())
+}
+
+/// The fence's triggers the store does not have.
+pub(crate) fn missing_fence(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for name in triggers() {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = ?1)",
+            [&name],
+            |row| row.get(0),
+        )?;
+        if !present {
+            missing.push(name);
+        }
+    }
+    Ok(missing)
+}
+
+/// What [`settle`] did at start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fence {
+    /// No delete is unfinished: the fence is gone.
+    Dropped,
+    /// A delete is unfinished: the fence is complete.
+    Kept,
+}
+
+/// At module start, before anything writes: with no chat `deleting`, drop
+/// the fence; with one, make sure every trigger exists (a restored or
+/// edited store must not leave a chat being deleted unfenced). Never
+/// called by a process that may still run jobs from before a delete.
+pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let deleting: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_agent WHERE state = 'deleting')",
+        [],
+        |row| row.get(0),
+    )?;
+    let fence = if deleting {
+        create_fence(&tx)?;
+        Fence::Kept
+    } else {
+        drop_fence(&tx)?;
+        Fence::Dropped
+    };
+    tx.commit()?;
+    Ok(fence)
+}
+
+/// The names of every trigger of the fence.
 pub(crate) fn triggers() -> Vec<String> {
     FENCED
         .iter()

@@ -1,7 +1,8 @@
 //! What the store's fence costs the busiest writes of a live chat: a
 //! worker pass (tags, session state, kept originals), a summary publish and
-//! a bulk message index, each with the fence and without it. A measurement:
-//! run in release with `--ignored --nocapture`.
+//! a bulk message index, each with the fence standing (from a retire until
+//! the next start) and in the steady state (no fence). A measurement: run
+//! in release with `--ignored --nocapture`.
 
 use std::time::{Duration, Instant};
 
@@ -40,10 +41,9 @@ fn busy_store(dir: &std::path::Path) -> Connection {
     conn
 }
 
-fn drop_fence(conn: &Connection) {
-    for name in crate::context_migrations::retire_114::triggers() {
-        conn.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
-    }
+/// The fence as it stands from a retire until the next start.
+fn raise_fence(conn: &Connection) {
+    crate::context_migrations::retire_114::create_fence(conn).unwrap();
 }
 
 /// One worker pass: 40 new tags with their kept originals and the chat's
@@ -130,8 +130,8 @@ fn fence_cost_on_a_live_chats_busiest_writes() {
     for fenced in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let mut conn = busy_store(dir.path());
-        if !fenced {
-            drop_fence(&conn);
+        if fenced {
+            raise_fence(&conn);
         }
         // Warm the statement caches and pages.
         pass(&mut conn, 1_000_000);
@@ -152,7 +152,7 @@ fn fence_cost_on_a_live_chats_busiest_writes() {
     let (_, pn, un, xn) = results[1];
     let per = |d: Duration, n: usize| d.as_secs_f64() * 1e3 / n as f64;
     eprintln!(
-        "FENCE-COST worker pass (40 tags + 40 originals + state): {:.4} ms fenced, {:.4} ms unfenced, added {:.4} ms per pass; rows/s {:.0} vs {:.0}",
+        "FENCE-COST worker pass (40 tags + 40 originals + state): {:.4} ms with the fence, {:.4} ms steady state, added {:.4} ms per pass; rows/s {:.0} vs {:.0}",
         per(pf, PASSES),
         per(pn, PASSES),
         per(pf, PASSES) - per(pn, PASSES),
@@ -160,13 +160,13 @@ fn fence_cost_on_a_live_chats_busiest_writes() {
         81.0 * PASSES as f64 / pn.as_secs_f64(),
     );
     eprintln!(
-        "FENCE-COST summary publish (5 summaries + events): {:.4} ms fenced, {:.4} ms unfenced, added {:.4} ms per publish",
+        "FENCE-COST summary publish (5 summaries + events): {:.4} ms with the fence, {:.4} ms steady state, added {:.4} ms per publish",
         per(uf, PASSES),
         per(un, PASSES),
         per(uf, PASSES) - per(un, PASSES),
     );
     eprintln!(
-        "FENCE-COST bulk message index (100,000 messages): {:?} fenced, {:?} unfenced triggers (the indexer's own check stays), {:+.2}%; messages/s {:.0} vs {:.0}",
+        "FENCE-COST bulk message index (100,000 messages): {:?} with the fence, {:?} steady state, {:+.2}%; messages/s {:.0} vs {:.0}",
         xf,
         xn,
         (xf.as_secs_f64() / xn.as_secs_f64() - 1.0) * 100.0,

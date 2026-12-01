@@ -72,10 +72,95 @@ fn every_fenced_table_drops_and_counts_a_late_write_for_a_chat_being_deleted() {
     assert!(written > 40, "{written}");
     assert_eq!(totals(&conn), before, "a write reached a chat being deleted");
     assert!(fenced_writes(&conn) > 0);
-    // Once deleted, the chat is served again as a new chat and its writes land.
+    // Deleted, while the fence stands (until the next start): a job that
+    // started before the delete still finds its writes dropped.
     rows::finish_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 6).unwrap();
     seed_row(&conn, "compartments", GONE, HARNESS, 901).unwrap();
+    assert_eq!(totals(&conn), before, "a late write reached a deleted chat");
+    // The next start drops the fence: the chat is served as a new chat and
+    // its writes land.
+    let mut conn = conn;
+    assert_eq!(
+        crate::context_migrations::retire_114::settle(&mut conn).unwrap(),
+        crate::context_migrations::retire_114::Fence::Dropped
+    );
+    seed_row(&conn, "compartments", GONE, HARNESS, 902).unwrap();
     assert_eq!(count(&conn, "compartments"), before.iter().find(|(t, _)| t == "compartments").unwrap().1 + 1);
+}
+
+/// The fence is created in the transaction that marks the first chat
+/// `deleting`, kept by a start while a delete is unfinished (and restored
+/// when a trigger is missing), and dropped by a start with none.
+#[test]
+fn the_fence_comes_with_the_first_delete_and_goes_at_a_start_with_none_unfinished() {
+    use crate::context_migrations::retire_114::{missing_fence, settle, triggers, Fence};
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    record(&conn, RUNNER, HARNESS, AGENT);
+    assert_eq!(missing_fence(&conn).unwrap(), triggers());
+    // A failed state change creates nothing.
+    assert!(!rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, "absent"), AGENT, 2, 5).unwrap());
+    assert_eq!(missing_fence(&conn).unwrap(), triggers());
+    let key = SessionRef::new(RUNNER, HARNESS, GONE);
+    assert!(rows::begin_delete(&conn, &key, AGENT, 2, 5).unwrap());
+    assert!(missing_fence(&conn).unwrap().is_empty());
+    // A restored store lost a trigger while the delete is unfinished.
+    conn.execute_batch("DROP TRIGGER retire_fence_tags").unwrap();
+    assert_eq!(settle(&mut conn).unwrap(), Fence::Kept);
+    assert!(missing_fence(&conn).unwrap().is_empty());
+    rows::finish_delete(&conn, &key, AGENT, 6).unwrap();
+    assert_eq!(settle(&mut conn).unwrap(), Fence::Dropped);
+    assert_eq!(missing_fence(&conn).unwrap(), triggers());
+}
+
+/// Another connection with a statement prepared before the fence existed
+/// is fenced on its next write (SQLite prepares it again); a reader inside
+/// a read transaction across the creation is unaffected; and a `VACUUM
+/// INTO` copy of a fenced store opens and is fenced too.
+#[test]
+fn other_connections_and_a_vacuum_copy_see_the_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let conn = store(dir.path());
+    conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+    record(&conn, RUNNER, HARNESS, AGENT);
+    let writer = Connection::open(&path).unwrap();
+    let insert = "INSERT INTO tags (session_id, harness, message_id, type, tag_number, byte_size)
+                  VALUES (?1, ?2, ?3, 'message', ?4, 1)";
+    writer
+        .prepare_cached(insert)
+        .unwrap()
+        .execute(rusqlite::params![GONE, HARNESS, "before", 1])
+        .unwrap();
+    let reader = Connection::open(&path).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let seen: i64 = reader
+        .query_row("SELECT count(*) FROM tags WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .unwrap();
+    assert!(rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 2, 5).unwrap());
+    let again: i64 = reader
+        .query_row("SELECT count(*) FROM tags WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .unwrap();
+    assert_eq!(seen, again);
+    reader.execute_batch("COMMIT").unwrap();
+    writer
+        .prepare_cached(insert)
+        .unwrap()
+        .execute(rusqlite::params![GONE, HARNESS, "after", 2])
+        .unwrap();
+    let tags: i64 = conn
+        .query_row("SELECT count(*) FROM tags WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tags, 1, "the cached statement wrote past the fence");
+    let copy = dir.path().join("copy.db");
+    conn.execute("VACUUM INTO ?1", [copy.to_str().unwrap()]).unwrap();
+    drop(crate::context_db::ContextDb::open(&copy).unwrap());
+    let copied = Connection::open(&copy).unwrap();
+    seed_row(&copied, "tags", GONE, HARNESS, 3).unwrap();
+    let tags: i64 = copied
+        .query_row("SELECT count(*) FROM tags WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .unwrap();
+    assert_eq!(tags, 1);
 }
 
 /// Chat A under runner 1 is being deleted; a live chat with the same harness
@@ -241,7 +326,10 @@ fn the_nightly_reflection_drops_a_learning_whose_chat_left_recorded_since_it_rea
     conn.execute("DELETE FROM compartment_events WHERE id = ?1", [event]).unwrap();
     rows::finish_delete(&conn, &key, AGENT, 6).unwrap();
     assert!(!events_live(&conn, &[event]).unwrap());
-    // The chat started again as a new chat: its new events count.
+    // After the next start drops the fence, the chat started again as a
+    // new chat: its new events count.
+    let mut conn = conn;
+    crate::context_migrations::retire_114::settle(&mut conn).unwrap();
     seed_row(&conn, "compartment_events", GONE, HARNESS, 2).unwrap();
     let fresh: i64 = conn
         .query_row("SELECT id FROM compartment_events WHERE session_id = ?1", [GONE], |row| row.get(0))

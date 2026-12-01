@@ -276,13 +276,31 @@ pub(crate) fn begin_delete(
     reach: i64,
     now_ms: i64,
 ) -> rusqlite::Result<bool> {
-    conn.execute(
-        "UPDATE session_agent SET state = 'deleting', reach = ?5, state_at = ?6
-          WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND agent_id = ?4
-            AND state IN ('recorded', 'deleting')",
-        params![session.runner, session.harness, session.session, agent, reach, now_ms],
-    )
-    .map(|changed| changed == 1)
+    // The fence is created in the same transaction as the state it serves,
+    // so a chat is never `deleting` without it, even across a crash.
+    conn.execute_batch("SAVEPOINT retire_begin_delete")?;
+    let begun = (|| {
+        let changed = conn.execute(
+            "UPDATE session_agent SET state = 'deleting', reach = ?5, state_at = ?6
+              WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND agent_id = ?4
+                AND state IN ('recorded', 'deleting')",
+            params![session.runner, session.harness, session.session, agent, reach, now_ms],
+        )?;
+        if changed == 1 {
+            crate::context_migrations::retire_114::create_fence(conn)?;
+        }
+        Ok(changed == 1)
+    })();
+    match begun {
+        Ok(begun) => {
+            conn.execute_batch("RELEASE retire_begin_delete")?;
+            Ok(begun)
+        }
+        Err(error) => {
+            conn.execute_batch("ROLLBACK TO retire_begin_delete; RELEASE retire_begin_delete")?;
+            Err(error)
+        }
+    }
 }
 
 /// Mark the chat deleted, the last step of deleting its data, and return
