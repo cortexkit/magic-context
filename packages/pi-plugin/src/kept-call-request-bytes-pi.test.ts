@@ -767,7 +767,7 @@ describe("requests compared with 0.49.95, pass by pass", () => {
 		const observed = digestAll(passes);
 		const recordTo = process.env.MC_RECORD_KEPT_CALL_BASELINE;
 		if (recordTo) {
-			writeFileSync(recordTo, `${JSON.stringify(observed, null, 1)}\n`);
+			writeFileSync(recordTo, `${JSON.stringify(observed, null, "\t")}\n`);
 			return;
 		}
 		const baseline = JSON.parse(readFileSync(BASELINE, "utf8")) as Record<

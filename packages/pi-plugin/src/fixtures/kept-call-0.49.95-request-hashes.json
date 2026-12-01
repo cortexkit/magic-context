@@ -1,618 +1,618 @@
 {
- "kept-call|omp+native|keep-arcs-model|anthropic": {
-  "bytes": "26f5d211e070cd240bef497f319f741e",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|omp+native|keep-arcs-model|anthropic bust": {
-  "bytes": "26f5d211e070cd240bef497f319f741e",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|omp+native|keep-arcs-model|bust": {
-  "bytes": "26f5d211e070cd240bef497f319f741e",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|omp+native|keep-arcs-model|defer": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|omp+native|keep-arcs-model|defer after bust": {
-  "bytes": "26f5d211e070cd240bef497f319f741e",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|omp+native|keep-arcs-model|first": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|omp+native|removed-then-keep-arcs|bust": {
-  "bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
-  "shape": "0e861d1d1857d755c63cf62e89bc9e5d"
- },
- "kept-call|omp+native|removed-then-keep-arcs|codex again": {
-  "bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
-  "shape": "0e861d1d1857d755c63cf62e89bc9e5d"
- },
- "kept-call|omp+native|removed-then-keep-arcs|first": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|omp+native|removed-then-keep-arcs|router": {
-  "bytes": "912d06077f1262a14bb06c489033a9e0",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|omp+native|removed-then-keep-arcs|router again": {
-  "bytes": "912d06077f1262a14bb06c489033a9e0",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|omp+native|removing-model|bust": {
-  "bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
-  "shape": "0e861d1d1857d755c63cf62e89bc9e5d"
- },
- "kept-call|omp+native|removing-model|defer": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|omp+native|removing-model|defer after bust": {
-  "bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
-  "shape": "0e861d1d1857d755c63cf62e89bc9e5d"
- },
- "kept-call|omp+native|removing-model|first": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|omp+native|serving-markers|bust": {
-  "bytes": "e44ce25eb89f37c1d349cdb5f3d783da",
-  "shape": "387bc45fd2c1bc37967d7b84cbfdea56"
- },
- "kept-call|omp+native|serving-markers|defer": {
-  "bytes": "a7893dfc5381b58864121304a30efbc0",
-  "shape": "387bc45fd2c1bc37967d7b84cbfdea56"
- },
- "kept-call|omp+native|serving-markers|defer after bust": {
-  "bytes": "e44ce25eb89f37c1d349cdb5f3d783da",
-  "shape": "387bc45fd2c1bc37967d7b84cbfdea56"
- },
- "kept-call|omp+native|serving-markers|defer again": {
-  "bytes": "a7893dfc5381b58864121304a30efbc0",
-  "shape": "387bc45fd2c1bc37967d7b84cbfdea56"
- },
- "kept-call|omp+native|serving-markers|first": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|omp|keep-arcs-model|anthropic": {
-  "bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|omp|keep-arcs-model|anthropic bust": {
-  "bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|omp|keep-arcs-model|bust": {
-  "bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|omp|keep-arcs-model|defer": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "kept-call|omp|keep-arcs-model|defer after bust": {
-  "bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|omp|keep-arcs-model|first": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "kept-call|omp|removed-then-keep-arcs|bust": {
-  "bytes": "d451db22d43e47b8db37e1ee3f871688",
-  "shape": "6808b362ec7b815745aa875223c2a95b"
- },
- "kept-call|omp|removed-then-keep-arcs|codex again": {
-  "bytes": "d451db22d43e47b8db37e1ee3f871688",
-  "shape": "6808b362ec7b815745aa875223c2a95b"
- },
- "kept-call|omp|removed-then-keep-arcs|first": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "kept-call|omp|removed-then-keep-arcs|router": {
-  "bytes": "c5b2340203fcf704eaa4dbf38347b0c6",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|omp|removed-then-keep-arcs|router again": {
-  "bytes": "c5b2340203fcf704eaa4dbf38347b0c6",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|omp|removing-model|bust": {
-  "bytes": "d451db22d43e47b8db37e1ee3f871688",
-  "shape": "6808b362ec7b815745aa875223c2a95b"
- },
- "kept-call|omp|removing-model|defer": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "kept-call|omp|removing-model|defer after bust": {
-  "bytes": "d451db22d43e47b8db37e1ee3f871688",
-  "shape": "6808b362ec7b815745aa875223c2a95b"
- },
- "kept-call|omp|removing-model|first": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "kept-call|omp|serving-markers|bust": {
-  "bytes": "37b2b0de0a4b29e21986b22f096aae63",
-  "shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
- },
- "kept-call|omp|serving-markers|defer": {
-  "bytes": "37b2b0de0a4b29e21986b22f096aae63",
-  "shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
- },
- "kept-call|omp|serving-markers|defer after bust": {
-  "bytes": "37b2b0de0a4b29e21986b22f096aae63",
-  "shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
- },
- "kept-call|omp|serving-markers|defer again": {
-  "bytes": "37b2b0de0a4b29e21986b22f096aae63",
-  "shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
- },
- "kept-call|omp|serving-markers|first": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "kept-call|pi+native|keep-arcs-model|anthropic": {
-  "bytes": "26f5d211e070cd240bef497f319f741e",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|pi+native|keep-arcs-model|anthropic bust": {
-  "bytes": "26f5d211e070cd240bef497f319f741e",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|pi+native|keep-arcs-model|bust": {
-  "bytes": "26f5d211e070cd240bef497f319f741e",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|pi+native|keep-arcs-model|defer": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|pi+native|keep-arcs-model|defer after bust": {
-  "bytes": "26f5d211e070cd240bef497f319f741e",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|pi+native|keep-arcs-model|first": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|pi+native|removed-then-keep-arcs|bust": {
-  "bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
-  "shape": "0e861d1d1857d755c63cf62e89bc9e5d"
- },
- "kept-call|pi+native|removed-then-keep-arcs|codex again": {
-  "bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
-  "shape": "0e861d1d1857d755c63cf62e89bc9e5d"
- },
- "kept-call|pi+native|removed-then-keep-arcs|first": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|pi+native|removed-then-keep-arcs|router": {
-  "bytes": "912d06077f1262a14bb06c489033a9e0",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|pi+native|removed-then-keep-arcs|router again": {
-  "bytes": "912d06077f1262a14bb06c489033a9e0",
-  "shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
- },
- "kept-call|pi+native|removing-model|bust": {
-  "bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
-  "shape": "0e861d1d1857d755c63cf62e89bc9e5d"
- },
- "kept-call|pi+native|removing-model|defer": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|pi+native|removing-model|defer after bust": {
-  "bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
-  "shape": "0e861d1d1857d755c63cf62e89bc9e5d"
- },
- "kept-call|pi+native|removing-model|first": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|pi+native|serving-markers|bust": {
-  "bytes": "e44ce25eb89f37c1d349cdb5f3d783da",
-  "shape": "387bc45fd2c1bc37967d7b84cbfdea56"
- },
- "kept-call|pi+native|serving-markers|defer": {
-  "bytes": "a7893dfc5381b58864121304a30efbc0",
-  "shape": "387bc45fd2c1bc37967d7b84cbfdea56"
- },
- "kept-call|pi+native|serving-markers|defer after bust": {
-  "bytes": "e44ce25eb89f37c1d349cdb5f3d783da",
-  "shape": "387bc45fd2c1bc37967d7b84cbfdea56"
- },
- "kept-call|pi+native|serving-markers|defer again": {
-  "bytes": "a7893dfc5381b58864121304a30efbc0",
-  "shape": "387bc45fd2c1bc37967d7b84cbfdea56"
- },
- "kept-call|pi+native|serving-markers|first": {
-  "bytes": "99d89fbe608cce7aa199f28b81ed05e6",
-  "shape": "089a3169095aba50a9e9464e77245f42"
- },
- "kept-call|pi|keep-arcs-model|anthropic": {
-  "bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|pi|keep-arcs-model|anthropic bust": {
-  "bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|pi|keep-arcs-model|bust": {
-  "bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|pi|keep-arcs-model|defer": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "kept-call|pi|keep-arcs-model|defer after bust": {
-  "bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|pi|keep-arcs-model|first": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "kept-call|pi|removed-then-keep-arcs|bust": {
-  "bytes": "d451db22d43e47b8db37e1ee3f871688",
-  "shape": "6808b362ec7b815745aa875223c2a95b"
- },
- "kept-call|pi|removed-then-keep-arcs|codex again": {
-  "bytes": "d451db22d43e47b8db37e1ee3f871688",
-  "shape": "6808b362ec7b815745aa875223c2a95b"
- },
- "kept-call|pi|removed-then-keep-arcs|first": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "kept-call|pi|removed-then-keep-arcs|router": {
-  "bytes": "c5b2340203fcf704eaa4dbf38347b0c6",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|pi|removed-then-keep-arcs|router again": {
-  "bytes": "c5b2340203fcf704eaa4dbf38347b0c6",
-  "shape": "44a96dbc815ce13d36143cf7daa182a2"
- },
- "kept-call|pi|removing-model|bust": {
-  "bytes": "d451db22d43e47b8db37e1ee3f871688",
-  "shape": "6808b362ec7b815745aa875223c2a95b"
- },
- "kept-call|pi|removing-model|defer": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "kept-call|pi|removing-model|defer after bust": {
-  "bytes": "d451db22d43e47b8db37e1ee3f871688",
-  "shape": "6808b362ec7b815745aa875223c2a95b"
- },
- "kept-call|pi|removing-model|first": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "kept-call|pi|serving-markers|bust": {
-  "bytes": "37b2b0de0a4b29e21986b22f096aae63",
-  "shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
- },
- "kept-call|pi|serving-markers|defer": {
-  "bytes": "37b2b0de0a4b29e21986b22f096aae63",
-  "shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
- },
- "kept-call|pi|serving-markers|defer after bust": {
-  "bytes": "37b2b0de0a4b29e21986b22f096aae63",
-  "shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
- },
- "kept-call|pi|serving-markers|defer again": {
-  "bytes": "37b2b0de0a4b29e21986b22f096aae63",
-  "shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
- },
- "kept-call|pi|serving-markers|first": {
-  "bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
-  "shape": "dc9bc45002cf52a47be45d16ae54048d"
- },
- "unaffected|omp+native|active-only|11 first": {
-  "bytes": "1b878d2b18cc2ccdc5c1d929fb8adf99",
-  "shape": "ae65bd9abb41d4cead43f880f057920b"
- },
- "unaffected|omp+native|active-only|12 emergency at 90%": {
-  "bytes": "e625eeda7b6bf5b20a029aacb6c749bf",
-  "shape": "ae65bd9abb41d4cead43f880f057920b"
- },
- "unaffected|omp+native|active-only|13 defer after emergency": {
-  "bytes": "e625eeda7b6bf5b20a029aacb6c749bf",
-  "shape": "ae65bd9abb41d4cead43f880f057920b"
- },
- "unaffected|omp+native|compaction-off|14 steady": {
-  "bytes": "575792c2dffefec940d9c23e67203751",
-  "shape": "93a8b1f19923056a19df4fb8e112bffa"
- },
- "unaffected|omp+native|main|1 first render": {
-  "bytes": "ba4bb2669b7856f50e082a9c9268d366",
-  "shape": "f0c827bc57733fc859a2f29cdcb679ed"
- },
- "unaffected|omp+native|main|10 fallback to the saved request": {
-  "bytes": "dec6f0b81b159f450e453c3ec56c956a",
-  "shape": "1f7dc9083e32e3f16be6ed4321e47ee5"
- },
- "unaffected|omp+native|main|19 defer with a large replay document": {
-  "bytes": "df54e35e44a8d7e95bdaa4ef45e680b9",
-  "shape": "e82744d4c4d59c74926deefcdf455eba"
- },
- "unaffected|omp+native|main|2 defer": {
-  "bytes": "ba4bb2669b7856f50e082a9c9268d366",
-  "shape": "f0c827bc57733fc859a2f29cdcb679ed"
- },
- "unaffected|omp+native|main|3 defer again": {
-  "bytes": "ba4bb2669b7856f50e082a9c9268d366",
-  "shape": "f0c827bc57733fc859a2f29cdcb679ed"
- },
- "unaffected|omp+native|main|4 side turn": {
-  "bytes": "5c4a407afae03a17d31ac7d761e4ea8d",
-  "shape": "8a9f11d14604b572a3ecaa4f97ab4a18"
- },
- "unaffected|omp+native|main|5 after /ctx-flush": {
-  "bytes": "ba4bb2669b7856f50e082a9c9268d366",
-  "shape": "f0c827bc57733fc859a2f29cdcb679ed"
- },
- "unaffected|omp+native|main|6 defer after flush": {
-  "bytes": "ba4bb2669b7856f50e082a9c9268d366",
-  "shape": "f0c827bc57733fc859a2f29cdcb679ed"
- },
- "unaffected|omp+native|main|7 execute reclaim": {
-  "bytes": "ba4bb2669b7856f50e082a9c9268d366",
-  "shape": "f0c827bc57733fc859a2f29cdcb679ed"
- },
- "unaffected|omp+native|main|8 HARD fold by model": {
-  "bytes": "df54e35e44a8d7e95bdaa4ef45e680b9",
-  "shape": "e82744d4c4d59c74926deefcdf455eba"
- },
- "unaffected|omp+native|main|9 HARD fold by system prompt": {
-  "bytes": "df54e35e44a8d7e95bdaa4ef45e680b9",
-  "shape": "e82744d4c4d59c74926deefcdf455eba"
- },
- "unaffected|omp+native|subagent|15 first": {
-  "bytes": "f0b65792f91010e5ff76d017258290d3",
-  "shape": "0158bd1ca32519c6fd8f988954da95d4"
- },
- "unaffected|omp+native|subagent|16 defer": {
-  "bytes": "f0b65792f91010e5ff76d017258290d3",
-  "shape": "0158bd1ca32519c6fd8f988954da95d4"
- },
- "unaffected|omp+native|subagent|17 execute": {
-  "bytes": "8870a74c6a1c2070530a3427a0fbc62c",
-  "shape": "474fb6da5dec25f8ef9754ec73c32eac"
- },
- "unaffected|omp+native|subagent|18 defer after": {
-  "bytes": "8870a74c6a1c2070530a3427a0fbc62c",
-  "shape": "474fb6da5dec25f8ef9754ec73c32eac"
- },
- "unaffected|omp|active-only|11 first": {
-  "bytes": "ce3d2e9e457d079afa68b89d30d69802",
-  "shape": "fabddf7f03263aaeae2ca2b8ae483b04"
- },
- "unaffected|omp|active-only|12 emergency at 90%": {
-  "bytes": "ce3d2e9e457d079afa68b89d30d69802",
-  "shape": "fabddf7f03263aaeae2ca2b8ae483b04"
- },
- "unaffected|omp|active-only|13 defer after emergency": {
-  "bytes": "ce3d2e9e457d079afa68b89d30d69802",
-  "shape": "fabddf7f03263aaeae2ca2b8ae483b04"
- },
- "unaffected|omp|compaction-off|14 steady": {
-  "bytes": "d9c05457642b9601a6a8b0e787f0c1d1",
-  "shape": "350cf5a09aabb9f11f4adfb144c31384"
- },
- "unaffected|omp|main|1 first render": {
-  "bytes": "e8757c5ad87c51bdfe52cd485716d17b",
-  "shape": "4c36d2619ac34f7672199de186aa9069"
- },
- "unaffected|omp|main|10 fallback to the saved request": {
-  "bytes": "daf731347e6baa55e214e939bd91167e",
-  "shape": "c2239dfc95499b8477476baf6c2d917e"
- },
- "unaffected|omp|main|19 defer with a large replay document": {
-  "bytes": "5167d656b27d65c634ace5a9974aa994",
-  "shape": "0c64716e037ee98f5af0410da208a361"
- },
- "unaffected|omp|main|2 defer": {
-  "bytes": "e8757c5ad87c51bdfe52cd485716d17b",
-  "shape": "4c36d2619ac34f7672199de186aa9069"
- },
- "unaffected|omp|main|3 defer again": {
-  "bytes": "e8757c5ad87c51bdfe52cd485716d17b",
-  "shape": "4c36d2619ac34f7672199de186aa9069"
- },
- "unaffected|omp|main|4 side turn": {
-  "bytes": "9f9a59dfa8e8379249bf55dbca0eb070",
-  "shape": "fe0976394bfe3ef7ca0f2ca608657b08"
- },
- "unaffected|omp|main|5 after /ctx-flush": {
-  "bytes": "e8757c5ad87c51bdfe52cd485716d17b",
-  "shape": "4c36d2619ac34f7672199de186aa9069"
- },
- "unaffected|omp|main|6 defer after flush": {
-  "bytes": "e8757c5ad87c51bdfe52cd485716d17b",
-  "shape": "4c36d2619ac34f7672199de186aa9069"
- },
- "unaffected|omp|main|7 execute reclaim": {
-  "bytes": "e8757c5ad87c51bdfe52cd485716d17b",
-  "shape": "4c36d2619ac34f7672199de186aa9069"
- },
- "unaffected|omp|main|8 HARD fold by model": {
-  "bytes": "5167d656b27d65c634ace5a9974aa994",
-  "shape": "0c64716e037ee98f5af0410da208a361"
- },
- "unaffected|omp|main|9 HARD fold by system prompt": {
-  "bytes": "5167d656b27d65c634ace5a9974aa994",
-  "shape": "0c64716e037ee98f5af0410da208a361"
- },
- "unaffected|omp|subagent|15 first": {
-  "bytes": "556a3c82900e8466256b8beac77d2e7c",
-  "shape": "15b0d1f89df8ddb613e65f071d050a9d"
- },
- "unaffected|omp|subagent|16 defer": {
-  "bytes": "556a3c82900e8466256b8beac77d2e7c",
-  "shape": "15b0d1f89df8ddb613e65f071d050a9d"
- },
- "unaffected|omp|subagent|17 execute": {
-  "bytes": "42c3fbdffdaaacf7640121924f8d2636",
-  "shape": "e039114026d54c766a9390dc7b8d37e0"
- },
- "unaffected|omp|subagent|18 defer after": {
-  "bytes": "42c3fbdffdaaacf7640121924f8d2636",
-  "shape": "e039114026d54c766a9390dc7b8d37e0"
- },
- "unaffected|pi+native|active-only|11 first": {
-  "bytes": "1b878d2b18cc2ccdc5c1d929fb8adf99",
-  "shape": "ae65bd9abb41d4cead43f880f057920b"
- },
- "unaffected|pi+native|active-only|12 emergency at 90%": {
-  "bytes": "e625eeda7b6bf5b20a029aacb6c749bf",
-  "shape": "ae65bd9abb41d4cead43f880f057920b"
- },
- "unaffected|pi+native|active-only|13 defer after emergency": {
-  "bytes": "e625eeda7b6bf5b20a029aacb6c749bf",
-  "shape": "ae65bd9abb41d4cead43f880f057920b"
- },
- "unaffected|pi+native|compaction-off|14 steady": {
-  "bytes": "575792c2dffefec940d9c23e67203751",
-  "shape": "93a8b1f19923056a19df4fb8e112bffa"
- },
- "unaffected|pi+native|main|1 first render": {
-  "bytes": "ba4bb2669b7856f50e082a9c9268d366",
-  "shape": "f0c827bc57733fc859a2f29cdcb679ed"
- },
- "unaffected|pi+native|main|10 fallback to the saved request": {
-  "bytes": "f70642d4143ebaabd774f2d7f276b296",
-  "shape": "948495bdc94ee9553aed2933fd550dcd"
- },
- "unaffected|pi+native|main|19 defer with a large replay document": {
-  "bytes": "bff482e8d34a36eb133739445b71b564",
-  "shape": "e5141cfe03d0f18d3a9251742df82ccc"
- },
- "unaffected|pi+native|main|2 defer": {
-  "bytes": "ba4bb2669b7856f50e082a9c9268d366",
-  "shape": "f0c827bc57733fc859a2f29cdcb679ed"
- },
- "unaffected|pi+native|main|3 defer again": {
-  "bytes": "ba4bb2669b7856f50e082a9c9268d366",
-  "shape": "f0c827bc57733fc859a2f29cdcb679ed"
- },
- "unaffected|pi+native|main|5 after /ctx-flush": {
-  "bytes": "affff1c6663d78caef9886730e5cffa4",
-  "shape": "9224caabb152aed9d7d3052ff845c1fe"
- },
- "unaffected|pi+native|main|6 defer after flush": {
-  "bytes": "affff1c6663d78caef9886730e5cffa4",
-  "shape": "9224caabb152aed9d7d3052ff845c1fe"
- },
- "unaffected|pi+native|main|7 execute reclaim": {
-  "bytes": "affff1c6663d78caef9886730e5cffa4",
-  "shape": "9224caabb152aed9d7d3052ff845c1fe"
- },
- "unaffected|pi+native|main|8 HARD fold by model": {
-  "bytes": "bff482e8d34a36eb133739445b71b564",
-  "shape": "e5141cfe03d0f18d3a9251742df82ccc"
- },
- "unaffected|pi+native|main|9 HARD fold by system prompt": {
-  "bytes": "bff482e8d34a36eb133739445b71b564",
-  "shape": "e5141cfe03d0f18d3a9251742df82ccc"
- },
- "unaffected|pi+native|subagent|15 first": {
-  "bytes": "f0b65792f91010e5ff76d017258290d3",
-  "shape": "0158bd1ca32519c6fd8f988954da95d4"
- },
- "unaffected|pi+native|subagent|16 defer": {
-  "bytes": "f0b65792f91010e5ff76d017258290d3",
-  "shape": "0158bd1ca32519c6fd8f988954da95d4"
- },
- "unaffected|pi+native|subagent|17 execute": {
-  "bytes": "8870a74c6a1c2070530a3427a0fbc62c",
-  "shape": "474fb6da5dec25f8ef9754ec73c32eac"
- },
- "unaffected|pi+native|subagent|18 defer after": {
-  "bytes": "8870a74c6a1c2070530a3427a0fbc62c",
-  "shape": "474fb6da5dec25f8ef9754ec73c32eac"
- },
- "unaffected|pi|active-only|11 first": {
-  "bytes": "ce3d2e9e457d079afa68b89d30d69802",
-  "shape": "fabddf7f03263aaeae2ca2b8ae483b04"
- },
- "unaffected|pi|active-only|12 emergency at 90%": {
-  "bytes": "ce3d2e9e457d079afa68b89d30d69802",
-  "shape": "fabddf7f03263aaeae2ca2b8ae483b04"
- },
- "unaffected|pi|active-only|13 defer after emergency": {
-  "bytes": "ce3d2e9e457d079afa68b89d30d69802",
-  "shape": "fabddf7f03263aaeae2ca2b8ae483b04"
- },
- "unaffected|pi|compaction-off|14 steady": {
-  "bytes": "d9c05457642b9601a6a8b0e787f0c1d1",
-  "shape": "350cf5a09aabb9f11f4adfb144c31384"
- },
- "unaffected|pi|main|1 first render": {
-  "bytes": "e8757c5ad87c51bdfe52cd485716d17b",
-  "shape": "4c36d2619ac34f7672199de186aa9069"
- },
- "unaffected|pi|main|10 fallback to the saved request": {
-  "bytes": "32333195f122a0744b765b4044ccdb1f",
-  "shape": "b00b9bcb547b05b4373986fc65fe92f6"
- },
- "unaffected|pi|main|19 defer with a large replay document": {
-  "bytes": "ceac0f2ce85f5f0368f8f39ec8310ca1",
-  "shape": "432f6be1825f5ad1e3421f7bfaf40c13"
- },
- "unaffected|pi|main|2 defer": {
-  "bytes": "e8757c5ad87c51bdfe52cd485716d17b",
-  "shape": "4c36d2619ac34f7672199de186aa9069"
- },
- "unaffected|pi|main|3 defer again": {
-  "bytes": "e8757c5ad87c51bdfe52cd485716d17b",
-  "shape": "4c36d2619ac34f7672199de186aa9069"
- },
- "unaffected|pi|main|5 after /ctx-flush": {
-  "bytes": "96a278ac21de73ce6b711d6d0394d9e3",
-  "shape": "86a5641adfbcddad9084e8e9feb39b5d"
- },
- "unaffected|pi|main|6 defer after flush": {
-  "bytes": "96a278ac21de73ce6b711d6d0394d9e3",
-  "shape": "86a5641adfbcddad9084e8e9feb39b5d"
- },
- "unaffected|pi|main|7 execute reclaim": {
-  "bytes": "96a278ac21de73ce6b711d6d0394d9e3",
-  "shape": "86a5641adfbcddad9084e8e9feb39b5d"
- },
- "unaffected|pi|main|8 HARD fold by model": {
-  "bytes": "ceac0f2ce85f5f0368f8f39ec8310ca1",
-  "shape": "432f6be1825f5ad1e3421f7bfaf40c13"
- },
- "unaffected|pi|main|9 HARD fold by system prompt": {
-  "bytes": "ceac0f2ce85f5f0368f8f39ec8310ca1",
-  "shape": "432f6be1825f5ad1e3421f7bfaf40c13"
- },
- "unaffected|pi|subagent|15 first": {
-  "bytes": "556a3c82900e8466256b8beac77d2e7c",
-  "shape": "15b0d1f89df8ddb613e65f071d050a9d"
- },
- "unaffected|pi|subagent|16 defer": {
-  "bytes": "556a3c82900e8466256b8beac77d2e7c",
-  "shape": "15b0d1f89df8ddb613e65f071d050a9d"
- },
- "unaffected|pi|subagent|17 execute": {
-  "bytes": "42c3fbdffdaaacf7640121924f8d2636",
-  "shape": "e039114026d54c766a9390dc7b8d37e0"
- },
- "unaffected|pi|subagent|18 defer after": {
-  "bytes": "42c3fbdffdaaacf7640121924f8d2636",
-  "shape": "e039114026d54c766a9390dc7b8d37e0"
- }
+	"kept-call|omp+native|keep-arcs-model|anthropic": {
+		"bytes": "26f5d211e070cd240bef497f319f741e",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|omp+native|keep-arcs-model|anthropic bust": {
+		"bytes": "26f5d211e070cd240bef497f319f741e",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|omp+native|keep-arcs-model|bust": {
+		"bytes": "26f5d211e070cd240bef497f319f741e",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|omp+native|keep-arcs-model|defer": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|omp+native|keep-arcs-model|defer after bust": {
+		"bytes": "26f5d211e070cd240bef497f319f741e",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|omp+native|keep-arcs-model|first": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|omp+native|removed-then-keep-arcs|bust": {
+		"bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
+		"shape": "0e861d1d1857d755c63cf62e89bc9e5d"
+	},
+	"kept-call|omp+native|removed-then-keep-arcs|codex again": {
+		"bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
+		"shape": "0e861d1d1857d755c63cf62e89bc9e5d"
+	},
+	"kept-call|omp+native|removed-then-keep-arcs|first": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|omp+native|removed-then-keep-arcs|router": {
+		"bytes": "912d06077f1262a14bb06c489033a9e0",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|omp+native|removed-then-keep-arcs|router again": {
+		"bytes": "912d06077f1262a14bb06c489033a9e0",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|omp+native|removing-model|bust": {
+		"bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
+		"shape": "0e861d1d1857d755c63cf62e89bc9e5d"
+	},
+	"kept-call|omp+native|removing-model|defer": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|omp+native|removing-model|defer after bust": {
+		"bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
+		"shape": "0e861d1d1857d755c63cf62e89bc9e5d"
+	},
+	"kept-call|omp+native|removing-model|first": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|omp+native|serving-markers|bust": {
+		"bytes": "e44ce25eb89f37c1d349cdb5f3d783da",
+		"shape": "387bc45fd2c1bc37967d7b84cbfdea56"
+	},
+	"kept-call|omp+native|serving-markers|defer": {
+		"bytes": "a7893dfc5381b58864121304a30efbc0",
+		"shape": "387bc45fd2c1bc37967d7b84cbfdea56"
+	},
+	"kept-call|omp+native|serving-markers|defer after bust": {
+		"bytes": "e44ce25eb89f37c1d349cdb5f3d783da",
+		"shape": "387bc45fd2c1bc37967d7b84cbfdea56"
+	},
+	"kept-call|omp+native|serving-markers|defer again": {
+		"bytes": "a7893dfc5381b58864121304a30efbc0",
+		"shape": "387bc45fd2c1bc37967d7b84cbfdea56"
+	},
+	"kept-call|omp+native|serving-markers|first": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|omp|keep-arcs-model|anthropic": {
+		"bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|omp|keep-arcs-model|anthropic bust": {
+		"bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|omp|keep-arcs-model|bust": {
+		"bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|omp|keep-arcs-model|defer": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"kept-call|omp|keep-arcs-model|defer after bust": {
+		"bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|omp|keep-arcs-model|first": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"kept-call|omp|removed-then-keep-arcs|bust": {
+		"bytes": "d451db22d43e47b8db37e1ee3f871688",
+		"shape": "6808b362ec7b815745aa875223c2a95b"
+	},
+	"kept-call|omp|removed-then-keep-arcs|codex again": {
+		"bytes": "d451db22d43e47b8db37e1ee3f871688",
+		"shape": "6808b362ec7b815745aa875223c2a95b"
+	},
+	"kept-call|omp|removed-then-keep-arcs|first": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"kept-call|omp|removed-then-keep-arcs|router": {
+		"bytes": "c5b2340203fcf704eaa4dbf38347b0c6",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|omp|removed-then-keep-arcs|router again": {
+		"bytes": "c5b2340203fcf704eaa4dbf38347b0c6",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|omp|removing-model|bust": {
+		"bytes": "d451db22d43e47b8db37e1ee3f871688",
+		"shape": "6808b362ec7b815745aa875223c2a95b"
+	},
+	"kept-call|omp|removing-model|defer": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"kept-call|omp|removing-model|defer after bust": {
+		"bytes": "d451db22d43e47b8db37e1ee3f871688",
+		"shape": "6808b362ec7b815745aa875223c2a95b"
+	},
+	"kept-call|omp|removing-model|first": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"kept-call|omp|serving-markers|bust": {
+		"bytes": "37b2b0de0a4b29e21986b22f096aae63",
+		"shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
+	},
+	"kept-call|omp|serving-markers|defer": {
+		"bytes": "37b2b0de0a4b29e21986b22f096aae63",
+		"shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
+	},
+	"kept-call|omp|serving-markers|defer after bust": {
+		"bytes": "37b2b0de0a4b29e21986b22f096aae63",
+		"shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
+	},
+	"kept-call|omp|serving-markers|defer again": {
+		"bytes": "37b2b0de0a4b29e21986b22f096aae63",
+		"shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
+	},
+	"kept-call|omp|serving-markers|first": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"kept-call|pi+native|keep-arcs-model|anthropic": {
+		"bytes": "26f5d211e070cd240bef497f319f741e",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|pi+native|keep-arcs-model|anthropic bust": {
+		"bytes": "26f5d211e070cd240bef497f319f741e",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|pi+native|keep-arcs-model|bust": {
+		"bytes": "26f5d211e070cd240bef497f319f741e",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|pi+native|keep-arcs-model|defer": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|pi+native|keep-arcs-model|defer after bust": {
+		"bytes": "26f5d211e070cd240bef497f319f741e",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|pi+native|keep-arcs-model|first": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|pi+native|removed-then-keep-arcs|bust": {
+		"bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
+		"shape": "0e861d1d1857d755c63cf62e89bc9e5d"
+	},
+	"kept-call|pi+native|removed-then-keep-arcs|codex again": {
+		"bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
+		"shape": "0e861d1d1857d755c63cf62e89bc9e5d"
+	},
+	"kept-call|pi+native|removed-then-keep-arcs|first": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|pi+native|removed-then-keep-arcs|router": {
+		"bytes": "912d06077f1262a14bb06c489033a9e0",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|pi+native|removed-then-keep-arcs|router again": {
+		"bytes": "912d06077f1262a14bb06c489033a9e0",
+		"shape": "659ba23e2b94b267f5b2680c6bcb5d1e"
+	},
+	"kept-call|pi+native|removing-model|bust": {
+		"bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
+		"shape": "0e861d1d1857d755c63cf62e89bc9e5d"
+	},
+	"kept-call|pi+native|removing-model|defer": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|pi+native|removing-model|defer after bust": {
+		"bytes": "fbf5543d6ce9dd27caaa07c32eb6f3f1",
+		"shape": "0e861d1d1857d755c63cf62e89bc9e5d"
+	},
+	"kept-call|pi+native|removing-model|first": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|pi+native|serving-markers|bust": {
+		"bytes": "e44ce25eb89f37c1d349cdb5f3d783da",
+		"shape": "387bc45fd2c1bc37967d7b84cbfdea56"
+	},
+	"kept-call|pi+native|serving-markers|defer": {
+		"bytes": "a7893dfc5381b58864121304a30efbc0",
+		"shape": "387bc45fd2c1bc37967d7b84cbfdea56"
+	},
+	"kept-call|pi+native|serving-markers|defer after bust": {
+		"bytes": "e44ce25eb89f37c1d349cdb5f3d783da",
+		"shape": "387bc45fd2c1bc37967d7b84cbfdea56"
+	},
+	"kept-call|pi+native|serving-markers|defer again": {
+		"bytes": "a7893dfc5381b58864121304a30efbc0",
+		"shape": "387bc45fd2c1bc37967d7b84cbfdea56"
+	},
+	"kept-call|pi+native|serving-markers|first": {
+		"bytes": "99d89fbe608cce7aa199f28b81ed05e6",
+		"shape": "089a3169095aba50a9e9464e77245f42"
+	},
+	"kept-call|pi|keep-arcs-model|anthropic": {
+		"bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|pi|keep-arcs-model|anthropic bust": {
+		"bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|pi|keep-arcs-model|bust": {
+		"bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|pi|keep-arcs-model|defer": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"kept-call|pi|keep-arcs-model|defer after bust": {
+		"bytes": "95812a26ccfb6c414c453dd3f9a8ddce",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|pi|keep-arcs-model|first": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"kept-call|pi|removed-then-keep-arcs|bust": {
+		"bytes": "d451db22d43e47b8db37e1ee3f871688",
+		"shape": "6808b362ec7b815745aa875223c2a95b"
+	},
+	"kept-call|pi|removed-then-keep-arcs|codex again": {
+		"bytes": "d451db22d43e47b8db37e1ee3f871688",
+		"shape": "6808b362ec7b815745aa875223c2a95b"
+	},
+	"kept-call|pi|removed-then-keep-arcs|first": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"kept-call|pi|removed-then-keep-arcs|router": {
+		"bytes": "c5b2340203fcf704eaa4dbf38347b0c6",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|pi|removed-then-keep-arcs|router again": {
+		"bytes": "c5b2340203fcf704eaa4dbf38347b0c6",
+		"shape": "44a96dbc815ce13d36143cf7daa182a2"
+	},
+	"kept-call|pi|removing-model|bust": {
+		"bytes": "d451db22d43e47b8db37e1ee3f871688",
+		"shape": "6808b362ec7b815745aa875223c2a95b"
+	},
+	"kept-call|pi|removing-model|defer": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"kept-call|pi|removing-model|defer after bust": {
+		"bytes": "d451db22d43e47b8db37e1ee3f871688",
+		"shape": "6808b362ec7b815745aa875223c2a95b"
+	},
+	"kept-call|pi|removing-model|first": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"kept-call|pi|serving-markers|bust": {
+		"bytes": "37b2b0de0a4b29e21986b22f096aae63",
+		"shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
+	},
+	"kept-call|pi|serving-markers|defer": {
+		"bytes": "37b2b0de0a4b29e21986b22f096aae63",
+		"shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
+	},
+	"kept-call|pi|serving-markers|defer after bust": {
+		"bytes": "37b2b0de0a4b29e21986b22f096aae63",
+		"shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
+	},
+	"kept-call|pi|serving-markers|defer again": {
+		"bytes": "37b2b0de0a4b29e21986b22f096aae63",
+		"shape": "cab2f0260d7cbbe68a5925bc3ce1d765"
+	},
+	"kept-call|pi|serving-markers|first": {
+		"bytes": "940c6df9a0fc4bd7dfc0aa0b9d422d66",
+		"shape": "dc9bc45002cf52a47be45d16ae54048d"
+	},
+	"unaffected|omp+native|active-only|11 first": {
+		"bytes": "1b878d2b18cc2ccdc5c1d929fb8adf99",
+		"shape": "ae65bd9abb41d4cead43f880f057920b"
+	},
+	"unaffected|omp+native|active-only|12 emergency at 90%": {
+		"bytes": "e625eeda7b6bf5b20a029aacb6c749bf",
+		"shape": "ae65bd9abb41d4cead43f880f057920b"
+	},
+	"unaffected|omp+native|active-only|13 defer after emergency": {
+		"bytes": "e625eeda7b6bf5b20a029aacb6c749bf",
+		"shape": "ae65bd9abb41d4cead43f880f057920b"
+	},
+	"unaffected|omp+native|compaction-off|14 steady": {
+		"bytes": "575792c2dffefec940d9c23e67203751",
+		"shape": "93a8b1f19923056a19df4fb8e112bffa"
+	},
+	"unaffected|omp+native|main|1 first render": {
+		"bytes": "ba4bb2669b7856f50e082a9c9268d366",
+		"shape": "f0c827bc57733fc859a2f29cdcb679ed"
+	},
+	"unaffected|omp+native|main|10 fallback to the saved request": {
+		"bytes": "dec6f0b81b159f450e453c3ec56c956a",
+		"shape": "1f7dc9083e32e3f16be6ed4321e47ee5"
+	},
+	"unaffected|omp+native|main|19 defer with a large replay document": {
+		"bytes": "df54e35e44a8d7e95bdaa4ef45e680b9",
+		"shape": "e82744d4c4d59c74926deefcdf455eba"
+	},
+	"unaffected|omp+native|main|2 defer": {
+		"bytes": "ba4bb2669b7856f50e082a9c9268d366",
+		"shape": "f0c827bc57733fc859a2f29cdcb679ed"
+	},
+	"unaffected|omp+native|main|3 defer again": {
+		"bytes": "ba4bb2669b7856f50e082a9c9268d366",
+		"shape": "f0c827bc57733fc859a2f29cdcb679ed"
+	},
+	"unaffected|omp+native|main|4 side turn": {
+		"bytes": "5c4a407afae03a17d31ac7d761e4ea8d",
+		"shape": "8a9f11d14604b572a3ecaa4f97ab4a18"
+	},
+	"unaffected|omp+native|main|5 after /ctx-flush": {
+		"bytes": "ba4bb2669b7856f50e082a9c9268d366",
+		"shape": "f0c827bc57733fc859a2f29cdcb679ed"
+	},
+	"unaffected|omp+native|main|6 defer after flush": {
+		"bytes": "ba4bb2669b7856f50e082a9c9268d366",
+		"shape": "f0c827bc57733fc859a2f29cdcb679ed"
+	},
+	"unaffected|omp+native|main|7 execute reclaim": {
+		"bytes": "ba4bb2669b7856f50e082a9c9268d366",
+		"shape": "f0c827bc57733fc859a2f29cdcb679ed"
+	},
+	"unaffected|omp+native|main|8 HARD fold by model": {
+		"bytes": "df54e35e44a8d7e95bdaa4ef45e680b9",
+		"shape": "e82744d4c4d59c74926deefcdf455eba"
+	},
+	"unaffected|omp+native|main|9 HARD fold by system prompt": {
+		"bytes": "df54e35e44a8d7e95bdaa4ef45e680b9",
+		"shape": "e82744d4c4d59c74926deefcdf455eba"
+	},
+	"unaffected|omp+native|subagent|15 first": {
+		"bytes": "f0b65792f91010e5ff76d017258290d3",
+		"shape": "0158bd1ca32519c6fd8f988954da95d4"
+	},
+	"unaffected|omp+native|subagent|16 defer": {
+		"bytes": "f0b65792f91010e5ff76d017258290d3",
+		"shape": "0158bd1ca32519c6fd8f988954da95d4"
+	},
+	"unaffected|omp+native|subagent|17 execute": {
+		"bytes": "8870a74c6a1c2070530a3427a0fbc62c",
+		"shape": "474fb6da5dec25f8ef9754ec73c32eac"
+	},
+	"unaffected|omp+native|subagent|18 defer after": {
+		"bytes": "8870a74c6a1c2070530a3427a0fbc62c",
+		"shape": "474fb6da5dec25f8ef9754ec73c32eac"
+	},
+	"unaffected|omp|active-only|11 first": {
+		"bytes": "ce3d2e9e457d079afa68b89d30d69802",
+		"shape": "fabddf7f03263aaeae2ca2b8ae483b04"
+	},
+	"unaffected|omp|active-only|12 emergency at 90%": {
+		"bytes": "ce3d2e9e457d079afa68b89d30d69802",
+		"shape": "fabddf7f03263aaeae2ca2b8ae483b04"
+	},
+	"unaffected|omp|active-only|13 defer after emergency": {
+		"bytes": "ce3d2e9e457d079afa68b89d30d69802",
+		"shape": "fabddf7f03263aaeae2ca2b8ae483b04"
+	},
+	"unaffected|omp|compaction-off|14 steady": {
+		"bytes": "d9c05457642b9601a6a8b0e787f0c1d1",
+		"shape": "350cf5a09aabb9f11f4adfb144c31384"
+	},
+	"unaffected|omp|main|1 first render": {
+		"bytes": "e8757c5ad87c51bdfe52cd485716d17b",
+		"shape": "4c36d2619ac34f7672199de186aa9069"
+	},
+	"unaffected|omp|main|10 fallback to the saved request": {
+		"bytes": "daf731347e6baa55e214e939bd91167e",
+		"shape": "c2239dfc95499b8477476baf6c2d917e"
+	},
+	"unaffected|omp|main|19 defer with a large replay document": {
+		"bytes": "5167d656b27d65c634ace5a9974aa994",
+		"shape": "0c64716e037ee98f5af0410da208a361"
+	},
+	"unaffected|omp|main|2 defer": {
+		"bytes": "e8757c5ad87c51bdfe52cd485716d17b",
+		"shape": "4c36d2619ac34f7672199de186aa9069"
+	},
+	"unaffected|omp|main|3 defer again": {
+		"bytes": "e8757c5ad87c51bdfe52cd485716d17b",
+		"shape": "4c36d2619ac34f7672199de186aa9069"
+	},
+	"unaffected|omp|main|4 side turn": {
+		"bytes": "9f9a59dfa8e8379249bf55dbca0eb070",
+		"shape": "fe0976394bfe3ef7ca0f2ca608657b08"
+	},
+	"unaffected|omp|main|5 after /ctx-flush": {
+		"bytes": "e8757c5ad87c51bdfe52cd485716d17b",
+		"shape": "4c36d2619ac34f7672199de186aa9069"
+	},
+	"unaffected|omp|main|6 defer after flush": {
+		"bytes": "e8757c5ad87c51bdfe52cd485716d17b",
+		"shape": "4c36d2619ac34f7672199de186aa9069"
+	},
+	"unaffected|omp|main|7 execute reclaim": {
+		"bytes": "e8757c5ad87c51bdfe52cd485716d17b",
+		"shape": "4c36d2619ac34f7672199de186aa9069"
+	},
+	"unaffected|omp|main|8 HARD fold by model": {
+		"bytes": "5167d656b27d65c634ace5a9974aa994",
+		"shape": "0c64716e037ee98f5af0410da208a361"
+	},
+	"unaffected|omp|main|9 HARD fold by system prompt": {
+		"bytes": "5167d656b27d65c634ace5a9974aa994",
+		"shape": "0c64716e037ee98f5af0410da208a361"
+	},
+	"unaffected|omp|subagent|15 first": {
+		"bytes": "556a3c82900e8466256b8beac77d2e7c",
+		"shape": "15b0d1f89df8ddb613e65f071d050a9d"
+	},
+	"unaffected|omp|subagent|16 defer": {
+		"bytes": "556a3c82900e8466256b8beac77d2e7c",
+		"shape": "15b0d1f89df8ddb613e65f071d050a9d"
+	},
+	"unaffected|omp|subagent|17 execute": {
+		"bytes": "42c3fbdffdaaacf7640121924f8d2636",
+		"shape": "e039114026d54c766a9390dc7b8d37e0"
+	},
+	"unaffected|omp|subagent|18 defer after": {
+		"bytes": "42c3fbdffdaaacf7640121924f8d2636",
+		"shape": "e039114026d54c766a9390dc7b8d37e0"
+	},
+	"unaffected|pi+native|active-only|11 first": {
+		"bytes": "1b878d2b18cc2ccdc5c1d929fb8adf99",
+		"shape": "ae65bd9abb41d4cead43f880f057920b"
+	},
+	"unaffected|pi+native|active-only|12 emergency at 90%": {
+		"bytes": "e625eeda7b6bf5b20a029aacb6c749bf",
+		"shape": "ae65bd9abb41d4cead43f880f057920b"
+	},
+	"unaffected|pi+native|active-only|13 defer after emergency": {
+		"bytes": "e625eeda7b6bf5b20a029aacb6c749bf",
+		"shape": "ae65bd9abb41d4cead43f880f057920b"
+	},
+	"unaffected|pi+native|compaction-off|14 steady": {
+		"bytes": "575792c2dffefec940d9c23e67203751",
+		"shape": "93a8b1f19923056a19df4fb8e112bffa"
+	},
+	"unaffected|pi+native|main|1 first render": {
+		"bytes": "ba4bb2669b7856f50e082a9c9268d366",
+		"shape": "f0c827bc57733fc859a2f29cdcb679ed"
+	},
+	"unaffected|pi+native|main|10 fallback to the saved request": {
+		"bytes": "f70642d4143ebaabd774f2d7f276b296",
+		"shape": "948495bdc94ee9553aed2933fd550dcd"
+	},
+	"unaffected|pi+native|main|19 defer with a large replay document": {
+		"bytes": "bff482e8d34a36eb133739445b71b564",
+		"shape": "e5141cfe03d0f18d3a9251742df82ccc"
+	},
+	"unaffected|pi+native|main|2 defer": {
+		"bytes": "ba4bb2669b7856f50e082a9c9268d366",
+		"shape": "f0c827bc57733fc859a2f29cdcb679ed"
+	},
+	"unaffected|pi+native|main|3 defer again": {
+		"bytes": "ba4bb2669b7856f50e082a9c9268d366",
+		"shape": "f0c827bc57733fc859a2f29cdcb679ed"
+	},
+	"unaffected|pi+native|main|5 after /ctx-flush": {
+		"bytes": "affff1c6663d78caef9886730e5cffa4",
+		"shape": "9224caabb152aed9d7d3052ff845c1fe"
+	},
+	"unaffected|pi+native|main|6 defer after flush": {
+		"bytes": "affff1c6663d78caef9886730e5cffa4",
+		"shape": "9224caabb152aed9d7d3052ff845c1fe"
+	},
+	"unaffected|pi+native|main|7 execute reclaim": {
+		"bytes": "affff1c6663d78caef9886730e5cffa4",
+		"shape": "9224caabb152aed9d7d3052ff845c1fe"
+	},
+	"unaffected|pi+native|main|8 HARD fold by model": {
+		"bytes": "bff482e8d34a36eb133739445b71b564",
+		"shape": "e5141cfe03d0f18d3a9251742df82ccc"
+	},
+	"unaffected|pi+native|main|9 HARD fold by system prompt": {
+		"bytes": "bff482e8d34a36eb133739445b71b564",
+		"shape": "e5141cfe03d0f18d3a9251742df82ccc"
+	},
+	"unaffected|pi+native|subagent|15 first": {
+		"bytes": "f0b65792f91010e5ff76d017258290d3",
+		"shape": "0158bd1ca32519c6fd8f988954da95d4"
+	},
+	"unaffected|pi+native|subagent|16 defer": {
+		"bytes": "f0b65792f91010e5ff76d017258290d3",
+		"shape": "0158bd1ca32519c6fd8f988954da95d4"
+	},
+	"unaffected|pi+native|subagent|17 execute": {
+		"bytes": "8870a74c6a1c2070530a3427a0fbc62c",
+		"shape": "474fb6da5dec25f8ef9754ec73c32eac"
+	},
+	"unaffected|pi+native|subagent|18 defer after": {
+		"bytes": "8870a74c6a1c2070530a3427a0fbc62c",
+		"shape": "474fb6da5dec25f8ef9754ec73c32eac"
+	},
+	"unaffected|pi|active-only|11 first": {
+		"bytes": "ce3d2e9e457d079afa68b89d30d69802",
+		"shape": "fabddf7f03263aaeae2ca2b8ae483b04"
+	},
+	"unaffected|pi|active-only|12 emergency at 90%": {
+		"bytes": "ce3d2e9e457d079afa68b89d30d69802",
+		"shape": "fabddf7f03263aaeae2ca2b8ae483b04"
+	},
+	"unaffected|pi|active-only|13 defer after emergency": {
+		"bytes": "ce3d2e9e457d079afa68b89d30d69802",
+		"shape": "fabddf7f03263aaeae2ca2b8ae483b04"
+	},
+	"unaffected|pi|compaction-off|14 steady": {
+		"bytes": "d9c05457642b9601a6a8b0e787f0c1d1",
+		"shape": "350cf5a09aabb9f11f4adfb144c31384"
+	},
+	"unaffected|pi|main|1 first render": {
+		"bytes": "e8757c5ad87c51bdfe52cd485716d17b",
+		"shape": "4c36d2619ac34f7672199de186aa9069"
+	},
+	"unaffected|pi|main|10 fallback to the saved request": {
+		"bytes": "32333195f122a0744b765b4044ccdb1f",
+		"shape": "b00b9bcb547b05b4373986fc65fe92f6"
+	},
+	"unaffected|pi|main|19 defer with a large replay document": {
+		"bytes": "ceac0f2ce85f5f0368f8f39ec8310ca1",
+		"shape": "432f6be1825f5ad1e3421f7bfaf40c13"
+	},
+	"unaffected|pi|main|2 defer": {
+		"bytes": "e8757c5ad87c51bdfe52cd485716d17b",
+		"shape": "4c36d2619ac34f7672199de186aa9069"
+	},
+	"unaffected|pi|main|3 defer again": {
+		"bytes": "e8757c5ad87c51bdfe52cd485716d17b",
+		"shape": "4c36d2619ac34f7672199de186aa9069"
+	},
+	"unaffected|pi|main|5 after /ctx-flush": {
+		"bytes": "96a278ac21de73ce6b711d6d0394d9e3",
+		"shape": "86a5641adfbcddad9084e8e9feb39b5d"
+	},
+	"unaffected|pi|main|6 defer after flush": {
+		"bytes": "96a278ac21de73ce6b711d6d0394d9e3",
+		"shape": "86a5641adfbcddad9084e8e9feb39b5d"
+	},
+	"unaffected|pi|main|7 execute reclaim": {
+		"bytes": "96a278ac21de73ce6b711d6d0394d9e3",
+		"shape": "86a5641adfbcddad9084e8e9feb39b5d"
+	},
+	"unaffected|pi|main|8 HARD fold by model": {
+		"bytes": "ceac0f2ce85f5f0368f8f39ec8310ca1",
+		"shape": "432f6be1825f5ad1e3421f7bfaf40c13"
+	},
+	"unaffected|pi|main|9 HARD fold by system prompt": {
+		"bytes": "ceac0f2ce85f5f0368f8f39ec8310ca1",
+		"shape": "432f6be1825f5ad1e3421f7bfaf40c13"
+	},
+	"unaffected|pi|subagent|15 first": {
+		"bytes": "556a3c82900e8466256b8beac77d2e7c",
+		"shape": "15b0d1f89df8ddb613e65f071d050a9d"
+	},
+	"unaffected|pi|subagent|16 defer": {
+		"bytes": "556a3c82900e8466256b8beac77d2e7c",
+		"shape": "15b0d1f89df8ddb613e65f071d050a9d"
+	},
+	"unaffected|pi|subagent|17 execute": {
+		"bytes": "42c3fbdffdaaacf7640121924f8d2636",
+		"shape": "e039114026d54c766a9390dc7b8d37e0"
+	},
+	"unaffected|pi|subagent|18 defer after": {
+		"bytes": "42c3fbdffdaaacf7640121924f8d2636",
+		"shape": "e039114026d54c766a9390dc7b8d37e0"
+	}
 }
