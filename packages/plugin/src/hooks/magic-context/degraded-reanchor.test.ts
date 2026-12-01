@@ -21,7 +21,7 @@ import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
  * stay byte-identical.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,6 +34,7 @@ import {
     setPersistedCompactionMarkerState,
 } from "../../features/magic-context/storage-meta-persisted";
 import { _resetHarnessForTesting, setHarness } from "../../shared/harness";
+import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import {
@@ -649,10 +650,23 @@ describe("Layer B — degraded-mode re-anchor (#264)", () => {
             userMessage("msg_unrelated", "unrelated"),
             userMessage("msg_x", "x"),
         ];
-        prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true, []);
-        const pass2 = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true, []);
-        expect(pass2?.compartmentEndMessageId).toBeNull();
-        expect(pass2?.needsFreshMaterialization).toBe(true);
+        const log = spyOn(logger, "sessionLog");
+        try {
+            prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true, []);
+            const pass2 = prepareCompartmentInjection(db, SESSION_ID, makeVisible(), true, []);
+            expect(pass2?.compartmentEndMessageId).toBeNull();
+            expect(pass2?.needsFreshMaterialization).toBe(true);
+            expect(log.mock.calls).toContainEqual([
+                SESSION_ID,
+                "compartment injection entering degraded mode: boundary msg_c2_end not in visible messages (consecutive degraded passes: 1)",
+            ]);
+            expect(log.mock.calls).toContainEqual([
+                SESSION_ID,
+                "compartment injection degraded: boundary msg_c2_end not visible for 2 passes and no compartment boundary is visible; requesting fresh materialization to re-cut the baseline",
+            ]);
+        } finally {
+            log.mockRestore();
+        }
     });
 });
 

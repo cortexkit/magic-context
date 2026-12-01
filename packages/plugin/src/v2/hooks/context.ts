@@ -703,6 +703,7 @@ interface V2ContextPass {
     storageNoticeWake?: boolean;
     recoveredCheckpointID?: string;
     nativeReplayCheckpointID?: string;
+    restoredAfterSummaryId?: string;
     servedInstructionIDs?: ReadonlySet<string>;
     loggedUncoveredFloor?: boolean;
     checkpointWithoutTail?: string;
@@ -2866,6 +2867,18 @@ async function setupContext(
                     ),
                 ),
             );
+        // The cutoff must be the actual covered store row, not a fallback or a
+        // partly summarized row that had to be restored along with its suffix.
+        const pass = contextPass.getStore();
+        if (
+            args.canRebuild &&
+            pass?.sessionID === draft.sessionID &&
+            floorRow &&
+            floorRow.id === boundaryID &&
+            boundary === floorRow.seq &&
+            boundary < cut.seq
+        )
+            pass.restoredAfterSummaryId = floorRow.id;
         return [
             // Instruction rows the history boundary covers come first,
             // in store order; the transform decides whether they are
@@ -2911,6 +2924,10 @@ async function setupContext(
                 pushLiveNotification("toast", { message, variant: "warning" }, sessionID);
             },
             hostInputEstimate: (sessionID) => checkpointInputEstimates.get(sessionID),
+            restoredAfterSummaryBoundary: (sessionID) => {
+                const pass = contextPass.getStore();
+                return pass?.sessionID === sessionID ? pass.restoredAfterSummaryId : undefined;
+            },
             onPassPermission: (sessionID, permission) => {
                 checkpointPassPermissions.set(sessionID, permission);
             },
@@ -3587,6 +3604,7 @@ async function setupContext(
                 let nativeRestored = localCut
                     ? nativeFoldReplay?.legacyUpgradeInput(draft.sessionID, draft.model)
                     : undefined;
+                let nativeRestoredAfterSummaryId: string | undefined;
                 // Validate fold provenance before the cache path or its raw-row
                 // fallback can invisibly replace the checkpoint. Without a valid
                 // local admission, use ordinary managed-history reconstruction instead.
@@ -3600,13 +3618,16 @@ async function setupContext(
                     // `cut` came from this pass's reader; both restores read only
                     // from that same file.
                     const passSource = draftSourceIdentity;
+                    const onRestoredAfterSummary = (id: string) => {
+                        nativeRestoredAfterSummaryId = id;
+                    };
                     try {
                         nativeRestored = await nativeFoldReplay.restore(
                             draft.sessionID,
                             cut,
                             `${draft.model.providerID}/${draft.model.id}`,
                             passSource,
-                            { bounded: !rustModeModuleClient },
+                            { bounded: !rustModeModuleClient, onRestoredAfterSummary },
                         );
                     } catch (error) {
                         nativeFoldReplay.invalidate(draft.sessionID, true);
@@ -3620,6 +3641,7 @@ async function setupContext(
                             cut,
                             draft.model,
                             passSource,
+                            onRestoredAfterSummary,
                         );
                     }
                     if (nativeRestored) pass.nativeReplayCheckpointID = cut.id;
@@ -3652,6 +3674,7 @@ async function setupContext(
                     );
                 }
                 if (cut && incoming && nativeRestored) {
+                    pass.restoredAfterSummaryId = nativeRestoredAfterSummaryId;
                     draft.messages.splice(
                         0,
                         draft.messages.length,

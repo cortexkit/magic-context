@@ -1865,6 +1865,7 @@ interface RunPostTransformPhaseArgs {
     structuralSentinelUpgradeFailed?: boolean;
     deferredHistoryWasPendingAtPassStart: boolean;
     compartmentInjectionRebuiltFromDb: boolean;
+    expectedAbsentCompartmentBoundary?: boolean;
     rebuiltHistoryFromInitialPrepare: boolean;
     historyRebuiltThisPass: boolean;
     canConsumeDeferredLate: boolean;
@@ -5000,7 +5001,10 @@ export async function runPostTransformPhase(
         if (args.pendingCompartmentInjection.compartmentEndMessageId === null) {
             const nextCount = (degradedCacheCountBySession.get(args.sessionId) ?? 0) + 1;
             degradedCacheCountBySession.set(args.sessionId, nextCount);
-            if (nextCount === DEGRADE_CACHE_WARNING_THRESHOLD) {
+            if (
+                nextCount === DEGRADE_CACHE_WARNING_THRESHOLD &&
+                !args.expectedAbsentCompartmentBoundary
+            ) {
                 sessionLog(
                     args.sessionId,
                     `WARNING: compartment injection cache has rebuilt with a degraded null boundary ${nextCount} consecutive times; investigate missing boundary messages`,

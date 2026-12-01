@@ -153,6 +153,7 @@ import {
     mustMaterialize,
     type PreparedCompartmentInjection,
     prepareCompartmentInjection,
+    type RestoredBoundaryDiagnostic,
     rawTailAfterNewestCompartment,
     selectHiddenMessagesAtCompactionSeam,
 } from "./inject-compartments";
@@ -800,6 +801,8 @@ export interface TransformDeps {
      * derive its own permission.
      */
     onPassPermission?: (sessionId: string, prefixMutationPermitted: boolean) => void;
+    /** The covered row immediately before the host's restored raw window, for diagnostics only. */
+    restoredAfterSummaryBoundary?: (sessionId: string) => string | undefined;
     /** Stage host-owned row edits on shared permission; commit after dependent thinking omissions. */
     reclaimHostRows?: (
         sessionId: string,
@@ -2901,6 +2904,10 @@ export function createTransform(deps: TransformDeps) {
         }
 
         let pendingCompartmentInjection: PreparedCompartmentInjection | null = null;
+        const restoredAfterId = deps.restoredAfterSummaryBoundary?.(sessionId);
+        const restoredBoundaryDiagnostic: RestoredBoundaryDiagnostic | undefined = restoredAfterId
+            ? { restoredAfterId, expectedAbsence: false }
+            : undefined;
         let rebuiltHistoryFromInitialPrepare = false;
         let hiddenMessagesAtCompactionSeam: MessageLike[] = [];
         let trimmedMessagesAtCompactionBoundary: MessageLike[] = [];
@@ -2929,6 +2936,7 @@ export function createTransform(deps: TransformDeps) {
                           boundary: sessionMeta.cachedM0TrimBoundaryId,
                           partial: sessionMeta.cachedM0TrimBoundaryPartial ?? true,
                       },
+                restoredBoundaryDiagnostic,
             );
             if (messagesBeforeInitialPrepare) {
                 const skippedVisibleMessages =
@@ -3438,6 +3446,7 @@ export function createTransform(deps: TransformDeps) {
             messages,
             coveredInstructions: coveredHostInstructions,
             pendingCompartmentInjection,
+            restoredBoundaryDiagnostic,
             fallbackModelId,
             projectPath: projectIdentity,
             injectionBudgetTokens: deps.memoryConfig?.injectionBudgetTokens,
@@ -4024,6 +4033,7 @@ export function createTransform(deps: TransformDeps) {
             },
             deferredHistoryWasPendingAtPassStart,
             compartmentInjectionRebuiltFromDb: pendingCompartmentInjection?.rebuiltFromDb === true,
+            expectedAbsentCompartmentBoundary: restoredBoundaryDiagnostic?.expectedAbsence,
             rebuiltHistoryFromInitialPrepare,
             historyRebuiltThisPass,
             canConsumeDeferredLate,

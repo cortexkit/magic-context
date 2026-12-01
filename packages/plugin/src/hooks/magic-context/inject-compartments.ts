@@ -193,10 +193,10 @@ function clearDegradedRebuild(sessionId: string): void {
 }
 
 /** Announce a re-anchor loudly once per degraded episode, not per pass. */
-function logReanchorOnce(sessionId: string, message: string): void {
+function logReanchorOnce(sessionId: string, message: string, quiet: boolean): void {
     if (reAnchorLoggedBySession.get(sessionId)) return;
     reAnchorLoggedBySession.set(sessionId, true);
-    sessionLog(sessionId, message);
+    if (!quiet) sessionLog(sessionId, message);
 }
 
 /**
@@ -448,6 +448,12 @@ function cutCoveredPrefix(
     }
 }
 
+/** Per-pass diagnostic only; not part of the rendered injection or its cache. */
+export interface RestoredBoundaryDiagnostic {
+    restoredAfterId: string;
+    expectedAbsence: boolean;
+}
+
 export function prepareCompartmentInjection(
     db: Database,
     sessionId: string,
@@ -463,7 +469,9 @@ export function prepareCompartmentInjection(
     injectionBudgetTokens?: number,
     temporalAwareness?: boolean,
     frozenBaseline?: CachedBaselineBoundary,
+    restoredBoundaryDiagnostic?: RestoredBoundaryDiagnostic,
 ): PreparedCompartmentInjection | null {
+    if (restoredBoundaryDiagnostic) restoredBoundaryDiagnostic.expectedAbsence = false;
     // On defer (cache-safe) passes, replay the cached injection result so that
     // historian publications between passes do not bust the prompt-cache prefix.
     const cached = injectionCache.get(sessionId);
@@ -733,7 +741,11 @@ export function prepareCompartmentInjection(
         resultEndMessageId = trimEndMessageId;
         resultEndMessagePartial = trimEndMessagePartial;
     } else {
-        // Degraded: the natural boundary message is not in the visible window.
+        // The adapter can prove that this boundary was deliberately left out of
+        // the restored window. Keep the existing missing-boundary decisions;
+        // only the diagnostics distinguish that case from an unexpected gap.
+        const quiet = restoredBoundaryDiagnostic?.restoredAfterId === trimEndMessageId;
+        if (restoredBoundaryDiagnostic) restoredBoundaryDiagnostic.expectedAbsence = quiet;
         const degradedCount = noteDegradedRebuild(sessionId);
         // Remove fork-orphan markers only on a pass already rebuilding.
         // A cold defer must neither change host rows nor consume the opportunity
@@ -773,6 +785,7 @@ export function prepareCompartmentInjection(
                     logReanchorOnce(
                         sessionId,
                         `compartment injection re-anchored: natural boundary ${trimEndMessageId} not visible for ${degradedCount} passes; splicing at visible compartment boundary ${resultEndMessageId} (ordinal ${resultEndMessage})`,
+                        quiet,
                     );
                 }
             }
@@ -784,9 +797,10 @@ export function prepareCompartmentInjection(
                 logReanchorOnce(
                     sessionId,
                     `compartment injection degraded: boundary ${trimEndMessageId} not visible for ${degradedCount} passes and no compartment boundary is visible; requesting fresh materialization to re-cut the baseline`,
+                    quiet,
                 );
             }
-        } else {
+        } else if (!quiet) {
             sessionLog(
                 sessionId,
                 `compartment injection entering degraded mode: boundary ${trimEndMessageId} not in visible messages (consecutive degraded passes: ${degradedCount})`,

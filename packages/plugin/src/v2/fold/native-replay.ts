@@ -1896,6 +1896,7 @@ export class NativeFoldReplay {
             after?: number;
             retiredInstructionThrough?: number;
             retiredInstructionIDs?: string[];
+            onRestoredAfterSummary?: (id: string) => void;
         } = {},
     ): Promise<V2Message[] | undefined> {
         let replay: ReplayStateV3 | undefined;
@@ -1943,6 +1944,13 @@ export class NativeFoldReplay {
         }
         if (replay) {
             await this.retainReplay(sessionID, replay, model, cut.seq - 1, passSource);
+            if (
+                result &&
+                replay.floor.kind === "summary" &&
+                after === replay.floor.seq &&
+                after < cut.seq
+            )
+                options.onRestoredAfterSummary?.(replay.floor.id);
             return result && insertControls(result, controls, nativeRowID);
         }
         return result;
@@ -2088,6 +2096,7 @@ export class NativeFoldReplay {
         model: SessionContext["model"],
         /** `hostIdentity()` of the context pass's reader that read `cut`. */
         passSource: string,
+        onRestoredAfterSummary?: (id: string) => void,
     ): Promise<V2Message[]> {
         const reader = this.openReader(sessionID);
         try {
@@ -2115,6 +2124,8 @@ export class NativeFoldReplay {
                     for (const message of messages) bindNativeRowID(message, row.id, row.seq);
                     return messages;
                 });
+            if (replay?.floor.kind === "summary" && after === replay.floor.seq && after < cut.seq)
+                onRestoredAfterSummary?.(replay.floor.id);
             return replay
                 ? insertControls(
                       messages,
