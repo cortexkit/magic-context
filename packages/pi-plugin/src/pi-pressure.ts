@@ -28,7 +28,9 @@
  * OpenCode's `resolveContextLimit()` path.
  */
 
+import type { SessionMeta } from "@magic-context/core/features/magic-context/types";
 import { sessionLog } from "@magic-context/core/shared/logger";
+import type { Database } from "@magic-context/core/shared/sqlite";
 import {
 	hasTrustedAbsoluteWall,
 	MIN_PLAUSIBLE_CONTEXT_LIMIT,
@@ -448,23 +450,71 @@ export function resolveGuardedPiPressureSnapshot(
 // Per session, whether Pi's live usage figure was a raw-branch estimate the
 // last time the transform or message_end classified it.
 const lastLiveUsageClassification = new Map<string, boolean>();
-const lastPersistedProjection = new Map<string, number>();
+type PiStoredReading = Pick<
+	SessionMeta,
+	| "lastInputTokens"
+	| "lastResponseTime"
+	| "lastContextPercentage"
+	| "lastUsageContextLimit"
+>;
+const lastPersistedProjection = new Map<
+	string,
+	{ db: Database; reading: PiStoredReading }
+>();
+
+/** Read under the projection writer's transaction so another connection cannot replace the row first. */
+export function readPiStoredPressure(
+	db: Database,
+	sessionId: string,
+): PiStoredReading | undefined {
+	return (
+		db
+			.prepare<
+				[string],
+				PiStoredReading
+			>(`SELECT last_input_tokens AS lastInputTokens,
+		last_response_time AS lastResponseTime, last_context_percentage AS lastContextPercentage,
+		last_usage_context_limit AS lastUsageContextLimit FROM session_meta WHERE session_id = ?`)
+			.get(sessionId) ?? undefined
+	);
+}
 
 export function recordPiPersistedProjection(
+	db: Database,
 	sessionId: string,
-	tokens: number | undefined,
+	reading: PiStoredReading | undefined,
 ): void {
-	if (tokens === undefined) lastPersistedProjection.delete(sessionId);
-	else lastPersistedProjection.set(sessionId, tokens);
+	if (
+		reading &&
+		[
+			reading.lastInputTokens,
+			reading.lastResponseTime,
+			reading.lastContextPercentage,
+			reading.lastUsageContextLimit,
+		].every((value) => Number.isFinite(value) && value > 0)
+	) {
+		lastPersistedProjection.set(sessionId, { db, reading });
+	} else if (lastPersistedProjection.get(sessionId)?.db === db) {
+		lastPersistedProjection.delete(sessionId);
+	}
 }
 
 export function isPiPersistedProjection(
+	db: Database,
 	sessionId: string,
-	tokens: number,
+	reading: PiStoredReading,
 ): boolean {
-	// After restart a stored count has no provenance. Keep the existing
-	// previous-reading accounting unless this process saw the matching write.
-	return lastPersistedProjection.get(sessionId) === tokens;
+	const marked = lastPersistedProjection.get(sessionId);
+	if (marked?.db !== db) return false;
+	// Other connections have no access to the label. Compare the count and its
+	// metadata from one row snapshot to detect a replacement with an equal count.
+	const previous = marked.reading;
+	return (
+		previous.lastInputTokens === reading.lastInputTokens &&
+		previous.lastResponseTime === reading.lastResponseTime &&
+		previous.lastContextPercentage === reading.lastContextPercentage &&
+		previous.lastUsageContextLimit === reading.lastUsageContextLimit
+	);
 }
 
 /**

@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import { join } from "node:path";
 import { sessionDecisionCalibration } from "@magic-context/core/features/magic-context/session-decision-calibration";
 import {
 	getOrCreateSessionMeta,
@@ -12,13 +13,22 @@ import {
 	_resetHarnessForTesting,
 	setHarness,
 } from "@magic-context/core/shared/harness";
+import {
+	createSqliteTurnDatabase,
+	type Database,
+} from "@magic-context/core/shared/sqlite";
 import { closeQuietly } from "@magic-context/core/shared/sqlite-helpers";
+import {
+	cleanupTestTempDir,
+	createTestTempDir,
+} from "@magic-context/core/shared/test-temp-dir";
 import {
 	clearContextHandlerSession,
 	registerPiContextHandler,
 } from "./context-handler";
 import { persistPiPressureFromMessageEnd } from "./index";
 import { isPiPersistedProjection } from "./pi-pressure";
+import { handlePiProviderFailure } from "./provider-error-recovery-pi";
 import {
 	assistantToolCall,
 	createFakePi,
@@ -36,8 +46,13 @@ const model = {
 	maxTokens: 8_192,
 };
 
-function fixture(harness: "pi" | "omp", suffix: string, newestTokens: number) {
-	const db = createTestDb();
+function fixture(
+	harness: "pi" | "omp",
+	suffix: string,
+	newestTokens: number,
+	path?: string,
+) {
+	const db = createTestDb(path);
 	_resetHarnessForTesting();
 	setHarness(harness);
 	const sessionId = `${harness}-emergency-reading-${suffix}`;
@@ -102,9 +117,16 @@ function fixture(harness: "pi" | "omp", suffix: string, newestTokens: number) {
 		pass,
 		register,
 		read: () => getOrCreateSessionMeta(db, sessionId).lastInputTokens,
-		provider: (tokens: number) =>
+		isProjection: () =>
+			isPiPersistedProjection(
+				db,
+				sessionId,
+				getOrCreateSessionMeta(db, sessionId),
+			),
+		provider: (tokens: number, writer: Database = db) =>
 			persistPiPressureFromMessageEnd({
 				...pressureEvent,
+				db: writer,
 				message: {
 					...assistantToolCall("latest", "read", {}, 4),
 					provider: model.provider,
@@ -270,7 +292,7 @@ test("Pi and OMP discard persisted pressure on the first pass after restart", as
 			expect(f.read()).toBe(34_702);
 			clearContextHandlerSession(f.sessionId);
 			f.register();
-			expect(isPiPersistedProjection(f.sessionId, f.read())).toBe(false);
+			expect(f.isProjection()).toBe(false);
 			await f.pass();
 			expect(f.read()).toBe(0);
 			expect(f.plan).not.toHaveBeenCalled();
@@ -285,18 +307,18 @@ test("a failed pressure write cannot relabel a stored projection with the same c
 	try {
 		await f.projected(34_702);
 		expect(f.read()).toBe(34_702);
-		expect(isPiPersistedProjection(f.sessionId, f.read())).toBe(true);
+		expect(f.isProjection()).toBe(true);
 		f.db.exec(`CREATE TRIGGER reject_reading BEFORE UPDATE OF last_input_tokens ON session_meta
 			BEGIN SELECT RAISE(FAIL, 'test rejected pressure write'); END`);
 		await expect(f.provider(34_702)).rejects.toThrow(
 			"test rejected pressure write",
 		);
 		expect(f.read()).toBe(34_702);
-		expect(isPiPersistedProjection(f.sessionId, f.read())).toBe(true);
+		expect(f.isProjection()).toBe(true);
 		f.db.exec("DROP TRIGGER reject_reading");
 		await f.provider(34_702);
 		expect(f.read()).toBe(34_702);
-		expect(isPiPersistedProjection(f.sessionId, f.read())).toBe(false);
+		expect(f.isProjection()).toBe(false);
 	} finally {
 		f.close();
 	}
@@ -314,6 +336,101 @@ test("a provider reading still accounts for the tool output that came after it",
 		expect(
 			input?.floorTags.filter((tag) => tag.type === "tool" && tag.sinceReading),
 		).toHaveLength(1);
+	} finally {
+		f.close();
+	}
+});
+
+test("an equal provider count written by another connection is not a projection", async () => {
+	const { dir } = createTestTempDir("pi-projection-writers-");
+	const path = join(dir, "context.db");
+	const f = fixture("omp", "second-provider-writer", 7_979, path);
+	const writer = createSqliteTurnDatabase(path);
+	try {
+		f.register();
+		await f.pass(1_000, true);
+		updateSessionMeta(f.db, f.sessionId, {
+			lastResponseTime: Date.now() - 1_000,
+		});
+		await f.projected(34_702);
+		const before = getOrCreateSessionMeta(f.db, f.sessionId);
+		await f.provider(34_702, writer);
+		const after = getOrCreateSessionMeta(f.db, f.sessionId);
+		expect(after.lastInputTokens).toBe(before.lastInputTokens);
+		expect(after.lastResponseTime).toBeGreaterThan(before.lastResponseTime);
+		expect(after.lastContextPercentage).toBe(before.lastContextPercentage);
+		expect(after.lastUsageContextLimit).toBe(before.lastUsageContextLimit);
+		await f.pass();
+		const input = f.plan.mock.calls[0]?.[0];
+		expect(input?.currentTotalInputTokens).toBe(34_702);
+		expect(
+			input?.floorTags.filter((tag) => tag.type === "tool" && tag.sinceReading),
+		).toHaveLength(1);
+	} finally {
+		closeQuietly(writer);
+		f.close();
+		cleanupTestTempDir(dir);
+	}
+});
+
+test("a same-process overflow count invalidates the label even if the row still matches", async () => {
+	const f = fixture("omp", "equal-overflow-reading", 7_979);
+	try {
+		await f.projected(40_021);
+		const before = getOrCreateSessionMeta(f.db, f.sessionId);
+		expect(f.isProjection()).toBe(true);
+		expect(
+			handlePiProviderFailure({
+				db: f.db,
+				sessionId: f.sessionId,
+				message: {
+					role: "assistant",
+					provider: model.provider,
+					model: model.id,
+					errorMessage: "prompt is too long: 40021 tokens > 40000 maximum",
+				},
+			}).kind,
+		).toBe("overflow");
+		const after = getOrCreateSessionMeta(f.db, f.sessionId);
+		expect(after.lastInputTokens).toBe(before.lastInputTokens);
+		expect(after.lastResponseTime).toBe(before.lastResponseTime);
+		expect(after.lastContextPercentage).toBe(before.lastContextPercentage);
+		expect(after.lastUsageContextLimit).toBe(before.lastUsageContextLimit);
+		expect(f.isProjection()).toBe(false);
+	} finally {
+		f.close();
+	}
+});
+
+test("the legacy count update cannot inherit a projection when any remembered field differs", async () => {
+	const f = fixture("omp", "legacy-count-write", 7_979);
+	try {
+		const tokens = 34_702;
+		await f.projected(tokens);
+		const before = getOrCreateSessionMeta(f.db, f.sessionId);
+		for (const change of [
+			{ lastInputTokens: tokens + 1 },
+			{ lastResponseTime: before.lastResponseTime + 1 },
+			{ lastContextPercentage: before.lastContextPercentage + 1 },
+			{ lastUsageContextLimit: before.lastUsageContextLimit + 1 },
+		]) {
+			// The previous release writes through this storage helper and doesn't
+			// know about the projection label in this process.
+			updateSessionMeta(f.db, f.sessionId, {
+				lastInputTokens: tokens,
+				...change,
+			});
+			expect(f.isProjection()).toBe(false);
+			updateSessionMeta(f.db, f.sessionId, {
+				lastResponseTime: before.lastResponseTime,
+				lastContextPercentage: before.lastContextPercentage,
+				lastUsageContextLimit: before.lastUsageContextLimit,
+			});
+			await f.projected(tokens);
+		}
+		updateSessionMeta(f.db, f.sessionId, { lastResponseTime: 0 });
+		await f.projected(tokens);
+		expect(f.isProjection()).toBe(false);
 	} finally {
 		f.close();
 	}

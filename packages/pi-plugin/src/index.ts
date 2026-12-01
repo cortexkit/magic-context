@@ -246,6 +246,7 @@ import {
 	piMessageAnchorsLiveUsage,
 	piPressureEvidenceLimit,
 	piUsageInputTokens,
+	readPiStoredPressure,
 	recordPiLiveUsageClassification,
 	recordPiPersistedProjection,
 	recordPiProviderUsageValidity,
@@ -964,14 +965,19 @@ export async function persistPiPressureFromMessageEnd(args: {
 		}
 	}
 
-	updateSessionMeta(args.db, args.sessionId, updates);
-	// Publish provenance only after SQLite commits the matching count. A failed
-	// write must leave the previous count and its provenance together.
-	if (updates.lastInputTokens !== undefined) {
-		recordPiPersistedProjection(
-			args.sessionId,
-			pressure ? undefined : updates.lastInputTokens,
-		);
+	if (!pressure && (updates.lastInputTokens ?? 0) > 0) {
+		const snapshot = args.db
+			.transaction(() => {
+				updateSessionMeta(args.db, args.sessionId, updates);
+				return readPiStoredPressure(args.db, args.sessionId);
+			})
+			.immediate();
+		// Publish only after commit: a failed write leaves the old label intact.
+		recordPiPersistedProjection(args.db, args.sessionId, snapshot);
+	} else {
+		updateSessionMeta(args.db, args.sessionId, updates);
+		if (updates.lastInputTokens !== undefined)
+			recordPiPersistedProjection(args.db, args.sessionId, undefined);
 	}
 	if (
 		floorModelKey !== undefined &&

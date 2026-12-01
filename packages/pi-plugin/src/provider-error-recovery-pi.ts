@@ -39,6 +39,7 @@ import { log } from "@magic-context/core/shared/logger";
 import type { PiHostOverflowCheck } from "./host-overflow-check-pi";
 import { resetPiUpperEstimateReclaim } from "./pi-fit-reclaim";
 import { clearPiLkgSessionState } from "./pi-lkg";
+import { recordPiPersistedProjection } from "./pi-pressure";
 import { resolvePiStableId } from "./read-session-pi";
 
 function reportBindingRecovery(
@@ -89,6 +90,10 @@ function armPiProviderOverflowRecovery(args: {
 		args.reportedLimitProvenance,
 		args.reportedInputTokens,
 	);
+	// An error can replace a projection with the same count without moving
+	// the response clock. Discard the label after the provider's write succeeds.
+	if (args.reportedInputTokens !== undefined)
+		recordPiPersistedProjection(args.db, args.sessionId, undefined);
 	if (getHarness() === "pi") {
 		try {
 			resetPiUpperEstimateReclaim(args.db, args.sessionId);
