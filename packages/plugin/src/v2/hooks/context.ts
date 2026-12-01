@@ -10,7 +10,10 @@ import {
     pluginConfigReader,
 } from "../../config/live-run-config";
 import { getProtectedTokensTierOverrides } from "../../config/project-security";
-import { clearRecompStaging } from "../../features/magic-context/compartment-storage";
+import {
+    clearRecompStaging,
+    getLastCompartmentEndMessageId,
+} from "../../features/magic-context/compartment-storage";
 import { summarizeManualDream } from "../../features/magic-context/dreamer/manual-summary";
 import {
     userObservationCollectionEnabled,
@@ -48,7 +51,10 @@ import {
     openDatabase,
     openDatabaseAsync,
 } from "../../features/magic-context/storage-db";
-import { getPersistedCompactionMarkerState } from "../../features/magic-context/storage-meta-persisted";
+import {
+    getPersistedCompactionMarkerState,
+    loadPersistedUsage,
+} from "../../features/magic-context/storage-meta-persisted";
 import { clearSession, readSessionMeta } from "../../features/magic-context/storage-meta-session";
 import { clearCachedM0 } from "../../features/magic-context/storage-meta-shared";
 import { rebaseSessionCoordinatesAsync } from "../../features/magic-context/store-generation-rebase";
@@ -77,7 +83,11 @@ import {
 } from "../../hooks/magic-context/dropped-input-guard";
 import { clearEmbedSessionState } from "../../hooks/magic-context/embed-session-state";
 import { EmergencyFailClosedError } from "../../hooks/magic-context/emergency-fail-closed";
-import { resolveContextLimit, resolveModelKey } from "../../hooks/magic-context/event-resolvers";
+import {
+    resolveContextLimit,
+    resolveExecuteThresholdDetail,
+    resolveModelKey,
+} from "../../hooks/magic-context/event-resolvers";
 import { estimateFinalWireInputTokens } from "../../hooks/magic-context/final-wire-token-estimate";
 import {
     type HistoryBoundaryRepair,
@@ -2084,6 +2094,38 @@ async function setupContext(
     const hostFoldIdle = hostFolds
         ? new HostFoldIdle((sessionID, eligible) => hostFolds.idle(sessionID, eligible))
         : undefined;
+    const considerPublishedHostFold = (sessionID: string) => {
+        if (rustModeModuleClient) return;
+        // The next draft may preserve recent reasoning signed against its prefix.
+        // An unchanged checkpoint leaves that hold intact; different system
+        // instructions already change the bytes the cache and signatures cover.
+        hostFoldIdle?.published(sessionID, () => {
+            if (!db || !sessionDirectories.has(sessionID)) return false;
+            try {
+                const reading = loadPersistedUsage(db, sessionID);
+                if (!reading) return false;
+                const threshold = resolveExecuteThresholdDetail(
+                    config.execute_threshold_percentage,
+                    reading.lastObservedModelKey ?? undefined,
+                    65,
+                    {
+                        tokensConfig: config.execute_threshold_tokens,
+                        contextLimit: reading.lastUsageContextLimit,
+                        sessionId: sessionID,
+                    },
+                );
+                if (reading.usage.percentage < threshold.percentage) return false;
+                const newest = getLastCompartmentEndMessageId(db, sessionID);
+                return (
+                    newest !== null &&
+                    newest !== readSessionMeta(db, sessionID).cachedM0TrimBoundaryId
+                );
+            } catch {
+                // Without a usable reading the existing idle TTL path still owns folding.
+                return false;
+            }
+        });
+    };
     cleanup.idle = () => {
         messageTimesCache.clear();
         recoveredInstructions.clear();
@@ -2354,6 +2396,7 @@ async function setupContext(
                                         meta.cacheTtl,
                                         meta.lastResponseTime,
                                     );
+                                    considerPublishedHostFold(sessionID);
                                 }
                             }
                         }
@@ -2965,6 +3008,7 @@ async function setupContext(
             onPassPermission: (sessionID, permission) => {
                 checkpointPassPermissions.set(sessionID, permission);
             },
+            onHistoryPublished: considerPublishedHostFold,
             reclaimHostRows: (sessionID, messages, permitted, covered) =>
                 reclaimInstructionRows(
                     database,

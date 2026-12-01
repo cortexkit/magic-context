@@ -100,3 +100,35 @@ test("settlement and cancellation cannot re-arm an attempted response window", a
     f.advance(101);
     expect(f.calls).toHaveLength(2);
 });
+
+test("a publication after 250 ms of idle nominates once, and a new turn cancels queued admission", async () => {
+    const f = fixture();
+    f.idle.idle("s", "never", 10_000);
+    f.idle.published("s", () => false);
+    expect(f.calls).toHaveLength(0);
+    f.advance(250);
+    f.idle.published("s", () => true);
+    expect(f.calls).toHaveLength(1);
+    expect(f.calls[0]!.eligible()).toBe(true);
+    f.idle.published("s", () => true);
+    await Promise.resolve();
+    f.idle.idle("s", "never", 10_000);
+    f.idle.published("s", () => true);
+    expect(f.calls).toHaveLength(1);
+    f.idle.active("s");
+    expect(f.calls[0]!.eligible()).toBe(false);
+    f.idle.idle("s", "never", 10_350);
+    f.idle.published("s", () => true);
+    expect(f.calls).toHaveLength(2);
+});
+
+test("a publication cannot fold a finite cache before expiry or recover unknown idle after restart", () => {
+    const f = fixture();
+    f.idle.published("s", () => true);
+    expect(f.calls).toHaveLength(0);
+    f.idle.idle("s", "5m", 10_000);
+    f.idle.published("s", () => true);
+    expect(f.calls).toHaveLength(0);
+    f.advance(300_001);
+    expect(f.calls).toHaveLength(1);
+});
