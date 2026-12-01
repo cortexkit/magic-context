@@ -140,6 +140,11 @@ pub(crate) fn candidates_for_promotion(
     conn.prepare(&format!(
         "SELECT {CANDIDATE_COLUMNS} FROM primer_candidates
           WHERE project_path = ?1 AND source_message_time >= ?2
+            -- A chat whose rows a retire is deleting promotes nothing.
+            AND NOT EXISTS (SELECT 1 FROM session_agent a
+                             WHERE a.session = primer_candidates.session_id
+                               AND a.harness = primer_candidates.harness
+                               AND a.state = 'deleting' AND a.reach >= 1)
           ORDER BY project_path, harness, session_id, source_start_message_id,
                    source_end_message_id, id"
     ))?

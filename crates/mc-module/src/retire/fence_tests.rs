@@ -216,3 +216,52 @@ fn the_gate_refuses_a_chat_being_deleted_with_the_retryable_code() {
     assert!(gate.check(&chat).is_ok());
     assert_eq!(gate.held_sessions(), Some(vec![]));
 }
+
+/// The nightly reflection read a chat's summary events before a retire and
+/// writes what it learned after: its write gate drops the learning once the
+/// chat is being deleted or its events are gone, and keeps one about events
+/// a chat wrote after it was deleted and started again.
+#[test]
+fn the_nightly_reflection_drops_a_learning_whose_chat_left_recorded_since_it_read() {
+    use crate::retire::fence::events_live;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    record(&conn, RUNNER, HARNESS, AGENT);
+    seed_row(&conn, "compartment_events", GONE, HARNESS, 1).unwrap();
+    let event: i64 = conn
+        .query_row("SELECT id FROM compartment_events WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .unwrap();
+    // Read while recorded: live.
+    assert!(events_live(&conn, &[event]).unwrap());
+    // The retire starts: the learning is dropped.
+    let key = SessionRef::new(RUNNER, HARNESS, GONE);
+    assert!(rows::begin_delete(&conn, &key, AGENT, 2, 5).unwrap());
+    assert!(!events_live(&conn, &[event]).unwrap());
+    // The events are deleted and the chat marked deleted: still dropped.
+    conn.execute("DELETE FROM compartment_events WHERE id = ?1", [event]).unwrap();
+    rows::finish_delete(&conn, &key, AGENT, 6).unwrap();
+    assert!(!events_live(&conn, &[event]).unwrap());
+    // The chat started again as a new chat: its new events count.
+    seed_row(&conn, "compartment_events", GONE, HARNESS, 2).unwrap();
+    let fresh: i64 = conn
+        .query_row("SELECT id FROM compartment_events WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .unwrap();
+    assert!(events_live(&conn, &[fresh]).unwrap());
+}
+
+/// Primer promotion reads no candidate of a chat being deleted, so nothing
+/// of it becomes project property during the delete.
+#[test]
+fn primer_promotion_reads_no_candidate_of_a_chat_being_deleted() {
+    use crate::dreamer::tasks::refresh_primers::promote::candidates_for_promotion;
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    record(&conn, RUNNER, HARNESS, AGENT);
+    seed_row(&conn, "primer_candidates", GONE, HARNESS, 1).unwrap();
+    conn.execute("UPDATE primer_candidates SET source_message_time = 1000", []).unwrap();
+    let project = super::fixture_tests::PROJECT;
+    assert_eq!(candidates_for_promotion(&conn, project, 1000).unwrap().len(), 1);
+    let key = SessionRef::new(RUNNER, HARNESS, GONE);
+    assert!(rows::begin_delete(&conn, &key, AGENT, 2, 5).unwrap());
+    assert!(candidates_for_promotion(&conn, project, 1000).unwrap().is_empty());
+}
