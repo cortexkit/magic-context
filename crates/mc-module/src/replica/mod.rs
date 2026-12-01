@@ -55,7 +55,9 @@ pub(crate) mod health;
 
 const ROUTINE_SKIPS_KEY: &str = "replica_routine_skips";
 pub mod hub;
+pub mod hub_gate;
 pub mod live;
+mod move_status;
 pub mod nats;
 pub mod publish;
 pub mod schema;
@@ -97,6 +99,8 @@ mod fence_tests;
 #[cfg(test)]
 mod fuzz_tests;
 #[cfg(test)]
+mod hub_gate_tests;
+#[cfg(test)]
 mod live_tests;
 #[cfg(test)]
 mod nats_tests;
@@ -124,6 +128,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::context_db::ContextDb;
 use hub::Hub;
+use hub_gate::{Admission, RoundError};
 use seal::Sealer;
 
 /// Whether this build shares memories with the user's other computers: the
@@ -341,11 +346,12 @@ impl Replica {
     /// the history carried under a lower global id is archived here
     /// ([`apply`]); it is still sent, as it stands, and every computer
     /// archives it the same way.
-    pub async fn join(&self) -> Result<(), String> {
-        self.catch_up().await?;
+    async fn join_admitted(&self, admission: &Admission<'_>) -> Result<(), RoundError> {
+        self.catch_up(admission).await?;
         if self.joined_at()?.is_some() {
             return Ok(());
         }
+        admission.boundary().await?;
         let queued = self
             .db
             .with_connection(|conn| queue_unsent(conn, &self.box_id));
@@ -366,41 +372,46 @@ impl Replica {
     /// reading finds a message it doesn't know sent under its store id
     /// ([`apply`]): either way, no global id a copy of the store may have
     /// sent is ever sent again for another row. A stream made anew since the
-    /// position was stored is read from its start ([`same_stream`]), and so
+    /// position was stored is read from its start ([`Self::check_stream`]), and so
     /// is one found made anew while the engine runs, which reads it to its
     /// end again before it sends.
-    pub async fn catch_up(&self) -> Result<(), String> {
+    async fn catch_up(&self, admission: &Admission<'_>) -> Result<(), RoundError> {
         if self.caught_up.load(Ordering::SeqCst) {
             return Ok(());
         }
+        admission.checkpoint().await?;
         self.db
             .with_connection(|conn| moved_here(conn, &self.box_id))
             .map_err(|error| error.to_string())?;
-        let last = self.check_stream().await?.last_seq;
+        let last = self.check_stream(admission).await?.last_seq;
         while self.position()? < last {
-            if self.follow().await? == 0 {
+            if self.follow_admitted(admission).await? == 0 {
                 break;
             }
         }
         if self.position()? < last {
-            return Err("the stream could not all be read".into());
+            return Err(RoundError::Failed(
+                "the stream could not all be read".into(),
+            ));
         }
         self.caught_up.store(true, Ordering::SeqCst);
         Ok(())
     }
 
     /// Check that the stored position belongs to the stream the hub holds
-    /// now, and start the stream over if it doesn't ([`same_stream`]).
+    /// now, and start the stream over if it doesn't ([`stream_recreated`]).
     /// Returns the stream's information. The message stored at the
     /// position is read again, so a stream made anew with the creation time
     /// of the old one (restored from a backup of the hub) is told apart too,
     /// once other computers have sent past the position. The engine runs
     /// this whenever it reads from a new consumer, since a hub that lost its
     /// storage only ends the consumer the engine reads.
-    pub(crate) async fn check_stream(&self) -> Result<hub::StreamInfo, String> {
+    async fn check_stream(&self, admission: &Admission<'_>) -> Result<hub::StreamInfo, RoundError> {
+        admission.checkpoint().await?;
         let info = self.hub.info().await.map_err(|error| error.to_string())?;
         let position = self.position()?;
         let stored = if position > 0 && info.last_seq >= position {
+            admission.checkpoint().await?;
             Some(
                 self.hub
                     .get(position)
@@ -410,11 +421,20 @@ impl Replica {
         } else {
             None
         };
-        let anew = self
+        let why = self
             .db
-            .with_connection(|conn| same_stream(conn, &info, position, stored.as_ref()))
+            .with_connection(|conn| stream_recreated(conn, &info, position, stored.as_ref()))
             .map_err(|error| error.to_string())?;
-        if anew {
+        if why.is_some() {
+            // A reset must finish as one transaction once admitted.
+            admission.boundary().await?;
+        } else {
+            admission.checkpoint().await?;
+        }
+        self.db
+            .with_connection(|conn| record_stream(conn, &info, why.as_deref(), position))
+            .map_err(|error| error.to_string())?;
+        if why.is_some() {
             // The new stream is read to its end before anything is sent.
             self.caught_up.store(false, Ordering::SeqCst);
         }
@@ -438,11 +458,46 @@ impl Replica {
     /// One round: join (once), read what arrived, send what changed.
     /// Returns how many messages it read and sent. The replica task
     /// ([`live`]) runs rounds while the hub is reachable.
-    pub async fn round(&self) -> Result<usize, String> {
-        self.join().await?;
-        let arrived = self.follow().await?;
-        let sent = self.publish().await?;
+    async fn run_admitted(&self, admission: &Admission<'_>) -> Result<usize, RoundError> {
+        self.join_admitted(admission).await?;
+        let arrived = self.follow_admitted(admission).await?;
+        let sent = self.publish_admitted(admission).await?;
         Ok(arrived + sent.sent)
+    }
+
+    /// `None` is a hold, not a failure. Recheck at work boundaries and when
+    /// the registry changes. Only the operation already in flight can finish
+    /// after a notified change; without notice, a batch can finish first.
+    pub async fn round(
+        &self,
+        gate: &hub_gate::HubGate,
+        stream_hub_id: Option<&str>,
+    ) -> Result<Option<usize>, String> {
+        let admission = Admission::new(gate, stream_hub_id);
+        let result = async {
+            admission.boundary().await?;
+            self.run_admitted(&admission).await
+        }
+        .await;
+        match result {
+            Ok(count) => Ok(Some(count)),
+            Err(RoundError::Held) => Ok(None),
+            Err(RoundError::Failed(error)) => Err(error),
+        }
+    }
+
+    #[cfg(test)]
+    async fn run_round(&self) -> Result<usize, String> {
+        self.run_admitted(&Admission::ungated())
+            .await
+            .map_err(RoundError::ungated)
+    }
+
+    #[cfg(test)]
+    async fn join(&self) -> Result<(), String> {
+        self.join_admitted(&Admission::ungated())
+            .await
+            .map_err(RoundError::ungated)
     }
 }
 
@@ -493,25 +548,23 @@ fn moved_here(conn: &mut Connection, box_id: &str) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-/// Whether the stored position belongs to the stream `info` describes, and
-/// if not, start over on the stream as it is now. `stored` is the message
+/// Why the stored position doesn't belong to the stream `info` describes,
+/// if it was recreated. `stored` is the message
 /// the hub holds at position `checked`, if it was read. A stream made anew
 /// (the hub's storage lost, the stream made again, or restored from a
 /// backup of the hub) has another creation time, ends before the stored
 /// position, or holds no message, or another message, at that position
-/// than the one this store read there. Then [`start_over`] runs. A
+/// than the one this store read there. A
 /// position stored before the creation time was recorded is checked by the
 /// rest alone, and one stored without a message id by the creation time
-/// and whether the stream still holds a message there. Returns whether the
-/// stream was made anew.
-fn same_stream(
-    conn: &mut Connection,
+/// and whether the stream still holds a message there.
+fn stream_recreated(
+    conn: &Connection,
     info: &hub::StreamInfo,
     checked: u64,
     stored: Option<&Option<hub::HubMessage>>,
-) -> rusqlite::Result<bool> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (position, message_id, created): (i64, Option<String>, Option<String>) = tx.query_row(
+) -> rusqlite::Result<Option<String>> {
+    let (position, message_id, created): (i64, Option<String>, Option<String>) = conn.query_row(
         "SELECT stream_seq, stream_message_id, stream_created FROM replica_state WHERE id = 1",
         [],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -538,7 +591,20 @@ fn same_stream(
             _ => None,
         }
     };
-    if let Some(why) = &why {
+    Ok(why)
+}
+
+/// Only the replica task changes the stream position and creation time, so
+/// its recreation check remains valid across the status read. The reset and
+/// creation-time update commit together.
+fn record_stream(
+    conn: &mut Connection,
+    info: &hub::StreamInfo,
+    why: Option<&str>,
+    position: u64,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(why) = why {
         tracing::warn!(
             reason = %why,
             created = %info.created,
@@ -552,8 +618,7 @@ fn same_stream(
         "UPDATE replica_state SET stream_created = ?1 WHERE id = 1",
         [&info.created],
     )?;
-    tx.commit()?;
-    Ok(why.is_some())
+    tx.commit()
 }
 
 /// Start over on a stream made anew. The position goes back to 0, so the

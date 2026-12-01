@@ -849,11 +849,12 @@ fn collect(
     let mut hits: Vec<Hit> = Vec::new();
     if owners.any() && active("memory") && scope.memory_enabled {
         let mut halves = lanes.is_some().then(sources::Halves::default);
-        let (found, suppressed) = sources::search_memories(
+        let (found, suppressed) = sources::search_memories_with_suppression(
             conn,
             owners,
             query,
             tier,
+            if explicit { limit } else { 0 },
             &visible,
             dates,
             scope.semantic,

@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use cortexkit_bus_naming::federation::{hub_memory_stream, HubStreamSpec};
 use mc_module::context_db::ContextDb;
 use mc_module::replica::hub::{Hub, HubError};
+use mc_module::replica::hub_gate::{HubGate, HubStatus, MoveStatus};
 use mc_module::replica::nats::{Fault, HubStream, JetStream, NatsHub, STREAM_FULL};
 use mc_module::replica::seal::{OpenInput, Opened, SealError, SealInput, Sealed, Sealer};
 use mc_module::replica::wire::{decode, encode};
@@ -245,15 +246,30 @@ impl Computer {
     }
 }
 
+const TEST_HUB: &str = "fixture hub";
+
+struct Installed;
+
+#[async_trait]
+impl MoveStatus for Installed {
+    async fn read(&self) -> Option<HubStatus> {
+        Some(HubStatus {
+            state: "installed".into(),
+            installed_hub_id: Some(TEST_HUB.into()),
+        })
+    }
+}
+
 /// Run both computers' rounds until `done` holds, for at most a minute. A
 /// round may fail meanwhile (the server restarting, a consumer made again);
 /// the last failure of each is shown if `done` never holds.
 async fn exchange(computers: [&Computer; 2], done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(60);
     let mut failures: [Option<String>; 2] = [None, None];
+    let gate = HubGate::new(Arc::new(Installed));
     loop {
         for (computer, failure) in computers.iter().zip(failures.iter_mut()) {
-            if let Err(error) = computer.replica.round().await {
+            if let Err(error) = computer.replica.round(&gate, Some(TEST_HUB)).await {
                 *failure = Some(error);
             }
         }

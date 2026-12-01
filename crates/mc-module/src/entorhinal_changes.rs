@@ -73,18 +73,28 @@ impl Progress {
 #[derive(Default)]
 pub(crate) struct WatchState {
     progress: Mutex<Progress>,
-    /// What the log lines say a change of the marker does, for a marker
-    /// other than [`KEY`]; `None` for the registry marker.
+    /// What the log lines say a change of the marker does. The workspace
+    /// and legacy registry watch uses the default wording.
     effect: Option<&'static str>,
+    /// Some consumers need to hear a new revision even when it republishes
+    /// the same bytes.
+    on_revision: bool,
 }
 
 impl WatchState {
-    /// The state of a watch on another marker than [`KEY`], whose change
-    /// does `effect` (said in the log lines).
+    /// Customize what the watch logs as the effect of a change.
     pub(crate) fn for_marker(effect: &'static str) -> Self {
         Self {
             effect: Some(effect),
             ..Self::default()
+        }
+    }
+
+    /// Wake on a new revision even when the value was published unchanged.
+    pub(crate) fn for_marker_revision(effect: &'static str) -> Self {
+        Self {
+            on_revision: true,
+            ..Self::for_marker(effect)
         }
     }
 
@@ -157,10 +167,11 @@ impl WatchState {
             return progress.last.take().is_some();
         };
         let same = progress.last.as_ref().is_some_and(|(revision, value)| {
-            value == &entry.value && (!snapshot || *revision == entry.revision)
+            value == &entry.value
+                && (!(snapshot || self.on_revision) || *revision == entry.revision)
         });
-        // An identical live put needs no reread. Remember its revision so an
-        // unchanged snapshot after renewal doesn't cause a duplicate reread.
+        // Even when a consumer ignores identical live puts, remember the
+        // revision so a snapshot after renewal doesn't cause a duplicate wake.
         progress.last = Some((entry.revision, entry.value));
         !same
     }
@@ -390,7 +401,12 @@ async fn replacement(
         .expect("a replacement is installed")
 }
 
-fn observe(state: &WatchState, key: &str, event: WatchEvent, changed: &(impl Fn() + Sync)) {
+pub(crate) fn observe(
+    state: &WatchState,
+    key: &str,
+    event: WatchEvent,
+    changed: &(impl Fn() + Sync),
+) {
     let (entry, snapshot) = match event {
         WatchEvent::Snapshot { entries, .. } => {
             (entries.into_iter().find(|entry| entry.key == key), true)

@@ -448,6 +448,54 @@ fn sharing_reports_an_overdue_key_and_unsent_changes_without_payloads() {
 }
 
 #[test]
+fn sharing_reports_one_warning_with_authentication_reject_count_and_newest_time() {
+    let f = Fixture::healthy();
+    let add = |seq: i64, reason: &str, recorded_at: i64| {
+        f.context()
+            .execute(
+                "INSERT INTO replica_rejects (stream_seq, subject, global_id, reason, recorded_at)
+                 VALUES (?1, 'fixture', 'PRIVATE_GLOBAL_ID_CANARY', ?2, ?3)",
+                rusqlite::params![seq, reason, recorded_at],
+            )
+            .unwrap();
+    };
+    let warning = "sharing.authentication_rejects";
+    add(1, "not a sealed envelope", NOW);
+    assert!(!f
+        .findings()
+        .iter()
+        .any(|finding| finding.id().as_str() == warning));
+
+    add(
+        2,
+        "not opened: fleet_epoch_open_failed under epoch 7, which this computer's vault holds",
+        NOW - 1_000,
+    );
+    add(
+        3,
+        "not opened: fleet_epoch_open_failed under epoch 2, which this computer's vault holds",
+        NOW - 5_000,
+    );
+    let findings = f.findings();
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|finding| finding.id().as_str() == warning)
+            .count(),
+        1
+    );
+    let details = expect(&findings, warning, Severity::Warning);
+    assert_eq!(details["count"], 2);
+    assert_eq!(details["newest_reject_at"], NOW - 1_000);
+    let finding = findings
+        .iter()
+        .find(|finding| finding.id().as_str() == warning)
+        .unwrap();
+    assert_eq!(finding.summary(), "This counts shared records skipped here in the last 30 days because this computer's keys could not open them. The records remain on the hub.");
+    assert!(!serde_json::to_string(finding).unwrap().contains("CANARY"));
+}
+
+#[test]
 fn budget_stops_both_walks_without_a_proven_finding() {
     let f = Fixture::healthy();
     let start = Instant::now();

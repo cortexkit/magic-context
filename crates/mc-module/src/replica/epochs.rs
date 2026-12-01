@@ -7,7 +7,8 @@
 //! paired computer wrapped for its vault, hasn't reached yet) can't open it
 //! now but will later, so such a message is never skipped for good:
 //! the engine holds its position before it and reads it again
-//! ([`super::apply`]). Only a message the vault can never open is skipped.
+//! ([`super::apply`]). An authentication failure with a held key is
+//! recorded and skipped so a bad record cannot stop the stream.
 //!
 //! [`unopened`] decides which, in one place, from the vault's own refusal
 //! code alone. The hub's epoch record as Entorhinal (the module that tracks
@@ -139,14 +140,35 @@ pub enum Unopened {
         alert: bool,
         missing: Option<u64>,
     },
-    /// The message can never open: it is recorded and skipped.
+    /// Record the rejection and move the stream position past the message.
     Skip(String),
 }
 
 /// The vault's code for an item of an epoch whose key it holds that still
-/// doesn't open: its bytes or additional data don't authenticate. The
-/// message never opens anywhere.
+/// doesn't open: its bytes or additional data don't authenticate with the
+/// key this computer holds for the epoch.
 pub const OPEN_FAILED: &str = "fleet_epoch_open_failed";
+
+fn authentication_reject_prefix() -> String {
+    format!("not opened: {OPEN_FAILED} under epoch ")
+}
+
+/// Count authentication rejects and read the newest time, including rejects
+/// recorded before the envelope's global id was kept.
+pub(crate) fn authentication_rejects(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<(u64, Option<u64>)> {
+    conn.query_row(
+        "SELECT COUNT(*), MAX(recorded_at) FROM replica_rejects WHERE reason GLOB ?1",
+        [format!("{}*", authentication_reject_prefix())],
+        |row| {
+            Ok((
+                crate::store::read_unsigned(row, 0)?,
+                crate::store::read_optional_unsigned(row, 1)?,
+            ))
+        },
+    )
+}
 
 /// The vault's code for an item of an epoch whose key it doesn't hold.
 pub const UNAVAILABLE: &str = "fleet_epoch_unavailable";
@@ -156,7 +178,7 @@ pub const UNAVAILABLE: &str = "fleet_epoch_unavailable";
 /// `status` only says, in the hold's reason, what this computer last read
 /// of the hub's epochs.
 ///
-/// - `fleet_epoch_open_failed` is skipped for good, whatever the epoch:
+/// - `fleet_epoch_open_failed` is recorded and skipped, whatever the epoch:
 ///   the vault holds that epoch's key, and the message doesn't
 ///   authenticate under it. (Memory sharing between computers is only
 ///   switched on with a vault that gives these two answers; an older vault
@@ -171,8 +193,16 @@ pub const UNAVAILABLE: &str = "fleet_epoch_unavailable";
 ///   held.
 pub fn unopened(code: &str, class: &str, epoch: u64, status: EpochStatus) -> Unopened {
     if code == OPEN_FAILED {
+        // Skip so a bad record cannot wedge the stream. The replica never
+        // replays a rejected record at this position, even if the right key
+        // arrives later. Before recording a reject in a batch with an
+        // authentication failure, the round rechecks that its hub is still
+        // installed: a fleet join can make a valid record fail to open.
+        // A later change may still let one in-flight record finish, or the
+        // rest of the batch if no registry revision is observed.
         return Unopened::Skip(format!(
-            "not opened: {code} under epoch {epoch}, which this computer's vault holds"
+            "{}{epoch}, which this computer's vault holds",
+            authentication_reject_prefix()
         ));
     }
     if code == UNAVAILABLE {

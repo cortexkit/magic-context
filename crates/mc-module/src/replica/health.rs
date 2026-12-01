@@ -1,10 +1,13 @@
 //! A store sample for the daemon's memory-only health hook.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::time::Instant;
 
 use crate::context_db::ContextDb;
+
+use super::hub_gate::HubGate;
 
 /// The replica loop samples the store at its existing wakeups. Only one
 /// ck-mc process serves a store, and the older TypeScript plugins refuse to
@@ -13,6 +16,7 @@ use crate::context_db::ContextDb;
 pub(crate) struct Health {
     pub(crate) started: Instant,
     sample: Mutex<Option<Sample>>,
+    gate: Arc<HubGate>,
 }
 
 #[derive(Clone)]
@@ -26,22 +30,35 @@ pub(crate) struct Store {
     pub(crate) unsent_count: u64,
     pub(crate) local_only_count: u64,
     pub(crate) reject_count: u64,
+    pub(crate) auth_reject_count: u64,
     pub(crate) routine_skip_count: u64,
     /// The stream stops at the first message whose fleet key generation
     /// (epoch) is missing locally, so only one epoch can hold it at a time.
     pub(crate) hold: Option<(u64, i64)>,
 }
 
+#[cfg(test)]
 impl Default for Health {
     fn default() -> Self {
-        Self {
-            started: Instant::now(),
-            sample: Mutex::new(None),
-        }
+        Self::new(Arc::new(HubGate::new(Arc::new(
+            super::hub_gate::UnavailableStatus,
+        ))))
     }
 }
 
 impl Health {
+    pub(super) fn new(gate: Arc<HubGate>) -> Self {
+        Self {
+            started: Instant::now(),
+            sample: Mutex::new(None),
+            gate,
+        }
+    }
+
+    pub(crate) fn hub_hold_age(&self) -> Option<Duration> {
+        self.gate.held_since().map(|since| since.elapsed())
+    }
+
     /// The loop is the only writer. Never hold the snapshot lock across SQL,
     /// and cap the read rate even during catch-up or repeated local writes.
     pub(super) fn refresh(&self, db: &ContextDb) {
@@ -75,6 +92,7 @@ impl Health {
 
 fn read_store(conn: &mut rusqlite::Connection) -> rusqlite::Result<Store> {
     let (unsent_count, local_only_count) = super::sharing::backlog(conn)?;
+    let (auth_reject_count, _) = super::epochs::authentication_rejects(conn)?;
     // Older versions recorded these two kinds of harmless skips as refusals.
     // Do not count them as refusals while they age out of the table.
     conn.query_row(
@@ -88,6 +106,7 @@ fn read_store(conn: &mut rusqlite::Connection) -> rusqlite::Result<Store> {
             unsent_count,
             local_only_count,
             reject_count: crate::store::read_unsigned(row, 0)?,
+            auth_reject_count,
             routine_skip_count: crate::store::read_unsigned(row, 1)?,
             hold: match crate::store::read_optional_unsigned(row, 2)? {
                 Some(epoch) => Some((epoch, row.get(3)?)),

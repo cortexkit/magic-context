@@ -1169,7 +1169,7 @@ async fn a_delete_sent_to_a_stream_made_anew_is_never_settled_by_an_older_own_ch
     // The first send of this round goes through; the next is refused.
     new.refuse_after(1);
     let _ = a.replica.publish().await;
-    a.replica.round().await.unwrap();
+    a.replica.run_round().await.unwrap();
     a.publish_all().await;
     let c = Computer::new(&new, 3);
     c.sync().await;

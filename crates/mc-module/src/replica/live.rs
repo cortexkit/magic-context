@@ -46,6 +46,8 @@ use tokio::sync::{watch, Notify};
 
 use super::epochs::FleetEpochs;
 use super::hub::Hub;
+use super::hub_gate::HubGate;
+use super::move_status::EntorhinalStatus;
 use super::nats::{HubStream, JetStream, NatsHub};
 use super::seal::Sealer;
 use super::sharing::{Recorder, Sharing, State};
@@ -160,7 +162,7 @@ pub(crate) trait Connect: Send + Sync {
 /// One connection to the hub, kept up by its credential maintenance.
 pub(crate) trait Link: Send + Sync {
     /// The JetStream calls on the current connection.
-    fn stream(&self) -> Result<Arc<dyn HubStream>, Refusal>;
+    fn stream(&self) -> Result<StreamLink, Refusal>;
 
     /// Changes when the connection was replaced; closes when the
     /// connection's credential maintenance stopped.
@@ -174,6 +176,11 @@ pub(crate) trait Link: Send + Sync {
 
     /// The credential refusal, if any, cached by the client. This does no I/O.
     fn refusal(&self) -> Option<Refusal>;
+}
+
+pub(crate) struct StreamLink {
+    pub(crate) stream: Arc<dyn HubStream>,
+    pub(crate) hub_id: Option<String>,
 }
 
 /// The hub through ck-bus: the box id from the module's bus account, and a
@@ -211,10 +218,16 @@ impl Connect for Ckbus {
 struct HubLink(cortexkit_bus_client::HubClient);
 
 impl Link for HubLink {
-    fn stream(&self) -> Result<Arc<dyn HubStream>, Refusal> {
-        Ok(Arc::new(JetStream::new(
-            self.0.jetstream().map_err(refusal)?,
-        )))
+    fn stream(&self) -> Result<StreamLink, Refusal> {
+        // JetStream keeps a connection snapshot. Do not label it with the
+        // identity of a replacement installed while acquiring the snapshot.
+        let before = self.0.hub();
+        let stream = Arc::new(JetStream::new(self.0.jetstream().map_err(refusal)?));
+        let after = self.0.hub();
+        let hub_id = before
+            .filter(|hub| Some(hub) == after.as_ref())
+            .map(|hub| hub.id().to_owned());
+        Ok(StreamLink { stream, hub_id })
     }
 
     fn changes(&self) -> watch::Receiver<u64> {
@@ -248,8 +261,8 @@ pub struct ReplicaTask {
     pub(crate) health: Arc<super::health::Health>,
     #[cfg(test)]
     pub(crate) sharing: Arc<Sharing>,
-    /// The watch on Entorhinal's fleet epoch marker, ended with the task.
-    marker: Option<MarkerTask>,
+    /// Entorhinal's marker watches, ended with the task.
+    markers: Vec<MarkerTask>,
 }
 
 impl ReplicaTask {
@@ -262,13 +275,13 @@ impl ReplicaTask {
             #[cfg(test)]
             sharing: Arc::clone(&live.sharing),
             handle: tokio::spawn(live.run(stopped)),
-            marker: None,
+            markers: Vec::new(),
         }
     }
 
     /// Stop the task and wait for it to end, at most [`STOP_WAIT`].
     pub async fn stop(self) {
-        drop(self.marker);
+        drop(self.markers);
         let _ = self.stop.send(true);
         let mut handle = self.handle;
         if tokio::time::timeout(STOP_WAIT, &mut handle).await.is_err() {
@@ -295,7 +308,7 @@ pub(crate) fn start(
     let sealer = super::seal::Claustrum::over(consumer.clone());
     let epochs = super::epochs::EntorhinalEpochs::over(consumer.clone());
     let epoch_wake = Arc::new(Notify::new());
-    let marker = entorhinal_changes::spawn_marker(
+    let epoch_marker = entorhinal_changes::spawn_marker(
         Arc::clone(&bus),
         Arc::new(WatchState::for_marker(
             "a shared memory waiting for its fleet epoch is read again",
@@ -306,6 +319,12 @@ pub(crate) fn start(
             move || wake.notify_one()
         },
     );
+    let registry_wake = Arc::new(Notify::new());
+    let hub_gate = Arc::new(HubGate::new(Arc::new(EntorhinalStatus::new(
+        consumer.clone(),
+    ))));
+    let (key, state, changed) = registry_marker(Arc::clone(&registry_wake), Arc::clone(&hub_gate));
+    let registry_marker = entorhinal_changes::spawn_marker(Arc::clone(&bus), state, key, changed);
     let mut task = ReplicaTask::spawn(Live {
         connect: Arc::new(Ckbus { consumer, bus }),
         db,
@@ -313,12 +332,26 @@ pub(crate) fn start(
         epochs,
         wake,
         epoch_wake,
+        registry_wake,
         sharing,
         #[cfg(feature = "memory-replica")]
-        health: Arc::default(),
+        health: Arc::new(super::health::Health::new(Arc::clone(&hub_gate))),
+        hub_gate,
     });
-    task.marker = Some(marker);
+    task.markers = vec![epoch_marker, registry_marker];
     Some(task)
+}
+
+pub(super) fn registry_marker(
+    wake: Arc<Notify>,
+    gate: Arc<HubGate>,
+) -> (&'static str, Arc<WatchState>, impl Fn()) {
+    let state =
+        WatchState::for_marker_revision("memory sharing checks whether its hub is installed");
+    (entorhinal_changes::KEY, Arc::new(state), move || {
+        gate.registry_changed();
+        wake.notify_one()
+    })
 }
 
 /// What the task works with.
@@ -332,6 +365,9 @@ pub(crate) struct Live {
     pub(crate) wake: Arc<Notify>,
     /// Signalled when Entorhinal's fleet epoch marker changes.
     pub(crate) epoch_wake: Arc<Notify>,
+    /// Signalled for every new revision of Entorhinal's registry marker.
+    pub(super) registry_wake: Arc<Notify>,
+    pub(super) hub_gate: Arc<HubGate>,
     pub(crate) sharing: Arc<Sharing>,
     #[cfg(feature = "memory-replica")]
     pub(crate) health: Arc<super::health::Health>,
@@ -403,9 +439,10 @@ impl Reporter {
         }
     }
 
-    fn round(&mut self, outcome: &Result<usize, String>) {
+    fn round(&mut self, outcome: &Result<Option<usize>, String>) {
         match outcome {
-            Ok(_) => {
+            Ok(None) => {}
+            Ok(Some(_)) => {
                 if self.failing.take().is_some() {
                     tracing::info!("ck-mc: replica: rounds succeed again");
                 }
@@ -563,7 +600,7 @@ impl Live {
                 Err(refusal) => return Some(refusal),
             };
             report.connected();
-            let hub = Arc::new(NatsHub::new(stream));
+            let hub = Arc::new(NatsHub::new(stream.stream));
             let replica = Replica::new(
                 Arc::clone(&self.db),
                 Arc::clone(&hub) as Arc<dyn Hub>,
@@ -572,7 +609,14 @@ impl Live {
             )
             .with_epochs(Arc::clone(&self.epochs));
             let ended = self
-                .rounds(&replica, &hub, report, upkeep, &mut changes, stop)
+                .rounds(
+                    &replica,
+                    (&hub, stream.hub_id.as_deref()),
+                    report,
+                    upkeep,
+                    &mut changes,
+                    stop,
+                )
                 .await;
             hub.close().await;
             match ended {
@@ -596,7 +640,7 @@ impl Live {
     async fn rounds(
         &self,
         replica: &Replica,
-        hub: &NatsHub,
+        stream: (&NatsHub, Option<&str>),
         report: &mut Reporter,
         upkeep: &mut Upkeep,
         changes: &mut watch::Receiver<u64>,
@@ -615,7 +659,7 @@ impl Live {
                 biased;
                 () = stopped(stop) => return Ended::Stopped,
                 changed = changes.changed() => return ended(changed),
-                outcome = replica.round() => outcome,
+                outcome = replica.round(&self.hub_gate, stream.1) => outcome,
             };
             report.round(&outcome);
             // After a failed round only time brings the next one, so a
@@ -623,27 +667,32 @@ impl Live {
             // retried at the pace of local writes. A change of the fleet
             // epoch record does, as a message held for its epoch may open
             // now.
-            let retry = match outcome {
-                Ok(0) => {
+            let (retry, normal_idle) = match outcome {
+                // While held, ride the existing idle timer as a fallback
+                // if the registry notification was missed. Stream activity
+                // and local memory writes need not prompt a status retry.
+                Ok(None) => (None, false),
+                Ok(Some(0)) => {
                     failures = 0;
-                    None
+                    (None, true)
                 }
-                Ok(_) => {
+                Ok(Some(_)) => {
                     failures = 0;
                     continue;
                 }
                 Err(_) => {
                     failures += 1;
-                    Some(round_retry(failures))
+                    (Some(round_retry(failures)), false)
                 }
             };
             tokio::select! {
                 biased;
                 () = stopped(stop) => return Ended::Stopped,
                 changed = changes.changed() => return ended(changed),
-                () = self.wake.notified(), if retry.is_none() => {}
-                () = hub.arrival(), if retry.is_none() => {}
+                () = self.wake.notified(), if normal_idle => {}
+                () = stream.0.arrival(), if normal_idle => {}
                 () = self.epoch_wake.notified() => {}
+                () = self.registry_wake.notified() => {}
                 () = tokio::time::sleep(retry.unwrap_or(IDLE)) => {}
             }
         }

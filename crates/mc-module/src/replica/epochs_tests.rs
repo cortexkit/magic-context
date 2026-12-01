@@ -221,7 +221,7 @@ async fn a_message_under_an_epoch_the_vault_doesnt_hold_yet_holds_the_stream_unt
     memory(&b, "pj-a", "Written on B while the stream is held.");
     let log = crate::test_log::capture();
     for _ in 0..3 {
-        assert!(b.replica.round().await.is_err());
+        assert!(b.replica.run_round().await.is_err());
     }
     assert_eq!(b.replica.position().unwrap(), 0);
     assert_eq!(rejects(&b), 0);
@@ -233,7 +233,7 @@ async fn a_message_under_an_epoch_the_vault_doesnt_hold_yet_holds_the_stream_unt
 
     let mut b = Computer::open(&hub, 2, b.copy());
     b.with_vault(&hub, 2, Arc::clone(&vault) as _, Arc::new(UnknownEpochs));
-    assert!(b.replica.round().await.is_err());
+    assert!(b.replica.run_round().await.is_err());
     assert_eq!(
         hold(&b).map(|hold| (hold.epoch, hold.since)),
         Some((2, held.since)),

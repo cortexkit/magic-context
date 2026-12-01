@@ -43,7 +43,7 @@ use zeroize::Zeroizing;
 
 use super::seal::SealInput;
 use super::wire::{self, Body, Envelope, Writer, MAX_ENVELOPE_BYTES};
-use super::{snapshot, table, Replica, BATCH};
+use super::{snapshot, table, Admission, Replica, RoundError, BATCH};
 
 /// What one round of sending did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -88,12 +88,16 @@ impl Replica {
     /// joined the stream, so its rows meet the facts others already
     /// published first, nor after a start before the engine read the stream
     /// to its end ([`Replica::catch_up`]).
-    pub async fn publish(&self) -> Result<PublishReport, String> {
+    pub(super) async fn publish_admitted(
+        &self,
+        admission: &Admission<'_>,
+    ) -> Result<PublishReport, RoundError> {
         let mut report = PublishReport::default();
         if self.joined_at()?.is_none() {
             return Ok(report);
         }
-        self.catch_up().await?;
+        self.catch_up(admission).await?;
+        admission.boundary().await?;
         let (claimed, unaddressable, changes) = self
             .db
             .with_connection(|conn| claim(conn, &self.box_id, BATCH))
@@ -112,14 +116,21 @@ impl Replica {
                 plaintext: Zeroizing::new(item.body.to_bytes()),
             })
             .collect();
-        let sealed = self
-            .sealer
-            .seal_batch(&inputs)
-            .await
-            .map_err(|error| format!("sealing: {error}"))?;
+        admission.checkpoint().await?;
+        let sealed = self.sealer.seal_batch(&inputs).await;
         drop(inputs);
+        let sealed = match sealed {
+            Ok(sealed) => sealed,
+            Err(error) => {
+                admission.checkpoint().await?;
+                return Err(format!("sealing: {error}").into());
+            }
+        };
         let mut failure = None;
         for (index, (item, sealed)) in claimed.iter().zip(sealed).enumerate() {
+            // Unsent claims stay in `sending`, just as after an interrupted
+            // publish, so the next round retries their frozen message ids.
+            admission.checkpoint().await?;
             let envelope = Envelope {
                 global_id: item.body.global_id.clone(),
                 revision: item.body.revision,
@@ -174,9 +185,16 @@ impl Replica {
             }
         }
         match failure {
-            Some(error) if report.sent == 0 => Err(format!("publishing: {error}")),
+            Some(error) if report.sent == 0 => Err(format!("publishing: {error}").into()),
             _ => Ok(report),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn publish(&self) -> Result<PublishReport, String> {
+        self.publish_admitted(&Admission::ungated())
+            .await
+            .map_err(RoundError::ungated)
     }
 }
 
