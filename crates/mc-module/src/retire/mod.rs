@@ -462,6 +462,14 @@ impl<R: Registry, H: Host> Retire<R, H> {
     }
 
     async fn delete_one(self: &Arc<Self>, agent: &str, session: &SessionRef) {
+        let session = &match self.context_only(session).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(agent = %agent, harness = %session.harness, session = %session.session, %error, "ck-mc: retire: reading which runners hold a chat failed; it is deleted at a later check");
+                return;
+            }
+        };
         if self.host.frozen(session) {
             tracing::info!(agent = %agent, runner = %session.runner, harness = %session.harness, session = %session.session, "ck-mc: retire: a move holds a retired agent's session; it is deleted at a later check");
             return;
@@ -469,6 +477,47 @@ impl<R: Registry, H: Host> Retire<R, H> {
         if let Err(error) = self.delete_session(agent, session).await {
             tracing::warn!(agent = %agent, runner = %session.runner, harness = %session.harness, session = %session.session, %error, "ck-mc: retire: deleting a retired agent's session failed; it is finished at the next check");
         }
+    }
+
+    /// The chat to delete for `session`. A chat recorded under no runner
+    /// (held only in `context.db` when it was attributed) that a real runner
+    /// now holds in `sessions.db` is re-keyed to that runner first, and
+    /// deleted under it; when several runners or recorded rows hold it, its
+    /// own row is forgotten and theirs decide. `None` when nothing is left
+    /// to delete under this row.
+    async fn context_only(&self, session: &SessionRef) -> Result<Option<SessionRef>, String> {
+        if !session.runner.is_empty() {
+            return Ok(Some(session.clone()));
+        }
+        let runners: Vec<String> = self
+            .host
+            .holders(&session.session)?
+            .into_iter()
+            .filter(|(_, harness)| harness == &session.harness)
+            .map(|(runner, _)| runner)
+            .collect();
+        if runners.is_empty() {
+            return Ok(Some(session.clone()));
+        }
+        let key = session.clone();
+        let rekeyed = on_writer(&self.host, move |conn| {
+            let state = rows::state(conn, &key).map_err(|e| e.to_string())?;
+            if state.as_deref() != Some("recorded") {
+                // Already being deleted, or deleted: carry on under it.
+                return Ok(Some(key));
+            }
+            if let [runner] = runners.as_slice() {
+                if rows::rekey_context_only(conn, &key.harness, &key.session, runner)
+                    .map_err(|e| e.to_string())?
+                {
+                    return Ok(Some(SessionRef::new(runner.clone(), key.harness, key.session)));
+                }
+            }
+            rows::forget_context_only(conn, &key.harness, &key.session).map_err(|e| e.to_string())?;
+            Ok(None)
+        })
+        .await?;
+        Ok(rekeyed)
     }
 
     /// How far the chat's delete reaches ([`delete::Reach`]), from the

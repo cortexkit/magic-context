@@ -35,9 +35,46 @@ pub(crate) struct Row {
 /// Record `row` unless the session has one already; an existing row is never
 /// changed. Returns whether a row was added.
 pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Result<bool> {
-    // An empty or blank agent id names no agent: never record it.
-    if !super::usable_agent(&row.agent_id) {
+    // An empty or blank agent id names no agent, and an empty runner,
+    // harness or chat id names no chat: never record them. An empty runner
+    // is written only by [`insert_context_only`].
+    if !super::usable_agent(&row.agent_id)
+        || [&row.session.runner, &row.session.harness, &row.session.session]
+            .iter()
+            .any(|part| part.trim().is_empty())
+    {
         return Ok(false);
+    }
+    // A chat recorded from `context.db` alone, under no runner: once it was
+    // deleted, it is never recorded for that agent again under any runner;
+    // while it is still recorded, this Setup names its runner, and the one
+    // row is re-keyed to it.
+    let context_only: Option<String> = conn
+        .prepare_cached(
+            "SELECT state FROM session_agent
+              WHERE runner = '' AND harness = ?1 AND session = ?2 AND agent_id = ?3",
+        )?
+        .query_row(
+            params![row.session.harness, row.session.session, row.agent_id],
+            |found| found.get(0),
+        )
+        .optional()?;
+    match context_only.as_deref() {
+        Some("deleted") => return Ok(false),
+        Some("recorded") => {
+            let moved = conn
+                .prepare_cached(
+                    "UPDATE session_agent SET runner = ?1
+                      WHERE runner = '' AND harness = ?2 AND session = ?3 AND state = 'recorded'
+                        AND NOT EXISTS (SELECT 1 FROM session_agent
+                                         WHERE runner = ?1 AND harness = ?2 AND session = ?3)",
+                )?
+                .execute(params![row.session.runner, row.session.harness, row.session.session])?;
+            if moved == 1 {
+                return Ok(true);
+            }
+        }
+        _ => {}
     }
     conn.prepare_cached(
         "INSERT OR IGNORE INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
@@ -52,6 +89,58 @@ pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Res
         now_ms
     ])
     .map(|added| added == 1)
+}
+
+/// Record a chat that exists only in `context.db`, which keys a chat by
+/// harness and id and knows no runner: under an empty runner, only when no
+/// row of any runner records that harness and id already. Only the
+/// one-time attribution pass calls this, after checking that `sessions.db`
+/// holds no chat with that harness and id.
+pub(crate) fn insert_context_only(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+    agent: &str,
+    role: Role,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    if !super::usable_agent(agent) || harness.trim().is_empty() || session.trim().is_empty() {
+        return Ok(false);
+    }
+    conn.prepare_cached(
+        "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
+         SELECT '', ?1, ?2, ?3, ?4, ?5
+          WHERE NOT EXISTS (SELECT 1 FROM session_agent WHERE harness = ?1 AND session = ?2)",
+    )?
+    .execute(params![harness, session, agent, role.as_str(), now_ms])
+    .map(|added| added == 1)
+}
+
+/// Re-key a chat recorded under no runner to `runner`, the one runner that
+/// now holds it; false when another row records that runner already.
+pub(crate) fn rekey_context_only(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+    runner: &str,
+) -> rusqlite::Result<bool> {
+    conn.execute(
+        "UPDATE session_agent SET runner = ?1
+          WHERE runner = '' AND harness = ?2 AND session = ?3 AND state = 'recorded'
+            AND NOT EXISTS (SELECT 1 FROM session_agent
+                             WHERE runner = ?1 AND harness = ?2 AND session = ?3)",
+        params![runner, harness, session],
+    )
+    .map(|moved| moved == 1)
+}
+
+/// Forget a chat recorded under no runner whose harness and id real runners
+/// now hold: their own rows decide what happens to it.
+pub(crate) fn forget_context_only(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM session_agent WHERE runner = '' AND harness = ?1 AND session = ?2 AND state = 'recorded'",
+        params![harness, session],
+    )
 }
 
 /// Every agent with a chat still recorded for it, with the earliest time a

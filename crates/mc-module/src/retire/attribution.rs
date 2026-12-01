@@ -122,6 +122,7 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
             }
         };
         let mut candidates = Vec::with_capacity(listed.len());
+        let mut context_only = Vec::new();
         let mut unmatched = 0;
         for session in listed {
             // A binding with no local session names nothing to record.
@@ -129,13 +130,28 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
                 unmatched += 1;
                 continue;
             };
+            if harness.trim().is_empty() || id.trim().is_empty() {
+                unmatched += 1;
+                continue;
+            }
             let runner = match session.runner {
+                // A binding that names an empty runner names no chat.
+                Some(runner) if runner.trim().is_empty() => {
+                    unmatched += 1;
+                    continue;
+                }
                 Some(runner) => runner,
                 // An old row that never recorded its runner: it can be
-                // matched only when this computer holds exactly one session
-                // with that harness and id.
+                // matched only when this computer holds exactly one chat
+                // with that harness and id. In `sessions.db` that names its
+                // runner; a chat held only in `context.db` (which keys chats
+                // by harness and id) is recorded under no runner.
                 None => match runners_of(&harness, &id).as_slice() {
                     [runner] => runner.clone(),
+                    [] => {
+                        context_only.push((harness, id, session.role));
+                        continue;
+                    }
                     _ => {
                         unmatched += 1;
                         continue;
@@ -158,6 +174,7 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
             stats.unmatched += unmatched;
         }
         let now = now_ms();
+        let owner = agent.clone();
         stats.recorded += on_writer(host, move |conn| {
             let tables = holding_tables(conn).map_err(|e| e.to_string())?;
             let mut recorded = 0;
@@ -171,6 +188,19 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
                         || holds(&tx, &tables, &row.session.harness, &row.session.session)
                             .map_err(|e| e.to_string())?;
                     if held && rows::insert(&tx, row, now).map_err(|e| e.to_string())? {
+                        recorded += 1;
+                    }
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+            for chunk in context_only.chunks(INSERTS_PER_TRANSACTION) {
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                for (harness, id, role) in chunk {
+                    let held = holds(&tx, &tables, harness, id).map_err(|e| e.to_string())?;
+                    if held
+                        && rows::insert_context_only(&tx, harness, id, &owner, *role, now)
+                            .map_err(|e| e.to_string())?
+                    {
                         recorded += 1;
                     }
                 }

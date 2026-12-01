@@ -177,7 +177,10 @@ impl Gate {
             holds.iter().any(|hold| {
                 hold.harness == harness
                     && match runner {
-                        Some(runner) => hold.runner == runner,
+                        // A delete that reaches the rows every runner of
+                        // the chat shares refuses every runner, and one under
+                        // no runner (a chat held only in context.db) too.
+                        Some(runner) => hold.runner == runner || hold.shared_rows,
                         None => hold.shared_rows,
                     }
             })

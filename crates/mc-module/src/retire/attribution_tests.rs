@@ -114,6 +114,8 @@ async fn the_pass_records_only_sessions_held_here_and_follows_pages() {
                 listed(None, HARNESS, "runnerless-one"),
                 listed(None, HARNESS, "runnerless-two"),
                 listed(None, HARNESS, "runnerless-none"),
+                listed(None, HARNESS, "runnerless-absent"),
+                listed(Some(""), HARNESS, "held"),
             ],
             None,
         ),
@@ -134,6 +136,13 @@ async fn the_pass_records_only_sessions_held_here_and_follows_pages() {
                 "agent-a".into(),
                 "head".into()
             ),
+            // Held only in context.db: recorded under no runner.
+            (
+                "".into(),
+                "runnerless-none".into(),
+                "agent-a".into(),
+                "head".into()
+            ),
             (
                 RUNNER.into(),
                 "runnerless-one".into(),
@@ -142,7 +151,8 @@ async fn the_pass_records_only_sessions_held_here_and_follows_pages() {
             ),
         ]
     );
-    // The null-session, null-harness, two-runner and no-runner rows.
+    // The null-session, null-harness, two-runner and empty-runner rows;
+    // the runnerless binding held nowhere is not recorded either.
     assert_eq!(stats.unmatched, 4);
     assert_eq!(stats.failed_agents, 0);
     assert!(done(&host));
@@ -287,4 +297,91 @@ async fn the_pass_over_30000_sessions_and_40_agents() {
     assert_eq!(stats.recorded, 30_000);
     assert_eq!(stats.calls, 81);
     assert_eq!(registry.calls.load(Ordering::SeqCst), 81);
+}
+
+/// A chat held only in `context.db`, recorded under no runner, is deleted
+/// with its agent; a Setup of it under a real runner while it is still
+/// recorded re-keys the one row; once deleted, it is never recorded for that
+/// agent again under any runner.
+#[test]
+fn a_context_only_chat_is_one_row_rekeyed_by_setup_and_never_recorded_again_once_deleted() {
+    use crate::retire::rows::{self, Row};
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    hold(&conn, "ctx");
+    assert!(rows::insert_context_only(&conn, HARNESS, "ctx", "agent-a", Role::Head, 1).unwrap());
+    // Only once per harness and id.
+    assert!(!rows::insert_context_only(&conn, HARNESS, "ctx", "agent-a", Role::Head, 1).unwrap());
+    let setup = |runner: &str| Row {
+        session: SessionRef::new(runner, HARNESS, "ctx"),
+        agent_id: "agent-a".into(),
+        role: Role::Head,
+    };
+    // An empty runner from a Setup or a move is refused.
+    assert!(!rows::insert(&conn, &setup(""), 2).unwrap());
+    assert!(!rows::insert(&conn, &setup("  "), 2).unwrap());
+    // A Setup under a real runner re-keys the one row.
+    assert!(rows::insert(&conn, &setup(RUNNER), 2).unwrap());
+    let all = |conn: &Connection| -> Vec<(String, String)> {
+        conn.prepare("SELECT runner, state FROM session_agent ORDER BY runner")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(all(&conn), [(RUNNER.to_owned(), "recorded".to_owned())]);
+
+    // Deleted under no runner: no Setup records it for the agent again.
+    std::fs::create_dir_all(dir.path().join("second")).unwrap();
+    let conn2 = store(&dir.path().join("second"));
+    hold(&conn2, "ctx");
+    rows::insert_context_only(&conn2, HARNESS, "ctx", "agent-a", Role::Head, 1).unwrap();
+    let key = SessionRef::new("", HARNESS, "ctx");
+    assert!(rows::begin_delete(&conn2, &key, "agent-a", 2, 3).unwrap());
+    rows::finish_delete(&conn2, &key, "agent-a", 4).unwrap();
+    for runner in [RUNNER, "broca"] {
+        assert!(!rows::insert(&conn2, &setup(runner), 5).unwrap(), "{runner}");
+    }
+    assert_eq!(all(&conn2), [(String::new(), "deleted".to_owned())]);
+}
+
+/// The reviewer's runnerless context-only chat: attributed under no runner
+/// and deleted with its agent.
+#[tokio::test(start_paused = true)]
+async fn a_runnerless_context_only_chat_is_attributed_and_deleted() {
+    use crate::retire::wire::Resolution;
+    use crate::retire::{Retire, REPEAT_AFTER};
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    hold(&conn, "ctx");
+    seed_row(&conn, "source_contents", "ctx", HARNESS, 1).unwrap();
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    let registry = Arc::new(Scripted::default());
+    *registry.fleet.lock().unwrap() = Some(Ok(vec!["agent-a".into()]));
+    registry.page("agent-a", None, page(vec![listed(None, HARNESS, "ctx")], None));
+    attribution::run(&registry, &host).await.unwrap();
+    assert_eq!(
+        recorded(&host),
+        [("".into(), "ctx".into(), "agent-a".into(), "head".into())]
+    );
+    registry.answer("agent-a", [Resolution::Deleted, Resolution::Deleted]);
+    let retire = Retire::new(Arc::clone(&registry), Arc::clone(&host));
+    retire.check().await;
+    tokio::time::advance(REPEAT_AFTER).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    retire.step().await;
+    let conn = host.conn.lock().unwrap();
+    for table in ["compartments", "source_contents"] {
+        let left: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table} WHERE session_id = 'ctx'"), [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0, "{table}");
+    }
+    let state: String = conn
+        .query_row("SELECT state FROM session_agent WHERE session = 'ctx'", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(state, "deleted");
 }
