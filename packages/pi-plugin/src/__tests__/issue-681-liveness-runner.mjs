@@ -17,7 +17,13 @@ const weakBudgets = [];
 const weakSnapshots = [];
 const retainedGuards = [];
 const omp = mode === "omp" || mode === "side";
-let sessionReads = 0;
+// Set by the schema load, which the handler awaits after claiming its pass
+// generation and before its own session lookup.
+let schemaLoaded = false;
+// The request-only calibration scope seen by each handler's session lookup, and
+// weak references to the scope objects, to prove they end with the side turn.
+const seenScopes = [];
+const weakScopes = [];
 const pi = {
 	on(event, callback) {
 		callbacks.set(event, callback);
@@ -42,13 +48,25 @@ const sandbox = {
 	isOmpDumpContext: () => false,
 	withSqliteTransformPass: (callback) => callback(),
 	guardSqliteTransformPass() {},
-	loadPiToolWireSchema: async () => ({}),
+	loadPiToolWireSchema: async () => {
+		schemaLoaded = true;
+		return {};
+	},
 	createTagger: () => ({}),
 	createPiLkgCoordinator: () => ({}),
-	// Claim a generation, then use the handler's no-session return before any
-	// storage access. The refusal module still uses one stable session key.
-	resolveSessionId: () =>
-		++sessionReads % 2 ? "synthetic-session" : undefined,
+	// Claim a generation (and, for a side turn, enter the request-only
+	// calibration scope), then take the handler's no-session return before any
+	// storage access. Keyed to the schema load rather than to a read count, so
+	// a session lookup added before the handler does not shift which read sees
+	// no session. The refusal module still uses one stable session key.
+	resolveSessionId() {
+		if (!schemaLoaded) return "synthetic-session";
+		schemaLoaded = false;
+		const scope = sandbox.requestOnlyScope.getStore();
+		seenScopes.push(scope && { ...scope });
+		if (scope) weakScopes.push(new WeakRef(scope));
+		return undefined;
+	},
 	log() {},
 	legacyTui: { Text: class {} },
 	piManagedSignature: () => "synthetic-signature",
@@ -69,7 +87,8 @@ vm.runInContext(
 	`${readFileSync(sourcePath, "utf8")}
 	globalThis.register = registerPiContextHandler;
 	globalThis.clearReceipt = clearPiContextReceipt;
-	globalThis.registerGuarded = registerPiGuardedContext;`,
+	globalThis.registerGuarded = registerPiGuardedContext;
+	globalThis.requestOnlyScope = requestOnlyCalibrationScope;`,
 	sandbox,
 );
 // Keep the real handler's full lexical scope and installed guard, but supply
@@ -96,6 +115,9 @@ const context = callbacks.get("context");
 assert.equal(typeof context, "function");
 const ctx = {
 	sessionManager: { getSessionId: () => "synthetic-session" },
+	// A Pi provider id that canonicalizes, so the scope's model key shows the
+	// real canonicalization ran.
+	model: { provider: "openai-codex", id: "gpt-5.2" },
 	abort() {
 		throw new Error("Unexpected abort");
 	},
@@ -135,8 +157,21 @@ async function request() {
 	}
 	weakEvents.push(new WeakRef(event));
 	if (mode === "omp") callbacks.get("agent_start")({}, ctx);
+	const scopesBefore = seenScopes.length;
 	const result = await context(event, ctx);
 	assert.equal(result.messages.length, 0);
+	// Exactly one handler session lookup per request. A side turn's handler runs
+	// inside the open request-only scope for this session and model; any other
+	// pass runs outside it. The side turn's scope is closed once it settles.
+	assert.equal(seenScopes.length, scopesBefore + 1);
+	if (mode === "side") {
+		assert.deepEqual(seenScopes.at(-1), {
+			sessionId: "synthetic-session",
+			modelKey: "openai/gpt-5.2",
+			open: true,
+		});
+		assert.equal(weakScopes.at(-1).deref()?.open, false);
+	} else assert.equal(seenScopes.at(-1), undefined);
 	let budget = weakBudgets.at(-1).deref();
 	assert.equal(budget.completed, true);
 	budget.assertOwner();
@@ -165,12 +200,14 @@ async function checkpoint(requests) {
 			retained_historical_events: alive(weakEvents.slice(0, -1)),
 			retained_budgets: alive(weakBudgets),
 			retained_snapshots: alive(weakSnapshots),
+			retained_scopes: alive(weakScopes),
 		};
 		if (
 			counts.retained_events <= (mode === "retained-guards" ? 0 : 1) &&
 			counts.retained_historical_events === 0 &&
 			(mode === "retained-guards" || counts.retained_budgets <= 1) &&
-			counts.retained_snapshots === 0
+			counts.retained_snapshots === 0 &&
+			counts.retained_scopes <= 1
 		)
 			break;
 	}
@@ -195,5 +232,8 @@ console.log(
 		runtime: globalThis.Bun ? `Bun ${Bun.version}` : process.version,
 		checkpoints,
 		retained_after_cleanup: retainedAfterCleanup,
+		retained_budgets_after_cleanup: alive(weakBudgets),
+		retained_snapshots_after_cleanup: alive(weakSnapshots),
+		retained_scopes_after_cleanup: alive(weakScopes),
 	}),
 );
