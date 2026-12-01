@@ -4,7 +4,7 @@ The Settings page shows one sentence per setting. This file holds the longer exp
 
 ## `/compaction/enabled`
 
-**Enable context management.** Magic Context manages the context window. Off, it keeps only its knowledge layer.
+**Enable context management.** Magic Context manages the context window. Off, it keeps only memories, notes, search and expand, and leaves the context window to the host.
 
 ## `/dreamer/branches`
 
