@@ -38,11 +38,30 @@ pub struct ServingLock {
 }
 
 /// The serving lock's file for the store pair whose `context.db` is at
-/// `context_db`.
-pub fn path(context_db: &Path) -> PathBuf {
-    let mut name = context_db.as_os_str().to_owned();
+/// `context_db`, beside the store's real file: a symbolic link to the store,
+/// or to a folder on its path, names the same lock as the real path does,
+/// so two processes that reach one store by different paths take one lock.
+/// The file itself is resolved when it exists, otherwise its folder.
+pub fn path(context_db: &Path) -> Result<PathBuf, String> {
+    let real = match context_db.canonicalize() {
+        Ok(real) => real,
+        Err(_) => {
+            let name = context_db
+                .file_name()
+                .ok_or_else(|| format!("serving_lock: {} names no file", context_db.display()))?;
+            let folder = match context_db.parent() {
+                Some(folder) if !folder.as_os_str().is_empty() => folder,
+                _ => Path::new("."),
+            };
+            folder
+                .canonicalize()
+                .map_err(|error| format!("serving_lock: {}: {error}", folder.display()))?
+                .join(name)
+        }
+    };
+    let mut name = real.into_os_string();
     name.push(".serving.lock");
-    PathBuf::from(name)
+    Ok(PathBuf::from(name))
 }
 
 /// Take the serving lock for `context_db`, waiting up to `bound` while
@@ -50,12 +69,19 @@ pub fn path(context_db: &Path) -> PathBuf {
 /// the file names one). `Err` names the lock and the holder when the bound
 /// passes.
 pub async fn acquire(context_db: &Path, bound: Duration) -> Result<ServingLock, String> {
-    let path = path(context_db);
+    let path = path(context_db)?;
     let mut file = open(&path)?;
     let started = tokio::time::Instant::now();
     let mut logged = false;
     loop {
         match file.try_lock() {
+            Ok(()) if !same_file(&file, &path) => {
+                // The file was removed or replaced after it was opened: a
+                // lock on it guards nothing another process would see.
+                // Open the file at the path again and lock that.
+                file = open(&path)?;
+                continue;
+            }
             Ok(()) => {
                 // Record this process's pid for a process that waits next.
                 let _ = file.set_len(0);
@@ -103,6 +129,23 @@ fn open(path: &Path) -> Result<File, String> {
     options
         .open(path)
         .map_err(|error| format!("serving_lock: {}: {error}", path.display()))
+}
+
+/// Whether the open `file` is still the file at `path`.
+fn same_file(file: &File, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (file.metadata(), std::fs::metadata(path)) {
+            (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, path);
+        true
+    }
 }
 
 /// The pid the holder wrote, when it can be read.

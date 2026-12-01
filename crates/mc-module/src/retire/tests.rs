@@ -27,6 +27,8 @@ mod marker_tests;
 mod record_tests;
 #[path = "replica_tests.rs"]
 mod replica_tests;
+#[path = "review4_probes_tests.rs"]
+mod review4_probes_tests;
 #[path = "rescore_tests.rs"]
 mod rescore_tests;
 #[path = "schema_guard_tests.rs"]

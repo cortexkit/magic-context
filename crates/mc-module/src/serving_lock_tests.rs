@@ -80,7 +80,7 @@ async fn a_second_serving_process_on_the_same_stores_is_refused() {
     child.wait().unwrap();
     assert!(error.starts_with("serving_lock_held:"), "{error}");
     assert!(
-        error.contains(&super::path(&db).display().to_string()),
+        error.contains(&super::path(&db).unwrap().display().to_string()),
         "{error}"
     );
     assert!(error.contains(&format!("pid {pid}")), "{error}");
@@ -101,7 +101,7 @@ async fn a_new_process_serves_once_the_old_one_exits_within_the_bound() {
     assert!(waited >= Duration::from_millis(500), "{waited:?}");
     assert!(waited < super::WAIT_BOUND, "{waited:?}");
     // The new holder records its own pid.
-    let written = std::fs::read_to_string(super::path(&db)).unwrap();
+    let written = std::fs::read_to_string(super::path(&db).unwrap()).unwrap();
     assert_eq!(written, std::process::id().to_string());
 }
 
@@ -116,4 +116,18 @@ async fn a_killed_holder_leaves_no_stale_lock() {
     child.wait().unwrap();
     let lock = super::acquire(&db, Duration::from_secs(5)).await;
     assert!(lock.is_ok(), "{lock:?}");
+}
+
+/// A lock taken on a file that was replaced at its path after it was
+/// opened guards nothing: the check that follows a lock sees it.
+#[cfg(unix)]
+#[test]
+fn a_lock_file_replaced_after_it_was_opened_is_not_the_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db.serving.lock");
+    let file = super::open(&path).unwrap();
+    assert!(super::same_file(&file, &path));
+    std::fs::remove_file(&path).unwrap();
+    drop(super::open(&path).unwrap());
+    assert!(!super::same_file(&file, &path));
 }
