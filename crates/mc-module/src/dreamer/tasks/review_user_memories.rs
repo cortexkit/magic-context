@@ -1111,9 +1111,9 @@ impl ReviewBatch {
             None,
         )?;
         // The writer's default importance is no judgment of the memory: it
-        // stays unscored until the classifier scores it. The ids of the
-        // observations behind it go in its metadata under the key the
-        // user-profile lines moved from 0.49 use for theirs.
+        // stays unscored, and no classifier scores personal memories later.
+        // The ids of the observations behind it go in the metadata's
+        // `source_candidate_ids` array for user-profile rendering.
         tx.execute(
             "UPDATE memories SET importance = NULL, metadata_json = ?2 WHERE id = ?1",
             params![

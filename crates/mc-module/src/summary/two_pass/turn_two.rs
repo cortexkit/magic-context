@@ -718,10 +718,14 @@ const ITEM_SENDS: &str = "(SELECT COUNT(*) FROM memory_stage_attempts s,
     WHERE s.project_path = i.project_path AND s.stage = 'turn_two' AND j.value = i.enqueue_sequence)";
 
 /// Agent memories due for scoring: pending, with a stored excerpt, at or
-/// below the stage's watermark, and sent fewer than three times.
+/// below the stage's watermark, sent fewer than three times, and still owned
+/// by the item's project at the project level. The owner predicate keeps a
+/// stranded item from starting a scoring-only turn with nothing to send.
 fn due_items(conn: &Connection, project: &str, watermark: i64) -> rusqlite::Result<Vec<i64>> {
     conn.prepare_cached(&format!(
         "SELECT i.enqueue_sequence FROM memory_classification_items i
+         JOIN memories m ON m.id = i.memory_id
+            AND m.level = 'project' AND m.owner_id = i.project_path
          WHERE i.project_path = ?1 AND i.state = 'pending' AND i.excerpt IS NOT NULL
            AND i.enqueue_sequence <= ?2 AND {ITEM_SENDS} < ?3
          ORDER BY i.enqueue_sequence"
@@ -739,7 +743,8 @@ fn prompt_items(conn: &Connection, items: &[i64]) -> rusqlite::Result<Vec<Prompt
             .query_row(
                 "SELECT i.enqueue_sequence, i.memory_id, m.content, i.excerpt
                  FROM memory_classification_items i JOIN memories m ON m.id = i.memory_id
-                 WHERE i.enqueue_sequence = ?1 AND i.state = 'pending' AND i.excerpt IS NOT NULL",
+                 WHERE i.enqueue_sequence = ?1 AND i.state = 'pending' AND i.excerpt IS NOT NULL
+                   AND m.level = 'project' AND m.owner_id = i.project_path",
                 params![item],
                 |row| {
                     Ok(PromptItem {
@@ -757,9 +762,11 @@ fn prompt_items(conn: &Connection, items: &[i64]) -> rusqlite::Result<Vec<Prompt
 }
 
 /// Record a reply's scores for the items its send carried. A score lands
-/// only on an item still pending; it copies the importance onto the memory
-/// (keeping a safety-critical memory at 80 or more) and keeps the class as
-/// a proposal on the item (`recordItemScores`).
+/// only on an item still pending whose memory is still a project-level memory
+/// of the item's project; an owner change after the send leaves both rows
+/// untouched. A recorded score copies the importance onto the memory (keeping
+/// a safety-critical memory at 80 or more) and keeps the class as a proposal
+/// on the item.
 fn record_scores(conn: &Connection, sent: &[i64], scores: &[Score]) -> rusqlite::Result<usize> {
     let safety: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name = 'safety_critical')",
@@ -774,7 +781,11 @@ fn record_scores(conn: &Connection, sent: &[i64], scores: &[Score]) -> rusqlite:
         }
         let won = conn.execute(
             "UPDATE memory_classification_items SET state = 'scored', importance = ?1, proposed_class = ?2, scored_at = ?3
-             WHERE enqueue_sequence = ?4 AND state = 'pending'",
+             WHERE enqueue_sequence = ?4 AND state = 'pending'
+                AND EXISTS(SELECT 1 FROM memories m
+                            WHERE m.id = memory_classification_items.memory_id
+                              AND m.level = 'project'
+                              AND m.owner_id = memory_classification_items.project_path)",
             params![score.importance, score.proposed_class, now, score.item],
         )?;
         if won != 1 {
@@ -792,6 +803,8 @@ fn record_scores(conn: &Connection, sent: &[i64], scores: &[Score]) -> rusqlite:
             &format!(
                 "UPDATE memories SET importance = {importance}, classified_at = ?2
                  WHERE id = (SELECT memory_id FROM memory_classification_items WHERE enqueue_sequence = ?3)
+                   AND level = 'project'
+                   AND owner_id = (SELECT project_path FROM memory_classification_items WHERE enqueue_sequence = ?3)
                    AND status != 'archived'"
             ),
             params![score.importance, now, score.item],

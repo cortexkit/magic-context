@@ -234,6 +234,60 @@ fn a_key_one_project_claims_moves_whole_and_a_rerun_moves_nothing() {
 }
 
 #[test]
+fn a_rekey_takes_pending_classification_items_and_keeps_an_existing_target_item() {
+    let (_dir, db) = store();
+    db.with_connection(|conn| {
+        let ordinary = memory(conn, KEY, "A memory with one pending item.", "active");
+        let duplicate = memory(conn, KEY, "A memory with an item at each key.", "active");
+        conn.execute("UPDATE memories SET revision=2 WHERE id=?1", [duplicate])
+            .unwrap();
+        for (sequence, project, memory_id, revision, part) in [
+            (1, KEY, ordinary, 1, "part-ordinary"),
+            (2, KEY, duplicate, 1, "part-source"),
+            (3, "pj-a", duplicate, 2, "part-target"),
+        ] {
+            conn.execute(
+                "INSERT INTO memory_classification_items(enqueue_sequence,project_path,memory_id,
+                      saved_revision,source_session_id,tool_call_part_id,save_ordinal,excerpt)
+                 VALUES (?1,?2,?3,?4,'head',?5,?4,?4 || ' excerpt')",
+                params![sequence, project, memory_id, revision, part],
+            )
+            .unwrap();
+        }
+
+        move_all(conn, "pj-a", 100);
+
+        let items: Vec<(i64, String, i64, i64, String)> = conn
+            .prepare(
+                "SELECT enqueue_sequence,project_path,memory_id,saved_revision,state
+                 FROM memory_classification_items ORDER BY enqueue_sequence",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // The target row keeps its sequence because an existing target-stage
+        // request may already name it; the source duplicate is discarded.
+        assert_eq!(
+            items,
+            [
+                (1, "pj-a".into(), ordinary, 1, "pending".into()),
+                (3, "pj-a".into(), duplicate, 2, "pending".into()),
+            ]
+        );
+    });
+}
+
+#[test]
 fn a_moved_memory_that_duplicates_a_live_one_leaves_one_live_memory_with_its_history() {
     let (_dir, db) = store();
     db.with_connection(|conn| {

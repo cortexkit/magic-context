@@ -545,6 +545,14 @@ impl LiftBatch {
               WHERE id = ?1",
             params![id, self.workspace, self.project, now],
         )?;
+        // Second-turn scoring is project-owned. A lifted memory has no open
+        // item to score, so remove that pending row as a memory purge does;
+        // scored rows remain as history.
+        tx.execute(
+            "DELETE FROM memory_classification_items
+              WHERE memory_id = ?1 AND project_path = ?2 AND state = 'pending'",
+            params![id, self.project],
+        )?;
         let after = history_snapshot(tx, id)?.ok_or_else(|| {
             rusqlite::Error::InvalidParameterName(format!(
                 "memory {id} has no history snapshot after its move"

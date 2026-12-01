@@ -359,6 +359,34 @@ fn conflict_hash(row: &Row, id: i64) -> String {
     )
 }
 
+/// Carry a memory's open scoring work to its new project. An item already at
+/// the target wins because its sequence may already be recorded in that
+/// project's stage requests; the source duplicate is therefore discarded.
+fn move_pending_item(conn: &Connection, from: &str, to: &str, memory: i64) -> rusqlite::Result<()> {
+    let target_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_classification_items
+                       WHERE project_path = ?1 AND memory_id = ?2)",
+        params![to, memory],
+        |row| row.get(0),
+    )?;
+    if target_exists {
+        run(
+            conn,
+            "DELETE FROM memory_classification_items
+              WHERE project_path = ?1 AND memory_id = ?2 AND state = 'pending'",
+            params![from, memory],
+        )?;
+    } else {
+        run(
+            conn,
+            "UPDATE memory_classification_items SET project_path = ?1
+              WHERE project_path = ?2 AND memory_id = ?3 AND state = 'pending'",
+            params![to, from, memory],
+        )?;
+    }
+    Ok(())
+}
+
 /// Move `sources`, memories of `from`, to `to`: the 0.49 merge's
 /// `mergeMemoryRow`. `own` is what `to` held before any memory of `from`
 /// reached it, which decides the review mark.
@@ -373,6 +401,7 @@ pub(super) fn move_some(
     let table = memories_table(conn)?;
     for source in sources {
         let id = source.int("id").expect("a memory has an id");
+        move_pending_item(conn, from, to, id)?;
         let mut flagged = own.needs_review(source);
         let duplicate = if is_live(source) {
             live_duplicate(conn, &table, source, to)?

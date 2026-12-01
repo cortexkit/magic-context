@@ -363,40 +363,53 @@ fn store_with_candidates() -> (tempfile::TempDir, ContextDb, Job) {
     (dir, db, job)
 }
 
-#[tokio::test]
-/// Characterization: today's live turn two scores an item even when its
-/// memory has left the project that queued it.
-async fn live_turn_two_scores_pending_items_even_after_their_memories_change_owner() {
-    let (_dir, db, job) = store_with_candidates();
-    let texts = [
-        "Local-only scoring control.",
-        "The other project's memory text.",
-        "The workspace's memory text.",
-        "The person's global memory text.",
-    ];
+const MOVED_SCORING_TEXTS: [&str; 4] = [
+    "Local-only scoring control.",
+    "The other project's memory text.",
+    "The workspace's memory text.",
+    "The person's global memory text.",
+];
+
+/// One project's pending scoring item and three whose memories have since
+/// acquired another owner. The foreign rows have distinct classification
+/// timestamps so a score overwriting them cannot go unnoticed.
+fn scoring_items_with_moved_memories(db: &ContextDb) {
     db.with_connection(|conn| {
         conn.execute("DELETE FROM memory_pending_facts", []).unwrap();
-        for (index, text) in texts.iter().enumerate() {
+        for (index, text) in MOVED_SCORING_TEXTS.iter().enumerate() {
             let id = (index + 1) as i64;
             conn.execute(
                 "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
                   normalized_hash, importance, first_seen_at, created_at, updated_at, last_seen_at)
                  VALUES (?1,'project','project','swe:constraints','CONSTRAINTS',?2,?2,25,1,1,1,1)",
                 params![id, text],
-            ).unwrap();
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO memory_classification_items(enqueue_sequence,project_path,memory_id,
                   saved_revision,source_session_id,tool_call_part_id,save_ordinal,excerpt)
                  VALUES (?1,'project',?1,1,'head',?2,1,'Excerpt at save time.')",
                 params![id, format!("part-{id}")],
-            ).unwrap();
+            )
+            .unwrap();
         }
         conn.execute_batch(
             "UPDATE memories SET owner_id='other-project', revision=revision+1 WHERE id=2;
              UPDATE memories SET level='workspace', owner_id='shared-space', revision=revision+1 WHERE id=3;
-             UPDATE memories SET level='global', owner_id='self', revision=revision+1 WHERE id=4;",
-        ).unwrap();
+             UPDATE memories SET level='global', owner_id='self', revision=revision+1 WHERE id=4;
+             UPDATE memories SET classified_at=100+id WHERE id>1;",
+        )
+        .unwrap();
     });
+}
+
+#[tokio::test]
+/// Live turn two scores a pending item only while its memory still belongs
+/// to the project that queued it. A reply naming foreign items cannot change
+/// those items or their memories.
+async fn live_turn_two_scores_only_pending_items_whose_memories_still_belong_to_their_project() {
+    let (_dir, db, job) = store_with_candidates();
+    scoring_items_with_moved_memories(&db);
     let mut client = run::session_class_tests::Client::new(true);
     client.reply = Some(
         json!({"result":{"step":"turn_two","decisions":[],"scores":[
@@ -412,8 +425,9 @@ async fn live_turn_two_scores_pending_items_even_after_their_memories_change_own
         let sends = client.sends.lock().unwrap();
         assert_eq!(sends.len(), 1);
         let prompt = sends[0].1.prompt.as_deref().unwrap();
-        for text in texts {
-            assert!(prompt.contains(text), "scoring prompt omitted {text}");
+        assert!(prompt.contains(MOVED_SCORING_TEXTS[0]));
+        for text in &MOVED_SCORING_TEXTS[1..] {
+            assert!(!prompt.contains(text), "foreign memory in prompt: {text}");
         }
     }
     db.with_connection(|conn| {
@@ -433,8 +447,8 @@ async fn live_turn_two_scores_pending_items_even_after_their_memories_change_own
                     row.get::<_, i64>(3)?,
                     row.get::<_, bool>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                     row.get::<_, bool>(8)?,
                 ))
             })
@@ -451,44 +465,353 @@ async fn live_turn_two_scores_pending_items_even_after_their_memories_change_own
                     71,
                     true,
                     "scored".into(),
-                    71,
-                    "durable".into(),
+                    Some(71),
+                    Some("durable".into()),
                     true
                 ),
                 (
                     "project".into(),
                     "other-project".into(),
                     2,
-                    72,
+                    25,
                     true,
-                    "scored".into(),
-                    72,
-                    "durable".into(),
-                    true
+                    "pending".into(),
+                    None,
+                    None,
+                    false
                 ),
                 (
                     "workspace".into(),
                     "shared-space".into(),
                     2,
-                    73,
+                    25,
                     true,
-                    "scored".into(),
-                    73,
-                    "durable".into(),
-                    true
+                    "pending".into(),
+                    None,
+                    None,
+                    false
                 ),
                 (
                     "global".into(),
                     "self".into(),
                     2,
-                    74,
+                    25,
                     true,
-                    "scored".into(),
-                    74,
-                    "durable".into(),
-                    true
+                    "pending".into(),
+                    None,
+                    None,
+                    false
                 ),
             ]
+        );
+        let foreign_classified_at: Vec<i64> = conn
+            .prepare("SELECT classified_at FROM memories WHERE id > 1 ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(foreign_classified_at, [102, 103, 104]);
+    });
+}
+
+#[test]
+fn due_scoring_items_exclude_memories_the_item_project_no_longer_owns() {
+    let (_dir, db, _job) = store_with_candidates();
+    scoring_items_with_moved_memories(&db);
+    db.with_connection(|conn| {
+        assert_eq!(due_items(conn, "project", 4).unwrap(), [1]);
+    });
+}
+
+#[test]
+fn prompt_scoring_items_exclude_memories_the_item_project_no_longer_owns() {
+    let (_dir, db, _job) = store_with_candidates();
+    scoring_items_with_moved_memories(&db);
+    db.with_connection(|conn| {
+        let items = prompt_items(conn, &[1, 2, 3, 4]).unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (item.item, item.memory_id))
+                .collect::<Vec<_>>(),
+            [(1, 1)]
+        );
+    });
+}
+
+#[test]
+fn in_flight_scores_leave_a_memory_that_changed_owner_and_its_item_untouched() {
+    type Row = (
+        i64,
+        Option<i64>,
+        i64,
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+    );
+    let (_dir, db, _job) = store_with_candidates();
+    scoring_items_with_moved_memories(&db);
+    db.with_connection(|conn| {
+        let foreign = |conn: &Connection| {
+            conn.query_row(
+                "SELECT m.importance,m.classified_at,m.revision,
+                        i.state,i.importance,i.proposed_class,i.scored_at
+                 FROM memories m JOIN memory_classification_items i ON i.memory_id=m.id
+                 WHERE m.id=2",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        let before: Row = foreign(conn);
+        let scores = [
+            Score {
+                item: 1,
+                importance: 71,
+                proposed_class: "durable".into(),
+            },
+            Score {
+                item: 2,
+                importance: 72,
+                proposed_class: "durable".into(),
+            },
+        ];
+        assert_eq!(record_scores(conn, &[1, 2], &scores).unwrap(), 1);
+        assert_eq!(foreign(conn), before);
+        assert_eq!(
+            conn.query_row(
+                "SELECT m.importance,i.state FROM memories m
+                 JOIN memory_classification_items i ON i.memory_id=m.id WHERE m.id=1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .unwrap(),
+            (71, "scored".into())
+        );
+    });
+}
+
+#[tokio::test]
+async fn a_store_with_only_stranded_scoring_items_has_nothing_to_send() {
+    let (_dir, db, job) = store_with_candidates();
+    scoring_items_with_moved_memories(&db);
+    db.with_connection(|conn| {
+        conn.execute(
+            "DELETE FROM memory_classification_items WHERE enqueue_sequence=1",
+            [],
+        )
+        .unwrap();
+    });
+    let mut client = run::session_class_tests::Client::new(true);
+    client.reply =
+        Some(json!({"result":{"step":"turn_two","decisions":[],"scores":[]}}).to_string());
+    assert_eq!(run(&client, &db, &job).await, Outcome::NothingToSend);
+    assert!(client.sends.lock().unwrap().is_empty());
+    db.with_connection(|conn| {
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM memory_stage_attempts", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            0
+        );
+    });
+}
+
+#[tokio::test]
+async fn a_replica_style_owner_change_leaves_its_stranded_item_unsent_and_unscored() {
+    let (_dir, db, job) = store_with_candidates();
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "DELETE FROM memory_pending_facts;
+             INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+                  importance,classified_at,first_seen_at,created_at,updated_at,last_seen_at)
+             VALUES (1,'project','project','swe:constraints','CONSTRAINTS',
+                     'A memory changed by a remote snapshot.','remote-hash',25,101,1,1,1,1);
+             INSERT INTO memory_classification_items(enqueue_sequence,project_path,memory_id,
+                  saved_revision,source_session_id,tool_call_part_id,save_ordinal,excerpt)
+             VALUES (1,'project',1,1,'head','remote-part',1,'Remote-owner excerpt.');
+             UPDATE memories SET level='workspace',owner_id='remote-workspace',revision=revision+1
+              WHERE id=1;",
+        )
+        .unwrap();
+    });
+    let mut client = run::session_class_tests::Client::new(true);
+    client.reply = Some(
+        json!({"result":{"step":"turn_two","decisions":[],"scores":[
+            {"item":1,"importance":90,"class":"durable"}
+        ]}})
+        .to_string(),
+    );
+    assert_eq!(run(&client, &db, &job).await, Outcome::NothingToSend);
+    assert!(client.sends.lock().unwrap().is_empty());
+    db.with_connection(|conn| {
+        assert_eq!(
+            conn.query_row(
+                "SELECT m.importance,m.classified_at,m.revision,i.state
+                 FROM memories m JOIN memory_classification_items i ON i.memory_id=m.id WHERE m.id=1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .unwrap(),
+            (25, Some(101), 2, "pending".into())
+        );
+    });
+}
+
+#[tokio::test]
+async fn scoring_turn_without_a_moved_memory_matches_its_recorded_request_and_writes() {
+    let (_dir, db, mut job) = store_with_candidates();
+    job.continuation.publication_id = "unchanged-scoring-fixture".into();
+    db.with_connection(|conn| {
+        conn.execute_batch(
+            "DELETE FROM memory_pending_facts;
+             UPDATE memory_publications SET publication_id='unchanged-scoring-fixture';
+             INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+                  importance,first_seen_at,created_at,updated_at,last_seen_at)
+             VALUES (1,'project','project','swe:constraints','CONSTRAINTS',
+                     'An unchanged project memory.','unchanged-hash',25,1,1,1,1);
+             INSERT INTO memory_classification_items(enqueue_sequence,project_path,memory_id,
+                  saved_revision,source_session_id,tool_call_part_id,save_ordinal,excerpt)
+             VALUES (1,'project',1,1,'head','unchanged-part',1,'Unchanged scoring excerpt.');",
+        )
+        .unwrap();
+    });
+    let mut client = run::session_class_tests::Client::new(true);
+    client.reply = Some(
+        json!({"result":{"step":"turn_two","decisions":[],"scores":[
+            {"item":1,"importance":67,"class":"durable"}
+        ]}})
+        .to_string(),
+    );
+    assert_eq!(run(&client, &db, &job).await, Outcome::Resolved);
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(
+        serde_json::to_string_pretty(&sends[0].1).unwrap() + "\n",
+        include_str!("../../../testdata/turn-two-scoring-without-moved-memory.json")
+    );
+    drop(sends);
+    db.with_connection(|conn| {
+        type Written = (
+            i64,
+            String,
+            String,
+            i64,
+            i64,
+            bool,
+            i64,
+            String,
+            String,
+            Option<i64>,
+            Option<String>,
+            bool,
+        );
+        let written: Written = conn
+            .query_row(
+                "SELECT m.id,m.level,m.owner_id,m.revision,m.importance,m.classified_at IS NOT NULL,
+                        i.enqueue_sequence,i.project_path,i.state,i.importance,i.proposed_class,
+                        i.scored_at IS NOT NULL
+                 FROM memories m JOIN memory_classification_items i ON i.memory_id=m.id
+                 WHERE m.id=1",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                        row.get(11)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            written,
+            (
+                1,
+                "project".into(),
+                "project".into(),
+                1,
+                67,
+                true,
+                1,
+                "project".into(),
+                "scored".into(),
+                Some(67),
+                Some("durable".into()),
+                true,
+            )
+        );
+    });
+}
+
+/// A manual release-build measurement of the scoring selection's fixed
+/// fixture cost. It is ignored so timing never makes a test suite flaky.
+#[test]
+#[ignore]
+fn scoring_selection_benchmark_5000_memories_500_pending_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        let tx = conn.transaction().unwrap();
+        for id in 1..=5_000_i64 {
+            tx.execute(
+                "INSERT INTO memories(id,level,owner_id,category,origin_category,content,
+                      normalized_hash,importance,first_seen_at,created_at,updated_at,last_seen_at)
+                 VALUES (?1,'project','project','swe:constraints','CONSTRAINTS',?2,?2,25,1,1,1,1)",
+                params![id, format!("memory {id}")],
+            )
+            .unwrap();
+        }
+        for id in 1..=500_i64 {
+            tx.execute(
+                "INSERT INTO memory_classification_items(project_path,memory_id,saved_revision,
+                      source_session_id,tool_call_part_id,save_ordinal,excerpt)
+                 VALUES ('project',?1,1,'head',?2,1,'scoring excerpt')",
+                params![id, format!("part-{id}")],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        for _ in 0..20 {
+            assert_eq!(due_items(conn, "project", 500).unwrap().len(), 500);
+        }
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            std::hint::black_box(due_items(conn, "project", 500).unwrap());
+        }
+        let elapsed = started.elapsed();
+        println!(
+            "SCORING_SELECTION memories=5000 pending_items=500 iterations=200 total_ms={} mean_us={:.3}",
+            elapsed.as_secs_f64() * 1_000.0,
+            elapsed.as_secs_f64() * 1_000_000.0 / 200.0
         );
     });
 }

@@ -573,6 +573,42 @@ fn undoing_the_run_leaves_a_moved_memory_that_moved_or_changed_again() {
 }
 
 #[test]
+fn lifting_a_memory_closes_only_its_pending_classification_item() {
+    let store = store(&[row(1), row(2)]);
+    store.execute(
+        "INSERT INTO memory_classification_items(project_path,memory_id,saved_revision,
+              source_session_id,tool_call_part_id,save_ordinal,state,excerpt,importance)
+         VALUES ('pj-lift',1,1,'head','part-pending',1,'pending','lift excerpt',NULL),
+                ('pj-lift',1,0,'head','part-scored',1,'scored',NULL,40),
+                ('pj-lift',2,1,'head','part-control',1,'pending','control excerpt',NULL);",
+    );
+    let (_, batches) = store.plan(&three());
+    store
+        .apply(
+            &batches[0],
+            &manifest(&[
+                (1, "level=\"workspace\" reason=\"Holds everywhere.\""),
+                (2, "level=\"project\""),
+            ]),
+            7,
+        )
+        .unwrap();
+    let items: Vec<(i64, String)> = store
+        .db
+        .with_connection(|conn| {
+            conn.prepare(
+                "SELECT memory_id,state FROM memory_classification_items ORDER BY enqueue_sequence",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+        })
+        .unwrap();
+    assert_eq!(items, [(1, "scored".into()), (2, "pending".into())]);
+}
+
+#[test]
 fn a_move_whose_text_the_workspace_already_holds_is_refused() {
     let store = store(&[
         row(1),
