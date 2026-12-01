@@ -584,8 +584,15 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             ) else {
                 continue;
             };
-            gate.check_any_runner(harness, id)
-                .map_err(|gated| gated.refusal())?;
+            gate.check_any_runner(harness, id).map_err(|gated| {
+                // A chat being deleted is answered as one this module does
+                // not hold.
+                if gated.deleting {
+                    crate::app_read::error("session_not_found", "No session matches the reference.")
+                } else {
+                    gated.refusal()
+                }
+            })?;
         }
         Ok(())
     }
@@ -1354,6 +1361,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         }
         let runs = Arc::clone(&self.inner.runs);
         let session = session.clone();
+        let module = self.clone();
         Box::pin(async move {
             if let Some(worker) = worker {
                 worker.closed().await;
@@ -1362,6 +1370,12 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             // late writes meet the store's fence meanwhile.
             while runs.running(&session) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            // A job that was running when the chat was dropped may have
+            // published it to the app reads or queued search work again.
+            module.drop_session(&session, "", Dropped::Retired);
+            if let Some(search) = &module.inner.search {
+                search.forget(&session);
             }
         })
     }

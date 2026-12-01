@@ -273,9 +273,16 @@ impl Reader {
         // A context read names no runner, and context.db keys a session's
         // rows by harness and session id, so any move of that session
         // refuses it.
+        // A chat being deleted is answered as one the store has no record of.
         self.gate
             .check_any_runner(harness, session)
-            .map_err(|gated| gated.refusal())?;
+            .map_err(|gated| {
+                if gated.deleting {
+                    unknown_session()
+                } else {
+                    gated.refusal()
+                }
+            })?;
         let least = if method == "context.recent" {
             RECENT_MIN_BUDGET
         } else {

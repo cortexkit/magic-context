@@ -509,10 +509,24 @@ impl<R: Registry, H: Host> Retire<R, H> {
         session: &SessionRef,
     ) -> Result<(), String> {
         let started = Instant::now();
+        let resuming = {
+            let key = session.clone();
+            on_writer(&self.host, move |conn| {
+                rows::state(conn, &key).map_err(|e| e.to_string())
+            })
+            .await?
+                == Some("deleting".to_owned())
+        };
         let reach = self.reach(session).await?;
         // Refuse every surface before the state is committed, so nothing is
         // served between the commit and the hold.
         self.host.hold(session, reach >= delete::Reach::Harness);
+        // A move that froze the chat before the hold keeps it: the chat is
+        // deleted at a later check. A move started after the hold refuses it.
+        if !resuming && self.host.frozen(session) {
+            self.host.release(session);
+            return Ok(());
+        }
         let begun = {
             let (key, agent) = (session.clone(), agent.to_owned());
             let now = now_ms();
@@ -521,14 +535,19 @@ impl<R: Registry, H: Host> Retire<R, H> {
             })
             .await
         };
+        // A chat already being deleted stays held whatever happens here.
         match begun {
             Ok(true) => {}
             Ok(false) => {
-                self.host.release(session);
+                if !resuming {
+                    self.host.release(session);
+                }
                 return Ok(());
             }
             Err(error) => {
-                self.host.release(session);
+                if !resuming {
+                    self.host.release(session);
+                }
                 return Err(error);
             }
         }

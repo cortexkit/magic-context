@@ -11,6 +11,8 @@ mod delete_tests;
 mod fence_tests;
 #[path = "fixture_tests.rs"]
 pub(crate) mod fixture_tests;
+#[path = "inflight_tests.rs"]
+mod inflight_tests;
 #[path = "scrub_tests.rs"]
 mod scrub_tests;
 #[path = "setup_tests.rs"]

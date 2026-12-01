@@ -521,3 +521,80 @@ async fn an_empty_or_blank_agent_id_is_refused_at_every_entry() {
     assert!(agents.iter().all(|agent| !agent.is_empty()), "{agents:?}");
     assert_eq!(agents.len(), 2);
 }
+
+/// The reviewer's cross-harness case: the retired chat runs under one
+/// harness and a live agent's chat with the same id under another, holding
+/// only an observation, a classification excerpt, its `session_agent` row
+/// and its state. Rows keyed by the chat id alone can't be told apart, so
+/// they are kept; only the retired agent's own observations and the rows
+/// keyed by the retired harness go.
+#[tokio::test(start_paused = true)]
+async fn a_chat_id_shared_with_another_harness_keeps_the_live_agents_rows() {
+    let f = fixture();
+    let live = SessionRef::new("broca", "opencode", GONE);
+    {
+        let conn = f.host.conn.lock().unwrap();
+        rows::insert(
+            &conn,
+            &Row {
+                session: live.clone(),
+                agent_id: OTHER_AGENT.into(),
+                role: Role::Head,
+            },
+            1,
+        )
+        .unwrap();
+        for agent in [OTHER_AGENT, AGENT] {
+            conn.execute(
+                "INSERT INTO memory_observations (content, session_id, agent_id, created_at)
+                 VALUES (?1, ?2, ?3, 1)",
+                params![format!("observed for {agent}"), GONE, agent],
+            )
+            .unwrap();
+        }
+    }
+    keep_state(&f.host.store, &live);
+    f.registry
+        .answer(AGENT, [Resolution::Deleted, Resolution::Deleted]);
+    f.retire.check().await;
+    f.advance(REPEAT_AFTER).await;
+    f.retire.step().await;
+    let conn = f.host.conn.lock().unwrap();
+    let observed = |agent: &str| -> i64 {
+        conn.query_row(
+            "SELECT count(*) FROM memory_observations WHERE session_id = ?1 AND agent_id = ?2",
+            params![GONE, agent],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(observed(OTHER_AGENT), 1);
+    assert_eq!(observed(AGENT), 0);
+    let excerpt: Option<String> = conn
+        .query_row(
+            "SELECT excerpt FROM memory_classification_items WHERE source_session_id = ?1",
+            [GONE],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(excerpt.is_some(), "a kept chat's excerpt was cleared");
+    // The retired harness's rows went.
+    let summaries: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM compartments WHERE session_id = ?1 AND harness = ?2",
+            params![GONE, HARNESS],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(summaries, 0);
+    let reach: i64 = conn
+        .query_row(
+            "SELECT reach FROM session_agent WHERE session = ?1 AND harness = ?2",
+            params![GONE, HARNESS],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reach, 1);
+    drop(conn);
+    assert!(f.host.store.memory_context(&live).is_some());
+}

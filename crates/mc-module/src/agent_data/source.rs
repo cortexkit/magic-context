@@ -190,6 +190,15 @@ async fn prepare_one<H: Host>(
     session: &SessionRef,
 ) -> Result<(Prepared, String), ErrorBody> {
     // 1. Stop the session's worker between two jobs, and check busy there.
+    // A chat whose retired agent's rows are being deleted is not moved.
+    if let Err(gated) = host.journal().gate().check(session) {
+        if gated.deleting {
+            return Err(unavailable(format!(
+                "{} is being deleted because its agent was retired",
+                label(session)
+            )));
+        }
+    }
     let mut parked = park(host, r, session).await?;
     check_running(host, r, session, parked.as_ref())?;
     check_facts(db, r, session).await?;
