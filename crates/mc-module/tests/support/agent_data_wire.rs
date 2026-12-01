@@ -467,7 +467,20 @@ async fn only_entorhinal_can_preview_a_memory_pack_over_the_management_wire() {
         other["result"]["refused"]["code"], "unknown_method",
         "{other}"
     );
+    // A local caller the daemon has not stamped as the desktop app is refused
+    // when it opens the route, before any method is looked at.
     let error = machine.manage(PROVIDER, method, request).await.unwrap_err();
+    assert_eq!(
+        error.route_open_refusal().map(|body| body.code.as_str()),
+        Some("operator_carrier_required"),
+        "{error:?}"
+    );
+    // The stamped desktop app does open the route and still cannot preview a
+    // pack: the method is served to Entorhinal only.
+    let error = machine
+        .manage_as(super::OPERATOR_APP_HARNESS, PROVIDER, method, request)
+        .await
+        .unwrap_err();
     assert_eq!(error.established_refusal().unwrap().code, "unknown_method");
 }
 
@@ -778,9 +791,23 @@ impl Machine {
             .unwrap_or_default()
     }
 
-    /// One call to `module`'s management surface.
+    /// One call to `module`'s management surface, from a local caller the
+    /// daemon does not stamp as an operator app.
     async fn manage(
         &self,
+        module: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<Value, subc_client_rs::CallError> {
+        self.manage_as("wire", module, method, params).await
+    }
+
+    /// One call to `module`'s management surface from the caller named
+    /// `harness`. The test daemon stamps `OPERATOR_APP_HARNESS` as the desktop
+    /// app and no other name.
+    async fn manage_as(
+        &self,
+        harness: &str,
         module: &str,
         method: &str,
         params: &Value,
@@ -792,7 +819,7 @@ impl Machine {
                 RouteTarget::ManagementSurface {
                     module_id: module.into(),
                 },
-                BindIdentity::new("wire", "agent-data-test"),
+                BindIdentity::new(harness, "agent-data-test"),
                 wire::encode(method, params),
                 CallOptions {
                     timeout: Duration::from_secs(300),
