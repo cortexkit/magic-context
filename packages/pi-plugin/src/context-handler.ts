@@ -409,6 +409,7 @@ import {
 	applyNativeToolInputReplayPi,
 	authorizePiToolRemoval,
 	hasRecordedPiToolRemoval,
+	isNativeReplayContentError,
 	PiToolRemovalBatchError,
 	preparePiToolRemovalChecks,
 	preparePiToolRemovalMeasurements,
@@ -8015,10 +8016,10 @@ export function registerPiContextHandler(
 						// Kept drops on the saved request follow the same rule as an
 						// ordinary pass: real arguments when a removal of the pair is
 						// recorded. The records are read once, and only when a kept drop
-						// asks; records that cannot be read leave the marker, as an
-						// ordinary pass that cannot read them does. A saved request that
-						// already carries the marker no longer holds the arguments, so it
-						// is sent with the marker as it was saved.
+						// asks; records that do not parse leave the marker, as on an
+						// ordinary pass. A saved request that already carries the marker
+						// no longer holds the arguments, so it is sent with the marker as
+						// it was saved.
 						let recoveryRemovals:
 							| ReadonlyMap<string, string>
 							| null
@@ -8030,7 +8031,11 @@ export function registerPiContextHandler(
 										lkgOptions.db,
 										recoverySessionId,
 									).toolInputs;
-								} catch {
+								} catch (error) {
+									// As on an ordinary pass, only content that does not
+									// parse keeps the marker; a store that cannot be read
+									// fails this fallback.
+									if (!isNativeReplayContentError(error)) throw error;
 									recoveryRemovals = null;
 								}
 							}
@@ -10649,8 +10654,14 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			args.db,
 			args.sessionId,
 		).toolInputs;
-	} catch {
-		/* Invalid native state must retain the whole pair. */
+	} catch (error) {
+		// Stored state that reads but does not parse retains the whole pair, as
+		// it always has. A store that cannot be read (busy, locked, an I/O
+		// error) says nothing about what was recorded, so the pass fails like any
+		// other failed store read: the handler serves the last good request or
+		// refuses the turn, and no request is built from a guess, such as a kept
+		// call sent with the marker although its removal is recorded.
+		if (!isNativeReplayContentError(error)) throw error;
 	}
 	const removalBatch = <T>(edit: (flush: () => void) => T): T =>
 		withPiToolRemovalBatch(
@@ -10716,7 +10727,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			// never gets a pass that may rebuild by itself; elsewhere the price is
 			// one rewrite of its cached prompt. The request grows there, so that
 			// pass runs the outgoing fit check (kept-call-fit-pi.ts). Nothing
-			// stored remembers this answer: a pass that cannot read the records
+			// stored remembers this answer: a pass whose records do not parse
 			// sends the marker again.
 			keptCallKeepsRealArguments: (callId) =>
 				hasRecordedPiToolRemoval({

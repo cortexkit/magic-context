@@ -1,9 +1,11 @@
 import type { ContextDatabase } from "@magic-context/core/features/magic-context/storage";
 import {
 	addNativeReasoningIds,
+	PersistedReplayStateError,
 	saveNativeToolInputs,
 	withNativeReplayWriteBarrier,
 } from "@magic-context/core/features/magic-context/storage-native-replay";
+import { ReplayDocumentError } from "@magic-context/core/features/magic-context/storage-replay-document";
 import { sessionLog } from "@magic-context/core/shared/logger";
 import { isRecord } from "@magic-context/core/shared/record-type-guard";
 import {
@@ -370,6 +372,19 @@ export function preparePiToolRemovalChecks(args: {
 	// tags.tool_owner_message_id. Batch authorization uses only toolCall.id, so
 	// repeated IDs need per-call checks to avoid sharing one message's permission.
 	if (requested.length) args.prepare(requested);
+}
+
+/**
+ * Whether reading the session's native replay state failed on its content:
+ * the stored document or one of its native lanes does not parse. Any other
+ * failure (a busy or locked store, an I/O error) means the store could not be
+ * read, which says nothing about what was recorded.
+ */
+export function isNativeReplayContentError(error: unknown): boolean {
+	return (
+		error instanceof ReplayDocumentError ||
+		error instanceof PersistedReplayStateError
+	);
 }
 
 /**

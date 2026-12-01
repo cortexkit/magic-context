@@ -38,8 +38,17 @@ export interface NativeReplayState {
     reasoningIds: Set<string>;
 }
 
+/**
+ * The stored native replay state reads but does not parse. Callers tell it
+ * apart from a failure to read the store (busy, locked, I/O), which is not a
+ * statement about what was recorded.
+ */
+export class PersistedReplayStateError extends Error {}
+
 function invalidPersistedReplayState(lane: string, sessionId: string): Error {
-    return new Error(`invalid persisted ${lane} state for session ${sessionId}`);
+    return new PersistedReplayStateError(
+        `invalid persisted ${lane} state for session ${sessionId}`,
+    );
 }
 
 function assertNonEmptyId(
