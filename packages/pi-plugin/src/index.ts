@@ -118,6 +118,7 @@ import {
 import { setEmbeddingSessionBusy } from "@magic-context/core/shared/embedding-activity";
 import { setHarness } from "@magic-context/core/shared/harness";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
+import { recordHostSqliteRuntime } from "@magic-context/core/shared/host-sqlite-runtime";
 import { setKeepSubagents } from "@magic-context/core/shared/keep-subagents";
 import { flushLogger, log } from "@magic-context/core/shared/logger";
 import {
@@ -1331,7 +1332,9 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	let openFailureCause: string | null = null;
 	const openStorage = async (): Promise<ContextDatabase | null> => {
 		try {
-			return await openDatabaseAsync({ nativeTurnDeadlines: true });
+			const database = await openDatabaseAsync({ nativeTurnDeadlines: true });
+			if (database) recordHostSqliteRuntime(database, PI_HARNESS_KIND);
+			return database;
 		} catch (error) {
 			openFailureCause = error instanceof Error ? error.message : String(error);
 			return null;

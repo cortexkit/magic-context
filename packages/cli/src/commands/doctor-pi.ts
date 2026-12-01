@@ -77,6 +77,7 @@ import {
     type GhCommandResult,
     submitGithubIssue,
 } from "../lib/github-issue";
+import { checkHostSqliteRuntimes } from "../lib/host-sqlite-runtime";
 import { formatLogFileInspection, inspectMagicContextLogs, readLogLines } from "../lib/log-lines";
 import { bundleIssueReport } from "../lib/logs-pi";
 import { isOpenCodePluginDistTag } from "../lib/opencode-plugin-cache";
@@ -1157,6 +1158,13 @@ async function runHealthChecks(options: {
         }
 
         const logFiles = inspectMagicContextLogs("pi");
+        if (pi) {
+            for (const result of checkHostSqliteRuntimes([
+                { harness: "pi", binaryPath: pi.path, files: logFiles },
+            ])) {
+                add(results, result.status, result.message);
+            }
+        }
         const existingLogFiles = logFiles.filter((file) => file.exists);
         if (existingLogFiles.length === 0) {
             add(

@@ -155,6 +155,7 @@ import { BoundedSessionMap } from "../../shared/bounded-session-map";
 import { detectConflicts } from "../../shared/conflict-detector";
 import { getDataDir, getMagicContextStorageDir } from "../../shared/data-path";
 import { getErrorMessage } from "../../shared/error-message";
+import { recordHostSqliteRuntime } from "../../shared/host-sqlite-runtime";
 import { log, sessionLog } from "../../shared/logger";
 import { resolveHistorianModel } from "../../shared/model-resolution";
 import {
@@ -1310,6 +1311,7 @@ async function setupContext(
     // Let slow healthy storage finish before fixing the tool list for this host.
     // Discovery yields to HTTP while setup waits, with a bounded degraded fallback.
     let db: ReturnType<typeof openDatabase> | undefined = await probeV2StorageAtBoot(storage);
+    if (db) recordHostSqliteRuntime(db, "opencode2");
     const storageOpenedAtBoot = db !== undefined;
     let legacyCleanupStarted = false;
     const hiddenChildSweep = createHiddenChildSweeper(nativeRemove, log, {

@@ -26,6 +26,7 @@ import {
     type GhCommandResult,
     submitGithubIssue,
 } from "../lib/github-issue";
+import { checkHostSqliteRuntimes } from "../lib/host-sqlite-runtime";
 import { capBodyToGithubLimit, getLogSessionIds, prepareIssueReport } from "../lib/issue-body";
 import { formatLogFileInspection, inspectMagicContextLogs, readLogLines } from "../lib/log-lines";
 import {
@@ -371,6 +372,13 @@ async function runHealthChecks(options: {
         add(results, "info", `OMP non-global config: ${source}`);
     }
     const logFiles = options.deps.inspectMagicContextLogs("omp");
+    if (omp && pluginVersion !== null) {
+        for (const result of checkHostSqliteRuntimes([
+            { harness: "omp", binaryPath: omp.path, files: logFiles },
+        ])) {
+            add(results, result.status, result.message);
+        }
+    }
     const existingLogFiles = logFiles.filter((file) => file.exists);
     if (existingLogFiles.length === 0) {
         add(

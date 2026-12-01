@@ -81,6 +81,7 @@ import {
     isLocalEmbeddingRuntimeBroken,
 } from "../lib/embedding-runtime";
 import { formatGithubIssueFallback, submitGithubIssue } from "../lib/github-issue";
+import { checkHostSqliteRuntimes, type HostSqliteLogSource } from "../lib/host-sqlite-runtime";
 import { formatLogFileInspection, inspectMagicContextLogs } from "../lib/log-lines";
 import { bundleIssueReport } from "../lib/logs-opencode";
 import { migrateDreamerV2ForDoctor } from "../lib/migrate-dreamer-v2-doctor";
@@ -2381,12 +2382,33 @@ export async function runDoctor(
     // The OpenCode 2 plugin writes its own log (under the `opencode2` temp subtree),
     // so a machine running both hosts needs both files read.
     if (magicContextInstalled) {
+        const hosts = new Map<
+            HostSqliteLogSource["harness"],
+            HostSqliteLogSource & { files: ReturnType<typeof inspectMagicContextLogs> }
+        >();
+        for (const installation of installationReports) {
+            const harness =
+                openCodeHostGenerationFromVersion(installation.version) === "v2"
+                    ? "opencode2"
+                    : "opencode";
+            if (!hosts.has(harness)) {
+                hosts.set(harness, {
+                    harness,
+                    binaryPath: installation.path,
+                    files: inspectMagicContextLogs(harness),
+                });
+            }
+        }
+        for (const result of checkHostSqliteRuntimes([...hosts.values()])) {
+            if (result.status === "warn") warn(result.message);
+            else log.info(result.message);
+        }
         const logHarnesses: Array<"opencode" | "opencode2"> = [
             ...(hostGeneration === "v1" ? ["opencode" as const] : []),
             ...(hostGeneration === "v2" || storeGeneration === "v2" ? ["opencode2" as const] : []),
         ];
         const logFiles = logHarnesses
-            .flatMap((harness) => inspectMagicContextLogs(harness))
+            .flatMap((harness) => hosts.get(harness)?.files ?? [])
             .filter(
                 (file, index, all) => all.findIndex((other) => other.path === file.path) === index,
             );
