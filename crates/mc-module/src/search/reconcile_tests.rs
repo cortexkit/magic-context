@@ -180,7 +180,7 @@ fn reconcile_resumes_from_source_versions_after_a_later_batch_fails() {
     ).unwrap()
     };
     let first_old = (1..=251)
-        .find(|&n| digest(n) != changed[n as usize - 1].digest.to_string())
+        .find(|&n| digest(n) != changed[n as usize - 1].digest)
         .unwrap();
     assert!(first_old > 1, "the failure rolled back every rewrite");
     assert!(first_old <= 151);
