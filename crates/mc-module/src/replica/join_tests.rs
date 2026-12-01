@@ -241,6 +241,45 @@ async fn fleet_join_moves_waiting_frozen_and_sent_rows_and_replaces_tombstones_o
 }
 
 #[tokio::test]
+async fn fleet_join_never_sent_delete_reconciles_its_derived_survivor() {
+    for apply_join in [false, true] {
+        let hub = InMemoryHub::new();
+        let a = Computer::new(&hub, 1);
+        a.replica.join().await.unwrap();
+        let global = format!("{}.m9", a.store_id());
+        a.execute(&format!(
+            "INSERT INTO replica_applying(applying) VALUES (1);
+             INSERT INTO memories (id, level, owner_id, category, origin_category, content, normalized_hash,
+                                    status, first_seen_at, created_at, updated_at, last_seen_at)
+               VALUES (10, 'project', '{OLD}', 'swe:naming', 'NAMING', 'the fact must not stay archived',
+                        'fact-hash', 'archived', 1, 1, 1, 1);
+             DELETE FROM replica_applying;
+             INSERT INTO replica_derived(local_id, survivor, status) VALUES (10, 9, 'active');
+             INSERT INTO replica_outbox(kind, local_id, revision, base_revision, change, created_at,
+                                        global_id, level, owner, actor, frozen)
+               VALUES ('memory', 9, 2, 1, 'delete', 1, '{global}', 'project', '{OLD}', 'ck-mc', 'null');"
+        ));
+        assert!(a.live().is_empty());
+        if apply_join {
+            joins::apply(&a.db, &done()).unwrap();
+        } else {
+            a.replica.publish().await.unwrap();
+        }
+        assert_eq!(
+            a.live(),
+            ["the fact must not stay archived"],
+            "join: {apply_join}"
+        );
+        assert_eq!(a.value::<i64>("SELECT count(*) FROM replica_derived"), 0);
+        assert_eq!(
+            a.value::<i64>("SELECT count(*) FROM replica_outbox WHERE change = 'delete'"),
+            0
+        );
+        assert!(hub.messages().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn fleet_join_rolls_back_replacement_and_retirement_together() {
     let hub = InMemoryHub::new();
     let a = Computer::new(&hub, 1);

@@ -73,8 +73,13 @@ pub(crate) fn is_project_alias(conn: &Connection, from: &str, to: &str) -> rusql
 }
 
 pub(super) enum Step {
-    Moved { project: Option<String> },
-    Settled { newly_applied: bool },
+    Moved {
+        project: Option<String>,
+        restored: Vec<crate::app_read::Change>,
+    },
+    Settled {
+        newly_applied: bool,
+    },
 }
 
 pub(super) struct Move<'a> {
@@ -139,7 +144,10 @@ impl<'a> Move<'a> {
                 self.pace.observe(time);
                 let project =
                     (count != 0 && pair.kind == Kind::Project).then(|| pair.new_id.clone());
-                return Ok(Step::Moved { project });
+                return Ok(Step::Moved {
+                    project,
+                    restored: Vec::new(),
+                });
             }
             if self.settling {
                 break;
@@ -150,14 +158,16 @@ impl<'a> Move<'a> {
                     continue;
                 }
                 let limit = fixed_limit.unwrap_or_else(|| self.pace.limit());
-                let (changed, time) = pace::measured(Instant::now, || {
+                let (cleaned, time) = pace::measured(Instant::now, || {
                     let before = conn.total_changes();
                     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                     crate::upkeep::move_chunk_cursor(&tx, &pair.old_id, &pair.new_id)?;
                     let cleaned = join_outbox::clean_step(&tx, &pair.old_id, &pair.new_id, limit)?;
                     let changes = tx.total_changes() - before;
-                    let work = match cleaned {
-                        Some((table, rows)) => pace::Work::new(vec![table.into()], rows, changes),
+                    let work = match &cleaned {
+                        Some(cleaned) => {
+                            pace::Work::new(vec![cleaned.table.into()], cleaned.count, changes)
+                        }
                         None if changes != 0 => {
                             pace::Work::new(vec!["schema_migrations_meta".into()], 0, changes)
                         }
@@ -168,12 +178,13 @@ impl<'a> Move<'a> {
                         ),
                     };
                     tx.commit()?;
-                    Ok((cleaned.is_some(), work))
+                    Ok((cleaned, work))
                 })?;
                 self.pace.observe(time);
-                if changed {
+                if let Some(cleaned) = cleaned {
                     return Ok(Step::Moved {
                         project: Some(pair.new_id.clone()),
+                        restored: cleaned.restored,
                     });
                 }
                 self.cleanup_at += 1;
@@ -257,9 +268,12 @@ pub(crate) fn apply_with(
             movement.step_with(conn, None, || before_marker.take().expect("mark once")())
         })?;
         match step {
-            Step::Moved { project } => {
+            Step::Moved { project, restored } => {
                 if let Some(project) = project {
                     db.changed(crate::app_read::Change::project_memories(&project));
+                }
+                for change in restored {
+                    db.changed(change);
                 }
                 std::thread::sleep(BETWEEN_BATCHES);
             }

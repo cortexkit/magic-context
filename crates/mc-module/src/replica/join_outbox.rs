@@ -67,12 +67,18 @@ pub(crate) fn retire_replaced(
 
 /// Finish addresses that can outlive their source row: sent bookkeeping,
 /// tombstones, and old snapshots of rows already moved before this round.
+pub(crate) struct Cleaned {
+    pub table: &'static str,
+    pub count: usize,
+    pub restored: Vec<crate::app_read::Change>,
+}
+
 pub(crate) fn clean_step(
     tx: &Connection,
     old: &str,
     new: &str,
     limit: usize,
-) -> rusqlite::Result<Option<(&'static str, usize)>> {
+) -> rusqlite::Result<Option<Cleaned>> {
     let ids: Vec<(String, String, Option<String>)> = tx.prepare_cached(
         "SELECT global_id, kind, level FROM replica_ids
           WHERE owner = ?1 AND subject IS NOT NULL AND (kind = 'primer' OR (kind = 'memory' AND level = 'project'))
@@ -89,7 +95,11 @@ pub(crate) fn clean_step(
             )?
             .execute(params![global, new, subject])?;
         }
-        return Ok(Some(("replica_ids", count)));
+        return Ok(Some(Cleaned {
+            table: "replica_ids",
+            count,
+            restored: Vec::new(),
+        }));
     }
 
     type Entry = (i64, String, i64, Option<String>, bool);
@@ -99,9 +109,17 @@ pub(crate) fn clean_step(
     ))?.query_map(params![old, limit as i64], |row| {
         Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
     })?.collect::<rusqlite::Result<_>>()?;
+    let mut restored = Vec::new();
     for (id, kind, local, global, delete) in &entries {
         if *delete {
-            replace_delete(tx, *id, global.as_deref(), new)?;
+            restored.extend(replace_delete(
+                tx,
+                *id,
+                kind,
+                *local,
+                global.as_deref(),
+                new,
+            )?);
         } else {
             // A live row whose owner had already changed may not have a
             // waiting canonical send, for example after applying an arrival.
@@ -112,23 +130,26 @@ pub(crate) fn clean_step(
                 .execute([id])?;
         }
     }
-    Ok((!entries.is_empty()).then_some(("replica_outbox", entries.len())))
+    Ok((!entries.is_empty()).then_some(Cleaned {
+        table: "replica_outbox",
+        count: entries.len(),
+        restored,
+    }))
 }
 
 fn replace_delete(
     tx: &Connection,
     id: i64,
+    kind: &str,
+    local: i64,
     global: Option<&str>,
     new: &str,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<crate::app_read::Change>> {
     let sent = tx.prepare_cached(
         "SELECT COALESCE(revision, 0) FROM replica_ids WHERE global_id = ?1 AND subject IS NOT NULL",
     )?.query_row([global], |row| row.get::<_, i64>(0)).optional()?;
     let Some(sent) = sent else {
-        // A tombstone with no recorded subject can't delete anything on a peer.
-        tx.prepare_cached("DELETE FROM replica_outbox WHERE id = ?1")?
-            .execute([id])?;
-        return Ok(());
+        return publish::discard_unsent_delete(tx, id, kind, local);
     };
     tx.prepare_cached(
         "UPDATE replica_outbox SET owner = ?2, sender = NULL, stream_seq = NULL, state = 'pending',
@@ -140,5 +161,5 @@ fn replace_delete(
     // Only the canonical delete should remain if there were several retries.
     tx.prepare_cached("DELETE FROM replica_outbox WHERE id = ?1 AND owner <> ?2")?
         .execute(params![id, new])?;
-    Ok(())
+    Ok(Vec::new())
 }

@@ -298,13 +298,12 @@ fn claim(
                     continue;
                 };
                 if row.change == "delete" && !sent_somewhere(&tx, &global)? {
-                    // Never sent anywhere: no other computer holds the row,
-                    // so its tombstone has nothing to delete. Without it,
-                    // nothing comes back to decide the facts it held here.
-                    tx.execute("DELETE FROM replica_outbox WHERE id = ?1", [outbox_id])?;
-                    if row.kind == super::schema::MEMORIES.kind {
-                        changes.extend(super::apply::unsent_survivor_gone(&tx, row.local_id)?);
-                    }
+                    changes.extend(discard_unsent_delete(
+                        &tx,
+                        outbox_id,
+                        &row.kind,
+                        row.local_id,
+                    )?);
                     continue;
                 }
                 Some(Frozen {
@@ -434,6 +433,22 @@ fn claim(
     }
     tx.commit()?;
     Ok((claimed, unaddressable, changes))
+}
+
+/// No other computer holds this row, so no tombstone will come back to
+/// decide the facts it held here. Reconcile them as we discard the delete.
+pub(super) fn discard_unsent_delete(
+    tx: &Connection,
+    outbox: i64,
+    kind: &str,
+    local: i64,
+) -> rusqlite::Result<Vec<crate::app_read::Change>> {
+    tx.execute("DELETE FROM replica_outbox WHERE id = ?1", [outbox])?;
+    if kind == super::schema::MEMORIES.kind {
+        super::apply::unsent_survivor_gone(tx, local)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 /// Whether row `global` was ever sent to the stream, by this computer or
