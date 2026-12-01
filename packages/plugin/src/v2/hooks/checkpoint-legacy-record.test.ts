@@ -612,3 +612,53 @@ test("an old manual record that already retired what it hid forces no rebuild", 
         await f.cleanup();
     }
 }, 60000);
+
+/**
+ * The record a new checkpoint follows can be missing or unreadable, and the
+ * one a failed second checkpoint leaves names a cut that never completed. In
+ * each case the pass before the checkpoint rebuilt its input from managed
+ * history; the first pass after the checkpoint, without rebuild permission,
+ * must serve the same request.
+ */
+for (const [seed, state] of ["missing", "damaged", "failed second checkpoint"].entries()) {
+    test(`a checkpoint over a ${state} record changes nothing on the next pass without permission`, async () => {
+        const f = await oc2ContextFixture(11570 + seed, options);
+        try {
+            const notice = "A covered unmarked notice before the first checkpoint.";
+            f.instruction(notice);
+            f.user("Covered boundary", 1000);
+            f.compartment(f.rows.length - 1);
+            f.respond();
+            f.user("Continue the review.", 1000);
+            await f.pass();
+            await f.nativeFold(3, 0, "");
+            if (state === "missing")
+                for (const key of replayRecordKeys(f.session)) await f.hostStorage.set(key, null);
+            else if (state === "damaged")
+                await f.hostStorage.set(replayRecordKeys(f.session)[0]!, {
+                    payload: "{ not a record",
+                    digest: foldDigest("something else"),
+                });
+            else await f.nativeFold(3, 0, "", undefined, undefined, "failed");
+            await f.restart();
+            await f.pass();
+            f.respond();
+            f.user("A turn before the next checkpoint.", 1000);
+            const before = await f.pass();
+            // Managed history served the covered notice, so the coordinate that
+            // reaches back to the session's first row keeps it where it was.
+            expect(before.bytes).toContain(notice);
+            await f.nativeFold(3, 0, "");
+            expect(await pendingRebuild(f)).toBeUndefined();
+            expect((await admittedReplay(f)).reclaimCoveredInstructionsThrough).toBeNumber();
+            const next = await f.pass();
+            permitted(next, false);
+            expect(servedChecks(next)).toEqual([]);
+            expect(next.bytes).toBe(before.bytes);
+            await f.restart();
+            expect((await f.pass()).bytes).toBe(before.bytes);
+        } finally {
+            await f.cleanup();
+        }
+    }, 60000);
+}
