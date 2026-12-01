@@ -481,8 +481,17 @@ async fn join_during_seal(delete: bool, notify: bool) {
         hook: Mutex::new(Some(Box::new({
             let db = a.db.clone();
             let gate = gate.clone();
+            let sender = a.store_id();
             move || {
                 joins::apply(&db, &done()).unwrap();
+                if delete {
+                    // Even if the replacement has been claimed again, the
+                    // stale envelope was sealed for the earlier revision.
+                    db.with_connection(|conn| conn.execute(
+                        "UPDATE replica_outbox SET state = 'sending', sender = ?1 WHERE change = 'delete'",
+                        [&sender],
+                    )).unwrap();
+                }
                 *reader.0.lock().unwrap() = Some(JoinStatus::Done(done()));
                 if notify {
                     gate.registry_changed();
