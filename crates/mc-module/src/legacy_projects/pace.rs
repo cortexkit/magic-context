@@ -1,7 +1,6 @@
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rusqlite::{hooks::Wal, Connection, TransactionBehavior};
+use rusqlite::Connection;
 
 const SLOW: Duration = Duration::from_millis(100);
 const FAST: Duration = Duration::from_millis(25);
@@ -50,87 +49,15 @@ pub(super) fn join_write<T>(
     conn: &mut Connection,
     write: impl FnOnce(&Connection) -> rusqlite::Result<(T, Work)>,
 ) -> rusqlite::Result<(T, Transaction)> {
-    let mut hook = ReleaseHook::install(conn)?;
-    let result = hook.write(write);
-    let restored = hook.restore();
-    let batch = result?;
-    restored?;
-    Ok(batch)
-}
-
-struct ReleaseHook<'a> {
-    conn: &'a mut Connection,
-    previous: i32,
-    released: Arc<Mutex<Option<Instant>>>,
-    restored: bool,
-}
-
-impl<'a> ReleaseHook<'a> {
-    fn install(conn: &'a mut Connection) -> rusqlite::Result<Self> {
-        let previous: i32 = conn.pragma_query_one(None, "wal_autocheckpoint")?;
-        let released = Arc::new(Mutex::new(None));
-        let stamp = Arc::clone(&released);
-        conn.wal_hook(Some(move |wal: &mut Wal, frames| {
-            // SQLite calls the WAL hook after giving up the writer lock.
-            // Keep its usual PASSIVE checkpoint at the same threshold, but
-            // time the lock before unrelated checkpoint I/O can delay COMMIT.
-            *stamp.lock().expect("WAL timestamp") = Some(Instant::now());
-            if previous > 0 && frames >= previous {
-                // Like SQLite's auto-checkpoint, don't report an already
-                // successful commit as a failed write if the checkpoint fails.
-                let _ = wal.checkpoint();
-            }
-            Ok(())
-        }))?;
-        Ok(Self {
-            conn,
-            previous,
-            released,
-            restored: false,
-        })
-    }
-
-    fn write<T>(
-        &mut self,
-        write: impl FnOnce(&Connection) -> rusqlite::Result<(T, Work)>,
-    ) -> rusqlite::Result<(T, Transaction)> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // A busy writer's wait is not time spent owning the lock.
-        let began = Instant::now();
-        let (result, work) = write(&tx)?;
-        let committing = Instant::now();
-        tx.commit()?;
-        let returned = Instant::now();
-        // A no-op COMMIT or rollback-journal commit has no WAL callback.
-        let released = self.released.lock().expect("WAL timestamp").take();
-        Ok((
-            result,
-            Transaction {
-                elapsed: released.unwrap_or(returned).duration_since(began),
-                commit: returned.duration_since(committing),
-                work,
-            },
-        ))
-    }
-
-    fn restore(&mut self) -> rusqlite::Result<()> {
-        // Drop the callback's capture as well as replacing SQLite's hook.
-        let removed = self.conn.wal_hook(None::<fn(&mut Wal, i32) -> _>);
-        self.conn
-            .pragma_update(None, "wal_autocheckpoint", self.previous)?;
-        self.restored = true;
-        removed
-    }
-}
-
-impl Drop for ReleaseHook<'_> {
-    fn drop(&mut self) {
-        if !self.restored {
-            let _ = self.restore();
-        }
-    }
+    let ((result, work), timing) = crate::write_lock_timing::immediate(conn, write)?;
+    Ok((
+        result,
+        Transaction {
+            elapsed: timing.held,
+            commit: timing.commit,
+            work,
+        },
+    ))
 }
 
 pub(super) struct Pace {
@@ -196,35 +123,6 @@ mod tests {
         assert_eq!(pace.over_100_ms, 0);
         assert_eq!(pace.longest.elapsed, elapsed);
         assert_eq!(pace.longest_commit, commit);
-    }
-
-    #[test]
-    fn join_write_keeps_the_automatic_checkpoint_threshold() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut conn = Connection::open(dir.path().join("context.db")).unwrap();
-        conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-             CREATE TABLE facts(id INTEGER PRIMARY KEY, owner TEXT);
-             PRAGMA wal_checkpoint(TRUNCATE); PRAGMA wal_autocheckpoint=1;",
-        )
-        .unwrap();
-        join_write(&mut conn, |tx| {
-            tx.execute("INSERT INTO facts(owner) VALUES ('old')", [])?;
-            Ok(((), Work::default()))
-        })
-        .unwrap();
-        let (log, copied): (i32, i32) = conn
-            .query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| {
-                Ok((row.get(1)?, row.get(2)?))
-            })
-            .unwrap();
-        assert!(log > 0);
-        assert_eq!(copied, log);
-        assert_eq!(
-            conn.pragma_query_one::<i32>(None, "wal_autocheckpoint")
-                .unwrap(),
-            1
-        );
     }
 
     #[test]
