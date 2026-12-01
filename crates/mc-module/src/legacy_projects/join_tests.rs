@@ -178,6 +178,51 @@ fn fleet_join_restores_checkpoint_policy_when_a_write_fails() {
 }
 
 #[test]
+fn fleet_join_generic_rows_advance_the_wake_revision_once_per_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let before = db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO notes (type, content, project_path, created_at, updated_at)
+             VALUES ('smart', 'one', ?1, 1, 1), ('smart', 'two', ?1, 1, 1)",
+            [OLD],
+        )
+        .unwrap();
+        crate::memory_changed::revision(conn).unwrap()
+    });
+    let stamp = join();
+    let mut movement = joins::Move::new(&db, &stamp).unwrap();
+    db.with_connection(|conn| {
+        assert!(matches!(
+            movement.step(conn, 2).unwrap(),
+            joins::Step::Moved { .. }
+        ));
+        assert_eq!(
+            count(
+                conn,
+                "SELECT count(*) FROM notes WHERE project_path = ?1",
+                NEW
+            ),
+            2
+        );
+        assert_eq!(crate::memory_changed::revision(conn).unwrap(), before + 1);
+        assert_eq!(
+            count(
+                conn,
+                "SELECT count(*) FROM identity_merge_log WHERE from_identity = ?1",
+                OLD
+            ),
+            1
+        );
+        assert!(matches!(
+            movement.step(conn, 2).unwrap(),
+            joins::Step::Settled { .. }
+        ));
+        assert_eq!(crate::memory_changed::revision(conn).unwrap(), before + 1);
+    });
+}
+
+#[test]
 #[ignore = "file-store timing with large filing ledgers"]
 fn fleet_join_measure_filing_ledger_batches() {
     use std::cell::Cell;

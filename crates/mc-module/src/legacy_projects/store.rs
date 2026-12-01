@@ -379,7 +379,8 @@ fn predicate(table: &Table, row: &Row) -> (String, Vec<Value>) {
 
 /// One row of `identity_merge_log`. `action` is `rekeyed`,
 /// `collision_deleted` or `superseded` (as the 0.49 merge wrote them), or
-/// `copied` or `copy_merged` for a copy into a second project.
+/// `copied` or `copy_merged` for a copy into a second project. When this
+/// computer joins another fleet, generic rows share one `joined_batch` entry.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn log(
     conn: &Connection,
@@ -488,18 +489,18 @@ fn keep_maximums(
 /// Re-key one row of `table` from `from` to `to`, the 0.49 merge's
 /// `rekeyGenericRow`: a row that would collide with one `to` already has is
 /// deleted after the target takes its progress values; any other row is
-/// re-keyed. Either way the row no longer names `from`.
+/// re-keyed. Either way the row no longer names `from`. Only the legacy
+/// source logs the row here; the fleet-id mover writes its own batch marker.
 pub(super) fn move_row(
     conn: &Connection,
     table: &Table,
     row: &Row,
     from: &str,
     to: &str,
-    now: i64,
+    legacy_log_at: Option<i64>,
 ) -> rusqlite::Result<()> {
     let name = quoted(&table.name);
     let column = quoted(&table.column);
-    let key = row_key(table, row);
     let (selected, values) = predicate(table, row);
     if let Some(target) = collision(conn, table, row, row, to)? {
         keep_maximums(conn, table, row, &target)?;
@@ -508,16 +509,18 @@ pub(super) fn move_row(
             &format!("DELETE FROM {name} WHERE {selected}"),
             params_from_iter(values),
         )?;
-        log(
-            conn,
-            from,
-            to,
-            &table.name,
-            &key,
-            "collision_deleted",
-            Some(&row_key(table, &target)),
-            now,
-        )
+        if let Some(now) = legacy_log_at {
+            log(
+                conn,
+                from,
+                to,
+                &table.name,
+                &row_key(table, row),
+                "collision_deleted",
+                Some(&row_key(table, &target)),
+                now,
+            )?;
+        }
     } else {
         let mut bound = vec![Value::Text(to.to_owned())];
         bound.extend(values);
@@ -527,8 +530,20 @@ pub(super) fn move_row(
             &format!("UPDATE {name} SET {column} = ? WHERE {selected} AND {column} = ?"),
             params_from_iter(bound),
         )?;
-        log(conn, from, to, &table.name, &key, "rekeyed", None, now)
+        if let Some(now) = legacy_log_at {
+            log(
+                conn,
+                from,
+                to,
+                &table.name,
+                &row_key(table, row),
+                "rekeyed",
+                None,
+                now,
+            )?;
+        }
     }
+    Ok(())
 }
 
 /// Insert a copy of `row` with `overrides` applied, and return the copy's

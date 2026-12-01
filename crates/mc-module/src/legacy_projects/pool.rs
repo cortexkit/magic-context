@@ -441,6 +441,8 @@ pub(super) fn move_batch(
     };
     let mut done = BTreeMap::new();
     let mut count = 0;
+    let mut generic_changed = false;
+    let legacy_log_at = join_kind.is_none().then_some(now);
     for selection in selected {
         let table = &selection.table;
         let rows = selection.rows(tx, from)?;
@@ -462,12 +464,13 @@ pub(super) fn move_batch(
                 }
             }
         } else {
+            let before = tx.total_changes();
             for row in &rows {
                 if table.name == "docs_proposals" {
                     crate::docs_proposals::move_joined(tx, row.int("id").unwrap(), to, now)?;
                     continue;
                 }
-                store::move_row(tx, table, row, from, to, now)?;
+                store::move_row(tx, table, row, from, to, legacy_log_at)?;
                 if join_kind == Some(Kind::Project) {
                     let kind = match table.name.as_str() {
                         "memory_observations" => Some("observation"),
@@ -484,8 +487,15 @@ pub(super) fn move_batch(
                     }
                 }
             }
+            generic_changed |= tx.total_changes() != before;
         }
         add(&mut done, to, &table.name, rows.len() as u64);
+    }
+    if join_kind.is_some() && generic_changed {
+        // The wake revision needs the sequence to advance even for a batch
+        // with no memories. Only memory-level entries are read back by the
+        // mover, so generic rows can share one entry in their transaction.
+        store::log(tx, from, to, "join_batch", "*", "joined_batch", None, now)?;
     }
     if !done.is_empty() && level == "project" {
         after_rows(tx, from, join_kind.is_none().then_some(to), &[to], now)?;
@@ -583,7 +593,7 @@ pub(crate) fn copy_step(
             }
             // A moved commit's vectors follow it through their foreign key.
             for row in &rows {
-                store::move_row(&tx, table, row, from, first, now)?;
+                store::move_row(&tx, table, row, from, first, Some(now))?;
             }
             add(&mut done, first, &table.name, rows.len() as u64);
         }

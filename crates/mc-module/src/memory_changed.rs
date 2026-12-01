@@ -61,10 +61,11 @@ pub(crate) fn event_declaration() -> subc_protocol::manifest::EventDeclaration {
 /// tables every memory write inserts into. A save inserts a memory; an
 /// update, archive, merge or delete, by an agent, the summarizer's second
 /// turn, a dreamer task or an owner command, records a journal entry and
-/// usually a history row; the move of a 0.49 project's rows logs each row it
-/// moves. SQLite never lowers these counters, not even when rows are deleted,
-/// and a transaction that rolls back leaves them as they were, so the sum
-/// rises with every committed memory change and survives restarts.
+/// usually a history row. Project moves log each memory; when this computer
+/// joins another fleet, one entry is enough for the other rows in a batch.
+/// SQLite never lowers these counters, even when rows are deleted, and a
+/// rollback leaves them as they were. The sum rises with each committed
+/// memory change and survives restarts.
 ///
 /// One sum covers every owner. An owner's revisions are therefore sparse,
 /// since other owners' writes raise the sum too, but they always increase:
