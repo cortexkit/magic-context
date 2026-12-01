@@ -182,3 +182,190 @@ async fn cleared_and_unknown_delivery_modes_leave_keep_sweep_enabled() {
         EditOp::Replace { mid, field, value, .. }
         if mid == "old-notice" && field == "text" && value == "[dropped §1§]")));
 }
+
+const OLD_CEILING: &str = "mc.ctx_reduce.ceiling.many.h2.v1";
+const NEW_CEILING: &str = "mc.ctx_reduce.ceiling.n0.h2.v2";
+const FALLBACK_LOG: &str = "the runner's plan predates this build's reminder templates";
+
+fn ceiling_transcript() -> Vec<Entry> {
+    use cortexkit_role_compaction::part::{ToolPart, ToolStatus};
+    use cortexkit_role_compaction::tokens::PartTokens;
+
+    let mut entries = vec![text(1, "task")];
+    for (ordinal, output) in [(2, 60_000), (3, 10_000), (4, 1_000), (5, 1_000), (6, 1_000)] {
+        let body = PartBody::Tool(ToolPart::new(
+            format!("c{ordinal}"),
+            "read",
+            json!({}),
+            ToolStatus::Completed,
+        ));
+        let mut part = Part::new("p", body).with_tag(ordinal);
+        part.tokens = Some(PartTokens::tool(1, output));
+        entries.push(Entry::new(
+            ordinal,
+            format!("m{ordinal}"),
+            Role::Assistant,
+            ordinal,
+            vec![part],
+        ));
+    }
+    entries
+}
+
+fn send_refusal(body: Value) -> crate::client::ClientError {
+    crate::transport::send_refusal_from_wire_for_test(&serde_json::to_vec(&body).unwrap())
+}
+
+fn template_refusal() -> crate::client::ClientError {
+    send_refusal(json!({"code":"invalid_params", "message":"cannot render",
+        "detail":{"field":"template"}}))
+}
+
+fn sent_ids(client: &Client) -> Vec<String> {
+    client
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            request
+                .delivery_order()
+                .unwrap()
+                .unwrap()
+                .template
+                .unwrap()
+                .id
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn fallback_is_cached_until_setup_or_one_monotonic_hour_and_logged_hourly() {
+    use std::time::Duration;
+
+    let (mut session, client, route, mut request, settings) = fixture();
+    let entries = ceiling_transcript();
+    session.index.extend_counted(entries.clone(), Some("test"));
+    request.newest = entries.last().map(cursor);
+    *client.entries.lock().unwrap() = entries;
+    let (_, logs) = crate::test_log::logged_async(async {
+        client
+            .send_refusals
+            .lock()
+            .unwrap()
+            .push_back(template_refusal());
+        session.remind(&client, &settings, false, false).await;
+        assert_eq!(sent_ids(&client), [NEW_CEILING, OLD_CEILING]);
+        assert!(session.nudges.ceiling_sent);
+
+        // Moving the history cut starts a new ceiling cycle; cached sends skip v2.
+        session.remind(&client, &settings, false, true).await;
+        assert_eq!(sent_ids(&client)[2..], [OLD_CEILING]);
+
+        session
+            .setup(&client, &settings, &route, &request, session.features)
+            .await;
+        client
+            .send_refusals
+            .lock()
+            .unwrap()
+            .push_back(template_refusal());
+        session.remind(&client, &settings, false, true).await;
+        assert_eq!(sent_ids(&client)[3..], [NEW_CEILING, OLD_CEILING]);
+
+        tokio::time::advance(Duration::from_secs(3_599)).await;
+        session.remind(&client, &settings, false, true).await;
+        assert_eq!(sent_ids(&client)[5..], [OLD_CEILING]);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        client
+            .send_refusals
+            .lock()
+            .unwrap()
+            .push_back(template_refusal());
+        session.remind(&client, &settings, false, true).await;
+        assert_eq!(sent_ids(&client)[6..], [NEW_CEILING, OLD_CEILING]);
+    })
+    .await;
+    assert_eq!(logs.matches(FALLBACK_LOG).count(), 2, "{logs}");
+    assert!(!logs.contains("session.send failed"), "{logs}");
+}
+
+#[tokio::test]
+async fn refused_v1_after_refused_v2_warns_and_does_not_mark_ceiling_sent() {
+    let (mut session, client, _, _, settings) = fixture();
+    session
+        .index
+        .extend_counted(ceiling_transcript(), Some("test"));
+    client.send_refusals.lock().unwrap().extend([
+        template_refusal(),
+        crate::client::ClientError::refused("blocked", "refused the v1 reminder"),
+    ]);
+    let (_, logs) =
+        crate::test_log::logged_async(session.remind(&client, &settings, false, false)).await;
+    assert_eq!(sent_ids(&client), [NEW_CEILING, OLD_CEILING]);
+    assert!(!session.nudges.ceiling_sent);
+    assert_eq!(logs.matches("session.send failed").count(), 1, "{logs}");
+    assert!(logs.contains("refused the v1 reminder"), "{logs}");
+}
+
+#[tokio::test]
+async fn detail_less_runner_messages_fall_back_only_on_invalid_params() {
+    for (code, message, detail, fallback) in [
+        (
+            "invalid_params",
+            "cannot render the sender's template: UnknownTemplate",
+            None,
+            true,
+        ),
+        (
+            "invalid_params",
+            "the send's template cannot render",
+            None,
+            true,
+        ),
+        (
+            "invalid_params",
+            "the send's template cannot render",
+            Some(json!({"field":"delivery"})),
+            false,
+        ),
+        (
+            "invalid_params",
+            "the send's template cannot render",
+            Some(json!({})),
+            false,
+        ),
+        (
+            "not_permitted",
+            "the send's template cannot render",
+            Some(json!({"field":"template"})),
+            false,
+        ),
+        ("invalid_params", "unknown delivery", None, false),
+    ] {
+        let (mut session, client, _, _, settings) = fixture();
+        session
+            .index
+            .extend_counted(ceiling_transcript(), Some("test"));
+        let mut body = json!({"code":code, "message":message});
+        if let Some(detail) = detail {
+            body["detail"] = detail;
+        }
+        client
+            .send_refusals
+            .lock()
+            .unwrap()
+            .push_back(send_refusal(body));
+        session.remind(&client, &settings, false, false).await;
+        assert_eq!(
+            sent_ids(&client),
+            if fallback {
+                vec![NEW_CEILING, OLD_CEILING]
+            } else {
+                vec![NEW_CEILING]
+            }
+        );
+        assert_eq!(session.nudges.ceiling_sent, fallback);
+    }
+}

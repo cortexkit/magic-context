@@ -141,6 +141,15 @@ fn run_module_cli(started: tokio::time::Instant) -> Result<(), Box<dyn Error + S
     if std::env::args().nth(1).as_deref() == Some("tag-floor") {
         return tag_floor();
     }
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--print-templates")
+    {
+        for line in mc_module::nudges::template_report() {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     if std::env::args().skip(1).any(|arg| arg == "--version") {
         println!("{}", mc_module::version_line());
         return Ok(());

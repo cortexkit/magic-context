@@ -37,6 +37,7 @@
 use std::collections::BTreeSet;
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 use cortexkit_role_compaction::part::PartBody;
 use cortexkit_role_compaction::read::Entry;
@@ -115,6 +116,67 @@ const BODIES: [(&str, &str); 5] = [
 ];
 const NOTICE_EXPLANATION: &str = " A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.";
 
+// Text and slots must not change while a runner can still hold a v1 plan.
+const V1_BODIES: [(&str, &str); 5] = [
+    (
+        "gentle",
+        "Housekeeping: {summary} are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.",
+    ),
+    (
+        "firm",
+        "{summary} are reclaimable. Make a ctx_reduce pass now over the outputs you've already used, then continue.",
+    ),
+    (
+        "urgent",
+        "{summary} are still unstamped. Call ctx_reduce now, before your next tool call, on every output you've already used.",
+    ),
+    (
+        "again",
+        "Still unstamped: {summary}. Stamp the ones you've used with ctx_reduce now.",
+    ),
+    (
+        "ceiling",
+        "Your next step: call ctx_reduce on the outputs you've already used ({summary}). Then continue your task.",
+    ),
+];
+
+fn reduce_templates_v1() -> Vec<Template> {
+    let integer = |min| Slot::Integer { min, max: SLOT_MAX };
+    let mut templates = Vec::new();
+    for (kind, body) in V1_BODIES {
+        for count in ["zero", "one", "many"] {
+            for hints in 0..=HINT_COUNT {
+                let mut slots = BTreeMap::from([("tokens_k".to_owned(), integer(0))]);
+                let outputs = match count {
+                    "zero" => "spent tool outputs",
+                    "one" => "1 spent tool output",
+                    _ => {
+                        slots.insert("count".into(), integer(2));
+                        "{count} spent tool outputs"
+                    }
+                };
+                let summary = format!("{outputs} (~{{tokens_k}}k tokens)");
+                let mut text =
+                    format!("<system-reminder>\n{}", body.replace("{summary}", &summary));
+                if hints > 0 {
+                    let names: Vec<String> = (0..hints).map(|i| format!("{{tag{i}}}")).collect();
+                    text.push_str(&format!("\noldest reclaimable: {}.", names.join(" · ")));
+                    for i in 0..hints {
+                        slots.insert(format!("tag{i}"), Slot::PartTag);
+                    }
+                }
+                text.push_str("\n</system-reminder>");
+                templates.push(Template::new(
+                    format!("mc.ctx_reduce.{kind}.{count}.h{hints}.v1"),
+                    text,
+                    slots,
+                ));
+            }
+        }
+    }
+    templates
+}
+
 /// Every template ck-mc sends, for the plan's `senders` entry.
 pub fn templates() -> Vec<Template> {
     let integer = |min| Slot::Integer { min, max: SLOT_MAX };
@@ -166,6 +228,7 @@ pub fn templates() -> Vec<Template> {
             ("freed".to_owned(), integer(0)),
         ]),
     ));
+    templates.extend(reduce_templates_v1());
     // The clock note rides the same sender entry. Its datetime slot needs a
     // runner declaring `template_datetime`; core leaves it out of the plans
     // of runners that don't (see `crate::clock_note`).
@@ -216,14 +279,32 @@ pub fn template_catalog() -> Vec<Value> {
         .collect()
 }
 
+/// The published template ids and digests, in placement-comparison order.
+pub fn template_report() -> Vec<String> {
+    let mut lines: Vec<_> = template_catalog()
+        .iter()
+        .map(|entry| {
+            let id = entry["id"].as_str().expect("template id");
+            let digest = entry["digest"].as_str().expect("template digest");
+            format!("{id} {digest}")
+        })
+        .collect();
+    lines.sort_unstable();
+    lines
+}
+
 /// A use of the template `id` with `slots`.
 fn template_use(id: &str, slots: Map<String, Value>) -> TemplateUse {
-    let digest = templates()
-        .iter()
-        .find(|template| template.id == id)
-        .map(template_digest)
-        .unwrap_or_else(|| panic!("unknown template {id}"));
-    TemplateUse::new(id, digest, slots)
+    static DIGESTS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
+        templates()
+            .into_iter()
+            .map(|template| {
+                let digest = template_digest(&template);
+                (template.id, digest)
+            })
+            .collect()
+    });
+    TemplateUse::new(id, &DIGESTS[id], slots)
 }
 
 /// The request to call `ctx_keep`: `usage` percent full, `freed` tokens.
@@ -413,9 +494,9 @@ pub struct State {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reminders {
     /// A reminder to ride the next tool result.
-    pub tool_result: Option<TemplateUse>,
+    pub tool_result: Option<&'static str>,
     /// A reminder to store as a notice message before the next request.
-    pub ceiling: Option<TemplateUse>,
+    pub ceiling: Option<&'static str>,
 }
 
 fn rank(level: Option<Level>) -> u8 {
@@ -467,8 +548,7 @@ impl State {
             return reminders;
         }
         if !self.ceiling_sent && measurement.at_ceiling() {
-            self.ceiling_sent = true;
-            reminders.ceiling = Some(reminder("ceiling", measurement));
+            reminders.ceiling = Some("ceiling");
         }
         let threshold = refire_tokens(measurement.t);
         if let Some(grace_u) = self.grace_u {
@@ -508,7 +588,7 @@ impl State {
                 (true, Level::Firm) => "firm",
                 (true, Level::Urgent) => "urgent",
             };
-            reminders.tool_result = Some(reminder(kind, measurement));
+            reminders.tool_result = Some(kind);
         }
         self.last_level = Some(level);
         self.last_u = measurement.u;
@@ -526,18 +606,29 @@ pub fn person_turns(entries: &[Entry]) -> u64 {
         .count() as u64
 }
 
+/// Slots both versions carry with the same values and limits.
+fn shared_reminder_slots(measurement: &Measurement) -> (Map<String, Value>, usize) {
+    let mut slots = Map::from_iter([(
+        "tokens_k".to_owned(),
+        json!(((measurement.u as f64 / 1_000.0).round() as i64).min(SLOT_MAX)),
+    )]);
+    let hints = measurement.hints.len().min(HINT_COUNT);
+    for (i, part) in measurement.hints.iter().take(hints).enumerate() {
+        slots.insert(
+            format!("tag{i}"),
+            serde_json::to_value(part).expect("part references serialize"),
+        );
+    }
+    (slots, hints)
+}
+
 /// The reminder of `kind` (one of [`BODIES`]) for this measurement.
-fn reminder(kind: &str, measurement: &Measurement) -> TemplateUse {
-    let mut slots = Map::from_iter([
-        (
-            "count".to_owned(),
-            json!(measurement.outputs.min(SLOT_MAX as usize)),
-        ),
-        (
-            "tokens_k".to_owned(),
-            json!(((measurement.u as f64 / 1_000.0).round() as i64).min(SLOT_MAX)),
-        ),
-    ]);
+pub(crate) fn reminder(kind: &str, measurement: &Measurement) -> TemplateUse {
+    let (mut slots, hints) = shared_reminder_slots(measurement);
+    slots.insert(
+        "count".into(),
+        json!(measurement.outputs.min(SLOT_MAX as usize)),
+    );
     let variant = if measurement.notices == 0 {
         "n0"
     } else {
@@ -547,15 +638,25 @@ fn reminder(kind: &str, measurement: &Measurement) -> TemplateUse {
         );
         "n1"
     };
-    let hints = measurement.hints.len().min(HINT_COUNT);
-    for (i, part) in measurement.hints.iter().take(hints).enumerate() {
-        slots.insert(
-            format!("tag{i}"),
-            serde_json::to_value(part).expect("part references serialize"),
-        );
-    }
     template_use(
         &format!("mc.ctx_reduce.{kind}.{variant}.h{hints}.v2"),
+        slots,
+    )
+}
+
+/// The same reminder as an older runner plan renders it.
+pub(crate) fn reminder_v1(kind: &str, measurement: &Measurement) -> TemplateUse {
+    let (mut slots, hints) = shared_reminder_slots(measurement);
+    let variant = match measurement.outputs {
+        0 => "zero",
+        1 => "one",
+        outputs => {
+            slots.insert("count".into(), json!(outputs.min(SLOT_MAX as usize)));
+            "many"
+        }
+    };
+    template_use(
+        &format!("mc.ctx_reduce.{kind}.{variant}.h{hints}.v1"),
         slots,
     )
 }
@@ -663,9 +764,11 @@ mod tests {
             .including(&[("m2".into(), "p".into()), ("m3".into(), "p".into())]);
         let measurement = measure_entries(entries, &edited);
         let send = State::default().decide(&measurement, false, 1, false);
-        let template = send
-            .tool_result
-            .expect("the notices raise an urgent reminder");
+        let template = reminder(
+            send.tool_result
+                .expect("the notices raise an urgent reminder"),
+            &measurement,
+        );
         let actual =
             cortexkit_role_llm_runner::delivery_order::render(&templates(), &template, |part| {
                 [(8, "m8"), (7, "m7"), (9, "m9")]
@@ -772,9 +875,11 @@ mod tests {
             assert_eq!(measurement.u, u);
             assert_eq!(measurement.level(), level);
             let sends = state.decide(&measurement, false, 1, false);
-            let kind = |send: &TemplateUse| send.id.split('.').nth(2).unwrap().to_owned();
-            assert_eq!(sends.tool_result.as_ref().map(kind).as_deref(), tool_result);
-            assert_eq!(sends.ceiling.as_ref().map(kind).as_deref(), ceiling);
+            assert_eq!(sends.tool_result, tool_result);
+            assert_eq!(sends.ceiling, ceiling);
+            if sends.ceiling.is_some() {
+                state.ceiling_sent = true;
+            }
         }
     }
 
@@ -951,6 +1056,69 @@ mod tests {
     }
 
     #[test]
+    fn published_v1_reduce_templates_match_the_frozen_id_and_digest_list() {
+        let mut actual: Vec<_> = templates()
+            .iter()
+            .filter(|t| t.id.starts_with("mc.ctx_reduce.") && t.id.ends_with(".v1"))
+            .map(|t| format!("{} {}", t.id, template_digest(t)))
+            .collect();
+        actual.sort_unstable();
+        let pinned = include_str!("../testdata/reduce-reminder-v1-pins.txt");
+        assert_eq!(pinned.lines().count(), 75);
+        assert_eq!(
+            actual.len(),
+            75,
+            "all historical reduce templates are published"
+        );
+        assert_eq!(actual.join("\n") + "\n", pinned);
+    }
+
+    #[test]
+    fn every_v2_reduce_reminder_has_a_renderable_v1_counterpart() {
+        use cortexkit_role_llm_runner::delivery_order::render;
+
+        let old_plan: Vec<_> = templates()
+            .into_iter()
+            .filter(|t| t.id.starts_with("mc.ctx_reduce.") && t.id.ends_with(".v1"))
+            .collect();
+        for kind in ["gentle", "firm", "urgent", "again", "ceiling"] {
+            for notices in [0, 3] {
+                for (outputs, count, text) in [
+                    (0, "zero", "spent tool outputs"),
+                    (1, "one", "1 spent tool output"),
+                    (7, "many", "7 spent tool outputs"),
+                ] {
+                    for hints in 0..=4 {
+                        let measurement = Measurement {
+                            t: 100_000,
+                            u: 42_500,
+                            outputs,
+                            notices,
+                            hints: (0..hints)
+                                .map(|i| PartRef::new("message", format!("part-{i}")))
+                                .collect(),
+                        };
+                        let v2 = reminder(kind, &measurement);
+                        let v1 = reminder_v1(kind, &measurement);
+                        assert_eq!(v1.id, format!("mc.ctx_reduce.{kind}.{count}.h{hints}.v1"));
+                        assert_eq!(v1.slots["tokens_k"], v2.slots["tokens_k"]);
+                        assert!(!v1.slots.contains_key("notices"));
+                        for i in 0..hints {
+                            assert_eq!(v1.slots[&format!("tag{i}")], v2.slots[&format!("tag{i}")]);
+                        }
+                        let rendered = render(&old_plan, &v1, |_| Some(12)).unwrap();
+                        assert!(
+                            rendered.contains(&format!("{text} (~43k tokens)")),
+                            "{rendered}"
+                        );
+                        assert_eq!(rendered.matches("§12§").count(), hints);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_template_is_a_valid_plan_template() {
         let sender = plan_sender();
         let Value::Object(plan) = json!({"senders": [sender]}) else {
@@ -1016,8 +1184,12 @@ mod tests {
     fn a_rising_band_fires_once_and_regrowth_needs_turns() {
         let mut state = State::default();
         let first = state.decide(&at(30_000, 100_000), false, 1, false);
-        assert!(text(first.tool_result)
-            .contains("Housekeeping: ~30k tokens (outputs: 3) are reclaimable."));
+        assert!(text(
+            first
+                .tool_result
+                .map(|kind| reminder(kind, &at(30_000, 100_000)))
+        )
+        .contains("Housekeeping: ~30k tokens (outputs: 3) are reclaimable."));
         assert_eq!(
             state.decide(&at(31_000, 100_000), false, 1, false),
             Reminders::default()
@@ -1028,7 +1200,12 @@ mod tests {
             Reminders::default()
         );
         let again = state.decide(&at(56_000, 200_000), false, 6, false);
-        assert!(text(again.tool_result).contains("Still unstamped"));
+        assert!(text(
+            again
+                .tool_result
+                .map(|kind| reminder(kind, &at(56_000, 200_000)))
+        )
+        .contains("Still unstamped"));
     }
 
     #[test]
@@ -1061,7 +1238,12 @@ mod tests {
             Reminders::default()
         );
         let after = state.decide(&at(75_000, 125_000), false, 9, false);
-        assert!(text(after.tool_result).contains("Call ctx_reduce now"));
+        assert!(text(
+            after
+                .tool_result
+                .map(|kind| reminder(kind, &at(75_000, 125_000)))
+        )
+        .contains("Call ctx_reduce now"));
     }
 
     #[test]
@@ -1069,10 +1251,11 @@ mod tests {
         let mut state = State::default();
         let first = state.decide(&at(80_000, 100_000), false, 1, false);
         assert_eq!(
-            text(first.ceiling),
+            text(first.ceiling.map(|kind| reminder(kind, &at(80_000, 100_000)))),
             "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable: ~80k tokens (outputs: 3). Then continue your task.\nreclaimable, for example: §12§.\n</system-reminder>"
         );
         assert_eq!(first.tool_result, None);
+        state.ceiling_sent = true;
         assert_eq!(
             state.decide(&at(90_000, 110_000), false, 9, false).ceiling,
             None

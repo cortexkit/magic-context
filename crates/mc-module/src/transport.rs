@@ -3340,6 +3340,7 @@ fn call_error(method: &str, error: &subc_client_rs::CallError) -> ClientError {
         },
         code,
         detail: refusal.and_then(|body| body.detail.clone()),
+        refusal_message: refusal.map(|body| body.message.clone()),
         // A request may have reached the runner when the client wrote it and
         // saw no answer (`OutcomeUnknown`), and also when a `NotSent` can't
         // prove it stayed unsent (`never_forwarded() == Some(false)`: the

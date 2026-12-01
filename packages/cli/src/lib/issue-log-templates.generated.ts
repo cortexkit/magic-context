@@ -645,6 +645,7 @@ const TEMPLATE_DATA = [
 "ck-mc: session: no answer to a view, which the runner may hold; waiting for the runner's next report",
 "ck-mc: session: runner refused a view with cut_before_numbers at an entry ck-mc's index doesn't hold",
 "ck-mc: session: the project's workspace changed; the head shows the change at its next memory update",
+"ck-mc: session: the runner's plan predates this build's reminder templates; sending the earlier form",
 "edit admission: held lane=served_prefix reason=first kept message is absent from record held_edits=1",
 "Pi deferred-history drain skipped: m[0]/m[1] used a contention fallback; preserving deferred signals",
 "historian publish stage: stage=publish-txn status=discarded elapsed=\x01ms reason=compartment_lease_lost",

@@ -5,7 +5,7 @@ set -euo pipefail
 finished=0
 umask 077
 
-usage() { echo "usage: $0 [--dry-run] [--no-restart] [--require-epochs-unchanged] [--tool-pins-reviewed] [--tool-schemas-changed] [--source-ref REF] STAGED_BINARY" >&2; exit 2; }
+usage() { echo "usage: $0 [--dry-run] [--no-restart] [--require-epochs-unchanged] [--tool-pins-reviewed] [--tool-schemas-changed] [--retire-templates] [--source-ref REF] STAGED_BINARY" >&2; exit 2; }
 die() { echo "place-ck-mc: $*" >&2; exit 1; }
 dry_run=0
 # --no-restart places and checks the file and stops there. It is for a window in
@@ -21,6 +21,7 @@ require_epochs=0
 # too old to report its pins, after comparing them by hand.
 tool_pins_reviewed=0
 tool_schemas_changed=0
+retire_templates=0
 source_ref=
 staged=
 shared_staging=${CK_STAGING:-$HOME/.local/share/cortexkit/staging}
@@ -31,6 +32,7 @@ while (($#)); do
         --require-epochs-unchanged) require_epochs=1 ;;
         --tool-pins-reviewed) tool_pins_reviewed=1 ;;
         --tool-schemas-changed) tool_schemas_changed=1 ;;
+        --retire-templates) retire_templates=1 ;;
         --source-ref) (($# >= 2)) || usage; source_ref=$2; shift ;;
         --*) usage ;;
         *) [[ -z "$staged" ]] || usage; staged=$1 ;;
@@ -311,6 +313,45 @@ PY
 else
     ((tool_pins_reviewed)) || die "deployed build can't report its tool pins: compare the ctx_* tool schemas of both builds by hand, then pass --tool-pins-reviewed"
     echo "tool pins: deployed build predates --print-tool-pins; compared by hand (--tool-pins-reviewed)"
+fi
+# Running sessions keep the template ids and digests from their plans. Only
+# probe a deployed build whose source actually dispatches the flag.
+template_flag=--print-templates
+read_templates() {
+    local list
+    # An older staged candidate would serve on an unknown flag alone. The
+    # version fallback exits without opening stores and is not a template list.
+    list=$("$1" "$template_flag" --version 2>/dev/null) || return 1
+    awk 'NF != 2 || $2 !~ /^[0-9a-f]+$/ || ids[$1]++ { bad = 1 }
+         END { exit (NR == 0 || bad) }' <<<"$list" || return 1
+    printf '%s\n' "$list"
+}
+if ! staged_templates=$(read_templates "$staged"); then
+    echo "templates: staged build cannot list its templates" >&2
+    die "staged binary must report its templates"
+fi
+if deployed_main=$(git show "$deployed_sha:crates/mc-module/src/main.rs" 2>/dev/null) &&
+    grep -Fqx "        .any(|arg| arg == \"$template_flag\")" <<<"$deployed_main"; then
+    if ! deployed_templates=$(read_templates "$deployed"); then
+        echo "templates: deployed build failed to list its templates" >&2
+        die "cannot compare the deployed and staged templates"
+    fi
+    dropped_templates=$(python3 - "$deployed_templates" "$staged_templates" <<'PY'
+import sys
+deployed, staged = (dict(line.split() for line in text.splitlines()) for text in sys.argv[1:])
+print(", ".join(sorted(id for id, digest in deployed.items() if staged.get(id) != digest)))
+PY
+) || die "cannot compare templates"
+    if [[ -z "$dropped_templates" ]]; then
+        echo "templates: every template the deployed build publishes is still published"
+    elif ((retire_templates)); then
+        echo "templates: staged build drops or changes $dropped_templates (allowed by --retire-templates)"
+    else
+        echo "templates: staged build drops or changes $dropped_templates" >&2
+        die "running sessions can still hold these templates: keep them or pass --retire-templates when those sessions have ended"
+    fi
+else
+    echo "templates: the deployed build cannot list its templates; check skipped"
 fi
 # Require both build revisions locally; guessing an unavailable epoch could hide a change.
 epochs() {
