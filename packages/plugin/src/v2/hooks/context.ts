@@ -701,6 +701,7 @@ export async function cacheV2SessionDirectory(
 interface V2ContextPass {
     sessionID: SessionContext["sessionID"];
     refused: boolean;
+    checkpointSequence?: number;
     storageNoticeWake?: boolean;
     recoveredCheckpointID?: string;
     nativeReplayCheckpointID?: string;
@@ -2941,6 +2942,7 @@ async function setupContext(
                     permitted,
                     foldedInstructionIDs.get(sessionID),
                     covered,
+                    contextPass.getStore()?.checkpointSequence,
                 ),
             compactionOff,
             // OpenCode 2 reads `session_message`, which numbers the same
@@ -3527,6 +3529,7 @@ async function setupContext(
             try {
                 syntheticIDs = await readSyntheticProvenance(reader, draft.messages);
                 const cut = reader.latestCompaction(draft.sessionID);
+                if (!rustModeModuleClient) pass.checkpointSequence = cut?.seq;
                 if (nativeFoldReplay)
                     draftSourceIdentity = await nativeFoldReplay.observeSource(
                         draft.sessionID,

@@ -45,6 +45,18 @@ export function setCoveredInstructionSupersessionEnabledForTests(value: boolean)
 
 export type SupersessionRow = StoreRow;
 
+function isMarkedInstructionUpdate(row: SupersessionRow): boolean {
+    const metadata = row.data.metadata;
+    const sources = metadata?.instructionSources;
+    return (
+        row.type === "system" &&
+        metadata?.notice === "instructions" &&
+        Array.isArray(sources) &&
+        sources.length > 0 &&
+        sources.every((source) => typeof source === "string" && source.length > 0)
+    );
+}
+
 /**
  * Persisted instruction-retirement decisions use store identity, never
  * instruction text. `covered` holds the instruction rows the history summary
@@ -61,6 +73,7 @@ export function reclaimInstructionRows(
     permitted: boolean,
     folded: ReadonlySet<string> = new Set(),
     covered: readonly MessageLike[] = [],
+    checkpointSequence?: number,
 ): HostRowReclaim {
     const instructionRows = (list: readonly MessageLike[]) =>
         list.flatMap((message) => {
@@ -86,6 +99,15 @@ export function reclaimInstructionRows(
     const selected = permitted
         ? supersededInstructionIDs(rows.map(({ row }) => row))
         : new Set<string>();
+    // Completing a host checkpoint re-renders the system prompt from the
+    // current instructions. Retire the now-redundant updates only on a pass
+    // that may also remove any signed thinking whose prefix they were in.
+    if (permitted && checkpointSequence !== undefined) {
+        for (const { row } of rows) {
+            if (row.seq < checkpointSequence && isMarkedInstructionUpdate(row))
+                selected.add(row.id);
+        }
+    }
     const newlyRetired = new Set([...selected].filter((id) => !retired.has(id)));
     const omitted = new Set([...retired, ...newlyRetired]);
     const omits = (message: MessageLike, id: string) =>
