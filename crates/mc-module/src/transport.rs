@@ -3382,11 +3382,13 @@ pub(crate) fn decode_tool_catalog(
 
 #[cfg(test)]
 pub(crate) fn send_refusal_from_wire_for_test(body: &[u8]) -> ClientError {
+    runner_refusal_from_wire_for_test(ops::SESSION_SEND, body)
+}
+
+#[cfg(test)]
+pub(crate) fn runner_refusal_from_wire_for_test(method: &str, body: &[u8]) -> ClientError {
     let refusal = serde_json::from_slice(body).expect("a typed module error body");
-    call_error(
-        ops::SESSION_SEND,
-        &subc_client_rs::CallError::Module(refusal),
-    )
+    call_error(method, &subc_client_rs::CallError::Module(refusal))
 }
 
 /// Whether a failed call may have reached the runner, from what the client

@@ -1,0 +1,25 @@
+{
+  "final_message": {
+    "mid": "g9d8cf257769e1981.6",
+    "ordinal": 2,
+    "text": "the whole answer"
+  },
+  "run_id": "r1",
+  "state": "completed",
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 100,
+        "model": "m",
+        "output_tokens": 20,
+        "provider": "stub",
+        "steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "steps": 1,
+    "unreported_steps": 0
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "error": {
+    "class": "permanent",
+    "message": "restarts cut model step 1 of this run 3 times in a row; broca sends a step cut by a restart again at most twice",
+    "provider_code": "restart_loop"
+  },
+  "indeterminate_tool_calls": [],
+  "reason": "restart_loop",
+  "retries_used": 0,
+  "state": "interrupted",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

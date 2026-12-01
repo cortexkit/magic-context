@@ -1,0 +1,22 @@
+{
+  "final_step_finish_reason": "stop",
+  "retries_used": 0,
+  "state": "completed",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [
+      {
+        "input_tokens": 100,
+        "model": "m",
+        "output_tokens": 20,
+        "provider": "stub",
+        "steps": 1,
+        "unreported_steps": 0
+      }
+    ],
+    "input_tokens": 100,
+    "output_tokens": 20,
+    "steps": 1,
+    "unreported_steps": 0
+  }
+}

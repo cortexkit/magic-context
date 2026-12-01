@@ -1,0 +1,142 @@
+[
+  {
+    "cursor": {
+      "sub_index": 0,
+      "wal_seq": 3
+    },
+    "kind": "control",
+    "unit": {
+      "run_id": "r1",
+      "type": "run_started"
+    }
+  },
+  {
+    "cursor": {
+      "sub_index": 0,
+      "wal_seq": 5
+    },
+    "kind": "control",
+    "unit": {
+      "mid": "g9d8cf257769e1981.5",
+      "type": "message_boundary"
+    }
+  },
+  {
+    "cursor": {
+      "sub_index": 1,
+      "wal_seq": 5
+    },
+    "kind": "control",
+    "unit": {
+      "mid": "g9d8cf257769e1981.5",
+      "type": "message_boundary"
+    }
+  },
+  {
+    "cursor": {
+      "sub_index": 0,
+      "wal_seq": 6
+    },
+    "kind": "control",
+    "unit": {
+      "step_id": 1,
+      "type": "step_started"
+    }
+  },
+  {
+    "cursor": {
+      "sub_index": 0,
+      "wal_seq": 7
+    },
+    "kind": "control",
+    "unit": {
+      "awaits": {
+        "party": "runner",
+        "reason": "restart",
+        "since_ms": 1796146292872
+      },
+      "reason": "restart",
+      "run_id": "r1",
+      "type": "paused"
+    }
+  },
+  {
+    "event": {
+      "type": "display_reset"
+    },
+    "kind": "display"
+  },
+  {
+    "event": {
+      "delta": "the whole answer",
+      "message_id": "a1",
+      "mid": "g9d8cf257769e1981.6",
+      "type": "text_delta"
+    },
+    "kind": "display"
+  },
+  {
+    "cursor": {
+      "sub_index": 0,
+      "wal_seq": 10
+    },
+    "kind": "control",
+    "unit": {
+      "step_id": 1,
+      "type": "step_started"
+    }
+  },
+  {
+    "cursor": {
+      "sub_index": 0,
+      "wal_seq": 12
+    },
+    "kind": "control",
+    "unit": {
+      "message": {
+        "content": [
+          {
+            "text": "the whole answer",
+            "type": "text"
+          }
+        ],
+        "message_id": "a1"
+      },
+      "type": "assistant_message"
+    }
+  },
+  {
+    "cursor": {
+      "sub_index": 1,
+      "wal_seq": 12
+    },
+    "kind": "control",
+    "unit": {
+      "finish_reason": "stop",
+      "step_id": 1,
+      "type": "step_finished",
+      "usage": {
+        "input_tokens": 100,
+        "output_tokens": 20
+      }
+    }
+  },
+  {
+    "cursor": {
+      "sub_index": 0,
+      "wal_seq": 14
+    },
+    "kind": "control",
+    "unit": {
+      "final_step_finish_reason": "stop",
+      "reason": "completed",
+      "retries_used": 0,
+      "run_id": "r1",
+      "type": "run_finished",
+      "usage": {
+        "input_tokens": 100,
+        "output_tokens": 20
+      }
+    }
+  }
+]

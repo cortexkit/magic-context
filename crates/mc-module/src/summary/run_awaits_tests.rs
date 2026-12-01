@@ -24,8 +24,11 @@ struct Runner {
     base: account_wait_send_tests::Client,
     results: Mutex<VecDeque<RunResult>>,
     status: Option<RunStatus>,
+    result_refusal: Option<ClientError>,
+    status_refusal: Option<ClientError>,
     cancels: bool,
     cancelled: Mutex<usize>,
+    cancel_calls: Mutex<Vec<(String, tokio::time::Instant)>>,
     sends: Mutex<usize>,
     reads: Mutex<usize>,
     failed_reads: usize,
@@ -35,6 +38,7 @@ struct Runner {
     send_answers: Mutex<VecDeque<Result<SendReply, ClientError>>>,
     sent_ids: Mutex<Vec<String>>,
     polled_ids: Mutex<Vec<String>>,
+    status_ids: Mutex<Vec<Option<String>>>,
     withdrawn: Mutex<Vec<String>>,
     select_delay: Duration,
     report_delay: Duration,
@@ -48,8 +52,11 @@ impl Runner {
             ),
             results: Mutex::new(VecDeque::from([result])),
             status: None,
+            result_refusal: None,
+            status_refusal: None,
             cancels: true,
             cancelled: Mutex::new(0),
+            cancel_calls: Mutex::default(),
             sends: Mutex::new(0),
             reads: Mutex::new(0),
             failed_reads: 0,
@@ -59,6 +66,7 @@ impl Runner {
             send_answers: Mutex::default(),
             sent_ids: Mutex::default(),
             polled_ids: Mutex::default(),
+            status_ids: Mutex::default(),
             withdrawn: Mutex::new(Vec::new()),
             select_delay: Duration::ZERO,
             report_delay: Duration::ZERO,
@@ -125,6 +133,9 @@ impl RunnerClient for Runner {
         if *reads <= self.failed_reads {
             return Err(ClientError::new("result temporarily unavailable"));
         }
+        if let Some(refusal) = &self.result_refusal {
+            return Err(refusal.clone());
+        }
         let mut results = self.results.lock().unwrap();
         if results.len() > 1 {
             Ok(results.pop_front().unwrap())
@@ -132,16 +143,28 @@ impl RunnerClient for Runner {
             Ok(results.front().unwrap().clone())
         }
     }
-    async fn child_status(&self, _: &Child, _: RunStatusRequest) -> Result<RunStatus, ClientError> {
+    async fn child_status(
+        &self,
+        _: &Child,
+        request: RunStatusRequest,
+    ) -> Result<RunStatus, ClientError> {
+        self.status_ids.lock().unwrap().push(request.run_id);
         assert!(
             *self.cancelled.lock().unwrap() < *self.sends.lock().unwrap(),
             "status must precede cancellation of this send's run"
         );
+        if let Some(refusal) = &self.status_refusal {
+            return Err(refusal.clone());
+        }
         self.status
             .clone()
             .ok_or_else(|| ClientError::new("no status"))
     }
-    async fn cancel_child_run(&self, _: &Child, _: &str) -> Result<bool, ClientError> {
+    async fn cancel_child_run(&self, _: &Child, run_id: &str) -> Result<bool, ClientError> {
+        self.cancel_calls
+            .lock()
+            .unwrap()
+            .push((run_id.into(), tokio::time::Instant::now()));
         if self.cancels {
             *self.cancelled.lock().unwrap() += 1;
         }
@@ -155,6 +178,8 @@ impl RunnerClient for Runner {
 
 #[path = "capacity_refusal_tests.rs"]
 mod capacity_refusal_tests;
+#[path = "restart_resume_tests.rs"]
+mod restart_resume_tests;
 
 impl Router for Runner {
     async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {

@@ -1,0 +1,85 @@
+[
+  {
+    "cursor": {
+      "sub_index": 0,
+      "wal_seq": 3
+    },
+    "kind": "control",
+    "unit": {
+      "run_id": "r1",
+      "type": "run_started"
+    }
+  },
+  {
+    "cursor": {
+      "sub_index": 0,
+      "wal_seq": 5
+    },
+    "kind": "control",
+    "unit": {
+      "mid": "g9d8cf257769e1981.5",
+      "type": "message_boundary"
+    }
+  },
+  {
+    "cursor": {
+      "sub_index": 1,
+      "wal_seq": 5
+    },
+    "kind": "control",
+    "unit": {
+      "mid": "g9d8cf257769e1981.5",
+      "type": "message_boundary"
+    }
+  },
+  {
+    "event": {
+      "type": "display_reset"
+    },
+    "kind": "display"
+  },
+  {
+    "event": {
+      "delta": "{\"pa",
+      "mid": "g9d8cf257769e1981.6",
+      "tool_call_id": "cut-call",
+      "tool_name": "read",
+      "type": "tool_input_delta"
+    },
+    "kind": "display"
+  },
+  {
+    "event": {
+      "type": "display_reset"
+    },
+    "kind": "display"
+  },
+  {
+    "cursor": {
+      "sub_index": 0,
+      "wal_seq": 6
+    },
+    "kind": "control",
+    "unit": {
+      "step_id": 1,
+      "type": "step_started"
+    }
+  },
+  {
+    "cursor": {
+      "sub_index": 0,
+      "wal_seq": 7
+    },
+    "kind": "control",
+    "unit": {
+      "awaits": {
+        "party": "runner",
+        "reason": "restart",
+        "since_ms": 1796146292872
+      },
+      "reason": "restart",
+      "run_id": "r1",
+      "type": "paused"
+    }
+  }
+]

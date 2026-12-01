@@ -1,0 +1,10 @@
+{
+  "reason": "restart",
+  "run_id": "r1",
+  "state": "paused",
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

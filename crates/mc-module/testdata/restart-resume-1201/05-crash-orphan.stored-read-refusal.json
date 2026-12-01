@@ -1,0 +1,5 @@
+{
+  "class": "transient",
+  "message": "run_end_unrecorded: the run r1 was cut off before its end was recorded; the session's next open records it",
+  "serve_error": "Open"
+}
