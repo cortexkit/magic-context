@@ -258,7 +258,9 @@ async fn fallback_is_cached_until_setup_or_one_monotonic_hour_and_logged_hourly(
         assert_eq!(sent_ids(&client), [NEW_CEILING, OLD_CEILING]);
         assert!(session.nudges.ceiling_sent);
 
-        // Moving the history cut starts a new ceiling cycle; cached sends skip v2.
+        // When the point before which summaries replace raw messages moves
+        // (the last argument), a new ceiling cycle starts. The session still
+        // remembers the refusal, so it sends the v1 form without trying v2.
         session.remind(&client, &settings, false, true).await;
         assert_eq!(sent_ids(&client)[2..], [OLD_CEILING]);
 

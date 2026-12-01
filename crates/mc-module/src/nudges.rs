@@ -279,7 +279,8 @@ pub fn template_catalog() -> Vec<Value> {
         .collect()
 }
 
-/// The published template ids and digests, in placement-comparison order.
+/// One `<id> <digest>` line per published template, sorted by id. The
+/// placement script compares this list between the live and the new build.
 pub fn template_report() -> Vec<String> {
     let mut lines: Vec<_> = template_catalog()
         .iter()

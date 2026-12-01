@@ -428,8 +428,10 @@ esac
 ''')
         (self.bin / "ck-mc").write_bytes(old.read_bytes())
         self.env["FAKE_STARTED"] = str(Path(self.tmp.name) / "started")
-        # Its revision predates the commit that added the flag.
+        # Its revision predates the commits that added the reporting flags, so
+        # its source shows no template dispatch either.
         self.env["PLACE_CK_MC_TOOL_PINS_COMMIT"] = NEW
+        self.env["FAKE_TEMPLATE_DISPATCH"] = "unavailable"
         run = self.run_script()
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("--tool-pins-reviewed", run.stderr)
