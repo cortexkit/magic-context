@@ -15,6 +15,7 @@ import { isTransientPiStorageError } from "./pi-lkg";
 import { piMessagesWithWireImages } from "./strip-processed-images-pi";
 import {
 	PI_IMAGE_TOKENS,
+	type PiMessageTokenCounts,
 	piFitMessageBytesPricingImages,
 	type TokenizePiMessagesOptions,
 	tokenizePiMessages,
@@ -138,6 +139,24 @@ function piSentMeasuredPrefix(
 		...measuredPrefix,
 		appendedMessages: piSentMessages(measuredPrefix.appendedMessages, observed),
 	};
+}
+
+/** Price tokenizer counts in provider units for both pressure and admission. */
+export function pricePiTokenCounts(
+	counts: PiMessageTokenCounts,
+	calibration: DecisionCalibration,
+	envelope?: Pick<PiFitEnvelope, "systemTokens" | "toolDefinitionTokens">,
+	fit = false,
+): number {
+	return providerMass(
+		{
+			system: envelope?.systemTokens ?? 0,
+			tools: (envelope?.toolDefinitionTokens ?? 0) + counts.toolCall,
+			prose: counts.conversation,
+		},
+		calibration,
+		fit,
+	);
 }
 
 /** Require current system/tool counts for an estimate. Missing metadata alone
@@ -363,15 +382,7 @@ export function estimatePiOutgoingInputTokens(
 	// Refusal-grade evidence must instead use this route's measured model seed,
 	// never the unknown-model fit multiplier.
 	const refusalCalibration = calibrationForModelKey(observed.modelKey);
-	const tokens = providerMass(
-		{
-			system: observed.systemTokens,
-			tools: observed.toolDefinitionTokens + raw.toolCall,
-			prose: raw.conversation,
-		},
-		calibration,
-		true,
-	);
+	const tokens = pricePiTokenCounts(raw, calibration, observed, true);
 	const refusalGrade =
 		Number.isFinite(tokens) &&
 		!hasImages &&
