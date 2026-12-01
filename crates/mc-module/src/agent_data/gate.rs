@@ -33,6 +33,9 @@ pub struct Gated {
     /// unreadable, so no cut is known.
     pub cut: Option<String>,
     pub message: String,
+    /// The chat is held because its agent was retired and its rows are being
+    /// deleted, not by a move.
+    pub deleting: bool,
     /// `{"cut": ...}` for a moving session. For a moved one, `{"holder":
     /// ...}` naming the receiving computer's box id when the release named
     /// one, and `{}` when it named none. Nothing for an unreadable journal.
@@ -82,12 +85,28 @@ struct Index {
     holds: HashMap<String, Vec<Hold>>,
 }
 
+/// A chat held while a retire deletes its rows ([`crate::retire`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Deleting {
+    runner: String,
+    harness: String,
+    /// The delete reaches the `context.db` rows every runner of this harness
+    /// and id shares, so reads that name no runner are refused too. False
+    /// when another runner's chat shares them and they stay.
+    shared_rows: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Gate {
     /// False while the journal was read and names no held session, so a
     /// check is this one load and nothing else.
     any: AtomicBool,
     index: RwLock<Index>,
+    /// False while no chat is being deleted.
+    any_deleting: AtomicBool,
+    /// Chats being deleted, by chat id. Kept apart from the journal's holds,
+    /// which [`Self::rebuild`] replaces.
+    deleting: RwLock<HashMap<String, Vec<Deleting>>>,
 }
 
 impl Gate {
@@ -111,27 +130,99 @@ impl Gate {
     /// refuses. `None` while the journal can't be read, which holds every
     /// session.
     pub fn held_sessions(&self) -> Option<Vec<(String, String)>> {
+        let mut held = Vec::new();
+        if self.any_deleting.load(Ordering::Acquire) {
+            let deleting = self.deleting.read().expect("agent-data gate");
+            for (session, holds) in deleting.iter() {
+                held.extend(
+                    holds
+                        .iter()
+                        .filter(|hold| hold.shared_rows)
+                        .map(|hold| (hold.harness.clone(), session.clone())),
+                );
+            }
+        }
         if !self.any.load(Ordering::Acquire) {
-            return Some(Vec::new());
+            return Some(held);
         }
         let index = self.index.read().expect("agent-data gate");
         if index.unreadable.is_some() {
             return None;
         }
-        Some(
-            index
-                .holds
+        held.extend(index.holds.iter().flat_map(|(session, holds)| {
+            holds
                 .iter()
-                .flat_map(|(session, holds)| {
-                    holds
-                        .iter()
-                        .map(move |hold| (hold.harness.clone(), session.clone()))
-                })
-                .collect(),
-        )
+                .map(move |hold| (hold.harness.clone(), session.clone()))
+        }));
+        Some(held)
     }
 
     fn check_with(&self, harness: &str, session: &str, runner: Option<&str>) -> Result<(), Gated> {
+        self.check_moves(harness, session, runner)?;
+        self.check_deleting(harness, session, runner)
+    }
+
+    /// [`Self::check_any_runner`] for move holds only, ignoring chats held
+    /// because they are being deleted.
+    pub fn check_moves_any_runner(&self, harness: &str, session: &str) -> Result<(), Gated> {
+        self.check_moves(harness, session, None)
+    }
+
+    fn check_deleting(&self, harness: &str, session: &str, runner: Option<&str>) -> Result<(), Gated> {
+        if !self.any_deleting.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let deleting = self.deleting.read().expect("agent-data gate");
+        let held = deleting.get(session).is_some_and(|holds| {
+            holds.iter().any(|hold| {
+                hold.harness == harness
+                    && match runner {
+                        Some(runner) => hold.runner == runner,
+                        None => hold.shared_rows,
+                    }
+            })
+        });
+        if !held {
+            return Ok(());
+        }
+        Err(Gated {
+            code: SESSION_MOVING,
+            cut: None,
+            message: format!(
+                "Session {harness}/{session} is being deleted because its agent was retired; it is served again only as a new chat once the delete has finished."
+            ),
+            deleting: true,
+            detail: Some(json!({"deleting": true})),
+        })
+    }
+
+    /// Hold the chat while a retire deletes its rows; `shared_rows` says
+    /// the delete reaches the rows every runner of its harness and id shares.
+    pub fn hold_deleting(&self, key: &SessionRef, shared_rows: bool) {
+        let mut deleting = self.deleting.write().expect("agent-data gate");
+        let holds = deleting.entry(key.session.clone()).or_default();
+        holds.retain(|hold| !(hold.runner == key.runner && hold.harness == key.harness));
+        holds.push(Deleting {
+            runner: key.runner.clone(),
+            harness: key.harness.clone(),
+            shared_rows,
+        });
+        self.any_deleting.store(true, Ordering::Release);
+    }
+
+    /// Stop holding the chat: its delete has finished.
+    pub fn release_deleting(&self, key: &SessionRef) {
+        let mut deleting = self.deleting.write().expect("agent-data gate");
+        if let Some(holds) = deleting.get_mut(&key.session) {
+            holds.retain(|hold| !(hold.runner == key.runner && hold.harness == key.harness));
+            if holds.is_empty() {
+                deleting.remove(&key.session);
+            }
+        }
+        self.any_deleting.store(!deleting.is_empty(), Ordering::Release);
+    }
+
+    fn check_moves(&self, harness: &str, session: &str, runner: Option<&str>) -> Result<(), Gated> {
         if !self.any.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -143,6 +234,7 @@ impl Gate {
                 message: format!(
                     "The agent-data move journal cannot be read, so no session is served until it is repaired or restored ({reason})."
                 ),
+                deleting: false,
                 detail: None,
             });
         }
@@ -162,6 +254,7 @@ impl Gate {
                     state.describe(),
                     hold.cut
                 ),
+                deleting: false,
                 detail: Some(json!({"cut": hold.cut})),
             },
             Kind::Moved { holder_box } => Gated {
@@ -172,6 +265,7 @@ impl Gate {
                     journal::destination(holder_box.as_deref()),
                     hold.cut
                 ),
+                deleting: false,
                 // `holder` is the llm-runner contract's name for the box id
                 // of the computer that holds the session now.
                 detail: Some(match holder_box {

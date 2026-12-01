@@ -6,6 +6,7 @@ use rusqlite::Connection;
 
 use super::fixture_tests::{dump, seed_session, session_tables, store, GONE, HARNESS, OTHER};
 use crate::retire::delete::{delete_session, interrupt};
+use super::fixture_tests::everything;
 use crate::retire::tables::{Scope, DELETED};
 
 /// Seed the session to retire and another one, three rows each.
@@ -53,10 +54,10 @@ fn a_retire_deletes_the_sessions_rows_and_keeps_project_property_and_other_sessi
     let dir = tempfile::tempdir().unwrap();
     let mut conn = seeded(dir.path());
     let before = dump(&conn);
-    let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
+    let removed = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
     let after = dump(&conn);
     assert!(removed.rows > 0);
-    assert_eq!(removed.shared_skipped, 0);
+    assert_eq!(removed.kept_rows, 0);
 
     // No session-keyed row of the retired session is left, except the
     // smart note, which belongs to the project.
@@ -150,7 +151,7 @@ fn every_deleted_tables_rows_were_seeded_so_the_test_above_proves_them() {
     let mut empty = Vec::new();
     for table in DELETED {
         let sql = match table.scope {
-            Scope::Harness(_) | Scope::Session | Scope::MessageText => {
+            Scope::Harness(_) | Scope::Session | Scope::MessageText | Scope::SessionAndAgent => {
                 format!("SELECT count(*) FROM \"{}\" WHERE session_id = ?1", table.name)
             }
             Scope::Publication | Scope::SourceSession => format!(
@@ -177,14 +178,18 @@ fn every_deleted_tables_rows_were_seeded_so_the_test_above_proves_them() {
 }
 
 #[test]
-fn a_session_id_shared_with_another_harness_keeps_the_rows_it_cannot_tell_apart() {
+fn a_harness_reach_delete_keeps_rows_keyed_by_the_chat_id_alone() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());
     seed_session(&conn, GONE, HARNESS, 2);
     seed_session(&conn, GONE, "opencode", 2);
     let before = dump(&conn);
-    let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
-    assert!(removed.shared_skipped > 0);
+    let target = crate::retire::delete::Target {
+        reach: crate::retire::delete::Reach::Harness,
+        ..everything(HARNESS, GONE)
+    };
+    let removed = delete_session(&mut conn, target).unwrap();
+    assert!(removed.kept_rows > 0);
     let after = dump(&conn);
     for table in DELETED {
         let rows_before = before.get(table.name).cloned().unwrap_or_default();
@@ -212,6 +217,8 @@ fn a_session_id_shared_with_another_harness_keeps_the_rows_it_cannot_tell_apart(
                     table.name
                 );
             }
+            // The retired agent's observations go at any reach.
+            Scope::SessionAndAgent => {}
             // Everything else names the session id alone and stays, apart
             // from the counters the deleted rows' triggers bump.
             _ if !matches!(
@@ -239,7 +246,7 @@ fn an_interrupted_delete_resumes_to_the_same_end_state() {
         let copy = tempfile::tempdir().unwrap();
         std::fs::copy(&seeded_path, copy.path().join("context.db")).unwrap();
         conn = Connection::open(copy.path().join("context.db")).unwrap();
-        let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
+        let removed = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
         (removed.transactions, dump(&conn))
     };
     let (transactions, expected) = total;
@@ -251,13 +258,13 @@ fn an_interrupted_delete_resumes_to_the_same_end_state() {
         interrupt::after(cut);
         // Write groups adapt to measured time, so a run may need fewer
         // transactions than the measuring one; a cut past its end is none.
-        if let Err(error) = delete_session(&mut conn, HARNESS, GONE) {
+        if let Err(error) = delete_session(&mut conn, everything(HARNESS, GONE)) {
             assert_eq!(error, "interrupted", "cut after {cut}");
         }
         interrupt::clear();
         drop(conn);
         let mut conn = Connection::open(copy.path().join("context.db")).unwrap();
-        delete_session(&mut conn, HARNESS, GONE).unwrap();
+        delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
         let mut after = dump(&conn);
         let mut expected = expected.clone();
         // The outbox records when each change was captured; compare what.
@@ -285,8 +292,8 @@ fn an_interrupted_delete_resumes_to_the_same_end_state() {
 fn an_empty_session_id_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());
-    assert!(delete_session(&mut conn, HARNESS, "").is_err());
-    assert!(delete_session(&mut conn, "", GONE).is_err());
+    assert!(delete_session(&mut conn, everything(HARNESS, "")).is_err());
+    assert!(delete_session(&mut conn, everything("", GONE)).is_err());
 }
 
 /// Every observation of the session goes, read by the review or not, and
@@ -346,7 +353,7 @@ fn observations_go_and_each_shared_one_queues_one_delete() {
             )
             .unwrap();
         assert!(gone >= 2 && others >= 2);
-        delete_session(&mut conn, HARNESS, GONE).unwrap();
+        delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
         let left: Vec<String> = conn
             .prepare("SELECT session_id FROM memory_observations ORDER BY session_id")
             .unwrap()
@@ -373,7 +380,7 @@ fn two_thousand_observations_queue_two_thousand_outbox_deletes() {
         [GONE],
     )
     .unwrap();
-    let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
+    let removed = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
     let queued: i64 = conn
         .query_row(
             "SELECT count(*) FROM replica_outbox WHERE kind = 'observation' AND change = 'delete'",
@@ -446,7 +453,7 @@ fn a_large_session_is_deleted_without_holding_the_lock_past_the_movers_window() 
     conn.busy_timeout(std::time::Duration::from_secs(10))
         .unwrap();
     let started = std::time::Instant::now();
-    let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
+    let removed = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
     let elapsed = started.elapsed();
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     let (waited, writes) = other.join().unwrap();

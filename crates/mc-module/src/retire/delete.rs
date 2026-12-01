@@ -12,10 +12,19 @@
 //! Every step can run again: each delete names a row by its rowid and
 //! checks again that the row is the session's, so a deletion cut off at any
 //! batch is finished by running it again from the top.
+//!
+//! How far a delete reaches ([`Reach`]) decides which rows it may touch: a
+//! row is deleted only when it can be tied to the retired chat. Rows keyed
+//! by harness and chat id are the chat's unless another runner holds a chat
+//! with the same harness and id; rows keyed by the chat id alone are the
+//! chat's only when no other chat anywhere has that id. An observation
+//! names its agent, so the retired agent's observations of the chat go
+//! whatever the reach. Rows that cannot be tied to the chat are kept and
+//! counted.
 
 use std::time::{Duration, Instant};
 
-use rusqlite::{params_from_iter, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension};
 
 use super::tables::{Scope, DELETED};
 use crate::move_batches::{harness_rows, message_rows, quoted, write_window_open, Writer};
@@ -30,9 +39,9 @@ pub(crate) struct Removed {
     /// Other sessions' second-turn records whose copies of this session's
     /// text were cleared ([`super::scrub`]).
     pub scrubbed: u64,
-    /// Tables keyed by the session id alone that were left alone, because
-    /// another harness holds rows under the same session id.
-    pub shared_skipped: usize,
+    /// Rows the delete could not tie to the chat, because another chat
+    /// shares its id ([`Reach`]), and kept.
+    pub kept_rows: u64,
     /// How many write transactions it took, and the longest one.
     pub transactions: usize,
     pub longest: Duration,
@@ -54,8 +63,31 @@ impl Removed {
     }
 }
 
-/// One kind of row write a step makes, on parameters `?1` (the row's rowid),
-/// `?2` (session id) and, when `harness` is set, `?3` (harness).
+/// How far a chat's delete reaches, as stored in `session_agent.reach`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Reach {
+    /// Another runner holds a chat with the same harness and id: every
+    /// `context.db` row keyed by them is shared, so only the retired agent's
+    /// observations go.
+    Own = 0,
+    /// Another harness holds a chat with the same id: rows keyed by harness
+    /// go, rows keyed by the chat id alone stay.
+    Harness = 1,
+    /// No other chat has the id: every row of the chat goes.
+    All = 2,
+}
+
+/// The chat whose rows are deleted.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Target<'a> {
+    pub harness: &'a str,
+    pub session: &'a str,
+    /// The retired agent.
+    pub agent: &'a str,
+    pub reach: Reach,
+}
+
+/// One kind of row write a step makes.
 struct Step {
     table: String,
     scope: Scope,
@@ -66,41 +98,55 @@ struct Step {
     keyed: bool,
 }
 
-/// Delete every row of the session (`harness`, `session`) that
-/// [`super::tables`] says goes, and clear the chat excerpts of the rows it
+impl Step {
+    /// The least reach at which the step's rows can be tied to the chat.
+    fn needs(&self) -> Reach {
+        match self.scope {
+            Scope::SessionAndAgent => Reach::Own,
+            Scope::Harness(_) if self.harness => Reach::Harness,
+            _ => Reach::All,
+        }
+    }
+}
+
+/// Delete every row of the chat that [`super::tables`] says goes and that
+/// the delete's reach ties to it, and clear the chat excerpts of the rows it
 /// keeps. Tables with a `session_id` column that the list does not name are
-/// deleted too, first, by the session (and harness, when they have one).
-pub(crate) fn delete_session(
-    conn: &mut Connection,
-    harness: &str,
-    session: &str,
-) -> Result<Removed, String> {
+/// deleted too, first, by the chat (and harness, when they have one).
+pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Removed, String> {
+    let Target {
+        harness,
+        session,
+        reach,
+        ..
+    } = target;
     // An empty id is what observations copied from another computer carry;
-    // it never names a session of this one.
-    if session.is_empty() || harness.is_empty() {
-        return Err("refusing to delete rows of an empty session id or harness".into());
+    // it never names a chat of this one.
+    if session.trim().is_empty() || harness.trim().is_empty() || !super::usable_agent(target.agent)
+    {
+        return Err("refusing to delete rows of an empty chat id, harness or agent".into());
     }
     let steps = steps(conn)?;
-    let shared = shared_session_id(conn, harness, session)?;
     let mut removed = Removed::default();
-    if !shared {
-        // Save which facts and items are the session's before any of them
+    if reach == Reach::All {
+        // Save which facts and items are the chat's before any of them
         // goes, so the copies can be found after (see `super::scrub`).
         let material = super::scrub::collect(conn, harness, session)
-            .map_err(|error| format!("collecting the session's facts: {error}"))?;
+            .map_err(|error| format!("collecting the chat's facts: {error}"))?;
         if !material.is_empty() {
             super::scrub::save(conn, harness, session, &material)
-                .map_err(|error| format!("saving the session's fact ids: {error}"))?;
+                .map_err(|error| format!("saving the chat's fact ids: {error}"))?;
         }
     }
     for step in steps {
-        let needs_unique_id = !matches!(step.scope, Scope::Harness(_));
-        if shared && needs_unique_id {
-            removed.shared_skipped += 1;
+        if reach < step.needs() {
+            if !step.keyed {
+                removed.kept_rows += discover(conn, &step, target)?.len() as u64;
+            }
             continue;
         }
         if step.scope == Scope::Publication {
-            // The session's kept classification rows lose their excerpt
+            // The chat's kept classification rows lose their excerpt
             // before the publications go; neither depends on the other.
             clear_excerpts(conn, session, &mut removed)?;
         }
@@ -114,10 +160,10 @@ pub(crate) fn delete_session(
             apply_keyed(conn, &step, harness, session, &mut removed)?;
             continue;
         }
-        let rows = discover(conn, &step, harness, session)?;
-        apply(conn, &step, &rows, harness, session, &mut removed)?;
+        let rows = discover(conn, &step, target)?;
+        apply(conn, &step, &rows, target, &mut removed)?;
     }
-    if !shared {
+    if reach == Reach::All {
         // Only now, with the facts gone and the excerpts cleared: a stage
         // that closed before this point is found here, and one that closes
         // later finds its material gone in its own closing transaction.
@@ -195,10 +241,14 @@ fn steps(conn: &Connection) -> Result<Vec<Step>, String> {
     Ok(steps)
 }
 
-/// Whether another harness holds rows under the same session id. Rows of
-/// tables that have no harness column can't be told apart then, so they
-/// are left alone. Only the tables indexed by session id are asked.
-fn shared_session_id(conn: &Connection, harness: &str, session: &str) -> Result<bool, String> {
+/// Whether `context.db` holds rows of another harness under the same chat
+/// id, in the tables keyed by harness that are indexed by chat id. Rows of
+/// tables that have no harness column can't be told apart then.
+pub(crate) fn other_harness_rows(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> Result<bool, String> {
     for table in DELETED
         .iter()
         .filter(|table| matches!(table.scope, Scope::Harness(_)))
@@ -238,12 +288,8 @@ const PUBLICATIONS: &str =
 
 /// The rowids of the session's rows of the step's table, read without the
 /// write lock.
-fn discover(
-    conn: &Connection,
-    step: &Step,
-    harness: &str,
-    session: &str,
-) -> Result<Vec<i64>, String> {
+fn discover(conn: &Connection, step: &Step, target: Target) -> Result<Vec<i64>, String> {
+    let (harness, session) = (target.harness, target.session);
     let rowids = |sql: &str| -> Result<Vec<i64>, String> {
         conn.prepare(sql)
             .and_then(|mut statement| statement.query_map([session], |row| row.get(0))?.collect())
@@ -257,6 +303,20 @@ fn discover(
             .map(|(rowid, _)| rowid)
             .collect()),
         Scope::Harness(_) | Scope::Session => session_rows(conn, &step.table, session),
+        Scope::SessionAndAgent => conn
+            .prepare(&format!(
+                "SELECT rowid FROM {table} WHERE session_id = ?1 AND (?3 = 2 OR agent_id = ?2)
+                  ORDER BY rowid"
+            ))
+            .and_then(|mut statement| {
+                statement
+                    .query_map(
+                        rusqlite::params![session, target.agent, target.reach as i64],
+                        |row| row.get(0),
+                    )?
+                    .collect()
+            })
+            .map_err(|error| error.to_string()),
         Scope::MessageText => Ok(message_rows(conn, session)
             .map_err(|error| error.to_string())?
             .into_iter()
@@ -313,7 +373,8 @@ const FACT_LINK: &str = "fact_id IN (SELECT id FROM memory_pending_facts WHERE p
      OR block_id IN (SELECT id FROM memory_fact_blocks WHERE publication_id IN (SELECT publication_id FROM memory_publications WHERE source_session_id = ?1))";
 
 /// The statements that delete one row, checking again that it is the
-/// session's: `?1` is its rowid, `?2` the session id, `?3` the harness.
+/// chat's: `?1` is its rowid, `?2` the chat id, `?3` the harness (or, for
+/// observations, the agent) and `?4` the reach.
 fn statements(step: &Step) -> Vec<String> {
     let table = quoted(&step.table);
     let session_check = |extra: &str| {
@@ -332,6 +393,9 @@ fn statements(step: &Step) -> Vec<String> {
     match step.scope {
         Scope::Harness(extra) => vec![session_check(extra)],
         Scope::Session => vec![session_check("")],
+        Scope::SessionAndAgent => vec![format!(
+            "DELETE FROM {table} WHERE rowid = ?1 AND session_id = ?2 AND (?4 = 2 OR agent_id = ?3)"
+        )],
         // The full-text row and its map row go together.
         Scope::MessageText => vec![
             "DELETE FROM message_history_fts WHERE rowid = ?1 AND session_id = ?2".into(),
@@ -355,24 +419,28 @@ fn apply(
     conn: &mut Connection,
     step: &Step,
     rows: &[i64],
-    harness: &str,
-    session: &str,
+    target: Target,
     removed: &mut Removed,
 ) -> Result<(), String> {
     let statements = statements(step);
     let phase = format!("retire/{}", step.table);
+    let third = if step.scope == Scope::SessionAndAgent {
+        Some(target.agent)
+    } else if step.harness {
+        Some(target.harness)
+    } else {
+        None
+    };
     let deleted = batched(conn, &phase, rows, removed, |tx, rowid| {
         let mut deleted = 0;
         for sql in &statements {
             let mut statement = tx.prepare_cached(sql).map_err(|e| e.to_string())?;
-            let changed = if step.harness {
-                statement.execute(params_from_iter([
-                    &rowid as &dyn rusqlite::ToSql,
-                    &session,
-                    &harness,
-                ]))
-            } else {
-                statement.execute(params_from_iter([&rowid as &dyn rusqlite::ToSql, &session]))
+            let changed = match third {
+                Some(third) if step.scope == Scope::SessionAndAgent => statement.execute(
+                    rusqlite::params![rowid, target.session, third, target.reach as i64],
+                ),
+                Some(third) => statement.execute(rusqlite::params![rowid, target.session, third]),
+                None => statement.execute(rusqlite::params![rowid, target.session]),
             }
             .map_err(|e| format!("{}: {e}", step.table))?;
             deleted += changed as u64;

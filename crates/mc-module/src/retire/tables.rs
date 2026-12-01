@@ -42,6 +42,8 @@ pub(crate) enum Scope {
     FactLink,
     /// `source_session_id` alone.
     SourceSession,
+    /// `session_id` and the writing agent (`memory_observations`).
+    SessionAndAgent,
 }
 
 /// One table whose session rows a retire deletes.
@@ -146,7 +148,7 @@ pub(crate) const DELETED: &[Deleted] = &[
     ),
     deleted(
         "memory_observations",
-        S,
+        Scope::SessionAndAgent,
         "what the summarizer noticed about the person, read by the review or not; the user memories made from it stay. The replica sends each delete to the user's other computers, whose copies carry no session id",
     ),
     deleted("memory_agent_fragments", H, STATE),

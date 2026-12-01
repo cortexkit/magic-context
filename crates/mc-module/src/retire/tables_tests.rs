@@ -106,6 +106,7 @@ fn every_listed_table_exists_and_its_scope_fits_its_columns() {
         let fits = match table.scope {
             Scope::Harness(_) => has("session_id") && has("harness"),
             Scope::Session => has("session_id") && !has("harness"),
+            Scope::SessionAndAgent => has("session_id") && has("agent_id") && !has("harness"),
             Scope::MessageText => table.name == "message_history_fts",
             Scope::Publication => table.name == "memory_publications",
             Scope::OfPublication => has("publication_id"),

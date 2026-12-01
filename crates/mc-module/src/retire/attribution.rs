@@ -102,6 +102,7 @@ async fn attribute<R: Registry, H: Host>(registry: &R, host: &H) -> Result<Optio
         })
         .await?,
     );
+    agents.retain(|agent| super::usable_agent(agent));
     stats.agents = agents.len();
     // Which runners hold each session here, read once for the whole pass.
     let runners = host.all_runners()?;

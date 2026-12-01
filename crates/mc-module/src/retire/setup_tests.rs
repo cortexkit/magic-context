@@ -121,6 +121,16 @@ fn route(session: &str, agent: Option<&str>) -> Route {
     }
 }
 
+/// Set up a chat with no folder: Setup reads no memory context then.
+async fn set_up_folderless(module: &Module<Client>, session: &str, agent: Option<&str>) {
+    let route = Route {
+        workdir: None,
+        ..route(session, agent)
+    };
+    module.setup(route.clone(), request("head")).unwrap();
+    module.idle(&route.session).await.unwrap();
+}
+
 fn request(preset: &str) -> SetupRequest {
     SetupRequest::new(
         preset,
@@ -162,10 +172,26 @@ impl Fixture {
         Store::open(&self.dir.path().join("sessions.db")).unwrap()
     }
 
+    /// The chats recorded for an agent, not counting those deleted.
+    /// Every `session_agent` row: chat, agent and state.
+    fn states(&self) -> Vec<(String, String, String)> {
+        Connection::open(self.dir.path().join("context.db"))
+            .unwrap()
+            .prepare("SELECT session, agent_id, state FROM session_agent ORDER BY session")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
     fn rows(&self) -> Vec<(String, String, String)> {
         Connection::open(self.dir.path().join("context.db"))
             .unwrap()
-            .prepare("SELECT session, agent_id, role FROM session_agent ORDER BY session")
+            .prepare(
+                "SELECT session, agent_id, role FROM session_agent WHERE state <> 'deleted'
+                  ORDER BY session",
+            )
             .unwrap()
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .unwrap()
@@ -258,14 +284,13 @@ fn a_stored_context_without_the_mark_reads_and_writes_the_same_bytes() {
     );
 }
 
-/// A session of an agent keeps sending Setups while the check confirms the
-/// agent retired: it is dropped and its rows deleted once; its next Setup
-/// finds no stored context, reads `context.session`, gets `gone`, and
-/// records nothing, so nothing is deleted a second time, and the check
-/// has no agent left to ask about. After a restart the stored context
-/// still says so.
+/// A chat of an agent keeps sending Setups while its agent is retired and
+/// its rows are deleted: it is deleted once, and the row that stays marks it
+/// deleted, so no later Setup records it for the agent again: not one whose
+/// identity read answers `gone`, not one whose identity read gets no
+/// answer, not one with no folder, and not after a restart.
 #[tokio::test]
-async fn a_retired_agents_running_session_is_deleted_once_and_not_recorded_again() {
+async fn a_deleted_chat_is_never_recorded_again_whatever_its_later_setups_know() {
     let f = Fixture::new();
     let session = route("head-1", Some(AGENT)).session;
     let module = f.module();
@@ -274,42 +299,39 @@ async fn a_retired_agents_running_session_is_deleted_once_and_not_recorded_again
     assert_eq!(f.rows().len(), 1);
     assert!(f.store().memory_context(&session).is_some());
 
-    // The agent is retired; a sighting from before the last start is a
-    // minute old, so this check's answer is the second one.
-    Connection::open(f.dir.path().join("context.db"))
-        .unwrap()
-        .execute("UPDATE session_agent SET gone_seen_at = 1", [])
-        .unwrap();
-    f.client.answer(
-        "agent.resolve",
-        Ok(
-            json!({"agent_id": AGENT, "status": "retired", "gone": {"reason": "deleted", "at": 10},
-                  "merged_into": null, "generation": 7, "incarnation": "i"}),
-        ),
-    );
+    // The agent was proven retired; the check deletes its chats.
     f.client.answer("context.session", Err("gone"));
     let retire = module.retire().unwrap();
-    retire.check().await;
+    retire.delete_agent(AGENT).await;
     assert!(f.rows().is_empty());
+    assert_eq!(
+        f.states(),
+        [("head-1".into(), AGENT.into(), "deleted".into())]
+    );
     assert!(f.store().memory_context(&session).is_none());
-    assert_eq!(f.client.asked("agent.resolve"), 1);
 
-    // The session keeps running: its next Setups record nothing.
+    // The chat keeps running: Setups whose identity read answers `gone`.
     for _ in 0..2 {
         set_up(&module, "head-1", Some(AGENT), "head").await;
     }
     flush(&module).await;
     assert!(f.rows().is_empty());
     assert!(f.store().memory_context(&session).unwrap().agent_gone);
-    retire.check().await;
-    assert_eq!(f.client.asked("agent.resolve"), 1);
 
-    // After a restart, the stored context still keeps it unrecorded.
+    // A Setup whose identity read gets no answer, and one with no folder.
     drop(module);
+    f.client.answers.lock().unwrap().remove("context.session");
+    f.store().clear_session(&session).unwrap();
     let module = f.module();
     set_up(&module, "head-1", Some(AGENT), "head").await;
     flush(&module).await;
     assert!(f.rows().is_empty());
+    drop(module);
+    let module = f.module();
+    set_up_folderless(&module, "head-1", Some(AGENT)).await;
+    flush(&module).await;
+    assert!(f.rows().is_empty());
+    assert_eq!(f.states().len(), 1);
 }
 
 /// Setup with the write and without it: sessions whose route names an

@@ -22,6 +22,7 @@
 
 pub(crate) mod attribution;
 pub(crate) mod delete;
+pub(crate) mod fence;
 pub(crate) mod rows;
 pub(crate) mod scrub;
 pub(crate) mod tables;
@@ -30,8 +31,8 @@ pub(crate) mod wire;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeSet, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,20 +57,28 @@ pub(crate) trait Host: Send + Sync + 'static {
     /// Queue `job` on the background writer's connection to `context.db`.
     /// `false` when the writer has stopped.
     fn write(&self, job: crate::search::background::ContextJob) -> bool;
-    /// Whether an unfinished move holds the session (frozen, staged or being
+    /// Whether an unfinished move holds the chat (frozen, staged or being
     /// installed), or the move journal can't be read.
     fn frozen(&self, session: &SessionRef) -> bool;
-    /// Drop what this process keeps in memory for the session.
-    fn drop_loaded(&self, session: &SessionRef);
-    /// Delete the session's rows in `sessions.db`; how many went.
+    /// Refuse every surface for the chat from now on, without a store read:
+    /// it is being deleted. `shared_rows` says the delete reaches the rows
+    /// every runner of its harness and id shares.
+    fn hold(&self, session: &SessionRef, shared_rows: bool);
+    /// Serve the chat again (as a new chat): its delete has finished.
+    fn release(&self, session: &SessionRef);
+    /// Stop the chat's worker and wait until it and every summary or filing
+    /// run it started have ended, so none of them writes after this returns.
+    fn stop(&self, session: &SessionRef) -> Stopped;
+    /// Delete the chat's rows in `sessions.db`; how many went.
     fn clear_sessions_db(&self, session: &SessionRef) -> Result<u64, String>;
-    /// The runners `sessions.db` holds a session with this harness and id
-    /// under.
-    fn runners_of(&self, harness: &str, session: &str) -> Vec<String>;
-    /// [`Self::runners_of`] for every session `sessions.db` holds, read at
-    /// once.
+    /// The chats with this id in `sessions.db`: `(runner, harness)`.
+    fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String>;
+    /// The runners of every chat `sessions.db` holds, read at once.
     fn all_runners(&self) -> Result<SessionRunners, String>;
 }
+
+/// The wait [`Host::stop`] returns.
+pub(crate) type Stopped = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 /// Runners by harness and session id.
 pub(crate) type SessionRunners =
@@ -103,22 +112,47 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// One process's first `retired` answer about an agent: when it came, on
+/// the process's monotonic clock, and which sighting it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Sighting {
+    id: u64,
+    at: tokio::time::Instant,
+}
+
 /// The check: one at a time, woken at start and by each change of the
 /// agent-identity marker, with changes during a check folded into one more.
+///
+/// Deleting needs two `retired` answers at least [`REPEAT_AFTER`] apart, both
+/// seen by this process and timed on its monotonic clock. The sightings live
+/// in memory only: the wall-clock time stored in `session_agent.gone_seen_at`
+/// is shown to people and never decides, because a wall clock can jump. A
+/// restart therefore starts every proof over. Any other answer (live,
+/// unknown, merged, an error, a timeout, an answer that does not decode)
+/// forgets the sighting, so a deletion then needs a fresh pair.
 pub(crate) struct Retire<R, H> {
     pub(crate) registry: R,
     pub(crate) host: H,
     wake: Notify,
     /// A full check is due.
     full: AtomicBool,
-    /// Agents whose repeat question is due.
-    repeats: Mutex<BTreeSet<String>>,
-    /// Agents with a repeat question scheduled.
-    scheduled: Mutex<HashSet<String>>,
+    /// Repeat questions that are due: the agent and the sighting the timer
+    /// was set for.
+    repeats: Mutex<BTreeSet<(String, u64)>>,
+    /// The current sighting of each agent this process saw retired.
+    sightings: Mutex<HashMap<String, Sighting>>,
+    next_sighting: AtomicU64,
     /// Agents already warned about since start.
     warned: Mutex<HashSet<String>>,
     repeat_after: Duration,
+    /// Wall-clock milliseconds, for the displayed `gone_seen_at` only.
     clock: Box<dyn Fn() -> i64 + Send + Sync>,
+}
+
+/// Whether `agent` is a usable agent id: not empty and not only blanks. An
+/// unusable id is never recorded, attributed, asked about or deleted.
+pub(crate) fn usable_agent(agent: &str) -> bool {
+    !agent.trim().is_empty()
 }
 
 impl<R: Registry, H: Host> Retire<R, H> {
@@ -138,7 +172,8 @@ impl<R: Registry, H: Host> Retire<R, H> {
             wake: Notify::new(),
             full: AtomicBool::new(false),
             repeats: Mutex::default(),
-            scheduled: Mutex::default(),
+            sightings: Mutex::default(),
+            next_sighting: AtomicU64::new(1),
             warned: Mutex::default(),
             repeat_after,
             clock,
@@ -155,6 +190,9 @@ impl<R: Registry, H: Host> Retire<R, H> {
     /// The one-time attribution pass, then a check, then a check after each
     /// change of the marker, for as long as the module runs.
     pub(crate) async fn run(self: Arc<Self>) {
+        // A delete a restart cut off is finished first: its chat is fenced
+        // and must not stay half deleted.
+        self.resume().await;
         attribution::run(&self.registry, &self.host).await;
         self.bump();
         loop {
@@ -163,28 +201,23 @@ impl<R: Registry, H: Host> Retire<R, H> {
         }
     }
 
-    /// The work one wake-up asks for: a full check when one is due, which
-    /// also answers every due repeat question, else the due repeats.
+    /// The work one wake-up asks for: a full check when one is due, then
+    /// the repeat questions that are due.
     pub(crate) async fn step(self: &Arc<Self>) {
-        let full = self.full.swap(false, Ordering::SeqCst);
-        let repeats = std::mem::take(&mut *self.repeats.lock().expect("retire repeats"));
-        if full {
-            {
-                let mut scheduled = self.scheduled.lock().expect("retire schedule");
-                for agent in &repeats {
-                    scheduled.remove(agent);
-                }
-            }
+        if self.full.swap(false, Ordering::SeqCst) {
             self.check().await;
-        } else {
-            for agent in repeats {
-                self.repeat(&agent).await;
-            }
+        }
+        let repeats = std::mem::take(&mut *self.repeats.lock().expect("retire repeats"));
+        for (agent, sighting) in repeats {
+            self.repeat(&agent, sighting).await;
         }
     }
 
-    /// Ask about every recorded agent once.
+    /// Ask about every recorded agent once, and about every agent a merge
+    /// moves chats to in this pass.
     pub(crate) async fn check(self: &Arc<Self>) {
+        // A delete cut off by a restart or an error is finished first.
+        self.resume().await;
         let agents = match on_writer(&self.host, |conn| {
             rows::agents(conn).map_err(|error| error.to_string())
         })
@@ -196,52 +229,100 @@ impl<R: Registry, H: Host> Retire<R, H> {
                 return;
             }
         };
-        for (agent, gone_seen_at) in agents {
+        let mut asked: HashSet<String> = HashSet::new();
+        let marked: HashSet<String> = agents
+            .iter()
+            .filter(|(_, gone_seen_at)| gone_seen_at.is_some())
+            .map(|(agent, _)| agent.clone())
+            .collect();
+        let listed: HashSet<String> = agents.iter().map(|(agent, _)| agent.clone()).collect();
+        let mut queue: std::collections::VecDeque<String> = agents
+            .into_iter()
+            .map(|(agent, _)| agent)
+            .filter(|agent| usable_agent(agent))
+            .collect();
+        while let Some(agent) = queue.pop_front() {
+            if !asked.insert(agent.clone()) {
+                continue;
+            }
             let answer = self.registry.resolve(&agent).await;
-            self.act(&agent, gone_seen_at, answer, false).await;
+            // An agent a merge just named may carry a stored mark of its own.
+            let stored = marked.contains(&agent) || !listed.contains(&agent);
+            if let Some(into) = self.act(&agent, answer, None, stored).await {
+                // Chats merged into another agent are that agent's now: ask
+                // about it in this pass, so chats merged into an agent that
+                // is already retired do not wait for an unrelated check.
+                queue.push_back(into);
+            }
         }
     }
 
-    /// The question a minute after the first `gone`/`deleted` answer.
-    pub(crate) async fn repeat(self: &Arc<Self>, agent: &str) {
-        self.scheduled
-            .lock()
-            .expect("retire schedule")
-            .remove(agent);
-        let owned = agent.to_owned();
-        let gone_seen_at = match on_writer(&self.host, move |conn| {
-            rows::gone_seen_at(conn, &owned).map_err(|error| error.to_string())
-        })
-        .await
-        {
-            Ok(Some(at)) => at,
-            // Cleared meanwhile, or the store can't be read: the next check
-            // decides.
-            Ok(None) | Err(_) => return,
-        };
+    /// The question a minute after the first `retired` answer of sighting
+    /// `sighting`. It does nothing unless that sighting is still the current
+    /// one: a sighting forgotten or replaced since has its own timer.
+    pub(crate) async fn repeat(self: &Arc<Self>, agent: &str, sighting: u64) {
+        if self.current(agent).map(|current| current.id) != Some(sighting) {
+            return;
+        }
         let answer = self.registry.resolve(agent).await;
-        self.act(agent, Some(gone_seen_at), answer, true).await;
+        if let Some(into) = self.act(agent, answer, Some(sighting), true).await {
+            let answer = self.registry.resolve(&into).await;
+            self.act(&into, answer, None, true).await;
+        }
     }
 
+    fn current(&self, agent: &str) -> Option<Sighting> {
+        self.sightings
+            .lock()
+            .expect("retire sightings")
+            .get(agent)
+            .copied()
+    }
+
+    /// Forget this process's sighting of `agent` and, when one may be
+    /// stored (`stored`), the stored time of it.
+    async fn forget(&self, agent: &str, stored: bool) {
+        let had = self
+            .sightings
+            .lock()
+            .expect("retire sightings")
+            .remove(agent)
+            .is_some();
+        let owned = agent.to_owned();
+        let cleared = if had || stored {
+            on_writer(&self.host, move |conn| {
+                rows::clear_gone(conn, &owned).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        if had || cleared > 0 {
+            tracing::info!(agent = %agent, "ck-mc: retire: an agent seen retired no longer answers retired; nothing is deleted and the proof starts over");
+        }
+    }
+
+    /// Act on one answer about `agent`. `repeat` names the sighting a repeat
+    /// question was asked for; `stored` says the store may hold a sighting
+    /// time to clear. Returns the agent the chats were merged into, when
+    /// they were.
     async fn act(
         self: &Arc<Self>,
         agent: &str,
-        gone_seen_at: Option<i64>,
         answer: Resolution,
-        repeat: bool,
-    ) {
+        repeat: Option<u64>,
+        stored: bool,
+    ) -> Option<String> {
         let owned = agent.to_owned();
         match answer {
+            Resolution::Deleted => {}
             Resolution::Live => {
-                if gone_seen_at.is_some() {
-                    tracing::info!(agent = %agent, "ck-mc: retire: an agent reported retired answers live again; nothing is deleted");
-                    let _ = on_writer(&self.host, move |conn| {
-                        rows::clear_gone(conn, &owned).map_err(|e| e.to_string())
-                    })
-                    .await;
-                }
+                self.forget(agent, stored).await;
+                return None;
             }
             Resolution::Merged(into) => {
+                self.forget(agent, stored).await;
                 let moved = on_writer(&self.host, {
                     let into = into.clone();
                     move |conn| rows::repoint(conn, &owned, &into).map_err(|e| e.to_string())
@@ -253,15 +334,10 @@ impl<R: Registry, H: Host> Retire<R, H> {
                     sessions = %moved.as_ref().map_or(0, |count| *count),
                     "ck-mc: retire: an agent was merged; its sessions now belong to the agent it was merged into"
                 );
+                return moved.is_ok().then_some(into);
             }
             Resolution::Unknown => {
-                // A repeat that no longer sees the agent retired starts over.
-                if repeat {
-                    let _ = on_writer(&self.host, move |conn| {
-                        rows::clear_gone(conn, &owned).map_err(|e| e.to_string())
-                    })
-                    .await;
-                }
+                self.forget(agent, stored).await;
                 if self
                     .warned
                     .lock()
@@ -270,8 +346,10 @@ impl<R: Registry, H: Host> Retire<R, H> {
                 {
                     tracing::warn!(agent = %agent, "ck-mc: retire: Entorhinal here does not know an agent the module recorded; nothing is deleted for it");
                 }
+                return None;
             }
             Resolution::Failed(reason) => {
+                self.forget(agent, stored).await;
                 if self
                     .warned
                     .lock()
@@ -280,57 +358,64 @@ impl<R: Registry, H: Host> Retire<R, H> {
                 {
                     tracing::warn!(agent = %agent, %reason, "ck-mc: retire: Entorhinal gave no usable answer about an agent; nothing is deleted for it");
                 }
-            }
-            Resolution::Deleted => {
-                let now = (self.clock)();
-                let repeat_ms = self.repeat_after.as_millis() as i64;
-                match gone_seen_at {
-                    None => {
-                        let marked = on_writer(&self.host, move |conn| {
-                            rows::mark_gone(conn, &owned, now).map_err(|e| e.to_string())
-                        })
-                        .await;
-                        if marked.is_ok() {
-                            tracing::info!(agent = %agent, "ck-mc: retire: Entorhinal reports an agent retired; asking again in a minute before deleting its chats");
-                            self.schedule(agent, self.repeat_after);
-                        }
-                    }
-                    Some(at) if repeat || now - at >= repeat_ms => {
-                        self.delete_agent(agent).await;
-                    }
-                    Some(at) => {
-                        let left = Duration::from_millis((repeat_ms - (now - at)).max(0) as u64);
-                        self.schedule(agent, left);
-                    }
-                }
+                return None;
             }
         }
+        // A `retired` answer.
+        let now = tokio::time::Instant::now();
+        let current = self.current(agent);
+        match current {
+            Some(sighting)
+                if now.duration_since(sighting.at) >= self.repeat_after
+                    && repeat.is_none_or(|id| id == sighting.id) =>
+            {
+                self.delete_agent(agent).await;
+            }
+            Some(_) => {
+                // Seen less than a minute ago: its own timer asks again.
+            }
+            None => {
+                let sighting = Sighting {
+                    id: self.next_sighting.fetch_add(1, Ordering::SeqCst),
+                    at: now,
+                };
+                self.sightings
+                    .lock()
+                    .expect("retire sightings")
+                    .insert(agent.to_owned(), sighting);
+                let shown = (self.clock)();
+                let _ = on_writer(&self.host, move |conn| {
+                    rows::mark_gone(conn, &owned, shown).map_err(|e| e.to_string())
+                })
+                .await;
+                tracing::info!(agent = %agent, "ck-mc: retire: Entorhinal reports an agent retired; asking again in a minute before deleting its chats");
+                self.schedule(agent, sighting);
+            }
+        }
+        None
     }
 
-    /// Ask about `agent` again after `delay`, once.
-    fn schedule(self: &Arc<Self>, agent: &str, delay: Duration) {
-        if !self
-            .scheduled
-            .lock()
-            .expect("retire schedule")
-            .insert(agent.to_owned())
-        {
-            return;
-        }
+    /// Ask about `agent` again once `sighting` is a minute old.
+    fn schedule(self: &Arc<Self>, agent: &str, sighting: Sighting) {
         let this = Arc::clone(self);
         let agent = agent.to_owned();
-        // The deadline counts from now, not from when the task first runs.
-        let deadline = tokio::time::Instant::now() + delay;
+        let deadline = sighting.at + self.repeat_after;
         tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
-            this.repeats.lock().expect("retire repeats").insert(agent);
+            this.repeats
+                .lock()
+                .expect("retire repeats")
+                .insert((agent, sighting.id));
             this.wake.notify_one();
         });
     }
 
-    /// Delete every session recorded for `agent`, which Entorhinal answered
-    /// retired twice. A session a move holds is left for a later check.
+    /// Delete every chat recorded for `agent`, which Entorhinal answered
+    /// retired twice. A chat a move holds is left for a later check.
     pub(crate) async fn delete_agent(self: &Arc<Self>, agent: &str) {
+        // The sighting stays: a chat skipped here because a move holds it is
+        // deleted by a later `retired` answer in this process, and any other
+        // answer forgets the sighting.
         let owned = agent.to_owned();
         let sessions = match on_writer(&self.host, move |conn| {
             rows::sessions_of(conn, &owned).map_err(|e| e.to_string())
@@ -344,68 +429,140 @@ impl<R: Registry, H: Host> Retire<R, H> {
             }
         };
         for session in sessions {
-            if self.host.frozen(&session) {
-                tracing::info!(agent = %agent, runner = %session.runner, harness = %session.harness, session = %session.session, "ck-mc: retire: a move holds a retired agent's session; it is deleted at a later check");
-                continue;
-            }
-            if let Err(error) = self.delete_session(agent, &session).await {
-                tracing::warn!(agent = %agent, runner = %session.runner, harness = %session.harness, session = %session.session, %error, "ck-mc: retire: deleting a retired agent's session failed; it is tried again at the next check");
-            }
+            self.delete_one(agent, &session).await;
         }
     }
 
+    /// Finish every delete a restart cut off. A chat in `deleting` was
+    /// already proven retired and is partly deleted and fenced: it is
+    /// finished without asking again.
+    pub(crate) async fn resume(self: &Arc<Self>) {
+        let deleting = match on_writer(&self.host, |conn| {
+            rows::deleting(conn).map_err(|e| e.to_string())
+        })
+        .await
+        {
+            Ok(deleting) => deleting,
+            Err(error) => {
+                tracing::warn!(%error, "ck-mc: retire: reading the chats being deleted failed; they are finished at the next check");
+                return;
+            }
+        };
+        for (session, agent, _) in deleting {
+            self.delete_one(&agent, &session).await;
+        }
+    }
+
+    async fn delete_one(self: &Arc<Self>, agent: &str, session: &SessionRef) {
+        if self.host.frozen(session) {
+            tracing::info!(agent = %agent, runner = %session.runner, harness = %session.harness, session = %session.session, "ck-mc: retire: a move holds a retired agent's session; it is deleted at a later check");
+            return;
+        }
+        if let Err(error) = self.delete_session(agent, session).await {
+            tracing::warn!(agent = %agent, runner = %session.runner, harness = %session.harness, session = %session.session, %error, "ck-mc: retire: deleting a retired agent's session failed; it is finished at the next check");
+        }
+    }
+
+    /// How far the chat's delete reaches ([`delete::Reach`]), from the
+    /// other chats with the same id in `session_agent`, in `sessions.db` and
+    /// in `context.db`'s rows keyed by harness.
+    async fn reach(&self, session: &SessionRef) -> Result<delete::Reach, String> {
+        let key = session.clone();
+        let (recorded, other_harness_rows) = on_writer(&self.host, move |conn| {
+            Ok((
+                rows::sharing(conn, &key).map_err(|e| e.to_string())?,
+                delete::other_harness_rows(conn, &key.harness, &key.session)?,
+            ))
+        })
+        .await?;
+        let mut sharing = recorded;
+        sharing.extend(
+            self.host
+                .holders(&session.session)?
+                .into_iter()
+                .filter(|(runner, harness)| {
+                    !(runner == &session.runner && harness == &session.harness)
+                }),
+        );
+        if sharing.iter().any(|(_, harness)| harness == &session.harness) {
+            Ok(delete::Reach::Own)
+        } else if !sharing.is_empty() || other_harness_rows {
+            Ok(delete::Reach::Harness)
+        } else {
+            Ok(delete::Reach::All)
+        }
+    }
+
+    /// Delete one chat: mark it `deleting` (fenced from then on), stop and
+    /// wait for everything that writes for it, delete its rows in both
+    /// stores, then mark it `deleted`. Each step can run again.
     async fn delete_session(
         self: &Arc<Self>,
         agent: &str,
         session: &SessionRef,
     ) -> Result<(), String> {
         let started = Instant::now();
-        self.host.drop_loaded(session);
-        // context.db keys a session's rows by harness and id alone. When
-        // another runner's session holds the same harness and id here, those
-        // rows are its too, so only this session's own state goes.
-        let shared = self
-            .host
-            .runners_of(&session.harness, &session.session)
-            .iter()
-            .any(|runner| *runner != session.runner)
-            || {
-                let (agent, key) = (agent.to_owned(), session.clone());
-                on_writer(&self.host, move |conn| {
-                    conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM session_agent WHERE harness = ?1 AND session = ?2
-                            AND (runner <> ?3 OR agent_id <> ?4))",
-                        rusqlite::params![key.harness, key.session, key.runner, agent],
-                        |row| row.get::<_, bool>(0),
-                    )
-                    .map_err(|e| e.to_string())
-                })
-                .await?
-            };
-        let removed = if shared {
-            tracing::info!(agent = %agent, runner = %session.runner, harness = %session.harness, session = %session.session, "ck-mc: retire: another runner's session shares a retired session's id; its shared rows are kept");
-            delete::Removed::default()
-        } else {
-            let key = session.clone();
+        let reach = self.reach(session).await?;
+        // Refuse every surface before the state is committed, so nothing is
+        // served between the commit and the hold.
+        self.host.hold(session, reach >= delete::Reach::Harness);
+        let begun = {
+            let (key, agent) = (session.clone(), agent.to_owned());
+            let now = now_ms();
             on_writer(&self.host, move |conn| {
-                delete::delete_session(conn, &key.harness, &key.session)
+                rows::begin_delete(conn, &key, &agent, reach as i64, now).map_err(|e| e.to_string())
+            })
+            .await
+        };
+        match begun {
+            Ok(true) => {}
+            Ok(false) => {
+                self.host.release(session);
+                return Ok(());
+            }
+            Err(error) => {
+                self.host.release(session);
+                return Err(error);
+            }
+        }
+        self.host.stop(session).await;
+        let removed = {
+            let (key, agent) = (session.clone(), agent.to_owned());
+            on_writer(&self.host, move |conn| {
+                delete::delete_session(
+                    conn,
+                    delete::Target {
+                        harness: &key.harness,
+                        session: &key.session,
+                        agent: &agent,
+                        reach,
+                    },
+                )
             })
             .await?
         };
         let state_rows = self.host.clear_sessions_db(session)?;
-        let (agent_owned, key) = (agent.to_owned(), session.clone());
-        on_writer(&self.host, move |conn| {
-            rows::remove(conn, &key, &agent_owned).map_err(|e| e.to_string())
-        })
-        .await?;
+        let fenced = {
+            let (key, agent) = (session.clone(), agent.to_owned());
+            let now = now_ms();
+            on_writer(&self.host, move |conn| {
+                rows::finish_delete(conn, &key, &agent, now).map_err(|e| e.to_string())
+            })
+            .await?
+        };
+        self.host.release(session);
+        if fenced > 0 {
+            tracing::warn!(agent = %agent, runner = %session.runner, harness = %session.harness, session = %session.session, fenced_writes = fenced, "ck-mc: retire: writes reached a chat while it was being deleted and were dropped");
+        }
         tracing::info!(
             agent = %agent,
             runner = %session.runner,
             harness = %session.harness,
             session = %session.session,
+            reach = reach as i64,
             context_rows = removed.rows,
             excerpts_cleared = removed.excerpts,
-            shared_tables_kept = removed.shared_skipped,
+            rows_kept_shared = removed.kept_rows,
             sessions_rows = state_rows,
             transactions = removed.transactions,
             longest_transaction_ms = removed.longest.as_millis() as u64,
@@ -418,10 +575,11 @@ impl<R: Registry, H: Host> Retire<R, H> {
 
 /// Record, once per loaded session, which agent it belongs to: the agent
 /// the route's scope names, with the session's role from its preset. The row
-/// is written by the background writer, so Setup waits for nothing.
-/// A session whose memory context says Entorhinal reported its agent gone
-/// is not recorded: its rows were deleted with the agent, and recording it
-/// again would delete it again at every check.
+/// is written by the background writer, so Setup waits for nothing. A chat
+/// whose row says it was deleted is never recorded again (the insert keeps
+/// the existing row), whatever the Setup knows: with or without a folder,
+/// whether or not its identity read answered. A session whose memory context
+/// says Entorhinal reported its agent gone is not recorded either.
 pub(crate) fn record_setup(
     writer: Option<&ContextWriter>,
     route: &crate::route::Route,
@@ -430,7 +588,7 @@ pub(crate) fn record_setup(
     if !session.take_agent_record() {
         return;
     }
-    let Some(agent) = route.agent_id.as_deref().filter(|agent| !agent.is_empty()) else {
+    let Some(agent) = route.agent_id.as_deref().filter(|agent| usable_agent(agent)) else {
         return;
     };
     if session.agent_reported_gone() {
@@ -467,7 +625,7 @@ pub(crate) struct ModuleHost {
     pub writer: ContextWriter,
     pub store: Option<Arc<crate::store::Store>>,
     pub gate: Arc<crate::agent_data::gate::Gate>,
-    pub drop: Box<dyn Fn(&SessionRef) + Send + Sync>,
+    pub stop: Box<dyn Fn(&SessionRef) -> Stopped + Send + Sync>,
 }
 
 impl Host for ModuleHost {
@@ -481,15 +639,23 @@ impl Host for ModuleHost {
         // another computer is no longer served here and its leftover rows go.
         match self
             .gate
-            .check_any_runner(&session.harness, &session.session)
+            .check_moves_any_runner(&session.harness, &session.session)
         {
             Ok(()) => false,
             Err(gated) => gated.code != crate::agent_data::gate::SESSION_MOVED,
         }
     }
 
-    fn drop_loaded(&self, session: &SessionRef) {
-        (self.drop)(session);
+    fn hold(&self, session: &SessionRef, shared_rows: bool) {
+        self.gate.hold_deleting(session, shared_rows);
+    }
+
+    fn release(&self, session: &SessionRef) {
+        self.gate.release_deleting(session);
+    }
+
+    fn stop(&self, session: &SessionRef) -> Stopped {
+        (self.stop)(session)
     }
 
     fn clear_sessions_db(&self, session: &SessionRef) -> Result<u64, String> {
@@ -499,10 +665,10 @@ impl Host for ModuleHost {
         }
     }
 
-    fn runners_of(&self, harness: &str, session: &str) -> Vec<String> {
+    fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
         match &self.store {
-            Some(store) => store.session_runners(harness, session),
-            None => Vec::new(),
+            Some(store) => store.session_holders(session),
+            None => Ok(Vec::new()),
         }
     }
 

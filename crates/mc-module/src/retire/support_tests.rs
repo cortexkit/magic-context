@@ -90,13 +90,17 @@ impl Registry for Arc<Scripted> {
 }
 
 /// The module's side: a `context.db` connection the writer jobs run on,
-/// a real `sessions.db`, the sessions a move holds, and the sessions the
-/// check dropped from memory.
+/// a real `sessions.db`, the sessions a move holds, the move Gate the
+/// chats being deleted are held in, and the chats the check stopped.
 pub(crate) struct TestHost {
     pub conn: Arc<Mutex<Connection>>,
     pub store: Arc<Store>,
     pub frozen: Mutex<HashSet<SessionRef>>,
     pub dropped: Mutex<Vec<SessionRef>>,
+    pub gate: crate::agent_data::gate::Gate,
+    /// Run when a chat is stopped, before the wait ends: a test writes the
+    /// late rows of an in-flight job here.
+    pub on_stop: Mutex<Option<Box<dyn FnMut(&Connection) + Send>>>,
 }
 
 impl TestHost {
@@ -106,6 +110,8 @@ impl TestHost {
             store: Arc::new(Store::open(&dir.join("sessions.db")).unwrap()),
             frozen: Mutex::default(),
             dropped: Mutex::default(),
+            gate: crate::agent_data::gate::Gate::default(),
+            on_stop: Mutex::default(),
         }
     }
 }
@@ -121,16 +127,28 @@ impl Host for Arc<TestHost> {
         self.frozen.lock().unwrap().contains(session)
     }
 
-    fn drop_loaded(&self, session: &SessionRef) {
+    fn hold(&self, session: &SessionRef, shared_rows: bool) {
+        self.gate.hold_deleting(session, shared_rows);
+    }
+
+    fn release(&self, session: &SessionRef) {
+        self.gate.release_deleting(session);
+    }
+
+    fn stop(&self, session: &SessionRef) -> crate::retire::Stopped {
         self.dropped.lock().unwrap().push(session.clone());
+        if let Some(late) = self.on_stop.lock().unwrap().as_mut() {
+            late(&self.conn.lock().unwrap());
+        }
+        Box::pin(async {})
     }
 
     fn clear_sessions_db(&self, session: &SessionRef) -> Result<u64, String> {
         self.store.clear_session_counted(session)
     }
 
-    fn runners_of(&self, harness: &str, session: &str) -> Vec<String> {
-        self.store.session_runners(harness, session)
+    fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
+        self.store.session_holders(session)
     }
 
     fn all_runners(&self) -> Result<crate::retire::SessionRunners, String> {

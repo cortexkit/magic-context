@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 use super::fixture_tests::{seed_session, store, GONE, HARNESS, OTHER, PROJECT};
 use crate::retire::delete::{delete_session, interrupt};
+use super::fixture_tests::everything;
 use crate::retire::scrub::after_close;
 
 fn fact(conn: &Connection, session: &str) -> i64 {
@@ -128,7 +129,7 @@ fn a_closed_stage_that_carried_the_sessions_fact_loses_only_its_texts() {
     let (request_before, _) = stage_row(&conn, "mixed");
     let clean_before = raw(&conn, "clean");
 
-    let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
+    let removed = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
     assert_eq!(removed.scrubbed, 2);
 
     for key in ["mixed", "items"] {
@@ -160,7 +161,7 @@ fn a_closed_stage_that_carried_the_sessions_fact_loses_only_its_texts() {
 
     // Running again changes nothing.
     let mixed = raw(&conn, "mixed");
-    let again = delete_session(&mut conn, HARNESS, GONE).unwrap();
+    let again = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
     assert_eq!((again.rows, again.scrubbed), (0, 0));
     assert_eq!(raw(&conn, "mixed"), mixed);
 }
@@ -173,7 +174,7 @@ fn an_open_stage_is_left_at_delete_and_cleared_when_it_closes() {
         let gone_fact = fact(&conn, GONE);
         stage(&conn, "open", state, &[gone_fact], &[]);
         let before = raw(&conn, "open");
-        delete_session(&mut conn, HARNESS, GONE).unwrap();
+        delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
         assert_eq!(raw(&conn, "open"), before, "{state}");
         assert!(close(&mut conn, "open", "revoked"), "{state}");
         let (request, reply) = stage_row(&conn, "open");
@@ -196,7 +197,7 @@ fn an_open_stage_with_only_the_sessions_item_is_cleared_when_it_resolves() {
         &[other_fact],
         &[item(&conn, GONE)],
     );
-    delete_session(&mut conn, HARNESS, GONE).unwrap();
+    delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
     assert!(close(&mut conn, "open", "resolved"));
     assert_eq!(stage_row(&conn, "open").0["prompt"], Value::Null);
 }
@@ -214,7 +215,7 @@ fn a_stage_that_closes_before_the_facts_go_is_cleared_by_the_pass_after() {
     // fact links are gone, but the facts themselves are still there.
     interrupt::after(1);
     assert_eq!(
-        delete_session(&mut conn, HARNESS, GONE).unwrap_err(),
+        delete_session(&mut conn, everything(HARNESS, GONE)).unwrap_err(),
         "interrupted"
     );
     let facts_left: i64 = conn
@@ -229,7 +230,7 @@ fn a_stage_that_closes_before_the_facts_go_is_cleared_by_the_pass_after() {
     assert!(!close(&mut conn, "late", "resolved"));
     assert!(stage_row(&conn, "late").0["prompt"].is_string());
     // The delete runs again, from the top, and clears it.
-    let removed = delete_session(&mut conn, HARNESS, GONE).unwrap();
+    let removed = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
     assert_eq!(removed.scrubbed, 1);
     assert_eq!(stage_row(&conn, "late").0["prompt"], Value::Null);
 }
@@ -259,7 +260,7 @@ fn a_closed_check_about_the_sessions_fact_loses_its_prompt_and_keeps_its_verdict
         )
         .unwrap();
     }
-    delete_session(&mut conn, HARNESS, GONE).unwrap();
+    delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
     let rows: Vec<(String, String, String)> = conn
         .prepare("SELECT check_key, request_json, reply_json FROM memory_check_attempts
           WHERE session_id = ?1 AND check_key IN ('about-gone', 'about-other', 'in-flight') ORDER BY 1")
@@ -306,7 +307,7 @@ fn the_seconds_turns_revoke_after_a_retire_is_uncharged_and_recreates_nothing() 
                 |row| row.get(0),
             )
             .unwrap();
-        delete_session(&mut conn, HARNESS, GONE).unwrap();
+        delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
 
         assert!(
             crate::summary::two_pass::turn_two::consume_check_for_tests(&mut conn, "open").unwrap(),

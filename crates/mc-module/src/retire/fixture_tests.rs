@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use rusqlite::{params, types::Value as Sql, Connection};
 
 use crate::context_db::ContextDb;
+use crate::retire::delete::{Reach, Target};
 
 /// The session a test retires, and its harness.
 pub(crate) const GONE: &str = "ses_retired";
@@ -13,6 +14,19 @@ pub(crate) const HARNESS: &str = "pi";
 /// A session of another agent in the same store.
 pub(crate) const OTHER: &str = "ses_other";
 pub(crate) const PROJECT: &str = "proj-1";
+/// The agent the seeded observations name.
+pub(crate) const AGENT: &str = "agent-1";
+
+/// A delete of chat (`harness`, `session`) of [`AGENT`] that no other chat
+/// shares, so it reaches every row of the chat.
+pub(crate) fn everything<'a>(harness: &'a str, session: &'a str) -> Target<'a> {
+    Target {
+        harness,
+        session,
+        agent: AGENT,
+        reach: Reach::All,
+    }
+}
 
 /// A fresh store at this build's schema, in a file under `dir`.
 pub(crate) fn store(dir: &std::path::Path) -> Connection {

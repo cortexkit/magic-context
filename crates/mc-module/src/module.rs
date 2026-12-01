@@ -1300,6 +1300,9 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// handle until shutdown to keep following the marker.
     pub fn spawn_retire(&self, bus: Arc<crate::bus::Bus>) -> Option<MarkerTask> {
         let retire = self.retire()?;
+        // Chats a restart left half deleted are refused from the first
+        // request on, before the background task finishes them.
+        self.hold_deleting_chats();
         tokio::spawn(Arc::clone(&retire).run());
         Some(entorhinal_changes::spawn_marker(
             bus,
@@ -1309,6 +1312,58 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             crate::retire::AGENTS_MARKER,
             move || retire.bump(),
         ))
+    }
+
+    /// Hold in the move Gate every chat `session_agent` says is being
+    /// deleted. Read at start, before any request is served.
+    pub(crate) fn hold_deleting_chats(&self) {
+        let Some(db) = self.inner.db.as_deref() else {
+            return;
+        };
+        let deleting = db.with_connection(|conn| crate::retire::rows::deleting(conn));
+        match deleting {
+            Ok(deleting) => {
+                let gate = self.inner.journal.gate();
+                for (session, _, reach) in deleting {
+                    gate.hold_deleting(&session, reach >= 1);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "ck-mc: retire: reading the chats being deleted failed; they are held when the check finishes them");
+            }
+        }
+    }
+
+    /// Stop a chat whose rows are about to be deleted: drop it from memory,
+    /// stop its worker and wait until the worker and every summary or
+    /// filing run it started have ended, and drop its pending search work.
+    fn stop_retired(&self, session: &SessionRef) -> crate::retire::Stopped {
+        let worker = match self
+            .inner
+            .workers
+            .lock()
+            .expect("worker map")
+            .get(session)
+        {
+            Some(Slot::Running(worker)) => Some(worker.clone()),
+            _ => None,
+        };
+        self.drop_session(session, "", Dropped::Retired);
+        if let Some(search) = &self.inner.search {
+            search.forget(session);
+        }
+        let runs = Arc::clone(&self.inner.runs);
+        let session = session.clone();
+        Box::pin(async move {
+            if let Some(worker) = worker {
+                worker.closed().await;
+            }
+            // A summary or filing run keeps its own guard until it ends; its
+            // late writes meet the store's fence meanwhile.
+            while runs.running(&session) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
     }
 
     /// The retire check over this module's stores, workers and Entorhinal.
@@ -1323,7 +1378,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             writer,
             store: self.inner.store.clone(),
             gate: Arc::clone(self.inner.journal.gate()),
-            drop: Box::new(move |session| module.drop_session(session, "", Dropped::Retired)),
+            stop: Box::new(move |session| module.stop_retired(session)),
         };
         Some(crate::retire::Retire::new(
             crate::retire::wire::Entorhinal {

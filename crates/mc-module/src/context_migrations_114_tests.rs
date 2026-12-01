@@ -51,6 +51,7 @@ fn rows(conn: &Connection) -> Vec<String> {
         "SELECT json_array('c', id, session_id, harness, sequence, title, content) FROM compartments
          UNION ALL SELECT json_array('t', id, session_id, tag_number) FROM tags
          UNION ALL SELECT json_array('m', version, applied_at, description) FROM schema_migrations
+         UNION ALL SELECT json_array('k', key, value) FROM schema_migrations_meta
          ORDER BY 1",
     )
     .unwrap()
@@ -60,33 +61,43 @@ fn rows(conn: &Connection) -> Vec<String> {
     .unwrap()
 }
 
+fn schema(conn: &Connection) -> Vec<String> {
+    conn.prepare("SELECT type || ' ' || name FROM sqlite_schema ORDER BY 1")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
 #[test]
-fn migration_114_payload_only_creates_the_table_and_index() {
-    use rusqlite::trace::{TraceEvent, TraceEventCodes};
-
-    static SQL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let migration = MIGRATIONS.iter().find(|m| m.version == 114).unwrap();
-    let mut conn = Connection::open_in_memory().unwrap();
-    conn.trace_v2(
-        TraceEventCodes::SQLITE_TRACE_STMT,
-        Some(|event: TraceEvent<'_>| {
-            if let TraceEvent::Stmt(_, sql) = event {
-                SQL.lock().unwrap().push(sql.trim().to_owned());
-            }
-        }),
-    )
-    .unwrap();
-    let tx = conn.transaction().unwrap();
-    (migration.up)(&tx).unwrap();
-    tx.commit().unwrap();
-
-    let sql = SQL.lock().unwrap();
-    assert_eq!(sql.len(), 4, "{sql:#?}");
-    assert!(sql[1].starts_with("CREATE TABLE session_agent"), "{sql:#?}");
-    assert!(
-        sql[2].starts_with("CREATE INDEX idx_session_agent_agent_id"),
-        "{sql:#?}"
-    );
+fn migration_114_adds_the_table_two_indexes_a_store_id_and_one_fence_per_fenced_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let mut conn = store_at_113(&path);
+    let before = schema(&conn);
+    assert_eq!(upgrade(&mut conn, 113).unwrap(), 114);
+    let added: Vec<String> = schema(&conn)
+        .into_iter()
+        .filter(|name| !before.contains(name))
+        .collect();
+    let mut expected = vec![
+        "index idx_session_agent_agent_id".to_owned(),
+        "index idx_session_agent_session".to_owned(),
+        "index sqlite_autoindex_session_agent_1".to_owned(),
+        "table session_agent".to_owned(),
+    ];
+    expected.extend(retire_114::triggers().into_iter().map(|name| format!("trigger {name}")));
+    expected.sort();
+    assert_eq!(added, expected);
+    let id: String = conn
+        .query_row(
+            "SELECT value FROM schema_migrations_meta WHERE key = 'retire_store_id'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(id.len(), 32, "{id}");
 }
 
 #[test]
@@ -109,10 +120,12 @@ fn migration_114_upgrades_a_populated_113_store_and_keeps_every_row() {
         assert_eq!(live_schema_version(conn).unwrap(), 114);
         assert!(has_table(conn));
         let after = rows(conn);
-        // Every earlier row is unchanged; the history gains migration 114.
+        // Every earlier row is unchanged; the history gains migration 114
+        // and the store its retire id.
         let added: Vec<&String> = after.iter().filter(|row| !before.contains(row)).collect();
-        assert_eq!(added.len(), 1, "{added:?}");
-        assert!(added[0].starts_with("[\"m\",114,"), "{added:?}");
+        assert_eq!(added.len(), 2, "{added:?}");
+        assert!(added[0].starts_with("[\"k\",\"retire_store_id\","), "{added:?}");
+        assert!(added[1].starts_with("[\"m\",114,"), "{added:?}");
         assert!(before.iter().all(|row| after.contains(row)));
     });
 }
@@ -152,29 +165,39 @@ fn migration_114_fresh_store_has_the_session_agent_schema() {
                 "role TEXT 1  0",
                 "first_seen_at INTEGER 1  0",
                 "gone_seen_at INTEGER 0  0",
+                "state TEXT 1 'recorded' 0",
+                "state_at INTEGER 0  0",
+                "reach INTEGER 1 0 0",
+                "fenced_writes INTEGER 1 0 0",
             ]
         );
         let index = conn
             .prepare(
                 "SELECT i.name FROM pragma_index_list('session_agent') AS l,
-                      pragma_index_info(l.name) AS i WHERE l.origin = 'c' ORDER BY i.seqno",
+                      pragma_index_info(l.name) AS i WHERE l.origin = 'c' ORDER BY l.name, i.seqno",
             )
             .unwrap()
             .query_map([], |row| row.get::<_, String>(0))
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        assert_eq!(index, ["agent_id"]);
-        let refused = conn.execute(
-            "INSERT INTO session_agent VALUES ('r', 'h', 's', 'a', 'worker', 1, NULL)",
-            [],
-        );
-        assert!(refused.is_err(), "a role other than head or delegated");
+        assert_eq!(index, ["agent_id", "session", "harness"]);
+        let insert = |agent: &str, role: &str, state: &str| {
+            conn.execute(
+                "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at, state)
+                 VALUES ('r', 'h', 's', ?1, ?2, 1, ?3)",
+                rusqlite::params![agent, role, state],
+            )
+        };
+        assert!(insert("a", "worker", "recorded").is_err(), "a role other than head or delegated");
+        assert!(insert("a", "head", "gone").is_err(), "a state other than the three");
+        assert!(insert("", "head", "recorded").is_err(), "an empty agent id");
+        assert!(insert("  ", "head", "recorded").is_err(), "a blank agent id");
     });
 }
 
 #[test]
-fn rollback_114_drops_only_the_table_and_its_migration() {
+fn rollback_114_removes_the_table_its_fences_and_every_retire_record_and_nothing_else() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let mut conn = store_at_113(&path);
@@ -182,19 +205,14 @@ fn rollback_114_drops_only_the_table_and_its_migration() {
     conn.execute("INSERT INTO schema_migrations (version, applied_at, description) VALUES (10001, 17, 'fork')", [])
         .unwrap();
     let before = rows(&conn);
-    let schema = |conn: &Connection| -> Vec<String> {
-        conn.prepare("SELECT type || ' ' || name FROM sqlite_schema ORDER BY 1")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-    };
     let schema_before = schema(&conn);
     assert_eq!(upgrade(&mut conn, 113).unwrap(), 114);
-    conn.execute(
-        "INSERT INTO session_agent VALUES ('thalamus', 'opencode', 'ses_1', 'agent_1', 'head', 5, NULL)",
-        [],
+    conn.execute_batch(
+        "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
+             VALUES ('thalamus', 'opencode', 'ses_1', 'agent_1', 'head', 5);
+         INSERT INTO schema_migrations_meta (key, value) VALUES
+             ('retire_session_agent_attributed', 'done'),
+             ('retire_scrub:[\"pi\",\"s1\"]', '{}');",
     )
     .unwrap();
     drop(conn);

@@ -134,6 +134,9 @@ impl<C: RunnerClient + Send + Sync + 'static> Registry for Entorhinal<C> {
 /// `retired` with `gone` reason `deleted`; anything that does not hang
 /// together is [`Resolution::Failed`], so it never leads to a deletion.
 pub(crate) fn classify(requested: &str, answer: Answer) -> Resolution {
+    if !super::usable_agent(requested) {
+        return Resolution::Failed("an empty agent id is never asked about".into());
+    }
     let bytes = match answer {
         Some(Ok(bytes)) => bytes,
         Some(Err(refusal)) if refusal.code == "unknown_agent" => return Resolution::Unknown,
@@ -163,7 +166,7 @@ pub(crate) fn classify(requested: &str, answer: Answer) -> Resolution {
             Resolution::Deleted
         }
         (AgentStatus::Merged, Some(gone), Some(into))
-            if gone.reason == GoneReason::Merged && !into.is_empty() && into != requested =>
+            if gone.reason == GoneReason::Merged && super::usable_agent(into) && into != requested =>
         {
             Resolution::Merged(into.clone())
         }
@@ -205,9 +208,12 @@ pub(crate) fn decode_sessions(bytes: &[u8]) -> Result<SessionsPage, String> {
 pub(crate) fn decode_fleet(bytes: &[u8]) -> Result<Vec<String>, String> {
     match serde_json::from_slice::<Outcome<AgentFleetIdentityReply>>(bytes) {
         Ok(Outcome::Success(success)) => match success.result.agents {
-            Presence::Present(agents) => {
-                Ok(agents.into_iter().map(|agent| agent.agent_id).collect())
-            }
+            // An empty or blank id names no agent and is left out.
+            Presence::Present(agents) => Ok(agents
+                .into_iter()
+                .map(|agent| agent.agent_id)
+                .filter(|agent| super::usable_agent(agent))
+                .collect()),
             _ => Err("the answer lists no agents".into()),
         },
         Ok(Outcome::Refusal(refusal)) => Err(format!("refused: {}", refusal.message)),

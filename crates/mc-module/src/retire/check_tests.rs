@@ -100,11 +100,16 @@ impl Fixture {
     fn recorded(&self, session: &str) -> Option<(String, Option<i64>)> {
         let conn = self.host.conn.lock().unwrap();
         conn.query_row(
-            "SELECT agent_id, gone_seen_at FROM session_agent WHERE session = ?1",
+            "SELECT agent_id, gone_seen_at FROM session_agent WHERE session = ?1 AND state <> 'deleted'",
             [session],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .ok()
+    }
+
+    /// The chat's state in `session_agent`, if it has a row.
+    fn state(&self, session: &str) -> Option<String> {
+        crate::retire::rows::state(&self.host.conn.lock().unwrap(), &key(session)).unwrap()
     }
 
     fn state_kept(&self, session: &str) -> bool {
@@ -199,6 +204,8 @@ async fn two_gone_answers_a_minute_apart_delete_only_that_agents_sessions() {
     assert_eq!(f.rows_of(GONE), 0);
     assert!(!f.state_kept(GONE));
     assert_eq!(f.recorded(GONE), None);
+    // The row stays as a record of ids, so the chat is never recorded again.
+    assert_eq!(f.state(GONE).as_deref(), Some("deleted"));
     assert_eq!(*f.host.dropped.lock().unwrap(), [key(GONE)]);
     // The live agent's session and the unattributed one are untouched.
     for session in [OTHER, UNATTRIBUTED] {
@@ -245,24 +252,27 @@ async fn a_frozen_session_is_skipped_and_deleted_at_a_later_check() {
     assert_eq!(f.recorded(GONE), None);
 }
 
-/// After a restart, an agent seen retired at least a minute ago is asked
-/// once more and deleted on `gone`; one seen less than a minute ago waits
-/// for the rest of the minute.
+/// A restart starts the proof over: a stored sighting, however old by the
+/// wall clock, counts as a first sighting made at the restart, and the chat
+/// is deleted only after a second `retired` answer a minute later.
 #[tokio::test(start_paused = true)]
-async fn a_restart_keeps_the_sighting_and_asks_once_more() {
+async fn a_restart_counts_a_stored_sighting_as_a_new_first_sighting() {
     let f = fixture();
     {
         let conn = f.host.conn.lock().unwrap();
         conn.execute(
             "UPDATE session_agent SET gone_seen_at = ?1 WHERE agent_id = ?2",
-            params![1_000_000 - 10_000, AGENT],
+            params![1_000_000 - 3_600_000, AGENT],
         )
         .unwrap();
     }
     f.registry.answer(AGENT, [Resolution::Deleted]);
     f.retire.check().await;
     f.untouched();
-    f.advance(Duration::from_secs(50)).await;
+    f.advance(REPEAT_AFTER - Duration::from_secs(1)).await;
+    f.retire.step().await;
+    f.untouched();
+    f.advance(Duration::from_secs(1)).await;
     f.retire.step().await;
     assert_eq!(f.rows_of(GONE), 0);
     assert_eq!(
@@ -271,24 +281,11 @@ async fn a_restart_keeps_the_sighting_and_asks_once_more() {
             .load(std::sync::atomic::Ordering::SeqCst),
         3
     );
-
-    let f = fixture();
-    {
-        let conn = f.host.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE session_agent SET gone_seen_at = ?1 WHERE agent_id = ?2",
-            params![1_000_000 - 61_000, AGENT],
-        )
-        .unwrap();
-    }
-    f.registry.answer(AGENT, [Resolution::Deleted]);
-    f.retire.check().await;
-    assert_eq!(f.rows_of(GONE), 0);
 }
 
-/// The session's `session_agent` row is the last thing deleted: a delete
-/// cut off after any batch leaves it, so the next check finishes the
-/// deletion, and the end state is the uninterrupted one.
+/// A chat is marked `deleting` first and `deleted` last: a delete cut off
+/// after any batch leaves it `deleting`, fenced, and the next check finishes
+/// it without asking again.
 #[tokio::test(start_paused = true)]
 async fn an_interrupted_deletion_is_finished_by_the_next_check() {
     let f = fixture();
@@ -297,14 +294,24 @@ async fn an_interrupted_deletion_is_finished_by_the_next_check() {
     f.advance(REPEAT_AFTER).await;
     delete::interrupt::after(3);
     f.retire.step().await;
-    // Cut off: some rows went, the session's row is still there.
-    assert!(f.recorded(GONE).is_some());
+    // Cut off: some rows went, the chat is still being deleted and held.
+    assert_eq!(f.state(GONE).as_deref(), Some("deleting"));
     assert!(f.state_kept(GONE));
+    assert!(f.host.gate.check(&key(GONE)).is_err());
+    let asked = f.registry.resolves.load(std::sync::atomic::Ordering::SeqCst);
+    f.registry.answer(AGENT, [Resolution::Live]);
     f.retire.bump();
     f.retire.step().await;
     assert_eq!(f.rows_of(GONE), 0);
     assert!(!f.state_kept(GONE));
-    assert_eq!(f.recorded(GONE), None);
+    assert_eq!(f.state(GONE).as_deref(), Some("deleted"));
+    assert!(f.host.gate.check(&key(GONE)).is_ok());
+    // Finishing asked nothing about the chat's agent, which is now only
+    // recorded as deleted.
+    assert_eq!(
+        f.registry.resolves.load(std::sync::atomic::Ordering::SeqCst),
+        asked + 1
+    );
 }
 
 /// Marker changes while a check runs are folded into exactly one more.

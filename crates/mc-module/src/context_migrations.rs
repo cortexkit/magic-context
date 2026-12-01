@@ -112,9 +112,12 @@ pub fn check_rollback_context_114(path: &Path) -> Result<(), String> {
 }
 
 /// Downgrade an existing store from schema 114 to 113, returning the number
-/// of `session_agent` rows dropped. Only the table goes: a 113 build never
-/// reads it, and a later 114 build records its sessions again. Every program
-/// using the store must be stopped.
+/// of `session_agent` rows dropped. Everything the retire feature wrote to
+/// the store goes: the table and its indexes, the fence triggers on the
+/// chat tables, and its records in `schema_migrations_meta` (this store's
+/// retire id, the attribution mark and saved scrub ids). A 113 build reads
+/// none of them, and a later 114 build starts the feature afresh. Every
+/// program using the store must be stopped.
 pub fn rollback_context_114(path: &Path) -> Result<i64, String> {
     let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = conn
@@ -124,8 +127,17 @@ pub fn rollback_context_114(path: &Path) -> Result<i64, String> {
     let rows = tx
         .query_row("SELECT count(*) FROM session_agent", [], |row| row.get(0))
         .map_err(|error| error.to_string())?;
+    for trigger in retire_114::triggers() {
+        tx.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{trigger}\""))
+            .map_err(|error| error.to_string())?;
+    }
     tx.execute("DROP TABLE session_agent", [])
         .map_err(|error| error.to_string())?;
+    tx.execute(
+        "DELETE FROM schema_migrations_meta WHERE key LIKE 'retire\\_%' ESCAPE '\\'",
+        [],
+    )
+    .map_err(|error| error.to_string())?;
     let removed = tx
         .execute(
             "DELETE FROM schema_migrations WHERE version = ?1",
@@ -1164,29 +1176,9 @@ fn history_stretches_113(tx: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
-/// `session_agent`: which agent each session belongs to, so that when the
-/// agent is retired its chats can be found and deleted without depending
-/// on how long Entorhinal keeps its own list of the agent's sessions
-/// ([`crate::retire`]). One row per session, written once; only a merge
-/// changes `agent_id`. `gone_seen_at` is when a check first saw the agent
-/// retired, null otherwise.
-fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
-    tx.execute_batch(
-        "CREATE TABLE session_agent (
-             runner TEXT NOT NULL,
-             harness TEXT NOT NULL,
-             session TEXT NOT NULL,
-             agent_id TEXT NOT NULL,
-             -- A record only: every session of a retired agent is deleted
-             -- whatever its role, and no code decides anything by it.
-             role TEXT NOT NULL CHECK (role IN ('head', 'delegated')),
-             first_seen_at INTEGER NOT NULL,
-             gone_seen_at INTEGER,
-             PRIMARY KEY (runner, harness, session)
-         );
-         CREATE INDEX idx_session_agent_agent_id ON session_agent (agent_id);",
-    )
-}
+#[path = "context_migrations_114.rs"]
+pub(crate) mod retire_114;
+use retire_114::session_agent_114;
 
 #[cfg(test)]
 #[path = "context_migrations_114_tests.rs"]

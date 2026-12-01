@@ -518,6 +518,11 @@ fn insert(
     if content.is_empty() {
         return Ok(false);
     }
+    // A chat being deleted gets no new searchable text: the full-text table
+    // is virtual and cannot carry the store's fence trigger.
+    if crate::retire::fence::message_text_fenced(conn, session)? {
+        return Ok(false);
+    }
     let fts_timing = crate::notice_cost_timing::span("search.fts_insert");
     conn.execute(
         "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content)

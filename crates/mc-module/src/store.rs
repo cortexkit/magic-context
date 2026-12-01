@@ -811,29 +811,26 @@ impl Store {
         Ok(removed)
     }
 
-    /// The runners under which this store holds a session with `harness`
-    /// and `session`, in any per-session table.
-    pub(crate) fn session_runners(&self, harness: &str, session: &str) -> Vec<String> {
+    /// The chats this store holds with chat id `session`, under any runner
+    /// and harness, in any per-session table: `(runner, harness)`.
+    pub(crate) fn session_holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
         let connection = self.lock();
         let found = (|| {
-            let mut runners = BTreeSet::<String>::new();
+            let mut holders = BTreeSet::<(String, String)>::new();
             for table in session_tables(&connection)? {
                 let quoted = table.replace('"', "\"\"");
                 let mut statement = connection.prepare_cached(&format!(
-                    "SELECT DISTINCT runner FROM \"{quoted}\" WHERE harness=?1 AND session=?2"
+                    "SELECT DISTINCT runner, harness FROM \"{quoted}\" WHERE session=?1"
                 ))?;
-                for runner in
-                    statement.query_map(params![harness, session], |row| row.get::<_, String>(0))?
-                {
-                    runners.insert(runner?);
+                for holder in statement.query_map(params![session], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })? {
+                    holders.insert(holder?);
                 }
             }
-            rusqlite::Result::Ok(runners.into_iter().collect::<Vec<String>>())
+            rusqlite::Result::Ok(holders.into_iter().collect::<Vec<_>>())
         })();
-        found.unwrap_or_else(|error: rusqlite::Error| {
-            tracing::warn!(%session, %error, "ck-mc: session: reading which runners hold a session failed");
-            Vec::new()
-        })
+        found.map_err(|error: rusqlite::Error| error.to_string())
     }
 
     /// For every session this store holds, by harness and session id, the

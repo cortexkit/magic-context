@@ -35,6 +35,10 @@ pub(crate) struct Row {
 /// Record `row` unless the session has one already; an existing row is never
 /// changed. Returns whether a row was added.
 pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Result<bool> {
+    // An empty or blank agent id names no agent: never record it.
+    if !super::usable_agent(&row.agent_id) {
+        return Ok(false);
+    }
     conn.prepare_cached(
         "INSERT OR IGNORE INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -50,32 +54,23 @@ pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Res
     .map(|added| added == 1)
 }
 
-/// Every agent the table names, with the earliest time a check saw it
-/// retired, if one did.
+/// Every agent with a chat still recorded for it, with the earliest time a
+/// check saw it retired, if one did (for display; see [`super::Retire`]).
 pub(crate) fn agents(conn: &Connection) -> rusqlite::Result<Vec<(String, Option<i64>)>> {
     conn.prepare(
-        "SELECT agent_id, MIN(gone_seen_at) FROM session_agent GROUP BY agent_id ORDER BY agent_id",
+        "SELECT agent_id, MIN(gone_seen_at) FROM session_agent WHERE state = 'recorded'
+          GROUP BY agent_id ORDER BY agent_id",
     )?
     .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
     .collect()
 }
 
-/// When a check first saw `agent` retired, if one did.
-pub(crate) fn gone_seen_at(conn: &Connection, agent: &str) -> rusqlite::Result<Option<i64>> {
-    conn.query_row(
-        "SELECT MIN(gone_seen_at) FROM session_agent WHERE agent_id = ?1",
-        [agent],
-        |row| row.get(0),
-    )
-    .optional()
-    .map(Option::flatten)
-}
-
-/// Record that a check saw `agent` retired at `now_ms`, keeping an earlier
-/// sighting.
+/// Record, for people to read, that a check saw `agent` retired at
+/// `now_ms`, keeping an earlier sighting.
 pub(crate) fn mark_gone(conn: &Connection, agent: &str, now_ms: i64) -> rusqlite::Result<usize> {
     conn.execute(
-        "UPDATE session_agent SET gone_seen_at = ?2 WHERE agent_id = ?1 AND gone_seen_at IS NULL",
+        "UPDATE session_agent SET gone_seen_at = ?2
+          WHERE agent_id = ?1 AND state = 'recorded' AND gone_seen_at IS NULL",
         params![agent, now_ms],
     )
 }
@@ -83,44 +78,120 @@ pub(crate) fn mark_gone(conn: &Connection, agent: &str, now_ms: i64) -> rusqlite
 /// Forget a sighting of `agent` retired: Entorhinal answered otherwise.
 pub(crate) fn clear_gone(conn: &Connection, agent: &str) -> rusqlite::Result<usize> {
     conn.execute(
-        "UPDATE session_agent SET gone_seen_at = NULL WHERE agent_id = ?1 AND gone_seen_at IS NOT NULL",
+        "UPDATE session_agent SET gone_seen_at = NULL
+          WHERE agent_id = ?1 AND state = 'recorded' AND gone_seen_at IS NOT NULL",
         [agent],
     )
 }
 
-/// `agent` was merged into `into`: its sessions are `into`'s now.
+/// `agent` was merged into `into`: its recorded chats are `into`'s now. A
+/// chat being deleted or deleted keeps the agent it was deleted for.
 pub(crate) fn repoint(conn: &Connection, agent: &str, into: &str) -> rusqlite::Result<usize> {
+    if !super::usable_agent(into) {
+        return Ok(0);
+    }
     conn.execute(
-        "UPDATE session_agent SET agent_id = ?2, gone_seen_at = NULL WHERE agent_id = ?1",
+        "UPDATE session_agent SET agent_id = ?2, gone_seen_at = NULL
+          WHERE agent_id = ?1 AND state = 'recorded'",
         params![agent, into],
     )
 }
 
-/// The sessions recorded for `agent`.
+fn session_ref(row: &rusqlite::Row) -> rusqlite::Result<SessionRef> {
+    Ok(SessionRef::new(
+        row.get::<_, String>(0)?,
+        row.get::<_, String>(1)?,
+        row.get::<_, String>(2)?,
+    ))
+}
+
+/// The chats of `agent` that are recorded or being deleted.
 pub(crate) fn sessions_of(conn: &Connection, agent: &str) -> rusqlite::Result<Vec<SessionRef>> {
     conn.prepare(
-        "SELECT runner, harness, session FROM session_agent WHERE agent_id = ?1
-          ORDER BY runner, harness, session",
+        "SELECT runner, harness, session FROM session_agent
+          WHERE agent_id = ?1 AND state <> 'deleted' ORDER BY runner, harness, session",
     )?
-    .query_map([agent], |row| {
-        Ok(SessionRef::new(
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?
+    .query_map([agent], session_ref)?
     .collect()
 }
 
-/// Delete the session's row, the last step of deleting its data, so a
-/// deletion cut off before it is found and finished at the next check.
-pub(crate) fn remove(
+/// Every chat being deleted, with its agent and reach: a delete cut off by
+/// a restart, which the next check finishes.
+pub(crate) fn deleting(conn: &Connection) -> rusqlite::Result<Vec<(SessionRef, String, i64)>> {
+    conn.prepare(
+        "SELECT runner, harness, session, agent_id, reach FROM session_agent
+          WHERE state = 'deleting' ORDER BY runner, harness, session",
+    )?
+    .query_map([], |row| Ok((session_ref(row)?, row.get(3)?, row.get(4)?)))?
+    .collect()
+}
+
+/// The other chats with the same id as `session`, under any runner or
+/// harness, that are not deleted: `(runner, harness)`.
+pub(crate) fn sharing(conn: &Connection, session: &SessionRef) -> rusqlite::Result<Vec<(String, String)>> {
+    conn.prepare(
+        "SELECT runner, harness FROM session_agent
+          WHERE session = ?3 AND state <> 'deleted' AND NOT (runner = ?1 AND harness = ?2)",
+    )?
+    .query_map(
+        params![session.runner, session.harness, session.session],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?
+    .collect()
+}
+
+/// Mark the chat as being deleted, reaching `reach`. Its own commit: from
+/// here on the fence drops writes for it and nothing serves it. Returns
+/// false when the chat is not recorded or being deleted for `agent`.
+pub(crate) fn begin_delete(
     conn: &Connection,
     session: &SessionRef,
     agent: &str,
-) -> rusqlite::Result<usize> {
+    reach: i64,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
     conn.execute(
-        "DELETE FROM session_agent WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND agent_id = ?4",
-        params![session.runner, session.harness, session.session, agent],
+        "UPDATE session_agent SET state = 'deleting', reach = ?5, state_at = ?6
+          WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND agent_id = ?4
+            AND state IN ('recorded', 'deleting')",
+        params![session.runner, session.harness, session.session, agent, reach, now_ms],
     )
+    .map(|changed| changed == 1)
+}
+
+/// Mark the chat deleted, the last step of deleting its data, and return
+/// how many writes the fence dropped while it was being deleted. The row
+/// stays, ids only, so the chat is never recorded for an agent again.
+pub(crate) fn finish_delete(
+    conn: &Connection,
+    session: &SessionRef,
+    agent: &str,
+    now_ms: i64,
+) -> rusqlite::Result<i64> {
+    let fenced: i64 = conn
+        .query_row(
+            "SELECT fenced_writes FROM session_agent
+              WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND agent_id = ?4",
+            params![session.runner, session.harness, session.session, agent],
+            |row| row.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    conn.execute(
+        "UPDATE session_agent SET state = 'deleted', state_at = ?5, gone_seen_at = NULL
+          WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND agent_id = ?4
+            AND state = 'deleting'",
+        params![session.runner, session.harness, session.session, agent, now_ms],
+    )?;
+    Ok(fenced)
+}
+
+/// The state of the chat's row, if it has one.
+pub(crate) fn state(conn: &Connection, session: &SessionRef) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT state FROM session_agent WHERE runner = ?1 AND harness = ?2 AND session = ?3",
+        params![session.runner, session.harness, session.session],
+        |row| row.get(0),
+    )
+    .optional()
 }
