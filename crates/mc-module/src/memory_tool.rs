@@ -489,7 +489,8 @@ pub fn search_available_corpora_for_session_with_diagnostics(
         hit.result.source_kind == MemorySearchSourceKind::Memory
             && options.excluded_memory_ids.contains(&hit.result.id)
     };
-    // The note counts the best memory matches, even when other sources also return hits.
+    // ctx_search's reply names memories it left out because the agent already sees them.
+    // Those are taken from the best memory matches alone, even when other sources also return hits.
     let suppressed_visible_memory_ids = ranked
         .iter()
         .filter(|hit| hit.result.source_kind == MemorySearchSourceKind::Memory)
