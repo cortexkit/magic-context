@@ -8016,7 +8016,9 @@ export function registerPiContextHandler(
 						// ordinary pass: real arguments when a removal of the pair is
 						// recorded. The records are read once, and only when a kept drop
 						// asks; records that cannot be read leave the marker, as an
-						// ordinary pass that cannot read them does.
+						// ordinary pass that cannot read them does. A saved request that
+						// already carries the marker no longer holds the arguments, so it
+						// is sent with the marker as it was saved.
 						let recoveryRemovals:
 							| ReadonlyMap<string, string>
 							| null
@@ -10704,9 +10706,18 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			// pair was removed on a model that allowed it, and a call sent back with
 			// the `{"dropped": …}` marker for arguments is refused by tools whose
 			// input must be a string. A drop without that record keeps the marker it
-			// has carried since it was dropped. A record is only written on a pass
-			// that may rebuild the cached prefix, so every other pass decides the
-			// same way and replays the same bytes.
+			// has carried since it was dropped. Records are only written on a pass
+			// that may rebuild the cached prefix, so once a request carries these
+			// arguments, later passes replay them. One change deliberately happens
+			// on a pass without that permission: a session that an older release
+			// served with the marker although the record existed sends the
+			// arguments from its first ordinary request after the update, whatever
+			// kind of pass that is. Refused for a string-input tool, such a session
+			// never gets a pass that may rebuild by itself; elsewhere the price is
+			// one rewrite of its cached prompt. The request grows there, so that
+			// pass runs the outgoing fit check (kept-call-fit-pi.ts). Nothing
+			// stored remembers this answer: a pass that cannot read the records
+			// sends the marker again.
 			keptCallKeepsRealArguments: (callId) =>
 				hasRecordedPiToolRemoval({
 					db: args.db,

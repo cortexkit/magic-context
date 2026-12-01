@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { saveNativeToolInputs } from "@magic-context/core/features/magic-context/storage-native-replay";
 import { updateReplayDocument } from "@magic-context/core/features/magic-context/storage-replay-document";
 import {
 	arc,
@@ -232,6 +233,103 @@ describe("removal records that cannot be read", () => {
 			expect(argsOf(served)).toEqual(marker(tag));
 			expect(JSON.stringify(await f.pass(90))).toContain("[dropped");
 		});
+});
+
+/** The session's stored replay document, as the store holds it. */
+function replayColumn(f: ReturnType<typeof fixture>, sessionId: string) {
+	return (
+		f.db
+			.prepare(
+				"SELECT trailing_blank_decisions FROM session_meta WHERE session_id = ?",
+			)
+			.get(sessionId) as { trailing_blank_decisions: string | null }
+	).trailing_blank_decisions;
+}
+
+// A known limit of a rule that stores nothing of its own: whether a kept call
+// is sent with its arguments is decided again on every pass from the removal
+// records. While they cannot be read, the call is sent with the marker again,
+// on any pass, and once they can be read, with its arguments again. Each
+// change rewrites the cached prompt from that call on.
+describe("removal records that become unreadable and then readable again", () => {
+	for (const omp of hosts)
+		it(`send the marker while unreadable and the arguments again after, on passes without rebuild permission (${omp ? "Oh My Pi" : "Pi"})`, async () => {
+			const raw = [
+				userMessage("run", 1) as Message,
+				...arc({ model: codex, withNative: true }),
+				userMessage("next", 4) as Message,
+			];
+			const sessionId = `recorded-readability-${omp}`;
+			const f = fixture(sessionId, raw, router, {}, omp);
+			await f.pass();
+			const tag = f.dropRemoved();
+			const real = await f.pass();
+			expect(f.permitted()).toBe(false);
+			expect(argsOf(real)).toEqual(realArgs(false));
+
+			const readable = replayColumn(f, sessionId);
+			updateReplayDocument(f.db, sessionId, (doc) => {
+				(doc.piNative as Record<string, unknown>).toolInputs = "malformed";
+				return true;
+			});
+			const unreadable = await f.pass();
+			expect(f.permitted()).toBe(false);
+			expect(argsOf(unreadable)).toEqual(marker(tag));
+
+			f.db
+				.prepare(
+					"UPDATE session_meta SET trailing_blank_decisions = ? WHERE session_id = ?",
+				)
+				.run(readable, sessionId);
+			const again = await f.pass();
+			expect(f.permitted()).toBe(false);
+			expect(JSON.stringify(again)).toBe(JSON.stringify(real));
+		});
+});
+
+// The saved request is all a fallback has, and a request saved with the
+// marker no longer holds the arguments the model wrote. So a fallback to it
+// sends the marker again, byte for byte, even when the removal record is
+// readable. Passes after a fallback keep replaying the saved request until a
+// pass may rebuild the cached prefix (the existing saved-request replay), so
+// the marker stays until then; that pass (here after `/ctx-flush`) renders
+// from the host's history and sends the arguments.
+describe("a fallback to a saved request that already holds the marker", () => {
+	for (const omp of hosts)
+		for (const custom of kinds)
+			it(`sends that request again until a pass may rebuild, which sends the arguments (${label(omp, custom)})`, async () => {
+				const raw = [
+					userMessage("run", 1) as Message,
+					...arc({ model: codex, withNative: true, custom }),
+					userMessage("next", 4) as Message,
+				];
+				const sessionId = `recorded-saved-marker-${omp}-${custom}`;
+				const f = fixture(sessionId, raw, router, {}, omp);
+				await f.pass();
+				// An older release served the `full` row with the marker, and saved
+				// that request.
+				const tag = f.setDropped(CALL, "full");
+				const saved = await f.pass();
+				expect(argsOf(saved)).toEqual(marker(tag));
+				// The removal record that release also kept.
+				saveNativeToolInputs(
+					f.db,
+					sessionId,
+					new Map([[CALL, NATIVE_TOOL_REMOVAL_MARKER]]),
+				);
+				f.failNextAfterPipeline();
+				const fallback = await f.pass();
+				expect(f.logs.join("\n")).toContain("LKG replay served");
+				expect(JSON.stringify(fallback)).toBe(JSON.stringify(saved));
+				const replayed = await f.pass();
+				expect(f.permitted()).toBe(false);
+				expect(JSON.stringify(replayed)).toBe(JSON.stringify(saved));
+				await f.flush();
+				const next = await f.pass();
+				expect(f.permitted()).toBe(true);
+				expect(argsOf(next)).toEqual(realArgs(custom));
+				expect(nativeInput(next, custom)).toBe(realNative(custom));
+			});
 });
 
 // On a model whose thinking is signed over every byte before it, an older
