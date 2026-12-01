@@ -41,6 +41,17 @@ pub(crate) const FENCED: &[(&str, Keyed, &str)] = &[
     ("memory_check_attempts", Keyed::Session, ""),
     ("memory_publications", Keyed::SourceSession, ""),
     ("memory_tool_proposals", Keyed::SourceSession, ""),
+    // These two are written once per message by the bulk indexer with an
+    // UPSERT. A BEFORE INSERT trigger on an upsert table costs about 180 us
+    // per row: measured on a release build, 100,000 messages index in about
+    // 19 s while the fence stands against about 1.5 s without it, and each
+    // of these two triggers alone accounts for it (message_history_index,
+    // written once per batch, adds nothing). It is not statement
+    // compilation (the statements are cached) nor temp storage
+    // (temp_store=MEMORY changes nothing); which internal step costs it is
+    // not identified. Accepted: it applies only from a retire until the
+    // next start. Measure before adding a per-row trigger to another upsert
+    // table.
     ("message_fts_rowid_map", Keyed::Session, ""),
     ("message_history_source", Keyed::Session, ""),
     ("message_history_index", Keyed::Session, ""),
@@ -236,11 +247,17 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
 /// Create the fence's triggers that are missing, in the caller's
 /// transaction.
 pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
+    let absent = missing_fence(conn)?.len() == triggers().len();
     for (table, keyed, filter) in FENCED {
         conn.execute_batch(&fence_sql(table, *keyed, filter))?;
     }
     for (name, on) in EXCERPT_FENCE {
         conn.execute_batch(&excerpt_fence_sql(name, on))?;
+    }
+    if absent {
+        tracing::info!(
+            "ck-mc: retire: the fence that keeps writes off chats being deleted is raised; until the next module start a bulk message index runs about ten times slower"
+        );
     }
     Ok(())
 }
@@ -300,6 +317,9 @@ pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
         create_fence(&tx)?;
         Fence::Kept
     } else {
+        if missing_fence(&tx)?.len() < triggers().len() {
+            tracing::info!("ck-mc: retire: no chat is being deleted; the fence is removed at start");
+        }
         drop_fence(&tx)?;
         Fence::Dropped
     };

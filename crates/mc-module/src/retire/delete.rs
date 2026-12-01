@@ -118,6 +118,19 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
             continue;
         }
         let rows = discover(conn, &step, target)?;
+        if step.scope == Scope::MessageText && !rows.is_empty() {
+            // FTS5 otherwise keeps a deleted row's words in the index's
+            // segment data until it next merges them; with `secure-delete`
+            // on, each delete removes them at once. The option is a stored
+            // setting of the table, so it is turned off again right after;
+            // a crash in between leaves it on, which only makes later
+            // deletes of the index slower. Once used, the index is FTS5
+            // format 5, which SQLite before 3.42 cannot read.
+            secure_delete(conn, true)?;
+            apply(conn, &step, &rows, target, &mut removed)?;
+            secure_delete(conn, false)?;
+            continue;
+        }
         apply(conn, &step, &rows, target, &mut removed)?;
     }
     {
@@ -229,6 +242,17 @@ fn steps(conn: &Connection) -> Result<Vec<Step>, String> {
         }
     }
     Ok(steps)
+}
+
+/// Turn FTS5's `secure-delete` option of the message search index on or
+/// off.
+fn secure_delete(conn: &Connection, on: bool) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO message_history_fts(message_history_fts, rank) VALUES ('secure-delete', ?1)",
+        [i64::from(on)],
+    )
+    .map(|_| ())
+    .map_err(|error| format!("message_history_fts secure-delete: {error}"))
 }
 
 fn indexed_by_session(conn: &Connection, table: &str) -> Result<bool, String> {

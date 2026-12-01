@@ -29,6 +29,8 @@ mod rescore_tests;
 mod schema_guard_tests;
 #[path = "scrub_tests.rs"]
 mod scrub_tests;
+#[path = "secure_delete_tests.rs"]
+mod secure_delete_tests;
 #[path = "setup_tests.rs"]
 mod setup_tests;
 #[path = "support_tests.rs"]

@@ -178,6 +178,63 @@ fn fence_cost_on_a_live_chats_busiest_writes() {
         100_000.0 / xf.as_secs_f64(),
         100_000.0 / xn.as_secs_f64(),
     );
+    // Where the standing cost of the bulk index lies: the fence with the
+    // triggers on the three tables the indexer writes dropped, then each of
+    // them alone.
+    for kept in [
+        None,
+        Some("message_fts_rowid_map"),
+        Some("message_history_source"),
+        Some("message_history_index"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = busy_store(dir.path());
+        raise_fence(&conn);
+        for table in [
+            "message_fts_rowid_map",
+            "message_history_source",
+            "message_history_index",
+        ] {
+            if Some(table) != kept {
+                conn.execute_batch(&format!("DROP TRIGGER retire_fence_{table}"))
+                    .unwrap();
+            }
+        }
+        let index = timed(
+            |n| {
+                crate::search::messages::index(
+                    &mut conn,
+                    HARNESS,
+                    LIVE,
+                    &entries(n as u64 * 1000 + 1, 1000),
+                )
+                .unwrap();
+            },
+            100,
+        );
+        eprintln!("FENCE-COST bulk message index with only the {kept:?} trigger of the indexer's tables: {index:?}");
+    }
+    // For the record of the cause: the fence standing with statement
+    // journals kept in memory (benchmark only; the product does not set it).
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = busy_store(dir.path());
+        conn.pragma_update(None, "temp_store", "MEMORY").unwrap();
+        raise_fence(&conn);
+        let index = timed(
+            |n| {
+                crate::search::messages::index(
+                    &mut conn,
+                    HARNESS,
+                    LIVE,
+                    &entries(n as u64 * 1000 + 1, 1000),
+                )
+                .unwrap();
+            },
+            100,
+        );
+        eprintln!("FENCE-COST bulk message index, fence standing, temp_store=MEMORY: {index:?}");
+    }
     // The indexer's own check, alone, per message.
     let dir = tempfile::tempdir().unwrap();
     let conn = busy_store(dir.path());

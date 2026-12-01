@@ -73,6 +73,25 @@ test("application schema accepts ck-mc's retire fence triggers by name and table
 	expect(() => assertApplicationSchema(before, after)).toThrow("unknown extra trigger retire_fence_unlisted");
 });
 
+test("a full-text index ck-mc's retire left at format 5 passes the schema check and still reads", () => {
+	const [before, after] = schemaPair();
+	for (const path of [before, after]) {
+		const db = new Database(path);
+		db.exec("CREATE VIRTUAL TABLE message_history_fts USING fts5(session_id UNINDEXED, content)");
+		db.close();
+	}
+	const db = new Database(after);
+	db.exec(`INSERT INTO message_history_fts(session_id, content) VALUES ('gone', 'retired words'), ('live', 'kept words');
+		INSERT INTO message_history_fts(message_history_fts, rank) VALUES ('secure-delete', 1);
+		DELETE FROM message_history_fts WHERE session_id = 'gone';
+		INSERT INTO message_history_fts(message_history_fts, rank) VALUES ('secure-delete', 0);`);
+	expect(db.query("SELECT v FROM message_history_fts_config WHERE k = 'version'").get()).toEqual({ v: 5 });
+	expect(db.query("SELECT session_id FROM message_history_fts WHERE message_history_fts MATCH 'words'").all()).toEqual([{ session_id: "live" }]);
+	db.exec("INSERT INTO message_history_fts(session_id, content) VALUES ('later', 'new words')");
+	db.close();
+	expect(assertApplicationSchema(before, after)).toEqual([]);
+});
+
 test("application schema rejects a missing fresh column", () => {
 	const [before, after] = schemaPair();
 	const db = new Database(after);

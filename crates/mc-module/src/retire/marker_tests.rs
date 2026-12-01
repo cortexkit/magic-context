@@ -60,6 +60,17 @@ fn rows_of(scope: Scope) -> Option<&'static str> {
 /// CHECK or a JSON shape refuses it and keeps its value). Returns how many
 /// columns took it.
 fn mark(conn: &Connection) -> usize {
+    // Marking updates full-text rows, and an update of one deletes its old
+    // version: with secure-delete on, that leaves no earlier copy of the
+    // marker in the index's segments for the retire to be blamed for.
+    let secure = |on: i64| {
+        conn.execute(
+            "INSERT INTO message_history_fts(message_history_fts, rank) VALUES ('secure-delete', ?1)",
+            [on],
+        )
+        .unwrap()
+    };
+    secure(1);
     let mut marked = 0;
     for table in DELETED {
         let Some(filter) = rows_of(table.scope) else {
@@ -89,6 +100,7 @@ fn mark(conn: &Connection) -> usize {
             }
         }
     }
+    secure(0);
     // The excerpt a kept classification item keeps until the delete clears it.
     conn.execute(
         "UPDATE memory_classification_items SET excerpt = excerpt || ?2 WHERE source_session_id = ?1",
@@ -98,9 +110,8 @@ fn mark(conn: &Connection) -> usize {
     marked
 }
 
-/// Every table and column of a store holding the marker, except a full-text
-/// index's segment data, which keeps a deleted row's words until the index
-/// next merges its segments.
+/// Every table and column of a store holding the marker. A full-text
+/// index's segment data is binary and is searched apart.
 fn holding(conn: &Connection) -> Vec<String> {
     let tables: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
@@ -181,7 +192,8 @@ async fn no_marker_of_a_deleted_chat_is_left_in_either_store() {
     );
     assert_eq!(holding(&host.conn.lock().unwrap()), Vec::<String>::new());
     assert_eq!(holding(&sessions), Vec::<String>::new());
-    // What full-text segment data still holds, for the report.
+    // Nor does the search index's own segment data: the delete removes the
+    // words with FTS5's secure-delete on.
     let segments: i64 = host
         .conn
         .lock()
@@ -191,6 +203,62 @@ async fn no_marker_of_a_deleted_chat_is_left_in_either_store() {
             [MARKER],
             |row| row.get(0),
         )
-        .unwrap_or(-1);
-    eprintln!("full-text segment blocks still holding the marker's word: {segments}");
+        .unwrap();
+    assert_eq!(segments, 0);
+}
+
+/// After a retire the message search index is FTS5 format 5 (secure-delete
+/// was used, then turned off). The module's own SQLite still searches it,
+/// indexes into it and deletes from it.
+#[tokio::test]
+async fn the_index_after_a_retire_is_format_five_and_still_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    assert!(seed_session(&conn, GONE, HARNESS, 3).is_empty());
+    crate::retire::delete::delete_session(&mut conn, super::fixture_tests::everything(HARNESS, GONE))
+        .unwrap();
+    let config: Vec<(String, i64)> = conn
+        .prepare("SELECT k, v FROM message_history_fts_config ORDER BY k")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(config, [("secure-delete".to_owned(), 0), ("version".to_owned(), 5)]);
+    use cortexkit_role_compaction::part::{Part, PartBody};
+    use cortexkit_role_compaction::read::{Entry, Role as Speaker};
+    let entries: Vec<Entry> = (1..=3)
+        .map(|n| {
+            Entry::new(
+                n,
+                format!("m-{n}"),
+                Speaker::User,
+                n,
+                vec![Part::new(
+                    format!("p{n}"),
+                    PartBody::Text {
+                        text: format!("a later line about turbines {n}").into(),
+                    },
+                )],
+            )
+        })
+        .collect();
+    crate::search::messages::index(&mut conn, HARNESS, "ses_later", &entries).unwrap();
+    let found: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM message_history_fts WHERE message_history_fts MATCH 'turbines'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(found, 3);
+    crate::search::messages::forget_from(&mut conn, HARNESS, "ses_later", 2).unwrap();
+    let found: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM message_history_fts WHERE message_history_fts MATCH 'turbines'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(found, 1);
 }
