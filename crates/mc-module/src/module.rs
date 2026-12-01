@@ -1911,8 +1911,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 };
                 let mut job = match job {
                     Job::SummaryLab { from, until, reply } => {
-                        // Reading benchmark inputs must not wake stretch work,
-                        // resume a carry, or reset the session's quiet time.
+                        // A lab run only reads the session's inputs. It is answered
+                        // before the steps every other job starts with, so that it
+                        // does not schedule a super-summary write, reload a session
+                        // that was unloaded while idle (its quiet carry), or restart
+                        // the idle clock that decides when a session is unloaded.
                         let input = match session.as_ref().filter(|session| session.compacting()) {
                             Some(session) if inner.journal.gate().check(&held_key).is_ok() => {
                                 let (root, model, usable) = session.config_inputs_for(None);
