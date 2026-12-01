@@ -8,11 +8,15 @@ use rusqlite::{params, Connection};
 
 use super::{pace, pool, ContextDb, BETWEEN_BATCHES};
 use crate::app_read::Change;
+use crate::replica::join_history::{self, FinishedJoin, JoinHistoryReader};
 use crate::replica::join_outbox;
-use crate::replica::join_status::{FinishedJoin, IdChange, JoinStatus, JoinStatusReader, Kind};
+use crate::replica::join_status::{IdChange, Kind};
 
 fn key(join: &FinishedJoin) -> String {
-    format!("hub_join_applied:{}/{}", join.hub_id, join.done_at_ms)
+    format!(
+        "hub_join_applied_seq:{:019}/{}/{}",
+        join.seq, join.hub_id, join.done_at_ms
+    )
 }
 
 pub(crate) fn applied(conn: &Connection, join: &FinishedJoin) -> rusqlite::Result<bool> {
@@ -22,7 +26,7 @@ pub(crate) fn applied(conn: &Connection, join: &FinishedJoin) -> rusqlite::Resul
 
 pub(crate) fn recorded(conn: &Connection) -> rusqlite::Result<Vec<FinishedJoin>> {
     conn.prepare_cached(
-        "SELECT value FROM context_store_meta WHERE key >= 'hub_join_applied:' AND key < 'hub_join_applied;' ORDER BY key",
+        "SELECT value FROM context_store_meta WHERE key >= 'hub_join_applied_seq:' AND key < 'hub_join_applied_seq;' ORDER BY key",
     )?
     .query_map([], |row| {
         let value: String = row.get(0)?;
@@ -94,9 +98,16 @@ pub(super) struct Move<'a> {
 impl<'a> Move<'a> {
     pub(super) fn new(db: &ContextDb, join: &'a FinishedJoin) -> rusqlite::Result<Self> {
         let old = db.with_connection(|conn| recorded(conn))?;
+        let pairs = if join.id_changes.is_empty() && !old.iter().any(|entry| entry.same_stamp(join))
+        {
+            // A first arrival at an empty fleet has only a stamp to record.
+            Vec::new()
+        } else {
+            plan(old.iter().chain([join]))?
+        };
         Ok(Self {
             join,
-            pairs: plan(old.iter().chain([join]))?
+            pairs: pairs
                 .into_iter()
                 .map(|pair| (pair, pool::Progress::default()))
                 .collect(),
@@ -328,6 +339,7 @@ pub(crate) fn apply_project_join_for_test(db: &ContextDb, from: &str, to: &str) 
     apply(
         db,
         &FinishedJoin {
+            seq: 1,
             hub_id: "cd".repeat(32),
             done_at_ms: 700,
             id_changes: vec![IdChange {
@@ -351,38 +363,71 @@ pub(crate) fn apply_one_batch(
         .map(|step| matches!(step, Step::Moved { .. }))
 }
 
-pub(super) async fn round(reader: &dyn JoinStatusReader, db: &Arc<ContextDb>) -> bool {
-    match reader.read().await {
-        None => false,
-        Some(JoinStatus::Inactive) => true,
-        Some(JoinStatus::Done(join)) => {
-            let db = Arc::clone(db);
-            let result = tokio::task::spawn_blocking(move || apply(&db, &join)).await;
-            match result {
-                Ok(Ok(timing)) => {
-                    tracing::debug!(
-                        elapsed_ms = timing.total.as_millis(),
-                        longest_write_lock_ms = timing.longest_write_lock.as_millis(),
-                        longest_commit_ms = timing.longest_commit.as_millis(),
-                        "ck-mc: checked fleet join rows"
-                    );
-                    true
-                }
-                error => {
-                    tracing::warn!(
-                        ?error,
-                        "ck-mc: moving fleet join rows failed; retrying later"
-                    );
-                    false
-                }
+pub(crate) async fn round(reader: &dyn JoinHistoryReader, db: &Arc<ContextDb>) -> bool {
+    let Some(checked) = join_history::checked(reader, db).await else {
+        return false;
+    };
+    if checked.conflict.is_some() {
+        return false;
+    }
+    if checked.history.is_empty() {
+        return true;
+    }
+    let db = Arc::clone(db);
+    let result = tokio::task::spawn_blocking(move || {
+        let mut missing = checked
+            .history
+            .iter()
+            .filter(|join| {
+                !checked
+                    .recorded
+                    .iter()
+                    .any(|applied| applied.same_stamp(join))
+            })
+            .peekable();
+        if missing.peek().is_none() {
+            // Check old aliases for writes from sessions that predate the join.
+            if let Some(latest) = checked.history.last() {
+                apply_round_entry(&db, latest)?;
             }
+        } else {
+            for join in missing {
+                apply_round_entry(&db, join)?;
+            }
+        }
+        Ok::<(), rusqlite::Error>(())
+    })
+    .await;
+    match result {
+        Ok(Ok(())) => true,
+        error => {
+            tracing::warn!(
+                ?error,
+                "ck-mc: moving fleet join rows failed; retrying later"
+            );
+            false
         }
     }
 }
 
+fn apply_round_entry(db: &ContextDb, join: &FinishedJoin) -> rusqlite::Result<()> {
+    let timing = apply(db, join)?;
+    tracing::debug!(
+        elapsed_ms = timing.total.as_millis(),
+        longest_write_lock_ms = timing.longest_write_lock.as_millis(),
+        longest_commit_ms = timing.longest_commit.as_millis(),
+        "ck-mc: checked fleet join rows"
+    );
+    Ok(())
+}
+
 /// A store with no 0.49 rows can still join a fleet. Keep watching after
 /// the legacy source has finished, including for writes by pre-join sessions.
-pub(crate) async fn run(reader: &dyn JoinStatusReader, db: Arc<ContextDb>, wake: Arc<super::Wake>) {
+pub(crate) async fn run(
+    reader: &dyn JoinHistoryReader,
+    db: Arc<ContextDb>,
+    wake: Arc<super::Wake>,
+) {
     let mut retry = super::RETRY_FIRST;
     loop {
         let pause = if round(reader, &db).await {

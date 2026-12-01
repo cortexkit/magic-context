@@ -456,6 +456,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             bus_unreachable,
             sharing: self.inner.sharing.get(),
             settings_source: self.inner.config.settings_source(),
+            join_history_conflict: self
+                .inner
+                .db
+                .as_ref()
+                .and_then(|db| db.join_history.conflict()),
             #[cfg(feature = "memory-replica")]
             replica: self.inner.replica_health.get().cloned(),
         }
@@ -1479,7 +1484,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         let client = Arc::clone(&self.inner.client);
         let wake = Arc::clone(&self.inner.legacy_wake);
         tokio::spawn(async move {
-            let join_reader = crate::replica::join_status::EntorhinalJoinStatus(consumer);
+            let join_reader = crate::replica::join_history::EntorhinalJoinHistory(consumer);
             tokio::join!(
                 crate::legacy_projects::run(client.as_ref(), Arc::clone(&db), Arc::clone(&wake)),
                 crate::legacy_projects::joins::run(&join_reader, db, wake),

@@ -4,13 +4,15 @@ use async_trait::async_trait;
 use rusqlite::{params, Connection};
 
 use super::{joins, pool, ContextDb};
-use crate::replica::join_status::{FinishedJoin, IdChange, JoinStatus, JoinStatusReader, Kind};
+use crate::replica::join_history::{FinishedJoin, JoinHistoryReader};
+use crate::replica::join_status::{IdChange, Kind};
 
 const OLD: &str = "pj-0000000000000001";
 const NEW: &str = "pj-0000000000000002";
 
 fn join() -> FinishedJoin {
     FinishedJoin {
+        seq: 1,
         hub_id: "cd".repeat(32),
         done_at_ms: 700,
         id_changes: vec![
@@ -28,11 +30,11 @@ fn join() -> FinishedJoin {
     }
 }
 
-struct Status(Mutex<Option<JoinStatus>>);
+struct History(Mutex<Option<Vec<FinishedJoin>>>);
 
 #[async_trait]
-impl JoinStatusReader for Status {
-    async fn read(&self) -> Option<JoinStatus> {
+impl JoinHistoryReader for History {
+    async fn read(&self) -> Option<Vec<FinishedJoin>> {
         self.0.lock().unwrap().take()
     }
 }
@@ -361,7 +363,7 @@ async fn fleet_join_moves_project_and_agent_rows_at_start_and_keeps_history() {
     drop(db);
 
     let db = Arc::new(ContextDb::open(&path).unwrap());
-    let status = Status(Mutex::new(Some(JoinStatus::Done(join()))));
+    let status = History(Mutex::new(Some(vec![join()])));
     assert!(joins::round(&status, &db).await);
     db.with_connection(|conn| {
         assert!(joins::applied(conn, &join()).unwrap());
@@ -415,15 +417,15 @@ fn fleet_join_keeps_workspace_cache_while_the_legacy_source_keeps_its_guard() {
 }
 
 #[tokio::test]
-async fn fleet_join_nonfinal_or_unavailable_does_not_move_anything() {
+async fn fleet_join_empty_or_unavailable_history_does_not_move_anything() {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
     db.with_connection(|conn| memory(conn, "project", OLD, "Keep the old id for now"));
     // The reader's contract test supplies none, join_pending and applying
     // and a refused call; the mover only sees inactive or unavailable.
-    for (status, succeeded) in [(Some(JoinStatus::Inactive), true), (None, false)] {
+    for (status, succeeded) in [(Some(Vec::new()), true), (None, false)] {
         assert_eq!(
-            joins::round(&Status(Mutex::new(status)), &db).await,
+            joins::round(&History(Mutex::new(status)), &db).await,
             succeeded
         );
         db.with_connection(|conn| {
@@ -453,6 +455,7 @@ fn fleet_join_repeated_stamp_does_not_write_and_newer_join_keeps_earlier_aliases
 
     let end = "pj-0000000000000003";
     let mut second = first;
+    second.seq += 1;
     second.done_at_ms += 1;
     second.id_changes = vec![IdChange {
         kind: Kind::Project,
@@ -484,10 +487,10 @@ fn fleet_join_repeated_stamp_does_not_write_and_newer_join_keeps_earlier_aliases
 
 #[tokio::test]
 async fn fleet_join_registry_wakes_the_worker_without_any_legacy_rows() {
-    struct Source(Mutex<JoinStatus>, tokio::sync::Notify);
+    struct Source(Mutex<Vec<FinishedJoin>>, tokio::sync::Notify);
     #[async_trait]
-    impl JoinStatusReader for Source {
-        async fn read(&self) -> Option<JoinStatus> {
+    impl JoinHistoryReader for Source {
+        async fn read(&self) -> Option<Vec<FinishedJoin>> {
             let status = self.0.lock().unwrap().clone();
             self.1.notify_one();
             Some(status)
@@ -497,7 +500,7 @@ async fn fleet_join_registry_wakes_the_worker_without_any_legacy_rows() {
     let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
     db.with_connection(|conn| memory(conn, "project", OLD, "Move after the registry changes"));
     let wake = Arc::new(super::Wake::default());
-    let reader = Arc::new(Source(Mutex::new(JoinStatus::Inactive), Default::default()));
+    let reader = Arc::new(Source(Mutex::new(Vec::new()), Default::default()));
     let changed = Arc::new(tokio::sync::Notify::new());
     db.wake_replica_on_memory_changes(Arc::clone(&changed));
     let worker = tokio::spawn({
@@ -508,7 +511,7 @@ async fn fleet_join_registry_wakes_the_worker_without_any_legacy_rows() {
     });
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         reader.1.notified().await;
-        *reader.0.lock().unwrap() = JoinStatus::Done(join());
+        *reader.0.lock().unwrap() = vec![join()];
         wake.registry_changed();
         loop {
             changed.notified().await;
@@ -559,6 +562,7 @@ fn fleet_join_rehearse_on_store_copy() {
     let mut stamp = join();
     stamp.hub_id = "rehearsal".into();
     stamp.done_at_ms = super::now_ms();
+    stamp.seq = stamp.done_at_ms;
     stamp.id_changes = vec![IdChange {
         kind: Kind::Project,
         old_id: std::env::var("MC_JOIN_OLD_PROJECT").expect("set MC_JOIN_OLD_PROJECT"),

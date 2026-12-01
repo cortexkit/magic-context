@@ -8,10 +8,10 @@ use tokio::time::Instant;
 
 use async_trait::async_trait;
 
+use super::join_history::{self, JoinHistoryReader};
 use super::join_outbox::OldProjects;
 use super::join_status::{JoinStatus, JoinStatusReader};
 use crate::context_db::ContextDb;
-use crate::legacy_projects::joins;
 
 /// The two facts from Entorhinal that matter to memory sharing.
 pub struct HubStatus {
@@ -46,36 +46,38 @@ pub struct HubGate {
 
 struct JoinGate {
     reader: Arc<dyn JoinStatusReader>,
+    history: Arc<dyn JoinHistoryReader>,
     db: Arc<ContextDb>,
     held: AtomicBool,
     projects: Mutex<Arc<OldProjects>>,
 }
 
 impl JoinGate {
-    async fn admitted(&self, stream: &str) -> bool {
-        let Some(status) = self.reader.read().await else {
+    async fn admitted(&self) -> bool {
+        // Check a fresh pair at each boundary. An old reply from either read
+        // could miss a join that finished just before sharing starts.
+        let (status, checked) = tokio::join!(
+            self.reader.read(),
+            join_history::checked(self.history.as_ref(), &self.db)
+        );
+        let Some(checked) = checked else {
             return false;
         };
-        let db = Arc::clone(&self.db);
-        let Ok(Ok(mut recorded)) =
-            tokio::task::spawn_blocking(move || db.with_connection(|conn| joins::recorded(conn)))
-                .await
-        else {
-            return false;
-        };
-        let mut admitted = true;
-        if let JoinStatus::Done(done) = status {
-            let applied = recorded
-                .iter()
-                .any(|join| join.hub_id == done.hub_id && join.done_at_ms == done.done_at_ms);
-            admitted = done.hub_id != stream || applied;
-            if !applied {
-                recorded.push(done);
+        let matching_status = match (status, checked.history.last()) {
+            (Some(JoinStatus::Inactive), None) => true,
+            (Some(JoinStatus::Done { hub_id, done_at_ms }), Some(last)) => {
+                last.hub_id == hub_id && last.done_at_ms == done_at_ms
             }
-        }
-        *self.projects.lock().unwrap_or_else(PoisonError::into_inner) =
-            Arc::new(OldProjects::from_joins(recorded));
-        admitted
+            _ => false,
+        };
+        let applied = checked
+            .history
+            .iter()
+            .all(|join| checked.recorded.iter().any(|entry| entry.same_stamp(join)));
+        *self.projects.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(
+            OldProjects::from_joins(checked.history.into_iter().chain(checked.recorded)),
+        );
+        matching_status && applied && checked.conflict.is_none()
     }
 }
 
@@ -92,11 +94,13 @@ impl HubGate {
     pub(super) fn with_join(
         reader: Arc<dyn MoveStatus>,
         join: Arc<dyn JoinStatusReader>,
+        history: Arc<dyn JoinHistoryReader>,
         db: Arc<ContextDb>,
     ) -> Self {
         Self {
             join: Some(JoinGate {
                 reader: join,
+                history,
                 db,
                 held: AtomicBool::new(false),
                 projects: Mutex::new(Arc::new(OldProjects::default())),
@@ -158,7 +162,7 @@ impl HubGate {
             }
         }
         if let Some(join) = &self.join {
-            let join_held = admitted && !join.admitted(stream_hub_id).await;
+            let join_held = admitted && !join.admitted().await;
             if join.held.swap(join_held, Ordering::AcqRel) != join_held {
                 tracing::info!(%stream_hub_id, join_held, "ck-mc: replica: fleet join admission changed");
             }

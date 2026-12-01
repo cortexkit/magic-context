@@ -458,6 +458,21 @@ fn check_journal(data: &DataDir, path: &Path, budget: &Budget) -> Result<(), Jou
 }
 
 fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
+    if let Some(report) = crate::replica::join_history::last_observed(conn)? {
+        let at = chrono::DateTime::from_timestamp_millis(report.observed_at_ms).map_or_else(
+            || format!("{} ms since the Unix epoch", report.observed_at_ms),
+            |at| at.to_rfc3339(),
+        );
+        findings.push(finding(
+            "sharing.join_history_diverged",
+            Severity::Warning,
+            &format!("Fleet join sequence {}, last observed at {at}: {}. Entorhinal's store was probably restored to an earlier point.", report.conflict.seq, report.conflict.form.description()),
+            vec![
+                count("seq", report.conflict.seq.max(0) as u64),
+                evidence("last_observed_at", EvidenceValue::TimestampMs(u64::try_from(report.observed_at_ms).unwrap_or_default().min(WIRE_MAX_INTEGER))),
+            ],
+        ));
+    }
     if crate::replica::FEATURE && crate::replica::sharing::last_observed_not_set_up(conn)? {
         findings.push(finding(
             "sharing.not_set_up",

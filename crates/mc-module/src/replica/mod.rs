@@ -56,6 +56,7 @@ pub(crate) mod health;
 const ROUTINE_SKIPS_KEY: &str = "replica_routine_skips";
 pub mod hub;
 pub mod hub_gate;
+pub(crate) mod join_history;
 pub(crate) mod join_outbox;
 pub(crate) mod join_status;
 pub mod live;

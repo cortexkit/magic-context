@@ -323,6 +323,7 @@ pub(crate) fn start(
     let hub_gate = Arc::new(HubGate::with_join(
         Arc::new(EntorhinalStatus::new(consumer.clone())),
         Arc::new(super::join_status::EntorhinalJoinStatus(consumer.clone())),
+        Arc::new(super::join_history::EntorhinalJoinHistory(consumer.clone())),
         Arc::clone(&db),
     ));
     let (key, state, changed) = registry_marker(Arc::clone(&registry_wake), Arc::clone(&hub_gate));

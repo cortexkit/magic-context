@@ -99,6 +99,37 @@ fn expect(findings: &[Finding], id: &str, severity: Severity) -> serde_json::Val
 }
 
 #[test]
+fn doctor_reports_last_fleet_join_divergence_with_sequence_form_and_time() {
+    let f = Fixture::healthy();
+    for (form, description) in [
+        ("missing", "an applied sequence is missing"),
+        ("different_stamp", "the applied hub or finish time differs"),
+    ] {
+        f.context().execute(
+            "INSERT OR REPLACE INTO context_store_meta VALUES ('hub_join_history_divergence', ?1)",
+            [serde_json::json!({"seq": 17, "form": form, "observed_at_ms": 1000}).to_string()],
+        ).unwrap();
+        let findings = f.findings();
+        expect(
+            &findings,
+            "sharing.join_history_diverged",
+            Severity::Warning,
+        );
+        let finding = findings
+            .iter()
+            .find(|f| f.id().as_str() == "sharing.join_history_diverged")
+            .unwrap();
+        assert!(finding
+            .summary()
+            .contains("sequence 17, last observed at 1970-01-01T00:00:01+00:00"));
+        assert!(finding.summary().contains(description));
+        assert!(finding
+            .summary()
+            .contains("Entorhinal's store was probably restored to an earlier point"));
+    }
+}
+
+#[test]
 fn healthy_and_uninitialized_data_report_no_findings() {
     assert!(Fixture::healthy().findings().is_empty());
     assert!(Fixture::new().findings().is_empty());

@@ -20,13 +20,13 @@ fn join_status_sample_matches_the_recording() {
 }
 
 #[test]
-fn join_status_reads_only_finished_changes_from_the_recorded_replies() {
+fn join_status_distinguishes_inactive_in_progress_and_finished_stamps() {
     let entries: Vec<Value> = serde_json::from_slice(STATUS).unwrap();
     let statuses: Vec<_> = entries
         .iter()
         .map(|entry| {
             assert_eq!(
-                serde_json::from_slice::<Value>(&request()).unwrap(),
+                serde_json::from_slice::<Value>(&request(OP)).unwrap(),
                 json!({"method": entry["op"], "params": entry["request"]})
             );
             decode(&serde_json::to_vec(&entry["reply"]).unwrap())
@@ -36,33 +36,23 @@ fn join_status_reads_only_finished_changes_from_the_recorded_replies() {
         statuses,
         [
             Some(JoinStatus::Inactive),
-            Some(JoinStatus::Inactive),
-            Some(JoinStatus::Inactive),
-            Some(JoinStatus::Done(FinishedJoin {
+            Some(JoinStatus::InProgress),
+            Some(JoinStatus::InProgress),
+            Some(JoinStatus::Done {
                 hub_id: "cd".repeat(32),
                 done_at_ms: 700,
-                id_changes: vec![
-                    IdChange {
-                        kind: Kind::Project,
-                        old_id: "pj-0000000000000001".into(),
-                        new_id: "pj-0000000000000002".into(),
-                    },
-                    IdChange {
-                        kind: Kind::Agent,
-                        old_id: "agent_000000000000000a".into(),
-                        new_id: "agent_0000000000000014".into(),
-                    },
-                ],
-            })),
+            }),
         ]
     );
 }
 
 #[tokio::test]
 async fn join_status_failed_call_is_unknown() {
-    let reply = read_status(async { Ok::<_, ()>(()) }, |()| async {
-        Err::<Vec<u8>, _>("connection closed")
-    })
+    let reply = read_reply(
+        async { Ok::<_, ()>(()) },
+        |()| async { Err::<Vec<u8>, _>("connection closed") },
+        decode,
+    )
     .await;
     assert_eq!(reply, None);
 }
@@ -85,5 +75,5 @@ fn join_status_rejects_unknown_incomplete_or_unreadable_replies() {
         assert_eq!(decode(reply.as_bytes()), None, "{reply}");
     }
     let reply = br#"{"result":{"state":"done","hub_id":"hub","done_at_ms":7,"id_changes":[],"future":{"state":null}}}"#;
-    assert!(matches!(decode(reply), Some(JoinStatus::Done(_))));
+    assert!(matches!(decode(reply), Some(JoinStatus::Done { .. })));
 }

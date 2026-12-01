@@ -300,6 +300,7 @@ pub struct ContextDb {
     /// next timed round ([`crate::replica::live`]). Set once by that task;
     /// a store without one wakes no one.
     replica_wake: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    pub(crate) join_history: crate::replica::join_history::Observation,
     /// Read-only connections for searches, opened when first needed.
     readers: readers::Readers,
     pub(crate) message_index: Arc<crate::search::messages::IndexGeneration>,
@@ -486,6 +487,7 @@ impl ContextDb {
             memory_wakes: std::sync::OnceLock::new(),
             attribution_wake: std::sync::OnceLock::new(),
             replica_wake: std::sync::OnceLock::new(),
+            join_history: Default::default(),
             readers: readers::Readers::default(),
             message_index: Arc::default(),
             #[cfg(feature = "context-db-timing")]

@@ -94,6 +94,49 @@ async fn health_hook_reports_the_open_stores_and_in_memory_state() {
 }
 
 #[tokio::test]
+async fn fleet_join_history_conflict_reaches_module_health_without_sharing() {
+    use crate::replica::join_history::{self, FinishedJoin, JoinHistoryReader};
+
+    struct Empty;
+    #[async_trait::async_trait]
+    impl JoinHistoryReader for Empty {
+        async fn read(&self) -> Option<Vec<FinishedJoin>> {
+            Some(vec![])
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let module = test_module(
+        Settings::default(),
+        Some(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap()),
+        Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
+    );
+    let db = module.inner.db.as_ref().unwrap();
+    crate::legacy_projects::joins::apply(
+        db,
+        &FinishedJoin {
+            seq: 3,
+            hub_id: "observed-fleet".into(),
+            done_at_ms: 10,
+            id_changes: vec![],
+        },
+    )
+    .unwrap();
+    assert!(join_history::checked(&Empty, db)
+        .await
+        .unwrap()
+        .conflict
+        .is_some());
+    let report = Handler::new(module).health().await;
+    assert_eq!(report.status, HealthStatus::Degraded);
+    assert!(report.detail.unwrap().contains("sequence 3"));
+    assert_eq!(
+        report.metrics.unwrap()["replica_hub_join_divergence"],
+        json!({"seq": 3, "form": "missing"})
+    );
+}
+
+#[tokio::test]
 async fn memory_sharing_health_headline_does_not_degrade_module_health() {
     let dir = tempfile::tempdir().unwrap();
     let handler = Handler::new(test_module(

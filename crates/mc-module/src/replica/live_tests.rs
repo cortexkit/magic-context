@@ -835,6 +835,7 @@ fn health_report(health: Arc<super::health::Health>) -> subc_client_rs::HealthRe
         bus_unreachable: false,
         sharing: super::sharing::State::default(),
         settings_source: crate::config::SettingsSource::Unmanaged,
+        join_history_conflict: None,
         replica: Some(health),
     }
     .report()
@@ -1033,6 +1034,7 @@ fn memory_sharing_health_words_match_each_state_and_only_bus_loss_degrades() {
                 bus_unreachable,
                 sharing,
                 settings_source: crate::config::SettingsSource::Unmanaged,
+                join_history_conflict: None,
                 replica: Some(replica.clone()),
             }
             .report();

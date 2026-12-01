@@ -14,6 +14,7 @@ pub(crate) struct Health {
     pub(crate) bus_unreachable: bool,
     pub(crate) sharing: crate::replica::sharing::State,
     pub(crate) settings_source: SettingsSource,
+    pub(crate) join_history_conflict: Option<crate::replica::join_history::Divergence>,
     #[cfg(feature = "memory-replica")]
     pub(crate) replica: Option<std::sync::Arc<crate::replica::health::Health>>,
 }
@@ -30,6 +31,12 @@ impl Health {
         if self.bus_unreachable {
             reasons.push("bus_unreachable".into());
         }
+        if let Some(conflict) = self.join_history_conflict {
+            reasons.push(format!(
+                "fleet join history disagrees at sequence {}",
+                conflict.seq
+            ));
+        }
         #[cfg(feature = "managed-settings")]
         if self.settings_source == SettingsSource::Defaults {
             reasons.push("running default settings until they are approved".into());
@@ -45,6 +52,7 @@ impl Health {
             "sessions_db_schema_version": self.sessions_open.then_some(crate::store::SCHEMA_VERSION),
             "dreamer_enabled": self.dreamer_enabled,
             "settings_source": self.settings_source.as_str(),
+            "replica_hub_join_divergence": self.join_history_conflict,
             "store": {
                 "opened": self.context_open && self.sessions_open,
                 "context_db_schema_version": self.context_open.then_some(crate::context_db::SCHEMA_VERSION),

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{publish, wire};
-use crate::replica::join_status::{FinishedJoin, Kind};
+use crate::replica::{join_history::FinishedJoin, join_status::Kind};
 
 #[derive(Default)]
 pub(super) struct OldProjects {

@@ -177,7 +177,8 @@ fn copy_all(conn: &mut Connection, to: &[&str], limit: usize) -> Outcome {
 #[test]
 fn all_batch_sizes_preserve_the_same_legacy_and_join_results() {
     use super::joins::{Move, Step};
-    use crate::replica::join_status::{FinishedJoin, IdChange, Kind};
+    use crate::replica::join_history::FinishedJoin;
+    use crate::replica::join_status::{IdChange, Kind};
     let mut baseline = None;
     for limit in 1..=pool::BATCH {
         let (_dir, db) = store();
@@ -194,6 +195,7 @@ fn all_batch_sizes_preserve_the_same_legacy_and_join_results() {
             copy_all(conn, &["pj-a", "pj-b"], limit)
         });
         let stamp = FinishedJoin {
+            seq: 1,
             hub_id: "hub".into(),
             done_at_ms: 8,
             id_changes: vec![IdChange {

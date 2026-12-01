@@ -1,4 +1,4 @@
-//! Read the last finished fleet join from Entorhinal.
+//! Read whether a fleet join is in progress and the last finished stamp.
 
 use std::{future::Future, time::Duration};
 
@@ -24,33 +24,47 @@ pub(crate) struct EntorhinalJoinStatus(pub SharedConsumer);
 #[async_trait]
 impl JoinStatusReader for EntorhinalJoinStatus {
     async fn read(&self) -> Option<JoinStatus> {
-        read_status(self.0.get(), |consumer| async move {
+        management_read(&self.0, OP, "hub-join-status", decode).await
+    }
+}
+
+pub(super) async fn management_read<T>(
+    transport: &SharedConsumer,
+    method: &str,
+    bind: &str,
+    decode: fn(&[u8]) -> Option<T>,
+) -> Option<T> {
+    read_reply(
+        transport.get(),
+        |consumer| async move {
             consumer
                 .call(
                     RouteTarget::ManagementSurface {
                         module_id: "entorhinal".into(),
                     },
-                    BindIdentity::new(crate::MODULE_ID, "hub-join-status"),
-                    request(),
+                    BindIdentity::new(crate::MODULE_ID, bind),
+                    request(method),
                     CallOptions {
                         timeout: TIMEOUT,
                         ..CallOptions::default()
                     },
                 )
                 .await
-        })
-        .await
-    }
+        },
+        decode,
+    )
+    .await
 }
 
-fn request() -> Vec<u8> {
-    serde_json::to_vec(&json!({"method": OP, "params": {}})).expect("the request is JSON")
+fn request(method: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({"method": method, "params": {}})).expect("the request is JSON")
 }
 
-async fn read_status<C, GetError, CallError, Call>(
+async fn read_reply<C, GetError, CallError, Call, T>(
     consumer: impl Future<Output = Result<C, GetError>>,
     call: impl FnOnce(C) -> Call,
-) -> Option<JoinStatus>
+    decode: impl FnOnce(&[u8]) -> Option<T>,
+) -> Option<T>
 where
     Call: Future<Output = Result<Vec<u8>, CallError>>,
 {
@@ -77,17 +91,11 @@ pub(crate) struct IdChange {
     pub new_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub(crate) struct FinishedJoin {
-    pub hub_id: String,
-    pub done_at_ms: i64,
-    pub id_changes: Vec<IdChange>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JoinStatus {
     Inactive,
-    Done(FinishedJoin),
+    InProgress,
+    Done { hub_id: String, done_at_ms: i64 },
 }
 
 #[derive(Deserialize)]
@@ -116,7 +124,8 @@ enum State {
 fn decode(bytes: &[u8]) -> Option<JoinStatus> {
     let status = serde_json::from_slice::<Reply>(bytes).ok()?.result;
     match status.state {
-        State::None | State::JoinPending | State::Applying => Some(JoinStatus::Inactive),
+        State::None => Some(JoinStatus::Inactive),
+        State::JoinPending | State::Applying => Some(JoinStatus::InProgress),
         State::Done => {
             let hub_id = status.hub_id.filter(|id| !id.is_empty())?;
             let id_changes = status.id_changes?;
@@ -125,11 +134,10 @@ fn decode(bytes: &[u8]) -> Option<JoinStatus> {
             }) {
                 return None;
             }
-            Some(JoinStatus::Done(FinishedJoin {
+            Some(JoinStatus::Done {
                 hub_id,
                 done_at_ms: status.done_at_ms?,
-                id_changes,
-            }))
+            })
         }
     }
 }

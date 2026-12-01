@@ -4,7 +4,8 @@ use async_trait::async_trait;
 
 use super::hub::InMemoryHub;
 use super::hub_gate::{HubGate, HubStatus, MoveStatus};
-use super::join_status::{FinishedJoin, IdChange, JoinStatus, JoinStatusReader, Kind};
+use super::join_history::{self, FinishedJoin, Form, JoinHistoryReader};
+use super::join_status::{IdChange, JoinStatus, JoinStatusReader, Kind};
 use super::test_support::{memory, Computer, TestSealer, KEY};
 use super::wire;
 use crate::legacy_projects::joins;
@@ -16,6 +17,7 @@ const HUB: &str = "new-hub";
 
 fn done() -> FinishedJoin {
     FinishedJoin {
+        seq: 1,
         hub_id: HUB.into(),
         done_at_ms: 99,
         id_changes: vec![IdChange {
@@ -38,25 +40,53 @@ impl MoveStatus for Installed {
     }
 }
 
-struct JoinReader(Mutex<Option<JoinStatus>>);
+fn status_for(join: &FinishedJoin) -> JoinStatus {
+    JoinStatus::Done {
+        hub_id: join.hub_id.clone(),
+        done_at_ms: join.done_at_ms,
+    }
+}
+
+type Replies = (Option<JoinStatus>, Option<Vec<FinishedJoin>>);
+
+struct JoinReader(Mutex<Replies>);
 
 #[async_trait]
 impl JoinStatusReader for JoinReader {
     async fn read(&self) -> Option<JoinStatus> {
-        self.0.lock().unwrap().clone()
+        self.0.lock().unwrap().0.clone()
     }
 }
 
-fn for_status(computer: &Computer, status: Option<JoinStatus>) -> HubGate {
+#[async_trait]
+impl JoinHistoryReader for JoinReader {
+    async fn read(&self) -> Option<Vec<FinishedJoin>> {
+        self.0.lock().unwrap().1.clone()
+    }
+}
+
+fn with_reader(computer: &Computer, reader: Arc<JoinReader>) -> HubGate {
     HubGate::with_join(
         Arc::new(Installed),
-        Arc::new(JoinReader(Mutex::new(status))),
+        reader.clone(),
+        reader,
         Arc::clone(&computer.db),
     )
 }
 
+fn for_history(
+    computer: &Computer,
+    status: Option<JoinStatus>,
+    history: Option<Vec<FinishedJoin>>,
+) -> HubGate {
+    with_reader(
+        computer,
+        Arc::new(JoinReader(Mutex::new((status, history)))),
+    )
+}
+
 fn gate(computer: &Computer) -> HubGate {
-    for_status(computer, Some(JoinStatus::Done(done())))
+    for_history(computer, Some(status_for(&done())), Some(vec![done()]))
 }
 
 fn owns(computer: &Computer, owner: &str) -> i64 {
@@ -128,22 +158,256 @@ async fn fleet_join_holds_before_and_between_batches_and_after_a_restart_until_c
 }
 
 #[tokio::test]
-async fn fleet_join_unknown_holds_but_inactive_and_another_hub_do_not() {
+async fn fleet_join_reads_must_agree_and_an_unapplied_join_for_any_hub_holds() {
     let hub = InMemoryHub::new();
     let a = Computer::new(&hub, 1);
-    assert!(!for_status(&a, None).may_use_stream(Some(HUB)).await);
     assert!(
-        for_status(&a, Some(JoinStatus::Inactive))
+        !for_history(&a, None, Some(vec![]))
+            .may_use_stream(Some(HUB))
+            .await
+    );
+    assert!(
+        for_history(&a, Some(JoinStatus::Inactive), Some(vec![]))
             .may_use_stream(Some(HUB))
             .await
     );
     let mut other = done();
     other.hub_id = "other hub".into();
     assert!(
-        for_status(&a, Some(JoinStatus::Done(other)))
+        !for_history(&a, Some(status_for(&other)), Some(vec![other.clone()]))
             .may_use_stream(Some(HUB))
             .await
     );
+    joins::apply(&a.db, &other).unwrap();
+    for status in [
+        None,
+        Some(JoinStatus::Inactive),
+        Some(JoinStatus::InProgress),
+        Some(status_for(&done())),
+    ] {
+        assert!(
+            !for_history(&a, status, Some(vec![other.clone()]))
+                .may_use_stream(Some(HUB))
+                .await
+        );
+    }
+    assert!(
+        !for_history(&a, Some(status_for(&other)), None)
+            .may_use_stream(Some(HUB))
+            .await
+    );
+    assert!(
+        for_history(&a, Some(status_for(&other)), Some(vec![other]))
+            .may_use_stream(Some(HUB))
+            .await
+    );
+}
+
+fn next_join() -> FinishedJoin {
+    let mut next = done();
+    next.seq += 1;
+    next.done_at_ms += 1;
+    next.hub_id = "later fleet".into();
+    next.id_changes[0].old_id = NEW.into();
+    next.id_changes[0].new_id = OTHER.into();
+    next
+}
+
+#[tokio::test]
+async fn fleet_join_history_does_not_publish_a_superseded_old_owner() {
+    let first = done();
+    let second = next_join();
+    let history = vec![first.clone(), second.clone()];
+    let mut final_rows = None;
+    for (apply_first, restart) in [(false, false), (true, false), (true, true)] {
+        let hub = InMemoryHub::new();
+        let mut a = Computer::new(&hub, 1);
+        memory(&a, OLD, "A fact first learned in A");
+        if apply_first {
+            let reader = JoinReader(Mutex::new((
+                Some(status_for(&first)),
+                Some(vec![first.clone()]),
+            )));
+            assert!(joins::round(&reader, &a.db).await);
+            assert_eq!(owns(&a, NEW), 1);
+        }
+        if restart {
+            a = Computer::open(&hub, 1, a.copy());
+        }
+        let reader = Arc::new(JoinReader(Mutex::new((
+            Some(status_for(&second)),
+            Some(history.clone()),
+        ))));
+        let gate = with_reader(&a, reader.clone());
+        assert_eq!(a.replica.round(&gate, Some(HUB)).await.unwrap(), None);
+        assert!(hub.messages().is_empty());
+        assert!(joins::round(reader.as_ref(), &a.db).await);
+        assert_eq!(
+            a.db.with_connection(|conn| joins::recorded(conn).unwrap()),
+            history
+        );
+        assert_eq!((owns(&a, OLD), owns(&a, NEW), owns(&a, OTHER)), (0, 0, 1));
+        assert_eq!(
+            a.value::<i64>(&format!(
+                "SELECT count(*) FROM replica_outbox WHERE owner IN ('{OLD}','{NEW}')"
+            )),
+            0
+        );
+        let rows =
+            a.texts("SELECT json_array(owner_id, content, status) FROM memories ORDER BY id");
+        assert_eq!(final_rows.get_or_insert_with(|| rows.clone()), &rows);
+        drain(&a, &gate).await;
+        assert_eq!(hub.messages().len(), 1);
+        assert_eq!(
+            hub.messages()[0].subject,
+            wire::subject("memory", Some("project"), OTHER).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn fleet_join_history_send_filter_covers_listed_and_recorded_old_owners() {
+    let hub = InMemoryHub::new();
+    let a = Computer::new(&hub, 1);
+    let applied = done();
+    joins::apply(&a.db, &applied).unwrap();
+    let mut list = applied;
+    list.id_changes[0].old_id = OTHER.into();
+    memory(&a, OLD, "Old id from the local stamp");
+    memory(&a, OTHER, "Old id from the live list");
+    memory(&a, NEW, "Unrelated sendable fact");
+    let gate = for_history(&a, Some(status_for(&list)), Some(vec![list]));
+    drain(&a, &gate).await;
+    assert_eq!(hub.messages().len(), 1);
+    assert_eq!(
+        hub.messages()[0].subject,
+        wire::subject("memory", Some("project"), NEW).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn fleet_join_history_records_an_empty_change_arrival_and_opens_sharing() {
+    let hub = InMemoryHub::new();
+    let a = Computer::new(&hub, 1);
+    let first = done();
+    joins::apply(&a.db, &first).unwrap();
+    memory(&a, OLD, "An arrival with no mappings leaves this alone");
+    let mut arrival = done();
+    arrival.seq += 1;
+    arrival.id_changes.clear();
+    let reader = Arc::new(JoinReader(Mutex::new((
+        Some(status_for(&arrival)),
+        Some(vec![first.clone(), arrival.clone()]),
+    ))));
+    let gate = with_reader(&a, reader.clone());
+    assert!(!gate.may_use_stream(Some(HUB)).await);
+    assert!(joins::round(reader.as_ref(), &a.db).await);
+    assert!(a
+        .db
+        .with_connection(|conn| joins::applied(conn, &arrival).unwrap()));
+    assert_eq!(
+        a.db.with_connection(|conn| joins::recorded(conn).unwrap()),
+        [first, arrival]
+    );
+    assert_eq!((owns(&a, OLD), owns(&a, NEW)), (1, 0));
+    assert!(gate.may_use_stream(Some(HUB)).await);
+}
+
+#[tokio::test]
+async fn fleet_join_history_neither_unknown_nor_missing_applied_entries_can_open_sharing() {
+    let hub = InMemoryHub::new();
+    let a = Computer::new(&hub, 1);
+    assert!(
+        !for_history(&a, Some(JoinStatus::Inactive), None)
+            .may_use_stream(Some(HUB))
+            .await
+    );
+    joins::apply(&a.db, &done()).unwrap();
+    a.execute("CREATE TEMP TRIGGER fail_diagnostic BEFORE INSERT ON context_store_meta
+        WHEN NEW.key = 'hub_join_history_divergence' BEGIN SELECT RAISE(FAIL, 'diagnostic write refused'); END;");
+    let gate = for_history(&a, Some(JoinStatus::Inactive), Some(vec![]));
+    assert!(!gate.may_use_stream(Some(HUB)).await);
+    assert_eq!(
+        a.db.with_connection(|conn| join_history::last_observed(conn).unwrap()),
+        None
+    );
+    assert_eq!(
+        a.db.join_history.conflict(),
+        Some(join_history::Divergence {
+            seq: 1,
+            form: Form::Missing
+        })
+    );
+}
+
+#[tokio::test]
+async fn fleet_join_history_divergence_holds_and_persists_only_on_change() {
+    for (variant, form) in [
+        (0, Form::Missing),
+        (1, Form::DifferentStamp),
+        (2, Form::DifferentStamp),
+    ] {
+        let hub = InMemoryHub::new();
+        let a = Computer::new(&hub, 1);
+        let first = done();
+        let second = next_join();
+        joins::apply(&a.db, &first).unwrap();
+        memory(&a, NEW, "Must not move while histories disagree");
+        let mut bad = first.clone();
+        if variant == 1 {
+            bad.hub_id = "reused sequence on another hub".into();
+        } else {
+            bad.done_at_ms += 100;
+        }
+        let divergent = if variant == 0 {
+            vec![second.clone()]
+        } else {
+            vec![bad, second.clone()]
+        };
+        let reader = Arc::new(JoinReader(Mutex::new((
+            Some(status_for(&second)),
+            Some(divergent),
+        ))));
+        let gate = with_reader(&a, reader.clone());
+        let writes = |a: &Computer| a.db.with_connection(|conn| conn.total_changes());
+        let report = |a: &Computer| {
+            a.db.with_connection(|conn| join_history::last_observed(conn).unwrap())
+        };
+        let before = writes(&a);
+        assert_eq!(a.replica.round(&gate, Some(HUB)).await.unwrap(), None);
+        assert_eq!(writes(&a), before + 1);
+        let persisted = report(&a).unwrap();
+        assert_eq!(
+            persisted.conflict,
+            join_history::Divergence {
+                seq: first.seq,
+                form
+            }
+        );
+        assert!(persisted.observed_at_ms > 0);
+        assert_eq!(a.db.join_history.conflict(), Some(persisted.conflict));
+        assert!(!gate.may_use_stream(Some(HUB)).await);
+        assert!(!joins::round(reader.as_ref(), &a.db).await);
+        assert_eq!(writes(&a), before + 1);
+        assert_eq!(report(&a), Some(persisted));
+        assert_eq!((owns(&a, NEW), owns(&a, OTHER)), (1, 0));
+        assert!(hub.messages().is_empty());
+        let reopened = Computer::open(&hub, 1, a.copy());
+        let gate = with_reader(&reopened, reader.clone());
+        let before = writes(&reopened);
+        assert!(!gate.may_use_stream(Some(HUB)).await);
+        assert_eq!(writes(&reopened), before);
+        assert_eq!(report(&reopened), Some(persisted));
+        *reader.0.lock().unwrap() = (Some(status_for(&first)), None);
+        assert!(!gate.may_use_stream(Some(HUB)).await);
+        assert_eq!(report(&reopened), Some(persisted));
+        assert_eq!(writes(&reopened), before);
+        *reader.0.lock().unwrap() = (Some(status_for(&first)), Some(vec![first]));
+        assert!(gate.may_use_stream(Some(HUB)).await);
+        assert_eq!(report(&reopened), None);
+        assert_eq!(writes(&reopened), before + 1);
+        assert_eq!(reopened.db.join_history.conflict(), None);
+    }
 }
 
 #[tokio::test]
@@ -461,12 +725,11 @@ async fn join_during_seal(delete: bool, notify: bool) {
 
     let hub = InMemoryHub::new();
     let a = Computer::new(&hub, 1);
-    let reader = Arc::new(JoinReader(Mutex::new(Some(JoinStatus::Inactive))));
-    let gate = Arc::new(HubGate::with_join(
-        Arc::new(Installed),
-        reader.clone(),
-        a.db.clone(),
-    ));
+    let reader = Arc::new(JoinReader(Mutex::new((
+        Some(JoinStatus::Inactive),
+        Some(vec![]),
+    ))));
+    let gate = Arc::new(with_reader(&a, reader.clone()));
     memory(&a, OLD, "The old claim has already been frozen");
     if delete {
         drain(&a, &gate).await;
@@ -492,7 +755,7 @@ async fn join_during_seal(delete: bool, notify: bool) {
                         [&sender],
                     )).unwrap();
                 }
-                *reader.0.lock().unwrap() = Some(JoinStatus::Done(done()));
+                *reader.0.lock().unwrap() = (Some(status_for(&done())), Some(vec![done()]));
                 if notify {
                     gate.registry_changed();
                 }
@@ -563,7 +826,7 @@ async fn fleet_join_inactive_is_differentially_identical_to_the_original_gate() 
     let a = Computer::open(&hubs[0], 1, original.copy());
     let b = Computer::open(&hubs[1], 1, original.copy());
     let original_gate = HubGate::new(Arc::new(Installed));
-    let inactive = for_status(&b, Some(JoinStatus::Inactive));
+    let inactive = for_history(&b, Some(JoinStatus::Inactive), Some(vec![]));
     for (hub, machine, gate) in [(&hubs[0], &a, &original_gate), (&hubs[1], &b, &inactive)] {
         hub.refuse_next(1);
         assert!(machine.replica.round(gate, Some(HUB)).await.is_err());
@@ -640,4 +903,89 @@ async fn fleet_join_measure_synthetic_store() {
     let memory_logs =
         a.value::<i64>("SELECT count(*) FROM identity_merge_log WHERE table_name = 'memories'");
     println!("measurement: 5000 memories, 500 sessions, 1000 summaries, 500 notes, 100 observation sends; {logs} merge-log rows ({memory_logs} memory); {movement:?}; sharing held {held:?}");
+}
+
+#[tokio::test]
+#[ignore = "profiles admission read cost during a long catch-up"]
+async fn fleet_join_measure_history_admission_reads() {
+    use std::{
+        sync::atomic::{AtomicU64, Ordering::Relaxed},
+        time::{Duration, Instant},
+    };
+
+    #[derive(Default)]
+    struct StandIn {
+        status_calls: AtomicU64,
+        history_calls: AtomicU64,
+        history_ns: AtomicU64,
+    }
+
+    #[async_trait]
+    impl JoinStatusReader for StandIn {
+        async fn read(&self) -> Option<JoinStatus> {
+            self.status_calls.fetch_add(1, Relaxed);
+            Some(JoinStatus::Inactive)
+        }
+    }
+
+    #[async_trait]
+    impl JoinHistoryReader for StandIn {
+        async fn read(&self) -> Option<Vec<FinishedJoin>> {
+            let started = Instant::now();
+            let decoded = join_history::decode(std::hint::black_box(
+                br#"{"result":{"incarnation":"0123456789abcdef","joins":[]}}"#,
+            ));
+            self.history_calls.fetch_add(1, Relaxed);
+            self.history_ns
+                .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+            decoded
+        }
+    }
+
+    let hub = InMemoryHub::new();
+    let source = Computer::new(&hub, 1);
+    source.execute(&format!("
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 5000)
+        INSERT INTO memories (level, owner_id, category, origin_category, content, normalized_hash,
+             first_seen_at, created_at, updated_at, last_seen_at)
+        SELECT 'project', '{OTHER}', 'swe:naming', 'NAMING', 'Fleet memory ' || i, 'fleet-' || i, 1, 1, 1, 1 FROM n;
+    "));
+    source.sync().await;
+    assert_eq!(hub.messages().len(), 5000);
+    let target = Computer::new(&hub, 2);
+    let reader = Arc::new(StandIn::default());
+    let gate = HubGate::with_join(
+        Arc::new(Installed),
+        reader.clone(),
+        reader.clone(),
+        target.db.clone(),
+    );
+    let started = Instant::now();
+    assert!(target
+        .replica
+        .round(&gate, Some(HUB))
+        .await
+        .unwrap()
+        .is_some());
+    let catchup = started.elapsed();
+    assert_eq!(owns(&target, OTHER), 5000);
+    let status_calls = reader.status_calls.swap(0, Relaxed);
+    let history_calls = reader.history_calls.swap(0, Relaxed);
+    let history_time = Duration::from_nanos(reader.history_ns.swap(0, Relaxed));
+    assert_eq!(history_calls, status_calls);
+    assert!(history_calls >= 5000_u64.div_ceil(super::BATCH as u64));
+    println!("history catch-up: 5000 messages, {status_calls} status and {history_calls} history calls, {catchup:?} overall, {history_time:?} inside stand-in ({:?}/read)", history_time / history_calls as u32);
+    let started = Instant::now();
+    for _ in 0..30 {
+        assert_eq!(
+            target.replica.round(&gate, Some(HUB)).await.unwrap(),
+            Some(0)
+        );
+    }
+    let idle = started.elapsed();
+    let status_calls = reader.status_calls.load(Relaxed);
+    let history_calls = reader.history_calls.load(Relaxed);
+    let history_time = Duration::from_nanos(reader.history_ns.load(Relaxed));
+    assert_eq!((status_calls, history_calls), (90, 90));
+    println!("history idle: 30 rounds, {status_calls} status and {history_calls} history calls, {idle:?} overall, {history_time:?} inside stand-in ({:?}/read)", history_time / history_calls as u32);
 }
