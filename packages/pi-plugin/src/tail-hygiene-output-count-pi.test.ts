@@ -20,7 +20,7 @@ import {
 import { refreshPiTailHygieneBaseline } from "./tail-hygiene-walk-pi";
 import { createTestDb } from "./test-utils.test";
 
-test("Pi first delivery counts current outputs and sticky replay keeps its original bytes", () => {
+test("Pi first delivery excludes old ctx_reduce results and sticky replay keeps its original bytes", () => {
 	const db = createTestDb();
 	const sessionId = "pi-current-count-replay";
 	const thinking = {
@@ -33,14 +33,19 @@ test("Pi first delivery counts current outputs and sticky replay keeps its origi
 		role: "user",
 		content: "earlier prompt",
 	}));
-	const addOutput = (id: string, words: number, tagNumber: number) => {
+	const addOutput = (
+		id: string,
+		words: number,
+		tagNumber: number,
+		toolName = "edit",
+	) => {
 		const owner = `entry-${messages.length}`;
 		messages.push(
 			{
 				role: "assistant",
 				content: [
 					...(tagNumber === 1 ? [thinking] : []),
-					{ type: "toolCall", id, name: "edit", arguments: {} },
+					{ type: "toolCall", id, name: toolName, arguments: {} },
 				],
 				api: "openai-completions",
 				provider: "openai",
@@ -50,7 +55,7 @@ test("Pi first delivery counts current outputs and sticky replay keeps its origi
 			{
 				role: "toolResult",
 				toolCallId: id,
-				toolName: "edit",
+				toolName,
 				content: [{ type: "text", text: "data ".repeat(words) }],
 				isError: false,
 			},
@@ -63,7 +68,7 @@ test("Pi first delivery counts current outputs and sticky replay keeps its origi
 			words * 5,
 			tagNumber,
 			0,
-			"edit",
+			toolName,
 			2,
 			owner,
 		);
@@ -102,6 +107,13 @@ test("Pi first delivery counts current outputs and sticky replay keeps its origi
 	};
 	try {
 		addOutput("old", 80_000, 1);
+		for (const [index, name] of [
+			"mcp_ctx_reduce",
+			"Ctx_Reduce",
+			...Array<string>(6).fill("ctx_reduce"),
+		].entries()) {
+			addOutput(`stamp-${index}`, 1, index + 10, name);
+		}
 		messages.push({ role: "user", content: "continue" });
 		serve();
 		const initial = getPiChannel1Baseline(sessionId);
