@@ -41,7 +41,7 @@ import {
 } from "./cache-bust-sentinel";
 import { disruptionLogMarkers } from "./cache-bust-scheduler-log";
 import { AstrocyteRunnerMeterSource, decodeRunnerFeedPage, type RunnerFeedRow } from "./cache-bust-runner-feed";
-import { parseRunnerDecision } from "./cache-bust-runner-log";
+import { parseRunnerDecision, type RunnerDecision } from "./cache-bust-runner-log";
 
 const temporaryDirectories: string[] = [];
 
@@ -1634,7 +1634,10 @@ function chainRow(step: string, offset: number, read: number, write: number, ses
     };
 }
 
-async function runChainRows(rows: Array<Omit<RunnerFeedRow, "cache_chain"> & { cache_chain?: unknown }>) {
+async function runChainRows(
+    rows: Array<Omit<RunnerFeedRow, "cache_chain"> & { cache_chain?: unknown }>,
+    decisions: readonly RunnerDecision[] = [],
+) {
     const root = temporaryDirectory("sentinel-chain-");
     const settings = { ...options(join(root, "state.json")), runnerDataDir: "fixture-root", send: true };
     const deliveries: CacheBustEvent[] = [];
@@ -1647,7 +1650,7 @@ async function runChainRows(rows: Array<Omit<RunnerFeedRow, "cache_chain"> & { c
     }));
     const deps = {
         now: () => chainNow, listActiveSessions: () => [],
-        runnerHeads: new Map(rows.map(({ session }) => [session, { harness: "pi", decisions: [] }])),
+        runnerHeads: new Map(rows.map(({ session }) => [session, { harness: "pi", decisions: [...decisions] }])),
         runnerSource,
         stdout: (line: string) => stdout.push(line), stderr: (line: string) => logs.push(JSON.parse(line)),
         transport: { record: async (event: CacheBustEvent) => {
@@ -1669,6 +1672,8 @@ async function runChainRows(rows: Array<Omit<RunnerFeedRow, "cache_chain"> & { c
 
 const chainBaseline = () => ({ ...chainRow("baseline", -2000, 60_000, 40_000), output: 20_000 });
 const shortRead = (read = 50_000) => chainRow("rewrite", -1000, read, 100_000 - read);
+const chainDecision = (offset: number, detail: string) =>
+    parseRunnerDecision(`${new Date(chainNow + offset).toISOString()} INFO ck-mc: session head: ${detail}`, "head")!;
 
 describe("runner cache chain", () => {
     test("pinned samples parse into all five chain shapes", () => {
@@ -1740,17 +1745,68 @@ describe("runner cache chain", () => {
         expect(small.observations).toEqual([]);
     });
 
-    test("rule 4: history_changed wakes for small, large and first-row rewrites", async () => {
+    test("rule 4: history_changed wakes for small and large unexplained rewrites", async () => {
         const fact = fullRequest("history_changed");
-        for (const [read, rewritten, oldAlerts] of [[99_999, 1, 0], [50_000, 50_000, 1]] as const) {
+        for (const [read, rewritten, oldAlerts] of [[99_935, 65, 0], [50_000, 50_000, 1]] as const) {
             expect((await runChainRows([chainBaseline(), shortRead(read)])).deliveries).toHaveLength(oldAlerts);
             const result = await runChainRows([chainBaseline(), { ...shortRead(read), cache_chain: fact }]);
             expect(result.deliveries.map((event) => [event.payload.divergence_class, event.payload.rewritten_tokens])).toEqual([["history_changed", rewritten]]);
             expect(result.alertText[0]).toContain(`The history before the newest messages was rewritten (${rewritten} tokens).${chainText(fact)}`);
         }
-        const first = await runChainRows([{ ...chainRow("first", -1000, 60_000, 123), cache_chain: fact }]);
-        expect(first.deliveries.map((event) => [event.payload.divergence_class, event.payload.rewritten_tokens])).toEqual([["history_changed", 123]]);
-        expect(first.alertText[0]).toContain(`The history before the newest messages was rewritten (123 tokens).${chainText(fact)}`);
+    });
+
+    test("rule 4: a first metered history_changed row is observed but not alerted", async () => {
+        const fact = fullRequest("history_changed");
+        const current = chainRow("first", -1000, 60_000, 123);
+        const before = await runChainRows([current]);
+        const first = await runChainRows([{ ...current, cache_chain: fact }]);
+        expect(first.deliveries).toEqual(before.deliveries);
+        expect(first.stdout).toEqual(before.stdout);
+        expect(first.counters).toEqual(before.counters);
+        expect(first.observations).toEqual([expect.objectContaining({
+            session_id: "head", step: "first", chain_rule: 4, cache_chain: fact, cache_write: 123,
+            reason: "no_previous_metered_step",
+        })]);
+    });
+
+    test.each([
+        { name: "an accepted view", kind: "view", decisions: [chainDecision(-1500, "view 2 accepted (6 edits, no cut)")] },
+        { name: "a changed model", kind: "scope_changed", current: { model: "other" } },
+        { name: "a changed login", kind: "scope_changed", previous: { account_ref: "aaaaaa11" },
+            current: { account_ref: "bbbbbb22", cause: "account_or_model_changed" } },
+        { name: "a changed plan", kind: "plan_changed", decisions: [chainDecision(-1500, "signed floor moved to msg_42")] },
+        { name: "a provider-forgot ride", kind: "provider_forgot", decisions: [chainDecision(-1500, "ride [ChainReset], request None")] },
+        { name: "an expired cache", kind: "expired", previous: { occurred_at_ms: chainNow - 3_602_000 } },
+        { name: "a read at the healthy floor", kind: undefined, current: { cache_read: 99_936, cache_write: 64 } },
+    ])("rule 4: history_changed preserves the existing result for $name", async ({ kind, previous, current, decisions }) => {
+        const fact = fullRequest("history_changed");
+        const baseline = { ...chainBaseline(), ...previous };
+        const rewrite = { ...shortRead(), ...current };
+        const before = await runChainRows([baseline, rewrite], decisions);
+        const after = await runChainRows([baseline, { ...rewrite, cache_chain: fact }], decisions);
+        expect(before.deliveries).toEqual([]);
+        expect(after.deliveries).toEqual(before.deliveries);
+        expect(after.stdout).toEqual(before.stdout);
+        expect(after.counters).toEqual(before.counters);
+        const [plain] = Object.values(before.state.heads)[0]!.summary;
+        expect(plain).toMatchObject({ healthy: kind === undefined, step: "rewrite" });
+        expect(plain!.class).toBe(kind);
+        expect(Object.values(after.state.heads)[0]!.summary).toEqual([{ ...plain, cache_chain: fact }]);
+        expect(after.logs).toEqual(before.logs.map((log) => log.step === rewrite.step_ref ? { ...log, cache_chain: fact } : log));
+    });
+
+    test("rule 4: an explained history_changed rewrite only annotates an existing double rebuild alert", async () => {
+        const fact = fullRequest("history_changed");
+        const first = { ...shortRead(), step_ref: "first-view" };
+        const second = chainRow("second-view", -500, 60_000, 40_000);
+        const decisions = [chainDecision(-1500, "view 2 accepted (6 edits, no cut)"),
+            chainDecision(-750, "view 3 accepted (8 edits, no cut)")];
+        const before = await runChainRows([chainBaseline(), first, second], decisions);
+        const after = await runChainRows([chainBaseline(), first, { ...second, cache_chain: fact }], decisions);
+        expect(before.deliveries.map((event) => event.payload.divergence_class)).toEqual(["double_rebuild"]);
+        expect(after.deliveries.map((event) => event.payload.divergence_class)).toEqual(["double_rebuild"]);
+        expect(after.alertText[0]).toContain(chainText(fact));
+        expect(after.alertText[0]!.replace(chainText(fact), "")).toBe(before.alertText[0]!);
     });
 
     test("a rule 2 silence does not remove a wave member and rule 4 still wakes individually", async () => {

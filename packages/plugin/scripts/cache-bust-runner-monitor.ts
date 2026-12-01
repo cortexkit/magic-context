@@ -343,8 +343,7 @@ export function headsWithoutMeter(
 const quote = (value: string): string => `'${value.replace(/'/g, `'"'"'`)}'`;
 function alertFor(
     row: RunnerFeedRow,
-    observation: Pick<RunnerObservation, "at" | "rewrittenTokens" | "read" | "written" |
-        "previousStepAt" | "idleGapMs" | "evidence"> & { previousTotal?: number; class?: RunnerObservation["class"] | "history_changed" },
+    observation: Omit<RunnerObservation, "class"> & { class?: RunnerObservation["class"] | "history_changed" },
     harness: string,
     root: string,
     sameModel: boolean,
@@ -358,18 +357,8 @@ function alertFor(
         rewrittenTokens: observation.rewrittenTokens,
         analyzer,
         urgency: "high",
-        detail: `session=${row.session}; harness=${row.harness}; runner=${harness}; model=${row.model}; UTC=${new Date(observation.at).toISOString()}; read=${observation.read}; written=${observation.written}; previous_total=${observation.previousTotal ?? "—"}; class=${observation.class}; ${formatRunnerStepTiming(observation)}; ${observation.evidence}${formatRunnerCacheChain(row.cache_chain, sameModel)}`,
+        detail: `session=${row.session}; harness=${row.harness}; runner=${harness}; model=${row.model}; UTC=${new Date(observation.at).toISOString()}; read=${observation.read}; written=${observation.written}; previous_total=${observation.previousTotal}; class=${observation.class}; ${formatRunnerStepTiming(observation)}; ${observation.evidence}${formatRunnerCacheChain(row.cache_chain, sameModel)}`,
     };
-}
-
-function historyChangedAlert(row: RunnerFeedRow, step: RunnerMeterStep, previous: RunnerMeterStep | undefined, harness: string, root: string): RunnerAlert {
-    const previousTotal = previous && previous.read + previous.write;
-    const rewrittenTokens = previousTotal === undefined ? step.write : Math.max(0, previousTotal - step.read);
-    return alertFor(row, {
-        at: step.at, read: step.read, written: step.write, previousTotal, class: "history_changed",
-        rewrittenTokens, previousStepAt: previous?.at, idleGapMs: previous && step.at - previous.at,
-        evidence: `The history before the newest messages was rewritten (${rewrittenTokens} tokens).`,
-    }, harness, root, false);
 }
 
 function chainSilence(step: RunnerMeterStep, previous: RunnerMeterStep) {
@@ -558,6 +547,15 @@ export async function scanRunnerFeed(args: {
         head.seen[id] = { at: step.at, read: step.read, write: step.write, cursor: row.cursor };
         const viewAttribution = head.viewAttribution ??= emptyRunnerViewAttribution();
         observeRunnerViewStep(viewAttribution, facts.decisions, step.at);
+        const historyChanged = chain?.continued === false && chain.reason === "history_changed";
+        if (!previous) {
+            if (historyChanged) args.log?.(JSON.stringify({
+                kind: "cache_bust_sentinel_observation", session_id: row.session, harness: row.harness,
+                step: row.step_ref, at: new Date(step.at).toISOString(), cache_write: step.write,
+                chain_rule: 4, reason: "no_previous_metered_step", ...chainEvidence,
+            }));
+            continue;
+        }
         const fresh = now - step.at <= args.wakeAge;
         const emit = async (event: RunnerAlert): Promise<boolean> => {
             if (!fresh || state.sent[event.id]) return false;
@@ -565,16 +563,10 @@ export async function scanRunnerFeed(args: {
             await args.emit(event);
             return true;
         };
-        const historyChanged = chain?.continued === false && chain.reason === "history_changed";
-        if (!previous) {
-            if (historyChanged) {
-                summary.judged++;
-                await emit(historyChangedAlert(row, step, previous, facts.harness, args.root));
-            }
-            continue;
-        }
         const decided = classifyRunnerFeedStep(previous, step, facts.decisions, { viewAttribution }, row.cause);
         const classified: RunnerClassification = decided.classification;
+        // Use the step's own classification before a zero-read wave can explain it.
+        const unexplainedHistoryChange = historyChanged && classified.class === "unexplained";
         // Compare Astrocyte's cause with the log-timing guess it replaced.
         if (decided.disagreement) args.log?.(JSON.stringify({
             kind: "runner_cause_disagreement", session: row.session, step: row.step_ref,
@@ -661,8 +653,11 @@ export async function scanRunnerFeed(args: {
         }
         // Chain facts refine the step's own alert, not the classifications that
         // feed wave membership, view accounting or the rate and plan notices.
-        if (historyChanged) {
-            await emit(historyChangedAlert(row, step, previous, facts.harness, args.root));
+        if (unexplainedHistoryChange) {
+            await emit(alertFor(row, {
+                ...observation, class: "history_changed",
+                evidence: `The history before the newest messages was rewritten (${observation.rewrittenTokens} tokens).`,
+            }, facts.harness, args.root, sameModel));
         } else if (classified.class === "unexplained" && classified.rewrittenTokens >= 20_000 && fresh && !state.sent[alert.id]) {
             const silence = chainSilence(step, previous);
             if (silence) args.log?.(JSON.stringify({
