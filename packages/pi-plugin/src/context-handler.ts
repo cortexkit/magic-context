@@ -396,6 +396,11 @@ import {
 	trimPiMessagesToCachedBoundary,
 } from "./inject-compartments-pi";
 import {
+	forgetReturnedKeptCallArguments,
+	keptCallArgumentsMayHaveGrown,
+	rememberReturnedKeptCallArguments,
+} from "./kept-call-fit-pi";
+import {
 	canClearNativeReasoning,
 	NATIVE_TOOL_REMOVAL_MARKER,
 } from "./native-replay-pi";
@@ -7117,7 +7122,7 @@ export function registerPiContextHandler(
 				: undefined;
 			const checkOutgoingFit =
 				!options.compactionOff &&
-				(getHarness() === "pi"
+				((getHarness() === "pi"
 					? nativeFitPossible ||
 						result.bustedThisPass ||
 						result.materialized ||
@@ -7125,7 +7130,13 @@ export function registerPiContextHandler(
 						schedulerDecision === "execute"
 					: result.executedWorkThisPass ||
 						isCacheBusting ||
-						schedulerDecision === "execute");
+						schedulerDecision === "execute") ||
+					// Kept dropped calls sent with their real arguments can make the
+					// request larger before its appended tail on any pass.
+					keptCallArgumentsMayHaveGrown(
+						sessionId,
+						result.keptRealArgumentBytes ?? 0,
+					));
 			if (fitSelectionStart !== undefined)
 				recordPiTransformTiming({
 					sessionId,
@@ -7873,6 +7884,10 @@ export function registerPiContextHandler(
 					sessionId,
 					pipelineArgs.providerOverflowRecovery ? "after-recovery" : undefined,
 				);
+			rememberReturnedKeptCallArguments(
+				sessionId,
+				result.keptRealArgumentBytes ?? 0,
+			);
 			return { messages: outputMessages } as {
 				messages: typeof event.messages;
 			};
@@ -9624,6 +9639,11 @@ interface RunPipelineResult {
 	 */
 	postCommitEntryIdByRef: ReadonlyMap<object, string>;
 	lkgEntryIdByRef: ReadonlyMap<object, string>;
+	/**
+	 * Size of the arguments of the dropped calls this pass kept in place with
+	 * the arguments the model wrote (absent: none).
+	 */
+	keptRealArgumentBytes?: number;
 }
 
 function pendingPiMarkerCoveredByRenderedBoundary(
@@ -13335,6 +13355,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		channelBaselineSnapshot,
 		postCommitEntryIdByRef,
 		lkgEntryIdByRef,
+		keptRealArgumentBytes: transcript.getKeptRealArgumentBytes(),
 	};
 }
 
@@ -13931,6 +13952,7 @@ export function clearContextHandlerSession(sessionId: string): void {
 		taggersBySession.delete(sessionId);
 	}
 	piMessageTokenCacheBySession.delete(sessionId);
+	forgetReturnedKeptCallArguments(sessionId);
 	piTagTextTokenCacheBySession.delete(sessionId);
 	piTagToolTokenCacheBySession.delete(sessionId);
 	piTextIdentitySourceCacheBySession.delete(sessionId);

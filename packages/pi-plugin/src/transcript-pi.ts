@@ -78,6 +78,7 @@ import type {
 	TranscriptPartKind,
 } from "@magic-context/core/shared/transcript";
 import { hasUserAnswerMetadata } from "@magic-context/core/shared/user-answer";
+import { keptCallArgumentBytes } from "./kept-call-fit-pi";
 import {
 	canRemoveNativeToolCall,
 	removeNativeToolCall,
@@ -233,6 +234,12 @@ export function createPiTranscript(
 	 * model wrote, so the native replay stage leaves their native items alone.
 	 */
 	getKeptRealArgumentCalls(): ReadonlySet<string>;
+	/**
+	 * Total size, in UTF-8 bytes of their JSON, of the arguments those calls
+	 * carry. The handler runs the outgoing fit check when it grows (see
+	 * kept-call-fit-pi.ts).
+	 */
+	getKeptRealArgumentBytes(): number;
 	/** Splice emptied tool messages only after the caller captures positional stable IDs. */
 	finalizeToolRemovals(): void;
 	/** Prepare native removal decisions with one message walk, in tag order. */
@@ -247,10 +254,12 @@ export function createPiTranscript(
 	if (options.probeToolRemoval)
 		toolRemovalProbe.set(working, options.probeToolRemoval);
 	const keptRealArgumentCalls = new Set<string>();
+	const keptRealArgumentBytes = new Map<string, number>();
 	if (options.keptCallKeepsRealArguments)
 		keptCallArguments.set(working, {
 			keep: options.keptCallKeepsRealArguments,
 			calls: keptRealArgumentCalls,
+			bytes: keptRealArgumentBytes,
 		});
 	if (options.imageTokens) imageTokenCost.set(working, options.imageTokens);
 	const emptyRemovedMessages = new Set<unknown>();
@@ -383,6 +392,11 @@ export function createPiTranscript(
 		},
 		getKeptRealArgumentCalls(): ReadonlySet<string> {
 			return keptRealArgumentCalls;
+		},
+		getKeptRealArgumentBytes(): number {
+			let total = 0;
+			for (const bytes of keptRealArgumentBytes.values()) total += bytes;
+			return total;
 		},
 	};
 }
@@ -942,6 +956,17 @@ function createPiAssistantPart(
 			// Noted so the native replay stage keeps this call's native item as
 			// the host gave it, matching the arguments its message keeps.
 			kept.calls.add(id);
+			// Measured as the drop keeps them: the arguments the host gave the
+			// call, which the drop leaves in place.
+			const part = (working[messageIndex] as PiAssistantMessage).content[
+				partIndex
+			];
+			kept.bytes.set(
+				id,
+				keptCallArgumentBytes(
+					part?.type === "toolCall" ? part.arguments : undefined,
+				),
+			);
 			return true;
 		},
 		// Replace this assistant part's content with a sentinel placeholder.
@@ -1166,12 +1191,16 @@ const toolRemovalAuthorization = new WeakMap<
 >();
 /**
  * Per-transcript rule for dropped calls kept in place (createPiTranscript's
- * keptCallKeepsRealArguments), and the calls this pass kept with the
- * arguments the model wrote.
+ * keptCallKeepsRealArguments), the calls this pass kept with the arguments
+ * the model wrote, and the size of each call's arguments.
  */
 const keptCallArguments = new WeakMap<
 	PiAgentMessage[],
-	{ keep: (callId: string) => boolean; calls: Set<string> }
+	{
+		keep: (callId: string) => boolean;
+		calls: Set<string>;
+		bytes: Map<string, number>;
+	}
 >();
 /** Per-transcript answer of toolRemovalAuthorization that records nothing. */
 const toolRemovalProbe = new WeakMap<
