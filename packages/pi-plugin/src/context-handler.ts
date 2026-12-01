@@ -5507,7 +5507,7 @@ export function registerPiContextHandler(
 					...usageReset,
 					clearedReasoningThroughTag: 0,
 				});
-				recordPiPersistedProjection(sessionId, undefined);
+				recordPiPersistedProjection(options.db, sessionId, undefined);
 				clearHistorianFailureState(options.db, sessionId);
 				clearPersistedReasoningWatermark(options.db, sessionId);
 				clearDetectedContextLimit(options.db, sessionId);
@@ -5543,7 +5543,7 @@ export function registerPiContextHandler(
 					lastContextPercentage: 0,
 					lastInputTokens: 0,
 				});
-				recordPiPersistedProjection(sessionId, undefined);
+				recordPiPersistedProjection(options.db, sessionId, undefined);
 				sessionMetaForUsage.lastContextPercentage = 0;
 				sessionMetaForUsage.lastInputTokens = 0;
 			}
@@ -5766,7 +5766,7 @@ export function registerPiContextHandler(
 				persistedFromLive: !usedPersistedUsage,
 				persistedIsProjection:
 					usedPersistedUsage &&
-					isPiPersistedProjection(sessionId, usageInputTokens),
+					isPiPersistedProjection(options.db, sessionId, sessionMetaForUsage),
 				persistedPercentage: usagePercentage,
 				persistedInputTokens: usageInputTokens,
 				liveInputTokens: usageResetAfterRefusal ? undefined : piUsage?.tokens,
