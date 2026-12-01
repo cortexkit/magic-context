@@ -1092,7 +1092,9 @@ function mergeMemoryResults(args: {
     ranked.sort((left, right) =>
         right.score !== left.score ? right.score - left.score : left.memory.id - right.memory.id,
     );
-    // Visible candidates compete for space in the note, not in the hidden results.
+    // ctx_search adds a line naming memories it left out because the agent already
+    // sees them. A visible memory is named there only if it ranks within the
+    // request's limit among all candidates; it never takes a slot from a hidden hit.
     const suppressedVisibleIds = ranked
         .slice(0, suppressionLimit)
         .map(({ memory }) => memory.id)
