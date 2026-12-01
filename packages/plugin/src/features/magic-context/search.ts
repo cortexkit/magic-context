@@ -2833,7 +2833,7 @@ export async function unifiedSearch(
                 trimmedQuery,
                 results,
                 pool,
-                candidateTexts(db, sessionId, projectPath, pool),
+                candidateTexts(db, sessionId, projectPath, pool, trimmedQuery),
                 limit,
                 options.signal,
                 options.onRerankSkipped,
