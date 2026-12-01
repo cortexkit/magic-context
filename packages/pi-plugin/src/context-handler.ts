@@ -7962,7 +7962,7 @@ export function registerPiContextHandler(
 				!lkgCompactionOff &&
 				!lkgEmergencyRecoveryArmed
 			) {
-				budget.recovery = "recovery started";
+				budget.recovery = "started; saved request not rebuilt";
 				const timing = piRecoveryTiming(sessionIdForError, "failed_pass");
 				try {
 					const replay = lkgCoordinator.recoveryFor(
@@ -7981,7 +7981,7 @@ export function registerPiContextHandler(
 							);
 					timing.end();
 					if (replay.ok) {
-						budget.recovery = "saved request rebuilt";
+						budget.recovery = "saved request rebuilt; not sent";
 						timing.start("reasoningPrefixCheck");
 						const reasoningPrefixes = recoveryReasoningPrefixes(
 							replay.messages,

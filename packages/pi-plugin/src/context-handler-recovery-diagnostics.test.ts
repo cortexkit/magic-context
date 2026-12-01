@@ -30,7 +30,7 @@ const cases = [
 		name: "complete envelope at 29.67 s refuses and reports the rebuilt request",
 		elapsed: 29666,
 		envelope: "System prompt.",
-		recovery: "saved request rebuilt",
+		recovery: "saved request rebuilt; not sent",
 		fitLog: "lkg_fit_basis=host_metadata",
 	},
 	{
@@ -54,7 +54,7 @@ const cases = [
 		name: "a missing saved request reports that recovery started",
 		elapsed: 20999,
 		noSavedRequest: true,
-		recovery: "recovery started",
+		recovery: "started; saved request not rebuilt",
 		fitLog: "LKG unavailable (lkg_miss)",
 	},
 	{
