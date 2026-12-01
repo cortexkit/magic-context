@@ -12,6 +12,8 @@
 # ----------------------------------------------------------------------
 
 set -euo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/opencode1-offline.sh"
+finished=0
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -19,9 +21,46 @@ BLUE='\033[0;34m'
 NC='\033[0m'
 
 PASS=0
-FAIL=0
+TEST_ROOT="${MC_E2E_TEST_ROOT:-/test}"
+LOG_DIR="${TMPDIR:-/tmp}"
 DB_PATH="$HOME/.local/share/cortexkit/magic-context/context.db"
-PLUGIN_LOG="$(node -e 'console.log(require("os").tmpdir())')/opencode/magic-context/magic-context.log"
+PLUGIN_LOG="$LOG_DIR/opencode/magic-context/magic-context.log"
+OPENCODE_LOG="$LOG_DIR/opencode.log"
+AIMOCK_LOG="$LOG_DIR/aimock.log"
+DUAL_A_MC="$LOG_DIR/dual-instance-a-mc.log"
+DUAL_B_MC="$LOG_DIR/dual-instance-b-mc.log"
+DUAL_A_LOG="$LOG_DIR/dual-instance-a.log"
+DUAL_B_LOG="$LOG_DIR/dual-instance-b.log"
+EVENTS_LOG="$LOG_DIR/opencode-events.log"
+HOLDER_LOG="$LOG_DIR/dual-instance-holder.log"
+PHASE=initialization
+PHASE_LOGS=()
+
+cleanup() {
+    local status=$?
+    if [ "$status" -eq 0 ] && [ "${finished:-0}" != 1 ]; then
+        printf '%s\n' "$0: exited before successful completion" >&2
+        status=1
+    fi
+    local pid log
+    # OpenCode's graceful shutdown can wait on the same bootstrap that failed.
+    # These are disposable processes; do not make reporting depend on their exit.
+    if [[ -n "${DUAL_B_PID:-}" ]]; then
+        kill -KILL -- "-$DUAL_B_PID" 2>/dev/null || kill -KILL "$DUAL_B_PID" 2>/dev/null || true
+    fi
+    for pid in "${DUAL_A_PID:-}" "${EVENTS_PID:-}" "${AIMOCK_PID:-}"; do
+        [[ -z "$pid" ]] || kill -KILL "$pid" 2>/dev/null || true
+    done
+    if (( status != 0 )); then
+        printf 'Failed: %s (exit %s)\n' "$PHASE" "$status" >&2
+        for log in "${PHASE_LOGS[@]}"; do
+            printf '  ── %s (last 60 lines) ──\n' "${log##*/}" >&2
+            if [[ -s "$log" ]]; then tail -60 "$log" >&2 || true; else echo '  (no output)' >&2; fi
+        done
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
 
 check() {
     local label="$1"
@@ -31,13 +70,16 @@ check() {
         PASS=$((PASS + 1))
     else
         echo -e "  ${RED}FAIL${NC} [$label]"
-        FAIL=$((FAIL + 1))
+        return 1
     fi
 }
 
 section() {
+    PHASE="$1"
+    shift
+    PHASE_LOGS=("$@")
     echo ""
-    echo -e "${BLUE}─── $1 ───${NC}"
+    echo -e "${BLUE}─── $PHASE ───${NC}"
     echo ""
 }
 
@@ -48,17 +90,17 @@ section() {
 # root devDependencies with --omit=dev, unlike dependencies of a tarball.
 # ----------------------------------------------------------------------
 section "Phase 0: install Magic Context locally"
-cd /test/mc-opencode
+cd "$TEST_ROOT/mc-opencode"
 # A failed install leaves file: plugins unable to resolve their runtime imports.
 # Preserve npm's resolver error instead of diagnosing a missing DB much later.
 PLUGIN_TARBALL=$(npm pack --ignore-scripts --silent)
-mkdir -p /test/mc-install
-if ! npm install --prefix /test/mc-install --no-audit --no-fund \
-    "/test/mc-opencode/$PLUGIN_TARBALL"; then
+mkdir -p "$TEST_ROOT/mc-install"
+if ! npm install --prefix "$TEST_ROOT/mc-install" --no-audit --no-fund \
+    "$TEST_ROOT/mc-opencode/$PLUGIN_TARBALL"; then
     echo "Magic Context dependency installation failed; the file: plugin cannot load."
     exit 1
 fi
-cd /test/project
+cd "$TEST_ROOT/project"
 
 # ----------------------------------------------------------------------
 # Phase 1: SETUP_SMOKE — doctor on an unregistered OpenCode install.
@@ -116,7 +158,7 @@ check "doctor did not leave issues that need manual attention" \
 #   - the plugin entered its server hook (boot breadcrumb, not doctor output)
 #   - the plugin tagged ≥1 message in the shared DB with harness='opencode'
 # ----------------------------------------------------------------------
-section "Phase 2: SESSION_SMOKE — single-turn opencode run with aimock"
+section "Phase 2: SESSION_SMOKE — single-turn opencode run with aimock" "$OPENCODE_LOG" "$PLUGIN_LOG" "$AIMOCK_LOG"
 
 # Tell OpenCode about an OpenAI-compatible mock provider. Use a
 # file:// plugin specifier so OpenCode loads the locally-built plugin
@@ -125,10 +167,12 @@ section "Phase 2: SESSION_SMOKE — single-turn opencode run with aimock"
 # package cache (~/.cache/opencode/packages/) and downloads the
 # @latest npm tarball, which would test the previous release rather
 # than the working tree.
-cat > "$HOME/.config/opencode/opencode.json" <<'JSON'
+PLUGIN_SPEC=$(node -p 'JSON.stringify(require("node:url").pathToFileURL(process.argv[1]).href)' \
+    "$TEST_ROOT/mc-install/node_modules/@cortexkit/opencode-magic-context")
+cat > "$HOME/.config/opencode/opencode.json" <<JSON
 {
-  "$schema": "https://opencode.ai/config.json",
-  "plugin": ["file:///test/mc-install/node_modules/@cortexkit/opencode-magic-context"],
+  "\$schema": "https://opencode.ai/config.json",
+  "plugin": [$PLUGIN_SPEC],
   "compaction": { "auto": false, "prune": false },
   "provider": {
     "mock": {
@@ -156,49 +200,39 @@ cat > "$HOME/.config/cortexkit/magic-context.jsonc" <<'JSON'
 JSON
 
 # Start aimock in the background.
-node /test/aimock-server.cjs > /tmp/aimock.log 2>&1 &
+node "$TEST_ROOT/aimock-server.cjs" > "$AIMOCK_LOG" 2>&1 &
 AIMOCK_PID=$!
-# shellcheck disable=SC2064
-trap "kill $AIMOCK_PID 2>/dev/null || true" EXIT
 
-# Wait for aimock to be ready (max 15s).
+# Give aimock up to 15 bounded readiness attempts.
 for _ in $(seq 1 15); do
-    if curl -fsS http://127.0.0.1:4010/v1/models > /dev/null 2>&1; then
+    if curl -fsS --max-time 1 http://127.0.0.1:4010/v1/models > /dev/null 2>&1; then
         break
     fi
     sleep 1
 done
 check "aimock /v1/models responds" \
-    "curl -fsS http://127.0.0.1:4010/v1/models > /dev/null"
+    "curl -fsS --max-time 1 http://127.0.0.1:4010/v1/models > /dev/null"
 
 # Run opencode for one turn. Cap at 60s so a hung mock doesn't hang CI.
 echo ""
-set +e
-OPENAI_API_KEY=sk-mock-e2e-test \
-    timeout --signal=KILL 60 opencode run \
+OC_EXIT=0
+(OPENAI_API_KEY=sk-mock-e2e-test \
+    opencode1_offline timeout --signal=KILL 60 opencode run \
         --model "mock/mock-model" \
-        "Say hello once and then stop." \
-        > /tmp/opencode.log 2>&1
-OC_EXIT=$?
-set -e
+        "Say hello once and then stop.") \
+        > "$OPENCODE_LOG" 2>&1 || OC_EXIT=$?
 echo "  opencode exit code: $OC_EXIT"
 echo "  ── opencode log tail ──"
-tail -20 /tmp/opencode.log
+tail -20 "$OPENCODE_LOG"
 
-check "opencode produced a log file" "test -s /tmp/opencode.log"
+check "opencode produced a log file" "test -s \"\$OPENCODE_LOG\""
 
 # Doctor also writes this log; only the server hook emits the boot breadcrumb.
 check "magic-context plugin entered server hook" \
-    "grep -q '\[magic-context\] boot: entering pid=' $PLUGIN_LOG"
+    "grep -q '\[magic-context\] boot: entering pid=' \"\$PLUGIN_LOG\""
 
 # Shared DB should now exist and have at least one tagged message.
-check "shared SQLite DB created" "test -f $DB_PATH"
-# A missing DB can mean load failure or storage initialization failure.
-# Print the plugin log here and the host's session.error events below.
-if [[ ! -f "$DB_PATH" && -s "$PLUGIN_LOG" ]]; then
-    echo "  ── magic-context log (shared DB missing) ──"
-    tail -60 "$PLUGIN_LOG"
-fi
+check "shared SQLite DB created" "test -f \"\$DB_PATH\""
 
 if [[ -f "$DB_PATH" ]]; then
     SESSION_META_COUNT=$(sqlite3 "$DB_PATH" \
@@ -265,28 +299,25 @@ fi
 # SQLite connection holds a representative BEGIN IMMEDIATE write lock so this
 # harness exercises startup diagnostics and lock behavior together.
 # ----------------------------------------------------------------------
-section "Phase 3: DUAL_INSTANCE_BOOT — shared project and contended MC database"
+section "Phase 3: DUAL_INSTANCE_BOOT — shared project and contended MC database" \
+    "$DUAL_A_LOG" "$DUAL_A_MC" "$DUAL_B_LOG" "$DUAL_B_MC" "$EVENTS_LOG" "$HOLDER_LOG"
 
 DUAL_STORAGE="$HOME/.local/share/cortexkit/magic-context"
-DUAL_A_MC=/tmp/dual-instance-a-mc.log
-DUAL_B_MC=/tmp/dual-instance-b-mc.log
-DUAL_A_LOG=/tmp/dual-instance-a.log
-DUAL_B_LOG=/tmp/dual-instance-b.log
-rm -f "$DUAL_A_MC" "$DUAL_B_MC" "$DUAL_A_LOG" "$DUAL_B_LOG"
+rm -f -- "${PHASE_LOGS[@]}"
 
 MAGIC_CONTEXT_STORAGE_DIR="$DUAL_STORAGE" MAGIC_CONTEXT_LOG_PATH="$DUAL_A_MC" \
-    opencode serve --hostname 127.0.0.1 --port 4098 >"$DUAL_A_LOG" 2>&1 &
+    opencode1_offline opencode serve --hostname 127.0.0.1 --port 4098 >"$DUAL_A_LOG" 2>&1 &
 DUAL_A_PID=$!
 for _ in $(seq 1 150); do
     if curl -fsS --max-time 0.2 http://127.0.0.1:4098/doc >/dev/null 2>&1; then break; fi
+    kill -0 "$DUAL_A_PID" 2>/dev/null || break
     sleep 0.1
 done
 # Subscribe globally before /config bootstraps the instance. The project event
 # endpoint bootstraps before subscribing and can miss plugin load failures.
 # Retain the existing 20s config deadline. Keep reading until the server stops:
 # /config can return before asynchronous plugin initialization publishes errors.
-{
-node --input-type=module > /tmp/opencode-events.log 2>&1 <<'JS' || true
+node --input-type=module - "$PWD" "$LOG_DIR/dual-instance-a-config.json" > "$EVENTS_LOG" 2>&1 <<'JS' &
 import { writeFileSync } from "node:fs";
 const controller = new AbortController();
 const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]);
@@ -308,8 +339,10 @@ try {
     })().catch((error) => {
         if (!signal.aborted) console.error(error);
     });
-    const config = await fetch("http://127.0.0.1:4098/config?directory=/test/project", { signal });
-    writeFileSync("/tmp/dual-instance-a-config.json", await config.text());
+    const configURL = new URL("http://127.0.0.1:4098/config");
+    configURL.searchParams.set("directory", process.argv[2]);
+    const config = await fetch(configURL, { signal });
+    writeFileSync(process.argv[3], await config.text());
     if (!config.ok) throw new Error(`Config bootstrap: HTTP ${config.status}`);
     await events;
 } finally {
@@ -317,25 +350,24 @@ try {
     await events;
 }
 JS
-} &
 EVENTS_PID=$!
 for _ in $(seq 1 150); do
     [[ -s "$DUAL_A_MC" ]] && break
+    kill -0 "$DUAL_A_PID" 2>/dev/null || break
     sleep 0.1
 done
-check "instance A loaded Magic Context for the project" "test -s $DUAL_A_MC"
+check "instance A loaded Magic Context for the project" "test -s \"\$DUAL_A_MC\""
 
 # Keep a write transaction open long enough to overlap instance B's storage
 # initialization. WAL readers remain available; current-schema boot must avoid
 # acquiring a migration write lock merely to discover that no migration exists.
 ({ echo "PRAGMA busy_timeout=1000; BEGIN IMMEDIATE;"; sleep 6; echo "COMMIT;"; } | \
-    sqlite3 "$DB_PATH" >/tmp/dual-instance-holder.log 2>&1) &
+    sqlite3 "$DB_PATH" > "$HOLDER_LOG" 2>&1) &
 DUAL_HOLDER_PID=$!
 sleep 0.2
 DUAL_STARTED_MS=$(date +%s%3N)
-set +e
 MAGIC_CONTEXT_STORAGE_DIR="$DUAL_STORAGE" MAGIC_CONTEXT_LOG_PATH="$DUAL_B_MC" \
-    timeout --signal=KILL 20 opencode debug config >"$DUAL_B_LOG" 2>&1 &
+    opencode1_offline timeout --signal=KILL 20 opencode debug config >"$DUAL_B_LOG" 2>&1 &
 DUAL_B_PID=$!
 DUAL_FIRST_LOG_MS=-1
 for _ in $(seq 1 300); do
@@ -346,21 +378,17 @@ for _ in $(seq 1 300); do
     kill -0 "$DUAL_B_PID" 2>/dev/null || break
     sleep 0.1
 done
-wait "$DUAL_B_PID"
-DUAL_B_EXIT=$?
-set -e
+DUAL_B_EXIT=0
+wait "$DUAL_B_PID" || DUAL_B_EXIT=$?
+unset DUAL_B_PID
 wait "$DUAL_HOLDER_PID" 2>/dev/null || true
 DUAL_READY_MS=$(( $(date +%s%3N) - DUAL_STARTED_MS ))
 DUAL_RPC_FILE_COUNT=$(find "$DUAL_STORAGE/rpc" -type f -name 'port-*.json' 2>/dev/null | wc -l || true)
-kill "$DUAL_A_PID" 2>/dev/null || true
-wait "$DUAL_A_PID" 2>/dev/null || true
-kill "$EVENTS_PID" 2>/dev/null || true
-wait "$EVENTS_PID" 2>/dev/null || true
 
 echo "  instance B first Magic Context log: ${DUAL_FIRST_LOG_MS}ms"
 echo "  instance B host config ready: ${DUAL_READY_MS}ms (exit=$DUAL_B_EXIT)"
 check "instance B emits boot: entering before contention" \
-    "test \"$DUAL_FIRST_LOG_MS\" -ge 0 && grep -q '\[magic-context\] boot: entering pid=' $DUAL_B_MC"
+    "test \"$DUAL_FIRST_LOG_MS\" -ge 0 && grep -q '\[magic-context\] boot: entering pid=' \"\$DUAL_B_MC\""
 check "instance B completes while instance A remains active" "test \"$DUAL_B_EXIT\" -eq 0"
 check "instance B stays inside the 20s host-start cap" "test \"$DUAL_READY_MS\" -lt 20000"
 check "instance A published project-scoped RPC discovery" \
@@ -371,14 +399,7 @@ check "instance A published project-scoped RPC discovery" \
 # ----------------------------------------------------------------------
 section "Summary"
 echo "  PASS: $PASS"
-echo "  FAIL: $FAIL"
+echo "  FAIL: 0"
 echo ""
-if [[ $FAIL -eq 0 ]]; then
-    echo -e "${GREEN}All OpenCode E2E checks passed.${NC}"
-    exit 0
-else
-    echo "  ── OpenCode bootstrap events (includes session.error load failures) ──"
-    cat /tmp/opencode-events.log 2>/dev/null || true
-    echo -e "${RED}OpenCode E2E checks failed.${NC}"
-    exit 1
-fi
+echo -e "${GREEN}All OpenCode E2E checks passed.${NC}"
+finished=1

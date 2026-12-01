@@ -86,7 +86,7 @@ RUN chmod +x /test/mc-cli/dist/index.js && \
     ln -s /test/mc-cli/dist/index.js /usr/local/bin/magic-context
 
 # Test scripts and aimock fixtures.
-COPY tests/docker/test-opencode-e2e.sh /test/test-opencode-e2e.sh
+COPY tests/docker/test-opencode-e2e.sh tests/docker/opencode1-offline.sh /test/
 COPY tests/docker/fixtures/aimock-opencode.cjs /test/aimock-server.cjs
 RUN chmod +x /test/test-opencode-e2e.sh
 
