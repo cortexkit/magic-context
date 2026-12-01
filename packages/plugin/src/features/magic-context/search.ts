@@ -1048,18 +1048,21 @@ function mergeMemoryResults(args: {
     semanticScores: Map<number, number>;
     ftsScores: Map<number, number>;
     limit: number;
+    suppressionLimit?: number;
     visibleMemoryIds?: Set<number> | null;
     sourceNameByMemoryId?: ReadonlyMap<number, string>;
     singleSourcePenalty?: number;
 }): { results: MemorySearchResult[]; suppressedVisibleIds: number[] } {
     const memoryById = new Map(args.memories.map((memory) => [memory.id, memory]));
     const candidateIds = new Set<number>([...args.semanticScores.keys(), ...args.ftsScores.keys()]);
-    const results: MemorySearchResult[] = [];
-    const suppressedVisibleIds: number[] = [];
+    const ranked: { memory: Memory; score: number; matchType: MemorySearchResult["matchType"] }[] =
+        [];
+    const suppressionLimit = args.suppressionLimit ?? 0;
+    const isVisible = (id: number) => args.visibleMemoryIds?.has(id) ?? false;
 
     for (const id of candidateIds) {
         const memory = memoryById.get(id);
-        if (!memory) {
+        if (!memory || (suppressionLimit === 0 && isVisible(id))) {
             continue;
         }
 
@@ -1083,14 +1086,21 @@ function mergeMemoryResults(args: {
             continue;
         }
 
-        // Record candidates before dropping them so an empty result can explain
-        // that search worked and the matching memories are already in context.
-        if (args.visibleMemoryIds?.has(id)) {
-            suppressedVisibleIds.push(id);
-            continue;
-        }
+        ranked.push({ memory, score, matchType });
+    }
 
-        results.push(
+    ranked.sort((left, right) =>
+        right.score !== left.score ? right.score - left.score : left.memory.id - right.memory.id,
+    );
+    // Visible candidates compete for space in the note, not in the hidden results.
+    const suppressedVisibleIds = ranked
+        .slice(0, suppressionLimit)
+        .map(({ memory }) => memory.id)
+        .filter(isVisible);
+    const hidden =
+        suppressionLimit === 0 ? ranked : ranked.filter(({ memory }) => !isVisible(memory.id));
+    return {
+        results: hidden.slice(0, args.limit).map(({ memory, score, matchType }) =>
             withMemoryHintContent(
                 {
                     source: "memory",
@@ -1103,19 +1113,8 @@ function mergeMemoryResults(args: {
                 },
                 memory.content,
             ),
-        );
-    }
-
-    return {
-        results: results
-            .sort((left, right) => {
-                if (right.score !== left.score) {
-                    return right.score - left.score;
-                }
-                return left.memoryId - right.memoryId;
-            })
-            .slice(0, args.limit),
-        suppressedVisibleIds: suppressedVisibleIds.sort((left, right) => left - right),
+        ),
+        suppressedVisibleIds,
     };
 }
 
@@ -1133,6 +1132,7 @@ async function searchMemories(args: {
     queryGeneration?: number;
     workspace?: SearchWorkspaceContext;
     visibleMemoryIds?: Set<number> | null;
+    suppressionLimit?: number;
     dateRange: InclusiveDateRange | null;
     backfillMemoryEmbeddings?: boolean;
     lanes?: SearchLanes;
@@ -1223,6 +1223,7 @@ async function searchMemories(args: {
         semanticScores,
         ftsScores,
         limit: args.limit,
+        suppressionLimit: args.suppressionLimit,
         visibleMemoryIds: args.visibleMemoryIds,
         sourceNameByMemoryId,
     });
@@ -2701,6 +2702,8 @@ export async function unifiedSearch(
                   queryGeneration: queryContract?.generation ?? embeddingSnapshot?.generation,
                   workspace,
                   visibleMemoryIds: options.visibleMemoryIds,
+                  suppressionLimit:
+                      options.diagnostics && options.visibleMemoryIds?.size ? limit : undefined,
                   backfillMemoryEmbeddings: options.backfillMemoryEmbeddings,
                   lanes,
                   dateRange,
@@ -2934,9 +2937,7 @@ function formatSearchDiagnosticLines(
 ): string[] {
     if (!diagnostics) return [];
     const lines: string[] = [];
-    const visibleIds = [...diagnostics.suppressedVisibleMemoryIds].sort(
-        (left, right) => left - right,
-    );
+    const visibleIds = diagnostics.suppressedVisibleMemoryIds;
     if (visibleIds.length > 0) {
         const count = visibleIds.length;
         const noun = count === 1 ? "match" : "matches";
