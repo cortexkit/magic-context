@@ -304,15 +304,17 @@ for (const host of ["v1", "v2"] as const) {
             it("leaves the new model as the live model the rest of the pass reads", async () => {
                 const { sessionId, lines, liveModels } = await switchingPass(host, scenario);
                 expect(liveModels.get(sessionId)).toEqual(NEW);
-                expect(lines.some((line) => line.includes(`transform threshold: model=${NEW_KEY} `))).toBe(
-                    true,
-                );
+                expect(
+                    lines.some((line) => line.includes(`transform threshold: model=${NEW_KEY} `)),
+                ).toBe(true);
             });
 
             it("folds the history head for the model change", async () => {
                 const { lines } = await switchingPass(host, scenario);
                 expect(
-                    lines.some((line) => line.includes("m[0] HARD fold decision: reason=model_change")),
+                    lines.some((line) =>
+                        line.includes("m[0] HARD fold decision: reason=model_change"),
+                    ),
                 ).toBe(true);
             });
 

@@ -6216,7 +6216,7 @@ export function registerPiContextHandler(
 					calibration,
 					toolWireSchema,
 				);
-				// Double an unknown model's estimate only for fit checks, not pressure.
+				// Pressure uses the calibrated count without the extra unknown-model margin used for admission.
 				fallbackInputTokens = pricePiTokenCounts(counts, calibration, envelope);
 			}
 			const pressureSnapshot = resolvePiPressureSnapshotWithEstimateGuard({
@@ -8878,21 +8878,22 @@ export function registerPiContextHandler(
 	const contextHandler: Parameters<typeof registerPiGuardedContext>[1] = (
 		...args
 	) => {
-		const pass = () => withTransformTimingSummary(async () => {
-			const result = (await runHandler(...args)) ?? undefined;
-			// Every main request handed to the host, whichever path built it, is
-			// compared here with the saved copy a busy-store resend would send
-			// (resend-copy-state-pi.ts). A pass that returns nothing hands the host
-			// its own messages. A pass that found no session has no saved copy.
-			const [event, , budget] = args;
-			const sessionId = passSessionByBudget.get(budget);
-			if (sessionId && !budget.sideTurn)
-				notePiRequestHandedToHost(
-					sessionId,
-					result ? result.messages : event.messages,
-				);
-			return result;
-		});
+		const pass = () =>
+			withTransformTimingSummary(async () => {
+				const result = (await runHandler(...args)) ?? undefined;
+				// Every main request handed to the host, whichever path built it, is
+				// compared here with the saved copy a busy-store resend would send
+				// (resend-copy-state-pi.ts). A pass that returns nothing hands the host
+				// its own messages. A pass that found no session has no saved copy.
+				const [event, , budget] = args;
+				const sessionId = passSessionByBudget.get(budget);
+				if (sessionId && !budget.sideTurn)
+					notePiRequestHandedToHost(
+						sessionId,
+						result ? result.messages : event.messages,
+					);
+				return result;
+			});
 		const [, ctx, budget] = args;
 		const sideSessionId =
 			budget.sideTurn && ctx.sessionManager ? resolveSessionId(ctx) : undefined;

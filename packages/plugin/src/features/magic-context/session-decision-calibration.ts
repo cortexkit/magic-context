@@ -89,7 +89,7 @@ function parseFrozenCalibration(value: unknown): FrozenSessionDecisionCalibratio
     if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
     const candidate = value as Partial<FrozenSessionDecisionCalibration>;
     const { source } = candidate;
-    // Older releases stored model-name matches but never used them on replay.
+    // Older releases stored model-name matches but ignored them when loading frozen calibration.
     // Leave those entries unread until the normal adoption pass writes a new one.
     const markedModelId = source === "model-id" && candidate.modelIdFallbackAccepted === true;
     if (

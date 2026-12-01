@@ -462,7 +462,7 @@ const lastPersistedProjection = new Map<
 	{ db: Database; reading: PiStoredReading }
 >();
 
-/** Read under the projection writer's transaction so another connection cannot replace the row first. */
+/** Call inside the projection writer's transaction, before another connection can replace the row. */
 export function readPiStoredPressure(
 	db: Database,
 	sessionId: string,
@@ -506,8 +506,8 @@ export function isPiPersistedProjection(
 ): boolean {
 	const marked = lastPersistedProjection.get(sessionId);
 	if (marked?.db !== db) return false;
-	// Other connections have no access to the label. Compare the count and its
-	// metadata from one row snapshot to detect a replacement with an equal count.
+	// An equal count can still be a new reading if its metadata changed.
+	// A write that leaves all four fields equal is indistinguishable here.
 	const previous = marked.reading;
 	return (
 		previous.lastInputTokens === reading.lastInputTokens &&

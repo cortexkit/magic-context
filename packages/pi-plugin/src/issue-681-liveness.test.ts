@@ -82,11 +82,14 @@ return { createPiForeignSessionIndex, piForeignEvidence, piProtectPreparedRows }
 	// calibration scope, an AsyncLocalStorage store. Use the real scope and its
 	// model-key canonicalization, so the runner measures what that store keeps.
 	sources.unshift(
-		...(await declarationsOf("../../plugin/src/shared/harness-provider-map.ts", [
-			"PI_TO_CANONICAL_PROVIDER",
-			"remapProviderPrefix",
-			"piModelRefToCanonical",
-		])),
+		...(await declarationsOf(
+			"../../plugin/src/shared/harness-provider-map.ts",
+			[
+				"PI_TO_CANONICAL_PROVIDER",
+				"remapProviderPrefix",
+				"piModelRefToCanonical",
+			],
+		)),
 		...(await declarationsOf(
 			"../../plugin/src/features/magic-context/session-decision-calibration.ts",
 			[
