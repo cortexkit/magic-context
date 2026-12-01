@@ -5,7 +5,8 @@ Same wire format as v2, from a ck-mc whose `context.db` is at schema version
 receiver cuts its installed summaries into stretches and writes its own texts.
 
 These are JSON bodies accepted or produced by ck-mc's `agent-data/v1`
-participant, using `cortexkit-role-agent-data` 0.3.0. Each JSON file is one
+participant, using `cortexkit-role-agent-data` 0.4.0. The two `describe` replies
+declare `"archive": true`: this build accepts the archive target. Each JSON file is one
 message, not a request/response wrapper. Requests contain `method` and
 `params`. Successful reply bodies are shown bare; on the wire each one
 travels inside `{"result": <body>}`, the envelope every module reply uses.
