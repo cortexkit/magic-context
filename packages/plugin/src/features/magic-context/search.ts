@@ -882,6 +882,29 @@ function getMessageOrdinal(value: number | string | undefined): number | null {
     return null;
 }
 
+const EXPLICIT_MEMORY_BACKFILL_WAIT_MS = 5_000;
+
+async function waitForMemoryBackfill(
+    args: Parameters<typeof ensureMemoryEmbeddings>[0],
+    explicitSearch: boolean | undefined,
+) {
+    const backfill = ensureMemoryEmbeddings(args);
+    if (!explicitSearch) return backfill;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+        // Bound the caller's wait, not the write: a late vector is still useful to the next search.
+        const deadline = new Promise<typeof args.existingEmbeddings>((resolve) => {
+            timer = setTimeout(
+                () => resolve(args.existingEmbeddings),
+                EXPLICIT_MEMORY_BACKFILL_WAIT_MS,
+            );
+        });
+        return await Promise.race([backfill, deadline]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 async function getSemanticScores(args: {
     db: Database;
     projectPath: string;
@@ -896,6 +919,7 @@ async function getSemanticScores(args: {
     queryGeneration?: number;
     workspace?: SearchWorkspaceContext;
     backfillMemoryEmbeddings?: boolean;
+    explicitSearch?: boolean;
 }): Promise<Map<number, number>> {
     const semanticScores = new Map<number, number>();
 
@@ -914,13 +938,16 @@ async function getSemanticScores(args: {
         const embeddings =
             args.backfillMemoryEmbeddings === false
                 ? cachedEmbeddings
-                : await ensureMemoryEmbeddings({
-                      db: args.db,
-                      projectIdentity: args.projectPath,
-                      memories: args.memories,
-                      existingEmbeddings: cachedEmbeddings,
-                      expectedEmbedding,
-                  });
+                : await waitForMemoryBackfill(
+                      {
+                          db: args.db,
+                          projectIdentity: args.projectPath,
+                          memories: args.memories,
+                          existingEmbeddings: cachedEmbeddings,
+                          expectedEmbedding,
+                      },
+                      args.explicitSearch,
+                  );
 
         for (const memory of args.memories) {
             const memoryEmbedding = embeddings.get(memory.id);
@@ -952,13 +979,16 @@ async function getSemanticScores(args: {
     const ownMemories = memoriesByIdentity.get(args.projectPath) ?? [];
     if (ownMemories.length > 0 && args.backfillMemoryEmbeddings !== false) {
         const ownEmbeddings = getProjectEmbeddings(args.db, args.projectPath, args.queryModelId);
-        await ensureMemoryEmbeddings({
-            db: args.db,
-            projectIdentity: args.projectPath,
-            memories: ownMemories,
-            existingEmbeddings: ownEmbeddings,
-            expectedEmbedding,
-        });
+        await waitForMemoryBackfill(
+            {
+                db: args.db,
+                projectIdentity: args.projectPath,
+                memories: ownMemories,
+                existingEmbeddings: ownEmbeddings,
+                expectedEmbedding,
+            },
+            args.explicitSearch,
+        );
     }
 
     for (const identity of workspace.identities) {
@@ -1137,6 +1167,7 @@ async function searchMemories(args: {
     suppressionLimit?: number;
     dateRange: InclusiveDateRange | null;
     backfillMemoryEmbeddings?: boolean;
+    explicitSearch?: boolean;
     lanes?: SearchLanes;
 }): Promise<{ results: MemorySearchResult[]; suppressedVisibleIds: number[] }> {
     if (!args.memoryEnabled) {
@@ -1182,6 +1213,7 @@ async function searchMemories(args: {
         projectPath: args.projectPath,
         memories: semanticCandidates,
         backfillMemoryEmbeddings: args.backfillMemoryEmbeddings,
+        explicitSearch: args.explicitSearch,
         queryEmbedding: args.queryEmbedding,
         queryModelId: args.queryModelId,
         queryGeneration: args.queryGeneration,
@@ -2707,6 +2739,7 @@ export async function unifiedSearch(
                   suppressionLimit:
                       options.diagnostics && options.visibleMemoryIds?.size ? limit : undefined,
                   backfillMemoryEmbeddings: options.backfillMemoryEmbeddings,
+                  explicitSearch: options.explicitSearch,
                   lanes,
                   dateRange,
               })
