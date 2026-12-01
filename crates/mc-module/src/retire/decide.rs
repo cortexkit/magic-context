@@ -83,10 +83,12 @@ pub(crate) const SCHEMA_INVENTORY: &str =
 
 /// The line that starts the inventory's historic section: tables no current
 /// migration creates that real stores carry from earlier plugin versions.
+#[cfg(test)]
 pub(crate) const HISTORIC_HEADER: &str = "# Historic leftovers";
 
 /// The `context.db` tables of the inventory's historic section: a store may
 /// hold any of them or none.
+#[cfg(test)]
 pub(crate) fn historic_tables() -> BTreeSet<&'static str> {
     SCHEMA_INVENTORY
         .split_once(HISTORIC_HEADER)
