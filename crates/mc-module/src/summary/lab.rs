@@ -529,18 +529,11 @@ impl<C: RunnerClient> Bench<'_, C> {
             authority: input.authority.clone(),
             agent_id: job.agent_id.clone(),
         };
-        let rule = turn_two::workspace_rule(self.client, &next).await;
         let started = tokio::time::Instant::now();
         let source = self.source.to_owned();
         let snapshot_project = project.clone();
-        let workspace = rule.as_ref().map(|rule| rule.workspace.clone());
         let snapshot = tokio::task::spawn_blocking(move || {
-            lab_store::snapshot(
-                &source,
-                &snapshot_project,
-                workspace.as_deref(),
-                lab_store::SNAPSHOT_MAX,
-            )
+            lab_store::snapshot(&source, &snapshot_project, None, lab_store::SNAPSHOT_MAX)
         })
         .await
         .map_err(|error| error.to_string())?;
@@ -551,8 +544,7 @@ impl<C: RunnerClient> Bench<'_, C> {
                 return self.status("turn-two", json!({"outcome":"skipped","reason":reason}));
             }
         };
-        status["snapshotBytes"] = json!(size);
-        status["snapshotElapsedMs"] = json!(started.elapsed().as_millis());
+        let mut snapshot_elapsed = started.elapsed();
         let (publication_id, commit) = snapshot
             .with_connection(|conn| {
                 let send = turn_one::allocate(
@@ -598,8 +590,36 @@ impl<C: RunnerClient> Bench<'_, C> {
             .map_err(|error| error.to_string())?;
         status["candidates"] = json!(commit.candidates);
         status["anchored"] = json!(commit.anchored);
-        let first_status = self.status("turn-one", status)?;
         next.continuation.publication_id = publication_id;
+        let rule = if turn_two::lab_has_facts(&snapshot, &next)? {
+            turn_two::lab_workspace_rule(self.client, &next).await
+        } else {
+            None
+        };
+        let (snapshot, size) = if let Some(rule) = &rule {
+            let started = tokio::time::Instant::now();
+            let source = self.source.to_owned();
+            let workspace = rule.workspace.clone();
+            let extended = tokio::task::spawn_blocking(move || {
+                let size = lab_store::add_workspace(&snapshot, &source, &workspace)?;
+                Ok::<_, String>((snapshot, size))
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            snapshot_elapsed += started.elapsed();
+            match extended {
+                Ok(extended) => extended,
+                Err(reason) => {
+                    self.status("turn-one", status)?;
+                    return self.status("turn-two", json!({"outcome":"skipped","reason":reason}));
+                }
+            }
+        } else {
+            (snapshot, size)
+        };
+        status["snapshotBytes"] = json!(size);
+        status["snapshotElapsedMs"] = json!(snapshot_elapsed.as_millis());
+        let first_status = self.status("turn-one", status)?;
         let Some(prepared) =
             turn_two::prepare_lab(&snapshot, &next, rule.as_ref(), self.source).await?
         else {

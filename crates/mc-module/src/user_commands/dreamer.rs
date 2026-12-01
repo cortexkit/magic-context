@@ -64,7 +64,27 @@ pub(crate) fn lab_path(body: &[u8]) -> Result<std::path::PathBuf, ErrorBody> {
     }
     serde_json::from_slice::<Envelope>(body)
         .map(|request| request.params.args.spec)
-        .map_err(|error| ErrorBody::new("invalid_params", format!("dreamer_lab_run: {error}")))
+        .map_err(|error| {
+            let id = lab_requested(body).unwrap_or(LAB_RUN);
+            ErrorBody::new("invalid_params", format!("{id}: {error}"))
+        })
+}
+
+#[test]
+fn review_1201_bad_lab_spec_names_the_requested_command() {
+    for id in [LAB_RUN, SUMMARY_LAB] {
+        let body = serde_json::to_vec(
+            &json!({"method":"commands.run","params":{"id":id,"args":{"spec":42}}}),
+        )
+        .unwrap();
+        let error = lab_path(&body).unwrap_err();
+        assert_eq!(error.code, "invalid_params");
+        assert!(
+            error.message.starts_with(&format!("{id}:")),
+            "{}",
+            error.message
+        );
+    }
 }
 
 /// A task kind as a person reads it: `classify-memories` is "Classify

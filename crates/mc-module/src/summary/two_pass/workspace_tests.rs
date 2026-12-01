@@ -16,7 +16,7 @@ pub(super) const CHILD: &str = "summary-child";
 
 /// A writer authority as Entorhinal's context gives one for a project with
 /// no domain (the bundled software profile), placed in `workspace`.
-pub(super) fn authority(workspace: Option<&str>) -> Authority {
+pub(in crate::summary) fn authority(workspace: Option<&str>) -> Authority {
     let records: Vec<Value> = serde_json::from_str(include_str!(
         "../../../testdata/entorhinal-memory-context-v1/context-project.json"
     ))
@@ -34,7 +34,7 @@ pub(super) fn authority(workspace: Option<&str>) -> Authority {
     authority
 }
 
-pub(super) fn job(authority: Option<Authority>) -> Job {
+pub(in crate::summary) fn job(authority: Option<Authority>) -> Job {
     Job {
         owner: SessionRef::new("runner", "pi", "head"),
         project: PROJECT.into(),

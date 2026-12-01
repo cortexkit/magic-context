@@ -364,6 +364,240 @@ fn store_with_candidates() -> (tempfile::TempDir, ContextDb, Job) {
 }
 
 #[tokio::test]
+/// Characterization: today's live turn two scores an item even when its
+/// memory has left the project that queued it.
+async fn live_turn_two_scores_pending_items_even_after_their_memories_change_owner() {
+    let (_dir, db, job) = store_with_candidates();
+    let texts = [
+        "Local-only scoring control.",
+        "The other project's memory text.",
+        "The workspace's memory text.",
+        "The person's global memory text.",
+    ];
+    db.with_connection(|conn| {
+        conn.execute("DELETE FROM memory_pending_facts", []).unwrap();
+        for (index, text) in texts.iter().enumerate() {
+            let id = (index + 1) as i64;
+            conn.execute(
+                "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
+                  normalized_hash, importance, first_seen_at, created_at, updated_at, last_seen_at)
+                 VALUES (?1,'project','project','swe:constraints','CONSTRAINTS',?2,?2,25,1,1,1,1)",
+                params![id, text],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO memory_classification_items(enqueue_sequence,project_path,memory_id,
+                  saved_revision,source_session_id,tool_call_part_id,save_ordinal,excerpt)
+                 VALUES (?1,'project',?1,1,'head',?2,1,'Excerpt at save time.')",
+                params![id, format!("part-{id}")],
+            ).unwrap();
+        }
+        conn.execute_batch(
+            "UPDATE memories SET owner_id='other-project', revision=revision+1 WHERE id=2;
+             UPDATE memories SET level='workspace', owner_id='shared-space', revision=revision+1 WHERE id=3;
+             UPDATE memories SET level='global', owner_id='self', revision=revision+1 WHERE id=4;",
+        ).unwrap();
+    });
+    let mut client = run::session_class_tests::Client::new(true);
+    client.reply = Some(
+        json!({"result":{"step":"turn_two","decisions":[],"scores":[
+            {"item":1,"importance":71,"class":"durable"},
+            {"item":2,"importance":72,"class":"durable"},
+            {"item":3,"importance":73,"class":"durable"},
+            {"item":4,"importance":74,"class":"durable"}
+        ]}})
+        .to_string(),
+    );
+    assert_eq!(run(&client, &db, &job).await, Outcome::Resolved);
+    {
+        let sends = client.sends.lock().unwrap();
+        assert_eq!(sends.len(), 1);
+        let prompt = sends[0].1.prompt.as_deref().unwrap();
+        for text in texts {
+            assert!(prompt.contains(text), "scoring prompt omitted {text}");
+        }
+    }
+    db.with_connection(|conn| {
+        let rows: Vec<_> = conn
+            .prepare(
+                "SELECT m.level,m.owner_id,m.revision,m.importance,m.classified_at IS NOT NULL,
+                    i.state,i.importance,i.proposed_class,i.scored_at IS NOT NULL
+             FROM memory_classification_items i JOIN memories m ON m.id=i.memory_id
+             ORDER BY m.id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, bool>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, bool>(8)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (
+                    "project".into(),
+                    "project".into(),
+                    1,
+                    71,
+                    true,
+                    "scored".into(),
+                    71,
+                    "durable".into(),
+                    true
+                ),
+                (
+                    "project".into(),
+                    "other-project".into(),
+                    2,
+                    72,
+                    true,
+                    "scored".into(),
+                    72,
+                    "durable".into(),
+                    true
+                ),
+                (
+                    "workspace".into(),
+                    "shared-space".into(),
+                    2,
+                    73,
+                    true,
+                    "scored".into(),
+                    73,
+                    "durable".into(),
+                    true
+                ),
+                (
+                    "global".into(),
+                    "self".into(),
+                    2,
+                    74,
+                    true,
+                    "scored".into(),
+                    74,
+                    "durable".into(),
+                    true
+                ),
+            ]
+        );
+    });
+}
+
+#[tokio::test]
+async fn review_1201_d1_snapshot_classifies_only_project_owned_memories() {
+    let (_dir, db, job) = store_with_candidates();
+    db.with_connection(|conn| conn.execute_batch(
+        "DELETE FROM memory_pending_facts;
+         INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+              first_seen_at,created_at,updated_at,last_seen_at)
+         VALUES (1,'project','project','swe:constraints','CONSTRAINTS','Project-local scoring.','a',1,1,1,1),
+                (2,'project','other','swe:constraints','CONSTRAINTS','Foreign project scoring.','b',1,1,1,1),
+                (3,'global','self','user:unsorted','USER_MEMORY','Personal scoring.','c',1,1,1,1),
+                (4,'workspace','shared','swe:constraints','CONSTRAINTS','Shared workspace scoring.','d',1,1,1,1);
+         INSERT INTO memory_embeddings SELECT id,zeroblob(16),'fixture' FROM memories;
+         INSERT INTO memory_classification_items(project_path,memory_id,saved_revision,
+              source_session_id,tool_call_part_id,save_ordinal,excerpt)
+         SELECT 'project',id,1,'head','item-' || id,id,'An excerpt.' FROM memories;"
+    )).unwrap();
+    let (snapshot, _) = run::lab_store::snapshot(
+        &db.path,
+        "project",
+        Some("shared"),
+        run::lab_store::SNAPSHOT_MAX,
+    )
+    .unwrap();
+    let prepared = prepare_lab(&snapshot, &job, None, &db.path)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(prepared.prompt.contains("Project-local scoring."));
+    for outside in [
+        "Foreign project scoring.",
+        "Personal scoring.",
+        "Shared workspace scoring.",
+    ] {
+        assert!(
+            !prepared.prompt.contains(outside),
+            "outside scoring item: {outside}"
+        );
+    }
+    snapshot.with_connection(|conn| {
+        for (table, column, expected) in [
+            ("memories", "id", &[1, 4][..]),
+            ("memory_embeddings", "memory_id", &[1, 4]),
+            ("memory_classification_items", "memory_id", &[1]),
+        ] {
+            let ids = conn
+                .prepare(&format!("SELECT {column} FROM {table} ORDER BY {column}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(ids, expected, "{table}");
+        }
+    });
+}
+
+#[tokio::test]
+async fn review_1201_d3_and_d4_neighbour_revision_comes_from_the_snapshot() {
+    let (_dir, db, job) = store_with_candidates();
+    db.with_connection(|conn| conn.execute_batch(
+        "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+              first_seen_at,created_at,updated_at,last_seen_at)
+         VALUES (1,'project','project','swe:constraints','CONSTRAINTS','Releases require two reviewers. Never skip lint.','a',1,1,1,1);
+         UPDATE memory_pending_facts SET anchor_known=1,content='Releases require three reviewers instead of two.' WHERE id=1;
+         INSERT INTO memory_fact_blocks(publication_id,source_session_id,start_ordinal,end_ordinal,role,parts_json,joined_text)
+         SELECT publication_id,'head',1,1,'U','[\"Releases now require three reviewers instead of two.\"]',
+                'Releases now require three reviewers instead of two.' FROM memory_publications;
+         INSERT INTO memory_fact_block_links(fact_id,block_id) VALUES (1,1);"
+    )).unwrap();
+    let (snapshot, _) =
+        run::lab_store::snapshot(&db.path, "project", None, run::lab_store::SNAPSHOT_MAX).unwrap();
+    db.with_connection(|conn| conn.execute_batch(
+        "UPDATE memories SET content='Releases require two reviewers. Skip lint.' ,revision=2 WHERE id=1;
+         INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+              first_seen_at,created_at,updated_at,last_seen_at)
+         VALUES (2,'project','project','swe:constraints','CONSTRAINTS','Releases require three reviewers; inserted after snapshot.','b',1,1,1,1);"
+    )).unwrap();
+    let stage = prepare_lab(&snapshot, &job, None, &db.path)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stage.prompt.contains("- #1 rev 1 "), "{}", stage.prompt);
+    assert!(stage.prompt.contains("Never skip lint."));
+    assert!(!stage.prompt.contains("inserted after snapshot"));
+    let reply = run::Reply {
+        text: json!({"result":{"step":"turn_two","decisions":[{
+            "fact_id":1,"action":"edit","target_id":1,"revision":1,
+            "replaced":[{"memory_id":1,"clause":1,"block":1,"excerpt":"Releases now require three reviewers instead of two."}],
+            "added":[{"text":"Releases require three reviewers. ","block":1,"excerpt":"Releases now require three reviewers instead of two."}],
+            "kept":[{"memory_id":1,"clause":2}],"final_text":"Releases require three reviewers. Never skip lint.","check":"Updated at [1]."
+        }],"scores":[]}}).to_string(),
+        length_capped:false,steps:Some(1),
+    };
+    let verdict = lab_verdict(
+        &run::session_class_tests::Client::new(true),
+        &snapshot,
+        &job,
+        &stage,
+        &reply,
+    )
+    .unwrap();
+    assert_eq!(verdict["plannedFactChecks"], 4, "{verdict}");
+}
+
+#[tokio::test]
 async fn summary_lab_snapshot_prepares_the_live_turn_two_prompt_byte_for_byte() {
     let (_dir, db, job) = store_with_candidates();
     db.with_connection(|conn| conn.execute_batch(

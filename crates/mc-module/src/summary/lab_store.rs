@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
 use super::lab::Case;
-use crate::context_db::ContextDb;
+use crate::context_db::{ContextDb, CONTEXT_BUSY_TIMEOUT};
 
 #[derive(Serialize)]
 pub(super) struct Recorded {
@@ -19,9 +19,12 @@ pub(super) struct Recorded {
     last_summary: Option<i64>,
 }
 
-pub(super) fn open(path: &Path) -> Result<Connection, String> {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|error| error.to_string())
+pub(in crate::summary) fn open(path: &Path) -> Result<Connection, String> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| error.to_string())?;
+    conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)
+        .map_err(|error| error.to_string())?;
+    Ok(conn)
 }
 
 const RUNS: &str = "SELECT h.id,h.session_id,h.harness,h.chunk_start_ordinal,h.chunk_end_ordinal,
@@ -118,40 +121,22 @@ pub(in crate::summary) fn snapshot(
     max: u64,
 ) -> Result<(ContextDb, u64), String> {
     let db = ContextDb::in_memory_lab()?;
-    let path = path.canonicalize().map_err(|error| error.to_string())?;
-    let mut uri = String::from("file:");
-    for byte in path.as_os_str().as_encoded_bytes() {
-        use std::fmt::Write as _;
-        if byte.is_ascii_alphanumeric() || b"/-._~:".contains(byte) {
-            uri.push(*byte as char);
-        } else {
-            write!(uri, "%{byte:02X}").expect("string write");
-        }
-    }
-    uri.push_str("?mode=ro");
-    let size = db.with_connection(|conn| -> rusqlite::Result<u64> {
-        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-        conn.pragma_update(None, "max_page_count", (max / page_size as u64) as i64)?;
-        conn.execute("ATTACH DATABASE ?1 AS source", [uri])?;
-        let tx = conn.transaction()?;
+    let size = with_source(&db, path, max, |tx| {
         for (table, filter) in [
             ("memory_publications", "project_path=?1 AND (EXISTS (SELECT 1 FROM source.memory_pending_facts f WHERE f.project_path=r.project_path AND f.publication_id=r.publication_id AND f.state='retryable') OR (commit_order IS NULL AND EXISTS (SELECT 1 FROM source.memory_stage_attempts s WHERE s.project_path=r.project_path AND s.publication_id=r.publication_id AND s.stage='turn_one')))") ,
             ("memory_pending_facts", "project_path=?1 AND state='retryable' AND publication_id IN (SELECT publication_id FROM main.memory_publications)"),
             ("memory_fact_blocks", "EXISTS (SELECT 1 FROM source.memory_fact_block_links l JOIN main.memory_pending_facts f ON f.id=l.fact_id WHERE l.block_id=r.id)"),
             ("memory_fact_block_links", "fact_id IN (SELECT id FROM main.memory_pending_facts)"),
             ("memory_decision_receipts", "project_path=?1 AND fact_id IN (SELECT id FROM main.memory_pending_facts)"),
-            ("memory_classification_items", "project_path=?1 AND state='pending' AND excerpt IS NOT NULL"),
-            ("memories", "(level='project' AND owner_id=?1) OR (level='workspace' AND owner_id=?2) OR id IN (SELECT memory_id FROM main.memory_classification_items)"),
+            ("memory_classification_items", "project_path=?1 AND state='pending' AND excerpt IS NOT NULL AND EXISTS (SELECT 1 FROM source.memories m WHERE m.id=r.memory_id AND m.level='project' AND m.owner_id=?1)"),
+            ("memories", "level='project' AND owner_id=?1"),
             ("memory_embeddings", "memory_id IN (SELECT id FROM main.memories)"),
         ] {
-            // A fresh table and a table migrated through several builds may
-            // have their columns in different orders.
-            let columns = tx.prepare(&format!("PRAGMA main.table_info({table})"))?
-                .query_map([], |row| row.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?.join(",");
-            let mut statement = tx.prepare(&format!("INSERT INTO main.{table} ({columns}) SELECT {columns} FROM source.{table} AS r WHERE {filter}"))?;
-            let bindings = [&project as &dyn rusqlite::ToSql, &workspace];
-            let count = statement.parameter_count();
-            statement.execute(&bindings[..count])?;
+            let bindings = [&project as &dyn rusqlite::ToSql];
+            copy_rows(tx, table, filter, &bindings)?;
+        }
+        if let Some(workspace) = workspace {
+            copy_workspace(tx, workspace)?;
         }
         // Old turn-one rows only determine whether an uncommitted publication
         // can be reused. Old turn-two rows only count classification sends.
@@ -168,16 +153,90 @@ pub(in crate::summary) fn snapshot(
         // IDs enter the prompt. Preserve the ID sequence values even when the
         // most recently inserted rows are outside this project's scope.
         tx.execute_batch("DELETE FROM main.sqlite_sequence WHERE name IN ('memory_pending_facts','memory_fact_blocks');
-            INSERT INTO main.sqlite_sequence SELECT * FROM source.sqlite_sequence WHERE name IN ('memory_pending_facts','memory_fact_blocks');")?;
-        tx.commit()?;
-        conn.execute_batch("DETACH DATABASE source")?;
-        let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-        Ok((page_size * pages) as u64)
-    }).map_err(|error| format!("turn-two snapshot (limit {max} bytes): {error}"))?;
+            INSERT INTO main.sqlite_sequence SELECT * FROM source.sqlite_sequence WHERE name IN ('memory_pending_facts','memory_fact_blocks');")
+    })?;
+    Ok((db, size))
+}
+
+/// Add only the workspace the second turn will show, once there are facts.
+pub(super) fn add_workspace(db: &ContextDb, path: &Path, workspace: &str) -> Result<u64, String> {
+    with_source(db, path, SNAPSHOT_MAX, |tx| copy_workspace(tx, workspace))
+}
+
+fn copy_workspace(conn: &Connection, workspace: &str) -> rusqlite::Result<()> {
+    let bindings = [&workspace as &dyn rusqlite::ToSql];
+    copy_rows(
+        conn,
+        "memories",
+        "level='workspace' AND owner_id=?1 AND id NOT IN (SELECT id FROM main.memories)",
+        &bindings,
+    )?;
+    copy_rows(
+        conn,
+        "memory_embeddings",
+        "memory_id IN (SELECT id FROM main.memories WHERE level='workspace' AND owner_id=?1)",
+        &bindings,
+    )
+}
+
+fn copy_rows(
+    conn: &Connection,
+    table: &str,
+    filter: &str,
+    bindings: &[&dyn rusqlite::ToSql],
+) -> rusqlite::Result<()> {
+    // A fresh table and a table migrated through several builds may have
+    // their columns in different orders.
+    let columns = conn
+        .prepare(&format!("PRAGMA main.table_info({table})"))?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .join(",");
+    let mut statement = conn.prepare(&format!("INSERT INTO main.{table} ({columns}) SELECT {columns} FROM source.{table} AS r WHERE {filter}"))?;
+    let count = statement.parameter_count();
+    statement.execute(&bindings[..count])?;
+    Ok(())
+}
+
+fn with_source(
+    db: &ContextDb,
+    path: &Path,
+    max: u64,
+    copy: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+) -> Result<u64, String> {
+    let path = path.canonicalize().map_err(|error| error.to_string())?;
+    let mut uri = String::from("file:");
+    for byte in path.as_os_str().as_encoded_bytes() {
+        use std::fmt::Write as _;
+        if byte.is_ascii_alphanumeric() || b"/-._~:".contains(byte) {
+            uri.push(*byte as char);
+        } else {
+            write!(uri, "%{byte:02X}").expect("string write");
+        }
+    }
+    uri.push_str("?mode=ro");
+    let size = db
+        .with_connection(|conn| -> rusqlite::Result<u64> {
+            conn.busy_timeout(CONTEXT_BUSY_TIMEOUT)?;
+            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+            conn.pragma_update(None, "max_page_count", (max / page_size as u64) as i64)?;
+            conn.execute("ATTACH DATABASE ?1 AS source", [uri])?;
+            let filled = (|| {
+                let tx = conn.transaction()?;
+                copy(&tx)?;
+                tx.commit()
+            })();
+            let detached = conn.execute_batch("DETACH DATABASE source");
+            filled?;
+            detached?;
+            let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+            Ok((page_size * pages) as u64)
+        })
+        .map_err(|error| format!("turn-two snapshot (limit {max} bytes): {error}"))?;
     if size > max {
         return Err(format!(
             "turn-two snapshot needs {size} bytes, above the {max}-byte limit"
         ));
     }
-    Ok((db, size))
+    Ok(size)
 }

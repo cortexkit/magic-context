@@ -13,6 +13,7 @@ use std::sync::Mutex;
 #[derive(Clone, Copy)]
 enum ReplyMode {
     Valid,
+    ScoringOnly,
     Invalid,
     Limit,
     Failed,
@@ -25,6 +26,7 @@ struct Runner {
     selects: Mutex<Vec<SelectRequest>>,
     sends: Mutex<Vec<(SessionRef, SendRequest)>>,
     reports: Mutex<Vec<ReportRequest>>,
+    workspace_reads: Mutex<usize>,
 }
 
 impl Runner {
@@ -34,6 +36,7 @@ impl Runner {
             selects: Mutex::default(),
             sends: Mutex::default(),
             reports: Mutex::default(),
+            workspace_reads: Mutex::default(),
         }
     }
 }
@@ -62,6 +65,14 @@ fn entries() -> Vec<Entry> {
 }
 
 impl RunnerClient for Runner {
+    async fn entorhinal_call(
+        &self,
+        _: &SessionRef,
+        _: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
+        *self.workspace_reads.lock().unwrap() += 1;
+        None
+    }
     async fn child_temperature(&self, _: &Child) -> bool {
         true
     }
@@ -119,6 +130,11 @@ impl RunnerClient for Runner {
             json!({"result":{"step":"turn_two","decisions":[],"scores":[]}}).to_string()
         } else if matches!(self.mode, ReplyMode::Invalid) {
             json!({"result":{"step":"turn_one","xml":"<output/>"}}).to_string()
+        } else if matches!(self.mode, ReplyMode::ScoringOnly) {
+            json!({"result":{"step":"turn_one","xml":concat!(
+                "<output><compartments><compartment start=\"1\" end=\"4\" title=\"Checks\">",
+                "<p1>Ran parser checks.</p1><p2>Parser checks.</p2><p3>Checks.</p3><p4/></compartment></compartments>",
+                "<meta><unprocessed_from>5</unprocessed_from></meta></output>")}}).to_string()
         } else {
             json!({"result":{"step":"turn_one","xml":concat!(
                 "<output><compartments><compartment start=\"1\" end=\"4\" title=\"Checks\">",
@@ -162,6 +178,77 @@ impl Router for Runner {
     }
 }
 
+#[tokio::test]
+async fn review_1201_d2_scoring_only_lab_does_not_lookup_the_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| conn.execute_batch(
+        "INSERT INTO memories(id,level,owner_id,category,origin_category,content,normalized_hash,
+              first_seen_at,created_at,updated_at,last_seen_at)
+         VALUES (1,'project','project','swe:constraints','CONSTRAINTS','Project-local scoring.','a',1,1,1,1);
+         INSERT INTO memory_classification_items(project_path,memory_id,saved_revision,source_session_id,tool_call_part_id,save_ordinal,excerpt)
+         VALUES ('project',1,1,'head','item',1,'Local evidence.');"
+    )).unwrap();
+    let runner = Runner::new(ReplyMode::ScoringOnly);
+    let mut input = input();
+    input.authority = Some(turn_two::workspace_tests::authority(Some(
+        "workspace-scoring-only-lab",
+    )));
+    let outcome = run_case(
+        &runner,
+        &db.path,
+        dir.path(),
+        "fixture/model",
+        &case(),
+        input,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome["outcome"], "complete", "{outcome}");
+    assert_eq!(
+        runner.sends.lock().unwrap().len(),
+        2,
+        "scoring-only turn still runs"
+    );
+    assert_eq!(
+        *runner.workspace_reads.lock().unwrap(),
+        0,
+        "scoring-only turn must not ask about a workspace"
+    );
+}
+
+#[tokio::test]
+async fn review_1201_d2_lab_lookup_does_not_consume_the_live_workspace_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let runner = Runner::new(ReplyMode::Valid);
+    let authority = turn_two::workspace_tests::authority(Some("workspace-lab-warning-then-live"));
+    let mut input = input();
+    input.authority = Some(authority.clone());
+    let (outcome, _) = crate::test_log::logged_async(run_case(
+        &runner,
+        &db.path,
+        dir.path(),
+        "fixture/model",
+        &case(),
+        input,
+    ))
+    .await;
+    assert_eq!(outcome.unwrap()["outcome"], "complete");
+    assert_eq!(
+        *runner.workspace_reads.lock().unwrap(),
+        1,
+        "the lab had facts to compare"
+    );
+    let live_job = turn_two::workspace_tests::job(Some(authority));
+    let (_, logs) =
+        crate::test_log::logged_async(turn_two::workspace_rule(&runner, &live_job)).await;
+    assert!(
+        logs.contains("Entorhinal did not say which projects the workspace holds"),
+        "first live lookup must log: {logs}"
+    );
+}
+
 fn case() -> Case {
     Case {
         session: "head".into(),
@@ -169,6 +256,46 @@ fn case() -> Case {
         from: 1,
         until: 5,
     }
+}
+
+#[test]
+fn review_1201_read_only_lab_connection_uses_the_context_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let conn = lab_store::open(&db.path).unwrap();
+    let timeout: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        timeout,
+        crate::context_db::CONTEXT_BUSY_TIMEOUT.as_millis() as i64
+    );
+}
+
+#[test]
+fn review_1201_detached_snapshot_connection_uses_the_context_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let (snapshot, _) =
+        lab_store::snapshot(&db.path, "project", None, lab_store::SNAPSHOT_MAX).unwrap();
+    snapshot.with_connection(|conn| {
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            timeout,
+            crate::context_db::CONTEXT_BUSY_TIMEOUT.as_millis() as i64
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM pragma_database_list WHERE name='source'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    });
 }
 
 fn input() -> SessionInput {

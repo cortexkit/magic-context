@@ -640,16 +640,21 @@ fn rank_neighbours(
 /// project's own candidates keep the room they have without it.
 fn neighbours(
     conn: &Connection,
+    lexical_source: &Connection,
     project: &str,
     workspace: Option<&str>,
     fact: &str,
     query: Option<(&[f32], &str)>,
 ) -> rusqlite::Result<(Vec<Neighbour>, bool)> {
-    let mut lexical =
-        crate::search::sources::memory_words(conn, project, fact, NEIGHBOUR_SHORTLIST_CAP);
+    let mut lexical = crate::search::sources::memory_words(
+        lexical_source,
+        project,
+        fact,
+        NEIGHBOUR_SHORTLIST_CAP,
+    );
     if let Some(workspace) = workspace {
         lexical.extend(workspace_words(
-            conn,
+            lexical_source,
             workspace,
             fact,
             NEIGHBOUR_SHORTLIST_CAP,
@@ -2302,6 +2307,21 @@ pub(in crate::summary) async fn workspace_rule<C: RunnerClient>(
     client: &C,
     job: &Job,
 ) -> Option<Rule> {
+    workspace_rule_for(client, job, true).await
+}
+
+pub(in crate::summary) async fn lab_workspace_rule<C: RunnerClient>(
+    client: &C,
+    job: &Job,
+) -> Option<Rule> {
+    workspace_rule_for(client, job, false).await
+}
+
+async fn workspace_rule_for<C: RunnerClient>(
+    client: &C,
+    job: &Job,
+    warn_missing: bool,
+) -> Option<Rule> {
     let workspace = job.authority.as_ref()?.workspace_id.clone()?;
     match crate::workspace_members::workspace_members(client, &workspace).await {
         Lookup::Members(members) if members.members.len() >= 2 => Some(Rule {
@@ -2315,8 +2335,7 @@ pub(in crate::summary) async fn workspace_rule<C: RunnerClient>(
                     .collect(),
             },
         }),
-        Lookup::Members(_) | Lookup::Unknown => None,
-        Lookup::NotAnswering => {
+        Lookup::NotAnswering if warn_missing => {
             static LOGGED: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
             let first = LOGGED
                 .get_or_init(Default::default)
@@ -2331,6 +2350,7 @@ pub(in crate::summary) async fn workspace_rule<C: RunnerClient>(
             }
             None
         }
+        Lookup::Members(_) | Lookup::Unknown | Lookup::NotAnswering => None,
     }
 }
 
@@ -2346,6 +2366,10 @@ fn turn_facts(db: &ContextDb, job: &Job) -> Result<Vec<FactRow>, String> {
     .map_err(|error| error.to_string())
 }
 
+pub(in crate::summary) fn lab_has_facts(db: &ContextDb, job: &Job) -> Result<bool, String> {
+    Ok(!turn_facts(db, job)?.is_empty())
+}
+
 pub(in crate::summary) async fn prepare_lab(
     db: &ContextDb,
     job: &Job,
@@ -2354,7 +2378,10 @@ pub(in crate::summary) async fn prepare_lab(
 ) -> Result<Option<Reserved>, String> {
     let facts = turn_facts(db, job)?;
     let rule = rule.filter(|_| !facts.is_empty());
-    prepare(db, job, &Carrier::of(job), &facts, rule, Some(source)).await
+    let lexical_source = (!facts.is_empty())
+        .then(|| run::lab_store::open(source))
+        .transpose()?;
+    prepare(db, job, &Carrier::of(job), &facts, rule, lexical_source).await
 }
 
 pub(in crate::summary) fn lab_verdict<C: RunnerClient>(
@@ -2428,7 +2455,7 @@ async fn prepare(
     carrier: &Carrier,
     facts: &[FactRow],
     rule: Option<&Rule>,
-    neighbour_source: Option<&std::path::Path>,
+    lexical_source: Option<Connection>,
 ) -> Result<Option<Reserved>, String> {
     let workspace = rule.as_ref().map(|rule| rule.workspace.as_str());
     // One query embedding per fact, under the provider's current model.
@@ -2443,21 +2470,15 @@ async fn prepare(
         let query = vector.as_deref().zip(model.as_deref());
         let (blocks, session, (neighbours, lexical)) = db
             .with_connection(|conn| -> rusqlite::Result<_> {
-                // FTS ranks with statistics from its whole corpus. Use the
-                // original corpus read-only, not a rebuilt per-project index.
-                let source = neighbour_source
-                    .map(|path| {
-                        Connection::open_with_flags(
-                            path,
-                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                        )
-                    })
-                    .transpose()?;
+                // Full-text ranking uses corpus-wide statistics, but the
+                // shown rows and vectors must agree with the snapshot that
+                // will check the reply. A missing snapshot row isn't shown.
                 Ok((
                     fact_blocks(conn, fact.id)?,
                     publication_session(conn, &fact.publication)?,
                     neighbours(
-                        source.as_ref().unwrap_or(conn),
+                        conn,
+                        lexical_source.as_ref().unwrap_or(conn),
                         &job.project,
                         workspace,
                         &fact.content,
@@ -2591,7 +2612,7 @@ mod tests;
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]
-mod workspace_tests;
+pub(in crate::summary) mod workspace_tests;
 
 #[cfg(test)]
 #[path = "line_tests.rs"]

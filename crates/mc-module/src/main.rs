@@ -209,13 +209,9 @@ fn run_module_cli(started: tokio::time::Instant) -> Result<(), Box<dyn Error + S
     result
 }
 
-fn lab_run() -> Result<String, String> {
-    use mc_module::transport::EstablishedRefusal;
-    use serde_json::json;
-    use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
-    use subc_protocol::{BindIdentity, RouteTarget};
-
-    let mut args = std::env::args_os().skip(2);
+fn lab_args(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<(&'static str, PathBuf), String> {
     let verb = args.next();
     let command = match verb.as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("run") => "dreamer_lab_run",
@@ -224,12 +220,22 @@ fn lab_run() -> Result<String, String> {
     };
     let spec = args.next().map(PathBuf::from);
     if spec.is_none() || args.next().is_some() {
-        return Err("expected run followed by an absolute spec path".into());
+        return Err("expected run or summary followed by an absolute spec path".into());
     }
     let spec = spec.expect("checked spec argument");
     if !spec.is_absolute() {
         return Err("spec path must be absolute".into());
     }
+    Ok((command, spec))
+}
+
+fn lab_run() -> Result<String, String> {
+    use mc_module::transport::EstablishedRefusal;
+    use serde_json::json;
+    use subc_client_rs::{CallOptions, ConsumerOptions, SubcConsumer};
+    use subc_protocol::{BindIdentity, RouteTarget};
+
+    let (command, spec) = lab_args(std::env::args_os().skip(2))?;
     let spec = spec.to_str().ok_or("spec path must be UTF-8")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -597,6 +603,16 @@ mod rollback_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn review_1201_cli_missing_spec_names_both_lab_verbs() {
+        for verb in ["run", "summary"] {
+            let error = super::lab_args(std::iter::once(verb.into())).unwrap_err();
+            assert_eq!(
+                error,
+                "expected run or summary followed by an absolute spec path"
+            );
+        }
+    }
     use super::CliPathRefusal;
 
     #[test]
