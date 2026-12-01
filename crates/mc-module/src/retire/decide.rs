@@ -21,8 +21,8 @@ use rusqlite::Connection;
 use super::tables::{Scope, DELETED, KEPT, OTHER};
 use crate::move_batches::quoted;
 
-/// Why a chat was left stored. The names are shown to people (the doctor's
-/// finding), so they say what was found.
+/// Why a chat was left stored. `ck doctor` shows these names to people, so
+/// each says what was found.
 pub(crate) const STAMP_OTHER_AGENT: &str = "stamp_other_agent";
 pub(crate) const ROW_OTHER_AGENT: &str = "row_other_agent";
 pub(crate) const HARNESS_NOT_ATTRIBUTED: &str = "harness_not_attributed";

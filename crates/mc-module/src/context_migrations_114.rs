@@ -49,9 +49,9 @@ pub(crate) const FENCED: &[(&str, Keyed, &str)] = &[
     // written once per batch, adds nothing). It is not statement
     // compilation (the statements are cached) nor temp storage
     // (temp_store=MEMORY changes nothing); which internal step costs it is
-    // not identified. Accepted: it applies only from a retire until the
-    // next start. Measure before adding a per-row trigger to another upsert
-    // table.
+    // not identified. The cost is accepted because it applies only from a
+    // retire until the next start. Measure before adding a per-row trigger
+    // to another upsert table.
     ("message_fts_rowid_map", Keyed::Session, ""),
     ("message_history_source", Keyed::Session, ""),
     ("message_history_index", Keyed::Session, ""),

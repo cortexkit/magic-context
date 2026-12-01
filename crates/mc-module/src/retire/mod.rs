@@ -99,8 +99,9 @@ pub(crate) type Discarding = std::pin::Pin<
 const DISCARD_BUDGET: Duration = Duration::from_secs(10);
 
 /// Engram refusals that mean "try again later" (its session writer
-/// contract): the session is reserved by an unreleased cut, the stream's
-/// history is still being verified, or the door is not serving.
+/// contract): an agent move that has not finished still reserves the
+/// session, the stream's history is still being verified, or Engram's
+/// session door is not serving.
 const DISCARD_RETRY: &[&str] = &["trim_cut_reserved", "lease_acquiring", "unavailable"];
 
 /// The Engram session ref of a chat held under `runner` and `harness`.
@@ -844,7 +845,9 @@ impl<R: Registry, H: Host> Retire<R, H> {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "ck-mc: retire: deleted a retired agent's chat data for one chat"
         );
-        // A per-chat follow-up after the local delete is recorded here.
+        // Engram's discards for this chat were recorded with the decision
+        // to delete it; the next check (at start or when Entorhinal's
+        // agent-identity marker changes) asks for them.
         Ok(())
     }
 }

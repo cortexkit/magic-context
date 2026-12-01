@@ -199,7 +199,7 @@ where
 pub(crate) struct ListPage {
     pub gone: Vec<(String, ListedGone)>,
     /// Gone entries with a reason this build does not know, or a merge
-    /// that names no agent: not asked about.
+    /// that names no agent: counted here and never resolved.
     pub skipped: usize,
     pub next_cursor: Option<String>,
 }
