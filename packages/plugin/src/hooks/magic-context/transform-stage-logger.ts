@@ -57,3 +57,36 @@ export function logTransformTiming(
 ): void {
     logTransformElapsed(sessionId, stage, performance.now() - startMs, extra);
 }
+
+/** Record successive synchronous spans without opening another async timing scope. */
+export function createSyncStageSummary(label: string, emit: (line: string) => void) {
+    const elapsedByStage = new Map<string, number>();
+    let active: string | undefined;
+    let startedAt = 0;
+    function advance(next?: string) {
+        if (active === undefined && next === undefined) return;
+        const now = performance.now();
+        if (active !== undefined)
+            elapsedByStage.set(active, (elapsedByStage.get(active) ?? 0) + (now - startedAt));
+        active = next;
+        startedAt = now;
+    }
+    return {
+        start: (stage: string) => advance(stage),
+        end: () => advance(),
+        finish() {
+            try {
+                advance();
+                const stages: string[] = [];
+                const slow: string[] = [];
+                for (const [stage, elapsed] of elapsedByStage) {
+                    stages.push(`${stage}=${elapsed.toFixed(1)}ms`);
+                    if (elapsed >= SLOW_STAGE_MS) slow.push(stage);
+                }
+                emit(`${label} ${stages.join(" ")} slow>=${SLOW_STAGE_MS}ms=[${slow.join(",")}]`);
+            } catch {
+                // A failed diagnostic must not replace the recovery result or its error.
+            }
+        },
+    };
+}

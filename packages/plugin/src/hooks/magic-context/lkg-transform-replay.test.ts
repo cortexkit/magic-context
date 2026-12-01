@@ -278,6 +278,20 @@ describe("LKG transform replay", () => {
         });
         expect(replay.ok).toBe(true);
         if (replay.ok) expect(JSON.stringify(replay.messages)).toBe(JSON.stringify(raw));
+        const stages: string[] = [];
+        expect(
+            replayLkg({
+                sessionId: "eager-input",
+                messages: pristine,
+                modelKey: "test/model",
+                providerKey: "test",
+                onStage: (stage) => {
+                    stages.push(stage);
+                    throw new Error("timing observer failed");
+                },
+            }),
+        ).toEqual(replay);
+        expect(stages).toEqual(["savedRequestLoad", "identityCheck", "replayRebuild"]);
     });
 
     test("projects only anchor fields without retaining message parts", () => {
