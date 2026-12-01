@@ -307,9 +307,8 @@ fn memory_fts_ids_limited(
 }
 
 /// Memories `owners` own, ranked by full-text match and meaning. `visible`
-/// memories (the head shows their current text) are left out and returned
-/// separately with their levels, so the reply can say the search found them
-/// and which block shows them.
+/// memories (whose current text is in a memory block in the prompt) are left
+/// out. Visible matches in the first `limit` ranks come back with their levels.
 ///
 /// Vectors are read as stored: a memory without one for this provider is
 /// found by words only until the embedding drain gives it one.
@@ -319,6 +318,25 @@ pub fn search_memories(
     owners: MemoryOwners<'_>,
     query: &str,
     limit: usize,
+    visible: &BTreeSet<i64>,
+    dates: Option<DateRange>,
+    semantic: Option<Semantic<'_>>,
+    halves: Option<&mut Halves<MemoryHit>>,
+) -> (Vec<MemoryHit>, Vec<(i64, MemoryLevel)>) {
+    search_memories_with_suppression(
+        conn, owners, query, limit, limit, visible, dates, semantic, halves,
+    )
+}
+
+/// Keep the hidden lane deep enough for the final search, but only report
+/// visible matches that would have fit the tool's own result limit.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn search_memories_with_suppression(
+    conn: &Connection,
+    owners: MemoryOwners<'_>,
+    query: &str,
+    limit: usize,
+    suppression_limit: usize,
     visible: &BTreeSet<i64>,
     dates: Option<DateRange>,
     semantic: Option<Semantic<'_>>,
@@ -334,8 +352,8 @@ pub fn search_memories(
     }
     let trimmed = query.trim();
     // At most `visible.len()` rows can occupy slots meant for hidden hits.
-    // Keep the original ranks and report visible matches from the original
-    // candidate window; only hidden candidates can use the extra slots.
+    // Keep the original word ranks for scoring; only hidden candidates can
+    // use the extra slots.
     let word_scores = |fts: &str| {
         let mut hidden = 0;
         memory_fts_ids(
@@ -411,20 +429,36 @@ pub fn search_memories(
         halves.words = half(&fts, SINGLE_SOURCE_PENALTY, "fts");
         halves.meaning = half(&meaning, 1.0, "semantic");
     }
-    let mut hits = Vec::new();
-    let mut suppressed = Vec::new();
-    for memory in &memories {
-        let Some((score, match_type)) = hybrid(
-            meaning.get(&memory.id).copied(),
-            fts.get(&memory.id).copied(),
-        ) else {
-            continue;
-        };
-        if visible.contains(&memory.id) {
-            suppressed.push((memory.id, memory.level));
-            continue;
-        }
-        hits.push(MemoryHit {
+    let mut ranked: Vec<_> = memories
+        .iter()
+        .filter(|memory| suppression_limit > 0 || !visible.contains(&memory.id))
+        .filter_map(|memory| {
+            let (score, match_type) = hybrid(
+                meaning.get(&memory.id).copied(),
+                fts.get(&memory.id).copied(),
+            )?;
+            Some((memory, score, match_type))
+        })
+        .collect();
+    ranked.sort_by(|(left, left_score, _), (right, right_score, _)| {
+        right_score
+            .partial_cmp(left_score)
+            .unwrap_or(Ordering::Equal)
+            .then(left.id.cmp(&right.id))
+    });
+    // The note describes the ranks visibility hid, not every positive score.
+    let suppressed = ranked
+        .iter()
+        .take(suppression_limit)
+        .filter(|(memory, _, _)| visible.contains(&memory.id))
+        .map(|(memory, _, _)| (memory.id, memory.level))
+        .collect();
+    // Visible candidates never take a slot from the hidden lane.
+    let hits = ranked
+        .into_iter()
+        .filter(|(memory, _, _)| !visible.contains(&memory.id))
+        .take(limit)
+        .map(|(memory, score, match_type)| MemoryHit {
             id: memory.id,
             level: memory.level,
             category: memory.category.clone(),
@@ -432,17 +466,8 @@ pub fn search_memories(
             hint_content: memory.content.clone(),
             score,
             match_type,
-        });
-    }
-    hits.sort_by(|left, right| {
-        right
-            .score
-            .partial_cmp(&left.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(left.id.cmp(&right.id))
-    });
-    hits.truncate(limit);
-    suppressed.sort_unstable();
+        })
+        .collect();
     (hits, suppressed)
 }
 

@@ -102,6 +102,190 @@ fn sorted(mut ids: Vec<i64>) -> Vec<i64> {
     ids
 }
 
+fn ranked_store() -> (Connection, BTreeMap<i64, String>) {
+    let conn = crate::context_db::ContextDb::fresh_in_memory();
+    let mut seen = BTreeMap::new();
+    for (id, content, vector, visible) in [
+        (7, "nearby memory", Some([3.0_f32, 4.0]), true),
+        (10, "zebra stripes", Some([1.0, 0.0]), false),
+        (21, "closest memory", Some([1.0, 0.0]), true),
+        (30, "related memory", Some([3.0, 4.0]), false),
+        (40, "zebra habitat", None, false),
+    ]
+    .into_iter()
+    .chain((101..=160).map(|id| (id, "unrelated memory", Some([1.0, 10.0]), true)))
+    {
+        conn.execute(
+            "INSERT INTO memories(id, level, owner_id, category, origin_category, content,
+                 normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+             VALUES(?1, 'project', 'pj-a', 'swe:constraints', 'CONSTRAINTS', ?2, ?3, 0, 0, 0, 0)",
+            params![id, content, format!("ranked-{id}")],
+        )
+        .unwrap();
+        if let Some(vector) = vector {
+            let bytes: Vec<_> = vector.into_iter().flat_map(f32::to_le_bytes).collect();
+            conn.execute(
+                "INSERT INTO memory_embeddings VALUES(?1, ?2, 'test')",
+                params![id, bytes],
+            )
+            .unwrap();
+        }
+        if visible {
+            seen.insert(id, content.into());
+        }
+    }
+    (conn, seen)
+}
+
+#[test]
+fn semantic_suppression_reports_only_visible_memories_in_the_combined_top_three() {
+    let (mut conn, seen) = ranked_store();
+    let scope = scope(None, &seen, Some(SEMANTIC));
+    let reply = run(
+        &mut conn,
+        &scope,
+        &json!({"query": "zebra", "limit": 3, "sources": ["memory"]}),
+    )
+    .unwrap();
+    // Hidden #10 ranks first. Visible #21 is next, then #7 beats the
+    // equally scored hidden #30 by id; the distant vectors make no note.
+    assert_eq!(
+        reply.lines().find(|line| line.starts_with("Memories: ")),
+        Some("Memories: 2 additional matches suppressed because they are already visible in your project-memory block (ids 21, 7).")
+    );
+}
+
+#[test]
+fn no_suppression_note_when_the_best_memory_is_hidden() {
+    let (mut conn, seen) = ranked_store();
+    let reply = run(
+        &mut conn,
+        &scope(None, &seen, Some(SEMANTIC)),
+        &json!({"query": "zebra", "limit": 1, "sources": ["memory"]}),
+    )
+    .unwrap();
+    assert_eq!(reply_ids(&reply), [10], "{reply}");
+    assert!(!reply.contains("Memories: "), "{reply}");
+}
+
+#[test]
+fn semantic_suppression_uses_the_default_and_clamped_tool_limit() {
+    let (conn, seen) = ranked_store();
+    let scope = scope(None, &seen, Some(SEMANTIC));
+    for (input, expected) in [
+        (
+            json!({"query": "zebra", "sources": ["memory"]}),
+            [21, 7].into_iter().chain(101..=105).collect::<Vec<_>>(),
+        ),
+        (
+            json!({"query": "zebra", "limit": 100, "sources": ["memory"]}),
+            [21, 7].into_iter().chain(101..=120).collect(),
+        ),
+    ] {
+        let prepared = prepare(
+            &conn,
+            &mut messages::Coverage::default(),
+            &scope,
+            &input,
+            None,
+        )
+        .unwrap();
+        let got: Vec<_> = prepared
+            .diagnostics
+            .suppressed_visible
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn words_only_suppression_reports_visible_memories_in_word_rank_order() {
+    let (mut conn, _) = ranked_store();
+    conn.execute("UPDATE memories SET updated_at = 1 WHERE id = 40", [])
+        .unwrap();
+    let seen = [(10, "zebra stripes".into()), (40, "zebra habitat".into())].into();
+    let reply = run(
+        &mut conn,
+        &scope(None, &seen, None),
+        &json!({"query": "zebra", "sources": ["memory"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        reply,
+        "No hidden results found for \"zebra\".\n\nMemories: 2 matches found, all already visible in your project-memory block (ids 40, 10)."
+    );
+}
+
+#[test]
+fn an_id_lookup_reports_only_the_requested_visible_ids_even_at_limit_one() {
+    let (conn, seen) = ranked_store();
+    let reply = by_ids(
+        &conn,
+        &scope(None, &seen, Some(SEMANTIC)),
+        &json!({"query": "#21 #10 #7", "limit": 1}),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(reply_ids(&reply), [10], "{reply}");
+    assert_eq!(
+        reply.lines().find(|line| line.starts_with("Memories: ")),
+        Some("Memories: 2 additional matches suppressed because they are already visible in your project-memory block (ids 7, 21).")
+    );
+}
+
+fn memory_ranks(hits: &[Hit]) -> Vec<(i64, f64, &'static str)> {
+    hits.iter()
+        .map(|hit| match hit {
+            Hit::Memory(hit) => (hit.id, hit.score, hit.match_type),
+            _ => panic!("expected a memory hit: {hit:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn visible_memory_ranking_preserves_hidden_hits_rerank_documents_and_auto_hint() {
+    let (conn, seen) = ranked_store();
+    let scope = scope(None, &seen, Some(SEMANTIC));
+    let mut coverage = messages::Coverage::default();
+    let prepared = prepare(
+        &conn,
+        &mut coverage,
+        &scope,
+        &json!({"query": "zebra", "limit": 3, "sources": ["memory"]}),
+        Some(10),
+    )
+    .unwrap();
+    let expected = [
+        (10, 1.0, "hybrid"),
+        (30, 0.48, "semantic"),
+        (40, 0.4, "fts"),
+    ];
+    assert_eq!(memory_ranks(&prepared.hits), expected);
+    assert_eq!(
+        memory_ranks(&prepared.pool),
+        [(10, 0.8, "fts"), (40, 0.4, "fts"), (30, 0.6, "semantic")]
+    );
+    assert_eq!(
+        prepared.candidates(),
+        [
+            "memory 10 pj-a\nzebra stripes\nzebra stripes",
+            "memory 40 pj-a\nzebra habitat\nzebra habitat",
+            "memory 30 pj-a\nrelated memory\nrelated memory",
+        ]
+    );
+
+    let automatic = auto_hits(&conn, &mut coverage, &scope, "zebra");
+    let (hits, relevance): (Vec<_>, Vec<_>) = automatic.iter().cloned().unzip();
+    assert_eq!(memory_ranks(&hits), expected);
+    assert_eq!(relevance, [0.8, 0.48, 0.8]);
+    assert_eq!(
+        build_hint(automatic, 0.6, "zebra", 0).unwrap(),
+        "<ctx-search-hint>\nYour memory may contain 2 related fragments:\n- zebra stripes\n- zebra habitat\nIf the fragments above seem relevant to the current request, you may run ctx_search to retrieve full context. Otherwise ignore.\n</ctx-search-hint>"
+    );
+}
+
 #[test]
 fn a_search_finds_its_project_and_its_workspace_by_words_and_by_meaning() {
     let mut conn = store();
@@ -218,7 +402,7 @@ fn visible_word_matches_do_not_use_up_the_hidden_candidate_limit() {
     );
     assert_eq!(hits.first().map(|hit| hit.id), Some(51));
     assert_eq!(halves.words.first().map(|hit| hit.id), Some(51));
-    assert_eq!(suppressed.len(), 50);
+    assert_eq!(suppressed, [(1, MemoryLevel::Project)]);
 }
 
 #[test]
