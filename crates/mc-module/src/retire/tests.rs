@@ -20,6 +20,8 @@ mod moved_tests;
 mod replica_tests;
 #[path = "rescore_tests.rs"]
 mod rescore_tests;
+#[path = "schema_guard_tests.rs"]
+mod schema_guard_tests;
 #[path = "scrub_tests.rs"]
 mod scrub_tests;
 #[path = "setup_tests.rs"]
