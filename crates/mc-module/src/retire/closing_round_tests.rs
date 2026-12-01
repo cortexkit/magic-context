@@ -212,17 +212,18 @@ fn a_list_of_gone_agents_that_contradicts_itself_names_no_predecessor() {
 
 /// On the row side the same walk: another agent a chat names whose merges,
 /// as `agent.resolve` answers them, come back to an agent passed before
-/// leaves the chat undecided and the round deletes nothing more.
+/// leaves the chat undecided, and the round deletes nothing more: a chat of
+/// the retired agent that comes after it in the round is not deleted either.
 #[tokio::test]
 async fn a_merge_loop_in_resolve_answers_decides_nothing_for_the_chat() {
+    const AFTER: &str = "zz_after_the_loop";
     let (_, host, _dir) = stamped_fixture();
-    stamp(
-        &host.conn.lock().unwrap(),
-        "broca",
-        HARNESS,
-        GONE,
-        "agent-x",
-    );
+    {
+        let conn = host.conn.lock().unwrap();
+        stamp(&conn, "broca", HARNESS, GONE, "agent-x");
+        assert!(seed_session(&conn, AFTER, HARNESS, 1).is_empty());
+        stamp(&conn, RUNNER, HARNESS, AFTER, AGENT);
+    }
     let registry = Arc::new(Scripted::default());
     registry.answer("agent-x", [Resolution::Merged("agent-y".into())]);
     registry.answer("agent-y", [Resolution::Merged("agent-x".into())]);
@@ -230,6 +231,7 @@ async fn a_merge_loop_in_resolve_answers_decides_nothing_for_the_chat() {
     let retire = Retire::new(registry, Arc::clone(&host));
     retire.delete_agent(AGENT).await;
     assert_eq!(state(&host, GONE), None);
+    assert_eq!(state(&host, AFTER), None);
     assert!(!rows::settled(&host.conn.lock().unwrap(), AGENT).unwrap());
     // The chat is served again.
     assert!(host.gate.retired(GONE).is_none());
