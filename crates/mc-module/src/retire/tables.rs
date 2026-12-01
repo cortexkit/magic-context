@@ -59,6 +59,7 @@ pub(crate) struct Deleted {
 /// One table that holds a reference to a session, or to a deleted row, and
 /// keeps its rows.
 #[derive(Clone, Copy, Debug)]
+#[cfg(test)]
 pub(crate) struct Kept {
     pub name: &'static str,
     /// Why the rows stay. Only the tests read it: it is the list's record.
@@ -174,6 +175,8 @@ pub(crate) const DELETED: &[Deleted] = &[
 ];
 
 /// Tables that refer to a session or to a deleted row and keep their rows.
+/// The record of why each stays; the tests hold the schema to it.
+#[cfg(test)]
 pub(crate) const KEPT: &[Kept] = &[
     Kept {
         name: "memories",

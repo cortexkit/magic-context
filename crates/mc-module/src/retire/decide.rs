@@ -76,12 +76,16 @@ pub(crate) fn context_harnesses(
     Ok(found)
 }
 
+/// The schema inventory: every table of both stores this build creates,
+/// with what a retire does to it. A test keeps it equal to a fresh store.
+pub(crate) const SCHEMA_INVENTORY: &str =
+    include_str!("../../testdata/retire-schema-inventory.txt");
+
 /// Every table this build creates in `store` (`context` or `sessions`),
 /// by exact name, with the full-text indexes' own shadow tables: the names
 /// of the schema inventory, which a test keeps equal to a fresh store's.
 pub(crate) fn known_tables(store: &str) -> BTreeSet<&'static str> {
-    const INVENTORY: &str = include_str!("../../testdata/retire-schema-inventory.txt");
-    INVENTORY
+    SCHEMA_INVENTORY
         .lines()
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| {

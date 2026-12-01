@@ -32,11 +32,14 @@ fn stamp(conn: &Connection, runner: &str, harness: &str, session: &str, agent: &
     .unwrap();
 }
 
-fn stamped_fixture() -> (
-    Arc<Retire<Arc<Scripted>, Arc<TestHost>>>,
+/// A retire over a test host, the host, and the folder of its stores.
+type Fixture<H> = (
+    Arc<Retire<Arc<Scripted>, Arc<H>>>,
     Arc<TestHost>,
     tempfile::TempDir,
-) {
+);
+
+fn stamped_fixture() -> Fixture<TestHost> {
     let dir = tempfile::tempdir().unwrap();
     let conn = store(dir.path());
     assert!(seed_session(&conn, GONE, HARNESS, 2).is_empty());
@@ -308,11 +311,7 @@ impl crate::retire::Host for Arc<JournalHost> {
 async fn released_and_retired(
     archived: bool,
     first: Result<serde_json::Value, crate::client::DoorRefusal>,
-) -> (
-    Arc<Retire<Arc<Scripted>, Arc<JournalHost>>>,
-    Arc<TestHost>,
-    tempfile::TempDir,
-) {
+) -> Fixture<JournalHost> {
     let dir = tempfile::tempdir().unwrap();
     let conn = store(dir.path());
     assert!(seed_session(&conn, GONE, HARNESS, 1).is_empty());
