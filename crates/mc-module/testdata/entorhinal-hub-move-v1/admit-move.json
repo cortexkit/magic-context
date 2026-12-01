@@ -1,0 +1,10 @@
+[
+  {"op":"hub.admit_move","request":{"request_key":"hub-move-1"},"principal":{"kind":"direct"},"reply":{"result":{"admitted":true,"hold_until_ms":1800700}}},
+  {"op":"hub.admit_move","request":{"request_key":"hub-move-1"},"principal":{"kind":"direct"},"reply":{"result":{"admitted":true,"hold_until_ms":1800700}}},
+  {"op":"hub.admit_move","request":{"request_key":"hub-move-2"},"principal":{"kind":"direct"},"reply":{"result":{"admitted":true,"hold_until_ms":3600700}}},
+  {"op":"hub.admit_move","request":{"request_key":"no-wire"},"principal":{"kind":"direct"},"reply":{"code":"backfill_incomplete","detail":null,"message":"the applied hub log or committed epoch is not yet retained"}},
+  {"op":"hub.admit_move","request":{"request_key":"cut-open"},"principal":{"kind":"direct"},"reply":{"code":"agent_move_open","detail":{"moves":["00000000000000000000000000000001"]},"message":"an agent move is open"}},
+  {"op":"hub.admit_move","request":{"request_key":"forbidden"},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"code":"write_not_permitted","detail":null,"message":"'hub.admit_move' is accepted only from the operator (ck); this route was opened by reserved:phone"}},
+  {"op":"hub.admit_move","request":{"request_key":""},"principal":{"kind":"direct"},"reply":{"code":"invalid_request","detail":null,"message":"request_key must be nonempty"}},
+  {"op":"hub.admit_move","request":{},"principal":{"kind":"direct"},"reply":{"code":"invalid_params","detail":null,"message":"missing field `request_key`"}}
+]

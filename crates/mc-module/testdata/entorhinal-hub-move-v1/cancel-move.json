@@ -1,0 +1,6 @@
+[
+  {"op":"hub.cancel_move","request":{},"principal":{"kind":"direct"},"reply":{"result":{"cleared":false}}},
+  {"op":"hub.cancel_move","request":{},"principal":{"kind":"direct"},"reply":{"result":{"cleared":true}}},
+  {"op":"hub.cancel_move","request":{},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"code":"write_not_permitted","detail":null,"message":"'hub.cancel_move' is accepted only from the operator (ck); this route was opened by reserved:phone"}},
+  {"op":"hub.cancel_move","request":{"unknown":true},"principal":{"kind":"direct"},"reply":{"code":"invalid_params","detail":null,"message":"unknown field `unknown`, there are no fields"}}
+]

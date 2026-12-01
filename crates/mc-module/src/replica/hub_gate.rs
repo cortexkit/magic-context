@@ -18,8 +18,10 @@ pub trait MoveStatus: Send + Sync {
     async fn read(&self) -> Option<HubStatus>;
 }
 
+#[cfg(all(test, feature = "memory-replica"))]
 pub(super) struct UnavailableStatus;
 
+#[cfg(all(test, feature = "memory-replica"))]
 #[async_trait]
 impl MoveStatus for UnavailableStatus {
     async fn read(&self) -> Option<HubStatus> {

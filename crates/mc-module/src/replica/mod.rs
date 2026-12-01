@@ -57,6 +57,7 @@ const ROUTINE_SKIPS_KEY: &str = "replica_routine_skips";
 pub mod hub;
 pub mod hub_gate;
 pub mod live;
+mod move_status;
 pub mod nats;
 pub mod publish;
 pub mod schema;

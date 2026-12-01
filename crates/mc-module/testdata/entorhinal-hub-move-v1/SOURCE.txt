@@ -1,0 +1,2 @@
+Entorhinal tag hub-move-v1 at c76c1b85b734bc32ca1829d011aedf189249580f.
+Fixtures: test-vectors/hub-move-v1/.

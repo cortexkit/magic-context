@@ -1,0 +1,186 @@
+//! Read the local installation status from Entorhinal.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::json;
+use subc_client_rs::CallOptions;
+use subc_protocol::{BindIdentity, RouteTarget};
+
+use super::hub_gate::{HubStatus, MoveStatus};
+use crate::transport::SharedConsumer;
+
+const OP: &str = "hub.move_status";
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(super) struct EntorhinalStatus(SharedConsumer);
+
+impl EntorhinalStatus {
+    pub(super) fn new(consumer: SharedConsumer) -> Self {
+        Self(consumer)
+    }
+}
+
+#[async_trait]
+impl MoveStatus for EntorhinalStatus {
+    async fn read(&self) -> Option<HubStatus> {
+        let reply = tokio::time::timeout(TIMEOUT, async {
+            self.0
+                .get()
+                .await
+                .ok()?
+                .call(
+                    RouteTarget::ManagementSurface {
+                        module_id: "entorhinal".into(),
+                    },
+                    BindIdentity::new(crate::MODULE_ID, "hub-move-status"),
+                    request(),
+                    CallOptions {
+                        timeout: TIMEOUT,
+                        ..CallOptions::default()
+                    },
+                )
+                .await
+                .ok()
+        })
+        .await
+        .ok()??;
+        decode(&reply)
+    }
+}
+
+// The management read is pinned to Entorhinal's tagged `hub-move-v1`
+// samples. Replace these wire types and reader when cortexkit-agent-identity
+// publishes the typed operation.
+fn request() -> Vec<u8> {
+    serde_json::to_vec(&json!({"method": OP, "params": {}})).expect("the request is JSON")
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    result: Status,
+}
+
+#[derive(Deserialize)]
+struct Status {
+    state: String,
+    installed_hub_id: Option<String>,
+}
+
+fn decode(bytes: &[u8]) -> Option<HubStatus> {
+    let status = serde_json::from_slice::<Reply>(bytes).ok()?.result;
+    Some(HubStatus {
+        state: status.state,
+        installed_hub_id: status.installed_hub_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use serde_json::Value;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+    use crate::replica::hub_gate::HubGate;
+
+    macro_rules! sample {
+        ($file:literal) => {
+            include_bytes!(concat!("../../testdata/entorhinal-hub-move-v1/", $file))
+        };
+    }
+
+    const SUMS: &[u8] = sample!("SHA256SUMS");
+    const SUMS_SHA256: &str = "acdde243f44d1433022cf4f7467aa714333866485b1539e2a0b6b6a05b9656f0";
+    const MOVE_STATUS: &[u8] = sample!("move-status.json");
+    const HUB_ID: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+    #[test]
+    fn move_status_samples_are_pinned_to_the_tag() {
+        assert_eq!(format!("{:x}", Sha256::digest(SUMS)), SUMS_SHA256);
+        let files: [(&str, &[u8]); 3] = [
+            ("admit-move.json", sample!("admit-move.json")),
+            ("cancel-move.json", sample!("cancel-move.json")),
+            ("move-status.json", MOVE_STATUS),
+        ];
+        let sums = std::str::from_utf8(SUMS).unwrap();
+        assert_eq!(sums.lines().count(), files.len());
+        for (name, bytes) in files {
+            let digest = format!("{:x}  {name}", Sha256::digest(bytes));
+            assert!(
+                sums.lines().any(|line| line == digest),
+                "{name} differs from the tag"
+            );
+        }
+    }
+
+    struct SampleReply(Vec<u8>);
+
+    #[async_trait]
+    impl MoveStatus for SampleReply {
+        async fn read(&self) -> Option<HubStatus> {
+            decode(&self.0)
+        }
+    }
+
+    #[tokio::test]
+    async fn every_tagged_move_status_reply_decodes_and_gates_as_expected() {
+        let entries: Vec<Value> = serde_json::from_slice(MOVE_STATUS).unwrap();
+        let expected = [
+            Some("installed"),
+            Some("installed"),
+            Some("seeding"),
+            Some("fenced"),
+            Some("backfill_incomplete"),
+            None,
+        ];
+        assert_eq!(entries.len(), expected.len());
+        for (entry, expected_state) in entries.into_iter().zip(expected) {
+            assert_eq!(entry["op"], "hub.move_status");
+            let reply = serde_json::to_vec(&entry["reply"]).unwrap();
+            if let Some(state) = expected_state {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&request()).unwrap(),
+                    json!({"method": entry["op"], "params": entry["request"]})
+                );
+                let decoded = decode(&reply).unwrap();
+                assert_eq!(decoded.state, state);
+                assert_eq!(decoded.installed_hub_id.as_deref(), Some(HUB_ID));
+            } else {
+                assert_eq!(entry["reply"]["code"], "invalid_params");
+                assert!(decode(&reply).is_none());
+            }
+            let gate = HubGate::new(Arc::new(SampleReply(reply)));
+            assert_eq!(
+                gate.may_use_stream(Some(HUB_ID)).await,
+                expected_state == Some("installed")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unrecognized_missing_or_malformed_status_holds_and_unknown_members_are_ignored() {
+        for reply in [
+            "{ broken",
+            r#"{"result":null}"#,
+            r#"{"result":{"installed_hub_id":"hub"}}"#,
+            r#"{"result":{"state":true,"installed_hub_id":"hub"}}"#,
+            r#"{"result":{"state":"installed"}}"#,
+            r#"{"result":{"state":"installed","installed_hub_id":null}}"#,
+            r#"{"result":{"state":"installed","installed_hub_id":""}}"#,
+            r#"{"result":{"state":"installed","installed_hub_id":42}}"#,
+            r#"{"result":{"state":"join_pending","installed_hub_id":"hub"}}"#,
+            r#"{"result":{"state":"new_state","installed_hub_id":"hub"}}"#,
+        ] {
+            let gate = HubGate::new(Arc::new(SampleReply(reply.as_bytes().to_vec())));
+            assert!(!gate.may_use_stream(Some("hub")).await, "{reply}");
+        }
+        let gate = HubGate::new(Arc::new(SampleReply(
+            br#"{"result":{"state":"installed","installed_hub_id":"hub","moves_held":true,"hold_until_ms":1800700,"future_field":{}}}"#.to_vec(),
+        )));
+        assert!(gate.may_use_stream(Some("hub")).await);
+        assert!(!gate.may_use_stream(Some("other hub")).await);
+    }
+}

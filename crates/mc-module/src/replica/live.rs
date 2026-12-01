@@ -46,7 +46,8 @@ use tokio::sync::{watch, Notify};
 
 use super::epochs::FleetEpochs;
 use super::hub::Hub;
-use super::hub_gate::{HubGate, UnavailableStatus};
+use super::hub_gate::HubGate;
+use super::move_status::EntorhinalStatus;
 use super::nats::{HubStream, JetStream, NatsHub};
 use super::seal::Sealer;
 use super::sharing::{Recorder, Sharing, State};
@@ -321,7 +322,9 @@ pub(crate) fn start(
     let registry_wake = Arc::new(Notify::new());
     let (key, state, changed) = registry_marker(Arc::clone(&registry_wake));
     let registry_marker = entorhinal_changes::spawn_marker(Arc::clone(&bus), state, key, changed);
-    let hub_gate = Arc::new(HubGate::new(Arc::new(UnavailableStatus)));
+    let hub_gate = Arc::new(HubGate::new(Arc::new(EntorhinalStatus::new(
+        consumer.clone(),
+    ))));
     let mut task = ReplicaTask::spawn(Live {
         connect: Arc::new(Ckbus { consumer, bus }),
         db,
