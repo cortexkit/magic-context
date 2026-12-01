@@ -341,3 +341,183 @@ async fn changes_during_a_check_cause_exactly_one_more() {
     );
     task.abort();
 }
+
+// The two-answer proof (rules after the independent review). Each test is
+// the reviewer's probe with the desired result.
+
+/// Moves tokio's clock only, leaving the wall clock where it is.
+async fn advance_monotonic(by: Duration) {
+    tokio::time::advance(by).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// `retired`, `live`, `retired` 49 s later: the first sighting's timer fires
+/// one second after the new sighting and must not delete; only a second
+/// answer a minute after the new sighting does.
+#[tokio::test(start_paused = true)]
+async fn a_timer_of_a_forgotten_sighting_deletes_nothing() {
+    let f = fixture();
+    f.registry.answer(
+        AGENT,
+        [
+            Resolution::Deleted,
+            Resolution::Live,
+            Resolution::Deleted,
+            Resolution::Deleted,
+        ],
+    );
+    f.retire.check().await; // t = 0: first sighting.
+    f.advance(Duration::from_secs(10)).await;
+    f.retire.bump();
+    f.retire.step().await; // t = 10: live forgets it.
+    f.advance(Duration::from_secs(49)).await;
+    f.retire.bump();
+    f.retire.step().await; // t = 59: a new first sighting.
+    f.advance(Duration::from_secs(1)).await;
+    f.retire.step().await; // t = 60: the old timer fires.
+    f.untouched();
+    f.advance(Duration::from_secs(59)).await;
+    f.retire.step().await; // t = 119: the new sighting's own repeat.
+    assert_eq!(f.rows_of(GONE), 0);
+}
+
+/// Any answer other than `retired`, on a full check as on a repeat,
+/// forgets the sighting: a single later `retired` answer is only a new
+/// first sighting.
+#[tokio::test(start_paused = true)]
+async fn an_unknown_or_failed_answer_on_a_full_check_forgets_the_sighting() {
+    for between in [
+        Resolution::Unknown,
+        Resolution::Failed("no answer".into()),
+        Resolution::Merged(OTHER_AGENT.into()),
+    ] {
+        let f = fixture();
+        let merged = matches!(between, Resolution::Merged(_));
+        f.registry.answer(
+            AGENT,
+            [Resolution::Deleted, between.clone(), Resolution::Deleted],
+        );
+        f.retire.check().await;
+        // The marker changes while the repeat is due: the full check runs
+        // first and answers `between`.
+        f.advance(REPEAT_AFTER).await;
+        f.retire.bump();
+        f.retire.step().await;
+        f.advance(Duration::from_secs(1)).await;
+        f.retire.bump();
+        f.retire.step().await;
+        if merged {
+            // The chats moved to the live agent; nothing of them goes.
+            f.untouched();
+            continue;
+        }
+        f.untouched();
+        assert_eq!(
+            f.recorded(GONE),
+            Some((AGENT.into(), Some(1_061_000))),
+            "{between:?}"
+        );
+    }
+}
+
+/// The wall clock moving a minute forward while a millisecond passes on
+/// the monotonic clock does not complete the proof.
+#[tokio::test(start_paused = true)]
+async fn a_forward_wall_clock_jump_does_not_shorten_the_minute() {
+    let f = fixture();
+    f.registry.answer(AGENT, [Resolution::Deleted]);
+    f.retire.check().await;
+    *f.clock.lock().unwrap() += 60_001;
+    advance_monotonic(Duration::from_millis(1)).await;
+    f.retire.bump();
+    f.retire.step().await;
+    f.untouched();
+    advance_monotonic(REPEAT_AFTER).await;
+    f.retire.step().await;
+    assert_eq!(f.rows_of(GONE), 0);
+}
+
+/// A wall clock set back across a restart does not stretch the minute: the
+/// stored sighting counts as a first sighting at the restart.
+#[tokio::test(start_paused = true)]
+async fn a_backward_wall_clock_jump_across_a_restart_does_not_lengthen_the_minute() {
+    let f = fixture();
+    rows::mark_gone(&f.host.conn.lock().unwrap(), AGENT, 1_000_000).unwrap();
+    *f.clock.lock().unwrap() = 500_000;
+    f.registry.answer(AGENT, [Resolution::Deleted]);
+    f.retire.check().await;
+    f.untouched();
+    advance_monotonic(REPEAT_AFTER).await;
+    f.retire.step().await;
+    assert_eq!(f.rows_of(GONE), 0);
+}
+
+/// A chat merged into an agent that is already retired is asked about in
+/// the same pass, so its proof starts at once rather than at an unrelated
+/// later check.
+#[tokio::test(start_paused = true)]
+async fn a_merge_target_is_asked_about_in_the_same_pass() {
+    let f = fixture();
+    const TARGET: &str = "agent-merged-into";
+    f.registry
+        .answer(AGENT, [Resolution::Merged(TARGET.into())]);
+    f.registry.answer(TARGET, [Resolution::Deleted]);
+    f.retire.check().await;
+    assert_eq!(f.recorded(GONE), Some((TARGET.into(), Some(1_000_000))));
+    f.advance(REPEAT_AFTER).await;
+    f.retire.step().await;
+    assert_eq!(f.rows_of(GONE), 0);
+    assert_eq!(f.state(GONE).as_deref(), Some("deleted"));
+}
+
+/// An empty or blank agent id is never recorded, attributed, asked about or
+/// deleted for, whatever Entorhinal answers.
+#[tokio::test(start_paused = true)]
+async fn an_empty_or_blank_agent_id_is_refused_at_every_entry() {
+    use crate::retire::wire::{classify, decode_fleet};
+    for blank in ["", "  "] {
+        // The row insert refuses it, and so does the table.
+        let f = fixture();
+        let conn = f.host.conn.lock().unwrap();
+        let row = Row {
+            session: key(UNATTRIBUTED),
+            agent_id: blank.into(),
+            role: Role::Head,
+        };
+        assert!(!rows::insert(&conn, &row, 1).unwrap());
+        assert!(conn
+            .execute(
+                "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
+                 VALUES ('r', 'h', 's', ?1, 'head', 1)",
+                [blank],
+            )
+            .is_err());
+        drop(conn);
+        // The wire never treats it as retired.
+        let retired = serde_json::to_vec(&serde_json::json!({"result": {
+            "agent_id": blank, "status": "retired", "gone": {"reason": "deleted", "at": 1},
+            "merged_into": null, "generation": 1, "incarnation": "i"}}))
+        .unwrap();
+        assert!(matches!(
+            classify(blank, Some(Ok(retired))),
+            Resolution::Failed(_)
+        ));
+        // A merge into it re-points nothing.
+        f.registry
+            .answer(AGENT, [Resolution::Merged(blank.into())]);
+        f.retire.check().await;
+        assert_eq!(f.recorded(GONE), Some((AGENT.into(), None)));
+    }
+    // The fleet list drops it.
+    let mut fleet: serde_json::Value = serde_json::from_str::<Vec<serde_json::Value>>(
+        include_str!("../../testdata/entorhinal-retire-v1/fleet-identity.json"),
+    )
+    .unwrap()[0]["reply"]
+        .clone();
+    fleet["result"]["agents"][0]["agentId"] = "".into();
+    let agents = decode_fleet(&serde_json::to_vec(&fleet).unwrap()).unwrap();
+    assert!(agents.iter().all(|agent| !agent.is_empty()), "{agents:?}");
+    assert_eq!(agents.len(), 2);
+}

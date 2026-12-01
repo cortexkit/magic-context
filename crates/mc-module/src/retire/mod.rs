@@ -315,6 +315,13 @@ impl<R: Registry, H: Host> Retire<R, H> {
         stored: bool,
     ) -> Option<String> {
         let owned = agent.to_owned();
+        // A merge into an empty or blank id names no agent: no usable answer.
+        let answer = match answer {
+            Resolution::Merged(into) if !usable_agent(&into) => {
+                Resolution::Failed("merged into an empty agent id".into())
+            }
+            answer => answer,
+        };
         match answer {
             Resolution::Deleted => {}
             Resolution::Live => {

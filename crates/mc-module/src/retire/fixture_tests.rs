@@ -85,6 +85,12 @@ fn known(conn: &Connection, table: &str, column: &str, session: &str, n: i64) ->
     let text = |value: &str| Some(Sql::Text(value.into()));
     match (table, column) {
         ("embedding_measurement_corpus", "dedup_key") => text(&format!("{session}-{n}")),
+        // Rows found through a publication name the chat's own one.
+        (
+            "memory_pending_facts" | "memory_fact_blocks" | "memory_activity_ledger",
+            "publication_id",
+        ) => text(&format!("pub-{session}")),
+        (_, "source_session_id") => text(session),
         // An undo selection names its summary and no revision.
         ("compartment_score_selections", "compartment_id") => conn
             .query_row(
@@ -201,7 +207,7 @@ pub(crate) fn seed_row(
                 [session],
                 |row| row.get(0),
             )
-            .unwrap();
+            .unwrap_or(false);
         if present && n == 1 {
             return Ok(());
         }

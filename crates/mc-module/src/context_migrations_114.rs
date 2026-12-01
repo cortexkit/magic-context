@@ -93,11 +93,16 @@ pub(crate) const FENCED: &[(&str, Keyed, &str)] = &[
 ];
 
 /// Tables a delete writes through its own triggers: deleting a tag rewrites
-/// the chat's `session_meta` row and deleting a summary bumps its
-/// `compartment_history_versions` row. Their fence drops those writes as it
-/// drops any other, but does not count them, so a count above zero always
-/// means some other writer reached a chat being deleted.
-const UNCOUNTED: &[&str] = &["session_meta", "compartment_history_versions"];
+/// the chat's `session_meta` row, deleting a summary bumps its
+/// `compartment_history_versions` row and deleting a metadata chunk bumps
+/// its `session_meta_collection_revisions` row. Their fence drops those
+/// writes as it drops any other, but does not count them, so a count above
+/// zero always means some other writer reached a chat being deleted.
+const UNCOUNTED: &[&str] = &[
+    "session_meta",
+    "compartment_history_versions",
+    "session_meta_collection_revisions",
+];
 
 /// The name of the fence trigger on `table`.
 pub(crate) fn fence_trigger(table: &str) -> String {
