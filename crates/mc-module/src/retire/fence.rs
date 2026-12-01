@@ -5,8 +5,9 @@
 //! write need a check of their own, made inside the writer's transaction:
 //! the full-text message index, a virtual table that cannot carry a
 //! trigger, and writes derived from a chat's rows by a task that does not
-//! belong to the chat (the nightly reflection), whose rows are keyed to the
-//! task, not to the chat.
+//! belong to the chat (the dreamer's nightly reflection, which turns
+//! summary events into observations), whose rows are keyed to the task,
+//! not to the chat.
 
 use rusqlite::{params, Connection};
 

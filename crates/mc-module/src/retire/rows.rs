@@ -51,7 +51,8 @@ pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Res
     }
     // A chat recorded from `context.db` alone, under no runner: once it was
     // deleted, it is never recorded for that agent again under any runner;
-    // while it is still recorded, this Setup names its runner, and the one
+    // while it is still recorded, this Setup (the runner's request that sets
+    // the chat up here) names its runner, and the one
     // row is re-keyed to it.
     let context_only: Option<String> = conn
         .prepare_cached(

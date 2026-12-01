@@ -36,7 +36,8 @@ pub(crate) struct Removed {
     pub rows: u64,
     /// Chat excerpts cleared from kept classification rows.
     pub excerpts: u64,
-    /// Other sessions' second-turn records whose copies of this session's
+    /// Other sessions' records of the summarizer's second turn (its stored
+    /// prompts and replies) whose copies of this session's
     /// text were cleared ([`super::scrub`]).
     pub scrubbed: u64,
     /// Rows the delete could not tie to the chat, because another chat
