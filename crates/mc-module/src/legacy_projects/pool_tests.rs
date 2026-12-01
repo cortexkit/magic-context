@@ -275,8 +275,9 @@ fn a_rekey_takes_pending_classification_items_and_keeps_an_existing_target_item(
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        // The target row keeps its sequence because an existing target-stage
-        // request may already name it; the source duplicate is discarded.
+        // The target row keeps its sequence number: a scoring request the
+        // target project already sent may name it, and its answer is recorded
+        // by that number. The source duplicate is discarded.
         assert_eq!(
             items,
             [

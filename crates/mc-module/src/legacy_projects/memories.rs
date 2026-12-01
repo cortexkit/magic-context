@@ -360,8 +360,9 @@ fn conflict_hash(row: &Row, id: i64) -> String {
 }
 
 /// Carry a memory's open scoring work to its new project. An item already at
-/// the target wins because its sequence may already be recorded in that
-/// project's stage requests; the source duplicate is therefore discarded.
+/// the target wins: the target project may have a scoring request in flight
+/// that names the item by its sequence number, and the answer to that request
+/// is recorded by that number. The source's duplicate is therefore discarded.
 fn move_pending_item(conn: &Connection, from: &str, to: &str, memory: i64) -> rusqlite::Result<()> {
     let target_exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM memory_classification_items
