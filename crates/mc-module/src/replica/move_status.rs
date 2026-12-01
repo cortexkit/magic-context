@@ -50,9 +50,11 @@ impl MoveStatus for EntorhinalStatus {
     }
 }
 
-// The management read is pinned to Entorhinal's tagged `hub-move-v1.1`
-// samples. Replace these wire types and reader when cortexkit-agent-identity
-// publishes the typed operation.
+// The request and reply shapes below are written by hand and pinned, by a
+// test, to Entorhinal's tagged `hub-move-v1.1` sample file. No shared crate
+// has a type for this read yet. `cortexkit-agent-identity` is the crate that
+// holds the typed requests and replies of Entorhinal's other reads; when it
+// publishes this one, use its type and delete these.
 fn request() -> Vec<u8> {
     serde_json::to_vec(&json!({"method": OP, "params": {}})).expect("the request is JSON")
 }
