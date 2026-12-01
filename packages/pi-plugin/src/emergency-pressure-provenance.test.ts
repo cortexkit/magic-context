@@ -402,6 +402,92 @@ test("a same-process overflow count invalidates the label even if the row still 
 	}
 });
 
+// Known limit, pinned as it behaves today. The projection label lives in the
+// process that wrote the projection. When a second connection to the same
+// store (another process with the same session open) records a provider
+// overflow whose parsed count ties the projection, the stored row offers
+// nothing to tell the two writes apart: the overflow sets the recovery flag,
+// its origin and the safe-input floor, but each may already hold the value it
+// writes (a recovery still armed when the tool result was projected, and an
+// overflow message that names no limit). The first connection then takes the
+// overflow count for its own projection and counts the newest tool output once
+// too few, until the next provider reading clears the label. The fixture runs
+// a Pi main session and an Oh My Pi subagent.
+test("another connection's overflow count that ties the projection keeps the label", async () => {
+	for (const harness of ["pi", "omp"] as const) {
+		const { dir } = createTestTempDir("pi-projection-overflow-");
+		const path = join(dir, "context.db");
+		const f = fixture(harness, "second-overflow-writer", 7_979, path);
+		const writer = createSqliteTurnDatabase(path);
+		const overflow = (db: Database, errorMessage: string) =>
+			handlePiProviderFailure({
+				db,
+				sessionId: f.sessionId,
+				message: {
+					role: "assistant",
+					provider: model.provider,
+					model: model.id,
+					errorMessage,
+				},
+			}).kind;
+		const row = () =>
+			JSON.stringify(
+				f.db
+					.prepare("SELECT * FROM session_meta WHERE session_id = ?")
+					.get(f.sessionId),
+			);
+		const newerTools = () =>
+			f.plan.mock.calls
+				.at(-1)?.[0]
+				.floorTags.filter((tag) => tag.type === "tool" && tag.sinceReading)
+				.length;
+		try {
+			f.register();
+			await f.pass(1_000, true);
+			await f.projected(40_021);
+			expect(f.isProjection()).toBe(true);
+			const before = getOrCreateSessionMeta(f.db, f.sessionId);
+			expect(
+				overflow(writer, "prompt is too long: 40021 tokens > 40000 maximum"),
+			).toBe("overflow");
+			const after = getOrCreateSessionMeta(f.db, f.sessionId);
+			expect(after.lastInputTokens).toBe(before.lastInputTokens);
+			expect(after.lastResponseTime).toBe(before.lastResponseTime);
+			expect(after.lastContextPercentage).toBe(before.lastContextPercentage);
+			expect(after.lastUsageContextLimit).toBe(before.lastUsageContextLimit);
+			expect(f.isProjection()).toBe(true);
+			f.plan.mockClear();
+			await f.pass();
+			expect(newerTools()).toBe(0);
+			// A provider reading clears the label; the newest output counts again.
+			await f.provider(40_021);
+			f.plan.mockClear();
+			await f.pass();
+			expect(newerTools()).toBe(1);
+
+			// With a recovery still armed when the tool result is projected, a
+			// tying overflow that names no limit changes no column of the session
+			// row at all, so no stored field can carry the difference.
+			expect(
+				overflow(f.db, "prompt is too long: 41000 tokens > 40000 maximum"),
+			).toBe("overflow");
+			await f.projected(39_000);
+			expect(f.isProjection()).toBe(true);
+			const armed = row();
+			expect(JSON.parse(armed).needs_emergency_recovery).toBe(1);
+			expect(overflow(writer, "prompt is too long: 39000 tokens")).toBe(
+				"overflow",
+			);
+			expect(row()).toBe(armed);
+			expect(f.isProjection()).toBe(true);
+		} finally {
+			closeQuietly(writer);
+			f.close();
+			cleanupTestTempDir(dir);
+		}
+	}
+});
+
 test("the legacy count update cannot inherit a projection when any remembered field differs", async () => {
 	const f = fixture("omp", "legacy-count-write", 7_979);
 	try {
