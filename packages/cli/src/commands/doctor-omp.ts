@@ -47,6 +47,7 @@ import {
     getOmpSessionsRoot,
     getOmpUserConfigPath,
 } from "../lib/paths";
+import { findPiTokenizerIssues } from "../lib/pi-tokenizer-doctor";
 import { type PromptIO, promptIO } from "../lib/prompts";
 
 const MIN_OMP_VERSION = "17.1.7";
@@ -234,6 +235,15 @@ async function runHealthChecks(options: {
                         add(results, "fail", "Installed plugin has no OMP/Pi extension manifest");
                     else add(results, "warn", "Could not inspect the installed plugin manifest");
                 }
+
+                if (plugin.path)
+                    results.push(
+                        ...findPiTokenizerIssues([plugin.path], {
+                            cwd: options.cwd,
+                            executablePath: omp.path,
+                            harness: "omp",
+                        }),
+                    );
 
                 const compaction = options.deps.getOmpSetting(omp.path, "compaction.enabled");
                 if (compaction === false) add(results, "pass", "OMP native compaction is disabled");

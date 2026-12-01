@@ -116,6 +116,7 @@ RUN git config --global user.email "test@cortexkit.local" && \
 
 # Test scripts and aimock fixtures.
 COPY tests/docker/test-pi-e2e.sh /test/test-pi-e2e.sh
+COPY tests/docker/check-pi-tokenizer.sh /test/check-pi-tokenizer.sh
 COPY tests/docker/fixtures/aimock-pi.cjs /test/aimock-server.cjs
 RUN chmod +x /test/test-pi-e2e.sh
 

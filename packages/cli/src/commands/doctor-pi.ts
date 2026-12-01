@@ -101,6 +101,7 @@ import {
     isPiMagicContextPackageEntry,
     localPiMagicContextPackageDir as resolveLocalPiMagicContextPackageDir,
 } from "../lib/pi-package-entry";
+import { findPiTokenizerIssues } from "../lib/pi-tokenizer-doctor";
 import { type PromptIO, promptIO } from "../lib/prompts";
 import { sanitizeDiagnosticEndpoint, sanitizeDiagnosticText } from "../lib/redaction";
 import { rerankConfigSummary } from "../lib/rerank-summary";
@@ -740,6 +741,14 @@ async function runHealthChecks(options: {
         }
     }
 
+    const pluginDirs = piPluginInstalled ? piPluginDirCandidates(packages, options.cwd) : [];
+    for (const finding of findPiTokenizerIssues(pluginDirs, {
+        cwd: options.cwd,
+        executablePath: pi?.path,
+        harness: "pi",
+    }))
+        add(results, finding.status, finding.message);
+
     const userConfigPath = getPiUserConfigPath();
     const projectPath = projectConfigPath(options.cwd);
     for (const [label, path, required] of [
@@ -1033,7 +1042,7 @@ async function runHealthChecks(options: {
         let firstFallback: ReturnType<typeof checkLocalEmbeddingRuntimeByResolution> | null = null;
         const brokenWarnings: string[] = [];
         let runtimeUnverifiedReason = "no installed plugin tree found to inspect";
-        for (const pluginDir of piPluginDirCandidates(packages, options.cwd)) {
+        for (const pluginDir of pluginDirs) {
             const runtime = checkLocalEmbeddingRuntimeByResolution(
                 pluginDir,
                 process.platform,
