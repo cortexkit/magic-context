@@ -1569,11 +1569,16 @@ export function createTransform(deps: TransformDeps) {
 
         // OpenCode 2 supplies the current request model on the draft. OpenCode 1
         // selects it from the newest user message; the last assistant may still
-        // belong to the previous model on a switching turn.
+        // belong to the previous model on a switching turn. On OpenCode 2 the
+        // live model is empty after a restart or on a fork, and the newest user
+        // message then still names the selected model, so it ranks above the
+        // last assistant on both hosts.
         const liveModel = deps.liveModelBySession?.get(sessionId);
+        const newestUserModel = findNewestUserModel(messages);
         const currentOutgoingModel =
-            (deps.storeGeneration === "v2" ? liveModel : findNewestUserModel(messages)) ??
+            (deps.storeGeneration === "v2" ? liveModel : newestUserModel) ??
             liveModel ??
+            newestUserModel ??
             findLastAssistantModel(messages);
         const recoveredBudgetModel = !currentOutgoingModel
             ? host.hostModelFallback(sessionId)
