@@ -106,10 +106,16 @@ export const OMITTED_BY_DESIGN: Readonly<Record<string, string>> = {
         "permission",
         "maxTokens",
         "runner",
-      ].map((field) => [
-        `${agent}.${field}`,
-        "advanced agent metadata; preserved by structured edits and editable in Raw JSONC",
-      ]),
+      ]
+        // The dreamer's prompt, tools and permission keys left the schema:
+        // its agent is registered with fixed values and never read them.
+        .filter(
+          (field) => agent !== "dreamer" || !["prompt", "tools", "permission"].includes(field),
+        )
+        .map((field) => [
+          `${agent}.${field}`,
+          "advanced agent metadata; preserved by structured edits and editable in Raw JSONC",
+        ]),
     ),
   ),
   "historian.disable": "advanced agent registration control; raw JSONC",
