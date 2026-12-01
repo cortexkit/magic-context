@@ -218,6 +218,71 @@ async function switchingPass(host: Host, scenario: Scenario) {
     }
 }
 
+/**
+ * OpenCode 2 names the model of the request being prepared on the draft, so a
+ * session whose user rows still name the old model has already switched. The
+ * pass that switches rebuilds the history head once; a head kept from the old
+ * model and rebuilt one pass later would make the new model write its cache
+ * twice.
+ */
+describe("OpenCode 2, a model switch between turns", () => {
+    it("rebuilds the history head on the switching pass and not again on the next pass", async () => {
+        const home = tempDir("outgoing-model-mid-session-");
+        process.env.XDG_DATA_HOME = home;
+        process.env.XDG_CACHE_HOME = home;
+        const project = tempDir("outgoing-model-mid-session-project-");
+        const db = openDatabase();
+        if (!db) throw new Error("isolated database unavailable");
+        const sessionId = "ses-outgoing-model-mid-session";
+        getOrCreateSessionMeta(db, sessionId);
+        updateSessionMeta(db, sessionId, { systemPromptHash: "system-v1" });
+        const liveModels = new Map<string, Model>([[sessionId, { ...OLD }]]);
+        const transform = transformFor("v2", db, sessionId, liveModels, project);
+        const messages: Message[] = [user(sessionId, "u1", OLD)];
+        const pass = async () => {
+            const served = structuredClone(messages);
+            const log = spyOn(loggerModule, "sessionLog");
+            try {
+                await transform({}, { messages: served } as never);
+                const lines = log.mock.calls
+                    .filter(([id]) => id === sessionId)
+                    .map(([, ...parts]) => parts.map(String).join(" "));
+                return { served: served.map((message) => JSON.stringify(message)), lines };
+            } finally {
+                log.mockRestore();
+            }
+        };
+        await pass();
+        updateSessionMeta(db, sessionId, {
+            lastContextPercentage: 30,
+            lastInputTokens: 60_000,
+            lastObservedModelKey: OLD_KEY,
+            lastUsageContextLimit: 400_000,
+        });
+
+        // The switching pass: the draft names the new model, the newest user
+        // row still names the old one.
+        liveModels.set(sessionId, { ...NEW });
+        messages.push(assistant(sessionId, "a1", OLD), user(sessionId, "u2", OLD));
+        const switching = await pass();
+        // The next turn on the new model.
+        messages.push(assistant(sessionId, "a2", NEW), user(sessionId, "u3", NEW));
+        const next = await pass();
+
+        const folded = (lines: string[]) =>
+            lines.some((line) => line.includes("m[0] HARD fold decision: reason=model_change"));
+        const permitted = (lines: string[]) =>
+            lines.some((line) => line.startsWith("rewrite permission: allowed=true"));
+        expect(folded(switching.lines)).toBe(true);
+        expect(permitted(switching.lines)).toBe(true);
+        expect(folded(next.lines)).toBe(false);
+        expect(permitted(next.lines)).toBe(false);
+        // The next request extends the switching request: the new model's cache
+        // written on the switching pass is read, not written again.
+        expect(next.served.slice(0, switching.served.length)).toEqual(switching.served);
+    });
+});
+
 for (const host of ["v1", "v2"] as const) {
     const name = host === "v1" ? "OpenCode 1" : "OpenCode 2";
     for (const scenario of ["cold", "live"] as const) {
