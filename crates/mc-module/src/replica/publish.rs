@@ -64,6 +64,69 @@ struct Claimed {
     project: Option<String>,
 }
 
+/// A claim can be retired or re-addressed while the vault is sealing it.
+/// Look up all sealed message identities by outbox rowid in one read.
+fn still_claimed(conn: &Connection, items: &[Claimed]) -> rusqlite::Result<HashSet<i64>> {
+    let identities = items
+        .iter()
+        .map(|item| {
+            (
+                item.outbox_id,
+                &item.body.global_id,
+                item.body.revision,
+                &item.body.writer.store_id,
+            )
+        })
+        .collect::<Vec<_>>();
+    let identities = serde_json::to_string(&identities).expect("message identities serialize");
+    let mut statement = conn.prepare_cached(
+        "SELECT o.id FROM json_each(?1) claimed
+         CROSS JOIN replica_outbox o ON o.id = json_extract(claimed.value, '$[0]')
+         WHERE o.state = 'sending' AND o.global_id = json_extract(claimed.value, '$[1]')
+           AND o.revision = json_extract(claimed.value, '$[2]')
+           AND o.sender = json_extract(claimed.value, '$[3]')",
+    )?;
+    let current = statement
+        .query_map([identities], |row| row.get(0))?
+        .collect();
+    current
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "synthetic sealed-batch validation timing"]
+fn fleet_join_measure_sealed_claim_validation() {
+    use crate::replica::test_support::{box_of, memory, Computer};
+    let hub = crate::replica::hub::InMemoryHub::new();
+    let a = Computer::new(&hub, 1);
+    a.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 50000)
+             INSERT INTO replica_outbox(kind, local_id, revision, base_revision, change, created_at, state, actor)
+               SELECT 'memory', i, 1, 0, 'create', 1, 'published', 'ck-mc' FROM n",
+        );
+    for i in 0..BATCH {
+        memory(&a, "pj-measured", &format!("Unsent memory {i}"));
+    }
+    let (items, _, _) =
+        a.db.with_connection(|conn| claim(conn, &box_of(1), BATCH, &Default::default()))
+            .unwrap();
+    assert_eq!(items.len(), BATCH);
+    let start = std::time::Instant::now();
+    for _ in 0..100 {
+        assert_eq!(
+            a.db.with_connection(|conn| still_claimed(conn, &items))
+                .unwrap()
+                .len(),
+            BATCH
+        );
+    }
+    println!(
+        "sealed claim validation: {:?} mean for {} identities and 50,000 unrelated rows",
+        start.elapsed() / 100,
+        items.len()
+    );
+}
+
 /// Owners already logged as unaddressable by this process.
 static UNADDRESSABLE_LOGGED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
@@ -131,6 +194,10 @@ impl Replica {
                 return Err(format!("sealing: {error}").into());
             }
         };
+        let current = self
+            .db
+            .with_connection(|conn| still_claimed(conn, &claimed))
+            .map_err(|error| format!("rechecking the sealed outbox batch: {error}"))?;
         let mut failure = None;
         for (index, (item, sealed)) in claimed.iter().zip(sealed).enumerate() {
             // Unsent claims stay in `sending`, just as after an interrupted
@@ -139,10 +206,11 @@ impl Replica {
                 changed_projects = Some(admission.old_projects());
             }
             // A join may have retired a snapshot while it was being sealed.
-            if changed_projects
-                .as_ref()
-                .zip(item.project.as_deref())
-                .is_some_and(|(projects, id)| projects.contains(id))
+            if !current.contains(&item.outbox_id)
+                || changed_projects
+                    .as_ref()
+                    .zip(item.project.as_deref())
+                    .is_some_and(|(projects, id)| projects.contains(id))
             {
                 continue;
             }

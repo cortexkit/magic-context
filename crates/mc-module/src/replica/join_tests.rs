@@ -415,6 +415,20 @@ async fn fleet_join_late_old_rows_do_not_starve_other_owners_or_get_queued_by_re
 
 #[tokio::test]
 async fn fleet_join_registry_change_during_seal_cannot_send_a_stale_claim() {
+    join_during_seal(false, true).await;
+}
+
+#[tokio::test]
+async fn fleet_join_unnotified_application_during_seal_cannot_send_a_stale_claim() {
+    join_during_seal(false, false).await;
+}
+
+#[tokio::test]
+async fn fleet_join_a_replaced_tombstone_during_seal_cannot_reuse_its_old_identity() {
+    join_during_seal(true, false).await;
+}
+
+async fn join_during_seal(delete: bool, notify: bool) {
     use super::seal::{OpenInput, Opened, SealError, SealInput, Sealed, Sealer};
 
     struct OnSeal {
@@ -446,6 +460,14 @@ async fn fleet_join_registry_change_during_seal_cannot_send_a_stale_claim() {
         a.db.clone(),
     ));
     memory(&a, OLD, "The old claim has already been frozen");
+    if delete {
+        drain(&a, &gate).await;
+        assert_eq!(hub.messages().len(), 1);
+        a.execute("DELETE FROM memories");
+    }
+    let delete_id =
+        delete.then(|| a.value::<i64>("SELECT id FROM replica_outbox WHERE change = 'delete'"));
+    let before = hub.messages().len();
     let sealer = Arc::new(OnSeal {
         sealer: TestSealer::new(KEY, 1),
         hook: Mutex::new(Some(Box::new({
@@ -454,7 +476,9 @@ async fn fleet_join_registry_change_during_seal_cannot_send_a_stale_claim() {
             move || {
                 joins::apply(&db, &done()).unwrap();
                 *reader.0.lock().unwrap() = Some(JoinStatus::Done(done()));
-                gate.registry_changed();
+                if notify {
+                    gate.registry_changed();
+                }
             }
         }))),
     });
@@ -465,10 +489,16 @@ async fn fleet_join_registry_change_during_seal_cannot_send_a_stale_claim() {
         super::test_support::box_of(1),
     );
     assert_eq!(replica.round(&gate, Some(HUB)).await.unwrap(), Some(0));
-    assert!(hub.messages().is_empty());
+    assert_eq!(hub.messages().len(), before);
+    if let Some(id) = delete_id {
+        assert_eq!(
+            a.value::<i64>("SELECT id FROM replica_outbox WHERE change = 'delete'"),
+            id
+        );
+    }
     assert_eq!(replica.round(&gate, Some(HUB)).await.unwrap(), Some(1));
     assert_eq!(
-        hub.messages()[0].subject,
+        hub.messages()[before].subject,
         wire::subject("memory", Some("project"), NEW).unwrap()
     );
 }
