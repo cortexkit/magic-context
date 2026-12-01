@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -31,6 +31,21 @@ use super::moved::{self, Mark, Reassigned, Required, Scope, Table, MOVED};
 
 /// The snapshot format this build writes and reads.
 pub const FORMAT: &str = "mc-agent-data-session/1";
+/// The format of a snapshot whose header names the chat's agent
+/// ([`Header::agent`]). A build before it refuses such a snapshot by this
+/// name; a snapshot without an agent is still written as [`FORMAT`].
+pub const FORMAT_WITH_AGENT: &str = "mc-agent-data-session/2";
+
+/// The agent a moved chat belongs to, as the source recorded it, so the
+/// receiver can record it at install and a retire of that agent finds the
+/// chat before it is ever opened there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MovedAgent {
+    pub id: String,
+    /// `head` or `delegated`, a record only.
+    pub role: String,
+}
 
 /// Why a row was left out of a snapshot: the publication's first turn
 /// never committed, so it has no facts to carry.
@@ -64,6 +79,10 @@ pub struct Header {
     pub dropped: BTreeMap<String, u64>,
     /// The SHA-256 of the body, lowercase hex.
     pub body_sha256: String,
+    /// The chat's agent, when the source records one; only in
+    /// [`FORMAT_WITH_AGENT`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<MovedAgent>,
 }
 
 /// A session's moved rows as the body carries them: per moved table, in
@@ -122,15 +141,61 @@ pub fn read(conn: &mut Connection, session: &SessionRef) -> Result<Encoded, Stri
     let tx = conn.transaction().map_err(|error| error.to_string())?;
     let version = crate::context_db::live_schema_version(&tx).map_err(|error| error.to_string())?;
     let rows = read_rows(&tx, &session.harness, &session.session)?;
+    let agent = recorded_agent(&tx, session).map_err(|error| error.to_string())?;
     tx.finish().map_err(|error| error.to_string())?;
-    Ok(encode(session, version, &rows))
+    Ok(encode_with_agent(session, version, &rows, agent))
 }
 
-/// Encode rows read for `session` at schema `version`.
+/// The agent this store records for the chat, when its row is `recorded`:
+/// a chat being deleted is never exported, and a deleted chat's row is a
+/// record of ids that stays here.
+fn recorded_agent(conn: &Connection, session: &SessionRef) -> rusqlite::Result<Option<MovedAgent>> {
+    let found: Option<(String, String)> = conn
+        .query_row(
+            "SELECT agent_id, role FROM session_agent
+              WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND state = 'recorded'",
+            rusqlite::params![session.runner, session.harness, session.session],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    Ok(found
+        .filter(|(id, _)| !id.trim().is_empty())
+        .map(|(id, role)| MovedAgent { id, role }))
+}
+
+/// The chat's moved rows, for tests that build snapshots by hand.
+#[cfg(test)]
+pub(crate) fn read_rows_for_tests(conn: &Connection, session: &SessionRef) -> Rows {
+    read_rows(conn, &session.harness, &session.session).unwrap()
+}
+
+/// `bytes` with its header replaced by `header`, for tests of refusals.
+#[cfg(test)]
+pub(crate) fn reencode_for_tests(header: &Header, bytes: &[u8]) -> Vec<u8> {
+    let length = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+    let header_bytes = serde_jcs::to_vec(header).unwrap();
+    let mut out = (header_bytes.len() as u32).to_be_bytes().to_vec();
+    out.extend(header_bytes);
+    out.extend(&bytes[4 + length..]);
+    out
+}
+
+/// Encode rows read for `session` at schema `version`, naming no agent.
 pub fn encode(session: &SessionRef, version: i64, rows: &Rows) -> Encoded {
+    encode_with_agent(session, version, rows, None)
+}
+
+/// Encode rows read for `session` at schema `version`, naming its agent
+/// when there is one.
+pub fn encode_with_agent(
+    session: &SessionRef,
+    version: i64,
+    rows: &Rows,
+    agent: Option<MovedAgent>,
+) -> Encoded {
     let body = rows.body();
     let header = Header {
-        format: FORMAT.to_owned(),
+        format: if agent.is_some() { FORMAT_WITH_AGENT } else { FORMAT }.to_owned(),
         runner: session.runner.clone(),
         harness: session.harness.clone(),
         session: session.session.clone(),
@@ -148,6 +213,7 @@ pub fn encode(session: &SessionRef, version: i64, rows: &Rows) -> Encoded {
             .collect(),
         dropped: rows.dropped.clone(),
         body_sha256: sha256_hex(&body),
+        agent,
     };
     let header_bytes = serde_jcs::to_vec(&header).expect("the header serializes");
     let mut bytes = Vec::with_capacity(4 + header_bytes.len() + body.len());
@@ -586,11 +652,21 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         .ok_or("the snapshot is shorter than its header")?;
     let header: Header = serde_json::from_slice(header_bytes)
         .map_err(|error| format!("the snapshot header cannot be read: {error}"))?;
-    if header.format != FORMAT {
-        return Err(format!(
-            "the snapshot format is {:?}; this build reads {FORMAT:?}",
-            header.format
-        ));
+    match (header.format.as_str(), &header.agent) {
+        (FORMAT, None) | (FORMAT_WITH_AGENT, Some(_)) => {}
+        (FORMAT | FORMAT_WITH_AGENT, _) => {
+            return Err(format!(
+                "the snapshot format is {:?} and its header {} an agent",
+                header.format,
+                if header.agent.is_some() { "names" } else { "names no" }
+            ))
+        }
+        _ => {
+            return Err(format!(
+                "the snapshot format is {:?}; this build reads {FORMAT:?} and {FORMAT_WITH_AGENT:?}",
+                header.format
+            ))
+        }
     }
     if serde_jcs::to_vec(&header).map_err(|error| error.to_string())? != header_bytes {
         return Err("the snapshot header is not canonical JSON".to_owned());
@@ -759,7 +835,10 @@ impl StreamBoundaries {
                 }
                 let (header, rows) = stream_header(&self.header[4..])?;
                 // Older formats can still be skipped by their row counts.
-                if header.get("format").and_then(Value::as_str) == Some(FORMAT) {
+                if matches!(
+                    header.get("format").and_then(Value::as_str),
+                    Some(FORMAT | FORMAT_WITH_AGENT)
+                ) {
                     let expected = header
                         .get("bodySha256")
                         .and_then(Value::as_str)

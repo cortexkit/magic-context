@@ -76,6 +76,43 @@ pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Res
         }
         _ => {}
     }
+    // A row a move brought is confirmed by the chat's first Setup here: the
+    // scope stamp is the authority, and corrects the agent if it differs.
+    let moved: Option<String> = conn
+        .prepare_cached(
+            "SELECT agent_id FROM session_agent
+              WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND state = 'recorded'
+                AND confirmed = 0",
+        )?
+        .query_row(
+            params![row.session.runner, row.session.harness, row.session.session],
+            |found| found.get(0),
+        )
+        .optional()?;
+    if let Some(moved) = moved {
+        if moved != row.agent_id {
+            tracing::warn!(
+                runner = %row.session.runner,
+                harness = %row.session.harness,
+                session = %row.session.session,
+                moved = %moved,
+                stamped = %row.agent_id,
+                "ck-mc: retire: a moved chat's first Setup names another agent than the move did; the Setup's agent is recorded"
+            );
+        }
+        conn.prepare_cached(
+            "UPDATE session_agent SET agent_id = ?4, role = ?5, confirmed = 1
+              WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND state = 'recorded'",
+        )?
+        .execute(params![
+            row.session.runner,
+            row.session.harness,
+            row.session.session,
+            row.agent_id,
+            row.role.as_str()
+        ])?;
+        return Ok(moved != row.agent_id);
+    }
     conn.prepare_cached(
         "INSERT OR IGNORE INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",

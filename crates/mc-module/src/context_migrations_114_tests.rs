@@ -169,6 +169,7 @@ fn migration_114_fresh_store_has_the_session_agent_schema() {
                 "state_at INTEGER 0  0",
                 "reach INTEGER 1 0 0",
                 "fenced_writes INTEGER 1 0 0",
+                "confirmed INTEGER 1 1 0",
             ]
         );
         let index = conn

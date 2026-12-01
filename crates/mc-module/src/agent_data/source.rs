@@ -260,7 +260,7 @@ async fn prepare_one<H: Host>(
         .await
         .map_err(refused)?;
     drop(parked);
-    let format = format!("{}+context.db/{version}", snapshot::FORMAT);
+    let format = format!("{}+context.db/{version}", encoded.header.format);
     Ok((
         Prepared {
             ref_kind: r.ref_kind.clone(),

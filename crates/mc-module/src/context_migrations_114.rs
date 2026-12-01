@@ -252,6 +252,9 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
              reach INTEGER NOT NULL DEFAULT 0 CHECK (reach IN (0, 1, 2)),
              -- Rows the fence dropped while the chat was being deleted.
              fenced_writes INTEGER NOT NULL DEFAULT 0,
+             -- 0 for a row a move brought, until the chat's first Setup
+             -- here confirms or corrects its agent; 1 otherwise.
+             confirmed INTEGER NOT NULL DEFAULT 1 CHECK (confirmed IN (0, 1)),
              PRIMARY KEY (runner, harness, session)
          );
          CREATE INDEX idx_session_agent_agent_id ON session_agent (agent_id);
