@@ -132,31 +132,6 @@ fn every_listed_table_exists_and_its_scope_fits_its_columns() {
     }
 }
 
-/// Every column of a table the delete covers that names an agent is read
-/// by the decision, so a chat with a row of another agent is left stored. A
-/// new such column fails here until it is listed in
-/// [`crate::retire::decide::AGENT_COLUMNS`].
-#[test]
-fn every_agent_column_of_a_deleted_table_is_read_by_the_decision() {
-    let conn = ContextDb::fresh_in_memory();
-    let mut missing = Vec::new();
-    for table in DELETED {
-        for column in columns(&conn, table.name) {
-            if column.ends_with("agent_id")
-                && !crate::retire::decide::AGENT_COLUMNS
-                    .iter()
-                    .any(|(t, c)| *t == table.name && *c == column)
-            {
-                missing.push(format!("{}.{column}", table.name));
-            }
-        }
-    }
-    assert!(
-        missing.is_empty(),
-        "agent id columns the decision does not read: {missing:?}"
-    );
-}
-
 /// Every table of this build's schema with a column that names a chat is
 /// known to the retire: deleted from, kept, or its own. Otherwise every
 /// retire would leave every chat stored (`unknown_table`).

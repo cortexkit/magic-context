@@ -1,6 +1,6 @@
-//! The retire's records: `session_agent` (the agent each chat was stamped
-//! for at its Setup), `retire_chats` (what a retire decided for a chat id)
-//! and `retire_agents` (agents whose retire is settled on this computer).
+//! The retire's records: `session_agent` (the agent each chat was started
+//! under, as its Setup named it; written once and never changed) and
+//! `retire_chats` (what a retire decided for a chat id).
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -33,10 +33,11 @@ pub(crate) struct Row {
     pub role: Role,
 }
 
-/// Record `row`, the agent a chat's Setup names, unless the chat has a stamp
-/// already; an existing stamp is never changed (a stamp naming another
-/// agent is what leaves a chat stored at a retire). Returns whether a row was
-/// added.
+/// Record `row`, the agent a chat's Setup names, unless the chat has a
+/// record already. A record is written once and never changed or deleted:
+/// it is the module's own fact of who started the chat, and one that names
+/// another agent than Entorhinal's list keeps the chat stored. Returns
+/// whether a row was added.
 pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Result<bool> {
     // An empty or blank agent id names no agent, and an empty runner,
     // harness or chat id names no chat: never record them.
@@ -64,78 +65,6 @@ pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Res
         now_ms
     ])
     .map(|added| added == 1)
-}
-
-/// Every stamped agent whose retire is not settled here, with the earliest
-/// time a check saw it retired, if one did (for display only).
-pub(crate) fn stamped_agents(conn: &Connection) -> rusqlite::Result<Vec<(String, Option<i64>)>> {
-    conn.prepare(
-        "SELECT agent_id, MIN(gone_seen_at) FROM session_agent
-          WHERE agent_id NOT IN (SELECT agent_id FROM retire_agents)
-          GROUP BY agent_id ORDER BY agent_id",
-    )?
-    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-    .collect()
-}
-
-/// Whether `agent`'s retire is settled here.
-pub(crate) fn settled(conn: &Connection, agent: &str) -> rusqlite::Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM retire_agents WHERE agent_id = ?1)",
-        [agent],
-        |row| row.get(0),
-    )
-}
-
-/// Record that `agent`'s retire is settled here, when no chat of it is
-/// still being deleted. Returns whether it was recorded.
-pub(crate) fn settle(conn: &Connection, agent: &str, now_ms: i64) -> rusqlite::Result<bool> {
-    conn.execute(
-        "INSERT OR IGNORE INTO retire_agents (agent_id, settled_at)
-         SELECT ?1, ?2 WHERE NOT EXISTS (
-             SELECT 1 FROM retire_chats WHERE agent_id = ?1 AND state = 'deleting')",
-        params![agent, now_ms],
-    )
-    .map(|added| added == 1)
-}
-
-/// Record, for people to read, that a check saw `agent` retired at
-/// `now_ms`, keeping an earlier sighting.
-pub(crate) fn mark_gone(conn: &Connection, agent: &str, now_ms: i64) -> rusqlite::Result<usize> {
-    conn.execute(
-        "UPDATE session_agent SET gone_seen_at = ?2
-          WHERE agent_id = ?1 AND gone_seen_at IS NULL",
-        params![agent, now_ms],
-    )
-}
-
-/// Forget a sighting of `agent` retired: Entorhinal answered otherwise.
-pub(crate) fn clear_gone(conn: &Connection, agent: &str) -> rusqlite::Result<usize> {
-    conn.execute(
-        "UPDATE session_agent SET gone_seen_at = NULL
-          WHERE agent_id = ?1 AND gone_seen_at IS NOT NULL",
-        [agent],
-    )
-}
-
-/// `agent` was merged into `into`: its stamped chats are `into`'s now. A
-/// chat a retire decided about keeps the agent it was decided for.
-pub(crate) fn repoint(conn: &Connection, agent: &str, into: &str) -> rusqlite::Result<usize> {
-    if !super::usable_agent(into) {
-        return Ok(0);
-    }
-    conn.execute(
-        "UPDATE session_agent SET agent_id = ?2, gone_seen_at = NULL
-          WHERE agent_id = ?1 AND session NOT IN (SELECT session FROM retire_chats)",
-        params![agent, into],
-    )
-}
-
-/// The chat ids stamped for `agent`.
-pub(crate) fn stamped_sessions(conn: &Connection, agent: &str) -> rusqlite::Result<Vec<String>> {
-    conn.prepare("SELECT DISTINCT session FROM session_agent WHERE agent_id = ?1 ORDER BY session")?
-        .query_map([agent], |row| row.get(0))?
-        .collect()
 }
 
 /// Every stamp of chat id `session`: `(runner, harness, agent_id)`.

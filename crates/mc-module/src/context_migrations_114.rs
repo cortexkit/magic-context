@@ -1,7 +1,6 @@
-//! Migration 114: `session_agent`, the agent each chat was stamped for at
-//! its Setup; `retire_chats`, what a retire decided for a chat id;
-//! `retire_agents`, agents whose retire is settled on this computer; and the
-//! one list of the fence that keeps a chat's rows from being written while a
+//! Migration 114: `session_agent`, the agent each chat was started under,
+//! as its Setup named it; `retire_chats`, what a retire decided for a chat
+//! id; and the one list of the fence that keeps a chat's rows from being written while a
 //! retire deletes it ([`crate::retire`]).
 //!
 //! The fence's triggers cost every live write of every chat (they nearly
@@ -196,7 +195,10 @@ fn excerpt_fence_sql(name: &str, on: &str) -> String {
     )
 }
 
-/// `session_agent`, the agent each chat was stamped for at its Setup, and
+/// The tables migration 114 creates, which its rollback drops.
+pub(crate) const TABLES: &[&str] = &["session_agent", "retire_chats"];
+
+/// `session_agent`, the agent each chat was started under, and
 /// `retire_chats`, what a retire decided for a chat id. The fence is not
 /// created here ([`create_fence`]).
 pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
@@ -209,9 +211,6 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
              -- A record only: no code decides anything by it.
              role TEXT NOT NULL CHECK (role IN ('head', 'delegated')),
              first_seen_at INTEGER NOT NULL,
-             -- When a check first saw the agent retired, for people to read;
-             -- the proof itself is kept in memory on a monotonic clock.
-             gone_seen_at INTEGER,
              PRIMARY KEY (runner, harness, session)
          );
          CREATE INDEX idx_session_agent_agent_id ON session_agent (agent_id);
@@ -237,14 +236,6 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
              -- to discard once the chat is deleted; a JSON array, null when
              -- none is left.
              discards TEXT
-         );
-         -- Agents whose retire is settled on this computer: a complete list of
-         -- their chats was read and every one is deleted or left stored. A
-         -- retired agent can no longer move, so no chat of it arrives later,
-         -- and the check does not ask about it again.
-         CREATE TABLE retire_agents (
-             agent_id TEXT PRIMARY KEY CHECK (length(trim(agent_id)) > 0),
-             settled_at INTEGER NOT NULL
          );",
     )
 }

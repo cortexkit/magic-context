@@ -119,8 +119,7 @@ pub fn check_rollback_context_114_with(path: &Path, give_up_deleted: bool) -> Re
 
 /// Downgrade an existing store from schema 114 to 113, returning the number
 /// of `session_agent` rows dropped. Everything the retire feature wrote to
-/// the store goes: its three tables (`session_agent`, `retire_chats`,
-/// `retire_agents`) with their indexes, the fence triggers on the chat
+/// the store goes: its tables ([`retire_114::TABLES`]) with their indexes, the fence triggers on the chat
 /// tables when a delete left them, and its records in
 /// `schema_migrations_meta` (saved scrub ids). A 113 build reads none of
 /// them, and a later 114 build starts the feature afresh. Every program
@@ -150,7 +149,7 @@ pub fn rollback_context_114_with(path: &Path, give_up_deleted: bool) -> Result<i
         tx.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{trigger}\""))
             .map_err(|error| error.to_string())?;
     }
-    for table in ["session_agent", "retire_chats", "retire_agents"] {
+    for table in retire_114::TABLES {
         tx.execute_batch(&format!("DROP TABLE {table}"))
             .map_err(|error| error.to_string())?;
     }
@@ -177,7 +176,7 @@ fn check_rollback_114(conn: &Connection, give_up_deleted: bool) -> Result<(), St
     if found != SESSION_AGENT_VERSION {
         return Err(format!("expected schema version 114, found {found}"));
     }
-    for table in ["session_agent", "retire_chats", "retire_agents"] {
+    for table in retire_114::TABLES {
         let has_table: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema

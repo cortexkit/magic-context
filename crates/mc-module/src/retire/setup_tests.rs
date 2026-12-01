@@ -297,7 +297,7 @@ async fn a_deleted_chat_id_is_refused_at_every_later_setup() {
         Ok(json!({"incarnation": "0123456789abcdef", "next_cursor": null, "sessions": []})),
     );
     let retire = module.retire().unwrap();
-    retire.delete_agent(AGENT).await;
+    super::support_tests::delete_recorded(&retire, AGENT).await;
     assert!(f.rows().is_empty());
     assert_eq!(
         f.states(),

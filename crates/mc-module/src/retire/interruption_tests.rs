@@ -10,7 +10,7 @@ use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::Connection;
 
 use super::fixture_tests::{dump, seed_session, GONE, HARNESS, OTHER};
-use super::support_tests::{keep_state, Scripted, TestHost};
+use super::support_tests::{keep_state, TestHost};
 use crate::retire::rows::{self, Role, Row};
 use crate::retire::Retire;
 
@@ -61,8 +61,8 @@ fn copy_fixture(base: &std::path::Path, dir: &std::path::Path) {
 
 fn normalize(map: &mut BTreeMap<String, Vec<String>>) {
     // The retire's own records carry times; their state is asserted apart.
-    for table in ["session_agent", "retire_chats", "retire_agents"] {
-        map.remove(table);
+    for table in crate::context_migrations::retire_114::TABLES {
+        map.remove(*table);
     }
     for table in ["replica_outbox", "replica_ids"] {
         if let Some(rows) = map.get_mut(table) {
@@ -94,8 +94,8 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
             false
         }));
     }
-    let reference = Retire::new(Arc::new(Scripted::default()), Arc::clone(&reference_host));
-    reference.delete_agent(OLD).await;
+    let reference = Retire::new(Arc::clone(&reference_host));
+    super::support_tests::delete_recorded(&reference, OLD).await;
     let total = commits.load(Ordering::SeqCst);
     {
         let mut conn = reference_host.conn.lock().unwrap();
@@ -127,9 +127,7 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
                 seen_hook.fetch_add(1, Ordering::SeqCst) + 1 == cut
             }));
         }
-        Retire::new(Arc::new(Scripted::default()), Arc::clone(&host))
-            .delete_agent(OLD)
-            .await;
+        super::support_tests::delete_recorded(&Retire::new(Arc::clone(&host)), OLD).await;
         {
             let mut conn = host.conn.lock().unwrap();
             let _ = conn.commit_hook(None::<fn() -> bool>);
@@ -151,7 +149,7 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
             let mut conn = restarted.conn.lock().unwrap();
             crate::context_migrations::retire_114::settle(&mut conn).unwrap();
         }
-        Retire::new(Arc::new(Scripted::default()), Arc::clone(&restarted))
+        Retire::new(Arc::clone(&restarted))
             .resume()
             .await;
         assert_eq!(
@@ -197,7 +195,7 @@ async fn a_retire_cut_between_the_stores_resumes_and_clears_sessions_db() {
     let host = Arc::new(TestHost::new(conn, dir.path()));
     keep_state(&host.store, &key);
     assert!(host.store.memory_context(&key).is_some());
-    Retire::new(Arc::new(Scripted::default()), Arc::clone(&host))
+    Retire::new(Arc::clone(&host))
         .resume()
         .await;
     assert!(host.store.memory_context(&key).is_none());

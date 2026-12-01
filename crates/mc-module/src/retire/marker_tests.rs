@@ -11,7 +11,7 @@ use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::{params, Connection};
 
 use super::fixture_tests::{seed_session, store, AGENT, GONE, HARNESS, OTHER};
-use super::support_tests::{keep_state, Scripted, TestHost};
+use super::support_tests::{keep_state, TestHost};
 use crate::retire::rows::{self, Role, Row};
 use crate::retire::tables::{Scope, DELETED};
 use crate::retire::Retire;
@@ -203,8 +203,8 @@ async fn no_marker_in_the_text_columns_of_the_chats_context_rows_is_left_in_eith
     assert!(!holding(&sessions).is_empty());
     assert!(holding(&host.conn.lock().unwrap()).len() > 30);
 
-    let retire = Retire::new(Arc::new(Scripted::default()), Arc::clone(&host));
-    retire.delete_agent(AGENT).await;
+    let retire = Retire::new(Arc::clone(&host));
+    super::support_tests::delete_recorded(&retire, AGENT).await;
     assert_eq!(
         rows::decided(&host.conn.lock().unwrap(), GONE)
             .unwrap()

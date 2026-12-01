@@ -7,11 +7,10 @@ use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::Connection;
 
 use super::fixture_tests::{seed_row, seed_session, store, GONE, HARNESS};
-use super::support_tests::{keep_state, Scripted, TestHost};
+use super::support_tests::{keep_state, TestHost};
 use crate::context_migrations::retire_114::FENCED;
 use crate::retire::rows::{self, Role, Row};
-use crate::retire::wire::Resolution;
-use crate::retire::{Retire, REPEAT_AFTER};
+use crate::retire::Retire;
 
 /// The retired agent: the agent the fixture's observations name.
 const AGENT: &str = super::fixture_tests::AGENT;
@@ -253,7 +252,7 @@ fn the_message_indexer_writes_no_text_for_a_chat_being_deleted() {
     assert!(fenced_writes(&conn) > 0);
 }
 
-/// Through the whole check: a write that lands between `deleting` and the
+/// Through the whole delete: a write that lands between `deleting` and the
 /// end of the wait (an in-flight job) is dropped and counted, and a delete
 /// with no such writer counts none, so the trigger is only a backstop.
 #[tokio::test(start_paused = true)]
@@ -272,15 +271,8 @@ async fn the_fence_is_a_backstop_that_fires_only_for_a_forced_late_write() {
                 seed_row(conn, "tags", GONE, HARNESS, 77).unwrap();
             }));
         }
-        let registry = Arc::new(Scripted::default());
-        registry.answer(AGENT, [Resolution::Deleted]);
-        let retire = Retire::new(Arc::clone(&registry), Arc::clone(&host));
-        retire.check().await;
-        tokio::time::advance(REPEAT_AFTER).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        retire.step().await;
+        let retire = Retire::new(Arc::clone(&host));
+        super::support_tests::delete_recorded(&retire, AGENT).await;
         let conn = host.conn.lock().unwrap();
         assert_eq!(count(&conn, "compartments"), 0, "late: {late}");
         assert_eq!(count(&conn, "tags"), 0, "late: {late}");

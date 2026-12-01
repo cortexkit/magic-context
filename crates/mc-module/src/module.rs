@@ -1300,12 +1300,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         })
     }
 
-    /// Delete retired agents' chat data ([`crate::retire`]): check the
-    /// agents stamped at Setup and the retired agents Entorhinal lists, at
+    /// Delete retired agents' chat data ([`crate::retire`]): a round at
     /// start and whenever Entorhinal's agent-identity marker on `bus`
-    /// changes; a retire proven by two answers reads the agent's chats from
-    /// Entorhinal then. Without `context.db` nothing runs. Keep the returned
-    /// handle until shutdown to keep following the marker.
+    /// changes. Without `context.db` nothing runs. Keep the returned handle
+    /// until shutdown to keep following the marker.
     pub fn spawn_retire(&self, bus: Arc<crate::bus::Bus>) -> Option<MarkerTask> {
         let retire = self.retire()?;
         tokio::spawn(Arc::clone(&retire).run());
@@ -1432,19 +1430,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         })
     }
 
-    /// The retire check over this module's stores, workers and Entorhinal.
-    pub(crate) fn retire(
-        &self,
-    ) -> Option<
-        Arc<crate::retire::Retire<crate::retire::wire::Entorhinal<C>, crate::retire::ModuleHost>>,
-    > {
+    /// The retire over this module's stores and workers.
+    pub(crate) fn retire(&self) -> Option<Arc<crate::retire::Retire<crate::retire::ModuleHost>>> {
         let host = self.retire_host()?;
-        Some(crate::retire::Retire::new(
-            crate::retire::wire::Entorhinal {
-                client: Arc::clone(&self.inner.client),
-            },
-            host,
-        ))
+        Some(crate::retire::Retire::new(host))
     }
 
     /// Whether the watch on Entorhinal's change markers is up.

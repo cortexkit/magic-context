@@ -22,7 +22,7 @@ const DISPOSITIONS: &[&str] = &[
     "cleared",
     // Rows stay as the project's property or bookkeeping.
     "kept",
-    // The retire's own records (session_agent, retire_chats, retire_agents).
+    // The retire's own records (session_agent, retire_chats).
     "own",
     // Holds nothing of any chat.
     "unrelated",
@@ -322,7 +322,6 @@ fn regenerate(stores: &[(&str, &Connection)]) -> String {
     const SPECIAL: &[(&str, &str, &str)] = &[
         ("context", "session_agent", "own|the agent each chat was stamped for at its Setup; ids only"),
         ("context", "retire_chats", "own|what a retire decided for a chat id; ids and a reason only"),
-        ("context", "retire_agents", "own|agents whose retire is settled on this computer; ids only"),
         ("context", "replica_outbox", "cleared|a sent change of a deleted observation loses its snapshot; tombstones stay"),
         ("context", "replica_passed", "cleared|an arrival passed over for a deleted observation goes"),
         ("context", "rescore_snapshots", "cleared|loses the chat's entries; goes when it named only the chat"),

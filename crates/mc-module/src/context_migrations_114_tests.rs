@@ -71,7 +71,7 @@ fn schema(conn: &Connection) -> Vec<String> {
 }
 
 #[test]
-fn migration_114_adds_three_tables_and_their_indexes_and_no_fence() {
+fn migration_114_adds_its_tables_and_their_indexes_and_no_fence() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("context.db");
     let mut conn = store_at_113(&path);
@@ -86,10 +86,8 @@ fn migration_114_adds_three_tables_and_their_indexes_and_no_fence() {
         "index idx_session_agent_session".to_owned(),
         "index sqlite_autoindex_session_agent_1".to_owned(),
         "index sqlite_autoindex_retire_chats_1".to_owned(),
-        "index sqlite_autoindex_retire_agents_1".to_owned(),
         "table session_agent".to_owned(),
         "table retire_chats".to_owned(),
-        "table retire_agents".to_owned(),
     ];
     expected.sort();
     assert_eq!(added, expected);
@@ -157,7 +155,6 @@ fn migration_114_fresh_store_has_the_session_agent_schema() {
                 "agent_id TEXT 1  0",
                 "role TEXT 1  0",
                 "first_seen_at INTEGER 1  0",
-                "gone_seen_at INTEGER 0  0",
             ]
         );
         let index = conn
@@ -229,7 +226,6 @@ fn rollback_114_removes_the_table_its_fences_and_every_retire_record_and_nothing
              VALUES ('thalamus', 'opencode', 'ses_1', 'agent_1', 'head', 5);
          INSERT INTO retire_chats (session, agent_id, state, state_at)
              VALUES ('ses_2', 'agent_1', 'deleted', 6);
-         INSERT INTO retire_agents (agent_id, settled_at) VALUES ('agent_1', 7);
          INSERT INTO schema_migrations_meta (key, value) VALUES
              ('retire_scrub:[\"s1\"]', '{}');",
     )

@@ -12,7 +12,6 @@ use tokio::sync::Notify;
 
 use super::*;
 use crate::agent_data::gate::Retired;
-use crate::retire::tests::support_tests::Scripted;
 
 const AGENT: &str = "agent-retired-move";
 
@@ -127,11 +126,8 @@ async fn a_move_that_started_first_keeps_the_chat_from_a_retire() {
     let moving = tokio::spawn(async move { source::prepare(&host, CUT, &names).await });
     paused.notified().await;
 
-    let retire = crate::retire::Retire::new(
-        Arc::new(Scripted::default()),
-        f.module.retire_host().unwrap(),
-    );
-    retire.delete_agent(AGENT).await;
+    let retire = crate::retire::Retire::new(f.module.retire_host().unwrap());
+    retire.delete_chat(AGENT, "s1").await.unwrap();
     assert_eq!(
         decided(&f),
         None,

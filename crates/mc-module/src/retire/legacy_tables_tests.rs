@@ -9,7 +9,7 @@ use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::Connection;
 
 use super::fixture_tests::{add_legacy_tables, seed_session, store, AGENT, GONE, HARNESS, OTHER};
-use super::support_tests::{keep_state, Scripted, TestHost};
+use super::support_tests::{keep_state, TestHost};
 use crate::retire::rows::{self, Role, Row};
 use crate::retire::Retire;
 
@@ -89,8 +89,8 @@ async fn a_retire_deletes_on_a_store_with_the_historic_tables_and_on_one_without
         });
         let host = Arc::new(TestHost::new(conn, dir.path()));
         keep_state(&host.store, &SessionRef::new(RUNNER, HARNESS, GONE));
-        let retire = Retire::new(Arc::new(Scripted::default()), Arc::clone(&host));
-        retire.delete_agent(AGENT).await;
+        let retire = Retire::new(Arc::clone(&host));
+        super::support_tests::delete_recorded(&retire, AGENT).await;
         let conn = host.conn.lock().unwrap();
         assert_eq!(
             rows::decided(&conn, GONE)

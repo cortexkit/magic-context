@@ -444,7 +444,7 @@ pub(crate) fn dump(conn: &Connection) -> BTreeMap<String, Vec<String>> {
 }
 
 /// The retire's own records, which a decision writes.
-const RETIRE_TABLES: &[&str] = &["retire_chats", "retire_agents"];
+const RETIRE_TABLES: &[&str] = &["retire_chats"];
 
 /// [`dump`] without the retire's own records.
 pub(crate) fn dump_without_retire(conn: &Connection) -> BTreeMap<String, Vec<String>> {

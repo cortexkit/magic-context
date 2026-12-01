@@ -1,14 +1,6 @@
-//! Tests of the retire: the check's guards, the decision, the delete and
-//! the Setup write.
+//! Tests of the retire: the delete, the record a Setup writes, and what
+//! the retire touches around them.
 
-#[path = "calls_tests.rs"]
-mod calls_tests;
-#[path = "check_tests.rs"]
-mod check_tests;
-#[path = "closing_round_tests.rs"]
-mod closing_round_tests;
-#[path = "decide_tests.rs"]
-mod decide_tests;
 #[path = "delete_tests.rs"]
 mod delete_tests;
 #[path = "engram_tests.rs"]
@@ -27,6 +19,8 @@ mod interruption_tests;
 mod legacy_tables_tests;
 #[path = "marker_tests.rs"]
 mod marker_tests;
+#[path = "record_tests.rs"]
+mod record_tests;
 #[path = "replica_tests.rs"]
 mod replica_tests;
 #[path = "rescore_tests.rs"]
@@ -43,8 +37,6 @@ mod setup_tests;
 pub(crate) mod support_tests;
 #[path = "tables_tests.rs"]
 mod tables_tests;
-#[path = "wire_tests.rs"]
-mod wire_tests;
 
 thread_local! {
     static SETUP_QUEUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

@@ -493,7 +493,7 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
         // notice is in flight. The delete waits for the worker.
         let deleting = tokio::spawn({
             let retire = Arc::clone(&retire);
-            async move { retire.delete_agent(AGENT).await }
+            async move { super::support_tests::delete_recorded(&retire, AGENT).await }
         });
         // The retire holds the chat id first, then waits for its work.
         while retire.host.gate.retired(&key.session).is_none() {
@@ -597,7 +597,7 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
         // delete waits for the summary run to end.
         let deleting = tokio::spawn({
             let retire = Arc::clone(&retire);
-            async move { retire.delete_agent(AGENT).await }
+            async move { super::support_tests::delete_recorded(&retire, AGENT).await }
         });
         // The retire holds the chat id first, then waits for its work.
         while retire.host.gate.retired(&key.session).is_none() {

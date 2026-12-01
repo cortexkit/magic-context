@@ -8,7 +8,7 @@ use cortexkit_role_compaction::read::SessionRef;
 use serde_json::{json, Value};
 
 use super::fixture_tests::{seed_session, store, AGENT, GONE, HARNESS, OTHER};
-use super::support_tests::{keep_state, Scripted, TestHost};
+use super::support_tests::{keep_state, TestHost};
 use crate::client::DoorRefusal;
 use crate::retire::rows::{self, Role, Row};
 use crate::retire::{discard_outcome, engram_ref, Discard, Retire};
@@ -26,7 +26,7 @@ fn refusal(code: &str) -> DoorRefusal {
 /// The retired chat held in `sessions.db` under one runner and stamped
 /// under another harness, already deleted.
 async fn deleted() -> (
-    Arc<Retire<Arc<Scripted>, Arc<TestHost>>>,
+    Arc<Retire<Arc<TestHost>>>,
     Arc<TestHost>,
     tempfile::TempDir,
 ) {
@@ -49,8 +49,8 @@ async fn deleted() -> (
     }
     let host = Arc::new(TestHost::new(conn, dir.path()));
     keep_state(&host.store, &SessionRef::new(RUNNER, HARNESS, GONE));
-    let retire = Retire::new(Arc::new(Scripted::default()), Arc::clone(&host));
-    retire.delete_agent(AGENT).await;
+    let retire = Retire::new(Arc::clone(&host));
+    super::support_tests::delete_recorded(&retire, AGENT).await;
     assert_eq!(
         rows::decided(&host.conn.lock().unwrap(), GONE)
             .unwrap()
@@ -171,11 +171,16 @@ async fn a_chat_left_stored_is_never_discarded() {
         )
         .unwrap();
     }
+    // A table this build does not know leaves the chat stored.
+    conn.execute_batch("CREATE TABLE mystery (session_id TEXT)").unwrap();
+    let before = super::fixture_tests::dump_without_retire(&conn);
     let host = Arc::new(TestHost::new(conn, dir.path()));
-    let registry = Arc::new(Scripted::default());
-    registry.answer("agent-live", [crate::retire::wire::Resolution::Live]);
-    let retire = Retire::new(registry, Arc::clone(&host));
-    retire.delete_agent(AGENT).await;
+    let retire = Retire::new(Arc::clone(&host));
+    super::support_tests::delete_recorded(&retire, AGENT).await;
+    assert_eq!(
+        super::fixture_tests::dump_without_retire(&host.conn.lock().unwrap()),
+        before
+    );
     retire.discard_pending().await;
     assert!(pending(&host).is_empty());
     assert!(host.discarded.lock().unwrap().is_empty());

@@ -2,7 +2,7 @@
 
 Same wire format as v3, from a ck-mc whose `context.db` is at schema version
 114. The tables that version adds for deleting a retired agent's chats
-(`session_agent`, `retire_chats`, `retire_agents`) are not part of a moved
+(`session_agent`, `retire_chats`) are not part of a moved
 session; the receiver records a chat for its agent at its first Setup there.
 A chat whose data a retire is deleting or deleted is not moved: prepare
 refuses it `not_exportable` (`unavailable` while the retire is still
