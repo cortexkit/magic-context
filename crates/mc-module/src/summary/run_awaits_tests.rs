@@ -267,6 +267,66 @@ fn wait(error: SummaryError) -> AccountWait {
 }
 
 #[tokio::test(start_paused = true)]
+async fn send_reply_contract_paused_account_run_keeps_the_account_wait() {
+    let resume = (now_ms() + 120_000) as u64;
+    let mut status = RunStatus::new(states::PAUSED);
+    status.reason = Some("account_limit".to_owned().into());
+    status.resume_not_before_ms = Some(resume);
+    let mut waits = Vec::new();
+    for state in ["active", "paused"] {
+        let client = Runner::waiting(status.clone());
+        client
+            .send_answers
+            .lock()
+            .unwrap()
+            .push_back(Ok(SendReply::new(state)
+                .with_run_id("r1")
+                .with_pause_reason("account_limit")));
+        let start = tokio::time::Instant::now();
+        let refusal = wait(send_error(&client, SendKind::TurnTwo).await);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(*client.polled_ids.lock().unwrap(), ["r1"]);
+        assert_eq!(*client.cancelled.lock().unwrap(), 1);
+        assert_eq!(*client.sends.lock().unwrap(), 1);
+        assert_eq!(refusal.code, "account_limit_exhausted");
+        assert_eq!(refusal.send, SendKind::TurnTwo);
+        assert_eq!(refusal.until_ms, resume as i64);
+        assert!(refusal.refusal.is_some());
+        waits.push(refusal);
+    }
+    // Both waits have the same record apart from the wall-clock arrival time.
+    waits[1].at_ms = waits[0].at_ms;
+    assert_eq!(waits[0], waits[1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_reply_contract_paused_person_run_is_cancelled_at_the_deadline() {
+    let mut status: RunStatus = sample(AWAITS, "auth-required.after.run.status.json");
+    status.state = states::PAUSED.into();
+    let code = status.error.as_ref().unwrap().provider_code.clone();
+    let client = Runner::waiting(status);
+    client
+        .send_answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(SendReply::new("paused")
+            .with_run_id("r1")
+            .with_pause_reason("auth_required")));
+    let start = tokio::time::Instant::now();
+    let refusal = wait(send_error(&client, SendKind::FactCheck).await);
+    assert_eq!(start.elapsed(), Duration::from_secs(2));
+    assert_eq!(*client.sends.lock().unwrap(), 1);
+    assert_eq!(*client.cancelled.lock().unwrap(), 1);
+    assert_eq!(refusal.code, code);
+    assert_eq!(refusal.send, SendKind::FactCheck);
+    assert!(refusal.refusal.is_none());
+    assert_eq!(
+        refusal.until_ms - refusal.at_ms,
+        super::super::account_wait::DEFAULT_WAIT_MS
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn run_awaits_person_status_never_counts_a_summary_failure() {
     for state in [states::PAUSED, states::ACTIVE] {
         for cancels in [true, false] {

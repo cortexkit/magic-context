@@ -404,7 +404,7 @@ async fn each_paid_summary_request_has_one_distinct_usage_id() {
     first.memory_enabled = true;
     first.emergency = true;
     let mut client = Client::new(vec![active()], vec![]);
-    client.lose_first_ack = true;
+    client.lose_ack_at = Some(1);
     client.reports_usage = true;
     let client = std::sync::Arc::new(client);
     let writer = crate::search::background::Background::new(
@@ -532,13 +532,170 @@ async fn lost_turn_two_ack_keeps_the_original_reservations() {
     use crate::summary::run::never_ran_tests::{active, Client};
     let (_dir, db, job) = store_with_candidates();
     let mut client = Client::new(vec![active()], vec![]);
-    client.lose_first_ack = true;
+    client.lose_ack_at = Some(1);
     let outcome = run(&client, &db, &job).await;
     assert!(matches!(outcome, Outcome::InFlight), "{outcome:?}");
     let (facts, stages) = ledger(&db);
     let send = client.sends.lock().unwrap()[0].1.send_id.clone();
     assert_eq!(facts, vec![("in_flight".into(), 0, Some(send)); 2]);
     assert_eq!(stages, ["sending"]);
+}
+
+fn assert_recovery_applied_once(db: &ContextDb) {
+    assert_eq!(
+        ledger(db),
+        (
+            vec![("applied".into(), 0, None); 2],
+            vec!["resolved".into()]
+        )
+    );
+    db.with_connection(|conn| {
+        let receipts: Vec<(i64, String)> = conn
+            .prepare("SELECT fact_id, json_extract(receipt_json, '$.state') FROM memory_decision_receipts ORDER BY fact_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(receipts, [(1, "applied".into()), (2, "applied".into())]);
+    });
+}
+
+fn assert_same_send(
+    first: &(Child, cortexkit_role_llm_runner::send::SendRequest),
+    repeated: &(Child, cortexkit_role_llm_runner::send::SendRequest),
+) {
+    assert_eq!(first.0, repeated.0);
+    assert_eq!(
+        serde_json::to_vec(&first.1).unwrap(),
+        serde_json::to_vec(&repeated.1).unwrap()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_reply_contract_recovered_turn_two_applies_the_paused_runs_reply_once() {
+    use crate::summary::run::never_ran_tests::{
+        active, completed, restart_reply, restart_result, Client,
+    };
+    let (_dir, db, job) = store_with_candidates();
+    let mut before = Client::new(vec![active()], vec![]);
+    before.lose_ack_at = Some(1);
+    assert_eq!(run(&before, &db, &job).await, Outcome::InFlight);
+    assert_eq!(ledger(&db).1, ["sending"]);
+
+    let reply = json!({"result": {"step": "turn_two", "decisions": [
+        {"fact_id": 1, "action": "new", "check": "new fact"},
+        {"fact_id": 2, "action": "new", "check": "new fact"}
+    ]}})
+    .to_string();
+    let after = Client::new(
+        vec![restart_reply()],
+        vec![restart_result(), completed(reply)],
+    );
+    assert_eq!(recover(&after, &db, &job).await.unwrap(), None);
+    assert_recovery_applied_once(&db);
+    assert_eq!(recover(&after, &db, &job).await.unwrap(), None);
+    assert_recovery_applied_once(&db);
+    let sends = after.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_same_send(&before.sends.lock().unwrap()[0], &sends[0]);
+    assert_eq!(*after.reads.lock().unwrap(), ["run", "run"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_reply_contract_recovered_fact_check_applies_the_paused_runs_verdict_once() {
+    use crate::summary::run::never_ran_tests::{
+        active, completed, restart_reply, restart_result, Client,
+    };
+    use cortexkit_role_llm_runner::send::SendReply;
+    let (_dir, db, job) = store_with_candidates();
+    let evidence = "Releases do not need one reviewer any more.";
+    let kept = "Release notes go in the changelog.";
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO memories(id, level, owner_id, category, origin_category, content, normalized_hash,
+                 first_seen_at, created_at, updated_at, last_seen_at)
+             VALUES (42, 'project', 'project', 'swe:constraint', 'CONSTRAINTS', ?1, 'old', 1, 1, 1, 1)",
+            [format!("Releases need one reviewer.\n{kept}")],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO memory_fact_blocks(publication_id, source_session_id, start_ordinal, end_ordinal, role, parts_json, joined_text)
+             VALUES (?1, 'head', 1, 1, 'user', ?2, ?3)",
+            params![job.continuation.publication_id, json!([evidence]).to_string(), evidence],
+        ).unwrap();
+        conn.execute_batch(
+            "INSERT INTO memory_fact_block_links(fact_id, block_id) VALUES (1, 1);
+             UPDATE memory_pending_facts SET anchor_known = 1 WHERE id = 1;",
+        ).unwrap();
+    });
+    let reply = json!({"result": {"step": "turn_two", "decisions": [
+        {"fact_id": 1, "action": "edit", "check": "remove an outdated rule", "target_id": 42,
+         "revision": 1, "removed": [{"memory_id": 42, "clause": 1, "block": 1, "excerpt": evidence}],
+         "kept": [{"memory_id": 42, "clause": 2}], "final_text": kept},
+        {"fact_id": 2, "action": "new", "check": "new fact"}
+    ]}}).to_string();
+    let mut before = Client::new(vec![active()], vec![completed(reply)]);
+    before.lose_ack_at = Some(2);
+    assert_eq!(run(&before, &db, &job).await, Outcome::InFlight);
+    assert_eq!(ledger(&db).1, ["replied"]);
+    let open_check: (String, String, Option<String>) = db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT check_key, state, reply_json FROM memory_check_attempts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(open_check.1, "in_flight");
+    assert!(open_check.2.is_none());
+    assert_eq!(before.sends.lock().unwrap()[1].1.send_id, open_check.0);
+
+    let disproof = r#"{"verdicts":[{"id":"[42,1,1]","verdict":"yes"}]}"#;
+    let kept_clause = r#"{"verdicts":[{"id":"[42,1,2]","verdict":"no"}]}"#;
+    let after = Client::new(
+        vec![
+            restart_reply(),
+            SendReply::new("active").with_run_id("kept-run"),
+        ],
+        vec![
+            restart_result(),
+            completed(disproof),
+            completed(kept_clause),
+        ],
+    );
+    assert_eq!(recover(&after, &db, &job).await.unwrap(), None);
+    let check: (String, Option<String>) = db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT state, reply_json FROM memory_check_attempts WHERE check_key = ?1",
+            [&open_check.0],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(check.0, "resolved");
+    assert_eq!(
+        serde_json::from_str::<Value>(&check.1.unwrap()).unwrap()["verdicts"],
+        json!([{"id": "[42,1,1]", "verdict": "yes"}])
+    );
+    assert_eq!(recover(&after, &db, &job).await.unwrap(), None);
+    assert_recovery_applied_once(&db);
+    let revised: (String, i64) = db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT content, revision FROM memories WHERE id = 42",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    });
+    assert_eq!(revised, (kept.into(), 2));
+    let sends = after.sends.lock().unwrap();
+    assert_eq!(
+        sends.len(),
+        2,
+        "only the reattached disproof and the next required check"
+    );
+    assert_same_send(&before.sends.lock().unwrap()[1], &sends[0]);
+    assert_eq!(*after.reads.lock().unwrap(), ["run", "run", "kept-run"]);
 }
 
 #[tokio::test(start_paused = true)]

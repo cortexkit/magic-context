@@ -15,12 +15,12 @@ use std::sync::Mutex;
 pub(crate) struct Client {
     base: account_wait_send_tests::Client,
     replies: Mutex<VecDeque<SendReply>>,
-    pub(crate) lose_first_ack: bool,
+    pub(crate) lose_ack_at: Option<usize>,
     pub(crate) confirms_cancel: bool,
     pub(crate) reports_usage: bool,
     results: Mutex<VecDeque<RunResult>>,
     pub(crate) sends: Mutex<Vec<(Child, SendRequest)>>,
-    reads: Mutex<Vec<String>>,
+    pub(crate) reads: Mutex<Vec<String>>,
     reports: Mutex<Vec<Outcome>>,
     pub(crate) report_bodies: Mutex<Vec<Value>>,
 }
@@ -31,7 +31,7 @@ impl Client {
         Self {
             base: account_wait_send_tests::Client::new(account_wait_send_tests::Answer::RefuseSend),
             replies: Mutex::new(replies.into()),
-            lose_first_ack: false,
+            lose_ack_at: None,
             confirms_cancel: false,
             reports_usage: false,
             results: Mutex::new(results.into()),
@@ -81,12 +81,12 @@ impl RunnerClient for Client {
         child: &Child,
         request: SendRequest,
     ) -> Result<SendReply, ClientError> {
-        let first = {
+        let send_number = {
             let mut sends = self.sends.lock().unwrap();
             sends.push((child.clone(), request));
-            sends.len() == 1
+            sends.len()
         };
-        if first && self.lose_first_ack {
+        if self.lose_ack_at == Some(send_number) {
             return Err(ClientError::unanswered(
                 "timeout receiving session.send reply",
             ));
@@ -190,6 +190,28 @@ pub(crate) fn active() -> SendReply {
     SendReply::new(states::ACTIVE).with_run_id("run")
 }
 
+pub(crate) fn restart_reply() -> SendReply {
+    SendReply::new("paused")
+        .with_run_id("run")
+        .with_pause_reason("restart")
+}
+
+pub(crate) fn restart_result() -> RunResult {
+    let mut result = RunResult::new("run", states::PAUSED);
+    result.reason = Some("restart".into());
+    result
+}
+
+pub(crate) fn completed(text: impl Into<String>) -> RunResult {
+    let mut result = RunResult::new("run", states::COMPLETED);
+    result.final_message = Some(FinalMessage {
+        ordinal: 1,
+        mid: "answer".into(),
+        text: text.into(),
+    });
+    result
+}
+
 fn child() -> Child {
     Child {
         session: SessionRef::new("runner", "pi", "summary-child"),
@@ -197,30 +219,216 @@ fn child() -> Child {
     }
 }
 
+fn direct_model(model: &ModelRef, send: SendKind) -> Model<'_> {
+    Model {
+        model,
+        decision_id: "decision",
+        output_tokens: 1_000,
+        system: "system",
+        deadline: tokio::time::Instant::now() + Duration::from_secs(60),
+        continuation: send != SendKind::TurnOne,
+        creates_child: send != SendKind::TurnTwo,
+        attribution: None,
+        keep_child: false,
+        cache_ttl: cortexkit_role_llm_runner::cache::Ttl::Short,
+        send,
+        plan: None,
+    }
+}
+
 async fn direct(client: &Client, send: SendKind) -> Result<Reply, SummaryError> {
-    let model = ModelRef::new("provider", "model");
     send_and_wait(
         client,
         &child(),
         "first",
         "prompt",
-        &Model {
-            model: &model,
-            decision_id: "decision",
-            output_tokens: 1_000,
-            system: "system",
-            deadline: tokio::time::Instant::now() + Duration::from_secs(60),
-            continuation: send != SendKind::TurnOne,
-            creates_child: send != SendKind::TurnTwo,
-            attribution: None,
-            keep_child: false,
-            cache_ttl: cortexkit_role_llm_runner::cache::Ttl::Short,
-            send,
-            plan: None,
-        },
+        &direct_model(&ModelRef::new("provider", "model"), send),
         &mut None,
     )
     .await
+}
+
+async fn recorded(client: &Client, send: SendKind) -> (Result<String, SummaryError>, ObservedSend) {
+    let mut observed = ObservedSend::default();
+    let reply = send_and_wait_recorded(
+        client,
+        &child(),
+        "first",
+        "prompt",
+        &direct_model(&ModelRef::new("provider", "model"), send),
+        &mut None,
+        &mut observed,
+    )
+    .await
+    .and_then(Ended::completed)
+    .map(|reply| reply.text);
+    (reply, observed)
+}
+
+const SEND_KINDS: [SendKind; 4] = [
+    SendKind::TurnOne,
+    SendKind::TurnTwo,
+    SendKind::FactCheck,
+    SendKind::Dream,
+];
+
+fn one_send(client: &Client) -> String {
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0].0, child());
+    serde_json::to_string(&sends[0].1).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_reply_contract_paused_run_resumes_for_each_send_kind() {
+    let mut results = Vec::new();
+    for kind in SEND_KINDS {
+        let client = Client::new(
+            vec![restart_reply()],
+            vec![restart_result(), completed("resumed")],
+        );
+        let (reply, observed) = recorded(&client, kind).await;
+        results.push((kind, client, reply, observed));
+    }
+    assert_eq!(
+        results
+            .iter()
+            .map(|(_, _, reply, _)| reply.as_deref())
+            .collect::<Vec<_>>(),
+        [Ok("resumed"); 4]
+    );
+    for (kind, client, _, observed) in results {
+        let active = Client::new(vec![active()], vec![restart_result(), completed("resumed")]);
+        assert_eq!(recorded(&active, kind).await.0.as_deref(), Ok("resumed"));
+        assert_eq!(one_send(&client), one_send(&active));
+        assert_eq!(*client.reads.lock().unwrap(), ["run", "run"], "{kind:?}");
+        assert!(
+            observed.accepted && observed.finished && !observed.never_delivered,
+            "{kind:?}"
+        );
+        assert_eq!(observed.run_id.as_deref(), Some("run"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_reply_contract_turn_one_follows_paused_run_after_a_lost_ack() {
+    let client = Client {
+        lose_ack_at: Some(1),
+        ..Client::new(vec![restart_reply()], vec![restart_result()])
+    };
+    assert!(run(&client, None, &account_wait_send_tests::job())
+        .await
+        .unwrap()
+        .is_some());
+    let sends = client.sends.lock().unwrap();
+    assert_eq!(sends.len(), 2);
+    assert_eq!(sends[0].0, sends[1].0);
+    assert_eq!(
+        serde_json::to_vec(&sends[0].1).unwrap(),
+        serde_json::to_vec(&sends[1].1).unwrap()
+    );
+    assert_eq!(*client.reads.lock().unwrap(), ["run", "run"]);
+    assert_eq!(*client.reports.lock().unwrap(), [Outcome::Completed]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_reply_contract_pending_without_a_run_resends_and_follows_the_paused_run() {
+    for kind in SEND_KINDS {
+        let mut pending = SendReply::new("pending");
+        pending.submission_id = Some("queued".into());
+        let client = Client::new(
+            vec![pending, restart_reply()],
+            vec![restart_result(), completed("resumed")],
+        );
+        let (reply, observed) = recorded(&client, kind).await;
+        assert_eq!(reply.as_deref(), Ok("resumed"), "{kind:?}");
+        let sends = client.sends.lock().unwrap();
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[0].0, sends[1].0);
+        assert_eq!(
+            serde_json::to_vec(&sends[0].1).unwrap(),
+            serde_json::to_vec(&sends[1].1).unwrap()
+        );
+        assert_eq!(*client.reads.lock().unwrap(), ["run", "run"]);
+        assert!(observed.accepted && !observed.never_delivered);
+        assert_eq!(observed.run_id.as_deref(), Some("run"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_reply_contract_non_run_states_are_refused() {
+    let mut paused_with_submission = SendReply::new("paused").with_pause_reason("restart");
+    paused_with_submission.submission_id = Some("queued".into());
+    for (answer, message) in [
+        (
+            SendReply::new("paused").with_pause_reason("restart"),
+            "the runner did not start a run: paused",
+        ),
+        (
+            paused_with_submission,
+            "the runner did not start a run: paused",
+        ),
+        (
+            SendReply::new("future_state").with_run_id("run"),
+            "the runner did not start a run: future_state",
+        ),
+        (
+            SendReply::new("completed").with_run_id("run"),
+            "the runner did not start a run: completed",
+        ),
+    ] {
+        let client = Client::new(vec![answer], vec![]);
+        let (reply, observed) = recorded(&client, SendKind::TurnOne).await;
+        assert_eq!(reply, Err(SummaryError::Failed(message.into())));
+        assert!(observed.never_delivered && !observed.accepted);
+        assert!(observed.run_id.is_none() && observed.submission_id.is_none());
+        assert!(client.reads.lock().unwrap().is_empty());
+        assert_eq!(client.sends.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn send_reply_contract_existing_run_states_keep_their_request_and_reads() {
+    // Pin the wire bytes so reply handling cannot change the identity of a
+    // send. Only dream sends carry the restart policy.
+    let expected_request = [
+        concat!(
+            r#"{"prompt":"prompt","send_id":"first","session_class":"summary","cache":{"ttl":"short","keep_warm":"off"},"#,
+            r#""retention_policy":{"keep":"none","archive_after_days":0,"backup":false,"request_dumps":false},"#,
+            r#""route_decision_id":"decision","generation":{"max_output_tokens":1000},"#,
+            r#""model":{"model":"model","provider":"provider"},"stop_when":{"max_steps":1},"system":"system","tools":[]}"#
+        ),
+        concat!(
+            r#"{"prompt":"prompt","send_id":"first","route_decision_id":"decision","generation":{"max_output_tokens":1000},"#,
+            r#""model":{"model":"model","provider":"provider"},"stop_when":{"max_steps":1},"system":"system"}"#
+        ),
+        concat!(
+            r#"{"prompt":"prompt","send_id":"first","session_class":"summary","#,
+            r#""retention_policy":{"keep":"none","archive_after_days":0,"backup":false,"request_dumps":false},"#,
+            r#""route_decision_id":"decision","generation":{"max_output_tokens":1000},"#,
+            r#""model":{"model":"model","provider":"provider"},"stop_when":{"max_steps":1},"system":"system"}"#
+        ),
+        concat!(
+            r#"{"prompt":"prompt","send_id":"first","session_class":"dream","#,
+            r#""retention_policy":{"keep":"none","archive_after_days":0,"backup":false,"request_dumps":false},"#,
+            r#""route_decision_id":"decision","generation":{"max_output_tokens":1000},"#,
+            r#""model":{"model":"model","provider":"provider"},"on_restart":"resume","stop_when":{"max_steps":1},"system":"system"}"#
+        ),
+    ];
+    for (kind, expected) in SEND_KINDS.into_iter().zip(expected_request) {
+        for state in ["active", "pending", "finished"] {
+            let client = Client::new(
+                vec![SendReply::new(state).with_run_id("run")],
+                vec![completed("already finished")],
+            );
+            let (reply, observed) = recorded(&client, kind).await;
+            assert_eq!(reply.as_deref(), Ok("already finished"), "{kind:?} {state}");
+            assert!(observed.accepted && observed.finished && !observed.never_delivered);
+            assert_eq!(observed.run_id.as_deref(), Some("run"));
+            assert_eq!(*client.reads.lock().unwrap(), ["run"]);
+            assert_eq!(one_send(&client), expected, "{kind:?} {state}");
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -497,7 +705,7 @@ async fn never_ran_handover_exhaustion_is_cancelled_without_fallback() {
 #[tokio::test(start_paused = true)]
 async fn lost_turn_one_ack_reattaches_to_the_same_child_and_send() {
     let client = Client {
-        lose_first_ack: true,
+        lose_ack_at: Some(1),
         ..Client::new(vec![active()], vec![])
     };
     assert!(run(&client, None, &account_wait_send_tests::job())

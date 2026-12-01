@@ -1514,7 +1514,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
     let mut reattachments = 0;
     let mut pending = false;
     let mut submission = None;
-    let reply = loop {
+    let (reply, follows_run) = loop {
         if tokio::time::Instant::now() >= how.deadline {
             if pending {
                 let error = queued_timeout(client, child, submission.as_deref(), how.send).await;
@@ -1563,12 +1563,17 @@ async fn send_and_wait_inner<C: RunnerClient>(
                     return Err(error.into());
                 }
             };
+        let accepts_submission = matches!(
+            reply.state.as_str(),
+            states::ACTIVE | send_states::PENDING | send_states::FINISHED
+        );
+        // A re-send can find a run the runner paused on restart. That run
+        // continues later, so follow its ID instead of starting another run.
+        // The run reads, not the send reply, decide what the pause means.
+        let follows_run =
+            reply.run_id.is_some() && (accepts_submission || reply.state == send_states::PAUSED);
         if let Some(observed) = reported.as_deref_mut() {
-            if matches!(
-                reply.state.as_str(),
-                states::ACTIVE | send_states::PENDING | send_states::FINISHED
-            ) && (reply.run_id.is_some() || reply.submission_id.is_some())
-            {
+            if follows_run || (accepts_submission && reply.submission_id.is_some()) {
                 observed.accepted = true;
                 observed.run_id.clone_from(&reply.run_id);
                 observed.submission_id.clone_from(&reply.submission_id);
@@ -1625,19 +1630,14 @@ async fn send_and_wait_inner<C: RunnerClient>(
             }
             crate::run_ends::pause(watch.as_ref(), how.deadline).await;
         } else {
-            break reply;
+            break (reply, follows_run);
         }
     };
     drop(watch);
     // A runner may answer a run-starting send as soon as it is stored,
     // before the prompt reaches its host: `pending` with the run's id. That
     // run is followed like an active one, even if it finished between polls.
-    let Some(run_id) = reply.run_id.filter(|_| {
-        matches!(
-            reply.state.as_str(),
-            states::ACTIVE | send_states::PENDING | send_states::FINISHED
-        )
-    }) else {
+    let Some(run_id) = reply.run_id.filter(|_| follows_run) else {
         if let Some(observed) = reported.as_deref_mut() {
             observed.never_delivered = true;
         }
