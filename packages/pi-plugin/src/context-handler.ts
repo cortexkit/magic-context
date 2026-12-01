@@ -73,6 +73,7 @@ import {
 import { resolveSessionCacheTtl } from "@magic-context/core/features/magic-context/session-cache-ttl";
 import {
 	HYGIENE_PROVIDER_UNITS_VERSION,
+	runWithRequestOnlyCalibration,
 	sessionDecisionCalibration,
 	transitionSessionHygieneUnits,
 } from "@magic-context/core/features/magic-context/session-decision-calibration";
@@ -8188,10 +8189,25 @@ export function registerPiContextHandler(
 	};
 	const contextHandler: Parameters<typeof registerPiGuardedContext>[1] = (
 		...args
-	) =>
-		withTransformTimingSummary(
-			async () => (await runHandler(...args)) ?? undefined,
-		);
+	) => {
+		const pass = () =>
+			withTransformTimingSummary(
+				async () => (await runHandler(...args)) ?? undefined,
+			);
+		const [, ctx, budget] = args;
+		const sideSessionId =
+			budget.sideTurn && ctx.sessionManager ? resolveSessionId(ctx) : undefined;
+		// An Oh My Pi side turn is not the session's next request. It is sized
+		// with its own model's ratios, but the session's frozen calibration stays
+		// as the session's own passes left it.
+		return sideSessionId === undefined
+			? pass()
+			: runWithRequestOnlyCalibration(
+					sideSessionId,
+					resolvePiContextModelKey(ctx),
+					pass,
+				);
+	};
 	registerPiGuardedContext(pi, contextHandler, {
 		compactionOff: (ctx) =>
 			(baseOptions.resolveForProject?.(ctx.cwd) ?? baseOptions)
