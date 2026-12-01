@@ -196,7 +196,7 @@ import { CTX_NOTE_LIGHT_DESCRIPTION } from "../../tools/light-descriptions";
 import { applyJsonSchemaParameterDescriptions } from "../../tools/parameter-descriptions";
 import { createV2RustCompactionMarkerStrategy, trimToRecordedBoundary } from "../fold/boundary";
 import { rememberHostMedia } from "../fold/host-media";
-import { HostFoldIdle } from "../fold/idle";
+import { HostFoldIdle, publishedHistoryCanRide } from "../fold/idle";
 import {
     reclaimInstructionRows,
     retiredLiveInstructionIDs,
@@ -2100,7 +2100,7 @@ async function setupContext(
         // An unchanged checkpoint leaves that hold intact; different system
         // instructions already change the bytes the cache and signatures cover.
         hostFoldIdle?.published(sessionID, () => {
-            if (!db || !sessionDirectories.has(sessionID)) return false;
+            if (!db) return false;
             try {
                 const reading = loadPersistedUsage(db, sessionID);
                 if (!reading) return false;
@@ -2114,12 +2114,13 @@ async function setupContext(
                         sessionId: sessionID,
                     },
                 );
-                if (reading.usage.percentage < threshold.percentage) return false;
-                const newest = getLastCompartmentEndMessageId(db, sessionID);
-                return (
-                    newest !== null &&
-                    newest !== readSessionMeta(db, sessionID).cachedM0TrimBoundaryId
-                );
+                return publishedHistoryCanRide({
+                    directoryResolved: sessionDirectories.has(sessionID),
+                    percentage: reading.usage.percentage,
+                    executeThreshold: threshold.percentage,
+                    publishedEnd: getLastCompartmentEndMessageId(db, sessionID),
+                    servedEnd: readSessionMeta(db, sessionID).cachedM0TrimBoundaryId ?? null,
+                });
             } catch {
                 // Without a usable reading the existing idle TTL path still owns folding.
                 return false;
