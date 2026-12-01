@@ -702,6 +702,7 @@ interface V2ContextPass {
     sessionID: SessionContext["sessionID"];
     refused: boolean;
     checkpointSequence?: number;
+    checkpointCoveredThrough?: number;
     storageNoticeWake?: boolean;
     recoveredCheckpointID?: string;
     nativeReplayCheckpointID?: string;
@@ -1237,6 +1238,7 @@ async function setupContext(
         ? new NativeFoldReplay(nativeFoldMemory, () => openStoreReader(), context.storage, {
               protocol: 3,
               log: sessionLog,
+              deferCoveredInstructionRetirement: () => !rustModeModuleClient,
               rendersHistory: (sessionID) => {
                   if (rustModeModuleClient) return false;
                   const mode = storedSubagentMode(storage.require(), sessionID);
@@ -2899,6 +2901,35 @@ async function setupContext(
             ...args.messages.filter((message) => message !== args.incoming),
         ];
     };
+    const restoreAdmittedCheckpoint = async (
+        draft: SessionContext,
+        messages: readonly V2Message[],
+        incoming: V2Message,
+        restored: readonly V2Message[],
+        reader: V2StoreReader,
+        coveredThrough: number | undefined,
+    ): Promise<V2Message[]> => {
+        const merged = restoreNativeCheckpointInput(
+            messages,
+            incoming,
+            restored,
+            reader,
+            draft.sessionID,
+        );
+        if (coveredThrough === undefined) return merged;
+        const present = new Set(merged.map(nativeRowID));
+        const retired = await nativeFoldReplay?.instructionRetirement(draft.sessionID, reader);
+        return [
+            ...coveredInstructionRows(
+                reader,
+                draft.sessionID,
+                coveredThrough,
+                draft.model,
+                (row) => present.has(row.id) || retired?.(row) === true,
+            ),
+            ...merged,
+        ];
+    };
     // Construct retained callbacks outside the request scope. Even callbacks that
     // only read instance state can keep a shared closure environment alive, along
     // with replay helpers that hold the request's messages and attachments.
@@ -2943,6 +2974,7 @@ async function setupContext(
                     foldedInstructionIDs.get(sessionID),
                     covered,
                     contextPass.getStore()?.checkpointSequence,
+                    contextPass.getStore()?.checkpointCoveredThrough,
                 ),
             compactionOff,
             // OpenCode 2 reads `session_message`, which numbers the same
@@ -3296,12 +3328,17 @@ async function setupContext(
                                     bounded: true,
                                 });
                                 if (!restored) return undefined;
-                                messages = restoreNativeCheckpointInput(
+                                messages = await restoreAdmittedCheckpoint(
+                                    draft,
                                     messages,
                                     incoming,
                                     restored,
                                     reader,
-                                    draft.sessionID,
+                                    await nativeFoldReplay.coveredInstructionReclaimBoundary(
+                                        draft.sessionID,
+                                        localCut,
+                                        reader,
+                                    ),
                                 );
                             } else {
                                 messages = await restoreAfterCheckpoint({
@@ -3555,6 +3592,13 @@ async function setupContext(
                         "boundary_repair",
                     );
                 }
+                if (!rustModeModuleClient && cut)
+                    pass.checkpointCoveredThrough =
+                        await nativeFoldReplay?.coveredInstructionReclaimBoundary(
+                            draft.sessionID,
+                            cut,
+                            reader,
+                        );
                 // Provider-native windows have already been selected by the host for
                 // this model. They need not carry the checkpoint id and must not be
                 // replaced with locally reconstructed history.
@@ -3683,13 +3727,14 @@ async function setupContext(
                     draft.messages.splice(
                         0,
                         draft.messages.length,
-                        ...restoreNativeCheckpointInput(
+                        ...(await restoreAdmittedCheckpoint(
+                            draft,
                             draft.messages,
                             incoming,
                             nativeRestored,
                             reader,
-                            draft.sessionID,
-                        ),
+                            pass.checkpointCoveredThrough,
+                        )),
                     );
                 } else if (!compactionOff && localCut && cut && incoming) {
                     // Compaction on only. With it off the host owns the window:
