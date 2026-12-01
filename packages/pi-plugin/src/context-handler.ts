@@ -546,10 +546,12 @@ import {
 	clearPiLiveUsageClassification,
 	formatPiPressureForLog,
 	isPiLiveUsageRawBranchEstimate,
+	isPiPersistedProjection,
 	noteRejectedPiUsage,
 	piPressureEvidenceLimit,
 	piProviderUsageWasRejected,
 	recordPiLiveUsageClassification,
+	recordPiPersistedProjection,
 	resolvePiPressureSnapshotWithEstimateGuard,
 } from "./pi-pressure";
 import { resolvePiProvenInputFloor } from "./pi-proven-floor";
@@ -5950,6 +5952,7 @@ export function registerPiContextHandler(
 					...usageReset,
 					clearedReasoningThroughTag: 0,
 				});
+				recordPiPersistedProjection(sessionId, undefined);
 				clearHistorianFailureState(options.db, sessionId);
 				clearPersistedReasoningWatermark(options.db, sessionId);
 				clearDetectedContextLimit(options.db, sessionId);
@@ -5985,6 +5988,7 @@ export function registerPiContextHandler(
 					lastContextPercentage: 0,
 					lastInputTokens: 0,
 				});
+				recordPiPersistedProjection(sessionId, undefined);
 				sessionMetaForUsage.lastContextPercentage = 0;
 				sessionMetaForUsage.lastInputTokens = 0;
 			}
@@ -6007,11 +6011,9 @@ export function registerPiContextHandler(
 					})();
 			let usagePercentage = 0;
 			let usageInputTokens = 0;
-			// Persisted usage (from message_end via persistPiPressureFromMessageEnd)
-			// already has its percentage computed against the sane-bounded +
-			// detected-limit-corrected effective limit, so it's authoritative and
-			// must NOT be recomputed below. The fallback path (raw getContextUsage)
-			// uses Pi's own denominator and DOES need correcting.
+			// Persisted usage from message_end uses the corrected window already,
+			// whether the count came from the provider or from a projection. The
+			// fallback getContextUsage figure still uses Pi's own denominator.
 			let usedPersistedUsage = false;
 			if (
 				sessionMetaForUsage.lastContextPercentage > 0 &&
@@ -6208,19 +6210,23 @@ export function registerPiContextHandler(
 					(envelope?.systemTokens ?? 0) +
 					(envelope?.toolDefinitionTokens ?? 0);
 			}
+			const pressureSnapshot = resolvePiPressureSnapshotWithEstimateGuard({
+				providerInputLimit,
+				fallbackInputTokens,
+				sessionId,
+				source: "transform",
+				liveIsRawBranchEstimate: piLiveUsageIsRawBranchEstimate,
+				persistedFromLive: !usedPersistedUsage,
+				persistedIsProjection:
+					usedPersistedUsage &&
+					isPiPersistedProjection(sessionId, usageInputTokens),
+				persistedPercentage: usagePercentage,
+				persistedInputTokens: usageInputTokens,
+				liveInputTokens: usageResetAfterRefusal ? undefined : piUsage?.tokens,
+				usableContextLimit: usageContextLimit,
+			});
 			({ percentage: usagePercentage, inputTokens: usageInputTokens } =
-				resolvePiPressureSnapshotWithEstimateGuard({
-					providerInputLimit,
-					fallbackInputTokens,
-					sessionId,
-					source: "transform",
-					liveIsRawBranchEstimate: piLiveUsageIsRawBranchEstimate,
-					persistedFromLive: !usedPersistedUsage,
-					persistedPercentage: usagePercentage,
-					persistedInputTokens: usageInputTokens,
-					liveInputTokens: usageResetAfterRefusal ? undefined : piUsage?.tokens,
-					usableContextLimit: usageContextLimit,
-				}));
+				pressureSnapshot);
 			const realUsagePercentageBeforeEmergencyBump = usagePercentage;
 			// Emergency bump LAST so it floors recovery pressure without capping
 			// a higher live forward-pressure reading.
@@ -6740,6 +6746,7 @@ export function registerPiContextHandler(
 				contextUsage: {
 					percentage: usagePercentage,
 					inputTokens: usageInputTokens,
+					includesRecentMessages: pressureSnapshot.includesRecentMessages,
 				},
 				isCacheBusting,
 				userFlushOrigin: hasExplicitRefreshRequest(
@@ -7989,7 +7996,7 @@ export function registerPiContextHandler(
 												})
 											: undefined,
 										contextUsage: recoverUnknownUsage
-											? recoveryUsage
+											? { ...recoveryUsage, includesRecentMessages: true }
 											: pipelineArgs.contextUsage,
 									}),
 								);
@@ -10240,7 +10247,11 @@ interface RunPipelineArgs {
 	forceMaterialization?: boolean;
 	/** Resolved escalation band for this pass (defaults to 85 for test/direct callers). */
 	forceMaterializationPercentage?: number;
-	contextUsage: { percentage: number; inputTokens: number };
+	contextUsage: {
+		percentage: number;
+		inputTokens: number;
+		includesRecentMessages: boolean;
+	};
 	/**
 	 * One-shot signal that the injection cache should be invalidated and
 	 * the prepared block rebuilt on this pass. Mirrors OpenCode's
@@ -12672,9 +12683,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	const deferredHistoryRefresh =
 		canConsumeDeferredLate && deferredHistoryRefreshWasPending;
 	const shouldApplyPendingOps = publishedWorkDrainAllowed;
-	// The emergency planner reads the provider's measure of the previous
-	// request, while the queued drops landing first take content out of the
-	// request this pass serves. Measure the tagged content before anything
+	// The emergency planner starts from a count that precedes the queued drops
+	// landing on this pass. Measure the tagged content before anything
 	// lands, so the planner takes exactly that removed mass off the reading
 	// instead of treating it as fixed. Unlike OpenCode, Pi's targets do not name
 	// the reasoning a drop takes off the request, so that reasoning stays in the
@@ -12689,11 +12699,12 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		(args.forceMaterialization === true || measuredSizeRefusal) &&
 		args.emergencyCeilingTokens !== undefined &&
 		args.emergencyCeilingTokens > 0;
-	// Tags the previous reading never measured (the newest step's output and
-	// text): they must not lower the planner's fixed floor.
-	const tagsNewerThanReading = emergencyPlannerMayRun
-		? tagsSinceReading(transcript.messages, newTargets)
-		: undefined;
+	// Only a previous-request reading excludes the newest step's output and
+	// text. A projection includes them and would count them twice as new tags.
+	const tagsNewerThanReading =
+		emergencyPlannerMayRun && !args.contextUsage.includesRecentMessages
+			? tagsSinceReading(transcript.messages, newTargets)
+			: undefined;
 	const queuedDropTags = new Set(pendingOps.map((op) => op.tagId));
 	// Images inside tool results are mass the emergency drop can remove, so
 	// both the planner and the measurement before the drain count them. A

@@ -247,6 +247,7 @@ import {
 	piPressureEvidenceLimit,
 	piUsageInputTokens,
 	recordPiLiveUsageClassification,
+	recordPiPersistedProjection,
 	recordPiProviderUsageValidity,
 } from "./pi-pressure";
 import {
@@ -964,6 +965,14 @@ export async function persistPiPressureFromMessageEnd(args: {
 	}
 
 	updateSessionMeta(args.db, args.sessionId, updates);
+	// Publish provenance only after SQLite commits the matching count. A failed
+	// write must leave the previous count and its provenance together.
+	if (updates.lastInputTokens !== undefined) {
+		recordPiPersistedProjection(
+			args.sessionId,
+			pressure ? undefined : updates.lastInputTokens,
+		);
+	}
 	if (
 		floorModelKey !== undefined &&
 		typeof updates.observedSafeInputTokens === "number" &&
