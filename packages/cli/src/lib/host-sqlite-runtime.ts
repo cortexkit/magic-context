@@ -59,8 +59,9 @@ function latestHostSqliteVersion(host: HostSqliteLogSource): string | undefined 
     } catch {
         return undefined;
     }
-    // The paths may include a shared log override. The record's harness, not
-    // the file name, tells which host supplied the SQLite version.
+    // MAGIC_CONTEXT_LOG_PATH can point every host at one log file, so a file's
+    // name does not say which host wrote a line. The harness recorded in the
+    // line does.
     for (const line of readLogLines(host.files).reverse()) {
         if (!line.includes("host SQLite runtime ")) continue;
         const parsed = parseLogLine(line);
