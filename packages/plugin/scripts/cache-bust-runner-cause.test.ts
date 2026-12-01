@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { analyzeRunnerFeed } from "./cache-bust-runner-analyzer";
+import { analyzeRunnerFeed, printRunnerFeedAnalysis } from "./cache-bust-runner-analyzer";
 import {
     decodeRunnerFeedPage,
     type RunnerFeedRow,
@@ -119,6 +119,19 @@ test("the sample decodes byte for byte with every fact and cause", () => {
         cache_ttl_ms: 1000, warm_up: true, view_version: 2, tools_digest: "tools-v1",
         system_digest: "system-v1", signed_floor: "floor-1", cause: "view_changed",
     });
+});
+
+test("the runner classifier fixture without cache_chain keeps its full pre-chain output", async () => {
+    const rows = meteredSample();
+    expect(rows.every((row) => row.cache_chain === undefined)).toBe(true);
+    const baseline = JSON.parse(readFileSync(join(import.meta.dir,
+        "test-fixtures/cache-bust-sentinel/runner-classifier-pre-chain.json"), "utf8"));
+    const watcher = await scan(rows);
+    const analyzer: string[] = [];
+    printRunnerFeedAnalysis(await analyzeRunnerFeed(source(rows), headsFor([SESSION], []), SESSION), (line) => analyzer.push(line));
+    expect({
+        alerts: watcher.alerts, logs: watcher.logs, observations: [...watcher.observations], analyzer,
+    }).toEqual(baseline);
 });
 
 test("each Astrocyte cause decides the class when both steps carry facts", async () => {
