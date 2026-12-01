@@ -3019,6 +3019,7 @@ const TEMPLATE_DATA = [
 "retrospective_activity:\x01\x020s",
 "applyPendingOperations",
 "channelNudgeAccounting",
+"checkpointInstructions",
 "context-window-monitor",
 "embedding-provider:off",
 "emergencyRecoveryBlock",

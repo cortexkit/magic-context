@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { Database } from "../../../plugin/src/shared/sqlite";
 import { CHECKPOINT_NOTE } from "../../../plugin/src/v2/fold/summary";
+import { V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import { MockProvider } from "../../src/mock-provider/server";
 import {
     inspectOpenFiles,
@@ -192,3 +193,93 @@ test("OpenCode 2 checkpoints store the note while every request stays byte-ident
         rmSync(fixture.root, { recursive: true, force: true });
     }
 }, 300000);
+
+test("OpenCode 2 replaces old project instruction updates with the checkpoint system baseline", async () => {
+    const fixture = isolation();
+    writeFileSync(join(fixture.cwd, "AGENTS.md"), "Rule: PROJECT_RULE_ALPHA.\n");
+    const host = await spawnOpencode2({
+        existingIsolation: fixture,
+        compactionAuto: false,
+        modelContextLimit: 200_000,
+        modelOutputLimit: 1_024,
+        magicContextConfig: {
+            cache_ttl: "never",
+            temporal_awareness: false,
+            historian: { disable: true },
+            dreamer: { disable: true },
+            memory: { enabled: false },
+        },
+    });
+    try {
+        const client = OpenCode.make({
+            baseUrl: host.url,
+            headers: { authorization: `Basic ${btoa(`opencode:${host.password}`)}` },
+        });
+        await waitForPluginActive(client, host.cwd);
+        host.mock.setDefault({
+            text: "Deterministic answer.",
+            usage: { input_tokens: 100, output_tokens: 10 },
+        });
+        const create = (title: string) =>
+            client.session.create({
+                title,
+                location: { directory: fixture.cwd },
+                model: { providerID: "openai", id: "mock-model" },
+            });
+        const session = await create("Checkpoint instruction epoch");
+        const probe = await create("Instruction edit observer");
+        const turn = async (
+            sessionID: string,
+            text: string,
+            signal = AbortSignal.timeout(30_000),
+        ) => {
+            const offset = host.mock.requests().length;
+            await client.session.prompt({ sessionID, text }, { signal });
+            await client.session.wait({ sessionID }, { signal });
+            const requests = host.mock.requests().slice(offset);
+            expect(requests).toHaveLength(1);
+            return requests[0]!.body;
+        };
+        await turn(session.id, "Prime the original instructions.");
+        await turn(probe.id, "Prime the observer.");
+        const dbPath = join(fixture.env.XDG_DATA_HOME!, "opencode", fixture.env.OPENCODE_DB!);
+        const reader = new V2StoreReader(dbPath);
+        try {
+            for (const marker of ["PROJECT_RULE_BRAVO", "PROJECT_RULE_CHARLIE"]) {
+                writeFileSync(join(fixture.cwd, "AGENTS.md"), `Rule: ${marker}.\n`);
+                const signal = AbortSignal.timeout(15_000);
+                do {
+                    await turn(probe.id, "Observe the instruction file edit.", signal);
+                } while (
+                    !reader.instructionRowsThrough(probe.id, reader.latestSequence(probe.id))
+                        .some((row) => row.data.text?.includes(marker))
+                );
+                const request = await turn(session.id, `Review project instructions ${marker.slice(-2)}.`);
+                expect((request.input as unknown[]).map((item) => JSON.stringify(item)).some(
+                    (item) => item.includes("The instructions changed:") && item.includes(marker),
+                )).toBe(true);
+            }
+            await client.session.compact({ sessionID: session.id });
+            await client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(30_000) });
+            expect(reader.latestCompaction(session.id)?.data.status).toBe("completed");
+            for (const text of ["First request after the checkpoint.", "Warm request after the checkpoint."]) {
+                const body = await turn(session.id, text);
+                expect(JSON.stringify(body)).toContain("PROJECT_RULE_CHARLIE");
+                expect(JSON.stringify(body)).not.toContain("PROJECT_RULE_BRAVO");
+                expect(JSON.stringify(body)).not.toContain("The instructions changed:");
+            }
+            const paths = inspectOpenFiles(host.pid!, fixture.root, host.env).filter(
+                (path) => /\.db(?:-wal|-shm)?$/.test(path),
+            );
+            expect(paths.length).toBeGreaterThan(0);
+            expect(paths.every((path) => path.startsWith(`${fixture.root}/`))).toBe(true);
+            console.log(
+                `checkpoint epoch OpenCode ${process.env.MC_E2E_OPENCODE2_VERSION}: pid=${host.pid} throwaway databases=${JSON.stringify([...new Set(paths)])}`,
+            );
+        } finally {
+            reader.close();
+        }
+    } finally {
+        await host.stop();
+    }
+}, 120_000);

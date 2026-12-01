@@ -42,6 +42,8 @@ test("the doctor estimate scans many sessions, skips unreadable ones, and keeps 
                  CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT);`);
         const put = db.prepare("INSERT INTO session_message VALUES (?, ?, ?, ?)");
         const name = db.prepare("INSERT INTO session_v2 VALUES (?, ?)");
+        put.run("at-threshold", 1, "system", update(`${"hello ".repeat(19_999)}hello`));
+        expect(scanCheckpointInstructionEstimates(db).sessions).toEqual([]);
         for (let n = 0; n < 30_000; n++) {
             const id = `short-${n}`;
             put.run(id, 1, "user", '{"text":"ordinary user history"}');
@@ -52,7 +54,6 @@ test("the doctor estimate scans many sessions, skips unreadable ones, and keeps 
             put.run(id, 1, "system", update("hello ".repeat(20_001 + n)));
             name.run(id, `Title ${n}`);
         }
-        put.run("at-threshold", 1, "system", update(`${"hello ".repeat(19_999)}hello`));
         put.run("unreadable", 1, "system", "not JSON");
         put.run("before-cut", 1, "system", update("hello ".repeat(30_000)));
         put.run("before-cut", 2, "compaction", cut("completed"));
