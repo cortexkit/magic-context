@@ -19,6 +19,7 @@ import {
     statSync,
     writeFileSync,
 } from "node:fs";
+import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { hostExtractCache } from '../host-extract-cache';
@@ -485,6 +486,72 @@ export interface ReadinessOptions {
     pluginLogStartOffset?: number;
     mockProviderID?: string;
     mockModelID?: string;
+    host?: ReadinessHost;
+}
+
+interface ReadinessHost {
+    child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode">;
+    stdout: () => string;
+    stderr: () => string;
+}
+
+export function configureOfflineOpenCode1Boot(env: NodeJS.ProcessEnv): void {
+    // The local plugin resolves its dependencies from this checkout. OpenCode
+    // still waits for its own plugin dependency install on the first instance
+    // request, so don't let registry retries hold up readiness.
+    for (const key of Object.keys(env)) {
+        if (key.toLowerCase() === "npm_config_offline") delete env[key];
+    }
+    env.npm_config_offline = "true";
+    // Mock provider metadata is in the host config (and some suites seed a catalogue).
+    env.OPENCODE_DISABLE_MODELS_FETCH = "1";
+}
+
+function readinessErrorKind(error: unknown): string {
+    const { name, code, cause } = (error ?? {}) as {
+        name?: string; code?: string; cause?: NodeJS.ErrnoException;
+    };
+    switch (cause?.code ?? code) {
+        case "ECONNREFUSED": return "refused";
+        case "ECONNRESET": return "reset";
+        case "ETIMEDOUT": return "timed out";
+    }
+    return name === "TimeoutError" ? "timed out" : "other";
+}
+
+function probeReadinessPort(url: URL): Promise<string> {
+    return new Promise((resolve) => {
+        const socket = createConnection({ host: url.hostname, port: Number(url.port || 80) });
+        const finish = (result: string) => {
+            clearTimeout(timer);
+            socket.destroy();
+            resolve(result);
+        };
+        const timer = setTimeout(() => finish("timed out"), 500);
+        socket.once("connect", () => finish("accepts connections"));
+        socket.once("error", (error: NodeJS.ErrnoException) => finish(error.code ?? error.message));
+    });
+}
+
+export async function startupDiagnostics(host?: ReadinessHost, url?: URL): Promise<string> {
+    const child = host?.child;
+    const pid = child?.pid ?? "none";
+    const exitCode = child?.exitCode ?? null;
+    const signalCode = child?.signalCode ?? null;
+    const processState = child
+        ? !child.pid ? "not spawned" : exitCode !== null || signalCode !== null ? "exited" : "alive"
+        : "not observed";
+    const portState = url ? await probeReadinessPort(url) : "no port reported";
+    const tail = (output: string) => output.slice(-8_000).trimEnd().split("\n").slice(-20).join("\n") || "(empty)";
+    return [
+        `  process=${processState} pid=${pid} exitCode=${exitCode} signalCode=${signalCode}`,
+        `  portProbe=${portState}`,
+        ...(host ? [`  stdout tail:\n${tail(host.stdout())}`, `  stderr tail:\n${tail(host.stderr())}`] : []),
+    ].join("\n");
+}
+
+function childExited(child: ReadinessHost["child"]): boolean {
+    return child.exitCode !== null || child.signalCode !== null;
 }
 
 const CONFLICT_DISABLE_VERDICT = "[magic-context] disabled due to conflicts:";
@@ -546,31 +613,44 @@ export async function waitForReady(
     }
 
     const attempts = { session: 0, magicContext: 0, provider: 0 };
+    const readinessErrors: Record<string, number> = {};
     let lastReadinessError: unknown = null;
+    const child = options.host?.child;
+    const exited = () => child !== undefined && childExited(child);
     const fetchJson = async (readinessUrl: URL, label: string): Promise<unknown> => {
-        const res = await fetch(readinessUrl, {
-            method: "GET",
-            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-        });
-        if (!res.ok) throw new Error(`${label} readiness returned HTTP ${res.status}`);
-        return res.json().catch(() => null);
+        const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+        try {
+            const res = await fetch(readinessUrl, { method: "GET", signal });
+            if (!res.ok) throw new Error(`${label} readiness returned HTTP ${res.status}`);
+            return await res.json();
+        } catch (error) {
+            if (signal.aborted) throw signal.reason;
+            if (error instanceof SyntaxError) return null;
+            throw error;
+        }
     };
     const waitForStage = async (
         stage: keyof typeof attempts,
         probe: () => Promise<void> | void,
     ): Promise<void> => {
-        while (Date.now() < deadline) {
+        while (!exited() && Date.now() < deadline) {
             attempts[stage] += 1;
             try {
                 await probe();
-                return;
+                if (!exited()) return;
             } catch (error) {
                 lastReadinessError = error;
+                const kind = readinessErrorKind(error);
+                readinessErrors[kind] = (readinessErrors[kind] ?? 0) + 1;
             }
+            if (exited()) break;
             await Bun.sleep(200);
         }
+        const reason = exited()
+            ? "opencode serve exited before becoming ready."
+            : `opencode serve did not become ready in ${timeoutMs}ms.`;
         throw new Error(
-            `opencode serve did not become ready in ${timeoutMs}ms.\n` +
+            `${reason}\n` +
                 `  expectedMagicContextState=${expectedMagicContextState}\n` +
                 `  failedStage=${stage}\n` +
                 `  sessionUrl=${sessionUrl.toString()}\n` +
@@ -578,7 +658,9 @@ export async function waitForReady(
                 `  providersUrl=${providersUrl.toString()}\n` +
                 `  pluginLogPath=${options.pluginLogPath ?? "unused"}\n` +
                 `  attempts=${JSON.stringify(attempts)}\n` +
-                `  readinessLastErr=${String(lastReadinessError)}`,
+                `  readinessLastErr=${String(lastReadinessError)}\n` +
+                `  readinessErrors=${JSON.stringify(readinessErrors)}\n` +
+                await startupDiagnostics(options.host, sessionUrl),
         );
     };
 
@@ -750,26 +832,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
         childEnv.MAGIC_CONTEXT_STORAGE_DIR = join(env.dataDir, "cortexkit", "magic-context");
         // Ensure anthropic doesn't bail for missing env vars — we use a fake key.
         childEnv.ANTHROPIC_API_KEY = "test-key-not-real";
-        // Every boot of a fresh fixture makes OpenCode install @opencode-ai/plugin
-        // from the npm registry into the fixture's config dir, and it loads plugins
-        // only after that install settles. Registry latency and npm's retry backoff
-        // then decide how long the host takes to boot: up to minutes on CI, which
-        // ran tests out of their own time budget before the host was even ready.
-        // Nothing here reads that install (Magic Context and every fixture plugin
-        // resolve @opencode-ai/plugin from this checkout by path), so npm's offline
-        // mode lets the install fail at once, OpenCode logs "background dependency
-        // install failed", and the plugins load. Inherited spellings are dropped so
-        // a differently cased variable cannot win npm's lookup.
-        for (const key of Object.keys(childEnv)) {
-            if (key.toLowerCase() === "npm_config_offline") delete childEnv[key];
-        }
-        childEnv.npm_config_offline = "true";
-        // OpenCode also fetches the models.dev catalogue on every fresh fixture, and
-        // when that fetch times out its provider list (which readiness waits for)
-        // can stay unusable for minutes. The mock providers are defined in full in
-        // opencode.json, so hosts never fetch the live catalogue; a test that needs
-        // models.dev metadata seeds a repository file through `modelsCatalog`.
-        childEnv.OPENCODE_DISABLE_MODELS_FETCH = "1";
+        configureOfflineOpenCode1Boot(childEnv);
         // Caller overrides (e.g. MAGIC_CONTEXT_LOG_PATH pointing the plugin log at a
         // per-suite file so Rust-mode scenarios can assert on transform decisions).
         // Merged last so an explicit override wins over the inherited value.
@@ -821,7 +884,11 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
 
         let stdoutBuf = "";
         let stderrBuf = "";
-        child.once("error", (error) => { stderrBuf += String(error); });
+        let spawnError: Error | undefined;
+        child.once("error", (error) => {
+            spawnError = error;
+            stderrBuf += String(error);
+        });
         child.stdout?.on("data", (chunk: Buffer) => {
             stdoutBuf += chunk.toString();
         });
@@ -829,7 +896,9 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
             stderrBuf += chunk.toString();
         });
 
+        const host = { child, stdout: () => stdoutBuf, stderr: () => stderrBuf };
         let url = "";
+        let ready = false;
         try {
             if (port === 0) {
                 const portDeadline = Date.now() + 30_000;
@@ -839,13 +908,13 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                         port = Number(match[1]);
                         break;
                     }
-                    if (child.exitCode !== null || child.signalCode !== null) {
-                        throw new Error(`opencode serve exited before reporting its bound port`);
+                    if (spawnError || childExited(child)) {
+                        throw new Error(`opencode serve exited before reporting its bound port\n${await startupDiagnostics(host)}`);
                     }
                     await Bun.sleep(20);
                 }
                 if (port === 0) {
-                    throw new Error(`opencode serve did not report its bound port within 30000ms`);
+                    throw new Error(`opencode serve did not report its bound port within 30000ms\n${await startupDiagnostics(host)}`);
                 }
             }
             url = `http://127.0.0.1:${port}`;
@@ -855,7 +924,9 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                 pluginLogStartOffset,
                 mockProviderID: resolvedOpts.mockProviderID,
                 mockModelID: resolvedOpts.mockModelID,
+                host,
             });
+            ready = true;
             const providers = await fetch(`${url}/config/providers`).then((response) => response.json());
             assertMockProviders(providers, resolvedOpts.mockProviderURL);
             if (process.env.MC_E2E_TRACE_PROVIDER === "1") {
@@ -864,13 +935,12 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
                 console.error(`[mock-effective-providers] ${JSON.stringify({ url, endpoints })}`);
             }
         } catch (err) {
-            // Surface captured output on boot failure to help debugging.
+            const diagnostics = ready ? await startupDiagnostics(host, new URL(url)) : undefined;
             if (child.pid) killGroup(child.pid, "SIGKILL");
             await exited;
             await resources?.stack.stop();
-            throw new Error(
-                `opencode serve failed to start.\n--- stdout ---\n${stdoutBuf}\n--- stderr ---\n${stderrBuf}\n\n${String(err)}`,
-            );
+            if (diagnostics) throw new Error(`opencode serve failed its provider safety check.\n${diagnostics}`, { cause: err });
+            throw err;
         }
 
         let rustStackStopped = false;

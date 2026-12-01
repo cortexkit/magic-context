@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { Database } from "../../../plugin/src/shared/sqlite";
@@ -71,9 +71,21 @@ test("converted tool drop lands on ordinary pass and remains valid on replay", a
     const fixture = conversionFixture("converted-drop-replay-e2e");
     const mock = new MockProvider();
     const provider = await mock.start();
+    const registryRequests: string[] = [];
+    const unavailableRegistry = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+            registryRequests.push(new URL(request.url).pathname);
+            return new Response("registry unavailable", { status: 503 });
+        },
+    });
     let v1: Awaited<ReturnType<typeof spawnOpencode1>> | undefined;
     let v2: Awaited<ReturnType<typeof spawnOpencode2>> | undefined;
     try {
+        // The plugin bundle is local; starting OpenCode 1 must not consult the registry.
+        const npmrc = join(fixture.root, "HOME", ".npmrc");
+        writeFileSync(npmrc, `registry=${unavailableRegistry.url}\nfetch-retries=0\n`);
         mock.setDefault({ text: "ok", usage: { input_tokens: 1200, output_tokens: 20 } });
         const config = {
             execute_threshold_percentage: 40,
@@ -97,6 +109,7 @@ test("converted tool drop lands on ordinary pass and remains valid on replay", a
         });
         v1 = await spawnOpencode1({ fixture, mock, mockBaseURL: provider.baseURL,
             magicContextConfig: config, modelContextLimit: 750_000, modelOutputLimit: 1024, logLabel: "v1-drop" });
+        expect(registryRequests).toEqual([]);
         const sdk = await import("@opencode-ai/sdk");
         const client1 = sdk.createOpencodeClient({ baseUrl: v1.url });
         const sessionId = (await client1.session.create({ query: { directory: fixture.cwd } })).data!.id;
@@ -108,6 +121,7 @@ test("converted tool drop lands on ordinary pass and remains valid on replay", a
         await promptV1("close first tool turn");
         await v1.stop();
         v1 = undefined;
+        rmSync(npmrc);
         fixture.env.MAGIC_CONTEXT_LOG_PATH = fixture.logPath("v2-bootstrap");
         v2 = await spawnOpencode2({ existingIsolation: fixture, existingMock: { mock, baseURL: provider.baseURL },
             magicContextConfig: config, modelContextLimit: 750_000, modelOutputLimit: 1024, compactionAuto: false });
@@ -189,6 +203,7 @@ test("converted tool drop lands on ordinary pass and remains valid on replay", a
         console.log("CONVERTED_WIRE_COMPARISON", { requestTokens, finalWireTokens,
             proxyRatio: Number((finalWireTokens / requestTokens).toFixed(3)) });
     } finally {
+        unavailableRegistry.stop(true);
         if (v2) await v2.stopHost();
         if (v1) await v1.stop();
         await mock.stop();
