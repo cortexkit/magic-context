@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cortexkit_agent_identity::{
-    AgentResolveParams, AgentResolveReply, AgentSessionsParams, AgentSessionsReply, AgentStatus,
-    GoneReason, Outcome,
+    AgentListParams, AgentListReply, AgentResolveParams, AgentResolveReply, AgentSessionsParams,
+    AgentSessionsReply, AgentStatus, GoneReason, Outcome, Presence,
     RefusalCode, Request, SessionRole,
 };
 
@@ -88,7 +88,7 @@ pub(crate) struct Entorhinal<C> {
     pub client: Arc<C>,
 }
 
-type Answer = Option<Result<Vec<u8>, EntorhinalRefusal>>;
+pub(crate) type Answer = Option<Result<Vec<u8>, EntorhinalRefusal>>;
 
 impl<C: RunnerClient + Send + Sync + 'static> Entorhinal<C> {
     async fn call(&self, body: Vec<u8>) -> Answer {
@@ -128,12 +128,112 @@ impl<C: RunnerClient + Send + Sync + 'static> Registry for Entorhinal<C> {
     }
 
     async fn gone_list(&self) -> Result<Vec<(String, ListedGone)>, String> {
-        // `agent.list` has no typed request and reply in
-        // cortexkit-agent-identity 0.1.6, and its wire shape is not written
-        // by hand here: until the typed read ships, the list is unavailable
-        // and the check asks about stamped agents alone.
-        Err("agent.list is not available in this build".into())
+        let (gone, skipped) = read_list(|cursor| async move {
+            let request = Request::new(
+                "agent.list",
+                AgentListParams::new(Some(true), Some(LIST_PAGE), cursor),
+            );
+            let body = serde_json::to_vec(&request).expect("a list request is JSON");
+            self.call(body).await
+        })
+        .await?;
+        if skipped > 0 {
+            tracing::info!(
+                skipped,
+                "ck-mc: retire: Entorhinal's list of agents names agents gone for a reason this build does not know; they are not asked about"
+            );
+        }
+        Ok(gone)
     }
+}
+
+/// How many agents one `agent.list` page asks for (the registry's most).
+pub(crate) const LIST_PAGE: u64 = 200;
+
+/// How many `agent.list` pages a read follows at most.
+pub(crate) const LIST_PAGES: usize = 200;
+
+/// Read `agent.list {include_gone: true}` to its end through `fetch` (the
+/// answer for a cursor, `None` for the first page). Complete only when a
+/// page without `next_cursor` was reached and every page decoded in full; a
+/// refusal, no answer, an undecodable page, a repeated cursor or too many
+/// pages fail the whole read. Returns the gone agents and how many entries
+/// were skipped for a reason this build does not know.
+pub(crate) async fn read_list<F, Fut>(mut fetch: F) -> Result<(Vec<(String, ListedGone)>, usize), String>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: Future<Output = Answer>,
+{
+    let mut gone = Vec::new();
+    let mut skipped = 0;
+    let mut cursor: Option<String> = None;
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..LIST_PAGES {
+        let bytes = match fetch(cursor.clone()).await {
+            Some(Ok(bytes)) => bytes,
+            Some(Err(refusal)) => {
+                return Err(format!("refused: {} ({})", refusal.code, refusal.message))
+            }
+            None => return Err("no answer".into()),
+        };
+        let page = decode_list(&bytes)?;
+        gone.extend(page.gone);
+        skipped += page.skipped;
+        match page.next_cursor {
+            None => return Ok((gone, skipped)),
+            Some(next) => {
+                if !seen.insert(next.clone()) {
+                    return Err("Entorhinal returned a cursor it returned before".into());
+                }
+                cursor = Some(next);
+            }
+        }
+    }
+    Err(format!("the list has more than {LIST_PAGES} pages"))
+}
+
+/// One decoded `agent.list` page.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ListPage {
+    pub gone: Vec<(String, ListedGone)>,
+    /// Gone entries with a reason this build does not know, or a merge
+    /// that names no agent: not asked about.
+    pub skipped: usize,
+    pub next_cursor: Option<String>,
+}
+
+/// Decode one page of `agent.list`. Anything the typed reply does not
+/// accept (a `next_cursor` of null among them) fails the page.
+pub(crate) fn decode_list(bytes: &[u8]) -> Result<ListPage, String> {
+    let reply = match serde_json::from_slice::<Outcome<AgentListReply>>(bytes) {
+        Ok(Outcome::Success(success)) => success.result,
+        Ok(Outcome::Refusal(refusal)) => return Err(format!("refused: {}", refusal.message)),
+        Ok(_) | Err(_) => return Err("the answer does not decode".into()),
+    };
+    let mut gone = Vec::new();
+    let mut skipped = 0;
+    for entry in reply.gone {
+        if !super::usable_agent(&entry.agent_id) {
+            skipped += 1;
+            continue;
+        }
+        match (&entry.gone.reason, &entry.gone.into_agent_id) {
+            (GoneReason::Deleted, _) => gone.push((entry.agent_id, ListedGone::Deleted)),
+            (GoneReason::Merged, Presence::Present(into)) if super::usable_agent(into) => {
+                gone.push((entry.agent_id, ListedGone::Merged(into.clone())))
+            }
+            _ => skipped += 1,
+        }
+    }
+    Ok(ListPage {
+        gone,
+        skipped,
+        next_cursor: match reply.next_cursor {
+            Presence::Present(next) => Some(next),
+            Presence::Missing => None,
+            _ => return Err("the page's next_cursor can't be read".into()),
+        },
+    })
 }
 
 /// What `agent.resolve`'s answer for `requested` means. A retired agent is

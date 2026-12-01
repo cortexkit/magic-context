@@ -286,3 +286,101 @@ fn requests_name_the_operation_and_send_only_known_members() {
     assert_eq!(body["method"], "agent.sessions");
     assert_eq!(SESSIONS_PAGE, 500);
 }
+
+/// Every record of Entorhinal's `agent.list` samples decodes through the
+/// typed reply: the three `include_gone` pages chain to a complete read
+/// naming the retired and merged agents, and each refusal fails its page.
+#[tokio::test]
+async fn entorhinal_list_vectors_decode_and_page_to_a_complete_read() {
+    use crate::retire::wire::{decode_list, read_list, ListedGone};
+    let records = records(include_str!(
+        "../../testdata/entorhinal-retire-v1/agent-list-include-gone.json"
+    ));
+    assert_eq!(records.len(), 8);
+    for record in &records[3..] {
+        let decoded = decode_list(&serde_json::to_vec(&record["reply"]).unwrap());
+        if record["reply"].get("result").is_some() {
+            // A page read without include_gone names no gone agent.
+            assert!(decoded.unwrap().gone.is_empty(), "{record}");
+        } else {
+            assert!(decoded.is_err(), "{record}");
+        }
+    }
+    let pages: Vec<Value> = records[..3].to_vec();
+    let (gone, skipped) = read_list(|cursor| {
+        let page = pages
+            .iter()
+            .find(|record| record["request"]["cursor"].as_str() == cursor.as_deref())
+            .map(|record| Ok(serde_json::to_vec(&record["reply"]).unwrap()));
+        async move { page }
+    })
+    .await
+    .unwrap();
+    assert_eq!(skipped, 0);
+    assert!(gone.contains(&("agent_0000000000000703".into(), ListedGone::Deleted)), "{gone:?}");
+    assert!(
+        gone.iter().any(|(_, why)| matches!(why, ListedGone::Merged(_))),
+        "{gone:?}"
+    );
+}
+
+/// A read is complete only to a page without `next_cursor`: a page that
+/// fails, a refusal, no answer, a `next_cursor` of null or a repeated
+/// cursor fails the whole read. An entry with a reason this build does not
+/// know is skipped and counted.
+#[tokio::test]
+async fn an_incomplete_list_read_is_unavailable_and_unknown_reasons_are_skipped() {
+    use crate::retire::wire::{decode_list, read_list};
+    let page = |gone: Value, next: Option<Value>| {
+        let mut result = json!({"agents": [], "generation": 1, "incarnation": "i", "gone": gone});
+        if let Some(next) = next {
+            result["next_cursor"] = next;
+        }
+        serde_json::to_vec(&json!({"result": result})).unwrap()
+    };
+    let first = page(json!([{"agent_id": "a1", "gone": {"at": 1, "reason": "deleted"}}]), Some(json!("c1")));
+    // The second page never comes.
+    let missing = read_list(|cursor| {
+        let first = first.clone();
+        async move { cursor.is_none().then_some(Ok(first)) }
+    })
+    .await;
+    assert!(missing.is_err());
+    // A refusal of the second page.
+    let refused = read_list(|cursor| {
+        let first = first.clone();
+        async move {
+            Some(match cursor {
+                None => Ok(first),
+                Some(_) => Err(EntorhinalRefusal {
+                    code: "invalid_cursor".into(),
+                    message: "bad".into(),
+                    detail: None,
+                }),
+            })
+        }
+    })
+    .await;
+    assert!(refused.is_err());
+    // The same cursor again.
+    let looping = read_list(|_| {
+        let first = first.clone();
+        async move { Some(Ok(first)) }
+    })
+    .await;
+    assert!(looping.is_err());
+    // A next_cursor of null does not decode.
+    assert!(decode_list(&page(json!([]), Some(Value::Null))).is_err());
+    // A reason this build does not know, and a merge naming no agent.
+    let odd = decode_list(&page(
+        json!([
+            {"agent_id": "a1", "gone": {"at": 1, "reason": "archived_forever"}},
+            {"agent_id": "a2", "gone": {"at": 1, "reason": "merged"}},
+            {"agent_id": "a3", "gone": {"at": 1, "reason": "deleted"}},
+        ]),
+        None,
+    ))
+    .unwrap();
+    assert_eq!(odd.skipped, 2);
+    assert_eq!(odd.gone.len(), 1);
+}
