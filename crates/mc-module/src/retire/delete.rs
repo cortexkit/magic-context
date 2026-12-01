@@ -128,12 +128,21 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
     }
     let steps = steps(conn)?;
     let mut removed = Removed::default();
-    if reach == Reach::All {
-        // Save which facts and items are the chat's before any of them
-        // goes, so the copies can be found after (see `super::scrub`).
-        let material = super::scrub::collect(conn, harness, session)
-            .map_err(|error| format!("collecting the chat's facts: {error}"))?;
-        if !material.is_empty() {
+    {
+        // Save which facts, items and shared observations are the chat's
+        // before any of them goes, so their copies can be found after (see
+        // `super::scrub`).
+        let mut material = if reach == Reach::All {
+            super::scrub::collect(conn, harness, session)
+        } else {
+            super::scrub::saved(conn, harness, session).map(Option::unwrap_or_default)
+        }
+        .map_err(|error| format!("collecting the chat's facts: {error}"))?;
+        material.observations.extend(
+            super::scrub::observations(conn, session, target.agent, reach == Reach::All)
+                .map_err(|error| format!("collecting the chat's observations: {error}"))?,
+        );
+        if !material.nothing() {
             super::scrub::save(conn, harness, session, &material)
                 .map_err(|error| format!("saving the chat's fact ids: {error}"))?;
         }
@@ -181,13 +190,31 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
         })?;
         removed.rows += strays;
     }
-    if reach == Reach::All {
+    let material = super::scrub::saved(conn, harness, session)
+        .map_err(|error| format!("reading the session's fact ids: {error}"))?;
+    if let Some(material) = material {
+        // The deleted observations' copies held for memory sharing.
+        let (outbox, passed) = super::scrub::replica_copies(conn, &material.observations)
+            .map_err(|error| format!("finding shared copies: {error}"))?;
+        let cleared = batched(conn, "retire/replica_outbox", &outbox, &mut removed, |tx, rowid| {
+            tx.execute(
+                "UPDATE replica_outbox SET frozen = 'null'
+                  WHERE rowid = ?1 AND state = 'published' AND change <> 'delete'",
+                [rowid],
+            )
+            .map(|n| n as u64)
+            .map_err(|e| e.to_string())
+        })?;
+        let dropped = batched(conn, "retire/replica_passed", &passed, &mut removed, |tx, rowid| {
+            tx.execute("DELETE FROM replica_passed WHERE rowid = ?1", [rowid])
+                .map(|n| n as u64)
+                .map_err(|e| e.to_string())
+        })?;
+        removed.scrubbed += cleared + dropped;
         // Only now, with the facts gone and the excerpts cleared: a stage
         // that closed before this point is found here, and one that closes
         // later finds its material gone in its own closing transaction.
-        let material = super::scrub::saved(conn, harness, session)
-            .map_err(|error| format!("reading the session's fact ids: {error}"))?;
-        if let Some(material) = material {
+        if reach == Reach::All {
             let (stages, checks) = super::scrub::closed(conn, session, harness, &material)
                 .map_err(|error| format!("finding second-turn copies: {error}"))?;
             let stages = batched(conn, "retire/stages", &stages, &mut removed, |tx, rowid| {
@@ -201,9 +228,9 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
                     .map_err(|e| e.to_string())
             })?;
             removed.scrubbed += stages + checks;
-            super::scrub::forget(conn, harness, session)
-                .map_err(|error| format!("forgetting the session's fact ids: {error}"))?;
         }
+        super::scrub::forget(conn, harness, session)
+            .map_err(|error| format!("forgetting the session's fact ids: {error}"))?;
     }
     Ok(removed)
 }

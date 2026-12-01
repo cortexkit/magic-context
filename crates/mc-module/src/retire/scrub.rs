@@ -41,12 +41,79 @@ pub(crate) struct Material {
     pub facts: BTreeSet<i64>,
     pub items: BTreeSet<i64>,
     pub projects: BTreeSet<String>,
+    /// The memory-sharing ids of the chat's observations the delete
+    /// removes, whose copies held for sharing are cleared after
+    /// ([`replica_copies`]).
+    #[serde(default)]
+    pub observations: BTreeSet<String>,
 }
 
 impl Material {
+    /// Whether no fact or classification item is the chat's.
     pub(crate) fn is_empty(&self) -> bool {
         self.facts.is_empty() && self.items.is_empty()
     }
+
+    /// Whether there is nothing at all to look for copies of.
+    pub(crate) fn nothing(&self) -> bool {
+        self.is_empty() && self.observations.is_empty()
+    }
+}
+
+/// The memory-sharing ids of the chat's observations the delete removes:
+/// every one of the chat when `all`, else only those `agent` wrote.
+pub(crate) fn observations(
+    conn: &Connection,
+    session: &str,
+    agent: &str,
+    all: bool,
+) -> rusqlite::Result<BTreeSet<String>> {
+    // A store without memory sharing has no sharing ids.
+    let shared: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memory_observations') WHERE name = 'global_id')
+            AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'replica_passed')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !shared {
+        return Ok(BTreeSet::new());
+    }
+    conn.prepare(
+        "SELECT global_id FROM memory_observations
+          WHERE session_id = ?1 AND global_id IS NOT NULL AND (?3 OR agent_id = ?2)",
+    )?
+    .query_map(params![session, agent, all], |row| row.get(0))?
+    .collect()
+}
+
+/// The copies of deleted observations held for memory sharing: the outbox
+/// rows already sent, whose snapshot (`frozen`) holds the row's text, and
+/// arrivals passed over (`replica_passed`), whose body does. Returns their
+/// `(table, rowid)`s. An outbox row still being sent keeps its snapshot,
+/// which a resend needs; it is cleared when its send settles. A tombstone
+/// (`change = 'delete'`) holds no text.
+pub(crate) fn replica_copies(
+    conn: &Connection,
+    observations: &BTreeSet<String>,
+) -> rusqlite::Result<(Vec<i64>, Vec<i64>)> {
+    if observations.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let ids = serde_json::to_string(observations).expect("ids are JSON");
+    let outbox = conn
+        .prepare(
+            "SELECT rowid FROM replica_outbox
+              WHERE global_id IN (SELECT value FROM json_each(?1))
+                AND state = 'published' AND change <> 'delete'
+                AND frozen IS NOT NULL AND frozen <> 'null'",
+        )?
+        .query_map([&ids], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let passed = conn
+        .prepare("SELECT rowid FROM replica_passed WHERE global_id IN (SELECT value FROM json_each(?1))")?
+        .query_map([&ids], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((outbox, passed))
 }
 
 fn key(harness: &str, session: &str) -> String {

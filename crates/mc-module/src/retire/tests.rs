@@ -15,6 +15,9 @@ pub(crate) mod fixture_tests;
 mod inflight_tests;
 #[path = "moved_tests.rs"]
 mod moved_tests;
+#[cfg(feature = "memory-replica")]
+#[path = "replica_tests.rs"]
+mod replica_tests;
 #[path = "rescore_tests.rs"]
 mod rescore_tests;
 #[path = "scrub_tests.rs"]
