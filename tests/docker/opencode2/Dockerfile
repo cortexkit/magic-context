@@ -18,7 +18,15 @@ RUN apt-get update && apt-get install -y \
     util-linux \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -fsSL https://bun.sh/install | bash
+# The installer downloads a release asset from GitHub, which now and then
+# answers 5xx for a minute. Try again a few times before failing the build.
+# A failed download of the installer itself leaves the pipe's exit status at
+# zero, so success also needs the binary to be there.
+RUN for attempt in 1 2 3 4 5; do \
+        if curl -fsSL https://bun.sh/install | bash && [ -x "$HOME/.bun/bin/bun" ]; then break; fi; \
+        if [ "$attempt" = 5 ]; then echo "bun install failed 5 times" >&2; exit 1; fi; \
+        sleep $((attempt * 20)); \
+    done
 ENV PATH="/root/.bun/bin:/test/host/node_modules/.bin:$PATH"
 
 # The wrapper and native Linux binary are both explicit exact pins. Installing
