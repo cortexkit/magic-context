@@ -1513,6 +1513,7 @@ export function registerRpcHandlers(
         getDatabase?: () => Database | null;
         /** Optional read-only diagnosis supplied by the OpenCode 2 adapter. */
         readForkHistoryGap?: (db: Database, sessionId: string) => boolean;
+        readCheckpointInstructions?: (sessionId: string) => StatusDetail["checkpointInstructions"];
     },
 ): void {
     const { directory, config, liveSessionState, rustModeModuleClient } = args;
@@ -1637,6 +1638,8 @@ export function registerRpcHandlers(
             compactionEnabled,
         );
         if (showForkHistoryGap(db, sessionId)) detail.forkHistoryGap = true;
+        const checkpointInstructions = args.readCheckpointInstructions?.(sessionId);
+        if (checkpointInstructions?.tokens) detail.checkpointInstructions = checkpointInstructions;
         // Name the tasks this host cannot run. Only the RPC boundary knows which
         // completion transport the host supplies, and a user who never sees the
         // list has no way to tell a task that is unavailable here from one that

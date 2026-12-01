@@ -4385,6 +4385,19 @@ async function setupContext(
         prepareHistorySession,
         readForkHistoryGap: (database, sessionID) =>
             readForkHistoryGap(database, openStoreReader, sessionID),
+        readCheckpointInstructions: (sessionID) => {
+            try {
+                const reader = openStoreReader();
+                try {
+                    return reader.checkpointInstructionEstimate(sessionID);
+                } finally {
+                    reader.close();
+                }
+            } catch {
+                // A missing host reading must not hide the rest of the status.
+                return undefined;
+            }
+        },
         readSessionDirectory: async (sessionID) => {
             try {
                 return (await context.session.get({ sessionID })).location?.directory ?? null;

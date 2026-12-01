@@ -11,6 +11,7 @@ import {
 } from "../shared/opencode-db-path";
 import { sameProjectDirectory } from "../shared/project-directory-key";
 import { Database } from "../shared/sqlite";
+import { readCheckpointInstructionEstimate } from "./checkpoint-instruction-status";
 
 /** Compatibility export; shared/opencode-db-path.ts is the single filename authority. */
 export function sourceDatabaseFilename(
@@ -1301,6 +1302,10 @@ export class V2StoreReader {
                 ).all(sessionID, throughSeq) as RawRow[]
             ).map(decode);
         });
+    }
+
+    checkpointInstructionEstimate(sessionID: string) {
+        return readCheckpointInstructionEstimate(this.db, sessionID);
     }
 
     sequenceForId(sessionID: string, id: string | null | undefined): number | undefined {
