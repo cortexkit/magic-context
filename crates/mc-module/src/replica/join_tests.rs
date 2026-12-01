@@ -623,6 +623,7 @@ async fn fleet_join_measure_synthetic_store() {
     "));
     let gate = gate(&a);
     assert!(!gate.may_use_stream(Some(HUB)).await);
+    let before = a.value::<i64>("SELECT count(*) FROM identity_merge_log");
     let held = std::time::Instant::now();
     let movement = joins::apply(&a.db, &done()).unwrap();
     assert!(gate.may_use_stream(Some(HUB)).await);
@@ -635,5 +636,8 @@ async fn fleet_join_measure_synthetic_store() {
         100
     );
     assert_eq!(a.value::<i64>(&format!("SELECT count(*) FROM compartments c JOIN session_projects p USING(session_id) WHERE p.project_path = '{NEW}'")), 1000);
-    println!("measurement: 5000 memories, 500 sessions, 1000 summaries, 500 notes, 100 observation sends; whole move {:?}, longest write-lock transaction {:?}, sharing held {:?}", movement.total, movement.longest, held);
+    let logs = a.value::<i64>("SELECT count(*) FROM identity_merge_log") - before;
+    let memory_logs =
+        a.value::<i64>("SELECT count(*) FROM identity_merge_log WHERE table_name = 'memories'");
+    println!("measurement: 5000 memories, 500 sessions, 1000 summaries, 500 notes, 100 observation sends; {logs} merge-log rows ({memory_logs} memory); {movement:?}; sharing held {held:?}");
 }

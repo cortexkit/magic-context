@@ -115,83 +115,179 @@ fn fleet_join_settle_scan_finds_a_row_inserted_behind_the_walk() {
 }
 
 #[test]
-#[ignore = "file-store timing with large filing ledgers"]
-fn fleet_join_measure_filing_ledger_batches() {
-    use std::{
-        collections::BTreeMap,
-        time::{Duration, Instant},
-    };
-
+fn fleet_join_restores_checkpoint_policy_when_a_write_fails() {
     let dir = tempfile::tempdir().unwrap();
     let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| {
+        conn.pragma_update(None, "wal_autocheckpoint", 37).unwrap();
+        conn.execute(
+            "INSERT INTO notes (type, content, project_path, created_at, updated_at)
+             VALUES ('smart', 'kept on error', ?1, 1, 1)",
+            [OLD],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER fail_join BEFORE UPDATE OF project_path ON notes BEGIN
+                SELECT CASE (SELECT wal_autocheckpoint FROM pragma_wal_autocheckpoint)
+                    WHEN 0 THEN RAISE(ABORT, 'injected join write failure')
+                    ELSE RAISE(ABORT, 'native checkpoint hook was not replaced') END;
+             END;",
+        )
+        .unwrap();
+    });
+    let stamp = join();
+    let error = joins::apply(&db, &stamp).err().unwrap();
+    assert!(
+        error.to_string().contains("injected join write failure"),
+        "{error}"
+    );
+    db.with_connection(|conn| {
+        assert_eq!(
+            conn.pragma_query_one::<i32>(None, "wal_autocheckpoint")
+                .unwrap(),
+            37
+        );
+        assert!(conn.is_autocommit());
+        assert!(!joins::applied(conn, &stamp).unwrap());
+        assert_eq!(
+            count(
+                conn,
+                "SELECT count(*) FROM notes WHERE project_path = ?1",
+                OLD
+            ),
+            1
+        );
+        conn.execute_batch("DROP TRIGGER fail_join").unwrap();
+    });
+    joins::apply(&db, &stamp).unwrap();
+    db.with_connection(|conn| {
+        assert_eq!(
+            conn.pragma_query_one::<i32>(None, "wal_autocheckpoint")
+                .unwrap(),
+            37
+        );
+        assert_eq!(
+            count(
+                conn,
+                "SELECT count(*) FROM notes WHERE project_path = ?1",
+                NEW
+            ),
+            1
+        );
+    });
+}
+
+#[test]
+#[ignore = "file-store timing with large filing ledgers"]
+fn fleet_join_measure_filing_ledger_batches() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    #[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+    struct Sample {
+        commit_and_checkpoint: Duration,
+        table: String,
+        statements: Duration,
+        commit: Duration,
+        checkpoint: Duration,
+        frames: i32,
+    }
+
+    thread_local! {
+        static WAL_SAMPLE: Cell<Option<(Instant, i32, Duration)>> = const { Cell::new(None) };
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let seeded = dir.path().join("seeded.db");
+    let db = ContextDb::create_for_tests(&seeded).unwrap();
     db.with_connection(|conn| {
         conn.execute_batch(&format!(
             "BEGIN;
              WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 50000)
              INSERT INTO memory_decision_receipts (decision_key, project_path, receipt_json, resolved_at)
-               SELECT 'decision-' || i, CASE WHEN i <= 6000 THEN 'other' ELSE '{OLD}' END,
-                      json_object('state', 'applied', 'reason', 'synthetic data'), i FROM n;
+               SELECT 'decision-' || i, CASE WHEN i % 6 = 0 THEN '{OLD}' ELSE 'other' END,
+                       json_object('state', 'applied', 'reason', 'synthetic data'), i FROM n;
              INSERT INTO memory_journal (project_path, decision_key, operation, receipt_json, applied_at, before_json, after_json)
                SELECT project_path, decision_key, 'new', receipt_json, resolved_at,
-                      json_object('text', printf('%03072d', resolved_at)),
-                      json_object('text', printf('%03072d', resolved_at)) FROM memory_decision_receipts;
-             COMMIT;"
+                       json_object('text', printf('%03072d', resolved_at)),
+                       json_object('text', printf('%03072d', resolved_at)) FROM memory_decision_receipts;
+             COMMIT;
+             PRAGMA wal_checkpoint(TRUNCATE);"
         )).unwrap();
     });
-    let total = Instant::now();
-    let mut longest = BTreeMap::<String, Duration>::new();
-    let mut progress = pool::Progress::default();
-    let mut discovery = Duration::ZERO;
-    loop {
-        let result = db.with_connection(|conn| {
-            let started = Instant::now();
-            let selected = progress
-                .find(conn, OLD, Some(Kind::Project), false, pool::BATCH)
-                .unwrap();
-            discovery += started.elapsed();
-            if selected.is_empty() {
-                return None;
+    drop(db);
+
+    for (mode, instrument, in_commit) in [
+        ("native", false, true),
+        ("inline", true, true),
+        ("between", true, false),
+    ] {
+        let path = dir.path().join(format!("{mode}.db"));
+        std::fs::copy(&seeded, &path).unwrap();
+        let db = ContextDb::open(&path).unwrap();
+        db.with_connection(|conn| {
+            let threshold: i32 = conn.pragma_query_one(None, "wal_autocheckpoint").unwrap();
+            let synchronous: i32 = conn.pragma_query_one(None, "synchronous").unwrap();
+            println!("{mode}: SQLite {}, threshold {threshold}, synchronous {synchronous}", rusqlite::version());
+            if instrument {
+                conn.wal_hook(Some(move |wal: &mut rusqlite::hooks::Wal, frames| {
+                    let released = Instant::now();
+                    let checkpoint = if in_commit && frames >= threshold {
+                        wal.checkpoint()?;
+                        released.elapsed()
+                    } else {
+                        Duration::ZERO
+                    };
+                    WAL_SAMPLE.set(Some((released, frames, checkpoint)));
+                    Ok(())
+                })).unwrap();
             }
             let started = Instant::now();
-            let tx = conn
-                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                .unwrap();
-            let batch = pool::move_batch(
-                &tx,
-                &mut progress,
-                pool::Pair {
-                    from: OLD,
-                    to: NEW,
-                    join_kind: Some(Kind::Project),
-                },
-                701,
-                &selected,
-            )
-            .unwrap();
-            tx.commit().unwrap();
-            Some((batch, started.elapsed()))
+            let mut progress = pool::Progress::default();
+            let mut samples = Vec::new();
+            let mut longest_hold = Duration::ZERO;
+            loop {
+                let selected = progress.find(conn, OLD, Some(Kind::Project), false, 1).unwrap();
+                if selected.is_empty() {
+                    break;
+                }
+                let begin = Instant::now();
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+                let batch = pool::move_batch(&tx, &mut progress, pool::Pair {
+                    from: OLD, to: NEW, join_kind: Some(Kind::Project),
+                }, 701, &selected).unwrap();
+                let end = Instant::now();
+                tx.commit().unwrap();
+                let returned = Instant::now();
+                let (released, frames, mut checkpoint) = WAL_SAMPLE.take().unwrap_or_else(|| (returned,
+                    conn.query_row("PRAGMA main.wal_checkpoint(NOOP)", [], |row| row.get(1)).unwrap(), Duration::ZERO));
+                if !in_commit && frames >= threshold {
+                    let started = Instant::now();
+                    conn.wal_checkpoint_v2(Some("main"), rusqlite::wal::CheckpointMode::PASSIVE).unwrap();
+                    checkpoint = started.elapsed();
+                }
+                let commit = returned.duration_since(end);
+                longest_hold = longest_hold.max(released.duration_since(begin));
+                assert_eq!(batch.count, 1);
+                samples.push(Sample {
+                    commit_and_checkpoint: if in_commit { commit } else { commit + checkpoint },
+                    table: batch.rows[NEW].keys().next().unwrap().clone(),
+                    statements: end.duration_since(begin),
+                    commit,
+                    checkpoint,
+                    frames,
+                });
+            }
+            samples.sort_unstable_by(|a, b| b.cmp(a));
+            println!("{mode}: {} one-row batches, total {:?} (no pauses), longest measured begin-to-release {longest_hold:?}, slowest commits including checkpoint: {:?}", samples.len(), started.elapsed(), &samples[..5]);
+            for table in ["memory_journal", "memory_decision_receipts"] {
+                let sql = format!("SELECT count(*) FROM {table} WHERE project_path = ?1");
+                assert_eq!(count(conn, &sql, NEW), 8_333);
+                assert_eq!(count(conn, &sql, OLD), 0);
+                assert_eq!(count(conn, &sql, "other"), 41_667);
+            }
         });
-        let Some((batch, elapsed)) = result else {
-            break;
-        };
-        for table in batch.rows[NEW].keys() {
-            let max = longest.entry(table.clone()).or_default();
-            *max = (*max).max(elapsed);
-        }
     }
-    println!(
-        "filing ledger batches: {:?} total (no pauses), {discovery:?} plain reads, {:?} longest writes by table",
-        total.elapsed(),
-        longest
-    );
-    db.with_connection(|conn| {
-        for table in ["memory_journal", "memory_decision_receipts"] {
-            let sql = format!("SELECT count(*) FROM {table} WHERE project_path = ?1");
-            assert_eq!(count(conn, &sql, NEW), 44_000);
-            assert_eq!(count(conn, &sql, OLD), 0);
-            assert_eq!(count(conn, &sql, "other"), 6_000);
-        }
-    });
 }
 
 #[tokio::test]

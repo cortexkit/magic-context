@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection, TransactionBehavior};
+use rusqlite::{params, Connection};
 
 use super::{pace, pool, ContextDb, BETWEEN_BATCHES};
 use crate::app_read::Change;
@@ -124,11 +124,10 @@ impl<'a> Move<'a> {
                 // Legacy membership guards moves inferred from local
                 // folders. A confirmed join came from the identity registry,
                 // which already assigned the target and its workspace.
-                let (count, time) = pace::measured(Instant::now, || {
-                    let before = conn.total_changes();
-                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let (count, time) = pace::join_write(conn, |tx| {
+                    let before = tx.total_changes();
                     let batch = pool::move_batch(
-                        &tx,
+                        tx,
                         progress,
                         pool::Pair {
                             from: &pair.old_id,
@@ -139,7 +138,6 @@ impl<'a> Move<'a> {
                         &selected,
                     )?;
                     let work = batch.work(tx.total_changes() - before);
-                    tx.commit()?;
                     Ok((batch.count, work))
                 })?;
                 self.pace.observe(time);
@@ -159,11 +157,10 @@ impl<'a> Move<'a> {
                     continue;
                 }
                 let limit = fixed_limit.unwrap_or_else(|| self.pace.limit());
-                let (cleaned, time) = pace::measured(Instant::now, || {
-                    let before = conn.total_changes();
-                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                    crate::upkeep::move_chunk_cursor(&tx, &pair.old_id, &pair.new_id)?;
-                    let cleaned = join_outbox::clean_step(&tx, &pair.old_id, &pair.new_id, limit)?;
+                let (cleaned, time) = pace::join_write(conn, |tx| {
+                    let before = tx.total_changes();
+                    crate::upkeep::move_chunk_cursor(tx, &pair.old_id, &pair.new_id)?;
+                    let cleaned = join_outbox::clean_step(tx, &pair.old_id, &pair.new_id, limit)?;
                     let changes = tx.total_changes() - before;
                     let work = match &cleaned {
                         Some(cleaned) => {
@@ -178,7 +175,6 @@ impl<'a> Move<'a> {
                             changes,
                         ),
                     };
-                    tx.commit()?;
                     Ok((cleaned, work))
                 })?;
                 self.pace.observe(time);
@@ -206,13 +202,11 @@ impl<'a> Move<'a> {
             });
         }
         before_marker();
-        let (newly_applied, time) = pace::measured(Instant::now, || {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (newly_applied, time) = pace::join_write(conn, |tx| {
             let written = tx.execute(
                 "INSERT INTO context_store_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
                 params![key(self.join), serde_json::to_string(self.join).expect("a join serializes")],
             )?;
-            tx.commit()?;
             Ok((
                 written != 0,
                 pace::Work::new(vec!["context_store_meta".into()], 0, written as u64),
@@ -231,7 +225,8 @@ impl<'a> Move<'a> {
 #[derive(Default)]
 pub(crate) struct Timing {
     pub total: Duration,
-    pub longest: Duration,
+    pub longest_write_lock: Duration,
+    pub longest_commit: Duration,
     pub(super) longest_work: pace::Work,
     pub(super) over_100_ms: usize,
 }
@@ -240,7 +235,8 @@ impl std::fmt::Debug for Timing {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.debug_struct("JoinTiming")
             .field("total", &self.total)
-            .field("longest", &self.longest)
+            .field("longest_write_lock", &self.longest_write_lock)
+            .field("longest_commit_including_checkpoint", &self.longest_commit)
             .field("slowest_tables", &self.longest_work.tables)
             .field("slowest_source_rows", &self.longest_work.source_rows)
             .field(
@@ -317,7 +313,8 @@ pub(crate) fn apply_with(
                 }
                 return Ok(Timing {
                     total: started.elapsed(),
-                    longest: movement.pace.longest.elapsed,
+                    longest_write_lock: movement.pace.longest.elapsed,
+                    longest_commit: movement.pace.longest_commit,
                     longest_work: movement.pace.longest.work,
                     over_100_ms: movement.pace.over_100_ms,
                 });
@@ -365,7 +362,8 @@ pub(super) async fn round(reader: &dyn JoinStatusReader, db: &Arc<ContextDb>) ->
                 Ok(Ok(timing)) => {
                     tracing::debug!(
                         elapsed_ms = timing.total.as_millis(),
-                        longest_batch_ms = timing.longest.as_millis(),
+                        longest_write_lock_ms = timing.longest_write_lock.as_millis(),
+                        longest_commit_ms = timing.longest_commit.as_millis(),
                         "ck-mc: checked fleet join rows"
                     );
                     true
