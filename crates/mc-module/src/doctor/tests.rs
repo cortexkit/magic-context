@@ -491,7 +491,7 @@ fn sharing_reports_one_warning_with_authentication_reject_count_and_newest_time(
         .iter()
         .find(|finding| finding.id().as_str() == warning)
         .unwrap();
-    assert_eq!(finding.summary(), "These shared records could not be opened with this computer's keys, were skipped here, and remain on the hub.");
+    assert_eq!(finding.summary(), "This counts shared records skipped here in the last 30 days because this computer's keys could not open them. The records remain on the hub.");
     assert!(!serde_json::to_string(finding).unwrap().contains("CANARY"));
 }
 

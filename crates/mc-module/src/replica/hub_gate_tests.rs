@@ -1,9 +1,11 @@
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
 use super::hub::{Ack, Hub, HubError, HubMessage, InMemoryHub, StreamInfo};
 use super::hub_gate::{HubGate, HubStatus, MoveStatus};
+use super::live::registry_marker;
 use super::seal::{OpenInput, Opened, SealError, SealInput, Sealed, Sealer};
 use super::test_support::{box_of, memory, Computer, TestSealer, KEY};
 use super::Replica;
@@ -14,22 +16,54 @@ const OTHER_ID: &str = "old fleet hub id";
 #[derive(Clone, Copy)]
 pub(super) enum Reply {
     Status(&'static str, Option<&'static str>),
-    Unreadable,
-    Refusal,
-    Timeout,
-    Failed,
+    Unavailable,
 }
 
+const INSTALLED: Reply = Reply::Status("installed", Some(STREAM_ID));
+const JOIN_PENDING: Reply = Reply::Status("join_pending", Some(OTHER_ID));
+
 #[derive(Clone, Default)]
-struct Calls(Arc<Mutex<Vec<String>>>);
+struct Calls {
+    trace: Arc<Mutex<Vec<String>>>,
+    tripwire: Arc<Mutex<Option<Tripwire>>>,
+}
+
+struct Tripwire {
+    at: &'static str,
+    fire: Box<dyn FnOnce() + Send>,
+}
 
 impl Calls {
     fn add(&self, call: impl Into<String>) {
-        self.0.lock().unwrap().push(call.into());
+        let call = call.into();
+        let tripwire = {
+            let mut slot = self.tripwire.lock().unwrap();
+            if slot.as_ref().is_some_and(|tripwire| tripwire.at == call) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        self.trace.lock().unwrap().push(call);
+        if let Some(tripwire) = tripwire {
+            (tripwire.fire)();
+        }
     }
 
     fn take(&self) -> Vec<String> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+        std::mem::take(&mut *self.trace.lock().unwrap())
+    }
+
+    fn on(&self, at: &'static str, fire: impl FnOnce() + Send + 'static) {
+        assert!(self
+            .tripwire
+            .lock()
+            .unwrap()
+            .replace(Tripwire {
+                at,
+                fire: Box::new(fire)
+            })
+            .is_none());
     }
 }
 
@@ -41,13 +75,14 @@ struct Status {
 #[async_trait]
 impl MoveStatus for Status {
     async fn read(&self) -> Option<HubStatus> {
+        let reply = *self.reply.lock().unwrap();
         self.calls.add("status");
-        match *self.reply.lock().unwrap() {
+        match reply {
             Reply::Status(state, id) => Some(HubStatus {
                 state: state.into(),
                 installed_hub_id: id.map(str::to_owned),
             }),
-            Reply::Unreadable | Reply::Refusal | Reply::Timeout | Reply::Failed => None,
+            Reply::Unavailable => None,
         }
     }
 }
@@ -105,13 +140,18 @@ impl Sealer for TraceVault {
 struct Fixture {
     computer: Computer,
     stream: Arc<InMemoryHub>,
-    gate: HubGate,
+    gate: Arc<HubGate>,
     status: Arc<Status>,
     calls: Calls,
+    initial_ack_count: usize,
 }
 
 impl Fixture {
     async fn new(reply: Reply, same_stream: bool) -> Self {
+        Self::with_receiver_key(reply, same_stream, KEY).await
+    }
+
+    async fn with_receiver_key(reply: Reply, same_stream: bool, key: [u8; 32]) -> Self {
         let old_hub = InMemoryHub::new();
         let mut computer = Computer::new(&old_hub, 1);
         memory(&computer, "pj-a", "Already shared.");
@@ -126,6 +166,7 @@ impl Fixture {
         memory(&sender, "pj-a", "First arrival.");
         memory(&sender, "pj-a", "Second arrival.");
         sender.sync().await;
+        let initial_ack_count = stream.acked().len();
         memory(&computer, "pj-a", "Waiting in the outbox.");
 
         let calls = Calls::default();
@@ -133,18 +174,15 @@ impl Fixture {
             reply: Mutex::new(reply),
             calls: calls.clone(),
         });
-        let gate = HubGate::new(status.clone());
+        let gate = Arc::new(HubGate::new(status.clone()));
         computer.replica = Replica::new(
             computer.db.clone(),
             Arc::new(TraceHub(stream.clone(), calls.clone(), !same_stream)),
-            Arc::new(TraceVault(TestSealer::new(KEY, 1), calls.clone())),
+            Arc::new(TraceVault(TestSealer::new(key, 1), calls.clone())),
             box_of(1),
         );
         if same_stream {
-            computer
-                .replica
-                .caught_up
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            computer.replica.caught_up.store(true, Ordering::SeqCst);
         }
         Self {
             computer,
@@ -152,6 +190,7 @@ impl Fixture {
             gate,
             status,
             calls,
+            initial_ack_count,
         }
     }
 
@@ -165,6 +204,50 @@ impl Fixture {
 
     fn outbox(&self) -> Vec<String> {
         self.computer.texts("SELECT json_array(id, kind, local_id, global_id, revision, created_at, state, sender, frozen) FROM replica_outbox ORDER BY id")
+    }
+
+    fn catch_up_again(&self) {
+        self.computer
+            .replica
+            .caught_up
+            .store(false, Ordering::SeqCst);
+    }
+
+    fn status_at(&self, call: &'static str, reply: Reply, mark: bool) {
+        let status = self.status.clone();
+        let gate = self.gate.clone();
+        self.calls.on(call, move || {
+            *status.reply.lock().unwrap() = reply;
+            if mark {
+                let (_, _, changed) = registry_marker(Arc::new(tokio::sync::Notify::new()), gate);
+                changed();
+            }
+        });
+    }
+
+    async fn hold_trace(&self) -> Vec<String> {
+        assert_eq!(self.round(Some(STREAM_ID)).await, None);
+        #[cfg(feature = "memory-replica")]
+        assert!(self.gate.held_since().is_some());
+        let calls = self.calls.take();
+        assert_eq!(
+            calls.last().map(String::as_str),
+            Some("status"),
+            "{calls:?}"
+        );
+        calls
+    }
+
+    fn assert_no_rejects(&self) {
+        assert_eq!(
+            self.computer
+                .value::<i64>("SELECT COUNT(*) FROM replica_rejects"),
+            0
+        );
+    }
+
+    fn acked(&self) -> Vec<u64> {
+        self.stream.acked()[self.initial_ack_count..].to_vec()
     }
 
     async fn expect_held(&self, stream_id: Option<&str>) {
@@ -250,10 +333,11 @@ hold_case!(
     Reply::Status("installed", Some(STREAM_ID)),
     None
 );
-hold_case!(unreadable_status_holds, Reply::Unreadable, Some(STREAM_ID));
-hold_case!(refused_status_holds, Reply::Refusal, Some(STREAM_ID));
-hold_case!(status_timeout_holds, Reply::Timeout, Some(STREAM_ID));
-hold_case!(failed_status_call_holds, Reply::Failed, Some(STREAM_ID));
+hold_case!(
+    unavailable_status_holds,
+    Reply::Unavailable,
+    Some(STREAM_ID)
+);
 
 #[tokio::test]
 async fn installing_the_hub_resumes_a_new_stream_once_and_applies_in_order() {
@@ -304,7 +388,7 @@ async fn installing_the_hub_resumes_a_new_stream_once_and_applies_in_order() {
 }
 
 #[tokio::test]
-async fn installed_steady_round_adds_only_one_status_read() {
+async fn installed_steady_round_reads_status_once_on_entry_and_once_per_batch() {
     let reply = Reply::Status("installed", Some(STREAM_ID));
     let before = Fixture::new(reply, true).await;
     let after = Fixture::new(reply, true).await;
@@ -325,7 +409,366 @@ async fn installed_steady_round_adds_only_one_status_read() {
     assert_eq!(after.round(Some(STREAM_ID)).await, Some(3));
     let admitted = after.calls.take();
     assert_eq!(admitted[0], "status");
-    assert_eq!(&admitted[1..], baseline);
+    assert_eq!(admitted.iter().filter(|call| *call == "status").count(), 3);
+    assert_eq!(without_status(&admitted), baseline);
+}
+
+fn without_status(calls: &[String]) -> Vec<String> {
+    calls
+        .iter()
+        .filter(|call| *call != "status")
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn first_info_flip_without_marker_holds_before_reset_apply_or_publish() {
+    let fixture = Fixture::new(INSTALLED, false).await;
+    let store_id = fixture.computer.store_id();
+    let outbox = fixture.outbox();
+    fixture.status_at("info", JOIN_PENDING, false);
+
+    let calls = fixture.hold_trace().await;
+    assert!(
+        calls[2..calls.len() - 1].len() <= super::BATCH,
+        "without a marker, at most the current batch can finish: {calls:?}"
+    );
+    assert_eq!(calls, ["status", "info", "get 1", "status"]);
+    assert_eq!(fixture.computer.store_id(), store_id);
+    assert_eq!(fixture.computer.replica.position().unwrap(), 1);
+    assert_eq!(fixture.outbox(), outbox);
+    assert_eq!(fixture.stream.messages().len(), 2);
+    assert!(fixture.acked().is_empty());
+    fixture.assert_no_rejects();
+}
+
+#[tokio::test]
+async fn first_info_flip_with_marker_allows_only_the_operation_in_flight() {
+    let fixture = Fixture::new(INSTALLED, false).await;
+    let store_id = fixture.computer.store_id();
+    fixture.status_at("info", JOIN_PENDING, true);
+
+    assert_eq!(
+        without_status(&fixture.hold_trace().await),
+        ["info"],
+        "with a marker, at most the one operation in flight may finish"
+    );
+    assert_eq!(fixture.computer.store_id(), store_id);
+    assert_eq!(fixture.computer.replica.position().unwrap(), 1);
+    assert!(fixture.acked().is_empty());
+    fixture.assert_no_rejects();
+}
+
+#[tokio::test]
+async fn flip_before_next_catch_up_page_stops_after_the_current_page() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.catch_up_again();
+    for _ in 0..super::BATCH {
+        fixture.stream.inject("fixture", None, Vec::new());
+    }
+    fixture.status_at("ack 2", JOIN_PENDING, false);
+
+    let calls = fixture.hold_trace().await;
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("fetch "))
+            .count(),
+        1
+    );
+    assert_eq!(
+        fixture.computer.replica.position().unwrap(),
+        1 + super::BATCH as u64
+    );
+    assert_eq!(
+        calls.iter().filter(|call| call.starts_with("ack ")).count(),
+        super::BATCH,
+        "without a marker, at most the current batch can finish"
+    );
+    assert_eq!(calls.iter().filter(|call| *call == "status").count(), 3);
+}
+
+#[tokio::test]
+async fn flip_before_start_over_does_not_change_the_store_or_position() {
+    let fixture = Fixture::new(INSTALLED, false).await;
+    let store_id = fixture.computer.store_id();
+    let outbox = fixture.outbox();
+    fixture.status_at("get 1", JOIN_PENDING, false);
+
+    assert_eq!(
+        fixture.hold_trace().await,
+        ["status", "info", "get 1", "status"]
+    );
+    assert_eq!(fixture.computer.store_id(), store_id);
+    assert_eq!(fixture.computer.replica.position().unwrap(), 1);
+    assert_eq!(fixture.outbox(), outbox);
+}
+
+#[tokio::test]
+async fn flip_before_join_requeue_keeps_the_store_unjoined() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.catch_up_again();
+    fixture
+        .computer
+        .execute("UPDATE replica_state SET joined_at = NULL; DELETE FROM replica_outbox;");
+    assert!(fixture.outbox().is_empty());
+    fixture.status_at("ack 3", JOIN_PENDING, false);
+
+    fixture.hold_trace().await;
+    assert_eq!(fixture.computer.replica.position().unwrap(), 3);
+    assert_eq!(fixture.computer.replica.joined_at().unwrap(), None);
+    assert!(
+        fixture.outbox().is_empty(),
+        "the unsent local row was not requeued"
+    );
+}
+
+#[tokio::test]
+async fn flip_before_read_batch_does_not_start_the_read_after_catch_up() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.catch_up_again();
+    fixture.status_at("ack 3", JOIN_PENDING, false);
+
+    let calls = fixture.hold_trace().await;
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("starts_consumer "))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("fetch "))
+            .count(),
+        1
+    );
+    assert_eq!(fixture.computer.replica.position().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn flip_before_send_batch_does_not_claim_or_seal_rows() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    let outbox = fixture.outbox();
+    fixture.status_at("ack 3", JOIN_PENDING, false);
+
+    let calls = fixture.hold_trace().await;
+    assert!(!calls
+        .iter()
+        .any(|call| call.starts_with("seal ") || call == "publish"));
+    assert_eq!(fixture.computer.replica.position().unwrap(), 3);
+    assert_eq!(fixture.outbox(), outbox);
+}
+
+#[tokio::test]
+async fn marker_during_open_stops_before_the_first_apply() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.status_at("open 2", JOIN_PENDING, true);
+
+    let calls = fixture.hold_trace().await;
+    assert_eq!(
+        without_status(&calls),
+        ["starts_consumer 1", "fetch 1", "open 2"]
+    );
+    assert_eq!(fixture.computer.replica.position().unwrap(), 1);
+    assert!(fixture.acked().is_empty());
+    fixture.assert_no_rejects();
+}
+
+#[tokio::test]
+async fn marker_during_fetch_stops_before_open() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.status_at("fetch 1", JOIN_PENDING, true);
+
+    let calls = fixture.hold_trace().await;
+    assert_eq!(without_status(&calls), ["starts_consumer 1", "fetch 1"]);
+    assert_eq!(fixture.computer.replica.position().unwrap(), 1);
+    assert!(fixture.acked().is_empty());
+    fixture.assert_no_rejects();
+}
+
+#[tokio::test]
+async fn marker_during_restore_open_preserves_the_restore_queue() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.computer.execute(
+        "INSERT INTO replica_restore (global_id, seq)
+         SELECT global_id, 1 FROM memories WHERE content = 'Already shared.'",
+    );
+    fixture.status_at("open 1", JOIN_PENDING, true);
+
+    let calls = fixture.hold_trace().await;
+    assert_eq!(
+        without_status(&calls),
+        ["starts_consumer 1", "get 1", "open 1"]
+    );
+    assert_eq!(
+        fixture
+            .computer
+            .value::<i64>("SELECT COUNT(*) FROM replica_restore"),
+        1
+    );
+    assert_eq!(fixture.computer.replica.position().unwrap(), 1);
+    assert!(fixture.acked().is_empty());
+}
+
+#[tokio::test]
+async fn flip_during_restore_is_seen_before_the_new_arrivals_batch() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.computer.execute(
+        "INSERT INTO replica_restore (global_id, seq)
+         SELECT global_id, 1 FROM memories WHERE content = 'Already shared.'",
+    );
+    fixture.status_at("open 1", JOIN_PENDING, false);
+
+    let calls = fixture.hold_trace().await;
+    assert_eq!(
+        without_status(&calls),
+        ["starts_consumer 1", "get 1", "open 1"]
+    );
+    assert_eq!(
+        fixture
+            .computer
+            .value::<i64>("SELECT COUNT(*) FROM replica_restore"),
+        0
+    );
+    assert_eq!(fixture.computer.replica.position().unwrap(), 1);
+    assert!(fixture.acked().is_empty());
+}
+
+#[tokio::test]
+async fn marker_mid_apply_stops_before_the_next_record_and_the_round_retries_it() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.status_at("ack 2", JOIN_PENDING, true);
+
+    let calls = fixture.hold_trace().await;
+    assert_eq!(
+        without_status(&calls),
+        ["starts_consumer 1", "fetch 1", "open 2", "ack 2"],
+        "with a marker, at most the one operation in flight may finish"
+    );
+    assert_eq!(fixture.computer.replica.position().unwrap(), 2);
+    assert_eq!(fixture.acked(), [2]);
+    assert_eq!(
+        fixture.computer.live(),
+        [
+            "Already shared.",
+            "First arrival.",
+            "Waiting in the outbox."
+        ]
+    );
+    fixture.assert_no_rejects();
+
+    *fixture.status.reply.lock().unwrap() = INSTALLED;
+    assert_eq!(fixture.round(Some(STREAM_ID)).await, Some(2));
+    assert_eq!(fixture.acked(), [2, 3]);
+    assert_eq!(fixture.computer.replica.position().unwrap(), 3);
+}
+
+#[tokio::test]
+async fn marker_mid_send_leaves_unsent_claim_retryable_and_sends_it_once() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    memory(&fixture.computer, "pj-a", "Waiting behind the first send.");
+    fixture.status_at("publish", JOIN_PENDING, true);
+
+    let calls = fixture.hold_trace().await;
+    assert_eq!(
+        calls.iter().filter(|call| *call == "publish").count(),
+        1,
+        "with a marker, at most the one operation in flight may finish"
+    );
+    assert_eq!(fixture.stream.messages().len(), 4);
+    assert_eq!(
+        fixture
+            .computer
+            .texts("SELECT state FROM replica_outbox ORDER BY id"),
+        ["published", "sending"]
+    );
+    let frozen = fixture
+        .computer
+        .texts("SELECT sender FROM replica_outbox WHERE state = 'sending' AND frozen IS NOT NULL");
+    assert_eq!(
+        frozen.len(),
+        1,
+        "the interrupted send retains its frozen body and sender"
+    );
+
+    *fixture.status.reply.lock().unwrap() = INSTALLED;
+    assert_eq!(fixture.round(Some(STREAM_ID)).await, Some(2));
+    let calls = fixture.calls.take();
+    assert_eq!(calls.iter().filter(|call| *call == "publish").count(), 1);
+    assert_eq!(fixture.stream.messages().len(), 5);
+    assert_eq!(fixture.round(Some(STREAM_ID)).await, Some(1));
+    assert_eq!(fixture.round(Some(STREAM_ID)).await, Some(0));
+    assert_eq!(fixture.stream.messages().len(), 5);
+    assert!(fixture.outbox().is_empty());
+}
+
+#[tokio::test]
+async fn marker_during_seal_stops_before_the_first_publish() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.status_at("seal 1", JOIN_PENDING, true);
+
+    let calls = fixture.hold_trace().await;
+    assert!(!calls.iter().any(|call| call == "publish"));
+    assert_eq!(
+        fixture.computer.texts("SELECT state FROM replica_outbox"),
+        ["sending"]
+    );
+    assert_eq!(fixture.stream.messages().len(), 3);
+}
+
+#[tokio::test]
+async fn auth_failure_forces_a_status_read_and_hold_even_without_a_marker() {
+    let fixture = Fixture::with_receiver_key(INSTALLED, true, [0xab; 32]).await;
+    fixture.status_at("open 2", JOIN_PENDING, false);
+
+    let calls = fixture.hold_trace().await;
+    assert_eq!(
+        without_status(&calls),
+        ["starts_consumer 1", "fetch 1", "open 2"]
+    );
+    assert_eq!(fixture.computer.replica.position().unwrap(), 1);
+    assert!(fixture.acked().is_empty());
+    fixture.assert_no_rejects();
+}
+
+#[tokio::test]
+async fn auth_failures_in_an_installed_batch_cost_just_one_status_read() {
+    let fixture = Fixture::with_receiver_key(INSTALLED, true, [0xab; 32]).await;
+    assert_eq!(fixture.round(Some(STREAM_ID)).await, Some(3));
+    let calls = fixture.calls.take();
+    assert_eq!(calls.iter().filter(|call| *call == "status").count(), 4);
+    assert_eq!(
+        fixture
+            .computer
+            .value::<i64>("SELECT COUNT(*) FROM replica_rejects"),
+        2
+    );
+    assert_eq!(fixture.computer.replica.position().unwrap(), 3);
+    assert_eq!(fixture.acked(), [2, 3]);
+}
+
+#[tokio::test]
+async fn unrelated_marker_costs_one_extra_read_without_restarting_catch_up() {
+    let baseline = Fixture::new(INSTALLED, false).await;
+    let revised = Fixture::new(INSTALLED, false).await;
+    revised.status_at("ack 1", INSTALLED, true);
+
+    assert_eq!(baseline.round(Some(STREAM_ID)).await, Some(2));
+    assert_eq!(revised.round(Some(STREAM_ID)).await, Some(2));
+    let base_calls = baseline.calls.take();
+    let revised_calls = revised.calls.take();
+    assert_eq!(without_status(&revised_calls), without_status(&base_calls));
+    let reads = |calls: &[String]| calls.iter().filter(|call| *call == "status").count();
+    assert_eq!(reads(&revised_calls), reads(&base_calls) + 1);
+}
+
+#[tokio::test]
+async fn revision_during_a_status_read_is_not_cleared_by_the_old_reply() {
+    let fixture = Fixture::new(INSTALLED, false).await;
+    fixture.status_at("status", JOIN_PENDING, true);
+    assert_eq!(fixture.hold_trace().await, ["status", "status"]);
 }
 
 #[tokio::test]

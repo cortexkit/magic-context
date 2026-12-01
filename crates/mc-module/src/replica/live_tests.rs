@@ -439,7 +439,7 @@ fn start(fake: &Arc<Fake>, db: &Arc<ContextDb>, wake: &Arc<Notify>) -> ReplicaTa
         db,
         wake,
         Arc::new(Notify::new()),
-        TestMoveStatus::new(true),
+        Arc::new(HubGate::new(TestMoveStatus::new(true))),
     )
 }
 
@@ -448,9 +448,8 @@ fn start_with_status(
     db: &Arc<ContextDb>,
     wake: &Arc<Notify>,
     registry_wake: Arc<Notify>,
-    status: Arc<TestMoveStatus>,
+    hub_gate: Arc<HubGate>,
 ) -> ReplicaTask {
-    let hub_gate = Arc::new(HubGate::new(status));
     ReplicaTask::spawn(Live {
         connect: Arc::clone(fake) as Arc<dyn Connect>,
         db: Arc::clone(db),
@@ -715,8 +714,9 @@ async fn a_registry_revision_wakes_a_hub_hold_even_with_unchanged_bytes() {
     let (db, _dir) = store();
     remember(&db, "Waiting during the join.");
     let status = TestMoveStatus::new(false);
+    let gate = Arc::new(HubGate::new(status.clone()));
     let wake = Arc::new(Notify::new());
-    let (key, watch, changed) = registry_marker(Arc::clone(&wake));
+    let (key, watch, changed) = registry_marker(Arc::clone(&wake), gate.clone());
     assert_eq!(key, "registry");
     let put = |key: &str, rev| {
         crate::entorhinal_changes::observe(
@@ -731,7 +731,7 @@ async fn a_registry_revision_wakes_a_hub_hold_even_with_unchanged_bytes() {
         );
     };
     put(key, 1);
-    let task = start_with_status(&fake, &db, &Arc::new(Notify::new()), wake, status.clone());
+    let task = start_with_status(&fake, &db, &Arc::new(Notify::new()), wake, gate);
     until(|| status.reads() >= 2).await;
     assert_eq!(server.messages(), 0);
 
@@ -788,7 +788,7 @@ async fn a_hub_hold_rechecks_on_idle_without_a_marker_and_adds_no_steady_timer()
         &db,
         &Arc::new(Notify::new()),
         Arc::new(Notify::new()),
-        status.clone(),
+        Arc::new(HubGate::new(status.clone())),
     );
     until(|| status.reads() == 1).await;
     assert_eq!(server.messages(), 0);
@@ -802,6 +802,10 @@ async fn a_hub_hold_rechecks_on_idle_without_a_marker_and_adds_no_steady_timer()
         "no marker was delivered"
     );
 
+    // Let the first empty round finish counting its send boundary before
+    // measuring how long the task idles after it.
+    let startup_reads = 1 + 4 + 3 + 3; // hold, join and send, read-back, empty round
+    until(|| status.reads() >= startup_reads).await;
     let idle = Instant::now();
     let reads = status.reads();
     tokio::time::sleep(IDLE - Duration::from_secs(1)).await;
@@ -810,11 +814,11 @@ async fn a_hub_hold_rechecks_on_idle_without_a_marker_and_adds_no_steady_timer()
         reads,
         "there is no extra status timer after admission"
     );
-    until(|| status.reads() > reads).await;
+    until(|| status.reads() >= reads + 3).await;
     assert_eq!(
         status.reads(),
-        reads + 1,
-        "the ordinary idle round still reads status once"
+        reads + 3,
+        "the ordinary idle round reads status at admission and both batch boundaries"
     );
     assert!(idle.elapsed() < IDLE + Duration::from_secs(1));
     task.stop().await;
@@ -901,7 +905,7 @@ async fn a_hub_hold_shows_on_health_and_degrades_only_after_an_hour() {
         &db,
         &Arc::new(Notify::new()),
         Arc::new(Notify::new()),
-        status.clone(),
+        Arc::new(HubGate::new(status.clone())),
     );
     until(|| status.reads() > 0).await;
     let health = || health_report(Arc::clone(&task.health));
@@ -1101,6 +1105,47 @@ async fn replica_health_reports_an_old_hold_and_unsent_count_before_the_hub_conn
             "hub_state_holds": {"count": 0, "age_seconds": null},
         })
     );
+    task.stop().await;
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn old_authentication_rejects_disappear_from_doctor_counts_and_health_after_prune() {
+    let server = Server::new();
+    let fake = Fake::new(&server, vec![Refusal::NotGranted]);
+    let (db, _dir) = store();
+    let old = crate::memory_writes::now_ms() - 31 * 24 * 60 * 60 * 1000;
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO replica_rejects (stream_seq, subject, reason, recorded_at)
+             VALUES (1, 'fixture', 'not opened: fleet_epoch_open_failed under epoch 1', ?1)",
+            [old],
+        )
+        .unwrap();
+    });
+
+    let counts = || {
+        db.with_connection(|conn| super::epochs::authentication_rejects(conn))
+            .unwrap()
+    };
+    let metrics = |health: Arc<super::health::Health>| {
+        let metrics = health_report(health).metrics.unwrap();
+        let headline = metrics["headline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "replica_auth_rejects");
+        (metrics["replica_auth_rejects"].as_u64().unwrap(), headline)
+    };
+    let before = Arc::new(super::health::Health::default());
+    before.refresh(&db);
+    assert_eq!(counts(), (1, Some(old as u64)));
+    assert_eq!(metrics(before), (1, true));
+
+    let task = start(&fake, &db, &Arc::new(Notify::new()));
+    until(|| fake.asks() == 1).await;
+    assert_eq!(counts(), (0, None));
+    assert_eq!(metrics(task.health.clone()), (0, false));
     task.stop().await;
 }
 

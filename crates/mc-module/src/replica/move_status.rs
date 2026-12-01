@@ -1,6 +1,6 @@
 //! Read the local installation status from Entorhinal.
 
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -25,11 +25,8 @@ impl EntorhinalStatus {
 #[async_trait]
 impl MoveStatus for EntorhinalStatus {
     async fn read(&self) -> Option<HubStatus> {
-        let reply = tokio::time::timeout(TIMEOUT, async {
-            self.0
-                .get()
-                .await
-                .ok()?
+        read_status(self.0.get(), |consumer| async move {
+            consumer
                 .call(
                     RouteTarget::ManagementSurface {
                         module_id: "entorhinal".into(),
@@ -42,12 +39,25 @@ impl MoveStatus for EntorhinalStatus {
                     },
                 )
                 .await
-                .ok()
         })
         .await
-        .ok()??;
-        decode(&reply)
     }
+}
+
+async fn read_status<C, GetError, CallError, Call>(
+    consumer: impl Future<Output = Result<C, GetError>>,
+    call: impl FnOnce(C) -> Call,
+) -> Option<HubStatus>
+where
+    Call: Future<Output = Result<Vec<u8>, CallError>>,
+{
+    let reply = tokio::time::timeout(TIMEOUT, async {
+        let consumer = consumer.await.ok()?;
+        call(consumer).await.ok()
+    })
+    .await
+    .ok()??;
+    decode(&reply)
 }
 
 // The request and reply shapes below are written by hand and pinned, by a
@@ -129,6 +139,58 @@ mod tests {
 
     fn entries() -> Vec<Value> {
         serde_json::from_slice(MOVE_STATUS).unwrap()
+    }
+
+    #[tokio::test]
+    async fn reader_does_not_call_when_consumer_acquisition_fails() {
+        let reply = read_status(
+            std::future::ready(Err::<(), _>("not connected")),
+            |()| -> std::future::Ready<Result<Vec<u8>, ()>> {
+                panic!("a management call requires a consumer")
+            },
+        )
+        .await;
+        assert!(reply.is_none());
+    }
+
+    #[tokio::test]
+    async fn reader_returns_no_status_for_a_refusal_reply() {
+        let refusal = entries().remove(5)["reply"].clone();
+        assert_eq!(refusal["code"], "invalid_params");
+        let reply = read_status(async { Ok::<_, ()>(()) }, |()| async move {
+            serde_json::to_vec(&refusal)
+        })
+        .await;
+        assert!(reply.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reader_deadline_includes_consumer_acquisition_and_the_call() {
+        let started = tokio::time::Instant::now();
+        let reply = read_status(
+            async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Ok::<_, ()>(())
+            },
+            |()| async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                Ok::<_, ()>(
+                    br#"{"result":{"state":"installed","installed_hub_id":"hub"}}"#.to_vec(),
+                )
+            },
+        )
+        .await;
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        assert!(reply.is_none());
+    }
+
+    #[tokio::test]
+    async fn reader_returns_no_status_for_a_failed_management_call() {
+        let reply = read_status(async { Ok::<_, ()>(()) }, |()| async {
+            Err::<Vec<u8>, _>("transport closed")
+        })
+        .await;
+        assert!(reply.is_none());
     }
 
     #[tokio::test]

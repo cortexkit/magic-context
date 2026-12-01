@@ -71,7 +71,7 @@ use super::schema::{Table, MEMORIES, OBSERVATIONS};
 use super::seal::{OpenInput, Opened};
 use super::snapshot::{merged_metadata, to_sql, LINK_COLUMNS};
 use super::wire::{self, Body, Envelope};
-use super::{table, Replica, BATCH};
+use super::{table, Admission, Replica, RoundError, BATCH};
 use crate::app_read::Change;
 use crate::memory_writes::now_ms;
 
@@ -105,11 +105,19 @@ impl Replica {
     /// belongs to the stream ([`Replica::check_stream`]): a hub that lost
     /// its storage and made the stream again only ends the consumer, and
     /// the engine may run on for long after.
-    pub(super) async fn follow(&self) -> Result<usize, String> {
+    pub(super) async fn follow_admitted(
+        &self,
+        admission: &Admission<'_>,
+    ) -> Result<usize, RoundError> {
+        admission.boundary().await?;
         if self.hub.starts_consumer(self.position()?).await {
-            self.check_stream().await?;
+            self.check_stream(admission).await?;
         }
-        self.restore().await?;
+        if self.restore(admission).await? {
+            admission.boundary().await?;
+        } else {
+            admission.checkpoint().await?;
+        }
         let after = self.position()?;
         let messages = self
             .hub
@@ -119,8 +127,16 @@ impl Replica {
         if messages.is_empty() {
             return Ok(0);
         }
-        let openings = self.open(&messages).await?;
+        let (openings, mut auth_failure) = self.open(admission, &messages).await?;
         for (message, opening) in messages.iter().zip(openings) {
+            if auth_failure && matches!(opening, Opening::Skip(_)) {
+                // Wrong fleet keys also look like an authentication failure.
+                // Recheck even without a marker before the first permanent skip.
+                admission.boundary().await?;
+                auth_failure = false;
+            } else {
+                admission.checkpoint().await?;
+            }
             let body = match opening {
                 Opening::Body(body) => Ok(body),
                 Opening::Skip(rejection) => Err(rejection),
@@ -129,11 +145,9 @@ impl Replica {
                     alert,
                     missing,
                 } => {
-                    return Err(self.hold(
-                        &format!("opening {}: {why}", message.seq),
-                        alert,
-                        missing,
-                    ))
+                    return Err(self
+                        .hold(&format!("opening {}: {why}", message.seq), alert, missing)
+                        .into())
                 }
             };
             let changes = self
@@ -153,6 +167,13 @@ impl Replica {
             }
         }
         Ok(messages.len())
+    }
+
+    #[cfg(test)]
+    pub(super) async fn follow(&self) -> Result<usize, String> {
+        self.follow_admitted(&Admission::ungated())
+            .await
+            .map_err(RoundError::ungated)
     }
 
     /// Hold the stream at a message that may open later: log `why` once,
@@ -211,7 +232,11 @@ impl Replica {
 
     /// Open `messages` in one vault call, and say for each what it gave.
     /// A refused call holds the stream.
-    async fn open(&self, messages: &[HubMessage]) -> Result<Vec<Opening>, String> {
+    async fn open(
+        &self,
+        admission: &Admission<'_>,
+        messages: &[HubMessage],
+    ) -> Result<(Vec<Opening>, bool), RoundError> {
         let envelopes: Vec<Result<Envelope, String>> = messages
             .iter()
             .map(|message| {
@@ -235,17 +260,22 @@ impl Replica {
         let opened = if inputs.is_empty() {
             Vec::new()
         } else {
+            admission.checkpoint().await?;
             match self.sealer.open_batch(&inputs).await {
                 Ok(opened) => opened,
                 Err(error) => {
-                    return Err(self.hold(
-                        &format!("opening: the vault refused the call: {error}"),
-                        error.code == INVALID_PARAMS,
-                        None,
-                    ))
+                    admission.checkpoint().await?;
+                    return Err(self
+                        .hold(
+                            &format!("opening: the vault refused the call: {error}"),
+                            error.code == INVALID_PARAMS,
+                            None,
+                        )
+                        .into());
                 }
             }
         };
+        let auth_failure = opened.iter().any(|item| matches!(item, Opened::Refused { code, .. } if code == super::epochs::OPEN_FAILED));
         let mut opened = opened.into_iter();
         let mut status: Option<EpochStatus> = None;
         let mut openings = Vec::with_capacity(messages.len());
@@ -302,12 +332,12 @@ impl Replica {
                 },
             });
         }
-        Ok(openings)
+        Ok((openings, auth_failure))
     }
 
     /// Read again, by sequence, each message queued to be read again
     /// ([`reconcile`]), and apply it if it still decides its row.
-    async fn restore(&self) -> Result<(), String> {
+    async fn restore(&self, admission: &Admission<'_>) -> Result<bool, RoundError> {
         let (queued, restore_held): (Vec<(String, u64)>, bool) = self
             .db
             .with_connection(|conn| {
@@ -326,23 +356,33 @@ impl Replica {
                 Ok::<_, rusqlite::Error>((queued, restore_held))
             })
             .map_err(|error| error.to_string())?;
-        for (global, seq) in queued {
+        let restored = !queued.is_empty();
+        for (index, (global, seq)) in queued.into_iter().enumerate() {
+            if index != 0 && index % BATCH == 0 {
+                admission.boundary().await?;
+            } else {
+                admission.checkpoint().await?;
+            }
             let message = self
                 .hub
                 .get(seq)
                 .await
                 .map_err(|error| format!("reading message {seq} again: {error}"))?;
-            let opening = match &message {
-                None => Opening::Skip(Rejection {
+            let (opening, auth_failure) = match &message {
+                None => (Opening::Skip(Rejection {
                     reason: format!("the hub no longer holds message {seq}, which decides {global} on every computer; this computer keeps the row as it is"),
                     global_id: None,
-                }),
-                Some(message) => self
-                    .open(std::slice::from_ref(message))
-                    .await?
-                    .pop()
-                    .expect("one opening per message"),
+                }), false),
+                Some(message) => {
+                    let (mut openings, auth_failure) = self.open(admission, std::slice::from_ref(message)).await?;
+                    (openings.pop().expect("one opening per message"), auth_failure)
+                }
             };
+            if auth_failure {
+                admission.boundary().await?;
+            } else {
+                admission.checkpoint().await?;
+            }
             let changes = match (message, opening) {
                 (
                     _,
@@ -351,7 +391,11 @@ impl Replica {
                         alert,
                         missing,
                     },
-                ) => return Err(self.hold(&format!("opening {seq} again: {why}"), alert, missing)),
+                ) => {
+                    return Err(self
+                        .hold(&format!("opening {seq} again: {why}"), alert, missing)
+                        .into())
+                }
                 (Some(message), Opening::Body(body)) if body.global_id == global => self
                     .db
                     .with_connection(|conn| restore_message(conn, &self.box_id, &message, &body))
@@ -396,7 +440,7 @@ impl Replica {
                 .map_err(|error| format!("clearing the restore hold: {error}"))?;
             self.release();
         }
-        Ok(())
+        Ok(restored)
     }
 }
 

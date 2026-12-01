@@ -195,11 +195,11 @@ pub fn unopened(code: &str, class: &str, epoch: u64, status: EpochStatus) -> Uno
     if code == OPEN_FAILED {
         // Skip so a bad record cannot wedge the stream. The replica never
         // replays a rejected record at this position, even if the right key
-        // arrives later. A fleet join would bring honest records here, sealed
-        // with keys this computer does not hold yet; that cannot happen,
-        // because a round reads and sends nothing until Entorhinal reports
-        // this computer's hub as installed (`hub_gate.rs`), which it does
-        // only after the new fleet's keys are in the vault.
+        // arrives later. Before recording a reject in a batch with an
+        // authentication failure, the round rechecks that its hub is still
+        // installed: a fleet join can make a valid record fail to open.
+        // A later change may still let one in-flight record finish, or the
+        // rest of the batch if no registry revision is observed.
         return Unopened::Skip(format!(
             "{}{epoch}, which this computer's vault holds",
             authentication_reject_prefix()

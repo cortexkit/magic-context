@@ -320,11 +320,11 @@ pub(crate) fn start(
         },
     );
     let registry_wake = Arc::new(Notify::new());
-    let (key, state, changed) = registry_marker(Arc::clone(&registry_wake));
-    let registry_marker = entorhinal_changes::spawn_marker(Arc::clone(&bus), state, key, changed);
     let hub_gate = Arc::new(HubGate::new(Arc::new(EntorhinalStatus::new(
         consumer.clone(),
     ))));
+    let (key, state, changed) = registry_marker(Arc::clone(&registry_wake), Arc::clone(&hub_gate));
+    let registry_marker = entorhinal_changes::spawn_marker(Arc::clone(&bus), state, key, changed);
     let mut task = ReplicaTask::spawn(Live {
         connect: Arc::new(Ckbus { consumer, bus }),
         db,
@@ -342,10 +342,14 @@ pub(crate) fn start(
     Some(task)
 }
 
-pub(super) fn registry_marker(wake: Arc<Notify>) -> (&'static str, Arc<WatchState>, impl Fn()) {
+pub(super) fn registry_marker(
+    wake: Arc<Notify>,
+    gate: Arc<HubGate>,
+) -> (&'static str, Arc<WatchState>, impl Fn()) {
     let state =
         WatchState::for_marker_revision("memory sharing checks whether its hub is installed");
     (entorhinal_changes::KEY, Arc::new(state), move || {
+        gate.registry_changed();
         wake.notify_one()
     })
 }

@@ -472,7 +472,7 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
         findings.push(finding(
             "sharing.authentication_rejects",
             Severity::Warning,
-            "These shared records could not be opened with this computer's keys, were skipped here, and remain on the hub.",
+            "This counts shared records skipped here in the last 30 days because this computer's keys could not open them. The records remain on the hub.",
             vec![
                 count("count", auth_reject_count),
                 evidence("newest_reject_at", EvidenceValue::TimestampMs(newest.min(WIRE_MAX_INTEGER))),
