@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
     calibrationForModelKey,
     type DecisionCalibration,
@@ -38,6 +39,46 @@ export interface SessionDecisionCalibrationPass {
     adoptOnModelSwitch?: boolean;
     bustReason?: string;
     onAdopt?: (message: string) => void;
+}
+
+interface RequestOnlyCalibrationScope {
+    sessionId: string;
+    modelKey: string | null;
+    open: boolean;
+}
+
+// A request that is not the session's next one (an Oh My Pi side turn) is
+// sized for its own model but must leave the session's frozen calibration as
+// it is: the session's next request would otherwise find another model's
+// ratios and write its own back. The scope follows the request's async work,
+// so a concurrent pass of the same session outside it is unaffected.
+const requestOnlyCalibrationScope = new AsyncLocalStorage<RequestOnlyCalibrationScope>();
+
+function canonicalRequestModelKey(modelKey: string | null | undefined): string | null {
+    return modelKey ? piModelRefToCanonical(modelKey).toLowerCase() : null;
+}
+
+/**
+ * Run one request that is not the session's next one. Every calibration read
+ * for `sessionId` inside `run` returns the ratios `modelKey` would adopt, and
+ * nothing is written or logged; the scope closes when `run` settles, so work
+ * it scheduled for later reads the stored calibration again.
+ */
+export async function runWithRequestOnlyCalibration<T>(
+    sessionId: string,
+    modelKey: string | null | undefined,
+    run: () => Promise<T>,
+): Promise<T> {
+    const scope: RequestOnlyCalibrationScope = {
+        sessionId,
+        modelKey: canonicalRequestModelKey(modelKey),
+        open: true,
+    };
+    try {
+        return await requestOnlyCalibrationScope.run(scope, run);
+    } finally {
+        scope.open = false;
+    }
 }
 
 function finitePositive(value: unknown): value is number {
@@ -232,7 +273,17 @@ export function sessionDecisionCalibration(
     const root = parseStateRoot(row?.deferred_execute_state);
     const namespace = parseNamespace(root);
     const active = namespace.active ? thawCalibration(namespace.active) : undefined;
-    const requestKey = pass?.modelKey ? piModelRefToCanonical(pass.modelKey).toLowerCase() : null;
+    const requestOnly = requestOnlyCalibrationScope.getStore();
+    if (requestOnly?.open && requestOnly.sessionId === sessionId) {
+        // The same answer a model-switch adoption would give, kept in memory.
+        // Without a frozen table there is nothing to switch from, as below.
+        if (!active) return resolveDecisionCalibration(undefined, undefined);
+        if (requestOnly.modelKey === null || requestOnly.modelKey === active.modelKey) {
+            return active;
+        }
+        return thawCalibration(freezeCalibration(calibrationForModelKey(requestOnly.modelKey)));
+    }
+    const requestKey = canonicalRequestModelKey(pass?.modelKey);
     const modelSwitched =
         pass?.adoptOnModelSwitch === true &&
         requestKey !== null &&

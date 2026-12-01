@@ -6,6 +6,7 @@ import calibrationSeeds from "../../hooks/magic-context/tokenizer-calibration-se
 import { Database } from "../../shared/sqlite";
 import {
     HYGIENE_PROVIDER_UNITS_VERSION,
+    runWithRequestOnlyCalibration,
     sessionDecisionCalibration,
     sessionHygieneUnitsVersion,
     transitionSessionHygieneUnits,
@@ -273,5 +274,53 @@ describe("session decision calibration freeze", () => {
             .get("session")! as { last_nudge_undropped: number; last_nudge_level: string };
         expect(second.last_nudge_undropped).toBe(31_033);
         expect(JSON.parse(second.last_nudge_level).postReduceGraceBaselineU).toBe(15_516);
+    });
+});
+
+describe("request-only calibration", () => {
+    it("sizes another model in memory, writes nothing and ends with its request", async () => {
+        const db = createDb();
+        for (const id of ["session", "other"]) {
+            db.prepare("INSERT INTO session_meta (session_id) VALUES (?)").run(id);
+            sessionDecisionCalibration(db, id, { bustPermitted: true, modelKey: "gateway/gpt-5" });
+        }
+        const stored = readState(db, "session");
+        const adoptions: string[] = [];
+        let afterRequest: Promise<number> | undefined;
+        const inside = await runWithRequestOnlyCalibration(
+            "session",
+            "gateway/claude-opus-5",
+            async () => {
+                afterRequest = new Promise((resolve) =>
+                    setTimeout(
+                        () => resolve(sessionDecisionCalibration(db, "session").toolsRatio),
+                        5,
+                    ),
+                );
+                const switched = sessionDecisionCalibration(db, "session", {
+                    bustPermitted: true,
+                    modelKey: "gateway/claude-opus-5",
+                    adoptOnModelSwitch: true,
+                    onAdopt: (message) => adoptions.push(message),
+                });
+                await Promise.resolve();
+                return {
+                    switched: switched.toolsRatio,
+                    plainRead: sessionDecisionCalibration(db, "session").toolsRatio,
+                    otherSession: sessionDecisionCalibration(db, "other").toolsRatio,
+                };
+            },
+        );
+        expect(inside).toEqual({ switched: 1.551639, plainRead: 1.551639, otherSession: 0.84 });
+        expect(adoptions).toEqual([]);
+        expect(readState(db, "session")).toBe(stored);
+        // Work the request left behind reads the session's own calibration.
+        expect(await afterRequest).toBe(0.84);
+        const sameModel = await runWithRequestOnlyCalibration(
+            "session",
+            "gateway/gpt-5",
+            async () => sessionDecisionCalibration(db, "session"),
+        );
+        expect(sameModel).toEqual(sessionDecisionCalibration(db, "session"));
     });
 });
