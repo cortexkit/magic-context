@@ -3028,6 +3028,37 @@ test("hidden tool-loop accounts for a final answer that settles before the first
     }
 });
 
+test("hidden tool-loop stops investigation on a finished step without reported usage", async () => {
+    const fixture = await setup("host-generation-1", {
+        writeRows(rows, sessionID) {
+            rows.append(sessionID, "next tool", { finish: "tool-calls", usage: false });
+            rows.append(sessionID, "done", { usage: false });
+        },
+    });
+    const spent: number[] = [];
+    const handle = await fixture.executor.open({
+        ...dreamerRun,
+        agent: HIDDEN_CURATE_AGENT,
+        metadata: {
+            tokenBudget: 130,
+            onBudgetUpdate: (state: { spent: number }) => spent.push(state.spent),
+        },
+    });
+    try {
+        const prompt = request("cheap", {
+            system: "Look up existing project conventions. ".repeat(80),
+        });
+        await expect(fixture.executor.attempt(handle, prompt)).rejects.toMatchObject({
+            name: "DreamTokenBudgetExceeded",
+        });
+        expect(spent).toHaveLength(1);
+        expect(spent[0]).toBeGreaterThan(130);
+    } finally {
+        await close(fixture.executor, handle, false);
+        fixture.db.close();
+    }
+});
+
 test("hidden tool-loop hard-stops when an in-flight row receives final usage", async () => {
     const fixture = await setup();
     fixture.setDelayRow(1200);

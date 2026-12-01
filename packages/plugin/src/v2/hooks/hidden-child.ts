@@ -16,6 +16,7 @@ import {
     HiddenCompletionRefusal,
     type HiddenRunIdentity,
 } from "../../hooks/magic-context/compartment-runner-types";
+import { createTokenCountMemo } from "../../hooks/magic-context/read-session-formatting";
 import { stripWellFormedLeadingTagPrefix } from "../../hooks/magic-context/tag-content-primitives";
 import {
     needsBlockedRead,
@@ -260,6 +261,8 @@ export interface HiddenChildAttempt {
     refusal?: HiddenCompletionRefusal;
     budgetExceeded?: Error;
     budget?: ReturnType<typeof createDreamTokenBudget>;
+    requestTokenEstimates?: number[];
+    countRequestText?: ReturnType<typeof createTokenCountMemo>;
     observedMessages?: SessionContext["messages"];
     marker?: string;
     wireRequests?: number;
@@ -879,6 +882,27 @@ export class HiddenChildHook {
                 if (typeof onBudgetUpdate === "function")
                     onBudgetUpdate({ ...selected.budget.snapshot(), sessionId: draft.sessionID });
             }
+        }
+        if (selected.budget) {
+            // Count the rewritten request, not the placeholder the host stored as the user prompt.
+            // Later steps resend earlier tool calls and results as input.
+            const count = (selected.countRequestText ??= createTokenCountMemo(
+                256,
+                2 * 1024 * 1024,
+            ));
+            const messageTokens = draft.messages.reduce(
+                (total, message) =>
+                    total + count(JSON.stringify(message.content ?? message.parts) ?? ""),
+                0,
+            );
+            const toolTokens = Object.values(draft.tools).reduce(
+                (total, tool) =>
+                    total + count(tool.description) + count(JSON.stringify(tool.input) ?? ""),
+                0,
+            );
+            (selected.requestTokenEstimates ??= []).push(
+                count(systemText) + messageTokens + toolTokens,
+            );
         }
         selected.observedMessages = draft.messages;
         selected.shaped = true;
