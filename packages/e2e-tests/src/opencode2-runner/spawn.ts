@@ -432,7 +432,8 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 	    }
 		const schemaTrace = join(fixture.root, "llm-schema-guard.jsonl");
 		fixture.env.MC_E2E_SCHEMA_TRACE_PATH = schemaTrace;
-        const schemaGuard = await prepareSchemaGuard(options.cli ?? CLI, fixture.root, fixture.env);
+        const cli = options.cli ?? CLI;
+        const schemaGuard = await prepareSchemaGuard(cli, fixture.root, fixture.env);
 		const defaultModelID = options.defaultModelID ?? "mock-model";
 		const modelIDs = new Set([
 			defaultModelID,
@@ -451,7 +452,7 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 					...(options.prePlugin ? [options.prePlugin] : []),
 					...(options.includeMagicContext === false ? [] : [options.magicContextPlugin ?? PLUGIN]),
 					...(options.probePlugin ? [options.probePlugin] : []),
-					schemaGuard,
+					schemaGuard.directory,
 				],
 				model: `${providerID}/${defaultModelID}`,
 				compaction: options.compactionConfig ?? { auto: options.compactionAuto ?? true, background: false, buffer: 1024, keep: { tokens: 1024 } },
@@ -523,7 +524,7 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 		}
 		// serve owns its server directly; --standalone is a TUI/run flag, not a serve option.
 		const child = spawn(
-			options.cli ?? CLI,
+			cli,
 			[
 				"serve",
 				"--hostname",
@@ -633,6 +634,7 @@ export async function spawnOpencode2(options: OpenCode2SpawnOptions = {}) {
 			return {
 				...ready,
 				...fixture,
+				version: schemaGuard.version,
 				pid: child.pid,
 				mock,
 				mockBaseURL: provider.baseURL,
