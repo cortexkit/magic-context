@@ -4,13 +4,9 @@
 use super::*;
 
 impl Session {
-    fn confirmed_thinking_edits(&self) -> Option<lanes::Edited> {
-        use cortexkit_role_compaction::rules::SignedParts;
-        if self.conditions.rules.signed_parts != SignedParts::Bound {
-            return None;
-        }
+    pub(super) fn confirmed_thinking_edits(&self) -> Option<lanes::Edited> {
         // Accepted views can wait for the next step. Until the runner says
-        // it applied one, its drops cannot release the thinking hold.
+        // it applied one, its drops cannot release the hold or admit age clearing.
         let view = self.applied_copy()?;
         let rendered = self.rendered_view(Some(view))?;
         Some(lanes::Edited::of(Some(&rendered), &self.index, None))

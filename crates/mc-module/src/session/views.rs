@@ -1,6 +1,8 @@
 //! Rides, and building and sealing the views a pass produces.
 
 use super::*;
+use cortexkit_role_compaction::part::Seal;
+use cortexkit_role_compaction::rules::SignedParts;
 
 enum Sealed {
     Done(Option<View>),
@@ -454,13 +456,7 @@ impl Session {
             notice_reclaim_bookmark,
             cutoff,
         ));
-        let model = &self.conditions.model;
-        let anthropic = model.provider.contains("anthropic") || model.model.contains("claude");
-        wanted.extend(lanes::reasoning_over_budget(
-            &context,
-            settings.keep_reasoning_tokens,
-            anthropic,
-        ));
+        wanted.extend(self.age_reasoning_drops(&context, settings.keep_reasoning_tokens));
         wanted.retain(|(key, shape)| {
             *shape == lanes::Shape::Requested || !self.failed_parts.contains(key)
         });
@@ -720,6 +716,52 @@ impl Session {
         (context, usable, cutoff)
     }
 
+    fn reasoning_is_bound(&self) -> bool {
+        self.conditions.rules.signed_parts != SignedParts::None
+    }
+
+    pub(super) fn age_reasoning_drops(
+        &self,
+        context: &lanes::Context<'_>,
+        budget: u64,
+    ) -> Vec<(lanes::PartKey, lanes::Shape)> {
+        // Signed reasoning allows omitting an oldest run, but kept bound
+        // encrypted reasoning requires the earlier request unchanged. Even
+        // removing a signed block from that prefix invalidates it.
+        if self.reasoning_is_bound() && self.keeps_encrypted_reasoning() {
+            return Vec::new();
+        }
+        let model = &self.conditions.model;
+        let anthropic = model.provider.contains("anthropic") || model.model.contains("claude");
+        lanes::reasoning_over_budget(context, budget, anthropic)
+    }
+
+    fn keeps_encrypted_reasoning(&self) -> bool {
+        // A successor view carries or advances the accepted cut, so reasoning
+        // at or before it leaves with the same view as any age drops.
+        let mut encrypted = self
+            .index
+            .entries()
+            .iter()
+            .filter(|entry| self.cut.is_none_or(|cut| entry.ordinal > cut))
+            .flat_map(|entry| {
+                crate::neutral::carried_parts(entry)
+                    .filter(|part| {
+                        part.seal == Seal::Encrypted
+                            && matches!(part.body, PartBody::Reasoning { .. })
+                    })
+                    .map(move |part| (entry, part))
+            })
+            .peekable();
+        if encrypted.peek().is_none() {
+            return false;
+        }
+        let Some(edited) = self.confirmed_thinking_edits() else {
+            return true;
+        };
+        encrypted.any(|(entry, part)| !edited.covers(&entry.mid, &part.id))
+    }
+
     /// Turn a pass's edits into the next view, and forget the queued drops
     /// it covers.
     #[cfg(test)]
@@ -783,11 +825,8 @@ impl Session {
                         .cursor()
                         .filter(|_| self.view_anchor)
                         .map(|cursor| cursor.mid.clone()),
-                    new_signed: (self.view_anchor
-                        && cortexkit_compaction_view::rules::is_bound_signed_model(
-                            &self.conditions.model.model,
-                        ))
-                    .then(|| "strip".into()),
+                    new_signed: (self.view_anchor && self.reasoning_is_bound())
+                        .then(|| "strip".into()),
                     signed_floor: self.signed_floor.clone(),
                     force: self.render_failed.repair_pending,
                 },

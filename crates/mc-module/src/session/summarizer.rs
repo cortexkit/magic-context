@@ -543,12 +543,7 @@ impl Session {
             .filter(|key| !lanes::in_protected_tail(&context, key, cutoff))
             .map(|key| (key.clone(), lanes::Shape::Requested))
             .collect();
-        let model = &self.conditions.model;
-        wanted.extend(lanes::reasoning_over_budget(
-            &context,
-            settings.keep_reasoning_tokens,
-            model.provider.contains("anthropic") || model.model.contains("claude"),
-        ));
+        wanted.extend(self.age_reasoning_drops(&context, settings.keep_reasoning_tokens));
         let (_, covered) = lanes::drop_ops(&context, &wanted);
         let freed = freed_tokens(&context, &covered);
         let total: u64 = self

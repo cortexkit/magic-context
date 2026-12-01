@@ -90,6 +90,9 @@ mod statement_order_review_tests;
 #[path = "restart_offer_tests.rs"]
 mod restart_offer_tests;
 
+#[path = "reasoning_rules_tests.rs"]
+mod reasoning_rules_tests;
+
 #[path = "head_bytes_tests.rs"]
 mod head_bytes_tests;
 

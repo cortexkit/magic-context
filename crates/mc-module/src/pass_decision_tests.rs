@@ -262,7 +262,7 @@ const DIFFERENCES: &[Difference] = &[
         ],
         fields: &["reasoning"],
         rule: "RC3",
-        reason: "The module keeps oldest-contiguous-run reasoning clearing on bound models; TypeScript disables partial reasoning clearing on prefix-bound models.",
+        reason: "The module keeps oldest-contiguous-run reasoning clearing for signed reasoning in bound sessions; TypeScript disables partial clearing on prefix-bound models. The module skips the age lane when a bound session keeps any encrypted reasoning.",
         typescript: false,
         rust: true,
     },

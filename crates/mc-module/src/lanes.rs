@@ -846,8 +846,9 @@ fn visible_cost(reasoning: &[&Part]) -> u64 {
 /// (`reasoning-budget.ts`), some entries are charged first and never
 /// cleared: the newest assistant, the newest one with reasoning, and, on an
 /// Anthropic model, every assistant of the current turn. What goes is always
-/// an oldest contiguous run, which every provider accepts, signed reasoning
-/// included.
+/// an oldest contiguous run. The signed-part rules allow omitting that run
+/// even when a signature covers the earlier request. The caller must rule
+/// out kept encrypted reasoning that requires the earlier request unchanged.
 pub fn reasoning_over_budget(
     context: &Context,
     budget: u64,

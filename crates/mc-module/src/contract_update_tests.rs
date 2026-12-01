@@ -1,32 +1,72 @@
 use super::*;
 use cortexkit_role_compaction::view::{Edit, InsertAt, InsertedMessage};
 
+const CLAUDE_VIEW_MODELS: [(&str, &str); 3] = [
+    ("anthropic", "claude-opus-5-5"),
+    ("vertex", "claude-sonnet-5-5@20260901"),
+    ("bedrock", "us.anthropic.claude-haiku-5-5:0"),
+];
+
+fn older_drop() -> EditOp {
+    EditOp::Drop {
+        mid: "older".into(),
+        part: Some("p".into()),
+    }
+}
+
+async fn anchored_view(
+    provider: &str,
+    model: &str,
+    signed_parts: SignedParts,
+) -> (SetupRequest, View) {
+    let (mut session, client, route, mut setup, settings) = fixture();
+    setup.model = ModelRef::new(provider, model);
+    setup.rules.signed_parts = signed_parts;
+    setup.view_anchor = Some(true);
+    *client.entries.lock().unwrap() = vec![text(1, "older"), text(2, "newest")];
+    setup.newest = client.entries.lock().unwrap().last().map(cursor);
+    session
+        .setup(&client, &settings, &route, &setup, Features::NONE)
+        .await;
+    let view = session.seal(vec![older_drop()], &[]).unwrap();
+    (setup, view)
+}
+
 #[tokio::test]
-async fn contract_update_views_bind_policy_to_index_and_model() {
-    for (provider, model, strip) in [
-        ("anthropic", "claude-opus-5-5", true),
-        ("vertex", "claude-sonnet-5-5@20260901", true),
-        ("bedrock", "us.anthropic.claude-haiku-5-5:0", true),
-        ("google", "gemini-3-pro", false),
-        ("openai", "gpt-5.4", false),
-    ] {
-        let (mut session, client, route, mut setup, settings) = fixture();
-        setup.model = ModelRef::new(provider, model);
-        setup.view_anchor = Some(true);
-        *client.entries.lock().unwrap() = vec![text(1, "older"), text(2, "newest")];
-        setup.newest = client.entries.lock().unwrap().last().map(cursor);
-        session
-            .setup(&client, &settings, &route, &setup, Features::NONE)
-            .await;
-        let view = session
-            .seal(
-                vec![EditOp::Drop {
-                    mid: "older".into(),
-                    part: Some("p".into()),
-                }],
-                &[],
-            )
-            .unwrap();
+async fn contract_update_bound_claude_views_match_the_legacy_wire_bytes() {
+    for (provider, model) in CLAUDE_VIEW_MODELS {
+        let (setup, view) = anchored_view(provider, model, SignedParts::Bound).await;
+        let legacy = View::seal_for_setup(
+            &setup,
+            1,
+            vec![Edit::new(1, older_drop())],
+            Some("newest".into()),
+            cortexkit_compaction_view::rules::is_bound_signed_model(model).then(|| "strip".into()),
+        );
+        assert_eq!(
+            serde_json::to_vec(&view).unwrap(),
+            serde_json::to_vec(&legacy).unwrap(),
+            "{provider}/{model}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn contract_update_views_bind_policy_to_index_and_declared_rules() {
+    for ((provider, model), strip) in CLAUDE_VIEW_MODELS
+        .into_iter()
+        .map(|pair| (pair, true))
+        .chain([
+            (("google", "gemini-3-pro"), false),
+            (("openai", "gpt-5.4"), false),
+        ])
+    {
+        let rules = if strip {
+            SignedParts::Bound
+        } else {
+            SignedParts::None
+        };
+        let (_, view) = anchored_view(provider, model, rules).await;
         assert_eq!(view.built_through.as_deref(), Some("newest"), "{model}");
         assert_eq!(
             view.new_signed.as_deref(),
@@ -108,6 +148,7 @@ async fn contract_update_unflagged_views_preserve_legacy_sealed_bytes() {
 async fn contract_update_setup_switches_the_next_view_policy() {
     let (mut session, client, route, mut setup, settings) = fixture();
     setup.model = ModelRef::new("anthropic", "claude-opus-5-5");
+    setup.rules.signed_parts = SignedParts::Bound;
     *client.entries.lock().unwrap() = vec![text(1, "older"), text(2, "newest")];
     setup.newest = client.entries.lock().unwrap().last().map(cursor);
     for flag in [Some(true), Some(false), Some(true), None] {
