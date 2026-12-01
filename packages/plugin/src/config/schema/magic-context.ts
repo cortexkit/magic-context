@@ -650,7 +650,11 @@ const AgentMetadataSchema = AgentOverrideConfigSchema.pick({
 });
 
 /** Combined dreamer metadata plus independent strict execution blocks. */
-export const DreamerConfigSchema = AgentMetadataSchema.extend({
+export const DreamerConfigSchema = AgentMetadataSchema.omit({
+    prompt: true,
+    tools: true,
+    permission: true,
+}).extend({
     // Its own node rather than the one shared with the historian through
     // AgentMetadataSchema: `dreamer.disable` is a live-reload key and the
     // historian's is not, and the live marker is set on the schema node.
