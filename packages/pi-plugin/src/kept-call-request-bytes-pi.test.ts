@@ -781,10 +781,10 @@ const CHANGED_PASSES: Array<{
 }> = [
 	{
 		// A dropped call removed on a model that allows it, now on a model that
-		// keeps the pair (the router, or Anthropic's own API): sent with its
-		// arguments instead of the marker, from the first pass on that model.
+		// keeps the pair (the router): sent with its arguments instead of the
+		// marker, from the first pass on that model.
 		match: (key) =>
-			/^kept-call\|[^|]+\|(removed-then-keep-arcs\|(router|router again)|removed-then-anthropic\|(anthropic|anthropic again))$/.test(
+			/^kept-call\|[^|]+\|removed-then-keep-arcs\|(router|router again)$/.test(
 				key,
 			),
 		why: "a kept call with a recorded removal is sent with its arguments",
@@ -792,8 +792,7 @@ const CHANGED_PASSES: Array<{
 	{
 		// The same, for a session that already served the marker: the request
 		// changes on its next pass of any kind, once, and stays.
-		match: (key) =>
-			/^kept-call\|[^|]+\|serving-markers(-anthropic)?\|(?!first$)/.test(key),
+		match: (key) => /^kept-call\|[^|]+\|serving-markers\|(?!first$)/.test(key),
 		why: "a session that served the marker sends the arguments from its next pass",
 	},
 	{
@@ -815,6 +814,26 @@ const CHANGED_PASSES: Array<{
 				key,
 			),
 		why: "a call kept in place gets no removal record; flushed calls keep the marker",
+		keepsMarker: (call) => /^call-[0-5]$/.test(call),
+	},
+	{
+		// On Anthropic's own API the dropped calls keep the marker in both
+		// copies, as in 0.49.95; only other calls kept in place change, as
+		// above. Ten calls were dropped on the removing model here.
+		match: (key) =>
+			/^kept-call\|(pi|omp)\+native\|removed-then-anthropic\|(anthropic|anthropic again)$/.test(
+				key,
+			),
+		why: "Anthropic's own API keeps the marker; a call kept in place gets no removal record",
+		keepsMarker: (call) => /^call-[0-9]$/.test(call),
+	},
+	{
+		// The same for the six calls seeded as served with the marker.
+		match: (key) =>
+			/^kept-call\|(pi|omp)\+native\|serving-markers-anthropic\|(bust|defer after bust)$/.test(
+				key,
+			),
+		why: "Anthropic's own API keeps the marker; a call kept in place gets no removal record",
 		keepsMarker: (call) => /^call-[0-5]$/.test(call),
 	},
 	{
@@ -881,6 +900,6 @@ describe("requests compared with 0.49.95, pass by pass", () => {
 					problems.push(`${key}: ${call}`);
 		}
 		expect(problems).toEqual([]);
-		expect({ identical, changed }).toEqual({ identical: 158, changed: 76 });
+		expect({ identical, changed }).toEqual({ identical: 174, changed: 60 });
 	});
 });

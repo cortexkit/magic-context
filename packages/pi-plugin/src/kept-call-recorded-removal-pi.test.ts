@@ -9,6 +9,7 @@ import {
 	fixture,
 	INPUT,
 	type Message,
+	type Model,
 	marker,
 	nativeItem,
 	opus,
@@ -334,11 +335,13 @@ describe("a fallback to a saved request that already holds the marker", () => {
 
 // On a model whose thinking is signed over every byte before it, an older
 // release's request carried this call with the marker, and the reply's
-// thinking was signed over those bytes. The next request sends the call's
-// real arguments in front of that thinking, so the provider rejects it once;
-// the rejection arms the existing recovery for a rejected thinking signature,
-// and the request after it leaves that thinking out. Neither Pi nor Oh My Pi
+// thinking was signed over those bytes. On a route where the call now gets
+// its real arguments (here Claude on Amazon Bedrock), the next request sends
+// them in front of that thinking, so the provider rejects it once; the
+// rejection arms the existing recovery for a rejected thinking signature, and
+// the request after it leaves that thinking out. Neither Pi nor Oh My Pi
 // resends this rejection by itself, so that is the person's next message.
+// Anthropic's own API keeps the marker, so its next request is accepted.
 const LIVE_BINDING_400 = `400 ${JSON.stringify({
 	type: "error",
 	error: {
@@ -352,68 +355,87 @@ const LIVE_BINDING_400 = `400 ${JSON.stringify({
 const signatureOver = (args: unknown) =>
 	`sig-${new Bun.CryptoHasher("sha256").update(JSON.stringify(args)).digest("hex")}`;
 
-describe("a session that served the marker on a model that signs its thinking over the prefix", () => {
-	for (const omp of hosts)
-		for (const custom of kinds)
-			it(`has its next request rejected once, and the message after it recovers (${label(omp, custom)})`, async () => {
-				const sessionId = `recorded-signed-${omp}-${custom}`;
-				const opening = [
-					userMessage("run", 1) as Message,
-					...arc({ model: codex, withNative: true, custom, input: LARGE }),
-					userMessage("next", 4) as Message,
-				];
-				const f = fixture(sessionId, opening, codex, {}, omp);
-				await f.pass();
-				const tag = f.dropRemoved();
-				await f.pass();
-				// The session moves to the prefix-bound model, where the older
-				// release served this call with the marker.
-				await f.pass(0, opening, opus);
-				const signature = signatureOver(marker(tag));
-				const reply = assistantMessage("answered", 5, {
-					api: opus.api,
-					provider: opus.provider,
-					model: opus.id,
-					content: [
-						{
-							type: "thinking",
-							thinking: "reasoned",
-							thinkingSignature: signature,
-						},
-						{ type: "text", text: "answered" },
-					],
-				}) as Message;
-				const history = [
-					...opening,
-					reply,
-					userMessage("question", 6) as Message,
-				];
-				// A provider accepts a signed block only after the bytes it covers.
-				const accepted = (messages: Message[]) =>
-					!JSON.stringify(messages).includes(signature) ||
-					signatureOver(argsOf(messages)) === signature;
+const opusOnBedrock: Model = {
+	...opus,
+	provider: "amazon-bedrock",
+	api: "bedrock-converse-stream",
+};
+const signedRoutes = [
+	{ route: "Amazon Bedrock", model: opusOnBedrock, keepsMarker: false },
+	{ route: "Anthropic's own API", model: opus, keepsMarker: true },
+];
 
-				const next = await f.pass(0, history, opus);
-				expect(argsOf(next)).toEqual(realArgs(custom, LARGE));
-				expect(accepted(next)).toBe(false);
-				expect(
-					handlePiProviderFailure({
-						db: f.db,
-						sessionId,
-						message: {
-							role: "assistant",
-							provider: opus.provider,
-							model: opus.id,
-							stopReason: "error",
-							errorMessage: LIVE_BINDING_400,
-						},
-					}),
-				).toEqual({ kind: "thinking_binding", armed: true });
-				const retried = await f.pass(0, history, opus);
-				expect(argsOf(retried)).toEqual(realArgs(custom, LARGE));
-				expect(accepted(retried)).toBe(true);
-				expect(JSON.stringify(await f.pass(0, history, opus))).toBe(
-					JSON.stringify(retried),
-				);
-			});
+describe("a session that served the marker on a model that signs its thinking over the prefix", () => {
+	for (const { route, model, keepsMarker } of signedRoutes)
+		for (const omp of hosts)
+			for (const custom of kinds)
+				it(`${keepsMarker ? "keeps the marker, and its next request is accepted" : "has its next request rejected once, and the message after it recovers"}, on ${route} (${label(omp, custom)})`, async () => {
+					const sessionId = `recorded-signed-${model.provider}-${omp}-${custom}`;
+					const opening = [
+						userMessage("run", 1) as Message,
+						...arc({ model: codex, withNative: true, custom, input: LARGE }),
+						userMessage("next", 4) as Message,
+					];
+					const f = fixture(sessionId, opening, codex, {}, omp);
+					await f.pass();
+					const tag = f.dropRemoved();
+					await f.pass();
+					// The session moves to the prefix-bound model, where the older
+					// release served this call with the marker.
+					await f.pass(0, opening, model);
+					const signature = signatureOver(marker(tag));
+					const reply = assistantMessage("answered", 5, {
+						api: model.api,
+						provider: model.provider,
+						model: model.id,
+						content: [
+							{
+								type: "thinking",
+								thinking: "reasoned",
+								thinkingSignature: signature,
+							},
+							{ type: "text", text: "answered" },
+						],
+					}) as Message;
+					const history = [
+						...opening,
+						reply,
+						userMessage("question", 6) as Message,
+					];
+					// A provider accepts a signed block only after the bytes it covers.
+					const accepted = (messages: Message[]) =>
+						!JSON.stringify(messages).includes(signature) ||
+						signatureOver(argsOf(messages)) === signature;
+
+					const next = await f.pass(0, history, model);
+					if (keepsMarker) {
+						expect(argsOf(next)).toEqual(marker(tag));
+						expect(accepted(next)).toBe(true);
+						expect(JSON.stringify(await f.pass(0, history, model))).toBe(
+							JSON.stringify(next),
+						);
+						return;
+					}
+					expect(argsOf(next)).toEqual(realArgs(custom, LARGE));
+					expect(accepted(next)).toBe(false);
+					expect(
+						handlePiProviderFailure({
+							db: f.db,
+							sessionId,
+							message: {
+								role: "assistant",
+								provider: model.provider,
+								model: model.id,
+								stopReason: "error",
+								errorMessage: LIVE_BINDING_400,
+							},
+						}),
+					).toEqual({ kind: "thinking_binding", armed: true });
+					const retried = await f.pass(0, history, model);
+					expect(argsOf(retried)).toEqual(realArgs(custom, LARGE));
+					expect(accepted(retried)).toBe(true);
+					expect(JSON.stringify(await f.pass(0, history, model))).toBe(
+						JSON.stringify(retried),
+					);
+				});
 });

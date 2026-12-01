@@ -400,6 +400,7 @@ import {
 	keptCallArgumentsMayHaveGrown,
 	rememberReturnedKeptCallArguments,
 } from "./kept-call-fit-pi";
+import { keptCallsKeepMarkerFor } from "./kept-call-route-pi";
 import {
 	canClearNativeReasoning,
 	NATIVE_TOOL_REMOVAL_MARKER,
@@ -8051,7 +8052,11 @@ export function registerPiContextHandler(
 								preserveReasoningToolArcs:
 									ctx.model?.api !== "openai-codex-responses" &&
 									ctx.model?.api !== "openai-responses",
-								keptCallKeepsRealArguments: recoveryRemovalRecorded,
+								keptCallKeepsRealArguments: keptCallsKeepMarkerFor(
+									ctx.model?.provider,
+								)
+									? undefined
+									: recoveryRemovalRecorded,
 								authorizeToolRemoval: (callId) =>
 									authorizePiToolRemoval({
 										db: lkgOptions.db,
@@ -10728,14 +10733,19 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			// one rewrite of its cached prompt. The request grows there, so that
 			// pass runs the outgoing fit check (kept-call-fit-pi.ts). Nothing
 			// stored remembers this answer: a pass whose records do not parse
-			// sends the marker again.
-			keptCallKeepsRealArguments: (callId) =>
-				hasRecordedPiToolRemoval({
-					db: args.db,
-					sessionId: args.sessionId,
-					callId,
-					saved: nativeRemovalInputs,
-				}),
+			// sends the marker again. Requests to Anthropic's own API keep the
+			// marker (kept-call-route-pi.ts).
+			keptCallKeepsRealArguments: keptCallsKeepMarkerFor(
+				args.resolvedProviderID,
+			)
+				? undefined
+				: (callId) =>
+						hasRecordedPiToolRemoval({
+							db: args.db,
+							sessionId: args.sessionId,
+							callId,
+							saved: nativeRemovalInputs,
+						}),
 			// Legacy full drops were skeletons even without a native envelope. The
 			// existing tool-input lane freezes their first priced structural removal.
 			authorizeToolRemoval: (callId) =>
