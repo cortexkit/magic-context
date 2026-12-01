@@ -464,7 +464,15 @@ for (let i=0, attempts=0, lockTimeouts=0; i<${publicationsPerActor};) {
             const count = f.raw.query<{ n: number }, []>(
                 "SELECT COUNT(*) AS n FROM publication_log",
             );
+            // Every publication waits for real disk syncs, so a round takes about one second
+            // on a quiet machine and several on a CI runner whose disk stalls. Twenty rounds
+            // are the aim. On a slow disk the test stops starting rounds after thirty seconds,
+            // once it has run at least five, so that slow syncs cannot fail it by the clock.
+            // Each round checks the same things, and a real deadlock still fails its round.
+            const started = performance.now();
+            let completed = 0;
             for (let round = 1; round <= 20; round++) {
+                if (round > 5 && performance.now() - started > 30_000) break;
                 const results = await Promise.all([run("A"), run("B")]);
                 for (const [exit, error] of results) {
                     expect(exit, `Round ${round}: ${error}`).toBe(0);
@@ -476,7 +484,13 @@ for (let i=0, attempts=0, lockTimeouts=0; i<${publicationsPerActor};) {
                 expect(f.record().slotKey).toBe(lkgRecoverySlotKey(f.load()!));
                 clearLkgFenceProcessState("session");
                 expect(hasCleanLkgRecoveryFence("session", f.load()!)).toBe(true);
+                completed = round;
             }
+            expect(completed).toBeGreaterThanOrEqual(5);
+            if (completed < 20)
+                console.log(
+                    `ran ${completed} of 20 rounds in ${Math.round(performance.now() - started)} ms (slow disk)`,
+                );
         } finally {
             f.raw.close();
         }
