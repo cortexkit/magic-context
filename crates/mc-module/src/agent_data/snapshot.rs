@@ -670,10 +670,12 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
                 }
             ))
         }
-        _ => return Err(format!(
+        _ => {
+            return Err(format!(
             "the snapshot format is {:?}; this build reads {FORMAT:?} and {FORMAT_WITH_AGENT:?}",
             header.format
-        )),
+        ))
+        }
     }
     if serde_jcs::to_vec(&header).map_err(|error| error.to_string())? != header_bytes {
         return Err("the snapshot header is not canonical JSON".to_owned());
