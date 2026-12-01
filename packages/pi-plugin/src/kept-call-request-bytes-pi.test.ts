@@ -10,7 +10,8 @@
 // CHANGED_PASSES must match the whole-request digest. A listed pass must match
 // the shape digest and differ in the whole request: it changes only in those
 // argument positions, and every call it carries has the arguments the model
-// wrote in both of its copies.
+// wrote in both of its copies (the tool call's arguments and its native tool
+// item's input), except calls its entry names as keeping the marker.
 //
 // To record the digests, run this file in a checkout of 0.49.95 with
 // MC_RECORD_KEPT_CALL_BASELINE=<output path>; it imports nothing newer.
@@ -26,6 +27,7 @@ import {
 	updateTagStatus,
 } from "@magic-context/core/features/magic-context/storage";
 import { saveNativeToolInputs } from "@magic-context/core/features/magic-context/storage-native-replay";
+import { updateReplayDocument } from "@magic-context/core/features/magic-context/storage-replay-document";
 import { resetLkgSlotsForTest } from "@magic-context/core/hooks/magic-context/lkg-slot";
 import {
 	_resetHarnessForTesting,
@@ -121,7 +123,9 @@ function nonRealArguments(messages: Message[]): string[] {
 
 // ---------------------------------------------------------------------------
 // Corpus 1: sessions with dropped tool calls, on models that remove the pair
-// and on models that keep it.
+// and on models that keep it (the router and Anthropic's own API), including
+// sessions an older release served with the marker, removal records that
+// cannot be read, and `/ctx-flush` on a model that keeps the pair.
 
 const codex = {
 	id: "diff-codex",
@@ -258,11 +262,33 @@ function keptCallSession(sessionId: string, native: boolean) {
 		for (const tag of toolTags().slice(0, 6))
 			queuePendingOp(db, sessionId, tag.tagNumber, "drop");
 	};
+	registerCtxFlushCommand(fake.pi as never, { db });
+	const flush = () =>
+		(
+			fake.commands.get("ctx-flush") as {
+				handler: (args: string, ctx: unknown) => Promise<void>;
+			}
+		).handler("", fakeContext(sessionId));
+	// Removals recorded and `full` rows for the six oldest calls: the store an
+	// older release leaves while it serves those calls with the marker on a
+	// model that keeps the pair.
+	const seedServedMarkers = () => {
+		const removals = new Map<string, string>();
+		for (const tag of toolTags().slice(0, 6)) {
+			updateTagStatus(db, sessionId, tag.tagNumber, "dropped");
+			updateTagDropMode(db, sessionId, tag.tagNumber, "full");
+			if (tag.messageId)
+				removals.set(tag.messageId, NATIVE_TOOL_REMOVAL_MARKER);
+		}
+		saveNativeToolInputs(db, sessionId, removals);
+	};
 	return {
 		db,
 		pass,
 		toolTags,
 		queueOldest,
+		flush,
+		seedServedMarkers,
 		close: () => {
 			clearContextHandlerSession(sessionId);
 			db.close();
@@ -324,20 +350,60 @@ async function keptCallCorpus(): Promise<Passes> {
 			// a model that keeps the pair.
 			await run("serving-markers", (s) => [
 				["first", () => s.pass(router)],
+				["seed", async () => s.seedServedMarkers()],
+				["defer", () => s.pass(router)],
+				["defer again", () => s.pass(router)],
+				["bust", () => s.pass(router, 90)],
+				["defer after bust", () => s.pass(router)],
+			]);
+			// The same on Anthropic's own API.
+			await run("serving-markers-anthropic", (s) => [
+				["first", () => s.pass(anthropic)],
+				["seed", async () => s.seedServedMarkers()],
+				["defer", () => s.pass(anthropic)],
+				["defer again", () => s.pass(anthropic)],
+				["bust", () => s.pass(anthropic, 90)],
+				["defer after bust", () => s.pass(anthropic)],
+			]);
+			// Drops removed on a removing model, then Anthropic's own API.
+			await run("removed-then-anthropic", (s) => [
+				["first", () => s.pass(codex)],
+				["queue", async () => s.queueOldest()],
+				["bust", () => s.pass(codex, 90)],
+				["anthropic", () => s.pass(anthropic)],
+				["anthropic again", () => s.pass(anthropic)],
+				["codex again", () => s.pass(codex)],
+			]);
+			// The store of a session that served the marker, with removal records
+			// that cannot be read: the calls keep the marker.
+			await run("unreadable-records", (s) => [
+				["first", () => s.pass(router)],
 				[
 					"seed",
 					async () => {
-						const sessionId = `bytes-${shape}-serving-markers`;
-						const removals = new Map<string, string>();
-						for (const tag of s.toolTags().slice(0, 6)) {
-							updateTagStatus(s.db, sessionId, tag.tagNumber, "dropped");
-							updateTagDropMode(s.db, sessionId, tag.tagNumber, "full");
-							if (tag.messageId)
-								removals.set(tag.messageId, NATIVE_TOOL_REMOVAL_MARKER);
-						}
-						saveNativeToolInputs(s.db, sessionId, removals);
+						s.seedServedMarkers();
+						updateReplayDocument(
+							s.db,
+							`bytes-${shape}-unreadable-records`,
+							(doc) => {
+								(doc.piNative as Record<string, unknown>).toolInputs =
+									"malformed";
+								return true;
+							},
+						);
 					},
 				],
+				["defer", () => s.pass(router)],
+				["defer again", () => s.pass(router)],
+				["bust", () => s.pass(router, 90)],
+				["defer after bust", () => s.pass(router)],
+			]);
+			// `/ctx-flush` on a model that keeps the pair: the queued drops become
+			// `full` rows without a removal record and keep the marker.
+			await run("flush-keep-arcs", (s) => [
+				["first", () => s.pass(router)],
+				["queue", async () => s.queueOldest()],
+				["flush", () => s.flush()],
 				["defer", () => s.pass(router)],
 				["defer again", () => s.pass(router)],
 				["bust", () => s.pass(router, 90)],
@@ -707,45 +773,60 @@ async function unaffectedCorpus(): Promise<Passes> {
 // ---------------------------------------------------------------------------
 // The passes whose request differs from 0.49.95, and why.
 
-const CHANGED_PASSES: Array<{ match: (key: string) => boolean; why: string }> =
-	[
-		{
-			// A dropped call removed on a model that allows it, now on a model that
-			// keeps the pair: sent with its arguments instead of the marker, from
-			// the first pass on that model.
-			match: (key) =>
-				/^kept-call\|[^|]+\|removed-then-keep-arcs\|(router|router again)$/.test(
-					key,
-				),
-			why: "a kept call with a recorded removal is sent with its arguments",
-		},
-		{
-			// The same, for a session that already served the marker: the request
-			// changes on its next pass of any kind, once, and stays.
-			match: (key) =>
-				/^kept-call\|[^|]+\|serving-markers\|(?!first$)/.test(key),
-			why: "a session that served the marker sends the arguments from its next pass",
-		},
-		{
-			// A call a pass keeps in place no longer gets a removal record: a new
-			// drop kept as a skeleton, or an active call measured for an emergency
-			// drop. Its native item keeps the input the host gave it.
-			match: (key) =>
-				/^kept-call\|(pi|omp)\+native\|(removing-model\|(bust|defer after bust)|keep-arcs-model\|(bust|defer after bust|anthropic|anthropic bust)|removed-then-keep-arcs\|(bust|codex again))$/.test(
-					key,
-				),
-			why: "a call kept in place gets no removal record",
-		},
-		{
-			// The same for active calls under emergency pressure with nothing
-			// dropped: measuring them no longer records their removal.
-			match: (key) =>
-				/^unaffected\|(pi|omp)\+native\|active-only\|(12 emergency at 90%|13 defer after emergency)$/.test(
-					key,
-				),
-			why: "measuring an active call does not record its removal",
-		},
-	];
+const CHANGED_PASSES: Array<{
+	match: (key: string) => boolean;
+	why: string;
+	/** Calls of the pass expected to keep the marker (by call id). */
+	keepsMarker?: (call: string) => boolean;
+}> = [
+	{
+		// A dropped call removed on a model that allows it, now on a model that
+		// keeps the pair (the router, or Anthropic's own API): sent with its
+		// arguments instead of the marker, from the first pass on that model.
+		match: (key) =>
+			/^kept-call\|[^|]+\|(removed-then-keep-arcs\|(router|router again)|removed-then-anthropic\|(anthropic|anthropic again))$/.test(
+				key,
+			),
+		why: "a kept call with a recorded removal is sent with its arguments",
+	},
+	{
+		// The same, for a session that already served the marker: the request
+		// changes on its next pass of any kind, once, and stays.
+		match: (key) =>
+			/^kept-call\|[^|]+\|serving-markers(-anthropic)?\|(?!first$)/.test(key),
+		why: "a session that served the marker sends the arguments from its next pass",
+	},
+	{
+		// A call a pass keeps in place no longer gets a removal record: a new
+		// drop kept as a skeleton, or an active call measured for an emergency
+		// drop. Its native item keeps the input the host gave it.
+		match: (key) =>
+			/^kept-call\|(pi|omp)\+native\|(removing-model\|(bust|defer after bust)|keep-arcs-model\|(bust|defer after bust|anthropic|anthropic bust)|removed-then-(keep-arcs|anthropic)\|(bust|codex again))$/.test(
+				key,
+			),
+		why: "a call kept in place gets no removal record",
+	},
+	{
+		// The same after `/ctx-flush` on a model that keeps the pair. The six
+		// flushed calls are `full` rows without a removal record, so they keep
+		// the marker in both copies, as in 0.49.95.
+		match: (key) =>
+			/^kept-call\|(pi|omp)\+native\|flush-keep-arcs\|(bust|defer after bust)$/.test(
+				key,
+			),
+		why: "a call kept in place gets no removal record; flushed calls keep the marker",
+		keepsMarker: (call) => /^call-[0-5]$/.test(call),
+	},
+	{
+		// The same for active calls under emergency pressure with nothing
+		// dropped: measuring them no longer records their removal.
+		match: (key) =>
+			/^unaffected\|(pi|omp)\+native\|active-only\|(12 emergency at 90%|13 defer after emergency)$/.test(
+				key,
+			),
+		why: "measuring an active call does not record its removal",
+	},
+];
 
 type Digest = { bytes: string; shape: string };
 const digestAll = (passes: Passes): Record<string, Digest> =>
@@ -796,9 +877,10 @@ describe("requests compared with 0.49.95, pass by pass", () => {
 					`${key}: listed as changed but identical (${expected.why})`,
 				);
 			for (const call of nonRealArguments(passes[key]))
-				problems.push(`${key}: ${call}`);
+				if (!expected.keepsMarker?.(call.split(/[|:]/)[0]))
+					problems.push(`${key}: ${call}`);
 		}
 		expect(problems).toEqual([]);
-		expect({ identical, changed }).toEqual({ identical: 110, changed: 44 });
+		expect({ identical, changed }).toEqual({ identical: 158, changed: 76 });
 	});
 });
