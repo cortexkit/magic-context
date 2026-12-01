@@ -8,6 +8,7 @@ import { CHECKPOINT_NOTE } from "../../../plugin/src/v2/fold/summary";
 import { V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import { repeatIfDayChanged } from "../../src/day-change";
 import { MockProvider } from "../../src/mock-provider/server";
+import { expectedOpenCode2Version } from "../../src/opencode2-runner/cli-resolution";
 import {
     inspectOpenFiles,
     isolation,
@@ -63,6 +64,7 @@ test("OpenCode 2 checkpoints store the note while every request stays byte-ident
         });
     const boot = async () => {
         host = await spawnOpencode2(options);
+        expect(host.version).toBe(expectedOpenCode2Version());
         const client = clientFor();
         await waitForPluginActive(client, fixture.cwd);
         const paths = inspectOpenFiles(host.pid!, fixture.root, host.env).filter((path) =>
@@ -188,7 +190,7 @@ test("OpenCode 2 checkpoints store the note while every request stays byte-ident
             return served;
         });
         console.log(
-            `CHECKPOINT_NOTE_EVIDENCE ${JSON.stringify({ version: process.env.MC_E2E_OPENCODE2_VERSION, root: fixture.root, evidence })}`,
+            `CHECKPOINT_NOTE_EVIDENCE ${JSON.stringify({ version: host!.version, root: fixture.root, evidence })}`,
         );
         for (const branch of ["automatic", "manual"] as const)
             for (const [index, body] of wire[branch].entries())
@@ -218,6 +220,7 @@ test("OpenCode 2 replaces old project instruction updates with the checkpoint sy
         },
     });
     try {
+        expect(host.version).toBe(expectedOpenCode2Version());
         const client = OpenCode.make({
             baseUrl: host.url,
             headers: { authorization: `Basic ${btoa(`opencode:${host.password}`)}` },
@@ -281,7 +284,7 @@ test("OpenCode 2 replaces old project instruction updates with the checkpoint sy
             expect(paths.length).toBeGreaterThan(0);
             expect(paths.every((path) => path.startsWith(`${fixture.root}/`))).toBe(true);
             console.log(
-                `checkpoint epoch OpenCode ${process.env.MC_E2E_OPENCODE2_VERSION}: pid=${host.pid} throwaway databases=${JSON.stringify([...new Set(paths)])}`,
+                `checkpoint epoch OpenCode ${host.version}: pid=${host.pid} throwaway databases=${JSON.stringify([...new Set(paths)])}`,
             );
         } finally {
             reader.close();
