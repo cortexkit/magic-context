@@ -64,7 +64,11 @@ async fn health_hook_reports_the_open_stores_and_in_memory_state() {
         "settings_source",
     ];
     #[cfg(feature = "memory-replica")]
-    headline.extend(["replica_unsent_count", "replica_epoch_holds"]);
+    headline.extend([
+        "replica_unsent_count",
+        "replica_epoch_holds",
+        "replica_hub_state_holds",
+    ]);
     headline.push("memory_sharing");
     assert_eq!(metrics["headline"], json!(headline));
     assert_eq!(metrics["session_count"], 1);

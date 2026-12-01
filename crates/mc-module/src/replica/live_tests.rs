@@ -10,12 +10,15 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cortexkit_bus_client::{ConnectionState, HubRef, HubUnavailableReason};
+use cortexkit_bus_trait::{RegisterEntry, RegisterUpdate, Revision, WatchEvent};
 use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
 use super::hub::{Ack, HubMessage, StreamInfo};
+use super::hub_gate::{HubGate, HubStatus, MoveStatus};
 use super::live::{
-    retry_after, round_retry, Connect, Link, Live, Refusal, ReplicaTask, IDLE, RETRY_MAX,
+    registry_marker, retry_after, round_retry, Connect, Link, Live, Refusal, ReplicaTask,
+    StreamLink, IDLE, RETRY_MAX,
 };
 use super::nats::{Delivered, Delivery, Fault, Following, HubStream, NatsHub, HEARTBEAT};
 use super::test_support::{box_of, TestSealer, Vault, KEY};
@@ -247,10 +250,13 @@ struct FakeLink {
 }
 
 impl Link for FakeLink {
-    fn stream(&self) -> Result<Arc<dyn HubStream>, Refusal> {
+    fn stream(&self) -> Result<StreamLink, Refusal> {
         match self.state.refused.lock().unwrap().clone() {
             Some(refusal) => Err(refusal),
-            None => Ok(self.server.stream()),
+            None => Ok(StreamLink {
+                stream: self.server.stream(),
+                hub_id: Some(TEST_HUB.into()),
+            }),
         }
     }
 
@@ -391,7 +397,60 @@ async fn until(what: impl Fn() -> bool) {
     }
 }
 
+const TEST_HUB: &str = "fixture hub";
+
+struct TestMoveStatus {
+    installed: AtomicBool,
+    reads: AtomicUsize,
+}
+
+impl TestMoveStatus {
+    fn new(installed: bool) -> Arc<Self> {
+        Arc::new(Self {
+            installed: AtomicBool::new(installed),
+            reads: AtomicUsize::new(0),
+        })
+    }
+
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl MoveStatus for TestMoveStatus {
+    async fn read(&self) -> Option<HubStatus> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Some(HubStatus {
+            state: if self.installed.load(Ordering::SeqCst) {
+                "installed"
+            } else {
+                "join_pending"
+            }
+            .into(),
+            installed_hub_id: Some(TEST_HUB.into()),
+        })
+    }
+}
+
 fn start(fake: &Arc<Fake>, db: &Arc<ContextDb>, wake: &Arc<Notify>) -> ReplicaTask {
+    start_with_status(
+        fake,
+        db,
+        wake,
+        Arc::new(Notify::new()),
+        TestMoveStatus::new(true),
+    )
+}
+
+fn start_with_status(
+    fake: &Arc<Fake>,
+    db: &Arc<ContextDb>,
+    wake: &Arc<Notify>,
+    registry_wake: Arc<Notify>,
+    status: Arc<TestMoveStatus>,
+) -> ReplicaTask {
+    let hub_gate = Arc::new(HubGate::new(status));
     ReplicaTask::spawn(Live {
         connect: Arc::clone(fake) as Arc<dyn Connect>,
         db: Arc::clone(db),
@@ -399,9 +458,11 @@ fn start(fake: &Arc<Fake>, db: &Arc<ContextDb>, wake: &Arc<Notify>) -> ReplicaTa
         epochs: Arc::new(super::epochs::UnknownEpochs),
         wake: Arc::clone(wake),
         epoch_wake: Arc::new(Notify::new()),
+        registry_wake,
         sharing: Arc::default(),
         #[cfg(feature = "memory-replica")]
-        health: Arc::default(),
+        health: Arc::new(super::health::Health::new(Arc::clone(&hub_gate))),
+        hub_gate,
     })
 }
 
@@ -414,7 +475,7 @@ async fn other_computer_shares(server: &Arc<Server>, db: &Arc<ContextDb>) {
         TestSealer::new(KEY, 1),
         box_of(2),
     );
-    while replica.round().await.unwrap() > 0 {}
+    while replica.run_round().await.unwrap() > 0 {}
 }
 
 #[test]
@@ -612,7 +673,7 @@ async fn a_held_message_is_read_again_when_the_epoch_marker_changes() {
         Vault::new(&[2], ("fleet_epoch_unavailable", "transient")),
         box_of(2),
     );
-    while other.round().await.unwrap() > 0 {}
+    while other.run_round().await.unwrap() > 0 {}
     assert_eq!(server.messages(), 1);
     let fake = Fake::new(&server, Vec::new());
     let (a, _a_dir) = store();
@@ -625,6 +686,8 @@ async fn a_held_message_is_read_again_when_the_epoch_marker_changes() {
         epochs: Arc::new(super::epochs::UnknownEpochs),
         wake: Arc::new(Notify::new()),
         epoch_wake: Arc::clone(&epoch_wake),
+        registry_wake: Arc::new(Notify::new()),
+        hub_gate: Arc::new(HubGate::new(TestMoveStatus::new(true))),
         sharing: Arc::default(),
         #[cfg(feature = "memory-replica")]
         health: Arc::default(),
@@ -644,6 +707,119 @@ async fn a_held_message_is_read_again_when_the_epoch_marker_changes() {
     task.stop().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_registry_revision_wakes_a_hub_hold_even_with_unchanged_bytes() {
+    let log = crate::test_log::capture();
+    let server = Server::new();
+    let fake = Fake::new(&server, Vec::new());
+    let (db, _dir) = store();
+    remember(&db, "Waiting during the join.");
+    let status = TestMoveStatus::new(false);
+    let wake = Arc::new(Notify::new());
+    let (key, watch, changed) = registry_marker(Arc::clone(&wake));
+    assert_eq!(key, "registry");
+    let put = |key: &str, rev| {
+        crate::entorhinal_changes::observe(
+            &watch,
+            "registry",
+            WatchEvent::Update(RegisterUpdate::Put(RegisterEntry {
+                key: key.to_owned(),
+                value: b"same registry marker bytes".to_vec(),
+                revision: Revision(rev),
+            })),
+            &changed,
+        );
+    };
+    put(key, 1);
+    let task = start_with_status(&fake, &db, &Arc::new(Notify::new()), wake, status.clone());
+    until(|| status.reads() >= 2).await;
+    assert_eq!(server.messages(), 0);
+
+    status.installed.store(true, Ordering::SeqCst);
+    let reads = status.reads();
+    put("fleet_epoch", 2);
+    put(key, 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        status.reads(),
+        reads,
+        "unrelated key and duplicate revision do not wake"
+    );
+    let marked = Instant::now();
+    put(key, 2);
+    until(|| server.messages() == 1).await;
+    assert!(
+        marked.elapsed() < Duration::from_secs(1),
+        "did not wait for the idle timer"
+    );
+    task.stop().await;
+    assert_eq!(
+        log.count("memory sharing is waiting for the installed hub"),
+        1,
+        "{}",
+        log.text()
+    );
+    assert_eq!(
+        log.count("memory sharing resumed for the installed hub"),
+        1,
+        "{}",
+        log.text()
+    );
+    assert_eq!(log.count("a round failed"), 0, "{}", log.text());
+    let text = log.text();
+    assert!(
+        text.contains("join_pending")
+            && text.contains("stream_hub_id")
+            && text.contains("installed_hub_id"),
+        "{text}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hub_hold_rechecks_on_idle_without_a_marker_and_adds_no_steady_timer() {
+    let server = Server::new();
+    let fake = Fake::new(&server, Vec::new());
+    let (db, _dir) = store();
+    remember(&db, "Waiting for a status recheck.");
+    let status = TestMoveStatus::new(false);
+    let started = Instant::now();
+    let task = start_with_status(
+        &fake,
+        &db,
+        &Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+        status.clone(),
+    );
+    until(|| status.reads() == 1).await;
+    assert_eq!(server.messages(), 0);
+    status.installed.store(true, Ordering::SeqCst);
+    tokio::time::sleep_until(started + IDLE - Duration::from_secs(1)).await;
+    assert_eq!(status.reads(), 1);
+    assert_eq!(server.messages(), 0);
+    until(|| server.messages() == 1 && outbox(&db).is_empty()).await;
+    assert!(
+        started.elapsed() < IDLE + Duration::from_secs(1),
+        "no marker was delivered"
+    );
+
+    let idle = Instant::now();
+    let reads = status.reads();
+    tokio::time::sleep(IDLE - Duration::from_secs(1)).await;
+    assert_eq!(
+        status.reads(),
+        reads,
+        "there is no extra status timer after admission"
+    );
+    until(|| status.reads() > reads).await;
+    assert_eq!(
+        status.reads(),
+        reads + 1,
+        "the ordinary idle round still reads status once"
+    );
+    assert!(idle.elapsed() < IDLE + Duration::from_secs(1));
+    task.stop().await;
+}
+
 #[cfg(feature = "memory-replica")]
 fn health_report(health: Arc<super::health::Health>) -> subc_client_rs::HealthReport {
     crate::health::Health {
@@ -658,6 +834,51 @@ fn health_report(health: Arc<super::health::Health>) -> subc_client_rs::HealthRe
         replica: Some(health),
     }
     .report()
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
+async fn a_hub_hold_shows_on_health_and_degrades_only_after_an_hour() {
+    use subc_client_rs::HealthStatus;
+
+    let server = Server::new();
+    let fake = Fake::new(&server, Vec::new());
+    let (db, _dir) = store();
+    let status = TestMoveStatus::new(false);
+    let task = start_with_status(
+        &fake,
+        &db,
+        &Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+        status.clone(),
+    );
+    until(|| status.reads() > 0).await;
+    let health = || health_report(Arc::clone(&task.health));
+    let report = health();
+    assert_eq!(report.status, HealthStatus::Ok);
+    assert_eq!(report.metrics.unwrap()["replica_hub_state_holds"], 1);
+
+    for (advance, expected) in [
+        (59 * 60, HealthStatus::Ok),
+        (2 * 60, HealthStatus::Degraded),
+    ] {
+        let reads = status.reads();
+        tokio::time::advance(Duration::from_secs(advance)).await;
+        until(|| status.reads() > reads).await;
+        assert_eq!(health().status, expected);
+    }
+    assert_eq!(
+        health().detail.as_deref(),
+        Some("replica memory sharing held for the hub state for over an hour")
+    );
+
+    let reads = status.reads();
+    status.installed.store(true, Ordering::SeqCst);
+    until(|| status.reads() > reads).await;
+    let report = health();
+    assert_eq!(report.status, HealthStatus::Ok);
+    assert_eq!(report.metrics.unwrap()["replica_hub_state_holds"], 0);
+    task.stop().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -825,6 +1046,7 @@ async fn replica_health_reports_an_old_hold_and_unsent_count_before_the_hub_conn
             "reject_count": 0,
             "routine_skip_count": 0,
             "epoch_holds": {"count": 1, "oldest_held_at_ms": since, "epochs": [7]},
+            "hub_state_holds": {"count": 0, "age_seconds": null},
         })
     );
     task.stop().await;

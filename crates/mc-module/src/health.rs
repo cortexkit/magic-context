@@ -59,9 +59,12 @@ impl Health {
             metrics["replica"] = replica(self.replica.as_deref(), &mut reasons);
             metrics["replica_unsent_count"] = metrics["replica"]["unsent_count"].clone();
             metrics["replica_epoch_holds"] = metrics["replica"]["epoch_holds"]["count"].clone();
+            metrics["replica_hub_state_holds"] =
+                metrics["replica"]["hub_state_holds"]["count"].clone();
             let headline = metrics["headline"].as_array_mut().expect("headline array");
             headline.push(json!("replica_unsent_count"));
             headline.push(json!("replica_epoch_holds"));
+            headline.push(json!("replica_hub_state_holds"));
         }
         let waiting = metrics["replica"]["unsent_count"]
             .as_u64()
@@ -123,6 +126,10 @@ fn replica(
             ));
         }
     }
+    let hub_hold = health.and_then(crate::replica::health::Health::hub_hold_age);
+    if hub_hold.is_some_and(|age| age > std::time::Duration::from_millis(HOLD_LIMIT_MS as u64)) {
+        reasons.push("replica memory sharing held for the hub state for over an hour".into());
+    }
 
     json!({
         "enabled": health.is_some(),
@@ -135,6 +142,10 @@ fn replica(
             "count": store.map(|_| usize::from(hold.is_some())),
             "oldest_held_at_ms": hold.map(|(_, since)| since),
             "epochs": store.map(|_| hold.map(|(epoch, _)| epoch).into_iter().collect::<Vec<_>>()),
+        },
+        "hub_state_holds": {
+            "count": health.map(|_| usize::from(hub_hold.is_some())),
+            "age_seconds": hub_hold.map(|age| age.as_secs()),
         },
     })
 }

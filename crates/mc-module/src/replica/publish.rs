@@ -88,7 +88,7 @@ impl Replica {
     /// joined the stream, so its rows meet the facts others already
     /// published first, nor after a start before the engine read the stream
     /// to its end ([`Replica::catch_up`]).
-    pub async fn publish(&self) -> Result<PublishReport, String> {
+    pub(super) async fn publish(&self) -> Result<PublishReport, String> {
         let mut report = PublishReport::default();
         if self.joined_at()?.is_none() {
             return Ok(report);

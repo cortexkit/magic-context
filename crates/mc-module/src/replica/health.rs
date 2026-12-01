@@ -1,10 +1,13 @@
 //! A store sample for the daemon's memory-only health hook.
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::time::Instant;
 
 use crate::context_db::ContextDb;
+
+use super::hub_gate::HubGate;
 
 /// The replica loop samples the store at its existing wakeups. Only one
 /// ck-mc process serves a store, and the older TypeScript plugins refuse to
@@ -13,6 +16,7 @@ use crate::context_db::ContextDb;
 pub(crate) struct Health {
     pub(crate) started: Instant,
     sample: Mutex<Option<Sample>>,
+    gate: Arc<HubGate>,
 }
 
 #[derive(Clone)]
@@ -32,16 +36,28 @@ pub(crate) struct Store {
     pub(crate) hold: Option<(u64, i64)>,
 }
 
+#[cfg(test)]
 impl Default for Health {
     fn default() -> Self {
-        Self {
-            started: Instant::now(),
-            sample: Mutex::new(None),
-        }
+        Self::new(Arc::new(HubGate::new(Arc::new(
+            super::hub_gate::UnavailableStatus,
+        ))))
     }
 }
 
 impl Health {
+    pub(super) fn new(gate: Arc<HubGate>) -> Self {
+        Self {
+            started: Instant::now(),
+            sample: Mutex::new(None),
+            gate,
+        }
+    }
+
+    pub(crate) fn hub_hold_age(&self) -> Option<Duration> {
+        self.gate.held_since().map(|since| since.elapsed())
+    }
+
     /// The loop is the only writer. Never hold the snapshot lock across SQL,
     /// and cap the read rate even during catch-up or repeated local writes.
     pub(super) fn refresh(&self, db: &ContextDb) {

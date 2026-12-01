@@ -653,11 +653,11 @@ async fn a_full_stream_keeps_the_outbox_row_waiting_until_it_has_room() {
         })
     };
     assert_eq!(
-        replica.round().await,
+        replica.run_round().await,
         Err(format!("publishing: {STREAM_FULL}"))
     );
     assert_eq!(state(), "sending");
-    assert_eq!(replica.round().await, Ok(1));
+    assert_eq!(replica.run_round().await, Ok(1));
     assert_eq!(state(), "published");
     let published = script.calls.lock().unwrap().published.clone();
     assert_eq!(published.len(), 2);

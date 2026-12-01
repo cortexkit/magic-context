@@ -100,7 +100,7 @@ impl Replica {
     /// belongs to the stream ([`Replica::check_stream`]): a hub that lost
     /// its storage and made the stream again only ends the consumer, and
     /// the engine may run on for long after.
-    pub async fn follow(&self) -> Result<usize, String> {
+    pub(super) async fn follow(&self) -> Result<usize, String> {
         if self.hub.starts_consumer(self.position()?).await {
             self.check_stream().await?;
         }

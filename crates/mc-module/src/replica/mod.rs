@@ -55,6 +55,7 @@ pub(crate) mod health;
 
 const ROUTINE_SKIPS_KEY: &str = "replica_routine_skips";
 pub mod hub;
+pub mod hub_gate;
 pub mod live;
 pub mod nats;
 pub mod publish;
@@ -96,6 +97,8 @@ mod exchange_tests;
 mod fence_tests;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(test)]
+mod hub_gate_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]
@@ -341,7 +344,7 @@ impl Replica {
     /// the history carried under a lower global id is archived here
     /// ([`apply`]); it is still sent, as it stands, and every computer
     /// archives it the same way.
-    pub async fn join(&self) -> Result<(), String> {
+    async fn join(&self) -> Result<(), String> {
         self.catch_up().await?;
         if self.joined_at()?.is_some() {
             return Ok(());
@@ -369,7 +372,7 @@ impl Replica {
     /// position was stored is read from its start ([`same_stream`]), and so
     /// is one found made anew while the engine runs, which reads it to its
     /// end again before it sends.
-    pub async fn catch_up(&self) -> Result<(), String> {
+    async fn catch_up(&self) -> Result<(), String> {
         if self.caught_up.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -397,7 +400,7 @@ impl Replica {
     /// once other computers have sent past the position. The engine runs
     /// this whenever it reads from a new consumer, since a hub that lost its
     /// storage only ends the consumer the engine reads.
-    pub(crate) async fn check_stream(&self) -> Result<hub::StreamInfo, String> {
+    async fn check_stream(&self) -> Result<hub::StreamInfo, String> {
         let info = self.hub.info().await.map_err(|error| error.to_string())?;
         let position = self.position()?;
         let stored = if position > 0 && info.last_seq >= position {
@@ -438,11 +441,25 @@ impl Replica {
     /// One round: join (once), read what arrived, send what changed.
     /// Returns how many messages it read and sent. The replica task
     /// ([`live`]) runs rounds while the hub is reachable.
-    pub async fn round(&self) -> Result<usize, String> {
+    async fn run_round(&self) -> Result<usize, String> {
         self.join().await?;
         let arrived = self.follow().await?;
         let sent = self.publish().await?;
         Ok(arrived + sent.sent)
+    }
+
+    /// `None` is a hold, not a failed round or a skipped record. All stream
+    /// work, including startup catch-up and consumer recreation, is below
+    /// the same admission decision.
+    pub async fn round(
+        &self,
+        gate: &hub_gate::HubGate,
+        stream_hub_id: Option<&str>,
+    ) -> Result<Option<usize>, String> {
+        if !gate.may_use_stream(stream_hub_id).await {
+            return Ok(None);
+        }
+        self.run_round().await.map(Some)
     }
 }
 

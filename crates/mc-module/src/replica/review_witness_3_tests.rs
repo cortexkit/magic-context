@@ -126,7 +126,7 @@ async fn a_stream_made_anew_under_a_running_engine_is_read_from_its_start() {
 
     // A's rounds go on, on the same engine.
     for _ in 0..3 {
-        a.replica.round().await.unwrap();
+        a.replica.run_round().await.unwrap();
     }
     b.follow_all().await;
     let all = [
