@@ -495,7 +495,7 @@ interface ReadinessHost {
     stderr: () => string;
 }
 
-export function configureOfflineOpenCode1Boot(env: NodeJS.ProcessEnv): void {
+export function configureOfflineOpenCode1Boot(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
     // The local plugin resolves its dependencies from this checkout. OpenCode
     // still waits for its own plugin dependency install on the first instance
     // request, so don't let registry retries hold up readiness.
@@ -505,6 +505,7 @@ export function configureOfflineOpenCode1Boot(env: NodeJS.ProcessEnv): void {
     env.npm_config_offline = "true";
     // Mock provider metadata is in the host config (and some suites seed a catalogue).
     env.OPENCODE_DISABLE_MODELS_FETCH = "1";
+    return env;
 }
 
 function readinessErrorKind(error: unknown): string {
@@ -832,7 +833,6 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
         childEnv.MAGIC_CONTEXT_STORAGE_DIR = join(env.dataDir, "cortexkit", "magic-context");
         // Ensure anthropic doesn't bail for missing env vars — we use a fake key.
         childEnv.ANTHROPIC_API_KEY = "test-key-not-real";
-        configureOfflineOpenCode1Boot(childEnv);
         // Caller overrides (e.g. MAGIC_CONTEXT_LOG_PATH pointing the plugin log at a
         // per-suite file so Rust-mode scenarios can assert on transform decisions).
         // Merged last so an explicit override wins over the inherited value.
@@ -868,7 +868,7 @@ export async function spawnOpencode(opts: SpawnOptions): Promise<SpawnedOpencode
             ["serve", "--port", String(port), "--hostname", listenHost],
             {
                 cwd: env.workdir,
-                env: childEnv,
+                env: configureOfflineOpenCode1Boot(childEnv),
                 stdio: ["ignore", "pipe", "pipe"],
                 detached: true,
                 windowsHide: true,

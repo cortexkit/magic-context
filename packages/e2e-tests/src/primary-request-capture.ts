@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { MockProvider } from "./mock-provider/server";
+import { configureOfflineOpenCode1Boot } from "./opencode-runner/spawn";
 import { awaitPluginActivation, type PluginEntry } from "./opencode2-runner/plugin-activation";
 
 export interface PrimaryCaptureOptions {
@@ -135,7 +136,7 @@ export async function capturePrimaryRequests(
         ["serve", "--hostname", "127.0.0.1", "--port", "0", "--print-logs"],
         {
             cwd,
-            env,
+            env: generation === 1 ? configureOfflineOpenCode1Boot(env) : env,
             windowsHide: true,
             detached: true,
             stdio: ["ignore", "pipe", "pipe"],

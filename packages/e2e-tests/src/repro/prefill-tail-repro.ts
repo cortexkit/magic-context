@@ -23,6 +23,7 @@ import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { MockProvider, type MockResponse } from "../mock-provider/server";
+import { configureOfflineOpenCode1Boot } from "../opencode-runner/spawn";
 
 const PREFILL_MESSAGE =
     "This model does not support assistant message prefill. The conversation must end with a user message.";
@@ -415,6 +416,7 @@ async function main(): Promise<void> {
         XDG_DATA_HOME: dirs.data,
         XDG_CACHE_HOME: dirs.cache,
         XDG_STATE_HOME: dirs.state,
+        XDG_RUNTIME_DIR: join(args.out, "tmp"),
         OPENCODE_CONFIG_DIR: dirs.config,
         OPENCODE_DB: "issue-repro.db",
         MAGIC_CONTEXT_STORAGE_DIR: join(dirs.data, "cortexkit", "magic-context"),
@@ -430,7 +432,7 @@ async function main(): Promise<void> {
         ["serve", "--port", String(port), "--hostname", "127.0.0.1"],
         {
             cwd: dirs.work,
-            env,
+            env: configureOfflineOpenCode1Boot(env),
             stdio: ["ignore", "pipe", "pipe"],
         },
     );

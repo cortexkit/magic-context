@@ -25,6 +25,7 @@ import { Database } from "bun:sqlite";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { configureOfflineOpenCode1Boot } from "../opencode-runner/spawn";
 import { prepareContextDatabase } from "../prepare-context-db";
 
 const arg = (key: string) => {
@@ -234,14 +235,13 @@ async function runScenario(name: "age" | "drop" | "worker" | "worker-control", r
         MAGIC_CONTEXT_LOG_PATH: join(root, "mc.log"),
         TMPDIR: dirs.tmp,
         OPENCODE_DISABLE_AUTOUPDATE: "true",
-        OPENCODE_DISABLE_MODELS_FETCH: "true",
     };
     const version = Bun.spawnSync([binary, "--version"], { env }).stdout.toString().trim();
     if (version !== "1.18.30") throw new Error(`Expected 1.18.30, got ${version}`);
     const port = 22000 + Math.floor(Math.random() * 20000);
     const child = spawn(binary, ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"], {
         cwd: dirs.work,
-        env,
+        env: configureOfflineOpenCode1Boot(env),
         stdio: ["ignore", "pipe", "pipe"],
     });
     let logs = "";

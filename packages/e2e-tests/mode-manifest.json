@@ -3600,6 +3600,15 @@
             "hosts": []
         },
         {
+            "path": "src/opencode-runner/offline-boot.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Checks that OpenCode launch sites configure offline boot without launching a host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
             "path": "src/opencode-runner/spawn.test.ts",
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },

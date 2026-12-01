@@ -8,6 +8,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { MockProvider } from "../mock-provider/server";
+import { configureOfflineOpenCode1Boot } from "../opencode-runner/spawn";
 import { prepareContextDatabase } from "../prepare-context-db";
 
 const arg = (name: string) => {
@@ -27,7 +28,7 @@ const env = {
     OPENCODE_CONFIG_DIR: dirs.config!, OPENCODE_DB: join(dirs.data!, "opencode", "nudge.db"),
     MAGIC_CONTEXT_STORAGE_DIR: join(dirs.data!, "cortexkit", "magic-context"),
     MAGIC_CONTEXT_LOG_PATH: join(root, "mc.log"),
-    OPENCODE_DISABLE_AUTOUPDATE: "true", OPENCODE_DISABLE_MODELS_FETCH: "true",
+    OPENCODE_DISABLE_AUTOUPDATE: "true",
 };
 const version = Bun.spawnSync([binary, "--version"], { env }).stdout.toString().trim();
 if (!/^1\./.test(version)) throw new Error(`Expected OpenCode 1.x, got ${version}`);
@@ -94,7 +95,7 @@ const api = async (path: string, body?: unknown) => {
 };
 const isolation: unknown[] = [];
 const boot = async () => {
-    child = spawn(binary, ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"], { cwd: dirs.work, env, stdio: ["ignore", "pipe", "pipe"] });
+    child = spawn(binary, ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"], { cwd: dirs.work, env: configureOfflineOpenCode1Boot(env), stdio: ["ignore", "pipe", "pipe"] });
     child.stdout?.on("data", (x) => writeFileSync(join(root, `host-${child.pid}.log`), x, { flag: "a" }));
     child.stderr?.on("data", (x) => writeFileSync(join(root, `host-${child.pid}.log`), x, { flag: "a" }));
     const deadline = Date.now() + 60000;
