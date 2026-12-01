@@ -562,6 +562,7 @@ import {
 	PiDegradedPassError,
 	PiStorageBusyError,
 	piFallbackRefusal,
+	pricePiTokenCounts,
 } from "./pi-raw-fallback";
 import { readPiRequestToolsFingerprint } from "./pi-request-tools";
 import {
@@ -6206,17 +6207,16 @@ export function registerPiContextHandler(
 				const counts = tokenizePiMessages(
 					replay?.ok ? replay.messages : event.messages,
 				);
+				const calibration = sessionDecisionCalibration(options.db, sessionId);
 				const envelope = readPiLkgFitEnvelope(
 					ctx,
 					pi,
 					currentModelKey,
-					sessionDecisionCalibration(options.db, sessionId),
+					calibration,
+					toolWireSchema,
 				);
-				fallbackInputTokens =
-					counts.conversation +
-					counts.toolCall +
-					(envelope?.systemTokens ?? 0) +
-					(envelope?.toolDefinitionTokens ?? 0);
+				// Double an unknown model's estimate only for fit checks, not pressure.
+				fallbackInputTokens = pricePiTokenCounts(counts, calibration, envelope);
 			}
 			const pressureSnapshot = resolvePiPressureSnapshotWithEstimateGuard({
 				providerInputLimit,
