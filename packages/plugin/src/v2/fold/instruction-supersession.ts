@@ -47,10 +47,13 @@ export type SupersessionRow = StoreRow;
 
 function isMarkedInstructionUpdate(row: SupersessionRow): boolean {
     const metadata = row.data.metadata;
-    const sources = metadata?.instructionSources;
+    if (typeof metadata !== "object" || metadata === null || !("instructionSources" in metadata))
+        return false;
+    const sources = metadata.instructionSources;
     return (
         row.type === "system" &&
-        metadata?.notice === "instructions" &&
+        "notice" in metadata &&
+        metadata.notice === "instructions" &&
         Array.isArray(sources) &&
         sources.length > 0 &&
         sources.every((source) => typeof source === "string" && source.length > 0)
@@ -74,6 +77,7 @@ export function reclaimInstructionRows(
     folded: ReadonlySet<string> = new Set(),
     covered: readonly MessageLike[] = [],
     checkpointSequence?: number,
+    checkpointCoveredThrough?: number,
 ): HostRowReclaim {
     const instructionRows = (list: readonly MessageLike[]) =>
         list.flatMap((message) => {
@@ -104,7 +108,11 @@ export function reclaimInstructionRows(
     // that may also remove any signed thinking whose prefix they were in.
     if (permitted && checkpointSequence !== undefined) {
         for (const { row } of rows) {
-            if (row.seq < checkpointSequence && isMarkedInstructionUpdate(row))
+            if (
+                row.seq < checkpointSequence &&
+                (isMarkedInstructionUpdate(row) ||
+                    (checkpointCoveredThrough !== undefined && row.seq <= checkpointCoveredThrough))
+            )
                 selected.add(row.id);
         }
     }
