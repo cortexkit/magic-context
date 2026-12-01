@@ -156,7 +156,12 @@ impl Replica {
                     let position = self.position()?;
                     self.db
                         .with_connection(|conn| {
-                            sent(conn, item.outbox_id, ack.seq, ack.duplicate && ack.seq <= position)
+                            sent(
+                                conn,
+                                item.outbox_id,
+                                ack.seq,
+                                ack.duplicate && ack.seq <= position,
+                            )
                         })
                         .map_err(|error| error.to_string())?;
                     report.sent += 1;

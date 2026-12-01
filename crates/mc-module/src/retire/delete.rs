@@ -175,19 +175,29 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
     if reach == Reach::All {
         // The rescore's records name chats by id alone.
         let snapshots = super::rescore::snapshots(conn, session).map_err(|e| e.to_string())?;
-        let rescored = batched(conn, "retire/rescore", &snapshots, &mut removed, |tx, rowid| {
-            super::rescore::remove(tx, rowid, session).map_err(|e| e.to_string())
-        })?;
+        let rescored = batched(
+            conn,
+            "retire/rescore",
+            &snapshots,
+            &mut removed,
+            |tx, rowid| super::rescore::remove(tx, rowid, session).map_err(|e| e.to_string()),
+        )?;
         removed.rows += rescored;
         let stray = super::rescore::stray_items(conn, session).map_err(|e| e.to_string())?;
-        let strays = batched(conn, "retire/rescore_items", &stray, &mut removed, |tx, rowid| {
-            tx.execute(
-                "DELETE FROM rescore_items WHERE rowid = ?1 AND target_session_id = ?2",
-                rusqlite::params![rowid, session],
-            )
-            .map(|changed| changed as u64)
-            .map_err(|e| e.to_string())
-        })?;
+        let strays = batched(
+            conn,
+            "retire/rescore_items",
+            &stray,
+            &mut removed,
+            |tx, rowid| {
+                tx.execute(
+                    "DELETE FROM rescore_items WHERE rowid = ?1 AND target_session_id = ?2",
+                    rusqlite::params![rowid, session],
+                )
+                .map(|changed| changed as u64)
+                .map_err(|e| e.to_string())
+            },
+        )?;
         removed.rows += strays;
     }
     let material = super::scrub::saved(conn, harness, session)
@@ -196,20 +206,32 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
         // The deleted observations' copies held for memory sharing.
         let (outbox, passed) = super::scrub::replica_copies(conn, &material.observations)
             .map_err(|error| format!("finding shared copies: {error}"))?;
-        let cleared = batched(conn, "retire/replica_outbox", &outbox, &mut removed, |tx, rowid| {
-            tx.execute(
-                "UPDATE replica_outbox SET frozen = 'null'
+        let cleared = batched(
+            conn,
+            "retire/replica_outbox",
+            &outbox,
+            &mut removed,
+            |tx, rowid| {
+                tx.execute(
+                    "UPDATE replica_outbox SET frozen = 'null'
                   WHERE rowid = ?1 AND state = 'published' AND change <> 'delete'",
-                [rowid],
-            )
-            .map(|n| n as u64)
-            .map_err(|e| e.to_string())
-        })?;
-        let dropped = batched(conn, "retire/replica_passed", &passed, &mut removed, |tx, rowid| {
-            tx.execute("DELETE FROM replica_passed WHERE rowid = ?1", [rowid])
+                    [rowid],
+                )
                 .map(|n| n as u64)
                 .map_err(|e| e.to_string())
-        })?;
+            },
+        )?;
+        let dropped = batched(
+            conn,
+            "retire/replica_passed",
+            &passed,
+            &mut removed,
+            |tx, rowid| {
+                tx.execute("DELETE FROM replica_passed WHERE rowid = ?1", [rowid])
+                    .map(|n| n as u64)
+                    .map_err(|e| e.to_string())
+            },
+        )?;
         removed.scrubbed += cleared + dropped;
         // Only now, with the facts gone and the excerpts cleared: a stage
         // that closed before this point is found here, and one that closes
@@ -481,9 +503,14 @@ fn apply(
         for sql in &statements {
             let mut statement = tx.prepare_cached(sql).map_err(|e| e.to_string())?;
             let changed = match third {
-                Some(third) if step.scope == Scope::SessionAndAgent => statement.execute(
-                    rusqlite::params![rowid, target.session, third, target.reach as i64],
-                ),
+                Some(third) if step.scope == Scope::SessionAndAgent => {
+                    statement.execute(rusqlite::params![
+                        rowid,
+                        target.session,
+                        third,
+                        target.reach as i64
+                    ])
+                }
                 Some(third) => statement.execute(rusqlite::params![rowid, target.session, third]),
                 None => statement.execute(rusqlite::params![rowid, target.session]),
             }

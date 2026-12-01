@@ -195,7 +195,12 @@ pub fn encode_with_agent(
 ) -> Encoded {
     let body = rows.body();
     let header = Header {
-        format: if agent.is_some() { FORMAT_WITH_AGENT } else { FORMAT }.to_owned(),
+        format: if agent.is_some() {
+            FORMAT_WITH_AGENT
+        } else {
+            FORMAT
+        }
+        .to_owned(),
         runner: session.runner.clone(),
         harness: session.harness.clone(),
         session: session.session.clone(),
@@ -658,15 +663,17 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
             return Err(format!(
                 "the snapshot format is {:?} and its header {} an agent",
                 header.format,
-                if header.agent.is_some() { "names" } else { "names no" }
+                if header.agent.is_some() {
+                    "names"
+                } else {
+                    "names no"
+                }
             ))
         }
-        _ => {
-            return Err(format!(
-                "the snapshot format is {:?}; this build reads {FORMAT:?} and {FORMAT_WITH_AGENT:?}",
-                header.format
-            ))
-        }
+        _ => return Err(format!(
+            "the snapshot format is {:?}; this build reads {FORMAT:?} and {FORMAT_WITH_AGENT:?}",
+            header.format
+        )),
     }
     if serde_jcs::to_vec(&header).map_err(|error| error.to_string())? != header_bytes {
         return Err("the snapshot header is not canonical JSON".to_owned());

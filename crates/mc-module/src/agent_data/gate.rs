@@ -168,7 +168,12 @@ impl Gate {
         self.check_moves(harness, session, None)
     }
 
-    fn check_deleting(&self, harness: &str, session: &str, runner: Option<&str>) -> Result<(), Gated> {
+    fn check_deleting(
+        &self,
+        harness: &str,
+        session: &str,
+        runner: Option<&str>,
+    ) -> Result<(), Gated> {
         if !self.any_deleting.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -222,7 +227,8 @@ impl Gate {
                 deleting.remove(&key.session);
             }
         }
-        self.any_deleting.store(!deleting.is_empty(), Ordering::Release);
+        self.any_deleting
+            .store(!deleting.is_empty(), Ordering::Release);
     }
 
     fn check_moves(&self, harness: &str, session: &str, runner: Option<&str>) -> Result<(), Gated> {

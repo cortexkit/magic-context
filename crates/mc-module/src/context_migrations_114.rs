@@ -209,7 +209,10 @@ pub(crate) fn fence_sql(table: &str, keyed: Keyed, filter: &str) -> String {
 /// memories) but not their chat excerpt: one written for a chat being
 /// deleted is cleared as it lands.
 pub(crate) const EXCERPT_FENCE: &[(&str, &str)] = &[
-    ("retire_fence_excerpt_insert", "AFTER INSERT ON memory_classification_items"),
+    (
+        "retire_fence_excerpt_insert",
+        "AFTER INSERT ON memory_classification_items",
+    ),
     (
         "retire_fence_excerpt_update",
         "AFTER UPDATE OF excerpt ON memory_classification_items",

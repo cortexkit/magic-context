@@ -110,7 +110,9 @@ pub(crate) fn replica_copies(
         .query_map([&ids], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let passed = conn
-        .prepare("SELECT rowid FROM replica_passed WHERE global_id IN (SELECT value FROM json_each(?1))")?
+        .prepare(
+            "SELECT rowid FROM replica_passed WHERE global_id IN (SELECT value FROM json_each(?1))",
+        )?
         .query_map([&ids], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok((outbox, passed))

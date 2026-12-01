@@ -510,10 +510,15 @@ impl<R: Registry, H: Host> Retire<R, H> {
                 if rows::rekey_context_only(conn, &key.harness, &key.session, runner)
                     .map_err(|e| e.to_string())?
                 {
-                    return Ok(Some(SessionRef::new(runner.clone(), key.harness, key.session)));
+                    return Ok(Some(SessionRef::new(
+                        runner.clone(),
+                        key.harness,
+                        key.session,
+                    )));
                 }
             }
-            rows::forget_context_only(conn, &key.harness, &key.session).map_err(|e| e.to_string())?;
+            rows::forget_context_only(conn, &key.harness, &key.session)
+                .map_err(|e| e.to_string())?;
             Ok(None)
         })
         .await?;
@@ -533,15 +538,13 @@ impl<R: Registry, H: Host> Retire<R, H> {
         })
         .await?;
         let mut sharing = recorded;
-        sharing.extend(
-            self.host
-                .holders(&session.session)?
-                .into_iter()
-                .filter(|(runner, harness)| {
-                    !(runner == &session.runner && harness == &session.harness)
-                }),
-        );
-        if sharing.iter().any(|(_, harness)| harness == &session.harness) {
+        sharing.extend(self.host.holders(&session.session)?.into_iter().filter(
+            |(runner, harness)| !(runner == &session.runner && harness == &session.harness),
+        ));
+        if sharing
+            .iter()
+            .any(|(_, harness)| harness == &session.harness)
+        {
             Ok(delete::Reach::Own)
         } else if !sharing.is_empty() || other_harness_rows {
             Ok(delete::Reach::Harness)
@@ -664,7 +667,11 @@ pub(crate) fn record_setup(
     if !session.take_agent_record() {
         return;
     }
-    let Some(agent) = route.agent_id.as_deref().filter(|agent| usable_agent(agent)) else {
+    let Some(agent) = route
+        .agent_id
+        .as_deref()
+        .filter(|agent| usable_agent(agent))
+    else {
         return;
     };
     if session.agent_reported_gone() {

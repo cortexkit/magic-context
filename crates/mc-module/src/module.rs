@@ -1345,13 +1345,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// stop its worker and wait until the worker and every summary or
     /// filing run it started have ended, and drop its pending search work.
     fn stop_retired(&self, session: &SessionRef) -> crate::retire::Stopped {
-        let worker = match self
-            .inner
-            .workers
-            .lock()
-            .expect("worker map")
-            .get(session)
-        {
+        let worker = match self.inner.workers.lock().expect("worker map").get(session) {
             Some(Slot::Running(worker)) => Some(worker.clone()),
             _ => None,
         };

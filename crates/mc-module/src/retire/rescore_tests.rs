@@ -10,8 +10,10 @@ const GONE: &str = "ses_refs_gone";
 const OTHER: &str = "ses_refs_live";
 
 fn count(conn: &Connection, table: &str) -> i64 {
-    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0))
-        .unwrap()
+    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .unwrap()
 }
 
 /// A snapshot over `sessions` with one job, and per chat one item, batch and
@@ -38,13 +40,24 @@ fn rescore(conn: &Connection, name: &str, sessions: &[&str]) {
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let scope = if sessions.len() == 1 { "session" } else { "project" };
+    let scope = if sessions.len() == 1 {
+        "session"
+    } else {
+        "project"
+    };
     conn.execute(
         "INSERT INTO rescore_snapshots
             (id, scope, scope_key, project_path, target_sessions, items, cutoff,
              rubric_version, model_profile, seed_policy, cost_estimate, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 1, '{}', 'policy', '{}', 1)",
-        params![format!("snap-{name}"), scope, sessions[0], PROJECT, targets, listed],
+        params![
+            format!("snap-{name}"),
+            scope,
+            sessions[0],
+            PROJECT,
+            targets,
+            listed
+        ],
     )
     .unwrap();
     conn.execute(
@@ -52,7 +65,12 @@ fn rescore(conn: &Connection, name: &str, sessions: &[&str]) {
             (id, snapshot_id, originating_harness, project_path, model_profile,
              cutoff, rubric_version, heartbeat_at, state, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, '{}', 1, 1, 1, 'running', 1, 1)",
-        params![format!("job-{name}"), format!("snap-{name}"), HARNESS, PROJECT],
+        params![
+            format!("job-{name}"),
+            format!("snap-{name}"),
+            HARNESS,
+            PROJECT
+        ],
     )
     .unwrap();
     for (index, (session, compartment)) in items.iter().enumerate() {
@@ -129,7 +147,10 @@ fn a_rescore_of_several_chats_loses_only_the_retired_chats_entries_and_reasons()
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert!(!targets.contains(GONE) && targets.contains(OTHER), "{targets}");
+    assert!(
+        !targets.contains(GONE) && targets.contains(OTHER),
+        "{targets}"
+    );
     assert!(!items.contains(GONE) && items.contains(OTHER), "{items}");
     assert_eq!(count(&conn, "rescore_snapshots"), 2);
     let left: Vec<String> = conn
@@ -141,10 +162,18 @@ fn a_rescore_of_several_chats_loses_only_the_retired_chats_entries_and_reasons()
         .unwrap();
     assert_eq!(left, [OTHER, OTHER]);
     let payload = |id: &str| -> Option<String> {
-        conn.query_row("SELECT payload FROM rescore_attempts WHERE id = ?1", [id], |row| row.get(0))
-            .unwrap()
+        conn.query_row(
+            "SELECT payload FROM rescore_attempts WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap()
     };
-    assert_eq!(payload("attempt-both-0"), None, "the retired chat's reasons stayed");
+    assert_eq!(
+        payload("attempt-both-0"),
+        None,
+        "the retired chat's reasons stayed"
+    );
     assert!(payload("attempt-live-first-0").unwrap().contains(OTHER));
     assert_eq!(count(&conn, "rescore_jobs"), 2);
     // Safe to repeat.

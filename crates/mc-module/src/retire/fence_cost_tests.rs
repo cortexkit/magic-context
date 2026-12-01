@@ -141,8 +141,13 @@ fn fence_cost_on_a_live_chats_busiest_writes() {
         // background indexer writes them.
         let index = timed(
             |n| {
-                crate::search::messages::index(&mut conn, HARNESS, LIVE, &entries(n as u64 * 1000 + 1, 1000))
-                    .unwrap();
+                crate::search::messages::index(
+                    &mut conn,
+                    HARNESS,
+                    LIVE,
+                    &entries(n as u64 * 1000 + 1, 1000),
+                )
+                .unwrap();
             },
             100,
         );

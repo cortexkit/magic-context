@@ -120,7 +120,10 @@ fn the_first_setup_with_another_agent_corrects_the_moved_row() {
         role: Role::Head,
     };
     assert!(rows::insert(&conn_b, &setup, 9).unwrap());
-    assert_eq!(row(&conn_b), Some(("agent-stamped".into(), "recorded".into(), 1)));
+    assert_eq!(
+        row(&conn_b),
+        Some(("agent-stamped".into(), "recorded".into(), 1))
+    );
     // Once confirmed, the row is never changed by a Setup again.
     let other = Row {
         agent_id: "agent-third".into(),

@@ -123,7 +123,10 @@ fn migration_114_upgrades_a_populated_113_store_and_keeps_every_row() {
         // and the store its retire id.
         let added: Vec<&String> = after.iter().filter(|row| !before.contains(row)).collect();
         assert_eq!(added.len(), 2, "{added:?}");
-        assert!(added[0].starts_with("[\"k\",\"retire_store_id\","), "{added:?}");
+        assert!(
+            added[0].starts_with("[\"k\",\"retire_store_id\","),
+            "{added:?}"
+        );
         assert!(added[1].starts_with("[\"m\",114,"), "{added:?}");
         assert!(before.iter().all(|row| after.contains(row)));
     });
@@ -293,9 +296,10 @@ fn rollback_114_clears_the_retire_mark_from_the_stored_memory_contexts() {
     let store = crate::store::Store::open(&path).unwrap();
     let marked = SessionRef::new("r", "pi", "gone");
     let plain = SessionRef::new("r", "pi", "live");
-    let mut context: crate::memory_profile::MemoryContext =
-        serde_json::from_value(serde_json::json!({"profile": {"state": "resolved"}, "stamp": null}))
-            .unwrap();
+    let mut context: crate::memory_profile::MemoryContext = serde_json::from_value(
+        serde_json::json!({"profile": {"state": "resolved"}, "stamp": null}),
+    )
+    .unwrap();
     store.keep_memory_context(&plain, context.clone());
     context.agent_gone = true;
     store.keep_memory_context(&marked, context);
@@ -320,7 +324,8 @@ fn rollback_114_and_its_check_work_with_the_fence_present_and_absent() {
         let path = dir.path().join("context.db");
         let db = ContextDb::create(&path).unwrap();
         if fenced {
-            db.with_connection(|conn| retire_114::create_fence(conn)).unwrap();
+            db.with_connection(|conn| retire_114::create_fence(conn))
+                .unwrap();
         }
         drop(db);
         check_rollback_context_114(&path).unwrap();

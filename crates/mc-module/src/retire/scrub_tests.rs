@@ -4,9 +4,9 @@
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
+use super::fixture_tests::everything;
 use super::fixture_tests::{seed_session, store, GONE, HARNESS, OTHER, PROJECT};
 use crate::retire::delete::{delete_session, interrupt};
-use super::fixture_tests::everything;
 use crate::retire::scrub::after_close;
 
 fn fact(conn: &Connection, session: &str) -> i64 {
@@ -389,11 +389,17 @@ fn a_closed_check_loses_its_prompt_and_every_free_text_member_of_its_verdicts() 
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert!(!request.contains("secret") && !reply.contains("secret"), "{request} {reply}");
+    assert!(
+        !request.contains("secret") && !reply.contains("secret"),
+        "{request} {reply}"
+    );
     let reply: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(reply["verdicts"], json!([{"id": "m1", "verdict": "same"}]));
     assert_eq!(reply["lengthCapped"], false);
-    assert_eq!(serde_json::from_str::<Value>(&request).unwrap()["kind"], "merge");
+    assert_eq!(
+        serde_json::from_str::<Value>(&request).unwrap()["kind"],
+        "merge"
+    );
 }
 
 /// The reviewer's open check: another chat's check is in flight when the
@@ -426,14 +432,18 @@ fn an_open_check_is_left_at_delete_and_cleared_when_it_closes() {
             )
             .unwrap()
         };
-        assert!(prompt(&conn).contains("secret"), "an open check was touched");
+        assert!(
+            prompt(&conn).contains("secret"),
+            "an open check was touched"
+        );
         // It closes the way the second turn closes it.
         let tx = conn.transaction().unwrap();
         tx.execute(
             "UPDATE memory_check_attempts SET state = ?1, reply_json = ?2 WHERE check_key = 'open'",
             params![
                 closed_as,
-                json!({"verdicts": [{"id": "m1", "verdict": "same", "reason": "secret"}]}).to_string()
+                json!({"verdicts": [{"id": "m1", "verdict": "same", "reason": "secret"}]})
+                    .to_string()
             ],
         )
         .unwrap();

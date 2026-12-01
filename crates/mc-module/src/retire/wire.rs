@@ -166,7 +166,9 @@ pub(crate) fn classify(requested: &str, answer: Answer) -> Resolution {
             Resolution::Deleted
         }
         (AgentStatus::Merged, Some(gone), Some(into))
-            if gone.reason == GoneReason::Merged && super::usable_agent(into) && into != requested =>
+            if gone.reason == GoneReason::Merged
+                && super::usable_agent(into)
+                && into != requested =>
         {
             Resolution::Merged(into.clone())
         }

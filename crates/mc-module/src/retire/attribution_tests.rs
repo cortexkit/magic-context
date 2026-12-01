@@ -241,12 +241,20 @@ async fn a_rollback_and_upgrade_in_the_same_millisecond_run_the_pass_again() {
     let conn = store(dir.path());
     hold(&conn, "s1");
     let applied: i64 = conn
-        .query_row("SELECT applied_at FROM schema_migrations WHERE version = 114", [], |row| row.get(0))
+        .query_row(
+            "SELECT applied_at FROM schema_migrations WHERE version = 114",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     let host = Arc::new(TestHost::new(conn, dir.path()));
     let registry = Arc::new(Scripted::default());
     *registry.fleet.lock().unwrap() = Some(Ok(vec!["agent-a".into()]));
-    registry.page("agent-a", None, page(vec![listed(Some(RUNNER), HARNESS, "s1")], None));
+    registry.page(
+        "agent-a",
+        None,
+        page(vec![listed(Some(RUNNER), HARNESS, "s1")], None),
+    );
     attribution::run(&registry, &host).await.unwrap();
     assert!(done(&host));
     drop(host);
@@ -254,8 +262,11 @@ async fn a_rollback_and_upgrade_in_the_same_millisecond_run_the_pass_again() {
     crate::context_db::rollback_context_114(&path).unwrap();
     drop(crate::context_db::ContextDb::open(&path).unwrap());
     let conn = Connection::open(&path).unwrap();
-    conn.execute("UPDATE schema_migrations SET applied_at = ?1 WHERE version = 114", [applied])
-        .unwrap();
+    conn.execute(
+        "UPDATE schema_migrations SET applied_at = ?1 WHERE version = 114",
+        [applied],
+    )
+    .unwrap();
     let host = Arc::new(TestHost::new(conn, dir.path()));
     assert!(recorded(&host).is_empty());
     assert!(!done(&host));
@@ -341,7 +352,10 @@ fn a_context_only_chat_is_one_row_rekeyed_by_setup_and_never_recorded_again_once
     assert!(rows::begin_delete(&conn2, &key, "agent-a", 2, 3).unwrap());
     rows::finish_delete(&conn2, &key, "agent-a", 4).unwrap();
     for runner in [RUNNER, "broca"] {
-        assert!(!rows::insert(&conn2, &setup(runner), 5).unwrap(), "{runner}");
+        assert!(
+            !rows::insert(&conn2, &setup(runner), 5).unwrap(),
+            "{runner}"
+        );
     }
     assert_eq!(all(&conn2), [(String::new(), "deleted".to_owned())]);
 }
@@ -359,7 +373,11 @@ async fn a_runnerless_context_only_chat_is_attributed_and_deleted() {
     let host = Arc::new(TestHost::new(conn, dir.path()));
     let registry = Arc::new(Scripted::default());
     *registry.fleet.lock().unwrap() = Some(Ok(vec!["agent-a".into()]));
-    registry.page("agent-a", None, page(vec![listed(None, HARNESS, "ctx")], None));
+    registry.page(
+        "agent-a",
+        None,
+        page(vec![listed(None, HARNESS, "ctx")], None),
+    );
     attribution::run(&registry, &host).await.unwrap();
     assert_eq!(
         recorded(&host),
@@ -376,12 +394,20 @@ async fn a_runnerless_context_only_chat_is_attributed_and_deleted() {
     let conn = host.conn.lock().unwrap();
     for table in ["compartments", "source_contents"] {
         let left: i64 = conn
-            .query_row(&format!("SELECT count(*) FROM {table} WHERE session_id = 'ctx'"), [], |row| row.get(0))
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE session_id = 'ctx'"),
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(left, 0, "{table}");
     }
     let state: String = conn
-        .query_row("SELECT state FROM session_agent WHERE session = 'ctx'", [], |row| row.get(0))
+        .query_row(
+            "SELECT state FROM session_agent WHERE session = 'ctx'",
+            [],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(state, "deleted");
 }

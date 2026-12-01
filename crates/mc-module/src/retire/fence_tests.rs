@@ -31,8 +31,10 @@ fn record(conn: &Connection, runner: &str, harness: &str, agent: &str) {
 
 /// Every row of `table`, of any chat.
 fn count(conn: &Connection, table: &str) -> i64 {
-    conn.query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| row.get(0))
-        .unwrap()
+    conn.query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| {
+        row.get(0)
+    })
+    .unwrap()
 }
 
 fn fenced_writes(conn: &Connection) -> i64 {
@@ -62,7 +64,9 @@ fn every_fenced_table_drops_and_counts_a_late_write_for_a_chat_being_deleted() {
             .collect()
     };
     let before = totals(&conn);
-    assert!(rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 2, 5).unwrap());
+    assert!(
+        rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 2, 5).unwrap()
+    );
     let mut written = 0;
     for (table, ..) in FENCED {
         if seed_row(&conn, table, GONE, HARNESS, 900).is_ok() {
@@ -70,7 +74,11 @@ fn every_fenced_table_drops_and_counts_a_late_write_for_a_chat_being_deleted() {
         }
     }
     assert!(written > 40, "{written}");
-    assert_eq!(totals(&conn), before, "a write reached a chat being deleted");
+    assert_eq!(
+        totals(&conn),
+        before,
+        "a write reached a chat being deleted"
+    );
     assert!(fenced_writes(&conn) > 0);
     // Deleted, while the fence stands (until the next start): a job that
     // started before the delete still finds its writes dropped.
@@ -85,7 +93,10 @@ fn every_fenced_table_drops_and_counts_a_late_write_for_a_chat_being_deleted() {
         crate::context_migrations::retire_114::Fence::Dropped
     );
     seed_row(&conn, "compartments", GONE, HARNESS, 902).unwrap();
-    assert_eq!(count(&conn, "compartments"), before.iter().find(|(t, _)| t == "compartments").unwrap().1 + 1);
+    assert_eq!(
+        count(&conn, "compartments"),
+        before.iter().find(|(t, _)| t == "compartments").unwrap().1 + 1
+    );
 }
 
 /// The fence is created in the transaction that marks the first chat
@@ -99,13 +110,21 @@ fn the_fence_comes_with_the_first_delete_and_goes_at_a_start_with_none_unfinishe
     record(&conn, RUNNER, HARNESS, AGENT);
     assert_eq!(missing_fence(&conn).unwrap(), triggers());
     // A failed state change creates nothing.
-    assert!(!rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, "absent"), AGENT, 2, 5).unwrap());
+    assert!(!rows::begin_delete(
+        &conn,
+        &SessionRef::new(RUNNER, HARNESS, "absent"),
+        AGENT,
+        2,
+        5
+    )
+    .unwrap());
     assert_eq!(missing_fence(&conn).unwrap(), triggers());
     let key = SessionRef::new(RUNNER, HARNESS, GONE);
     assert!(rows::begin_delete(&conn, &key, AGENT, 2, 5).unwrap());
     assert!(missing_fence(&conn).unwrap().is_empty());
     // A restored store lost a trigger while the delete is unfinished.
-    conn.execute_batch("DROP TRIGGER retire_fence_tags").unwrap();
+    conn.execute_batch("DROP TRIGGER retire_fence_tags")
+        .unwrap();
     assert_eq!(settle(&mut conn).unwrap(), Fence::Kept);
     assert!(missing_fence(&conn).unwrap().is_empty());
     rows::finish_delete(&conn, &key, AGENT, 6).unwrap();
@@ -135,11 +154,21 @@ fn other_connections_and_a_vacuum_copy_see_the_fence() {
     let reader = Connection::open(&path).unwrap();
     reader.execute_batch("BEGIN").unwrap();
     let seen: i64 = reader
-        .query_row("SELECT count(*) FROM tags WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .query_row(
+            "SELECT count(*) FROM tags WHERE session_id = ?1",
+            [GONE],
+            |row| row.get(0),
+        )
         .unwrap();
-    assert!(rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 2, 5).unwrap());
+    assert!(
+        rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 2, 5).unwrap()
+    );
     let again: i64 = reader
-        .query_row("SELECT count(*) FROM tags WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .query_row(
+            "SELECT count(*) FROM tags WHERE session_id = ?1",
+            [GONE],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(seen, again);
     reader.execute_batch("COMMIT").unwrap();
@@ -149,16 +178,25 @@ fn other_connections_and_a_vacuum_copy_see_the_fence() {
         .execute(rusqlite::params![GONE, HARNESS, "after", 2])
         .unwrap();
     let tags: i64 = conn
-        .query_row("SELECT count(*) FROM tags WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .query_row(
+            "SELECT count(*) FROM tags WHERE session_id = ?1",
+            [GONE],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(tags, 1, "the cached statement wrote past the fence");
     let copy = dir.path().join("copy.db");
-    conn.execute("VACUUM INTO ?1", [copy.to_str().unwrap()]).unwrap();
+    conn.execute("VACUUM INTO ?1", [copy.to_str().unwrap()])
+        .unwrap();
     drop(crate::context_db::ContextDb::open(&copy).unwrap());
     let copied = Connection::open(&copy).unwrap();
     seed_row(&copied, "tags", GONE, HARNESS, 3).unwrap();
     let tags: i64 = copied
-        .query_row("SELECT count(*) FROM tags WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .query_row(
+            "SELECT count(*) FROM tags WHERE session_id = ?1",
+            [GONE],
+            |row| row.get(0),
+        )
         .unwrap();
     assert_eq!(tags, 1);
 }
@@ -173,12 +211,18 @@ fn a_live_chat_with_the_same_harness_and_id_under_another_runner_keeps_every_wri
     let conn = store(dir.path());
     record(&conn, RUNNER, HARNESS, AGENT);
     record(&conn, "broca", HARNESS, "agent-live");
-    assert!(rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 0, 5).unwrap());
+    assert!(
+        rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 0, 5).unwrap()
+    );
     let mut written = 0;
     for (table, ..) in FENCED {
         let before = count(&conn, table);
         if seed_row(&conn, table, GONE, HARNESS, 900).is_ok() {
-            assert_eq!(count(&conn, table), before + 1, "{table}: the live chat's write was dropped");
+            assert_eq!(
+                count(&conn, table),
+                before + 1,
+                "{table}: the live chat's write was dropped"
+            );
             written += 1;
         }
     }
@@ -208,7 +252,9 @@ fn the_message_indexer_writes_no_text_for_a_chat_being_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());
     record(&conn, RUNNER, HARNESS, AGENT);
-    assert!(rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 2, 5).unwrap());
+    assert!(
+        rows::begin_delete(&conn, &SessionRef::new(RUNNER, HARNESS, GONE), AGENT, 2, 5).unwrap()
+    );
     use cortexkit_role_compaction::part::{Part, PartBody};
     use cortexkit_role_compaction::read::{Entry, Role as Speaker};
     let entries = vec![Entry::new(
@@ -268,7 +314,9 @@ async fn the_fence_is_a_backstop_that_fires_only_for_a_forced_late_write() {
         assert_eq!(count(&conn, "tags"), 0, "late: {late}");
         assert_eq!(fenced_writes(&conn) > 0, late);
         assert_eq!(
-            rows::state(&conn, &SessionRef::new(RUNNER, HARNESS, GONE)).unwrap().as_deref(),
+            rows::state(&conn, &SessionRef::new(RUNNER, HARNESS, GONE))
+                .unwrap()
+                .as_deref(),
             Some("deleted")
         );
     }
@@ -294,7 +342,10 @@ fn the_gate_refuses_a_chat_being_deleted_with_the_retryable_code() {
     assert_eq!(gate.held_sessions(), Some(vec![]));
     gate.hold_deleting(&chat, true);
     assert!(gate.check_any_runner(HARNESS, GONE).is_err());
-    assert_eq!(gate.held_sessions(), Some(vec![(HARNESS.into(), GONE.into())]));
+    assert_eq!(
+        gate.held_sessions(),
+        Some(vec![(HARNESS.into(), GONE.into())])
+    );
     // A move check ignores it.
     assert!(gate.check_moves_any_runner(HARNESS, GONE).is_ok());
     gate.release_deleting(&chat);
@@ -314,7 +365,11 @@ fn the_nightly_reflection_drops_a_learning_whose_chat_left_recorded_since_it_rea
     record(&conn, RUNNER, HARNESS, AGENT);
     seed_row(&conn, "compartment_events", GONE, HARNESS, 1).unwrap();
     let event: i64 = conn
-        .query_row("SELECT id FROM compartment_events WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .query_row(
+            "SELECT id FROM compartment_events WHERE session_id = ?1",
+            [GONE],
+            |row| row.get(0),
+        )
         .unwrap();
     // Read while recorded: live.
     assert!(events_live(&conn, &[event]).unwrap());
@@ -323,7 +378,8 @@ fn the_nightly_reflection_drops_a_learning_whose_chat_left_recorded_since_it_rea
     assert!(rows::begin_delete(&conn, &key, AGENT, 2, 5).unwrap());
     assert!(!events_live(&conn, &[event]).unwrap());
     // The events are deleted and the chat marked deleted: still dropped.
-    conn.execute("DELETE FROM compartment_events WHERE id = ?1", [event]).unwrap();
+    conn.execute("DELETE FROM compartment_events WHERE id = ?1", [event])
+        .unwrap();
     rows::finish_delete(&conn, &key, AGENT, 6).unwrap();
     assert!(!events_live(&conn, &[event]).unwrap());
     // After the next start drops the fence, the chat started again as a
@@ -332,7 +388,11 @@ fn the_nightly_reflection_drops_a_learning_whose_chat_left_recorded_since_it_rea
     crate::context_migrations::retire_114::settle(&mut conn).unwrap();
     seed_row(&conn, "compartment_events", GONE, HARNESS, 2).unwrap();
     let fresh: i64 = conn
-        .query_row("SELECT id FROM compartment_events WHERE session_id = ?1", [GONE], |row| row.get(0))
+        .query_row(
+            "SELECT id FROM compartment_events WHERE session_id = ?1",
+            [GONE],
+            |row| row.get(0),
+        )
         .unwrap();
     assert!(events_live(&conn, &[fresh]).unwrap());
 }
@@ -346,10 +406,21 @@ fn primer_promotion_reads_no_candidate_of_a_chat_being_deleted() {
     let conn = store(dir.path());
     record(&conn, RUNNER, HARNESS, AGENT);
     seed_row(&conn, "primer_candidates", GONE, HARNESS, 1).unwrap();
-    conn.execute("UPDATE primer_candidates SET source_message_time = 1000", []).unwrap();
+    conn.execute(
+        "UPDATE primer_candidates SET source_message_time = 1000",
+        [],
+    )
+    .unwrap();
     let project = super::fixture_tests::PROJECT;
-    assert_eq!(candidates_for_promotion(&conn, project, 1000).unwrap().len(), 1);
+    assert_eq!(
+        candidates_for_promotion(&conn, project, 1000)
+            .unwrap()
+            .len(),
+        1
+    );
     let key = SessionRef::new(RUNNER, HARNESS, GONE);
     assert!(rows::begin_delete(&conn, &key, AGENT, 2, 5).unwrap());
-    assert!(candidates_for_promotion(&conn, project, 1000).unwrap().is_empty());
+    assert!(candidates_for_promotion(&conn, project, 1000)
+        .unwrap()
+        .is_empty());
 }

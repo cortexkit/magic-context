@@ -1183,7 +1183,7 @@ impl ReflectBatch {
         // deleting, since the events were read.
         if !crate::retire::fence::events_live(tx, &learning.events)? {
             return Ok(Err(
-                "a cited event's chat was deleted with its retired agent".into()
+                "a cited event's chat was deleted with its retired agent".into(),
             ));
         }
         let days = cited

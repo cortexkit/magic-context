@@ -186,7 +186,12 @@ pub(crate) fn steps(
         }
     }
     if let Some(agent) = &incoming.header.agent {
-        steps.extend(record_agent(&incoming.header.runner, harness, session, agent));
+        steps.extend(record_agent(
+            &incoming.header.runner,
+            harness,
+            session,
+            agent,
+        ));
     }
     Ok(steps)
 }
@@ -198,12 +203,21 @@ pub(crate) fn steps(
 /// a chat this store deleted for its retired agent is not recorded again;
 /// a chat recorded here from `context.db` alone is re-keyed to the runner.
 /// Every statement is safe to repeat.
-fn record_agent(runner: &str, harness: &str, session: &str, agent: &super::snapshot::MovedAgent) -> Vec<Step> {
+fn record_agent(
+    runner: &str,
+    harness: &str,
+    session: &str,
+    agent: &super::snapshot::MovedAgent,
+) -> Vec<Step> {
     if agent.id.trim().is_empty() || runner.trim().is_empty() {
         tracing::warn!(%harness, %session, "ck-mc: agent-data cut: the snapshot names an empty agent or runner; the moved chat is installed without its agent");
         return Vec::new();
     }
-    let role = if agent.role == "delegated" { "delegated" } else { "head" };
+    let role = if agent.role == "delegated" {
+        "delegated"
+    } else {
+        "head"
+    };
     let args = |extra: &[&str]| -> Vec<SqlValue> {
         [runner, harness, session]
             .iter()

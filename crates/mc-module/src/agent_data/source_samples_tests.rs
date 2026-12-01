@@ -45,7 +45,9 @@ async fn agent_data_samples_v1_source() {
     samples.request("source-prepare-agent", "agent_data.prepare", params);
     let prepared = fixture.prepare(CUT, &["sample-agent-head"]).await.unwrap();
     assert!(
-        prepared.to_string().contains("mc-agent-data-session/2+context.db/"),
+        prepared
+            .to_string()
+            .contains("mc-agent-data-session/2+context.db/"),
         "{prepared}"
     );
     samples.reply("source-prepare-agent", "prepare", &prepared);

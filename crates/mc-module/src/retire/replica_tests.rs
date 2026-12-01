@@ -57,7 +57,9 @@ fn holds_text(conn: &Connection) -> Vec<String> {
     for (table, column) in [("replica_outbox", "frozen"), ("replica_passed", "body")] {
         let n: i64 = conn
             .query_row(
-                &format!("SELECT count(*) FROM {table} WHERE {column} LIKE '%secret observation text%'"),
+                &format!(
+                    "SELECT count(*) FROM {table} WHERE {column} LIKE '%secret observation text%'"
+                ),
                 [],
                 |row| row.get(0),
             )

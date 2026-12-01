@@ -39,9 +39,13 @@ pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Res
     // harness or chat id names no chat: never record them. An empty runner
     // is written only by [`insert_context_only`].
     if !super::usable_agent(&row.agent_id)
-        || [&row.session.runner, &row.session.harness, &row.session.session]
-            .iter()
-            .any(|part| part.trim().is_empty())
+        || [
+            &row.session.runner,
+            &row.session.harness,
+            &row.session.session,
+        ]
+        .iter()
+        .any(|part| part.trim().is_empty())
     {
         return Ok(false);
     }
@@ -69,7 +73,11 @@ pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Res
                         AND NOT EXISTS (SELECT 1 FROM session_agent
                                          WHERE runner = ?1 AND harness = ?2 AND session = ?3)",
                 )?
-                .execute(params![row.session.runner, row.session.harness, row.session.session])?;
+                .execute(params![
+                    row.session.runner,
+                    row.session.harness,
+                    row.session.session
+                ])?;
             if moved == 1 {
                 return Ok(true);
             }
@@ -173,7 +181,11 @@ pub(crate) fn rekey_context_only(
 
 /// Forget a chat recorded under no runner whose harness and id real runners
 /// now hold: their own rows decide what happens to it.
-pub(crate) fn forget_context_only(conn: &Connection, harness: &str, session: &str) -> rusqlite::Result<usize> {
+pub(crate) fn forget_context_only(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<usize> {
     conn.execute(
         "DELETE FROM session_agent WHERE runner = '' AND harness = ?1 AND session = ?2 AND state = 'recorded'",
         params![harness, session],
@@ -254,7 +266,10 @@ pub(crate) fn deleting(conn: &Connection) -> rusqlite::Result<Vec<(SessionRef, S
 
 /// The other chats with the same id as `session`, under any runner or
 /// harness, that are not deleted: `(runner, harness)`.
-pub(crate) fn sharing(conn: &Connection, session: &SessionRef) -> rusqlite::Result<Vec<(String, String)>> {
+pub(crate) fn sharing(
+    conn: &Connection,
+    session: &SessionRef,
+) -> rusqlite::Result<Vec<(String, String)>> {
     conn.prepare(
         "SELECT runner, harness FROM session_agent
           WHERE session = ?3 AND state <> 'deleted' AND NOT (runner = ?1 AND harness = ?2)",
@@ -284,7 +299,14 @@ pub(crate) fn begin_delete(
             "UPDATE session_agent SET state = 'deleting', reach = ?5, state_at = ?6
               WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND agent_id = ?4
                 AND state IN ('recorded', 'deleting')",
-            params![session.runner, session.harness, session.session, agent, reach, now_ms],
+            params![
+                session.runner,
+                session.harness,
+                session.session,
+                agent,
+                reach,
+                now_ms
+            ],
         )?;
         if changed == 1 {
             crate::context_migrations::retire_114::create_fence(conn)?;
@@ -325,7 +347,13 @@ pub(crate) fn finish_delete(
         "UPDATE session_agent SET state = 'deleted', state_at = ?5, gone_seen_at = NULL
           WHERE runner = ?1 AND harness = ?2 AND session = ?3 AND agent_id = ?4
             AND state = 'deleting'",
-        params![session.runner, session.harness, session.session, agent, now_ms],
+        params![
+            session.runner,
+            session.harness,
+            session.session,
+            agent,
+            now_ms
+        ],
     )?;
     Ok(fenced)
 }

@@ -83,7 +83,12 @@ pub(crate) fn remove(conn: &Connection, rowid: i64, session: &str) -> rusqlite::
             .ok()
             .and_then(|value| value.as_array().cloned())
             .unwrap_or_default();
-        Value::Array(entries.into_iter().filter(|entry| !names(entry, session)).collect())
+        Value::Array(
+            entries
+                .into_iter()
+                .filter(|entry| !names(entry, session))
+                .collect(),
+        )
     };
     let (targets, items) = (keep(&targets), keep(&items));
     let jobs: Vec<String> = conn
@@ -96,8 +101,8 @@ pub(crate) fn remove(conn: &Connection, rowid: i64, session: &str) -> rusqlite::
     for job in &jobs {
         if only_this_chat {
             for table in ["rescore_items", "rescore_attempts", "rescore_batches"] {
-                changed += conn.execute(&format!("DELETE FROM {table} WHERE job_id = ?1"), [job])?
-                    as u64;
+                changed +=
+                    conn.execute(&format!("DELETE FROM {table} WHERE job_id = ?1"), [job])? as u64;
             }
             changed += conn.execute("DELETE FROM rescore_jobs WHERE id = ?1", [job])? as u64;
             continue;

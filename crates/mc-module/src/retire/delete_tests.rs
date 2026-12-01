@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 
+use super::fixture_tests::everything;
 use super::fixture_tests::{dump, seed_session, session_tables, store, GONE, HARNESS, OTHER};
 use crate::retire::delete::{delete_session, interrupt};
-use super::fixture_tests::everything;
 use crate::retire::tables::{Scope, DELETED};
 
 /// Seed the session to retire and another one, three rows each.

@@ -13,7 +13,7 @@ use cortexkit_role_compaction::read::{
 use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
 use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
-use cortexkit_role_llm_runner::run::{FinalMessage, RunResult, RunResultRequest, states};
+use cortexkit_role_llm_runner::run::{states, FinalMessage, RunResult, RunResultRequest};
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest};
@@ -21,7 +21,7 @@ use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
-use super::fixture_tests::{GONE, HARNESS, OTHER, PROJECT, everything};
+use super::fixture_tests::{everything, GONE, HARNESS, OTHER, PROJECT};
 use crate::client::{Child, ClientError, EntorhinalRefusal, RunnerClient};
 use crate::context_db::ContextDb;
 use crate::module::Module;
@@ -61,7 +61,11 @@ async fn a_chat_being_deleted_is_unknown_to_context_reads_and_left_out_of_app_li
             head.newest = Some(Cursor::new(30, "m30", "d30"));
             Ok(ReadPage::new(vec![entry], head))
         }
-        async fn apply_view(&self, _: &SessionRef, _: ApplyViewRequest) -> Result<ApplyViewAnswer, ClientError> {
+        async fn apply_view(
+            &self,
+            _: &SessionRef,
+            _: ApplyViewRequest,
+        ) -> Result<ApplyViewAnswer, ClientError> {
             Ok(ApplyViewAnswer::Accepted)
         }
         async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
@@ -73,7 +77,11 @@ async fn a_chat_being_deleted_is_unknown_to_context_reads_and_left_out_of_app_li
         async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
             Err(ClientError::new("unused"))
         }
-        async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
+        async fn child_result(
+            &self,
+            _: &Child,
+            _: RunResultRequest,
+        ) -> Result<RunResult, ClientError> {
             Err(ClientError::new("unused"))
         }
     }
@@ -155,7 +163,12 @@ async fn a_chat_being_deleted_is_unknown_to_context_reads_and_left_out_of_app_li
         .execute(
             "INSERT OR REPLACE INTO memory_contexts (runner, harness, session, context)
              VALUES (?1, ?2, ?3, ?4)",
-            params![key.runner, key.harness, key.session, serde_json::to_string(&context).unwrap()],
+            params![
+                key.runner,
+                key.harness,
+                key.session,
+                serde_json::to_string(&context).unwrap()
+            ],
         )
         .unwrap();
 
@@ -262,7 +275,11 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
     }
 
     impl RunnerClient for GatedRunner {
-        async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
+        async fn read(
+            &self,
+            _: &SessionRef,
+            request: ReadRequest,
+        ) -> Result<ReadPage, ClientError> {
             if self.pause_read.load(Ordering::SeqCst) {
                 self.read_entered.notify_waiters();
                 self.read_release.notified().await;
@@ -282,7 +299,11 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
                 .collect();
             Ok(ReadPage::new(selected, head))
         }
-        async fn apply_view(&self, _: &SessionRef, _: ApplyViewRequest) -> Result<ApplyViewAnswer, ClientError> {
+        async fn apply_view(
+            &self,
+            _: &SessionRef,
+            _: ApplyViewRequest,
+        ) -> Result<ApplyViewAnswer, ClientError> {
             Ok(ApplyViewAnswer::Accepted)
         }
         async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
@@ -291,7 +312,11 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
         async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
             Err(ClientError::new("no reminders"))
         }
-        async fn send_child(&self, _: &Child, request: SendRequest) -> Result<SendReply, ClientError> {
+        async fn send_child(
+            &self,
+            _: &Child,
+            request: SendRequest,
+        ) -> Result<SendReply, ClientError> {
             *self.last_prompt.lock().unwrap() = request.prompt.unwrap_or_default();
             if self.pause_child.load(Ordering::SeqCst) {
                 self.child_entered.notify_waiters();
@@ -301,13 +326,19 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
             reply.run_id = Some("run-1".into());
             Ok(reply)
         }
-        async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
+        async fn child_result(
+            &self,
+            _: &Child,
+            _: RunResultRequest,
+        ) -> Result<RunResult, ClientError> {
             let prompt = self.last_prompt.lock().unwrap().clone();
             let mut result = RunResult::new("run-1", states::COMPLETED);
             result.final_message = Some(FinalMessage {
                 ordinal: 1,
                 mid: "m-ans".into(),
-                text: mc_mock_runner::child::turn_one_reply(&mc_mock_runner::child::summarize(&prompt)),
+                text: mc_mock_runner::child::turn_one_reply(&mc_mock_runner::child::summarize(
+                    &prompt,
+                )),
             });
             Ok(result)
         }
@@ -343,7 +374,10 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
     }
 
     impl Router for GatedRunner {
-        async fn select(&self, request: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
+        async fn select(
+            &self,
+            request: SelectRequest,
+        ) -> Result<SelectAnswer, routing::RouteError> {
             let route = RouteRef::new("anthropic", "claude-opus-5-5");
             let runner = RunnerRef::new(
                 request
@@ -366,12 +400,21 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
     }
 
     let make_entry = |ord: u64, words: usize| -> Entry {
-        let role = if ord % 2 == 1 { MsgRole::User } else { MsgRole::Assistant };
+        let role = if ord % 2 == 1 {
+            MsgRole::User
+        } else {
+            MsgRole::Assistant
+        };
         let body_text = (0..words)
             .map(|w| format!("unique_retired_chat_word_{ord}_{w}"))
             .collect::<Vec<_>>()
             .join(" ");
-        let mut p = Part::new(format!("p{ord}"), PartBody::Text { text: body_text.into() });
+        let mut p = Part::new(
+            format!("p{ord}"),
+            PartBody::Text {
+                text: body_text.into(),
+            },
+        );
         p.tag = Some(ord);
         Entry::new(ord, format!("m{ord}"), role, ord, vec![p])
     };
@@ -417,10 +460,13 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
         let retire = module.retire().unwrap();
         on_writer(&retire.host, |_| Ok(())).await.unwrap();
 
-
         // Start an in-flight `Job::Notice` paused inside `RunnerClient::read`!
         let last_entry = make_entry(1, 20);
-        let newest_cursor = Cursor::new(last_entry.ordinal, last_entry.mid.clone(), last_entry.digest.clone());
+        let newest_cursor = Cursor::new(
+            last_entry.ordinal,
+            last_entry.mid.clone(),
+            last_entry.digest.clone(),
+        );
         runner.entries.lock().unwrap().push(last_entry);
         runner.pause_read.store(true, Ordering::SeqCst);
         let entered = runner.read_entered.notified();
@@ -468,9 +514,15 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(texts, 0, "the in-flight notice indexed text after the delete");
+        assert_eq!(
+            texts, 0,
+            "the in-flight notice indexed text after the delete"
+        );
         assert!(Store::open(&ses_path).unwrap().load(&key).is_none());
-        assert_eq!(rows::state(&conn, &key).unwrap().as_deref(), Some("deleted"));
+        assert_eq!(
+            rows::state(&conn, &key).unwrap().as_deref(),
+            Some("deleted")
+        );
     }
 
     // --- Case 3: In-flight `start_summary` (`BUG #10`) writes `historian_runs` & `subagent_invocations` after retire! ---
@@ -563,8 +615,14 @@ async fn a_notice_or_summary_in_flight_when_a_chat_is_deleted_writes_nothing_aft
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(rows, 0, "{table}: the in-flight summary wrote after the delete");
+            assert_eq!(
+                rows, 0,
+                "{table}: the in-flight summary wrote after the delete"
+            );
         }
-        assert_eq!(rows::state(&conn, &key).unwrap().as_deref(), Some("deleted"));
+        assert_eq!(
+            rows::state(&conn, &key).unwrap().as_deref(),
+            Some("deleted")
+        );
     }
 }

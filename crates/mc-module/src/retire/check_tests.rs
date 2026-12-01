@@ -298,7 +298,10 @@ async fn an_interrupted_deletion_is_finished_by_the_next_check() {
     assert_eq!(f.state(GONE).as_deref(), Some("deleting"));
     assert!(f.state_kept(GONE));
     assert!(f.host.gate.check(&key(GONE)).is_err());
-    let asked = f.registry.resolves.load(std::sync::atomic::Ordering::SeqCst);
+    let asked = f
+        .registry
+        .resolves
+        .load(std::sync::atomic::Ordering::SeqCst);
     f.registry.answer(AGENT, [Resolution::Live]);
     f.retire.bump();
     f.retire.step().await;
@@ -309,7 +312,9 @@ async fn an_interrupted_deletion_is_finished_by_the_next_check() {
     // Finishing asked nothing about the chat's agent, which is now only
     // recorded as deleted.
     assert_eq!(
-        f.registry.resolves.load(std::sync::atomic::Ordering::SeqCst),
+        f.registry
+            .resolves
+            .load(std::sync::atomic::Ordering::SeqCst),
         asked + 1
     );
 }
@@ -505,8 +510,7 @@ async fn an_empty_or_blank_agent_id_is_refused_at_every_entry() {
             Resolution::Failed(_)
         ));
         // A merge into it re-points nothing.
-        f.registry
-            .answer(AGENT, [Resolution::Merged(blank.into())]);
+        f.registry.answer(AGENT, [Resolution::Merged(blank.into())]);
         f.retire.check().await;
         assert_eq!(f.recorded(GONE), Some((AGENT.into(), None)));
     }

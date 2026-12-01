@@ -32,8 +32,15 @@ const DISPOSITIONS: &[&str] = &[
 fn refers_to_a_chat(column: &str) -> bool {
     matches!(
         column,
-        "session" | "harness" | "compartment_id" | "publication_id" | "fact_id" | "block_id"
-            | "message_id" | "message_ordinal" | "tag_id"
+        "session"
+            | "harness"
+            | "compartment_id"
+            | "publication_id"
+            | "fact_id"
+            | "block_id"
+            | "message_id"
+            | "message_ordinal"
+            | "tag_id"
     ) || column.ends_with("session_id")
         || column.ends_with("_session")
         || column.ends_with("_sessions")
@@ -85,12 +92,17 @@ fn inventory(text: &str) -> BTreeMap<(String, String), Line> {
         .map(|line| {
             let mut parts = line.splitn(5, ' ');
             let mut next = || parts.next().unwrap_or_default().to_owned();
-            let (store, table, disposition, columns, reason) = (next(), next(), next(), next(), next());
+            let (store, table, disposition, columns, reason) =
+                (next(), next(), next(), next(), next());
             (
                 (store, table),
                 Line {
                     disposition,
-                    columns: columns.split(',').filter(|c| !c.is_empty()).map(str::to_owned).collect(),
+                    columns: columns
+                        .split(',')
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
                     reason,
                 },
             )
@@ -118,15 +130,27 @@ fn check(stores: &[(&str, &Connection)], text: &str) -> Vec<String> {
                 continue;
             };
             if !DISPOSITIONS.contains(&line.disposition.as_str()) {
-                problems.push(format!("{name}.{table}: unknown disposition {}", line.disposition));
+                problems.push(format!(
+                    "{name}.{table}: unknown disposition {}",
+                    line.disposition
+                ));
             }
             if line.reason.trim().is_empty() {
                 problems.push(format!("{name}.{table}: no reason"));
             }
             if &line.columns != columns {
-                let added: Vec<&String> = columns.iter().filter(|c| !line.columns.contains(c)).collect();
-                let gone: Vec<&String> = line.columns.iter().filter(|c| !columns.contains(c)).collect();
-                problems.push(format!("{name}.{table}: columns not named {added:?}, named but gone {gone:?}"));
+                let added: Vec<&String> = columns
+                    .iter()
+                    .filter(|c| !line.columns.contains(c))
+                    .collect();
+                let gone: Vec<&String> = line
+                    .columns
+                    .iter()
+                    .filter(|c| !columns.contains(c))
+                    .collect();
+                problems.push(format!(
+                    "{name}.{table}: columns not named {added:?}, named but gone {gone:?}"
+                ));
             }
             if *name == "context" {
                 let expected = if DELETED.iter().any(|t| t.name == table) {
@@ -144,11 +168,15 @@ fn check(stores: &[(&str, &Connection)], text: &str) -> Vec<String> {
             }
             if line.disposition == "unrelated" {
                 for column in columns.iter().filter(|c| refers_to_a_chat(c)) {
-                    problems.push(format!("{name}.{table}.{column}: refers to a chat, so the table is not unrelated"));
+                    problems.push(format!(
+                        "{name}.{table}.{column}: refers to a chat, so the table is not unrelated"
+                    ));
                 }
                 for target in references {
                     if matches!(disposition(target), Some("deleted" | "cleared" | "own")) {
-                        problems.push(format!("{name}.{table}: refers to {target}, whose rows a retire changes"));
+                        problems.push(format!(
+                            "{name}.{table}: refers to {target}, whose rows a retire changes"
+                        ));
                     }
                 }
             }
@@ -156,7 +184,10 @@ fn check(stores: &[(&str, &Connection)], text: &str) -> Vec<String> {
     }
     for key in listed.keys() {
         if !seen.contains(key) {
-            problems.push(format!("{}.{}: named in the inventory but not in the schema", key.0, key.1));
+            problems.push(format!(
+                "{}.{}: named in the inventory but not in the schema",
+                key.0, key.1
+            ));
         }
     }
     problems
@@ -176,7 +207,11 @@ fn every_table_and_column_of_both_stores_is_named_with_what_a_retire_does_to_it(
     let dir = tempfile::tempdir().unwrap();
     let (context, sessions) = stores(dir.path());
     if let Some(out) = std::env::var_os("MC_REGENERATE_RETIRE_INVENTORY") {
-        std::fs::write(out, regenerate(&[("context", &context), ("sessions", &sessions)])).unwrap();
+        std::fs::write(
+            out,
+            regenerate(&[("context", &context), ("sessions", &sessions)]),
+        )
+        .unwrap();
     }
     let problems = check(&[("context", &context), ("sessions", &sessions)], INVENTORY);
     assert!(problems.is_empty(), "{problems:#?}");
@@ -230,13 +265,17 @@ fn the_four_shapes_the_earlier_guard_missed_are_caught() {
 /// created one has every trigger; a dropped one has none.
 #[test]
 fn every_table_a_retire_deletes_from_is_in_the_fences_one_list() {
-    use crate::context_migrations::retire_114::{create_fence, drop_fence, missing_fence, triggers};
+    use crate::context_migrations::retire_114::{
+        create_fence, drop_fence, missing_fence, triggers,
+    };
     let dir = tempfile::tempdir().unwrap();
     let (context, _) = stores(dir.path());
     let listed = triggers();
     for table in DELETED.iter().filter(|t| t.name != "message_history_fts") {
         assert!(
-            listed.contains(&crate::context_migrations::retire_114::fence_trigger(table.name)),
+            listed.contains(&crate::context_migrations::retire_114::fence_trigger(
+                table.name
+            )),
             "{} is not in the fence's list",
             table.name
         );
@@ -284,24 +323,45 @@ fn regenerate(stores: &[(&str, &Connection)]) -> String {
             let (disposition, reason) = if let Some((_, _, value)) = special {
                 let (d, r) = value.split_once('|').unwrap();
                 (d.to_owned(), r.to_owned())
-            } else if let Some(t) = DELETED.iter().find(|t| t.name == table).filter(|_| *name == "context") {
+            } else if let Some(t) = DELETED
+                .iter()
+                .find(|t| t.name == table)
+                .filter(|_| *name == "context")
+            {
                 ("deleted".into(), t.reason.to_owned())
-            } else if let Some(t) = KEPT.iter().find(|t| t.name == table).filter(|_| *name == "context") {
+            } else if let Some(t) = KEPT
+                .iter()
+                .find(|t| t.name == table)
+                .filter(|_| *name == "context")
+            {
                 ("kept".into(), t.reason.to_owned())
-            } else if *name == "context" && (table.starts_with("memories_fts") || table.starts_with("primers_fts")) {
+            } else if *name == "context"
+                && (table.starts_with("memories_fts") || table.starts_with("primers_fts"))
+            {
                 (
                     "kept".into(),
                     format!(
                         "the full-text index of kept {}",
-                        if table.starts_with("memories") { "memories" } else { "primers" }
+                        if table.starts_with("memories") {
+                            "memories"
+                        } else {
+                            "primers"
+                        }
                     ),
                 )
-            } else if *name == "sessions" && ["runner", "harness", "session"].iter().all(|c| columns.iter().any(|x| x == c)) {
+            } else if *name == "sessions"
+                && ["runner", "harness", "session"]
+                    .iter()
+                    .all(|c| columns.iter().any(|x| x == c))
+            {
                 ("deleted".into(), "the chat's state, cleared with it".into())
             } else {
                 ("unrelated".into(), "holds nothing of a chat".into())
             };
-            out.push_str(&format!("{name} {table} {disposition} {} {reason}\n", columns.join(",")));
+            out.push_str(&format!(
+                "{name} {table} {disposition} {} {reason}\n",
+                columns.join(",")
+            ));
         }
     }
     out
