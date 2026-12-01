@@ -19,6 +19,7 @@ check opencode-installer-tests python3 tests/docker/install-opencode.test.py
 check ci-evidence-tests timeout 180s python3 scripts/ci-gate.test.py -v
 check release-tests timeout 180s python3 scripts/release.test.py -v
 check merge-tests timeout 180s python3 scripts/merge-pr.test.py -v
+check placement-script-tests timeout 180s python3 scripts/place-ck-mc.test.py -v
 check cargo-path-dependencies timeout 180s python3 scripts/check-cargo-path-dependencies.py
 check cargo-path-self-test timeout 180s python3 scripts/check-cargo-path-dependencies.py --self-test
 check golden-checker-tests python3 scripts/check-goldens.test.py -v

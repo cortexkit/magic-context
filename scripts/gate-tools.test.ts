@@ -77,6 +77,11 @@ test("OS prerequisites follow the selected lanes without requiring Docker-only o
         expect(requiredTools(mode, "all")).not.toContain("docker");
     expect(requiredTools("smoke", "all")).not.toContain("cargo");
     expect(requiredTools("preflight", "all")).not.toContain("lsof");
+    for (const tool of ["python3", "shasum", "sqlite3"]) {
+        expect(requiredTools("preflight", "all")).toContain(tool);
+        expect(requiredTools("full", "unit")).toContain(tool);
+        expect(requiredTools("smoke", "all")).not.toContain(tool);
+    }
 });
 
 test("missing tools fail before any download or command execution", async () => {
