@@ -303,6 +303,17 @@ export function checkStatusViewSource(candidate: unknown):
         compressionUsage: optional.read("compressionUsage", isNullableString) ?? null,
         executeThresholdClamped: optional.read("executeThresholdClamped", isBoolean),
         windowGeometry: optional.read("windowGeometry", isWindowGeometry),
+        checkpointInstructions: optional.read(
+            "checkpointInstructions",
+            (value): value is NonNullable<StatusViewSource["checkpointInstructions"]> =>
+                isRecord(value) &&
+                isFiniteNumber(value.rows) &&
+                Number.isSafeInteger(value.rows) &&
+                value.rows > 0 &&
+                isFiniteNumber(value.tokens) &&
+                Number.isSafeInteger(value.tokens) &&
+                value.tokens > 0,
+        ),
         tailHygiene: optional.read("tailHygiene", isTailHygiene),
         tagCountsAuthoritative: optional.read("tagCountsAuthoritative", isBoolean),
         compactionMarker: optional.read("compactionMarker", isCompactionMarker),
