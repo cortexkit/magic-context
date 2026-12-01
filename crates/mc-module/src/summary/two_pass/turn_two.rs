@@ -120,22 +120,27 @@ impl Outcome {
     }
 }
 
-/// Stage keys this process is working on, so recovery leaves them alone.
-fn working() -> &'static Mutex<BTreeSet<String>> {
-    static WORKING: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+/// Stages this process is working on, so recovery leaves them alone. A
+/// stage is named by its store and its key: two stores can hold the same
+/// key (every test store does), and work on one must not hide the other's.
+fn working() -> &'static Mutex<BTreeSet<(std::path::PathBuf, String)>> {
+    static WORKING: OnceLock<Mutex<BTreeSet<(std::path::PathBuf, String)>>> = OnceLock::new();
     WORKING.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
-/// Holds a stage key in [`working`] until dropped.
-struct Working(String);
+/// Holds a store's stage in [`working`] until dropped.
+struct Working((std::path::PathBuf, String));
 
 impl Working {
-    fn claim(stage: &str) -> Option<Self> {
-        working()
+    fn claim(db: &ContextDb, stage: &str) -> Option<Self> {
+        let held = (db.path.clone(), stage.to_owned());
+        let claimed = working()
             .lock()
             .expect("working stages")
-            .insert(stage.to_owned())
-            .then(|| Self(stage.to_owned()))
+            .insert(held.clone());
+        // Built only for a successful claim: dropping a `Working` releases
+        // its stage, which here would release the other holder's.
+        claimed.then(|| Self(held))
     }
 }
 
@@ -2031,7 +2036,7 @@ async fn recover<C: RunnerClient>(
         })
         .map_err(|error| error.to_string())?;
     for stage in stages {
-        let Some(_working) = Working::claim(&stage) else {
+        let Some(_working) = Working::claim(db, &stage) else {
             continue;
         };
         match recover_one(client, db, job, &stage).await {
@@ -2357,7 +2362,7 @@ async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<
     let Some(reserved) = reserved else {
         return Ok(Outcome::NothingToSend);
     };
-    let _working = Working::claim(&reserved.stage);
+    let _working = Working::claim(db, &reserved.stage);
     db.with_connection(|conn| {
         conn.execute(
             "UPDATE memory_stage_attempts SET state = 'sending' WHERE stage_key = ?1",

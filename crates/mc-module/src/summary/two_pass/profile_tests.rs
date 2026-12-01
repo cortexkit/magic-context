@@ -804,3 +804,20 @@ async fn a_finished_stage_whose_request_isnt_json_counts_no_item_sends() {
         );
     }
 }
+
+/// The set of stages in work is process-wide, and every test store holds the
+/// same stage keys. Work on one store's stage must not make another store's
+/// recovery skip its own stage of the same key; the same store's still does.
+#[test]
+fn work_on_one_stores_stage_does_not_hide_another_stores_stage_of_the_same_key() {
+    let (_dir_a, a, _, _) = store("ws-none");
+    let (_dir_b, b, _, _) = store("ws-none");
+    let held = super::Working::claim(&a, "stage").expect("the first claim holds");
+    // Twice: a refused claim must not release the holder's.
+    assert!(super::Working::claim(&a, "stage").is_none());
+    assert!(super::Working::claim(&a, "stage").is_none());
+    let other = super::Working::claim(&b, "stage");
+    assert!(other.is_some(), "another store's stage was hidden");
+    drop(held);
+    assert!(super::Working::claim(&a, "stage").is_some());
+}
