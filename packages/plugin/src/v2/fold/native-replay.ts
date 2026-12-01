@@ -1640,10 +1640,18 @@ export class NativeFoldReplay {
                         );
                         return;
                     }
+                    const coveredThrough = Math.min(replay.floor.after, cut.seq - 1);
                     const value: AdmissionV3 = {
                         ...saved,
                         replay: {
                             ...replay,
+                            // Advancing the conversation floor does not retire a
+                            // notice that this pass still served. Restore the rows
+                            // the new floor hides until a permitted pass omits them.
+                            ...(this.options.deferCoveredInstructionRetirement?.() &&
+                            coveredThrough >= 0
+                                ? { reclaimCoveredInstructionsThrough: coveredThrough }
+                                : {}),
                             controls: controlsThrough(
                                 replay.controls,
                                 reader,
