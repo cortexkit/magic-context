@@ -478,6 +478,7 @@ export async function oc2ContextFixture(
             recentOverride?: string,
             reason?: "manual",
             idOverride?: string,
+            outcome: "completed" | "failed" = "completed",
         ) {
             if (!lastDraft) throw new Error("serve a request before folding");
             const id = idOverride ?? `native-${seed}-${nextSeq}`;
@@ -519,6 +520,13 @@ export async function oc2ContextFixture(
                 draft.result = { summary };
             } else await hooks.get("compaction")!(draft);
             if (!draft.result) throw new Error("native compaction hook supplied no summary");
+            if (outcome === "failed") {
+                raw.prepare("UPDATE session_message SET data=? WHERE id=?").run(
+                    JSON.stringify({ status: "failed", reason }),
+                    id,
+                );
+                return id;
+            }
             hostWindowStart = Math.max(0, rows.length - windowRows);
             providerWindow = undefined;
             const recent =
