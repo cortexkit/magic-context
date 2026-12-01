@@ -56,6 +56,8 @@ pub(crate) mod health;
 const ROUTINE_SKIPS_KEY: &str = "replica_routine_skips";
 pub mod hub;
 pub mod hub_gate;
+pub(crate) mod join_outbox;
+pub(crate) mod join_status;
 pub mod live;
 mod move_status;
 pub mod nats;
@@ -100,6 +102,8 @@ mod fence_tests;
 mod fuzz_tests;
 #[cfg(test)]
 mod hub_gate_tests;
+#[cfg(test)]
+mod join_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]
@@ -431,8 +435,11 @@ impl Replica {
         } else {
             admission.checkpoint().await?;
         }
+        let old_projects = admission.old_projects();
         self.db
-            .with_connection(|conn| record_stream(conn, &info, why.as_deref(), position))
+            .with_connection(|conn| {
+                record_stream(conn, &info, why.as_deref(), position, &old_projects)
+            })
             .map_err(|error| error.to_string())?;
         if why.is_some() {
             // The new stream is read to its end before anything is sent.
@@ -602,6 +609,7 @@ fn record_stream(
     info: &hub::StreamInfo,
     why: Option<&str>,
     position: u64,
+    old_projects: &join_outbox::OldProjects,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(why) = why {
@@ -612,7 +620,7 @@ fn record_stream(
             %position,
             "ck-mc: replica: the hub's memory stream was recreated; reading from its start and sending every row again"
         );
-        start_over(&tx)?;
+        start_over(&tx, old_projects)?;
     }
     tx.execute(
         "UPDATE replica_state SET stream_created = ?1 WHERE id = 1",
@@ -645,7 +653,7 @@ fn record_stream(
 ///   computer sent or queued for the row, so no own change of the row that
 ///   comes back can settle it away, and to the subject the row was last
 ///   sent under. A row never sent anywhere needs none.
-fn start_over(tx: &Connection) -> rusqlite::Result<()> {
+fn start_over(tx: &Connection, old_projects: &join_outbox::OldProjects) -> rusqlite::Result<()> {
     tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
     new_store_id(
         tx,
@@ -679,6 +687,11 @@ fn start_over(tx: &Connection) -> rusqlite::Result<()> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     for (kind, global, local, revision, level, owner) in deleted {
+        if (kind == "primer" || level.as_deref() == Some("project"))
+            && owner.as_deref().is_some_and(|id| old_projects.contains(id))
+        {
+            continue;
+        }
         tx.execute("DELETE FROM replica_outbox WHERE global_id = ?1", [&global])?;
         tx.execute(
             "INSERT INTO replica_outbox
@@ -703,12 +716,25 @@ fn start_over(tx: &Connection) -> rusqlite::Result<()> {
         } else {
             ""
         };
+        // A pre-join session can still write an old id between application
+        // and reset. The mover, not the reset, will queue that row to send.
+        let old = old_projects.json();
+        let canonical = match (old, table.kind) {
+            (Some(_), "memory") => {
+                " AND (level <> 'project' OR owner_id NOT IN (SELECT value FROM json_each(?1)))"
+            }
+            (Some(_), "primer") => " AND project_path NOT IN (SELECT value FROM json_each(?1))",
+            (Some(_), "observation") => {
+                " AND (project_id IS NULL OR project_id NOT IN (SELECT value FROM json_each(?1)))"
+            }
+            _ => "",
+        };
         let rows: Vec<(i64, String, i64)> = tx
             .prepare(&format!(
-                "SELECT id, global_id, revision FROM {} WHERE global_id IS NOT NULL{agent} ORDER BY id",
+                "SELECT id, global_id, revision FROM {} WHERE global_id IS NOT NULL{agent}{canonical} ORDER BY id",
                 table.name
             ))?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .query_map(rusqlite::params_from_iter(old), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
         for (local, global, own_revision) in rows {
             let revision = apply::resend_revision(tx, table, local, &global)?;

@@ -320,9 +320,11 @@ pub(crate) fn start(
         },
     );
     let registry_wake = Arc::new(Notify::new());
-    let hub_gate = Arc::new(HubGate::new(Arc::new(EntorhinalStatus::new(
-        consumer.clone(),
-    ))));
+    let hub_gate = Arc::new(HubGate::with_join(
+        Arc::new(EntorhinalStatus::new(consumer.clone())),
+        Arc::new(super::join_status::EntorhinalJoinStatus(consumer.clone())),
+        Arc::clone(&db),
+    ));
     let (key, state, changed) = registry_marker(Arc::clone(&registry_wake), Arc::clone(&hub_gate));
     let registry_marker = entorhinal_changes::spawn_marker(Arc::clone(&bus), state, key, changed);
     let mut task = ReplicaTask::spawn(Live {

@@ -43,7 +43,7 @@ use zeroize::Zeroizing;
 
 use super::seal::SealInput;
 use super::wire::{self, Body, Envelope, Writer, MAX_ENVELOPE_BYTES};
-use super::{snapshot, table, Admission, Replica, RoundError, BATCH};
+use super::{join_outbox, snapshot, table, Admission, Replica, RoundError, BATCH};
 
 /// What one round of sending did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,6 +61,7 @@ struct Claimed {
     local_id: i64,
     subject: String,
     body: Body,
+    project: Option<String>,
 }
 
 /// Owners already logged as unaddressable by this process.
@@ -98,9 +99,10 @@ impl Replica {
         }
         self.catch_up(admission).await?;
         admission.boundary().await?;
+        let old_projects = admission.old_projects();
         let (claimed, unaddressable, changes) = self
             .db
-            .with_connection(|conn| claim(conn, &self.box_id, BATCH))
+            .with_connection(|conn| claim(conn, &self.box_id, BATCH, &old_projects))
             .map_err(|error| format!("claiming the outbox: {error}"))?;
         for change in changes {
             self.db.changed(change);
@@ -116,7 +118,10 @@ impl Replica {
                 plaintext: Zeroizing::new(item.body.to_bytes()),
             })
             .collect();
-        admission.checkpoint().await?;
+        let mut changed_projects = admission
+            .checkpoint_changed()
+            .await?
+            .then(|| admission.old_projects());
         let sealed = self.sealer.seal_batch(&inputs).await;
         drop(inputs);
         let sealed = match sealed {
@@ -130,7 +135,17 @@ impl Replica {
         for (index, (item, sealed)) in claimed.iter().zip(sealed).enumerate() {
             // Unsent claims stay in `sending`, just as after an interrupted
             // publish, so the next round retries their frozen message ids.
-            admission.checkpoint().await?;
+            if admission.checkpoint_changed().await? {
+                changed_projects = Some(admission.old_projects());
+            }
+            // A join may have retired a snapshot while it was being sealed.
+            if changed_projects
+                .as_ref()
+                .zip(item.project.as_deref())
+                .is_some_and(|(projects, id)| projects.contains(id))
+            {
+                continue;
+            }
             let envelope = Envelope {
                 global_id: item.body.global_id.clone(),
                 revision: item.body.revision,
@@ -217,19 +232,43 @@ fn claim(
     conn: &mut Connection,
     box_id: &str,
     limit: usize,
+    old_projects: &join_outbox::OldProjects,
 ) -> rusqlite::Result<(Vec<Claimed>, usize, Vec<crate::app_read::Change>)> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut changes = Vec::new();
     // Read in the claim's own transaction: an apply may have given the
     // store a new one.
     let store_id = super::store_id(&tx)?;
-    let rows: Vec<Waiting> = tx
-        .prepare(
-            "SELECT id, kind, local_id, revision, base_revision, change, global_id, level, owner,
-                    actor, epoch, sender, frozen
-               FROM replica_outbox WHERE state IN ('pending', 'sending') ORDER BY id LIMIT ?1",
-        )?
-        .query_map([limit as i64], |row| {
+    let columns = "o.id, o.kind, o.local_id, o.revision, o.base_revision, o.change, o.global_id,
+                   o.level, o.owner, o.actor, o.epoch, o.sender, o.frozen";
+    let mut statement;
+    let limit = limit as i64;
+    let mut bindings: Vec<&dyn rusqlite::ToSql> = vec![&limit];
+    let old = old_projects.json();
+    if let Some(ref old) = old {
+        // Exclude late writes before LIMIT so they cannot starve the rest
+        // of the queue. Resolve current owners in the claim's one SQL read.
+        statement = tx.prepare_cached(&format!(
+            "WITH old(id) AS (SELECT value FROM json_each(?2))
+             SELECT {columns} FROM replica_outbox o
+               LEFT JOIN memories m ON o.kind = 'memory' AND m.id = o.local_id AND m.level = 'project'
+               LEFT JOIN primers p ON o.kind = 'primer' AND p.id = o.local_id
+               LEFT JOIN memory_observations a ON o.kind = 'observation' AND a.id = o.local_id
+              WHERE o.state IN ('pending', 'sending')
+                AND COALESCE(m.owner_id, '') NOT IN (SELECT id FROM old)
+                AND COALESCE(p.project_path, '') NOT IN (SELECT id FROM old)
+                AND COALESCE(a.project_id, '') NOT IN (SELECT id FROM old)
+                AND COALESCE({}, '') NOT IN (SELECT id FROM old)
+              ORDER BY o.id LIMIT ?1", join_outbox::fixed_project(),
+        ))?;
+        bindings.push(old);
+    } else {
+        statement = tx.prepare_cached(&format!(
+            "SELECT {columns} FROM replica_outbox o WHERE o.state IN ('pending', 'sending') ORDER BY o.id LIMIT ?1",
+        ))?;
+    }
+    let rows: Vec<Waiting> = statement
+        .query_map(bindings.as_slice(), |row| {
             Ok(Waiting {
                 outbox_id: row.get(0)?,
                 kind: row.get(1)?,
@@ -247,6 +286,7 @@ fn claim(
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
+    drop(statement);
     let mut claimed = Vec::new();
     let mut unaddressable = 0;
     for row in rows {
@@ -365,6 +405,17 @@ fn claim(
             kind: row.kind.clone(),
             local_id: row.local_id,
             subject,
+            project: match row.kind.as_str() {
+                "memory" if fixed.level.as_deref() == Some("project") => Some(fixed.owner),
+                "primer" => Some(fixed.owner),
+                "observation" => fixed
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.get("project_id"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                _ => None,
+            },
             body: Body {
                 kind: row.kind,
                 global_id: fixed.global_id,
@@ -508,6 +559,40 @@ pub(crate) fn queue_again(
         ],
     )?;
     Ok(true)
+}
+
+/// A frozen snapshot may predate a join even though its current row is
+/// already canonical. Capture that row without reusing the old message id.
+pub(super) fn requeue_join(
+    tx: &Connection,
+    stale: i64,
+    kind: &str,
+    local: i64,
+    old: &str,
+) -> rusqlite::Result<()> {
+    let Some(row) = current(tx, kind, local)? else {
+        return Ok(());
+    };
+    let pending = tx
+        .prepare_cached(&format!(
+            "SELECT EXISTS(SELECT 1 FROM replica_outbox o WHERE kind = ?1 AND local_id = ?2
+           AND state = 'pending' AND id <> ?3 AND revision >= ?4 AND ({}) IS NOT ?5)",
+            join_outbox::fixed_project(),
+        ))?
+        .query_row(params![kind, local, stale, row.revision, old], |row| {
+            row.get::<_, bool>(0)
+        })?;
+    if pending {
+        return Ok(());
+    }
+    let revision: i64 = tx.prepare_cached(
+        "SELECT MAX(?3, COALESCE(MAX(revision), 0)) + 1 FROM replica_outbox WHERE kind = ?1 AND local_id = ?2",
+    )?.query_row(params![kind, local, row.revision], |row| row.get(0))?;
+    tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
+    super::raise_to(tx, table(kind), local, revision)?;
+    tx.execute("DELETE FROM replica_applying", [])?;
+    queue_again(tx, kind, local, revision, &super::store_id(tx)?)?;
+    Ok(())
 }
 
 /// A row's global id, revision, and the level and owner its subject names.

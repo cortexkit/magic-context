@@ -383,10 +383,10 @@ async fn serve(
     module.spawn_memory_wakes(Arc::clone(&bus));
     // Memories travel to the user's other computers through the hub, in a
     // build with the memory-replica feature; the box id comes from the bus.
-    let replica = module.spawn_replica(replica_consumer, Arc::clone(&bus));
+    let replica = module.spawn_replica(replica_consumer.clone(), Arc::clone(&bus));
     mc_module::bus::spawn_run_end_reader(Arc::clone(&bus), run_end_waits);
     module.spawn_dreamer(dreamer).await?;
-    module.spawn_legacy_projects();
+    module.spawn_legacy_projects(replica_consumer);
     let registry_watch = module.spawn_entorhinal_follow(Arc::clone(&bus));
     // An install a move started before a crash is finished in every build:
     // its sessions are refused until it is.

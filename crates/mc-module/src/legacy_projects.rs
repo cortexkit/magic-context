@@ -35,6 +35,9 @@
 //! sessions learn of moved memories as of any change made outside them: the
 //! next view they are allowed to rebuild shows them.
 
+#[cfg(test)]
+mod join_tests;
+pub(crate) mod joins;
 mod key;
 mod memories;
 mod pool;
@@ -428,6 +431,7 @@ pub(crate) async fn round<C: RunnerClient>(
 pub struct Wake {
     known: Mutex<HashSet<String>>,
     notify: Notify,
+    join_notify: Notify,
 }
 
 impl Wake {
@@ -441,6 +445,7 @@ impl Wake {
                 .insert(project.to_owned())
         {
             self.notify.notify_one();
+            self.join_notify.notify_one();
         }
     }
 
@@ -448,6 +453,7 @@ impl Wake {
     /// project may now claim a 0.49 folder.
     pub(crate) fn registry_changed(&self) {
         self.notify.notify_one();
+        self.join_notify.notify_one();
     }
 
     /// Whether a round was woken within `within`.

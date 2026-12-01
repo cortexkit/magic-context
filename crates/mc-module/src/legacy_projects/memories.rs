@@ -42,12 +42,21 @@ fn memories_table(conn: &Connection) -> rusqlite::Result<Table> {
 }
 
 /// The next `limit` memories of the project at a key, by id.
-pub(super) fn batch(conn: &Connection, owner: &str, limit: usize) -> rusqlite::Result<Vec<Row>> {
+pub(super) fn batch(
+    conn: &Connection,
+    level: &str,
+    owner: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<Row>> {
     super::store::rows(
         conn,
         &memories_table(conn)?,
-        "level = 'project' AND owner_id = ? ORDER BY id LIMIT ?",
-        &[Value::Text(owner.to_owned()), Value::Integer(limit as i64)],
+        "level = ? AND owner_id = ? ORDER BY id LIMIT ?",
+        &[
+            Value::Text(level.to_owned()),
+            Value::Text(owner.to_owned()),
+            Value::Integer(limit as i64),
+        ],
     )
 }
 
@@ -62,7 +71,12 @@ pub(super) struct Own {
 }
 
 impl Own {
-    pub(super) fn load(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<Self> {
+    pub(super) fn load(
+        conn: &Connection,
+        level: &str,
+        from: &str,
+        to: &str,
+    ) -> rusqlite::Result<Self> {
         let arrived: BTreeSet<i64> = conn
             .prepare_cached(
                 "SELECT CASE WHEN action = 'copied' THEN CAST(target_row_id AS INTEGER)
@@ -75,9 +89,9 @@ impl Own {
         let rows: Vec<(i64, String, String, String)> = conn
             .prepare_cached(
                 "SELECT id, category, normalized_hash, content FROM memories
-                  WHERE level = 'project' AND owner_id = ?1 ORDER BY id",
+                  WHERE level = ?2 AND owner_id = ?1 ORDER BY id",
             )?
-            .query_map([to], |row| {
+            .query_map([to, level], |row| {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -135,10 +149,11 @@ fn live_duplicate(
         conn,
         table,
         &format!(
-            "level = 'project' AND owner_id = ? AND category = ? AND normalized_hash = ?
+            "level = ? AND owner_id = ? AND category = ? AND normalized_hash = ?
                AND id <> ? AND {LIVE} ORDER BY id LIMIT 1"
         ),
         &[
+            row.get("level").clone(),
             Value::Text(to.to_owned()),
             row.get("category").clone(),
             row.get("normalized_hash").clone(),
@@ -402,7 +417,10 @@ pub(super) fn move_some(
     let table = memories_table(conn)?;
     for source in sources {
         let id = source.int("id").expect("a memory has an id");
-        move_pending_item(conn, from, to, id)?;
+        let level = source.text("level").expect("a memory has a level");
+        if level == "project" {
+            move_pending_item(conn, from, to, id)?;
+        }
         let mut flagged = own.needs_review(source);
         let duplicate = if is_live(source) {
             live_duplicate(conn, &table, source, to)?
@@ -426,10 +444,10 @@ pub(super) fn move_some(
                     "UPDATE memories
                         SET status = 'archived', superseded_by_memory_id = ?1, updated_at = ?2,
                             owner_id = ?3,
-                            source_project_id = CASE WHEN source_project_id = ?4 THEN ?3
+                            source_project_id = CASE WHEN level = 'project' AND source_project_id = ?4 THEN ?3
                                                      ELSE source_project_id END
-                      WHERE id = ?5 AND level = 'project' AND owner_id = ?4",
-                    params![survivor_id, now, to, from, id],
+                      WHERE id = ?5 AND level = ?6 AND owner_id = ?4",
+                    params![survivor_id, now, to, from, id, level],
                 )?;
                 log(
                     conn,
@@ -463,10 +481,10 @@ pub(super) fn move_some(
             conn,
             "UPDATE memories
                 SET owner_id = ?1,
-                    source_project_id = CASE WHEN source_project_id = ?2 THEN ?1
+                    source_project_id = CASE WHEN level = 'project' AND source_project_id = ?2 THEN ?1
                                              ELSE source_project_id END
-              WHERE id = ?3 AND level = 'project' AND owner_id = ?2",
-            params![to, from, id],
+              WHERE id = ?3 AND level = ?4 AND owner_id = ?2",
+            params![to, from, id, level],
         )?;
         log(
             conn,

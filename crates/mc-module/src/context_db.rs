@@ -597,6 +597,13 @@ impl ContextDb {
         let _ = self.replica_wake.set(wake);
     }
 
+    /// A committed change can unblock a replica round without editing a memory.
+    pub(crate) fn wake_replica(&self) {
+        if let Some(wake) = self.replica_wake.get() {
+            wake.notify_one();
+        }
+    }
+
     /// Report a committed change to rows the app reads show. Call it after
     /// the transaction commits, so a reload reads the change. A change to an
     /// owner's memories also wakes other modules over the bus, and the
@@ -607,10 +614,8 @@ impl ContextDb {
         {
             wakes.signal(level, owner);
         }
-        if let (crate::app_read::Change::Memories { .. }, Some(wake)) =
-            (&change, self.replica_wake.get())
-        {
-            wake.notify_one();
+        if matches!(&change, crate::app_read::Change::Memories { .. }) {
+            self.wake_replica();
         }
         if let Some(notifier) = self.notifier.get() {
             notifier.changed(change);

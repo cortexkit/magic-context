@@ -1,4 +1,5 @@
-//! Admission to the memory stream uses the local fleet installation status.
+//! Admit memory sharing only after the stream's fleet is installed and its
+//! join, if any, has been applied to the store.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -6,6 +7,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::time::Instant;
 
 use async_trait::async_trait;
+
+use super::join_outbox::OldProjects;
+use super::join_status::{JoinStatus, JoinStatusReader};
+use crate::context_db::ContextDb;
+use crate::legacy_projects::joins;
 
 /// The two facts from Entorhinal that matter to memory sharing.
 pub struct HubStatus {
@@ -32,18 +38,78 @@ impl MoveStatus for UnavailableStatus {
 
 pub struct HubGate {
     reader: Arc<dyn MoveStatus>,
+    join: Option<JoinGate>,
     registry_changed: AtomicBool,
     /// Keep a single hold across connection replacements while the task runs.
     held_since: Mutex<Option<Instant>>,
+}
+
+struct JoinGate {
+    reader: Arc<dyn JoinStatusReader>,
+    db: Arc<ContextDb>,
+    held: AtomicBool,
+    projects: Mutex<Arc<OldProjects>>,
+}
+
+impl JoinGate {
+    async fn admitted(&self, stream: &str) -> bool {
+        let Some(status) = self.reader.read().await else {
+            return false;
+        };
+        let db = Arc::clone(&self.db);
+        let Ok(Ok(mut recorded)) =
+            tokio::task::spawn_blocking(move || db.with_connection(|conn| joins::recorded(conn)))
+                .await
+        else {
+            return false;
+        };
+        let mut admitted = true;
+        if let JoinStatus::Done(done) = status {
+            let applied = recorded
+                .iter()
+                .any(|join| join.hub_id == done.hub_id && join.done_at_ms == done.done_at_ms);
+            admitted = done.hub_id != stream || applied;
+            if !applied {
+                recorded.push(done);
+            }
+        }
+        *self.projects.lock().unwrap_or_else(PoisonError::into_inner) =
+            Arc::new(OldProjects::from_joins(recorded));
+        admitted
+    }
 }
 
 impl HubGate {
     pub fn new(reader: Arc<dyn MoveStatus>) -> Self {
         Self {
             reader,
+            join: None,
             registry_changed: AtomicBool::new(false),
             held_since: Mutex::new(None),
         }
+    }
+
+    pub(super) fn with_join(
+        reader: Arc<dyn MoveStatus>,
+        join: Arc<dyn JoinStatusReader>,
+        db: Arc<ContextDb>,
+    ) -> Self {
+        Self {
+            join: Some(JoinGate {
+                reader: join,
+                db,
+                held: AtomicBool::new(false),
+                projects: Mutex::new(Arc::new(OldProjects::default())),
+            }),
+            ..Self::new(reader)
+        }
+    }
+
+    #[cfg(feature = "memory-replica")]
+    pub(super) fn join_held(&self) -> bool {
+        self.join
+            .as_ref()
+            .is_some_and(|join| join.held.load(Ordering::Acquire))
     }
 
     #[cfg(feature = "memory-replica")]
@@ -73,21 +139,30 @@ impl HubGate {
             && stream_hub_id
                 .zip(installed_hub_id)
                 .is_some_and(|(stream, installed)| !installed.is_empty() && stream == installed);
-        let mut held = self
-            .held_since
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
         let stream_hub_id = stream_hub_id.unwrap_or("unknown");
         let installed_hub_id = installed_hub_id
             .filter(|id| !id.is_empty())
             .unwrap_or("unknown");
-        if admitted {
-            if held.take().is_some() {
-                tracing::info!(%state, %stream_hub_id, %installed_hub_id, "ck-mc: replica: memory sharing resumed for the installed hub");
+        {
+            let mut held = self
+                .held_since
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if admitted {
+                if held.take().is_some() {
+                    tracing::info!(%state, %stream_hub_id, %installed_hub_id, "ck-mc: replica: memory sharing resumed for the installed hub");
+                }
+            } else if held.is_none() {
+                *held = Some(Instant::now());
+                tracing::info!(%state, %stream_hub_id, %installed_hub_id, "ck-mc: replica: memory sharing is waiting for the installed hub");
             }
-        } else if held.is_none() {
-            *held = Some(Instant::now());
-            tracing::info!(%state, %stream_hub_id, %installed_hub_id, "ck-mc: replica: memory sharing is waiting for the installed hub");
+        }
+        if let Some(join) = &self.join {
+            let join_held = admitted && !join.admitted(stream_hub_id).await;
+            if join.held.swap(join_held, Ordering::AcqRel) != join_held {
+                tracing::info!(%stream_hub_id, join_held, "ck-mc: replica: fleet join admission changed");
+            }
+            return admitted && !join_held;
         }
         admitted
     }
@@ -132,6 +207,17 @@ impl<'a> Admission<'a> {
         Self { stream: None }
     }
 
+    pub(super) fn old_projects(&self) -> Arc<OldProjects> {
+        static EMPTY: std::sync::LazyLock<Arc<OldProjects>> =
+            std::sync::LazyLock::new(Default::default);
+        self.stream
+            .and_then(|(gate, _)| gate.join.as_ref())
+            .map_or_else(
+                || Arc::clone(&EMPTY),
+                |join| Arc::clone(&join.projects.lock().unwrap_or_else(PoisonError::into_inner)),
+            )
+    }
+
     pub(super) async fn boundary(&self) -> Result<(), RoundError> {
         if let Some((gate, id)) = self.stream {
             loop {
@@ -151,12 +237,17 @@ impl<'a> Admission<'a> {
 
     /// Between work boundaries, read the status only if the marker changed.
     pub(super) async fn checkpoint(&self) -> Result<(), RoundError> {
+        self.checkpoint_changed().await.map(|_| ())
+    }
+
+    pub(super) async fn checkpoint_changed(&self) -> Result<bool, RoundError> {
         if self
             .stream
             .is_some_and(|(gate, _)| gate.registry_changed.load(Ordering::Acquire))
         {
             self.boundary().await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }

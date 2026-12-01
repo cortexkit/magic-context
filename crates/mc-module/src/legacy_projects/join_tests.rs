@@ -1,0 +1,286 @@
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use rusqlite::{params, Connection};
+
+use super::{joins, pool, ContextDb};
+use crate::replica::join_status::{FinishedJoin, IdChange, JoinStatus, JoinStatusReader, Kind};
+
+const OLD: &str = "pj-0000000000000001";
+const NEW: &str = "pj-0000000000000002";
+
+fn join() -> FinishedJoin {
+    FinishedJoin {
+        hub_id: "cd".repeat(32),
+        done_at_ms: 700,
+        id_changes: vec![
+            IdChange {
+                kind: Kind::Project,
+                old_id: OLD.into(),
+                new_id: NEW.into(),
+            },
+            IdChange {
+                kind: Kind::Agent,
+                old_id: "agent-old".into(),
+                new_id: "agent-new".into(),
+            },
+        ],
+    }
+}
+
+struct Status(Mutex<Option<JoinStatus>>);
+
+#[async_trait]
+impl JoinStatusReader for Status {
+    async fn read(&self) -> Option<JoinStatus> {
+        self.0.lock().unwrap().take()
+    }
+}
+
+fn memory(conn: &Connection, level: &str, owner: &str, text: &str) {
+    conn.execute(
+        "INSERT INTO memories (level, owner_id, category, origin_category, content, normalized_hash,
+                               first_seen_at, created_at, updated_at, last_seen_at, source_agent_id)
+         VALUES (?1, ?2, 'swe:naming', 'NAMING', ?3, ?4, 1, 1, 1, 1, 'agent-old')",
+        params![level, owner, text, crate::memory_writes::normalized_hash(text)],
+    ).unwrap();
+}
+
+fn count(conn: &Connection, sql: &str, key: &str) -> i64 {
+    conn.query_row(sql, [key], |r| r.get(0)).unwrap()
+}
+
+#[tokio::test]
+async fn fleet_join_moves_project_and_agent_rows_at_start_and_keeps_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let db = ContextDb::create_for_tests(&path).unwrap();
+    db.with_connection(|conn| {
+        memory(conn, "project", OLD, "Keep the joiner's project edits");
+        memory(conn, "agent", "agent-new", "The agent has one copy");
+        memory(conn, "agent", "agent-old", "The agent has one copy");
+        conn.execute_batch(&format!(
+            "
+            INSERT INTO session_projects VALUES ('ses', 'opencode', '{OLD}', 1);
+            INSERT INTO notes (type, content, session_id, project_path, created_at, updated_at)
+                VALUES ('session', 'note', 'ses', '{OLD}', 1, 1);
+            INSERT INTO memory_observations (content, session_id, agent_id, project_id, created_at)
+                VALUES ('observation', 'ses', 'agent-old', '{OLD}', 1);
+            INSERT INTO dream_schedules (level, owner_id, task, schedule) VALUES
+                ('agent', 'agent-old', 'task', 'old'), ('agent', 'agent-new', 'task', 'new'),
+                ('project', '{OLD}', 'task', 'project');
+            INSERT INTO dream_locks VALUES ('agent', 'agent-old', 'holder', 'task', 1, 2);
+            INSERT INTO dream_task_runs (task, kind, level, owner_id, profile, started_at)
+                VALUES ('task', 'kind', 'agent', 'agent-old', 'profile', 1);"
+        ))
+        .unwrap();
+    });
+    drop(db);
+
+    let db = Arc::new(ContextDb::open(&path).unwrap());
+    let status = Status(Mutex::new(Some(JoinStatus::Done(join()))));
+    assert!(joins::round(&status, &db).await);
+    db.with_connection(|conn| {
+        assert!(joins::applied(conn, &join()).unwrap());
+        for (table, key, new) in [
+            ("session_projects", "project_path", NEW),
+            ("notes", "project_path", NEW),
+            ("memory_observations", "project_id", NEW),
+            ("dream_locks", "owner_id", "agent-new"),
+            ("dream_task_runs", "owner_id", "agent-new"),
+        ] {
+            assert_eq!(count(conn, &format!("SELECT count(*) FROM {table} WHERE {key} = ?1"), new), 1, "{table}");
+        }
+        assert_eq!(count(conn, "SELECT count(*) FROM memories WHERE owner_id IN (?1, 'agent-old')", OLD), 0);
+        assert_eq!(count(conn, "SELECT count(*) FROM memories WHERE level = 'agent' AND owner_id = ?1 AND status = 'active'", "agent-new"), 1);
+        assert_eq!(count(conn, "SELECT count(*) FROM memories WHERE owner_id = ?1 AND status = 'archived' AND superseded_by_memory_id IS NOT NULL", "agent-new"), 1);
+        assert_eq!(count(conn, "SELECT count(*) FROM memories WHERE owner_id = ?1 AND source_agent_id = 'agent-old'", NEW), 1);
+        assert_eq!(count(conn, "SELECT count(*) FROM memory_observations WHERE agent_id = ?1", "agent-old"), 1);
+        assert_eq!(count(conn, "SELECT count(*) FROM dream_schedules WHERE owner_id = ?1 AND schedule = 'new'", "agent-new"), 1);
+        assert_eq!(count(conn, "SELECT count(*) FROM dream_schedules WHERE owner_id = ?1 AND schedule = 'project'", NEW), 1);
+    });
+}
+
+#[test]
+fn fleet_join_keeps_workspace_cache_while_the_legacy_source_keeps_its_guard() {
+    for conflicting in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+        db.with_connection(|conn| {
+            conn.execute_batch(&format!("
+                INSERT INTO workspaces (id, name, created_at, updated_at) VALUES (1, 'old', 1, 1), (2, 'fleet', 1, 1);
+                INSERT INTO workspace_members VALUES (1, 'git:source', 'legacy', '/legacy', 1), (1, '{OLD}', 'joiner', '/joiner', 1);
+            ")).unwrap();
+            if conflicting {
+                conn.execute_batch(&format!("INSERT INTO workspace_members VALUES
+                    (2, 'pj-legacy', 'legacy', '/legacy', 1), (2, '{NEW}', 'fleet', '/fleet', 1)")).unwrap();
+            }
+            memory(conn, "project", "git:source", "Legacy fact");
+            memory(conn, "project", OLD, "Join fact");
+            let result = pool::move_step(conn, &mut pool::Progress::default(), "git:source", "pj-legacy", &Default::default(), 1, 10).unwrap();
+            assert_eq!(matches!(result, pool::Outcome::Held(_)), conflicting);
+            assert_eq!(count(conn, "SELECT count(*) FROM workspace_members WHERE project_path = ?1 AND workspace_id = 1", "pj-legacy"), i64::from(!conflicting));
+        });
+        joins::apply(&db, &join()).unwrap();
+        db.with_connection(|conn| {
+            assert!(joins::applied(conn, &join()).unwrap());
+            assert_eq!(count(conn, "SELECT count(*) FROM memories WHERE owner_id = ?1", NEW), 1);
+            assert_eq!(count(conn, "SELECT count(*) FROM workspace_members WHERE project_path = ?1 AND workspace_id = 1", OLD), 1);
+            assert_eq!(count(conn, "SELECT count(*) FROM workspace_members WHERE project_path = ?1 AND workspace_id = 1", NEW), 0);
+        });
+    }
+}
+
+#[tokio::test]
+async fn fleet_join_nonfinal_or_unavailable_does_not_move_anything() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+    db.with_connection(|conn| memory(conn, "project", OLD, "Keep the old id for now"));
+    // The reader's contract test supplies none, join_pending and applying
+    // and a refused call; the mover only sees inactive or unavailable.
+    for (status, succeeded) in [(Some(JoinStatus::Inactive), true), (None, false)] {
+        assert_eq!(
+            joins::round(&Status(Mutex::new(status)), &db).await,
+            succeeded
+        );
+        db.with_connection(|conn| {
+            assert_eq!(
+                count(
+                    conn,
+                    "SELECT count(*) FROM memories WHERE owner_id = ?1",
+                    OLD
+                ),
+                1
+            );
+            assert!(joins::recorded(conn).unwrap().is_empty());
+        });
+    }
+}
+
+#[test]
+fn fleet_join_repeated_stamp_does_not_write_and_newer_join_keeps_earlier_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    db.with_connection(|conn| memory(conn, "project", OLD, "Original fact"));
+    let first = join();
+    joins::apply(&db, &first).unwrap();
+    let writes = db.with_connection(|conn| conn.total_changes());
+    joins::apply(&db, &first).unwrap();
+    assert_eq!(db.with_connection(|conn| conn.total_changes()), writes);
+
+    let end = "pj-0000000000000003";
+    let mut second = first;
+    second.done_at_ms += 1;
+    second.id_changes = vec![IdChange {
+        kind: Kind::Project,
+        old_id: NEW.into(),
+        new_id: end.into(),
+    }];
+    db.with_connection(|conn| memory(conn, "project", OLD, "Arrived from a pre-join session"));
+    joins::apply(&db, &second).unwrap();
+    db.with_connection(|conn| {
+        assert_eq!(joins::recorded(conn).unwrap().len(), 2);
+        assert_eq!(
+            count(
+                conn,
+                "SELECT count(*) FROM memories WHERE owner_id = ?1",
+                end
+            ),
+            2
+        );
+        assert_eq!(
+            count(
+                conn,
+                "SELECT count(*) FROM memories WHERE owner_id IN (?1, 'pj-0000000000000002')",
+                OLD
+            ),
+            0
+        );
+    });
+}
+
+#[tokio::test]
+async fn fleet_join_registry_wakes_the_worker_without_any_legacy_rows() {
+    struct Source(Mutex<JoinStatus>, tokio::sync::Notify);
+    #[async_trait]
+    impl JoinStatusReader for Source {
+        async fn read(&self) -> Option<JoinStatus> {
+            let status = self.0.lock().unwrap().clone();
+            self.1.notify_one();
+            Some(status)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+    db.with_connection(|conn| memory(conn, "project", OLD, "Move after the registry changes"));
+    let wake = Arc::new(super::Wake::default());
+    let reader = Arc::new(Source(Mutex::new(JoinStatus::Inactive), Default::default()));
+    let changed = Arc::new(tokio::sync::Notify::new());
+    db.wake_replica_on_memory_changes(Arc::clone(&changed));
+    let worker = tokio::spawn({
+        let reader = Arc::clone(&reader);
+        let db = Arc::clone(&db);
+        let wake = Arc::clone(&wake);
+        async move { joins::run(reader.as_ref(), db, wake).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        reader.1.notified().await;
+        *reader.0.lock().unwrap() = JoinStatus::Done(join());
+        wake.registry_changed();
+        loop {
+            changed.notified().await;
+            if db.with_connection(|conn| joins::applied(conn, &join()).unwrap()) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+}
+
+#[test]
+#[ignore = "destructive rehearsal: requires an explicitly provided store copy under target/scratch"]
+fn fleet_join_rehearse_on_store_copy() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("MC_JOIN_COPY")
+            .expect("set MC_JOIN_COPY to the store copy under target/scratch"),
+    );
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/scratch")
+        .canonicalize()
+        .expect("create target/scratch first");
+    assert!(
+        path.is_absolute() && path.starts_with(&scratch),
+        "use an absolute path under target/scratch"
+    );
+    let path = path.canonicalize().expect("the copy must exist");
+    assert!(
+        path.starts_with(&scratch),
+        "the copy cannot resolve outside target/scratch"
+    );
+    #[cfg(unix)]
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        use std::os::unix::fs::MetadataExt;
+        let mut candidate = path.clone().into_os_string();
+        candidate.push(suffix);
+        let candidate = std::path::PathBuf::from(candidate);
+        if let Ok(meta) = candidate.symlink_metadata() {
+            assert!(
+                meta.is_file() && meta.nlink() == 1,
+                "refusing a linked database file"
+            );
+        }
+    }
+    let mut stamp = join();
+    stamp.hub_id = "rehearsal".into();
+    stamp.done_at_ms = super::now_ms();
+    stamp.id_changes = vec![IdChange {
+        kind: Kind::Project,
+        old_id: std::env::var("MC_JOIN_OLD_PROJECT").expect("set MC_JOIN_OLD_PROJECT"),
+        new_id: std::env::var("MC_JOIN_NEW_PROJECT").expect("set MC_JOIN_NEW_PROJECT"),
+    }];
+    let db = ContextDb::open(&path).unwrap();
+    println!("rehearsal: {:?}", joins::apply(&db, &stamp).unwrap());
+}

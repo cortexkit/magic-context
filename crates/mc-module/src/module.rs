@@ -1470,17 +1470,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             .collect()
     }
 
-    /// Move the project rows a 0.49 plugin left under its own keys to the
-    /// project ids Entorhinal assigns, in the background
-    /// ([`crate::legacy_projects`]). Without `context.db` there are none.
-    pub fn spawn_legacy_projects(&self) {
+    /// Move keys left by the 0.49 plugin or by a confirmed fleet join, in the
+    /// background ([`crate::legacy_projects`]).
+    pub fn spawn_legacy_projects(&self, consumer: crate::transport::SharedConsumer) {
         let Some(db) = self.inner.db.clone() else {
             return;
         };
         let client = Arc::clone(&self.inner.client);
         let wake = Arc::clone(&self.inner.legacy_wake);
         tokio::spawn(async move {
-            crate::legacy_projects::run(client.as_ref(), db, wake).await;
+            let join_reader = crate::replica::join_status::EntorhinalJoinStatus(consumer);
+            tokio::join!(
+                crate::legacy_projects::run(client.as_ref(), Arc::clone(&db), Arc::clone(&wake)),
+                crate::legacy_projects::joins::run(&join_reader, db, wake),
+            );
         });
     }
 

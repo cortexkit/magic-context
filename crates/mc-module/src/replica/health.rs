@@ -59,6 +59,10 @@ impl Health {
         self.gate.held_since().map(|since| since.elapsed())
     }
 
+    pub(crate) fn join_hold_count(&self) -> usize {
+        usize::from(self.gate.join_held())
+    }
+
     /// The loop is the only writer. Never hold the snapshot lock across SQL,
     /// and cap the read rate even during catch-up or repeated local writes.
     pub(super) fn refresh(&self, db: &ContextDb) {

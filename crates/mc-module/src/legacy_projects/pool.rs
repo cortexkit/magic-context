@@ -9,6 +9,7 @@ use rusqlite::{params, Connection, TransactionBehavior};
 
 use super::memories;
 use super::store::{self, Row, Table};
+use crate::replica::join_status::Kind;
 
 /// Rows changed per table.
 pub(crate) type Rows = BTreeMap<String, u64>;
@@ -199,8 +200,29 @@ pub(crate) struct Progress {
 
 impl Progress {
     fn tables(&mut self, conn: &Connection) -> rusqlite::Result<Vec<Table>> {
+        self.move_tables(conn, None)
+    }
+
+    fn move_tables(
+        &mut self,
+        conn: &Connection,
+        kind: Option<Kind>,
+    ) -> rusqlite::Result<Vec<Table>> {
         if self.tables.is_none() {
-            self.tables = Some(store::discover(conn)?);
+            let mut tables = if kind == Some(Kind::Agent) {
+                Vec::new()
+            } else {
+                store::discover(conn)?
+            };
+            if kind.is_some() {
+                // Entorhinal assigns the fleet's workspace at a join. The old
+                // local membership is not a decision for the canonical project.
+                tables.retain(|table| table.name != "workspace_members");
+                for name in ["dream_schedules", "dream_locks", "dream_task_runs"] {
+                    tables.push(store::shape(conn, name, "owner_id", None)?);
+                }
+            }
+            self.tables = Some(tables);
         }
         Ok(self.tables.clone().unwrap_or_default())
     }
@@ -208,11 +230,12 @@ impl Progress {
     fn own(
         &mut self,
         conn: &Connection,
+        level: &str,
         from: &str,
         to: &str,
     ) -> rusqlite::Result<std::sync::Arc<memories::Own>> {
         if !self.own.contains_key(to) {
-            let own = memories::Own::load(conn, from, to)?;
+            let own = memories::Own::load(conn, level, from, to)?;
             self.own.insert(to.to_owned(), std::sync::Arc::new(own));
         }
         Ok(std::sync::Arc::clone(&self.own[to]))
@@ -255,32 +278,114 @@ pub(crate) fn move_step(
     if found.len() > 1 {
         return Ok(Outcome::Held(Held::Workspaces(found)));
     }
+    let done = move_batch(
+        &tx,
+        progress,
+        Pair {
+            from,
+            to,
+            join_kind: None,
+        },
+        now,
+        limit,
+    )?;
+    if done.count == 0 {
+        return Ok(Outcome::Nothing);
+    }
+    tx.commit()?;
+    Ok(Outcome::Done(done.rows))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Pair<'a> {
+    pub from: &'a str,
+    pub to: &'a str,
+    pub join_kind: Option<Kind>,
+}
+
+pub(super) struct Batch {
+    pub count: usize,
+    pub rows: BTreeMap<String, Rows>,
+}
+
+/// Move the batch inside the caller's transaction so a join can retire the
+/// old outbox snapshot atomically with capturing its replacement.
+pub(super) fn move_batch(
+    tx: &Connection,
+    progress: &mut Progress,
+    Pair {
+        from,
+        to,
+        join_kind,
+    }: Pair<'_>,
+    now: i64,
+    limit: usize,
+) -> rusqlite::Result<Batch> {
+    let level = match join_kind {
+        Some(Kind::Agent) => "agent",
+        _ => "project",
+    };
     let mut done = BTreeMap::new();
     let mut left = limit;
-    let sources = memories::batch(&tx, from, left)?;
+    let sources = memories::batch(tx, level, from, left)?;
     if !sources.is_empty() {
-        let own = progress.own(&tx, from, to)?;
-        memories::move_some(&tx, from, to, &sources, &own, now)?;
+        let own = progress.own(tx, level, from, to)?;
+        memories::move_some(tx, from, to, &sources, &own, now)?;
+        if join_kind == Some(Kind::Project) {
+            for source in &sources {
+                crate::replica::join_outbox::retire_replaced(
+                    tx,
+                    "memory",
+                    source.int("id").unwrap(),
+                    from,
+                )?;
+            }
+        }
         add(&mut done, to, "memories", sources.len() as u64);
         left -= sources.len();
     }
-    for table in &progress.tables(&tx)? {
+    for table in &progress.move_tables(tx, join_kind)? {
         if left == 0 {
             break;
         }
-        let rows = store::batch(&tx, table, "1", from, left)?;
+        let filter = if table.column == "owner_id" {
+            if level == "agent" {
+                "level = 'agent'"
+            } else {
+                "level = 'project'"
+            }
+        } else {
+            "1"
+        };
+        let rows = store::batch(tx, table, filter, from, left)?;
         for row in &rows {
-            store::move_row(&tx, table, row, from, to, now)?;
+            store::move_row(tx, table, row, from, to, now)?;
+            if join_kind == Some(Kind::Project) {
+                let kind = match table.name.as_str() {
+                    "memory_observations" => Some("observation"),
+                    "primers" => Some("primer"),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    crate::replica::join_outbox::retire_replaced(
+                        tx,
+                        kind,
+                        row.int("id").unwrap(),
+                        from,
+                    )?;
+                }
+            }
         }
         add(&mut done, to, &table.name, rows.len() as u64);
         left -= rows.len();
     }
-    if done.is_empty() {
-        return Ok(Outcome::Nothing);
+    if !done.is_empty() && level == "project" {
+        after_rows(tx, from, join_kind.is_none().then_some(to), &[to], now)?;
     }
-    after_rows(&tx, from, Some(to), &[to], now)?;
-    tx.commit()?;
-    Ok(Outcome::Done(done))
+    Ok(Batch {
+        count: limit - left,
+        rows: done,
+    })
 }
 
 /// One batch of copying the knowledge rows of `from` to every one of
@@ -309,11 +414,11 @@ pub(crate) fn copy_step(
     let extras: Vec<&String> = ordered.collect();
     let mut done: BTreeMap<String, Rows> = BTreeMap::new();
     let mut left = limit;
-    let sources = memories::batch(&tx, from, left)?;
+    let sources = memories::batch(&tx, "project", from, left)?;
     if !sources.is_empty() {
         let ids: Vec<i64> = sources.iter().filter_map(|row| row.int("id")).collect();
         for to in &extras {
-            let own = progress.own(&tx, from, to)?;
+            let own = progress.own(&tx, "project", from, to)?;
             // Read before this batch's copies exist, which `record` adds.
             let copies = progress.copies(&tx, from, to)?;
             let (copied, made) = memories::copy_some(&tx, from, to, &sources, &own, now)?;
@@ -323,7 +428,7 @@ pub(crate) fn copy_step(
                 add(&mut done, to, &table, count);
             }
         }
-        let own = progress.own(&tx, from, first)?;
+        let own = progress.own(&tx, "project", from, first)?;
         memories::move_some(&tx, from, first, &sources, &own, now)?;
         add(&mut done, first, "memories", sources.len() as u64);
         left -= sources.len();
