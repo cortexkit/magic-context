@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+    existsSync,
+    mkdirSync,
+    readFileSync,
+    realpathSync,
+    rmSync,
+    symlinkSync,
+    writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { recordDreamerTickFailure } from "@magic-context/core/features/magic-context/dreamer/tick-failure";
@@ -49,6 +57,7 @@ const original = {
     HOME: process.env.HOME,
     XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
     XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+    XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
     PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
     PI_CONFIG_FILES: process.env.PI_CONFIG_FILES,
 };
@@ -62,6 +71,94 @@ afterEach(() => {
 });
 
 describe("OMP doctor", () => {
+    it.each([
+        true,
+        false,
+    ])("reports an order-dependent exact tokenizer only with both installed targets (complete=%s)", async (complete) => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-omp-tokenizer-"));
+        roots.push(root);
+        process.env.HOME = root;
+        delete process.env.PI_CONFIG_FILES;
+        process.env.XDG_CONFIG_HOME = join(root, "config");
+        process.env.XDG_DATA_HOME = join(root, "data");
+        process.env.XDG_CACHE_HOME = join(root, "cache");
+        const agentDir = join(root, ".omp", "agent");
+        process.env.PI_CODING_AGENT_DIR = agentDir;
+        const configDir = join(process.env.XDG_CONFIG_HOME, "cortexkit");
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, "magic-context.jsonc"), "{}\n");
+        const actual = join(root, "actual");
+        const link = join(root, "link");
+        mkdirSync(actual);
+        symlinkSync(actual, link, "junction");
+        writeFileSync(
+            join(actual, "package.json"),
+            JSON.stringify({ omp: { extensions: ["./entry.mjs"] } }),
+        );
+        writeFileSync(join(actual, "entry.mjs"), "export {};");
+        const tokenizer = join(
+            process.env.XDG_CACHE_HOME,
+            "opencode",
+            "node_modules",
+            "ai-tokenizer",
+        );
+        mkdirSync(tokenizer, { recursive: true });
+        writeFileSync(
+            join(tokenizer, "package.json"),
+            JSON.stringify({
+                exports: {
+                    ".": { import: "./index.mjs" },
+                    "./encoding/claude": { import: "./claude.mjs" },
+                },
+            }),
+        );
+        writeFileSync(
+            join(tokenizer, "claude.mjs"),
+            "throw new Error('do not import the encoding');",
+        );
+        if (complete)
+            writeFileSync(
+                join(tokenizer, "index.mjs"),
+                "throw new Error('do not import the package');",
+            );
+
+        const prompts = new MockPrompts();
+        const code = await runDoctor({
+            cwd: root,
+            prompts,
+            deps: {
+                detectOmpBinary: () => ({ path: join(root, "bin", "omp"), source: "path" }),
+                getOmpVersion: () => "18.19.0",
+                listOmpPlugins: () => [
+                    {
+                        name: "@cortexkit/pi-magic-context",
+                        version: "0.49.93",
+                        enabled: true,
+                        path: link,
+                    },
+                ],
+                getOmpSetting: ((_path: string, key: string) =>
+                    key === "compaction.enabled" ? false : "off") as never,
+                runOmpCommand: () => ({ ok: true, stdout: agentDir, stderr: "" }),
+            },
+        });
+        expect(code).toBe(0);
+        const findings = prompts.messages.filter((line) => line.includes("Exact tokenizer"));
+        expect(findings).toHaveLength(1);
+        const entry = realpathSync(join(actual, "entry.mjs"));
+        if (complete) {
+            expect(findings[0]).toContain(
+                `info:INFO Exact tokenizer is not reachable from ${entry} by synchronous resolution`,
+            );
+            expect(findings[0]).toContain("if preload runs before the first token count");
+        } else {
+            expect(findings[0]).toContain(
+                `warn:WARN Exact tokenizer is not reachable from ${entry}`,
+            );
+            expect(findings[0]).toContain("Token counts are approximate");
+        }
+    });
+
     it.each([
         "without flags",
         "--fix",

@@ -71,6 +71,7 @@ RUN git config --global user.email "test@cortexkit.local" && \
     git add -A && git commit -q -m "init"
 
 COPY tests/docker/test-omp-e2e.sh /test/test-omp-e2e.sh
+COPY tests/docker/check-pi-tokenizer.sh /test/check-pi-tokenizer.sh
 COPY tests/docker/fixtures/aimock-pi.cjs /test/aimock-server.cjs
 RUN chmod +x /test/test-omp-e2e.sh
 
