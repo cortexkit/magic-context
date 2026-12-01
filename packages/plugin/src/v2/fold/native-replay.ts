@@ -222,6 +222,7 @@ export class NativeFoldReplay {
             protocol?: 2 | 3;
             log?: (sessionID: string, line: string) => void;
             rendersHistory?: (sessionID: string) => boolean;
+            deferCoveredInstructionRetirement?: () => boolean;
             servesHostCheckpoint?: (sessionID: string, checkpointID: string) => boolean;
             onUncoveredFloor?: (
                 sessionID: string,
@@ -282,6 +283,27 @@ export class NativeFoldReplay {
         return instructionRetirement(await this.floorState(sessionID, reader));
     }
 
+    async coveredInstructionReclaimBoundary(
+        sessionID: string,
+        cut: StoreRow<"compaction">,
+        reader: V2StoreReader,
+    ): Promise<number | undefined> {
+        if (!this.options.deferCoveredInstructionRetirement?.()) return undefined;
+        const admission = await this.readV3(sessionID);
+        if (
+            admission?.proof.admissionID !== cut.id ||
+            admission.proof.sourceDigest !== foldDigest(reader.hostIdentity()) ||
+            admission.proof.summaryDigest !== foldDigest(cut.data.summary ?? "") ||
+            admission.replay.reclaimCoveredInstructionsThrough === undefined
+        )
+            return undefined;
+        const coverage = this.historyCoverage(sessionID, reader);
+        return coverage &&
+            this.floorCovered(sessionID, admission.replay.floor, coverage, admission.replay)
+            ? admission.replay.reclaimCoveredInstructionsThrough
+            : undefined;
+    }
+
     /** A deliberate host compaction rebuilds history but must keep unsummarized conversation. */
     async prepareManualFold(
         sessionID: string,
@@ -319,10 +341,15 @@ export class NativeFoldReplay {
             )
                 retiredInstructionIDs.push(instruction.id);
         }
+        const retiredThrough = this.options.deferCoveredInstructionRetirement?.()
+            ? previous?.retiredInstructionThrough
+            : floor.after;
         return {
             floor,
             controls: previous?.controls ?? [],
-            ...(floor.after >= 0 ? { retiredInstructionThrough: floor.after } : {}),
+            ...(retiredThrough !== undefined && retiredThrough >= 0
+                ? { retiredInstructionThrough: retiredThrough }
+                : {}),
             retiredInstructionIDs,
         };
     }
@@ -1688,6 +1715,17 @@ export class NativeFoldReplay {
             if (!running || !replay || replay.blocked) {
                 this.report(draft.sessionID, "fold refused: no usable host checkpoint boundary");
                 return false;
+            }
+            if (this.options.deferCoveredInstructionRetirement?.() && replay.floor.after >= 0) {
+                // Keep the covered rows until the request can drop them and any
+                // provider-signed reasoning whose signature covers those bytes.
+                replay = {
+                    ...replay,
+                    reclaimCoveredInstructionsThrough: Math.min(
+                        replay.floor.after,
+                        running.seq - 1,
+                    ),
+                };
             }
             const liveRetired = retiredLiveInstructionIDs(this.storage.db, draft.sessionID);
             const absentRetired =

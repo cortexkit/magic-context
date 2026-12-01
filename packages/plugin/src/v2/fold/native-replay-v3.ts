@@ -27,6 +27,7 @@ export interface ReplayStateV3 {
     withoutRecentContext?: boolean;
     retiredInstructionThrough?: number;
     retiredInstructionIDs?: string[];
+    reclaimCoveredInstructionsThrough?: number;
 }
 export class ControlMetadataUnavailable extends Error {}
 export interface AdmissionV3 {
@@ -68,6 +69,7 @@ export function validReplayState(value: unknown): value is ReplayStateV3 {
             "withoutRecentContext",
             "retiredInstructionThrough",
             "retiredInstructionIDs",
+            "reclaimCoveredInstructionsThrough",
         ])
     )
         return false;
@@ -97,6 +99,9 @@ export function validReplayState(value: unknown): value is ReplayStateV3 {
         (value.retiredInstructionIDs === undefined ||
             (Array.isArray(value.retiredInstructionIDs) &&
                 value.retiredInstructionIDs.every(identity))) &&
+        (value.reclaimCoveredInstructionsThrough === undefined ||
+            (Number.isSafeInteger(value.reclaimCoveredInstructionsThrough) &&
+                (value.reclaimCoveredInstructionsThrough as number) >= 0)) &&
         (upgrade === undefined ||
             (object(upgrade) &&
                 keys(upgrade, ["admissionID", "mode"]) &&
