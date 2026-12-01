@@ -1,9 +1,15 @@
-# mc-agent-data-samples-v4
+# mc-agent-data-samples-v5
 
-Same wire format as v3, from a ck-mc whose `context.db` is at schema version
-114. The new `session_agent` table, which records the agent each session
-belongs to, is not part of a moved session; the receiver records the session
-for its agent at its first Setup there.
+Same agent-data wire format as v4, from a ck-mc whose `context.db` is at
+schema version 114. A session snapshot now names the agent its session
+belongs to when the source records one in its `session_agent` table: such a
+snapshot is written as `mc-agent-data-session/2`, with an `agent` member
+(`id` and `role`) in its header, and the receiver records the session for
+that agent when it installs it. A session the source records no agent for
+travels as `mc-agent-data-session/1`, byte for byte as in v4. A prepare item's
+`format` names the snapshot's format. A build before this change refuses a
+`/2` snapshot as `incompatible_version`; it also refuses any snapshot read at
+another schema version, as before.
 
 These are JSON bodies accepted or produced by ck-mc's `agent-data/v1`
 participant, using `cortexkit-role-agent-data` 0.3.0. Each JSON file is one
@@ -61,6 +67,8 @@ before its situation suffix, or is stated explicitly.
 - `service-abort`: abort a cut not previously seen on this machine.
 - `source-prepare`: prepare a head with two summaries, a note, pending
   facts, and a running worker that is parked between jobs for the cut.
+- `source-prepare-agent`: prepare a head the source records an agent for;
+  its item's format is `mc-agent-data-session/2+context.db/114`.
 
 Refusal file pairs have `-request.json` and `-refusal.json` instead. The
 exception is `service-invalid-request-refusal.json`: its input deliberately
