@@ -228,10 +228,12 @@ impl ValidationCache {
         // check that a view never removes the request's final turn looks for
         // the newest entry with parts, so a projection without it would
         // judge some earlier entry to be the end. All edits remain,
-        // preserving duplicate-ID and cross-edit checks. Provider binding
-        // rules need every bound entry and the policy anchor too, and the
-        // signed floor's entry, without which the floor covers nothing. A
-        // trailing system note also protects the newest non-system turn.
+        // preserving duplicate-ID and cross-edit checks. The provider's
+        // binding rules need three more: every entry with a bound part, the
+        // entry the view says it was built through (bound parts generated
+        // after it are judged against this view), and the signed floor's
+        // entry, without which the floor covers nothing. A trailing system
+        // note also protects the newest non-system turn.
         let final_turn = entries
             .iter()
             .rev()
