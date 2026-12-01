@@ -713,6 +713,8 @@ interface V2ContextPass {
     refused: boolean;
     checkpointSequence?: number;
     checkpointCoveredThrough?: number;
+    /** The checkpoint whose required rebuild this pass carries, if any. */
+    instructionRebuildCheckpointID?: string;
     storageNoticeWake?: boolean;
     recoveredCheckpointID?: string;
     nativeReplayCheckpointID?: string;
@@ -3637,13 +3639,33 @@ async function setupContext(
                         "boundary_repair",
                     );
                 }
-                if (!rustModeModuleClient && cut)
+                if (!rustModeModuleClient && cut) {
                     pass.checkpointCoveredThrough =
                         await nativeFoldReplay?.coveredInstructionReclaimBoundary(
                             draft.sessionID,
                             cut,
                             reader,
                         );
+                    // The checkpoint replaced a record that could not say which
+                    // covered instruction rows the last request carried. Rebuild
+                    // with the proof a manual /compact gives, until a permitted
+                    // pass is served; a refused pass puts the request back.
+                    if (
+                        pass.checkpointCoveredThrough !== undefined &&
+                        (await nativeFoldReplay?.instructionRebuildDue(draft.sessionID, cut))
+                    ) {
+                        pass.instructionRebuildCheckpointID = cut.id;
+                        noteHostCheckpointCommit(draft.sessionID, {
+                            changed: true,
+                            previousCoverage: null,
+                        });
+                        requestPendingMaterialization(
+                            pendingMaterializationSessions,
+                            draft.sessionID,
+                            "host_compaction",
+                        );
+                    }
+                }
                 // Provider-native windows have already been selected by the host for
                 // this model. They need not carry the checkpoint id and must not be
                 // replaced with locally reconstructed history.
@@ -4344,6 +4366,22 @@ async function setupContext(
                 ) {
                     await nativeFoldReplay?.commitLegacyUpgrade(draft.sessionID, true);
                     await nativeFoldReplay?.commitEditedAdmission(draft.sessionID);
+                    if (pass.instructionRebuildCheckpointID) {
+                        try {
+                            await nativeFoldReplay?.completeInstructionRebuild(
+                                draft.sessionID,
+                                pass.instructionRebuildCheckpointID,
+                            );
+                        } catch (error) {
+                            // The need stays recorded, so the next pass rebuilds
+                            // once more; that costs a rewrite but loses nothing.
+                            sessionLog(
+                                draft.sessionID,
+                                "v2 host fold: required rebuild not recorded as done",
+                                error,
+                            );
+                        }
+                    }
                     if (db && hostFoldIdle) {
                         const meta = getOrCreateSessionMeta(db, draft.sessionID);
                         // Timers do not survive reloads. Recover an expired window
