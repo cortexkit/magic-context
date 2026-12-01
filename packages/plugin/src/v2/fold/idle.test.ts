@@ -115,6 +115,7 @@ test("a publication after 250 ms of idle nominates once, and a new turn cancels 
     f.idle.idle("s", "never", 10_000);
     f.idle.published("s", () => true);
     expect(f.calls).toHaveLength(1);
+    expect(f.calls[0]!.eligible()).toBe(true);
     f.idle.active("s");
     expect(f.calls[0]!.eligible()).toBe(false);
     f.idle.idle("s", "never", 10_350);
