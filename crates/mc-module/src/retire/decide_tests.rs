@@ -465,10 +465,8 @@ async fn an_agent_that_is_not_the_heir_leaves_the_chat_stored() {
             ("agent-other-heir", Resolution::Live),
         ],
         vec![(AGENT, Resolution::Live)],
-        vec![
-            (AGENT, Resolution::Merged("agent-loop".into())),
-            ("agent-loop", Resolution::Merged(AGENT.into())),
-        ],
+        // A loop of merges is not "another heir": it contradicts itself
+        // and decides nothing (closing_round_tests).
     ] {
         let f = fixture();
         f.stamp(RUNNER, HARNESS, GONE, HEIR);

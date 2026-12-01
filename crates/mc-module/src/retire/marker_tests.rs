@@ -1,7 +1,9 @@
-//! The guard that proves the delete: every text column of every row the
-//! delete covers carries a marker of one chat, the real retire runs, and
-//! then no table or column of either store holds the marker, apart from
-//! what is kept by rule (project property).
+//! The guard that proves the delete: every text column of the chat's rows
+//! in the `context.db` tables the delete removes rows from (and the excerpt
+//! of its kept classification items) carries a marker of one chat, the real
+//! retire runs, and then no table or column of either store, the full-text
+//! index's segment data included, holds the marker. BLOB columns and the
+//! chat's `sessions.db` state are not marked.
 
 use std::sync::Arc;
 
@@ -150,7 +152,7 @@ fn holding(conn: &Connection) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn no_marker_of_a_deleted_chat_is_left_in_either_store() {
+async fn no_marker_in_the_text_columns_of_the_chats_context_rows_is_left_in_either_store() {
     let dir = tempfile::tempdir().unwrap();
     let conn = store(dir.path());
     for session in [GONE, OTHER] {

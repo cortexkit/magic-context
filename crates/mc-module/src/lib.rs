@@ -139,6 +139,8 @@ pub mod routing;
 pub mod run_ends;
 pub mod runner_capabilities;
 pub mod search;
+/// One module process serves a store pair at a time.
+pub mod serving_lock;
 pub mod session;
 mod spoken;
 pub mod store;

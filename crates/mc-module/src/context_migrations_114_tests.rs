@@ -237,7 +237,10 @@ fn rollback_114_removes_the_table_its_fences_and_every_retire_record_and_nothing
     drop(conn);
 
     let start = std::time::Instant::now();
-    assert_eq!(rollback_context_114(&path).unwrap(), 1);
+    // The store records a deleted chat: the rollback runs only when that
+    // record is given up.
+    assert!(rollback_context_114(&path).is_err());
+    assert_eq!(rollback_context_114_with(&path, true).unwrap(), 1);
     eprintln!("Rollback 114 -> 113: {:?}", start.elapsed());
     let mut conn = Connection::open(&path).unwrap();
     let found = live_schema_version(&conn).unwrap();

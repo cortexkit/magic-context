@@ -188,6 +188,10 @@ impl Host for Arc<TestHost> {
         self.store.session_holders(session)
     }
 
+    fn unknown_session_tables(&self) -> Result<Vec<String>, String> {
+        self.store.unknown_tables()
+    }
+
     fn discard(&self, session_ref: String) -> crate::retire::Discarding {
         self.discarded.lock().unwrap().push(session_ref);
         let answer = self

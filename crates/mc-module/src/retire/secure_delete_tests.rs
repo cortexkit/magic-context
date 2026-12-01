@@ -1,8 +1,10 @@
-//! FTS5's `secure-delete` option for the message search index, measured for
-//! a decision (nothing in the product turns it on): whether a retire then
-//! leaves the deleted words in the index's segment data, what it costs the
-//! 300,000-row delete and ordinary indexing, and what it does to the
-//! index's stored format. Run in release with `--ignored --nocapture`.
+//! FTS5's `secure-delete` option for the message search index, measured
+//! three ways: never on, always on, and on only around a retire's removal
+//! of a chat's full-text rows, which is what the delete does
+//! ([`crate::retire::delete`]). It records whether the deleted words stay in
+//! the index's segment data, what each costs the 300,000-row delete and
+//! ordinary indexing, and what it does to the index's stored format. Run in
+//! release with `--ignored --nocapture`.
 
 use std::time::{Duration, Instant};
 

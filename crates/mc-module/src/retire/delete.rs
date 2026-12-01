@@ -165,12 +165,12 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
         .map_err(|error| format!("reading the session's fact ids: {error}"))?;
     if let Some(material) = material {
         // The deleted observations' copies held for memory sharing.
-        let (outbox, passed) = super::scrub::replica_copies(conn, &material.observations)
+        let copies = super::scrub::replica_copies(conn, &material.observations)
             .map_err(|error| format!("finding shared copies: {error}"))?;
         let cleared = batched(
             conn,
             "retire/replica_outbox",
-            &outbox,
+            &copies.published,
             &mut removed,
             |tx, rowid| {
                 tx.execute(
@@ -182,10 +182,25 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
                 .map_err(|e| e.to_string())
             },
         )?;
+        let unsent = batched(
+            conn,
+            "retire/replica_outbox_unsent",
+            &copies.unsent,
+            &mut removed,
+            |tx, rowid| {
+                tx.execute(
+                    "DELETE FROM replica_outbox
+                      WHERE rowid = ?1 AND state IN ('pending', 'sending') AND change <> 'delete'",
+                    [rowid],
+                )
+                .map(|n| n as u64)
+                .map_err(|e| e.to_string())
+            },
+        )?;
         let dropped = batched(
             conn,
             "retire/replica_passed",
-            &passed,
+            &copies.passed,
             &mut removed,
             |tx, rowid| {
                 tx.execute("DELETE FROM replica_passed WHERE rowid = ?1", [rowid])
@@ -193,7 +208,7 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
                     .map_err(|e| e.to_string())
             },
         )?;
-        removed.scrubbed += cleared + dropped;
+        removed.scrubbed += cleared + unsent + dropped;
         // Only now, with the facts gone and the excerpts cleared: a stage
         // that closed before this point is found here, and one that closes
         // later finds its material gone in its own closing transaction.

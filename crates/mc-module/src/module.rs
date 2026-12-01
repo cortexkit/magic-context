@@ -1300,10 +1300,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         })
     }
 
-    /// Delete retired agents' chat data ([`crate::retire`]): record which
-    /// agent each stored session belongs to once, then check every recorded
-    /// agent at start and whenever Entorhinal's agent-identity marker on
-    /// `bus` changes. Without `context.db` nothing runs. Keep the returned
+    /// Delete retired agents' chat data ([`crate::retire`]): check the
+    /// agents stamped at Setup and the retired agents Entorhinal lists, at
+    /// start and whenever Entorhinal's agent-identity marker on `bus`
+    /// changes; a retire proven by two answers reads the agent's chats from
+    /// Entorhinal then. Without `context.db` nothing runs. Keep the returned
     /// handle until shutdown to keep following the marker.
     pub fn spawn_retire(&self, bus: Arc<crate::bus::Bus>) -> Option<MarkerTask> {
         let retire = self.retire()?;

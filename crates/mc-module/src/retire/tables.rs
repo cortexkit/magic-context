@@ -17,10 +17,11 @@
 //! after the table whose trigger writes it. Publications come after the rows
 //! that hang off them, since those are found through them.
 //!
-//! The delete touches these tables and no others. A table in the schema
-//! with a column that names a chat that no list here names stops a retire:
-//! the chat is left stored ([`super::decide::unknown_tables`]), and a test
-//! fails until the table is named here with its reason.
+//! The delete touches these tables and no others. A table in a store that
+//! this build does not create, whatever its columns, stops a retire: the
+//! chat is left stored ([`super::decide::unknown_tables_in`], by exact name
+//! against the schema inventory). A table this build creates with a column
+//! that names a chat fails a test until it is named here with its reason.
 
 /// How the chat's rows of a table are found. The chat id alone decides,
 /// under every harness.
@@ -193,31 +194,5 @@ pub(crate) const KEPT: &[Kept] = &[
     Kept {
         name: "primers",
         reason: "promoted primers are project property; their source ids then point at nothing",
-    },
-];
-
-/// Tables with a column that names a chat that are neither deleted from nor
-/// kept as project property, because the retire owns them or handles them
-/// apart.
-pub(crate) const OTHER: &[Kept] = &[
-    Kept {
-        name: "session_agent",
-        reason: "the retire's own record of the agent each chat was stamped for; ids only",
-    },
-    Kept {
-        name: "retire_chats",
-        reason: "the retire's own record of what it decided for a chat id; ids only",
-    },
-    Kept {
-        name: "rescore_items",
-        reason: "the summary rescore's items; the chat's go with its rescore records (retire/rescore.rs)",
-    },
-    Kept {
-        name: "message_history_orphan_sweep",
-        reason: "a global sweep cursor that may name a chat id; no chat text",
-    },
-    Kept {
-        name: "message_time_backfill_state",
-        reason: "a global backfill cursor that may name a chat id; no chat text",
     },
 ];

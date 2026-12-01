@@ -813,6 +813,13 @@ impl Store {
 
     /// The chats this store holds with chat id `session`, under any runner
     /// and harness, in any per-session table: `(runner, harness)`.
+    /// The tables of this store that this build does not know, by exact name
+    /// ([`crate::retire::decide::unknown_tables_in`]).
+    pub(crate) fn unknown_tables(&self) -> Result<Vec<String>, String> {
+        crate::retire::decide::unknown_tables_in(&self.lock(), "sessions")
+            .map_err(|e| e.to_string())
+    }
+
     pub(crate) fn session_holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
         let connection = self.lock();
         let found = (|| {

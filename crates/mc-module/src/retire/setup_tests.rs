@@ -387,3 +387,17 @@ async fn an_unreadable_list_of_closed_chats_is_an_error_at_start() {
     let error = module.hold_closed_chats().unwrap_err();
     assert!(error.contains("could not be read"), "{error}");
 }
+
+/// A Setup whose agent Entorhinal answers gone (`context.session` refused
+/// `gone`) records no stamp for it, so no stamp ties a chat to an agent that
+/// no longer exists. The context answer is read once.
+#[tokio::test]
+async fn a_setup_for_an_agent_entorhinal_reports_gone_records_no_stamp() {
+    let f = Fixture::new();
+    f.client.answer("context.session", Err("gone"));
+    let module = f.module();
+    set_up(&module, "head-gone", Some(AGENT), "head").await;
+    flush(&module).await;
+    assert_eq!(f.client.asked("context.session"), 1);
+    assert_eq!(f.rows(), Vec::<(String, String, String)>::new());
+}

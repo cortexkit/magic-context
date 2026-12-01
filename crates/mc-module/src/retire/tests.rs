@@ -5,6 +5,8 @@
 mod calls_tests;
 #[path = "check_tests.rs"]
 mod check_tests;
+#[path = "closing_round_tests.rs"]
+mod closing_round_tests;
 #[path = "decide_tests.rs"]
 mod decide_tests;
 #[path = "delete_tests.rs"]

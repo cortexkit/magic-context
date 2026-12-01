@@ -81,36 +81,56 @@ pub(crate) fn observations(conn: &Connection, session: &str) -> rusqlite::Result
     .collect()
 }
 
-/// The copies of deleted observations held for memory sharing: the outbox
-/// rows already sent, whose snapshot (`frozen`) holds the row's text, and
-/// arrivals passed over (`replica_passed`), whose body does. Returns their
-/// `(table, rowid)`s. An outbox row still being sent keeps its snapshot,
-/// which a resend needs; it is cleared when its send settles. A tombstone
-/// (`change = 'delete'`) holds no text.
+/// The copies of the retired chat's shared observations that memory sharing
+/// holds: outbox rows whose message was sent (their snapshot is cleared),
+/// outbox rows whose fixed message is not yet confirmed sent, `pending` or
+/// `sending` (removed whole), and other computers' changes this computer
+/// passed over (removed).
+///
+/// An unconfirmed row is removed rather than sent: its observation is gone,
+/// and every such row was claimed or sent once before, so the stream subject
+/// of its observation is recorded and the observation's delete record, which
+/// the delete queued, is sent to it. A send already on the wire for it finds
+/// no row to settle when it returns.
+pub(crate) struct ReplicaCopies {
+    pub published: Vec<i64>,
+    pub unsent: Vec<i64>,
+    pub passed: Vec<i64>,
+}
+
 pub(crate) fn replica_copies(
     conn: &Connection,
     observations: &BTreeSet<String>,
-) -> rusqlite::Result<(Vec<i64>, Vec<i64>)> {
+) -> rusqlite::Result<ReplicaCopies> {
     if observations.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(ReplicaCopies {
+            published: Vec::new(),
+            unsent: Vec::new(),
+            passed: Vec::new(),
+        });
     }
     let ids = serde_json::to_string(observations).expect("ids are JSON");
-    let outbox = conn
-        .prepare(
+    let outbox = |states: &str| -> rusqlite::Result<Vec<i64>> {
+        conn.prepare(&format!(
             "SELECT rowid FROM replica_outbox
               WHERE global_id IN (SELECT value FROM json_each(?1))
-                AND state = 'published' AND change <> 'delete'
-                AND frozen IS NOT NULL AND frozen <> 'null'",
-        )?
+                AND state IN ({states}) AND change <> 'delete'
+                AND frozen IS NOT NULL AND frozen <> 'null'"
+        ))?
         .query_map([&ids], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect()
+    };
     let passed = conn
         .prepare(
             "SELECT rowid FROM replica_passed WHERE global_id IN (SELECT value FROM json_each(?1))",
         )?
         .query_map([&ids], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    Ok((outbox, passed))
+    Ok(ReplicaCopies {
+        published: outbox("'published'")?,
+        unsent: outbox("'pending', 'sending'")?,
+        passed,
+    })
 }
 
 fn key(session: &str) -> String {

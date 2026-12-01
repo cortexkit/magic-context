@@ -31,9 +31,11 @@ const ROLLBACK_USAGE: &str = "Usage: ck-mc rollback-context-113 --db PATH [--che
                               An older build can still replay a history block containing super summaries until that session's next full rebuild; the apps cannot name those texts until then.\n\
                               --check verifies the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it.\n\
                               Stop every program using the store before running this command.";
-const ROLLBACK_114_USAGE: &str = "Usage: ck-mc rollback-context-114 --db PATH [--check]\n\
+const ROLLBACK_114_USAGE: &str = "Usage: ck-mc rollback-context-114 --db PATH [--check] [--give-up-deleted-record]\n\
                               Downgrade context.db from schema 114 to 113, dropping the record of which agent each session belongs to; a 114 build records it again.\n\
                               Run it before rollback-context-113 when going back further.\n\
+                              It refuses while a retired agent's chat is being deleted: start this build first so it finishes.\n\
+                              It refuses when chats of retired agents were deleted, unless --give-up-deleted-record says that record may go; a deleted chat id could then be started again here.\n\
                               --check verifies the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it.\n\
                               Stop every program using the store before running this command.";
 
@@ -128,18 +130,27 @@ fn rollback_context_113(args: impl IntoIterator<Item = OsString>) -> Result<Stri
 fn rollback_context_114(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
     use mc_module::context_db;
 
+    let mut give_up_deleted = false;
+    let args: Vec<OsString> = args
+        .into_iter()
+        .filter(|arg| {
+            let flag = arg == "--give-up-deleted-record";
+            give_up_deleted |= flag;
+            !flag
+        })
+        .collect();
     let Some((path, check)) = rollback_args(args, ROLLBACK_114_USAGE)? else {
         return Ok(ROLLBACK_114_USAGE.into());
     };
     if check {
-        context_db::check_rollback_context_114(&path)
+        context_db::check_rollback_context_114_with(&path, give_up_deleted)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         Ok(format!(
             "{}: would downgrade schema 114 to 113 and drop session_agent",
             path.display()
         ))
     } else {
-        let dropped = context_db::rollback_context_114(&path)
+        let dropped = context_db::rollback_context_114_with(&path, give_up_deleted)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         // The stored memory contexts beside it lose the retire's mark too.
         let sessions = mc_module::storage_paths::store_path(&path)?;
@@ -362,6 +373,14 @@ async fn serve(
         .unwrap_or_else(|| DEFAULT_MODULE_ID.to_owned());
     let context_path = context_db_path().map_err(CliPathRefusal)?;
     let sessions_path = store_path(&context_path).map_err(CliPathRefusal)?;
+    // One process serves these stores: taken before either is opened, held
+    // until this process ends ([`mc_module::serving_lock`]).
+    let _serving = mc_module::serving_lock::acquire(&context_path, mc_module::serving_lock::WAIT_BOUND)
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "ck-mc: the serving lock is held by another process; this one does not serve");
+            error
+        })?;
     // With managed settings, a 0.49-shaped user file is converted once,
     // before ck-mc connects to the daemon or reads its settings.
     #[cfg(feature = "managed-settings")]
@@ -706,6 +725,77 @@ mod rollback_tests {
 mod tests {
     use super::CliPathRefusal;
     use super::{settle_retire_fence, ContextDb};
+
+    /// Every way into `ck-mc` that does not serve is named here; anything
+    /// else reaches `serve`, which takes the serving lock before it opens
+    /// either store. A new entry point fails this test until it is named as
+    /// not serving, or serves through `serve`; nothing but `serve` takes the
+    /// lock.
+    #[test]
+    fn only_serve_takes_the_serving_lock_and_it_does_so_before_opening_the_stores() {
+        const NOT_SERVING: &[&str] = &[
+            "lab",
+            // `lab history`
+            "history",
+            "rollback-context-114",
+            "rollback-context-113",
+            "doctor",
+            "tag-floor",
+            "--print-templates",
+            "--version",
+            "--print-fences",
+            "--print-tool-pins",
+            "rekey-runner",
+            "move-in",
+        ];
+        let source = include_str!("main.rs");
+        let body = |name: &str| {
+            let start = source
+                .find(&format!("fn {name}("))
+                .unwrap_or_else(|| panic!("no fn {name}"));
+            let end = source[start..]
+                .find("\n}\n")
+                .map_or(source.len(), |end| start + end);
+            &source[start..end]
+        };
+        // The literal arguments main and run_module_cli dispatch on.
+        let mut found = std::collections::BTreeSet::new();
+        for function in ["main", "run_module_cli"] {
+            let text = body(function);
+            for marker in ["OsStr::new(\"", "Some(\"", "arg == \""] {
+                let mut rest = text;
+                while let Some(at) = rest.find(marker) {
+                    rest = &rest[at + marker.len()..];
+                    let end = rest.find('"').unwrap();
+                    found.insert(rest[..end].to_owned());
+                    rest = &rest[end..];
+                }
+            }
+        }
+        let named: std::collections::BTreeSet<String> =
+            NOT_SERVING.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(
+            found, named,
+            "a new entry point must be named as not serving, or serve through serve()"
+        );
+        // serve takes the lock before it opens either store.
+        let serve = body("serve");
+        let lock = serve
+            .find("serving_lock::acquire")
+            .expect("serve takes the lock");
+        for open in ["open_context_db(", "Store::open("] {
+            assert!(
+                lock < serve.find(open).unwrap(),
+                "{open} before the serving lock"
+            );
+        }
+        assert_eq!(
+            source
+                .matches(concat!("serving_lock", "::acquire("))
+                .count(),
+            1
+        );
+    }
 
     /// A store with a chat being deleted whose fence lost a trigger, while
     /// another program holds its write lock: the fence can't be restored, so

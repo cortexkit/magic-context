@@ -106,9 +106,15 @@ const MIGRATIONS: &[Migration] = &[
 
 /// Check whether the offline rollback from schema 114 to 113 can run.
 pub fn check_rollback_context_114(path: &Path) -> Result<(), String> {
+    check_rollback_context_114_with(path, false)
+}
+
+/// [`check_rollback_context_114`]; `give_up_deleted` accepts losing the
+/// record of chats a retire deleted.
+pub fn check_rollback_context_114_with(path: &Path, give_up_deleted: bool) -> Result<(), String> {
     let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = conn.transaction().map_err(|error| error.to_string())?;
-    check_rollback_114(&tx)
+    check_rollback_114(&tx, give_up_deleted)
 }
 
 /// Downgrade an existing store from schema 114 to 113, returning the number
@@ -119,12 +125,24 @@ pub fn check_rollback_context_114(path: &Path) -> Result<(), String> {
 /// `schema_migrations_meta` (saved scrub ids). A 113 build reads none of
 /// them, and a later 114 build starts the feature afresh. Every program
 /// using the store must be stopped.
+///
+/// It refuses while a chat is being deleted: rolling back would drop the
+/// fence and the only record a later start finishes the delete from. With
+/// deleted chats on record it also refuses, unless `give_up_deleted` says
+/// that record may go ([`rollback_context_114_with`]): without it a deleted
+/// chat id could be started again on this computer.
 pub fn rollback_context_114(path: &Path) -> Result<i64, String> {
+    rollback_context_114_with(path, false)
+}
+
+/// [`rollback_context_114`]; `give_up_deleted` accepts losing the record of
+/// chats a retire deleted.
+pub fn rollback_context_114_with(path: &Path, give_up_deleted: bool) -> Result<i64, String> {
     let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|error| error.to_string())?;
-    check_rollback_114(&tx)?;
+    check_rollback_114(&tx, give_up_deleted)?;
     let rows = tx
         .query_row("SELECT count(*) FROM session_agent", [], |row| row.get(0))
         .map_err(|error| error.to_string())?;
@@ -154,7 +172,7 @@ pub fn rollback_context_114(path: &Path) -> Result<i64, String> {
     Ok(rows)
 }
 
-fn check_rollback_114(conn: &Connection) -> Result<(), String> {
+fn check_rollback_114(conn: &Connection, give_up_deleted: bool) -> Result<(), String> {
     let found = live_schema_version(conn).map_err(|error| error.to_string())?;
     if found != SESSION_AGENT_VERSION {
         return Err(format!("expected schema version 114, found {found}"));
@@ -171,6 +189,26 @@ fn check_rollback_114(conn: &Connection) -> Result<(), String> {
         if !has_table {
             return Err(format!("{table} is missing"));
         }
+    }
+    let count = |state: &str| -> Result<i64, String> {
+        conn.query_row(
+            "SELECT count(*) FROM retire_chats WHERE state = ?1",
+            [state],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())
+    };
+    let deleting = count("deleting")?;
+    if deleting > 0 {
+        return Err(format!(
+            "{deleting} chat(s) of a retired agent are being deleted; start this build so it finishes the delete, then roll back"
+        ));
+    }
+    let deleted = count("deleted")?;
+    if deleted > 0 && !give_up_deleted {
+        return Err(format!(
+            "{deleted} chat(s) of a retired agent were deleted on this computer; rolling back loses that record, and a deleted chat id could then be started again here. Pass --give-up-deleted-record to roll back anyway"
+        ));
     }
     Ok(())
 }

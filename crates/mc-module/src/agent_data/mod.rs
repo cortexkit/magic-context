@@ -113,19 +113,46 @@ pub fn switch_from_environment() -> bool {
 
 /// For the offline tools (`ck-mc move-in`, `ck-mc rekey-runner`): refuse
 /// when a move holds any of these sessions, named by harness and session
-/// id. Both tools rewrite rows every runner of the session shares, so any
-/// entry with that harness and session id refuses. The error line starts
-/// with the code and names the cut.
+/// id, or when a retire of its agent is deleting or deleted the chat id on
+/// this computer (read from `context.db` itself, so it holds with no module
+/// running). Both tools rewrite rows every runner of the session shares, so
+/// any entry with that harness and session id refuses. The error line
+/// starts with the code and names the cut, or the retire.
 pub fn refuse_offline<'a>(
     context_db: &Path,
     sessions: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Result<(), String> {
     let journal = Journal::load(journal::path(context_db));
+    let closed = closed_chats(context_db)?;
     for (harness, session) in sessions {
         journal
             .gate()
             .check_any_runner(harness, session)
             .map_err(|gated| gated.line())?;
+        if let Some(closed) = &closed {
+            if crate::retire::rows::closed_chat(closed, session).map_err(|e| e.to_string())? {
+                return Err(format!(
+                    "{SESSION_MOVED}: chat {harness}/{session} belonged to a retired agent whose data is deleted on this computer; it is not brought back"
+                ));
+            }
+        }
     }
     Ok(())
+}
+
+/// `context.db` opened read-only for the retire's record, or `None` when
+/// the store does not exist yet. A store that exists but cannot be read
+/// refuses: it may record any chat as deleted.
+fn closed_chats(context_db: &Path) -> Result<Option<rusqlite::Connection>, String> {
+    if !context_db.exists() {
+        return Ok(None);
+    }
+    rusqlite::Connection::open_with_flags(context_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map(Some)
+        .map_err(|error| {
+            format!(
+                "{SESSION_MOVING}: {}: the record of deleted chats could not be read: {error}",
+                context_db.display()
+            )
+        })
 }

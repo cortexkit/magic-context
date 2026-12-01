@@ -82,6 +82,8 @@ pub(crate) trait Host: Send + Sync + 'static {
     fn clear_sessions_db(&self, runner: &str, harness: &str, session: &str) -> Result<u64, String>;
     /// The chats with this id in `sessions.db`: `(runner, harness)`.
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String>;
+    /// The tables of `sessions.db` this build does not know.
+    fn unknown_session_tables(&self) -> Result<Vec<String>, String>;
     /// Ask Engram to discard this module's stream in a session
     /// (`session.discard {sessionRef}`): the reply's result, or the refusal.
     fn discard(&self, session_ref: String) -> Discarding;
@@ -554,7 +556,15 @@ impl<R: Registry, H: Host> Retire<R, H> {
         // The sighting stays: a chat a move holds is deleted by a later
         // `retired` answer in this process, and any other answer forgets it.
         let (predecessors, fleet_read) = match self.registry.gone_list().await {
-            Ok(gone) => (merged_into(&gone, agent), true),
+            Ok(gone) => match merged_into(&gone, agent) {
+                Ok(predecessors) => (predecessors, true),
+                Err(contradiction) => {
+                    // Identity evidence that contradicts itself proves
+                    // nothing about whose chats are whose.
+                    tracing::warn!(agent = %agent, %contradiction, "ck-mc: retire: Entorhinal's list of gone agents contradicts itself about a retired agent's merges; nothing is deleted for it this round");
+                    return;
+                }
+            },
             Err(_) => (Vec::new(), false),
         };
         let mut candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -594,6 +604,11 @@ impl<R: Registry, H: Host> Retire<R, H> {
             match self.retire_chat(agent, &session, &listed_harnesses).await {
                 Ok(Done::Settled) => {}
                 Ok(Done::Later) => settled = false,
+                Ok(Done::Contradicted) => {
+                    // The rest of the round deletes nothing either.
+                    settled = false;
+                    break;
+                }
                 Err(error) => {
                     settled = false;
                     tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: a retired agent's chat could not be dealt with; it is tried again at the next check");
@@ -613,21 +628,19 @@ impl<R: Registry, H: Host> Retire<R, H> {
     /// Whether agent `other` is now `agent`: Entorhinal answers it merged,
     /// directly or through a chain of merges, into `agent`. `None` when an
     /// answer could not be had (asked again in a later round).
-    async fn merged_into_agent(&self, other: &str, agent: &str) -> Option<bool> {
-        let mut current = other.to_owned();
-        let mut seen = HashSet::from([current.clone()]);
-        for _ in 0..MERGE_STEPS {
-            match self.registry.resolve(&current).await {
-                Resolution::Merged(into) if into == agent => return Some(true),
-                // A loop names no agent this one is.
-                Resolution::Merged(into) if !seen.insert(into.clone()) => return Some(false),
-                Resolution::Merged(into) => current = into,
-                Resolution::Failed(_) => return None,
-                Resolution::Live | Resolution::Unknown | Resolution::Deleted => return Some(false),
+    async fn merged_into_agent(&self, other: &str, agent: &str) -> Chain {
+        let mut chain = MergeChain::new(other, agent);
+        loop {
+            let current = chain.current().to_owned();
+            let fate = match self.registry.resolve(&current).await {
+                Resolution::Merged(into) => Fate::Merged(into),
+                Resolution::Failed(_) => Fate::Unanswered,
+                Resolution::Live | Resolution::Unknown | Resolution::Deleted => Fate::Other,
+            };
+            if let Some(end) = chain.step(fate) {
+                return end;
             }
         }
-        // A chain this long names no agent this one is.
-        Some(false)
     }
 
     /// Finish every delete a restart or an error cut off. A chat in
@@ -710,11 +723,16 @@ impl<R: Registry, H: Host> Retire<R, H> {
         let mut same = BTreeSet::new();
         for other in others {
             match self.merged_into_agent(&other, agent).await {
-                Some(true) => {
+                Chain::Reaches => {
                     same.insert(other);
                 }
-                Some(false) => {}
-                None => {
+                Chain::Elsewhere => {}
+                Chain::Contradiction(contradiction) => {
+                    self.host.release(session);
+                    tracing::warn!(agent = %agent, session = %session, other = %other, %contradiction, "ck-mc: retire: Entorhinal's answers about another agent a retired agent's chat names contradict themselves; nothing more is deleted for it this round");
+                    return Ok(Done::Contradicted);
+                }
+                Chain::Unanswered => {
                     // No answer about it today: nothing is decided, and a
                     // later round asks again.
                     self.host.release(session);
@@ -731,6 +749,16 @@ impl<R: Registry, H: Host> Retire<R, H> {
                 return Err(error);
             }
         };
+        // A table of sessions.db this build does not know may hold the chat's
+        // state, which its delete would leave behind.
+        let sessions_unknown = match self.host.unknown_session_tables() {
+            Ok(unknown) => !unknown.is_empty(),
+            Err(error) => {
+                self.host.release(session);
+                return Err(error);
+            }
+        };
+
         let decision = {
             let (session, agent) = (session.to_owned(), agent.to_owned());
             let listed = listed_harnesses.clone();
@@ -746,8 +774,12 @@ impl<R: Registry, H: Host> Retire<R, H> {
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(|e| e.to_string())?;
-                let decision = decide::decide(&tx, &session, &agent, &same, &listed, &held)
-                    .map_err(|e| e.to_string())?;
+                let decision = if sessions_unknown {
+                    decide::Decision::LeaveStored(decide::UNKNOWN_TABLE)
+                } else {
+                    decide::decide(&tx, &session, &agent, &same, &listed, &held)
+                        .map_err(|e| e.to_string())?
+                };
                 match decision {
                     decide::Decision::Delete => {
                         rows::begin_delete(&tx, &session, &agent, now)
@@ -881,30 +913,123 @@ pub(crate) fn discard_outcome(
 /// How many merges a chain from one agent to another may take.
 const MERGE_STEPS: usize = 8;
 
-/// The agents `gone` names as merged, directly or through a chain, into
-/// `agent`.
-fn merged_into(gone: &[(String, wire::ListedGone)], agent: &str) -> Vec<String> {
-    let mut found: BTreeSet<String> = BTreeSet::new();
-    let mut frontier = vec![agent.to_owned()];
-    for _ in 0..MERGE_STEPS {
-        let mut next = Vec::new();
-        for (id, why) in gone {
-            if let wire::ListedGone::Merged(into) = why {
-                if frontier.contains(into)
-                    && id != agent
-                    && usable_agent(id)
-                    && found.insert(id.clone())
-                {
-                    next.push(id.clone());
+/// One agent's fate, as one source of identity answers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Fate {
+    Merged(String),
+    /// Live, archived, unknown or retired on its own: not merged.
+    Other,
+    /// No usable answer.
+    Unanswered,
+}
+
+/// Where a chain of merges from one agent leads, relative to a retired one.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Chain {
+    /// It ends at the retired agent: that agent's rows are the retired one's.
+    Reaches,
+    /// It ends at another agent, or is longer than [`MERGE_STEPS`].
+    Elsewhere,
+    /// An answer was missing: ask again in a later round.
+    Unanswered,
+    /// It comes back to an agent it passed (a cycle): the evidence
+    /// contradicts itself and proves nothing, so the round deletes nothing
+    /// more.
+    Contradiction(String),
+}
+
+/// Following one chain of merges toward a retired agent, one answer at a
+/// time. The same walk serves the fleet list (whose chats are candidates)
+/// and `agent.resolve` (whose rows count as the retired agent's), so both
+/// sides treat a cycle alike.
+pub(crate) struct MergeChain {
+    agent: String,
+    current: String,
+    seen: HashSet<String>,
+    steps: usize,
+}
+
+impl MergeChain {
+    pub(crate) fn new(start: &str, agent: &str) -> Self {
+        Self {
+            agent: agent.to_owned(),
+            current: start.to_owned(),
+            seen: HashSet::from([start.to_owned()]),
+            steps: 0,
+        }
+    }
+
+    /// The agent whose fate is asked next.
+    pub(crate) fn current(&self) -> &str {
+        &self.current
+    }
+
+    /// Take the current agent's fate; `Some` once the chain has ended.
+    pub(crate) fn step(&mut self, fate: Fate) -> Option<Chain> {
+        match fate {
+            Fate::Merged(into) if into == self.agent => Some(Chain::Reaches),
+            Fate::Merged(into) if !self.seen.insert(into.clone()) => Some(Chain::Contradiction(
+                format!("the merges from {} come back to {into}", self.current),
+            )),
+            Fate::Merged(into) => {
+                self.steps += 1;
+                if self.steps >= MERGE_STEPS {
+                    return Some(Chain::Elsewhere);
                 }
+                self.current = into;
+                None
+            }
+            Fate::Other => Some(Chain::Elsewhere),
+            Fate::Unanswered => Some(Chain::Unanswered),
+        }
+    }
+}
+
+/// The agents `gone` names as merged, directly or through a chain, into
+/// `agent`: those whose chats a retire of `agent` covers. `Err` when the
+/// list contradicts itself: an agent listed twice with different fates,
+/// `agent` itself listed as merged, or a chain that cycles.
+pub(crate) fn merged_into(
+    gone: &[(String, wire::ListedGone)],
+    agent: &str,
+) -> Result<Vec<String>, String> {
+    let mut fates: HashMap<&str, &wire::ListedGone> = HashMap::new();
+    for (id, why) in gone {
+        if let Some(earlier) = fates.insert(id.as_str(), why) {
+            if earlier != why {
+                return Err(format!("{id} is listed with two fates"));
             }
         }
-        if next.is_empty() {
-            break;
-        }
-        frontier = next;
     }
-    found.into_iter().collect()
+    if matches!(fates.get(agent), Some(wire::ListedGone::Merged(_))) {
+        return Err(format!(
+            "{agent} is listed as merged although it was answered retired"
+        ));
+    }
+    let mut found = BTreeSet::new();
+    for (id, why) in &fates {
+        if !matches!(why, wire::ListedGone::Merged(_)) || *id == agent || !usable_agent(id) {
+            continue;
+        }
+        let mut chain = MergeChain::new(id, agent);
+        let end = loop {
+            let fate = match fates.get(chain.current()) {
+                Some(wire::ListedGone::Merged(into)) => Fate::Merged(into.clone()),
+                _ => Fate::Other,
+            };
+            if let Some(end) = chain.step(fate) {
+                break end;
+            }
+        };
+        match end {
+            Chain::Reaches => {
+                found.insert((*id).to_owned());
+            }
+            Chain::Contradiction(why) => return Err(why),
+            Chain::Elsewhere | Chain::Unanswered => {}
+        }
+    }
+    Ok(found.into_iter().collect())
 }
 
 /// How dealing with one chat ended.
@@ -913,6 +1038,9 @@ enum Done {
     Settled,
     /// A move holds it, or a move's prepare is working on it: later.
     Later,
+    /// Identity answers about it contradict themselves: this round deletes
+    /// nothing more.
+    Contradicted,
 }
 
 /// Record, once per loaded chat, which agent it belongs to: the agent the
@@ -1014,6 +1142,13 @@ impl Host for ModuleHost {
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
         match &self.store {
             Some(store) => store.session_holders(session),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    fn unknown_session_tables(&self) -> Result<Vec<String>, String> {
+        match &self.store {
+            Some(store) => store.unknown_tables(),
             None => Ok(Vec::new()),
         }
     }

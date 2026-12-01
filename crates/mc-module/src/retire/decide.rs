@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::Connection;
 
-use super::tables::{Scope, DELETED, KEPT, OTHER};
+use super::tables::{Scope, DELETED};
 use crate::move_batches::quoted;
 
 /// Why a chat was left stored. `ck doctor` shows these names to people, so
@@ -76,45 +76,46 @@ pub(crate) fn context_harnesses(
     Ok(found)
 }
 
-/// Whether a column names a chat: a column called `session`, or one whose
-/// name ends in `session_id`.
-pub(crate) fn names_a_chat(column: &str) -> bool {
-    column == "session" || column.ends_with("session_id")
+/// Every table this build creates in `store` (`context` or `sessions`),
+/// by exact name, with the full-text indexes' own shadow tables: the names
+/// of the schema inventory, which a test keeps equal to a fresh store's.
+pub(crate) fn known_tables(store: &str) -> BTreeSet<&'static str> {
+    const INVENTORY: &str = include_str!("../../testdata/retire-schema-inventory.txt");
+    INVENTORY
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            (fields.next() == Some(store))
+                .then(|| fields.next())
+                .flatten()
+        })
+        .collect()
 }
 
-/// The tables with a column that names a chat that the retire does not
-/// know: not deleted from, not named as kept, and not one of its own or
-/// handled apart ([`OTHER`]). A delete would leave their rows of the chat
-/// behind, so a chat is never deleted while one exists. Generated and
-/// hidden columns count.
-pub(crate) fn unknown_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+/// The tables of a store that this build does not know, by exact name,
+/// whatever their columns. A table this build does not know may hold a
+/// chat's rows, or a reference to them, that the delete would leave behind,
+/// so no chat is deleted from a store that has one ([`UNKNOWN_TABLE`]).
+/// SQLite's own tables (`sqlite_*`) are not the store's.
+pub(crate) fn unknown_tables_in(conn: &Connection, store: &str) -> rusqlite::Result<Vec<String>> {
+    let known = known_tables(store);
     let tables: Vec<String> = conn
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+        .prepare(
+            "SELECT name FROM main.sqlite_schema
+              WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+        )?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    let known = |name: &str| {
-        DELETED.iter().any(|table| table.name == name)
-            || KEPT.iter().any(|table| table.name == name)
-            || OTHER.iter().any(|table| table.name == name)
-            // A full-text index's own tables follow their index.
-            || ["message_history_fts_", "memories_fts_", "primers_fts_", "git_commits_fts_"]
-                .iter()
-                .any(|prefix| name.starts_with(prefix))
-    };
-    let mut unknown = Vec::new();
-    for table in tables {
-        if known(&table) {
-            continue;
-        }
-        let columns: Vec<String> = conn
-            .prepare("SELECT name FROM pragma_table_xinfo(?1)")?
-            .query_map([&table], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        if columns.iter().any(|column| names_a_chat(column)) {
-            unknown.push(table);
-        }
-    }
-    Ok(unknown)
+    Ok(tables
+        .into_iter()
+        .filter(|table| !known.contains(table.as_str()))
+        .collect())
+}
+
+/// [`unknown_tables_in`] for `context.db`.
+pub(crate) fn unknown_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    unknown_tables_in(conn, "context")
 }
 
 /// Every agent other than `agent` that a stamp or row of chat id `session`
