@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 const BEFORE: &str = "c49bea76bccb900d826cbbd9f38d8618a3f7f94dc1a79808d25b5f3ad51811fe";
 
 fn entry(ordinal: u64, text: &str) -> Entry {
-    let role = if ordinal % 3 == 0 {
+    let role = if ordinal.is_multiple_of(3) {
         Role::Assistant
     } else {
         Role::User

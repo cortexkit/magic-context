@@ -121,16 +121,6 @@ fn route(session: &str, agent: Option<&str>) -> Route {
     }
 }
 
-/// Set up a chat with no folder: Setup reads no memory context then.
-async fn set_up_folderless(module: &Module<Client>, session: &str, agent: Option<&str>) {
-    let route = Route {
-        workdir: None,
-        ..route(session, agent)
-    };
-    module.setup(route.clone(), request("head")).unwrap();
-    module.idle(&route.session).await.unwrap();
-}
-
 fn request(preset: &str) -> SetupRequest {
     SetupRequest::new(
         preset,

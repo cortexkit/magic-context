@@ -16,6 +16,9 @@ use crate::store::Store;
 /// An agent and the cursor of one of its pages.
 type PageKey = (String, Option<String>);
 
+/// A read of `agent.list`'s gone agents: the agents, or why it failed.
+type GoneList = Result<Vec<(String, ListedGone)>, String>;
+
 /// Entorhinal's answers, scripted per agent. A resolve answer list repeats
 /// its last answer once used up.
 #[derive(Default)]
@@ -24,7 +27,7 @@ pub(crate) struct Scripted {
     /// Pages by agent and cursor (`None` for the first page).
     pub pages: Mutex<HashMap<PageKey, Result<SessionsPage, String>>>,
     /// `agent.list`'s gone agents; unavailable unless a test sets it.
-    pub gone: Mutex<Option<Result<Vec<(String, ListedGone)>, String>>>,
+    pub gone: Mutex<Option<GoneList>>,
     pub sessions_calls: AtomicUsize,
     pub list_calls: AtomicUsize,
     pub resolves: AtomicUsize,
