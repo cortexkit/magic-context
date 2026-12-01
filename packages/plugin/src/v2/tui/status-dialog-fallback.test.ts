@@ -95,3 +95,24 @@ test("the text dialog carries the status a component dialog would have drawn", (
         ].join("\n"),
     );
 });
+
+test("OpenCode 2 text status explains how to remove instruction update rows", () => {
+    const detail = {
+        usagePercentage: 10,
+        inputTokens: 1_000,
+        contextLimit: 10_000,
+        historianRunning: false,
+        compartmentCount: 0,
+        memoryBlockCount: 0,
+        memoryCount: 0,
+        pendingOpsCount: 0,
+        lastTransformError: null,
+        checkpointInstructions: { rows: 2, tokens: 24 },
+    } as StatusDetail;
+    expect(statusText(detail)).toContain(
+        "Instructions: 2 update rows (about 24 tokens) since the last checkpoint. /compact removes them.",
+    );
+    expect(statusText({ ...detail, checkpointInstructions: { rows: 0, tokens: 0 } })).not.toContain(
+        "Instructions:",
+    );
+});

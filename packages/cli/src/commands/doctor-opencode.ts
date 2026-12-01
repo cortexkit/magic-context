@@ -53,6 +53,7 @@ import {
 } from "@magic-context/core/shared/opencode-db-path";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { ensureTuiPluginEntry } from "@magic-context/core/shared/tui-config";
+import { scanCheckpointInstructionEstimates } from "@magic-context/core/v2/checkpoint-instruction-status";
 import { parse, stringify } from "comment-json";
 import {
     isDevPathPluginEntry,
@@ -1349,6 +1350,36 @@ export async function runDoctor(
             "OpenCode session database not yet created (will be created on first OpenCode session)",
         );
     } else fail(openCodeDbCheck.message);
+
+    if (openCodeDbCheck.ok && storeGeneration === "v2") {
+        let hostDb: Database | undefined;
+        try {
+            hostDb = new Database(openCodeDbResolution.path, {
+                readonly: true,
+                fileMustExist: true,
+            });
+            const { sessions, skipped } = scanCheckpointInstructionEstimates(hostDb);
+            if (sessions.length > 0) {
+                log.info("OpenCode 2 sessions with instruction updates since the last checkpoint:");
+                for (const { id, title, rows, tokens } of sessions) {
+                    log.info(
+                        `  ${JSON.stringify(title || id)}: ${rows.toLocaleString()} update ${rows === 1 ? "row" : "rows"}, about ${tokens.toLocaleString()} tokens`,
+                    );
+                }
+                log.info(
+                    "  Run /compact in the listed session to remove its old instruction updates.",
+                );
+            }
+            if (skipped > 0)
+                log.info(
+                    `  Instruction-update estimate skipped ${skipped.toLocaleString()} unreadable ${skipped === 1 ? "session" : "sessions"}.`,
+                );
+        } catch {
+            // The ordinary store checks report accessibility; this estimate is optional.
+        } finally {
+            hostDb?.close();
+        }
+    }
 
     if (openCodeDbCheck.ok) {
         let markerDb: Database | null = null;
