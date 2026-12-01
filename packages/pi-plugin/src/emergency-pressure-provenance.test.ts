@@ -1,8 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
+import { sessionDecisionCalibration } from "@magic-context/core/features/magic-context/session-decision-calibration";
 import {
 	getOrCreateSessionMeta,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage-meta";
+import { queuePendingOp } from "@magic-context/core/features/magic-context/storage-ops";
+import { getTagsBySession } from "@magic-context/core/features/magic-context/storage-tags";
 import * as emergency from "@magic-context/core/hooks/magic-context/emergency-drop";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import {
@@ -53,7 +56,7 @@ function fixture(harness: "pi" | "omp", suffix: string, newestTokens: number) {
 		assistantToolCall("latest", "read", { path: "latest" }, 4),
 		toolResultMessage("latest", newest, 5),
 	];
-	async function pass(tokens = 0, prime = false) {
+	async function pass(tokens = 0, prime = false, requestModel = model) {
 		const raw = messages();
 		if (prime) raw.splice(-2);
 		const ctx = fakeContext(
@@ -68,7 +71,7 @@ function fixture(harness: "pi" | "omp", suffix: string, newestTokens: number) {
 			{ messages: raw } as never,
 			{
 				...ctx,
-				model,
+				model: requestModel,
 				getContextUsage: () => ({
 					tokens,
 					percent: (tokens / windowTokens) * 100,
@@ -123,6 +126,74 @@ function fixture(harness: "pi" | "omp", suffix: string, newestTokens: number) {
 		},
 	};
 }
+
+test("Pi main and OMP subagent plan with the switched model and retain its ratio", async () => {
+	const gpt = { ...model, id: "gpt-5" };
+	const claude = { ...model, id: "claude-opus-5" };
+	for (const harness of ["pi", "omp"] as const) {
+		const f = fixture(harness, "model-switch", 4_515);
+		const measure = spyOn(emergency, "measureEmergencyTag");
+		try {
+			f.register();
+			await f.pass(1_000, true, gpt);
+			updateSessionMeta(f.db, f.sessionId, {
+				lastObservedModelKey: "gateway/gpt-5",
+			});
+			sessionDecisionCalibration(f.db, f.sessionId, {
+				bustPermitted: true,
+				modelKey: "gateway/gpt-5",
+			});
+			const olderTool = getTagsBySession(f.db, f.sessionId).find(
+				(tag) => tag.type === "tool",
+			);
+			if (!olderTool) throw new Error("fixture must tag the older tool output");
+			queuePendingOp(f.db, f.sessionId, olderTool.tagNumber, "drop");
+			await f.pass(34_702, false, claude);
+			expect(f.plan).toHaveBeenCalled();
+			expect([
+				...new Set(measure.mock.calls.map((call) => call[2].toolsRatio)),
+			]).toEqual([1.551639]);
+			await f.pass(1_000, false, claude);
+			expect(sessionDecisionCalibration(f.db, f.sessionId)).toMatchObject({
+				modelKey: "gateway/claude-opus-5",
+				toolsRatio: 1.551639,
+			});
+			await f.pass(1_000, false, gpt);
+			expect(sessionDecisionCalibration(f.db, f.sessionId).toolsRatio).toBe(
+				0.84,
+			);
+		} finally {
+			measure.mockRestore();
+			f.close();
+		}
+	}
+});
+
+test("OMP first adoption uses the request model without waiting for its reply", async () => {
+	const f = fixture("omp", "model-first-adoption", 4_515);
+	const claude = { ...model, id: "claude-opus-5" };
+	try {
+		f.register();
+		await f.pass(1_000, true, claude);
+		updateSessionMeta(f.db, f.sessionId, {
+			lastObservedModelKey: "gateway/gpt-5",
+		});
+		expect(sessionDecisionCalibration(f.db, f.sessionId).modelKey).toBe(
+			"unknown/unknown",
+		);
+		const olderTool = getTagsBySession(f.db, f.sessionId).find(
+			(tag) => tag.type === "tool",
+		);
+		if (!olderTool) throw new Error("fixture must tag the older tool output");
+		queuePendingOp(f.db, f.sessionId, olderTool.tagNumber, "drop");
+		await f.pass(34_702, false, claude);
+		expect(sessionDecisionCalibration(f.db, f.sessionId).modelKey).toBe(
+			"gateway/claude-opus-5",
+		);
+	} finally {
+		f.close();
+	}
+});
 
 function plannedSize(plan: Parameters<typeof emergency.planEmergencyDrop>[0]) {
 	const added = plan.floorTags.reduce(

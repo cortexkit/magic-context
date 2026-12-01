@@ -5045,7 +5045,7 @@ export function registerPiContextHandler(
 				strictEntryIds,
 				alignedEntryIds,
 			);
-			const lkgModelKey = resolvePiContextModelKey(ctx) ?? null;
+			const lkgModelKey = deliveryModelKey ?? null;
 			const lkgContextModel = (ctx as { model?: { provider?: unknown } }).model;
 			const lkgProviderKey =
 				typeof lkgContextModel?.provider === "string"
@@ -5085,7 +5085,15 @@ export function registerPiContextHandler(
 						// releasing an empty transaction would let another writer win before
 						// this write. Subsequent tagging/materialization failures refuse the
 						// turn rather than rerunning already committed work.
-						return getOrCreateSessionMeta(options.db, sessionId);
+						const meta = getOrCreateSessionMeta(options.db, sessionId);
+						sessionDecisionCalibration(options.db, sessionId, {
+							modelKey: deliveryModelKey,
+							bustPermitted: false,
+							adoptOnModelSwitch: true,
+							bustReason: "model-switch",
+							onAdopt: (message) => sessionLog(sessionId, message),
+						});
+						return meta;
 					},
 					{
 						signal,
@@ -5393,7 +5401,7 @@ export function registerPiContextHandler(
 				}
 			}
 			const previousModelKey = liveModelBySession.get(sessionId);
-			const currentModelKey = resolvePiContextModelKey(ctx);
+			const currentModelKey = deliveryModelKey;
 			if (options.cacheTtlConfig !== undefined)
 				sessionMetaForUsage.cacheTtl = resolveSessionCacheTtl(
 					options.db,
@@ -6192,6 +6200,7 @@ export function registerPiContextHandler(
 				projectIdentity,
 				projectDirectory,
 				sessionMeta,
+				requestModelKey: deliveryModelKey,
 				effectiveSystemHash: systemHashForPass,
 				messages: event.messages,
 				lkgEntryIds: event.messages.map((message) =>
@@ -9327,6 +9336,7 @@ function maybeFireHistorian(args: {
 }
 interface RunPipelineArgs {
 	providerOverflowRecovery?: boolean;
+	requestModelKey?: string;
 	dropBranchEntries?: readonly unknown[];
 	evaluateHistorianBeforeReclaim?: (
 		result: Pick<
@@ -13164,13 +13174,14 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						: args.schedulerDecision === "execute"
 							? "execute"
 							: "unknown";
-	// Earlier reclaim decisions use the previously frozen ratio. Adopt only
-	// after work proves the Pi pass rebuilt; the next pass starts with the new ratio.
+	// A model switch has already adopted its ratio. For the same model, wait
+	// until work proves the pass rebuilt before updating the frozen policy.
 	const activeCalibration = sessionDecisionCalibration(
 		args.db,
 		args.sessionId,
 		{
 			bustPermitted: bustedThisPass,
+			modelKey: args.requestModelKey,
 			bustReason: calibrationBustReason,
 			onAdopt: (message) => sessionLog(args.sessionId, message),
 		},

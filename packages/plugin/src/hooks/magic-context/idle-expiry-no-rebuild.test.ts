@@ -29,6 +29,7 @@ import { resetLkgSlotsForTest } from "./lkg-slot";
 import { requestPendingMaterialization } from "./pending-materialization";
 import { bindSystemDateRequestIdentity, registerSystemDateRefresh } from "./system-date-refresh";
 import { createSystemPromptHashHandler } from "./system-prompt-hash";
+import * as tagOwnerWarmup from "./tag-owner-warmup";
 import { createTransform } from "./transform";
 
 const PREFIX_BOUND = { providerID: "anthropic", modelID: "claude-opus-5-5" };
@@ -66,6 +67,7 @@ const signatures = (messages: Message[]) =>
 interface SessionOptions {
     model?: Model;
     subagent?: boolean;
+    historianRunnable?: boolean;
 }
 
 /**
@@ -102,6 +104,7 @@ function session(host: (typeof HOSTS)[number], sessionId: string, options: Sessi
     const pending = new Set<string>();
     const historyRefreshSessions = new Set<string>();
     const systemPromptRefreshSessions = new Set<string>();
+    const liveModels = new Map([[sessionId, MODEL]]);
     registerSystemDateRefresh(historyRefreshSessions);
     const transform = createTransform({
         db,
@@ -111,10 +114,10 @@ function session(host: (typeof HOSTS)[number], sessionId: string, options: Sessi
         historyRefreshSessions,
         pendingMaterializationSessions: pending,
         lastHeuristicsTurnId: new Map(),
-        liveModelBySession: new Map([[sessionId, MODEL]]),
+        liveModelBySession: liveModels,
         protectedTokens: 2000,
         protectedTools: { bash: 0 },
-        historianRunnable: false,
+        historianRunnable: options.historianRunnable ?? false,
         directory,
         sessionDirectoryBySession: new Map([[sessionId, directory]]),
         ...(host === "opencode2"
@@ -148,6 +151,19 @@ function session(host: (typeof HOSTS)[number], sessionId: string, options: Sessi
     let clock = 1;
     return {
         db,
+        selectModel(model: Model) {
+            const user = source.findLast((message) => message.info.role === "user");
+            if (!user) throw new Error("no user message to select a model for");
+            if (host === "opencode2") {
+                user.info.model = MODEL;
+                liveModels.set(sessionId, model);
+            } else {
+                user.info.model = model;
+            }
+        },
+        routeTo(model: Model) {
+            liveModels.set(sessionId, model);
+        },
         user(text: string) {
             source.push({
                 info: {
@@ -330,7 +346,46 @@ it("OpenCode's listed calibration can adopt without a rebuild and the next defer
     expect(replay.bytes).toBe(execute.bytes);
 });
 
+it("OpenCode warms tag ownership with the new ratio on the switching pass", async () => {
+    const warmup = spyOn(tagOwnerWarmup, "waitForTagOwners").mockResolvedValue(true);
+    try {
+        for (const host of HOSTS) {
+            const id = `${host}-ratio-at-warmup`;
+            const s = session(host, id, {
+                model: { providerID: "gateway", modelID: "gpt-5" },
+                historianRunnable: true,
+            });
+            seed(s);
+            await s.pass();
+            expect(sessionDecisionCalibration(s.db, id).toolsRatio).toBe(0.84);
+            warmup.mockClear();
+            s.selectModel({ providerID: "gateway", modelID: "claude-opus-5" });
+            await s.pass();
+            expect(warmup.mock.calls.find((call) => call[1] === id)?.[2]).toBe(1.571778);
+            expect(sessionDecisionCalibration(s.db, id).toolsRatio).toBe(1.551639);
+        }
+    } finally {
+        warmup.mockRestore();
+    }
+});
+
 for (const host of HOSTS) {
+    it(`${host} switches ratios without rewriting a deferred subagent request`, async () => {
+        const id = `${host}-ratio-at-defer`;
+        const gpt = { providerID: "gateway", modelID: "gpt-5" };
+        const s = session(host, id, { model: gpt, subagent: true });
+        s.user("Inspect the reports");
+        const system = { text: "Stable system instructions", systemFirst: host === "opencode2" };
+        await s.pass(system);
+        sessionDecisionCalibration(s.db, id, { bustPermitted: true, modelKey: "gateway/gpt-5" });
+        const before = await s.pass(system);
+        s.routeTo({ providerID: "gateway", modelID: "claude-opus-5" });
+        const after = await s.pass(system);
+        expect(after.logs.join("\n")).toContain("rewrite permission: allowed=false");
+        expect(after.bytes).toBe(before.bytes);
+        expect(sessionDecisionCalibration(s.db, id).toolsRatio).toBe(1.551639);
+    });
+
     it(`${host}: an idle expiry below the execute threshold replays the request byte-identically and keeps queued drops queued`, async () => {
         const s = session(host, `idle-replay-${host}`);
         seed(s);
