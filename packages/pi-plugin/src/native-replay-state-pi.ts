@@ -138,6 +138,13 @@ export function applyNativeToolInputReplayPi(
 	args: ReplayArgs & {
 		changes: ReadonlyMap<number, ReadonlySet<string>>;
 		canApply: boolean;
+		/**
+		 * Dropped calls this pass kept in place with the arguments the model
+		 * wrote. Their native items keep the input the host gave them: the
+		 * removal decision recorded for such a call would no longer match the
+		 * call its message still carries.
+		 */
+		keptRealArgumentCalls?: ReadonlySet<string>;
 	},
 	saved: ReadonlyMap<string, string>,
 ): number {
@@ -164,6 +171,7 @@ export function applyNativeToolInputReplayPi(
 		for (const call of calls) {
 			const input = saved.get(call.id as string);
 			if (input === undefined) continue;
+			if (args.keptRealArgumentCalls?.has(call.id as string)) continue;
 			const parsed: unknown = JSON.parse(input);
 			if (!isRecord(parsed))
 				throw new Error("Invalid persisted native tool input");
@@ -362,6 +370,49 @@ export function preparePiToolRemovalChecks(args: {
 	// tags.tool_owner_message_id. Batch authorization uses only toolCall.id, so
 	// repeated IDs need per-call checks to avoid sharing one message's permission.
 	if (requested.length) args.prepare(requested);
+}
+
+/**
+ * Whether a removal of the call's tool pair is recorded: in `saved` (the
+ * session's recorded native tool inputs, as this pass read them) or in the
+ * removal batch this pass has open over `saved`, whose records are written
+ * before the batch ends but reach `saved` only after it. Reads nothing from
+ * the store.
+ */
+export function hasRecordedPiToolRemoval(args: {
+	db: ContextDatabase;
+	sessionId: string;
+	callId: string;
+	saved: ReadonlyMap<string, string> | undefined;
+}): boolean {
+	if (!args.saved) return false;
+	const batch = removalBatches.get(args.db)?.get(args.sessionId);
+	if (
+		batch?.saved === args.saved &&
+		batch.planned.get(args.callId) === NATIVE_TOOL_REMOVAL_MARKER
+	)
+		return true;
+	return args.saved.get(args.callId) === NATIVE_TOOL_REMOVAL_MARKER;
+}
+
+/**
+ * What authorizePiToolRemoval would answer for a call, without recording a
+ * removal. Measuring a candidate for a drop asks this: only a drop that is
+ * actually chosen records its removal, because later passes replay a recorded
+ * removal into the call's native history item even while the call is still
+ * in the request. A write that would fail is not foreseen here; the chosen
+ * drop then finds it and leaves the call as it is.
+ */
+export function probePiToolRemoval(args: {
+	db: ContextDatabase;
+	sessionId: string;
+	callId: string;
+	saved: ReadonlyMap<string, string> | undefined;
+	canApply: boolean;
+}): boolean {
+	if (!args.saved) return false;
+	if (hasRecordedPiToolRemoval(args)) return true;
+	return args.canApply;
 }
 
 /** Freeze structural removal before touching either half of a Pi tool arc. */

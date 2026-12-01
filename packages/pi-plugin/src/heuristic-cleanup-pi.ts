@@ -99,8 +99,6 @@ const DEDUP_SAFE_TOOLS = new Set([
 ]);
 
 export interface PiHeuristicCleanupConfig {
-	/** Bulk-freeze native removal decisions before measuring the active wire tools. */
-	prepareToolRemovalMeasurements?: (callIds: readonly string[]) => void;
 	protectedTools?: Readonly<Record<string, number>>;
 	protectedToolTags?: ReadonlySet<number>;
 	protectedTags: number;
@@ -538,21 +536,8 @@ export function applyPiHeuristicCleanup(
 		);
 		const calibration =
 			emergency.fitCalibration ?? sessionDecisionCalibration(db, sessionId);
-		const tPrepare = performance.now();
-		// Measurement requests removal authorization even for retained skeletons.
-		// Prepare precisely those active, visible calls, preserving tag order and
-		// the existing freeze-before-wire-edit rule without per-call envelope CAS.
-		config.prepareToolRemovalMeasurements?.(
-			tags.flatMap((tag) =>
-				tag.status === "active" &&
-				tag.type === "tool" &&
-				tag.messageId &&
-				targets.get(tag.tagNumber)?.measureReclaim
-					? [tag.messageId]
-					: [],
-			),
-		);
-		logStep("prepareNativeRemovals", tPrepare);
+		// Measuring a call does not record its removal (measureReclaim asks
+		// without recording); only the drops chosen below record theirs.
 		const tMeasure = performance.now();
 		const activeTags = tags
 			.filter((t) => t.status === "active")

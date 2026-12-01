@@ -176,6 +176,18 @@ export function createPiTranscript(
 		preserveReasoningToolArcs?: boolean;
 		/** Gate first structural application for every arc, including calls without native envelopes. */
 		authorizeToolRemoval?: (callId: string) => boolean | "defer";
+		/**
+		 * What authorizeToolRemoval would answer, without recording a removal.
+		 * Measuring drop candidates asks this; without it they ask
+		 * authorizeToolRemoval.
+		 */
+		probeToolRemoval?: (callId: string) => boolean | "defer";
+		/**
+		 * Whether a dropped call that this pass keeps in place keeps the
+		 * arguments the model wrote (see TranscriptPart.keepsRealArgumentsWhenKept).
+		 * Asked per call id when the drop renders.
+		 */
+		keptCallKeepsRealArguments?: (callId: string) => boolean;
 		/** Optional bulk persistence of the same decisions requested during measurement. */
 		authorizeToolRemovals?: (callIds: readonly string[]) => void;
 		/**
@@ -216,6 +228,11 @@ export function createPiTranscript(
 	 * through a transcript part setter.
 	 */
 	getToolInputChanges(): ReadonlyMap<number, ReadonlySet<string>>;
+	/**
+	 * Ids of the dropped calls this pass kept in place with the arguments the
+	 * model wrote, so the native replay stage leaves their native items alone.
+	 */
+	getKeptRealArgumentCalls(): ReadonlySet<string>;
 	/** Splice emptied tool messages only after the caller captures positional stable IDs. */
 	finalizeToolRemovals(): void;
 	/** Prepare native removal decisions with one message walk, in tag order. */
@@ -227,6 +244,14 @@ export function createPiTranscript(
 	toolRemovals.set(working, removals);
 	if (options.authorizeToolRemoval)
 		toolRemovalAuthorization.set(working, options.authorizeToolRemoval);
+	if (options.probeToolRemoval)
+		toolRemovalProbe.set(working, options.probeToolRemoval);
+	const keptRealArgumentCalls = new Set<string>();
+	if (options.keptCallKeepsRealArguments)
+		keptCallArguments.set(working, {
+			keep: options.keptCallKeepsRealArguments,
+			calls: keptRealArgumentCalls,
+		});
 	if (options.imageTokens) imageTokenCost.set(working, options.imageTokens);
 	const emptyRemovedMessages = new Set<unknown>();
 	const toolInputChanges = new Map<number, Set<string>>();
@@ -355,6 +380,9 @@ export function createPiTranscript(
 		},
 		getToolInputChanges(): ReadonlyMap<number, ReadonlySet<string>> {
 			return toolInputChanges;
+		},
+		getKeptRealArgumentCalls(): ReadonlySet<string> {
+			return keptRealArgumentCalls;
 		},
 	};
 }
@@ -893,8 +921,28 @@ function createPiAssistantPart(
 				return false;
 			return toolRemovalAuthorization.get(working)?.(part.id) ?? true;
 		},
+		wouldRemove(): boolean | "defer" {
+			const message = working[messageIndex] as PiAssistantMessage;
+			const part = message.content[partIndex];
+			if (
+				part?.type !== "toolCall" ||
+				!canRemoveNativeToolCall(message, part.id)
+			)
+				return false;
+			const ask =
+				toolRemovalProbe.get(working) ?? toolRemovalAuthorization.get(working);
+			return ask?.(part.id) ?? true;
+		},
 		remove(): boolean {
 			return markToolRemoval(working, messageIndex, partIndex);
+		},
+		keepsRealArgumentsWhenKept(): boolean {
+			const kept = keptCallArguments.get(working);
+			if (id === undefined || kept?.keep(id) !== true) return false;
+			// Noted so the native replay stage keeps this call's native item as
+			// the host gave it, matching the arguments its message keeps.
+			kept.calls.add(id);
+			return true;
 		},
 		// Replace this assistant part's content with a sentinel placeholder.
 		//
@@ -1113,6 +1161,20 @@ function extractStableId(
 // Part proxies keep positional indices until commit; splicing earlier would retarget later mutations.
 const toolRemovals = new WeakMap<PiAgentMessage[], Map<number, Set<number>>>();
 const toolRemovalAuthorization = new WeakMap<
+	PiAgentMessage[],
+	(callId: string) => boolean | "defer"
+>();
+/**
+ * Per-transcript rule for dropped calls kept in place (createPiTranscript's
+ * keptCallKeepsRealArguments), and the calls this pass kept with the
+ * arguments the model wrote.
+ */
+const keptCallArguments = new WeakMap<
+	PiAgentMessage[],
+	{ keep: (callId: string) => boolean; calls: Set<string> }
+>();
+/** Per-transcript answer of toolRemovalAuthorization that records nothing. */
+const toolRemovalProbe = new WeakMap<
 	PiAgentMessage[],
 	(callId: string) => boolean | "defer"
 >();

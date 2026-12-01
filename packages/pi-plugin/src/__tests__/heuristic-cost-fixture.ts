@@ -12,7 +12,8 @@ import { tagTranscript } from "@magic-context/core/shared/tag-transcript";
 import { applyPiHeuristicCleanup } from "../heuristic-cleanup-pi";
 import {
 	authorizePiToolRemoval,
-	preparePiToolRemovalMeasurements,
+	probePiToolRemoval,
+	withPiToolRemovalBatch,
 } from "../native-replay-state-pi";
 import { getPiTagSnapshot } from "../tag-snapshot-pi";
 import {
@@ -106,16 +107,14 @@ export function runHeuristicCostFixture() {
 						canApply: true,
 					}),
 				),
-			authorizeToolRemovals: (callIds) =>
-				time("prepareNativeRemovals", () =>
-					preparePiToolRemovalMeasurements({
-						db,
-						sessionId,
-						callIds,
-						saved,
-						canApply: true,
-					}),
-				),
+			probeToolRemoval: (callId) =>
+				probePiToolRemoval({
+					db,
+					sessionId,
+					callId,
+					saved,
+					canApply: true,
+				}),
 		});
 		const tagger = createTagger();
 		tagger.initFromDb(sessionId, db);
@@ -123,9 +122,11 @@ export function runHeuristicCostFixture() {
 		const prepare = db.prepare.bind(db);
 		const exec = db.exec.bind(db);
 		let transactions = 0;
+		let savepoints = 0;
 		let autocommitDocumentWrites = 0;
 		db.exec = (sql) => {
 			if (/^BEGIN/i.test(sql)) transactions++;
+			if (/^SAVEPOINT/i.test(sql)) savepoints++;
 			return exec(sql);
 		};
 		db.prepare = ((sql: string) => {
@@ -174,30 +175,39 @@ export function runHeuristicCostFixture() {
 			if (drop) target.drop = () => time("dropTargets", drop);
 		}
 		const tags = time("tagSnapshot", () => getPiTagSnapshot(db, sessionId));
+		// The context handler runs cleanup inside one write transaction with a
+		// removal batch (applyToolRemovalGroup), so the removals the chosen drops
+		// record merge into one native document write.
 		const result = time("cleanup", () =>
-			applyPiHeuristicCleanup(
-				sessionId,
-				db,
-				targets,
-				messages,
-				{
-					protectedTags: 0,
-					prepareToolRemovalMeasurements:
-						transcript.prepareToolRemovalMeasurements,
-					protectedCutoff: 50_871,
-					protectedToolTags: new Set(
-						Array.from({ length: 82 }, (_, i) => 50_049 + i),
-					),
-					staleReduceStripEnabled: true,
-					emergency: {
-						currentTotalInputTokens: 320_874,
-						ceilingTokens: 281_250,
-						usagePercentage: 85.6,
-						passAlreadyPriced: true,
-					},
-				},
-				tags.filter((tag) => tag.status === "active"),
-			),
+			db
+				.transaction(() =>
+					withPiToolRemovalBatch({ db, sessionId, saved }, (flush) => {
+						const cleaned = applyPiHeuristicCleanup(
+							sessionId,
+							db,
+							targets,
+							messages,
+							{
+								protectedTags: 0,
+								protectedCutoff: 50_871,
+								protectedToolTags: new Set(
+									Array.from({ length: 82 }, (_, i) => 50_049 + i),
+								),
+								staleReduceStripEnabled: true,
+								emergency: {
+									currentTotalInputTokens: 320_874,
+									ceilingTokens: 281_250,
+									usagePercentage: 85.6,
+									passAlreadyPriced: true,
+								},
+							},
+							tags.filter((tag) => tag.status === "active"),
+						);
+						flush();
+						return cleaned;
+					}),
+				)
+				.immediate(),
 		);
 		time("commit", () => {
 			transcript.commit();
@@ -220,6 +230,7 @@ export function runHeuristicCostFixture() {
 			root,
 			steps,
 			transactions,
+			savepoints,
 			autocommitDocumentWrites,
 			result,
 			hashes: {

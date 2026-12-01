@@ -112,7 +112,19 @@ export function applyNewToolDrop(
     return plan.apply();
 }
 
-/** Choose the frozen replay mode without editing bytes or the live removal batch. */
+/**
+ * Choose the frozen replay mode without editing bytes.
+ *
+ * Without `prepare` the plan only estimates: it records nothing. With
+ * `prepare`, the drop is admitted first (`prepareDrop`, which records
+ * nothing), and a pair the plan removes is then prepared for removal
+ * (`prepareRemoval`, which on Pi records the removal decision in the live
+ * removal batch and refuses the drop when it cannot). A pair the plan keeps is
+ * never prepared for removal: a recorded removal would be replayed into the
+ * kept call's native history item, so its native input would no longer match
+ * the call its message still carries. Whether the pair could be removed is
+ * asked without recording anything (`cannotRemove`).
+ */
 function planNewToolDrop(
     target: TagTarget | undefined,
     options: { inWindow: boolean; keepSkeleton?: boolean },
@@ -144,6 +156,7 @@ function planNewToolDrop(
             }),
         };
     }
+    if (prepare && target.prepareRemoval?.() === false) return undefined;
     return {
         mode: "full",
         apply: () => {
@@ -331,10 +344,6 @@ export function prepareLegacyToolSkeletonConversions(
         });
     };
     const rows = readRows(db);
-    // Hosts may batch the removal authorizations requested by cannotRemove().
-    // Preparation does not replace the per-target cannotRemove() checks that
-    // decide whether each conversion must retain the tool call.
-    options.prepareRemovals?.(rows);
     const converted = new Map<number, ConvertedToolDropMode>();
     for (const row of rows) {
         const target = targets.get(row.tagNumber);
@@ -354,6 +363,21 @@ export function prepareLegacyToolSkeletonConversions(
         }
         converted.set(row.tagNumber, mode);
     }
+    // Hosts may record in one batch the removal of every candidate that stays
+    // or becomes a `full` drop (on Pi only calls the batch can authorize by
+    // id: unique, complete, not beside reasoning). A candidate this pass keeps
+    // in place as a skeleton is left out: on Pi a recorded removal is replayed
+    // into the call's native history item on every later pass, which would
+    // then no longer match the real arguments its message keeps. One kept call
+    // is still recorded: a `full` row whose removal would leave the request
+    // ending on the assistant turn stays `full`, and the replay keeps it in
+    // place; its record is the one the replay itself writes before it checks
+    // the conversation end (see buildAggregateTarget's drop()). The decisions
+    // above ask only questions that record nothing, so recording afterwards
+    // does not change them.
+    options.prepareRemovals?.(
+        rows.filter((row) => converted.get(row.tagNumber) !== "skeleton_real"),
+    );
     return {
         converted,
         isCurrent: (connection: ContextDatabase) => {
@@ -428,7 +452,6 @@ export function prepareAgedToolSkeletonConversions(
         return { window, rows };
     };
     const snapshot = readRows(db);
-    options.prepareRemovals?.(snapshot.rows);
     const converted = new Map<number, ConvertedToolDropMode>();
     const plannedRemovals = new Set<unknown>();
     for (const row of snapshot.rows) {
@@ -439,6 +462,8 @@ export function prepareAgedToolSkeletonConversions(
             target?.identityRepairProtected
         )
             continue;
+        // Admission only: it records nothing, because the checks below may
+        // still keep the call in place.
         if (target?.canDrop?.() !== true || target.prepareDrop?.() === false) continue;
         if (target.requiresToolArcSkeleton) {
             const owners = target.mutationParts
@@ -461,6 +486,20 @@ export function prepareAgedToolSkeletonConversions(
             continue;
         converted.set(row.tagNumber, "full");
         target.notePlannedRemoval?.(plannedRemovals);
+    }
+    // Record the removal of exactly the skeletons this pass retires, in tag
+    // order: first the host's batch, then each target. A skeleton that stays
+    // gets no record; on Pi a recorded removal is replayed into the call's
+    // native history item on every later pass, so a call still in the request
+    // would carry an input its message does not. A target whose record cannot
+    // be written stays a skeleton, as it did when this was asked before the
+    // decision. Later candidates were checked as if it were removed; the only
+    // effect is that one of them may stay a skeleton too.
+    const retired = snapshot.rows.filter((row) => converted.has(row.tagNumber));
+    options.prepareRemovals?.(retired);
+    for (const row of retired) {
+        const target = targets.get(row.tagNumber);
+        if (target?.prepareRemoval?.() === false) converted.delete(row.tagNumber);
     }
     return {
         converted,
@@ -645,6 +684,7 @@ export function applyPendingOperations(
                                 // Superseded edit/write: compress to a filePath-preserving
                                 // marker even when the tag is inside the recent skeleton
                                 // window. Freeze the chosen render mode for later replay.
+                                // The call stays in place, so no removal is prepared for it.
                                 const strip = target?.hasAttachments?.() === true;
                                 if (
                                     target?.canDrop?.() === false ||

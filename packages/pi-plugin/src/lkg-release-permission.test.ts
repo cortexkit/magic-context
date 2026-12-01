@@ -88,7 +88,13 @@ for (const failure of [
 				assistantToolCall(
 					`call-${i}`,
 					"Read",
-					{ path: `file-${i}`, padding: "x".repeat(1000) },
+					// The drop batch case needs drops that remove their pairs, since
+					// a new drop records a removal only for a pair it removes; a drop
+					// of a call this small inside the newest calls keeps it in place.
+					{
+						path: `file-${i}`,
+						padding: "x".repeat(failure === "drop batch" ? 2000 : 1000),
+					},
 					4 + i * 2,
 				),
 				toolResultMessage(`call-${i}`, "result ".repeat(1000), 5 + i * 2),
@@ -241,12 +247,18 @@ for (const failure of [
 			const released = await pass("release", rebuiltRaw, 76);
 			if (failure.endsWith("drop batch")) {
 				// The permitted rebuild retries all rolled-back permissions and drops.
+				const dropped = getTagsBySession(db, sessionId).filter(
+					(tag) => tag.type === "tool" && tag.status === "dropped",
+				);
+				expect(dropped.map((tag) => tag.dropMode)).toEqual([
+					"full",
+					"full",
+					"full",
+					"full",
+				]);
 				expect(
-					getTagsBySession(db, sessionId).filter(
-						(tag) => tag.type === "tool" && tag.status === "dropped",
-					),
-				).toHaveLength(4);
-				expect(getNativeReplayState(db, sessionId).toolInputs.size).toBe(4);
+					[...getNativeReplayState(db, sessionId).toolInputs.keys()].sort(),
+				).toEqual(dropped.map((tag) => tag.messageId).sort());
 			}
 			const releaseGate = gate;
 			expect(decisions.getPendingPi(sessionId)?.lkgFrozenReleaseReason).toBe(

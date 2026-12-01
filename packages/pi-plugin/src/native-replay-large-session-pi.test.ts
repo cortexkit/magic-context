@@ -12,6 +12,7 @@ import {
 	authorizePiToolRemoval,
 	preparePiToolRemovalChecks,
 	preparePiToolRemovalMeasurements,
+	probePiToolRemoval,
 } from "./native-replay-state-pi";
 import {
 	assistantMessage,
@@ -47,6 +48,16 @@ function replay(batch: boolean, count: number, rejectWrites = false) {
 			{
 				authorizeToolRemoval: (callId) =>
 					authorizePiToolRemoval({
+						db,
+						sessionId,
+						callId,
+						saved,
+						canApply: true,
+					}),
+				// The handler asks whether a call could be removed without
+				// recording anything; only the removal itself records.
+				probeToolRemoval: (callId) =>
+					probePiToolRemoval({
 						db,
 						sessionId,
 						callId,

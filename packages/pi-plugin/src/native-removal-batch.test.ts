@@ -14,6 +14,7 @@ import { tagTranscript } from "@magic-context/core/shared/tag-transcript";
 import { NATIVE_TOOL_REMOVAL_MARKER } from "./native-replay-pi";
 import {
 	authorizePiToolRemoval,
+	probePiToolRemoval,
 	withPiToolRemovalBatch,
 } from "./native-replay-state-pi";
 import {
@@ -112,6 +113,10 @@ function fixture(legacy = false) {
 					callId,
 					canApply: true,
 				}),
+			// As the context handler does: a drop asks whether a call could be
+			// removed without recording a removal, so a call it keeps records none.
+			probeToolRemoval: (callId) =>
+				probePiToolRemoval({ db, sessionId, saved, callId, canApply: true }),
 		},
 	);
 	const tagger = createTagger();
@@ -171,9 +176,21 @@ it("batched queued drops preserve exact native document and provider request byt
 			expect(batched.raw()).toBe(old.raw());
 			expect(batched.request()).toBe(old.request());
 			expect(getPendingOps(batched.db, sessionId)).toHaveLength(0);
-			expect(getNativeReplayState(batched.db, sessionId).toolInputs.size).toBe(
-				legacy ? 70 : 71,
+			// The newest calls with small inputs are kept in place with their real
+			// arguments; only the calls the drops remove have a removal recorded.
+			const tools = getTagsBySession(batched.db, sessionId).filter(
+				(tag) => tag.type === "tool",
 			);
+			const kept = tools.filter((tag) => tag.dropMode === "skeleton_real");
+			const removed = tools.filter((tag) => tag.dropMode === "full");
+			expect(kept.length + removed.length).toBe(70);
+			const inputs = getNativeReplayState(batched.db, sessionId).toolInputs;
+			for (const tag of kept)
+				expect(inputs.get(tag.messageId)).not.toBe(NATIVE_TOOL_REMOVAL_MARKER);
+			for (const tag of removed)
+				expect(inputs.get(tag.messageId)).toBe(NATIVE_TOOL_REMOVAL_MARKER);
+			// The non-legacy document also holds an unrelated recorded input ("2").
+			expect(inputs.size).toBe(legacy ? 50 : 51);
 		} finally {
 			old.db.close();
 			batched.db.close();
@@ -189,6 +206,35 @@ it("a queued-drop lane merges native markers once across operation chunks", () =
 		expect(merge).toHaveBeenCalledTimes(1);
 	} finally {
 		merge.mockRestore();
+		lane.db.close();
+	}
+});
+
+it("outside a removal batch, a new drop whose removal cannot be recorded stays queued, and a kept one applies", () => {
+	const lane = fixture(true);
+	try {
+		lane.db.exec(
+			"CREATE TRIGGER reject_native BEFORE UPDATE OF trailing_blank_decisions ON session_meta BEGIN SELECT RAISE(ABORT, 'rejected'); END",
+		);
+		lane.apply();
+		const tools = getTagsBySession(lane.db, sessionId).filter(
+			(tag) => tag.type === "tool",
+		);
+		const kept = tools.filter((tag) => tag.dropMode === "skeleton_real");
+		const queued = new Set(
+			getPendingOps(lane.db, sessionId).map((op) => op.tagId),
+		);
+		// A call kept in place needs no removal record, so its drop applies.
+		expect(kept.length).toBeGreaterThan(0);
+		for (const tag of kept) expect(tag.status).toBe("dropped");
+		// A drop that would remove its pair is refused before it is stored.
+		const rest = tools.filter((tag) => tag.dropMode !== "skeleton_real");
+		expect(rest.length).toBeGreaterThan(0);
+		for (const tag of rest) {
+			expect(tag.status).toBe("active");
+			expect(queued.has(tag.tagNumber)).toBe(true);
+		}
+	} finally {
 		lane.db.close();
 	}
 });

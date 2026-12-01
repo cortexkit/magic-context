@@ -366,8 +366,18 @@ export type TagTarget = {
     /** Non-mutating: would drop()/truncate() actually reclaim bytes? Tool
      * targets only; absent on message/file targets. */
     canDrop?: () => boolean;
-    /** Prepare durable host removal authorization; false defers the new drop without changing bytes. */
+    /**
+     * Admission for a new drop; false defers it without changing bytes. It
+     * records nothing: the drop may keep the call in place.
+     */
     prepareDrop?: () => boolean;
+    /**
+     * Record the host's removal authorization for a pair that will be
+     * removed; false defers the drop without changing bytes. Call it only for
+     * such a pair: on Pi the record is replayed into the call's native history
+     * item on every later pass.
+     */
+    prepareRemoval?: () => boolean;
     /** Request only the structural authorization used by a persisted full drop, without rendering. */
     prepareReplayDrop?: () => void;
     /** A full arc removal would strand or merge native reasoning, so keep a paired skeleton. */

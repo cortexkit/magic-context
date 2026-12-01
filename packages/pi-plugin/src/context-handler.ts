@@ -403,9 +403,11 @@ import {
 	applyNativeReasoningReplayPi,
 	applyNativeToolInputReplayPi,
 	authorizePiToolRemoval,
+	hasRecordedPiToolRemoval,
 	PiToolRemovalBatchError,
 	preparePiToolRemovalChecks,
 	preparePiToolRemovalMeasurements,
+	probePiToolRemoval,
 	withPiToolRemovalBatch,
 } from "./native-replay-state-pi";
 import { applyNativeResponseTagReplayPi } from "./native-replay-tags-pi";
@@ -7995,6 +7997,30 @@ export function registerPiContextHandler(
 						);
 						timing.start("transcriptBuild");
 						const recoverySessionId = sessionIdForError;
+						// Kept drops on the saved request follow the same rule as an
+						// ordinary pass: real arguments when a removal of the pair is
+						// recorded. The records are read once, and only when a kept drop
+						// asks; records that cannot be read leave the marker, as an
+						// ordinary pass that cannot read them does.
+						let recoveryRemovals:
+							| ReadonlyMap<string, string>
+							| null
+							| undefined;
+						const recoveryRemovalRecorded = (callId: string): boolean => {
+							if (recoveryRemovals === undefined) {
+								try {
+									recoveryRemovals = getNativeReplayState(
+										lkgOptions.db,
+										recoverySessionId,
+									).toolInputs;
+								} catch {
+									recoveryRemovals = null;
+								}
+							}
+							return (
+								recoveryRemovals?.get(callId) === NATIVE_TOOL_REMOVAL_MARKER
+							);
+						};
 						const recoveryTranscript = createPiTranscript(
 							replay.messages,
 							sessionIdForError,
@@ -8003,6 +8029,7 @@ export function registerPiContextHandler(
 								preserveReasoningToolArcs:
 									ctx.model?.api !== "openai-codex-responses" &&
 									ctx.model?.api !== "openai-responses",
+								keptCallKeepsRealArguments: recoveryRemovalRecorded,
 								authorizeToolRemoval: (callId) =>
 									authorizePiToolRemoval({
 										db: lkgOptions.db,
@@ -10651,10 +10678,34 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		{
 			preserveReasoningToolArcs:
 				args.reasoningClearing?.preserveReasoningToolArcs,
+			// A `full` drop this pass keeps in place (the model keeps tool pairs
+			// beside its reasoning, or the call ends the request) carries the
+			// arguments the model wrote when a removal of its pair is recorded: the
+			// pair was removed on a model that allowed it, and a call sent back with
+			// the `{"dropped": …}` marker for arguments is refused by tools whose
+			// input must be a string. A drop without that record keeps the marker it
+			// has carried since it was dropped. A record is only written on a pass
+			// that may rebuild the cached prefix, so every other pass decides the
+			// same way and replays the same bytes.
+			keptCallKeepsRealArguments: (callId) =>
+				hasRecordedPiToolRemoval({
+					db: args.db,
+					sessionId: args.sessionId,
+					callId,
+					saved: nativeRemovalInputs,
+				}),
 			// Legacy full drops were skeletons even without a native envelope. The
 			// existing tool-input lane freezes their first priced structural removal.
 			authorizeToolRemoval: (callId) =>
 				authorizePiToolRemoval({
+					db: args.db,
+					sessionId: args.sessionId,
+					callId,
+					saved: nativeRemovalInputs,
+					canApply: isCacheBustingPass || probingExecuteRemoval,
+				}),
+			probeToolRemoval: (callId) =>
+				probePiToolRemoval({
 					db: args.db,
 					sessionId: args.sessionId,
 					callId,
@@ -11496,7 +11547,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						.transaction(() =>
 							removalBatch((flush) => {
 								for (const [number, target] of targets) {
-									if (target.prepareDrop?.() !== false) allowed.add(number);
+									if (
+										(target.prepareRemoval ?? target.prepareDrop)?.() !== false
+									)
+										allowed.add(number);
 								}
 								flush();
 								throw rollback;
@@ -11976,8 +12030,6 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					args.messages,
 					{
 						protectedTags: args.protectedTags,
-						prepareToolRemovalMeasurements:
-							transcript.prepareToolRemovalMeasurements,
 						protectedToolTags,
 						protectedCutoff: usesTokenProtection
 							? protectionWindowForPass.cutoff
@@ -12522,6 +12574,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				messages: args.messages,
 				changes: transcript.getToolInputChanges(),
 				canApply: isCacheBustingPass,
+				keptRealArgumentCalls: transcript.getKeptRealArgumentCalls(),
 			},
 			nativeInputs,
 		);
