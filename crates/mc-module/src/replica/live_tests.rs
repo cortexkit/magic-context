@@ -838,6 +838,57 @@ fn health_report(health: Arc<super::health::Health>) -> subc_client_rs::HealthRe
 
 #[cfg(feature = "memory-replica")]
 #[tokio::test(start_paused = true)]
+async fn health_shows_only_authentication_rejects_in_the_headline_without_degrading() {
+    use subc_client_rs::HealthStatus;
+
+    let (db, _dir) = store();
+    let record = |seq: i64, reason: &str| {
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO replica_rejects (stream_seq, subject, reason, recorded_at)
+                 VALUES (?1, 'fixture', ?2, 1)",
+                rusqlite::params![seq, reason],
+            )
+            .unwrap();
+        });
+    };
+    record(1, "not a sealed envelope");
+    let health = Arc::new(super::health::Health::default());
+    let metrics = || {
+        health.refresh(&db);
+        let report = health_report(health.clone());
+        assert_eq!(report.status, HealthStatus::Ok);
+        assert_eq!(report.detail, None);
+        report.metrics.unwrap()
+    };
+    let headline = |metrics: &serde_json::Value| {
+        metrics["headline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "replica_auth_rejects")
+    };
+    let before = metrics();
+    assert_eq!(before["replica_auth_rejects"], 0);
+    assert!(!headline(&before));
+
+    record(
+        2,
+        "not opened: fleet_epoch_open_failed under epoch 1, which this computer's vault holds",
+    );
+    record(
+        3,
+        "not opened: fleet_epoch_open_failed under epoch 8, which this computer's vault holds",
+    );
+    tokio::time::advance(IDLE).await;
+    let after = metrics();
+    assert_eq!(after["replica"]["reject_count"], 3);
+    assert_eq!(after["replica_auth_rejects"], 2);
+    assert!(headline(&after));
+}
+
+#[cfg(feature = "memory-replica")]
+#[tokio::test(start_paused = true)]
 async fn a_hub_hold_shows_on_health_and_degrades_only_after_an_hour() {
     use subc_client_rs::HealthStatus;
 
@@ -1044,6 +1095,7 @@ async fn replica_health_reports_an_old_hold_and_unsent_count_before_the_hub_conn
             "unsent_count": 1,
             "local_only_count": 0,
             "reject_count": 0,
+            "auth_reject_count": 0,
             "routine_skip_count": 0,
             "epoch_holds": {"count": 1, "oldest_held_at_ms": since, "epochs": [7]},
             "hub_state_holds": {"count": 0, "age_seconds": null},

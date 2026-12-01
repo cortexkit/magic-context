@@ -148,6 +148,27 @@ pub enum Unopened {
 /// message never opens anywhere.
 pub const OPEN_FAILED: &str = "fleet_epoch_open_failed";
 
+fn authentication_reject_prefix() -> String {
+    format!("not opened: {OPEN_FAILED} under epoch ")
+}
+
+/// Count authentication rejects and read the newest time, including rejects
+/// recorded before the envelope's global id was kept.
+pub(crate) fn authentication_rejects(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<(u64, Option<u64>)> {
+    conn.query_row(
+        "SELECT COUNT(*), MAX(recorded_at) FROM replica_rejects WHERE reason GLOB ?1",
+        [format!("{}*", authentication_reject_prefix())],
+        |row| {
+            Ok((
+                crate::store::read_unsigned(row, 0)?,
+                crate::store::read_optional_unsigned(row, 1)?,
+            ))
+        },
+    )
+}
+
 /// The vault's code for an item of an epoch whose key it doesn't hold.
 pub const UNAVAILABLE: &str = "fleet_epoch_unavailable";
 
@@ -172,7 +193,8 @@ pub const UNAVAILABLE: &str = "fleet_epoch_unavailable";
 pub fn unopened(code: &str, class: &str, epoch: u64, status: EpochStatus) -> Unopened {
     if code == OPEN_FAILED {
         return Unopened::Skip(format!(
-            "not opened: {code} under epoch {epoch}, which this computer's vault holds"
+            "{}{epoch}, which this computer's vault holds",
+            authentication_reject_prefix()
         ));
     }
     if code == UNAVAILABLE {

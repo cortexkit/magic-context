@@ -30,6 +30,7 @@ pub(crate) struct Store {
     pub(crate) unsent_count: u64,
     pub(crate) local_only_count: u64,
     pub(crate) reject_count: u64,
+    pub(crate) auth_reject_count: u64,
     pub(crate) routine_skip_count: u64,
     /// The stream stops at the first message whose fleet key generation
     /// (epoch) is missing locally, so only one epoch can hold it at a time.
@@ -91,6 +92,7 @@ impl Health {
 
 fn read_store(conn: &mut rusqlite::Connection) -> rusqlite::Result<Store> {
     let (unsent_count, local_only_count) = super::sharing::backlog(conn)?;
+    let (auth_reject_count, _) = super::epochs::authentication_rejects(conn)?;
     // Older versions recorded these two kinds of harmless skips as refusals.
     // Do not count them as refusals while they age out of the table.
     conn.query_row(
@@ -104,6 +106,7 @@ fn read_store(conn: &mut rusqlite::Connection) -> rusqlite::Result<Store> {
             unsent_count,
             local_only_count,
             reject_count: crate::store::read_unsigned(row, 0)?,
+            auth_reject_count,
             routine_skip_count: crate::store::read_unsigned(row, 1)?,
             hold: match crate::store::read_optional_unsigned(row, 2)? {
                 Some(epoch) => Some((epoch, row.get(3)?)),

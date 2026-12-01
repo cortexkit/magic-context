@@ -59,11 +59,17 @@ impl Health {
             metrics["replica"] = replica(self.replica.as_deref(), &mut reasons);
             metrics["replica_unsent_count"] = metrics["replica"]["unsent_count"].clone();
             metrics["replica_epoch_holds"] = metrics["replica"]["epoch_holds"]["count"].clone();
+            let auth_rejects = metrics["replica"]["auth_reject_count"].clone();
+            let show_auth_rejects = auth_rejects.as_u64().unwrap_or_default() > 0;
+            metrics["replica_auth_rejects"] = auth_rejects;
             metrics["replica_hub_state_holds"] =
                 metrics["replica"]["hub_state_holds"]["count"].clone();
             let headline = metrics["headline"].as_array_mut().expect("headline array");
             headline.push(json!("replica_unsent_count"));
             headline.push(json!("replica_epoch_holds"));
+            if show_auth_rejects {
+                headline.push(json!("replica_auth_rejects"));
+            }
             headline.push(json!("replica_hub_state_holds"));
         }
         let waiting = metrics["replica"]["unsent_count"]
@@ -137,6 +143,7 @@ fn replica(
         "unsent_count": store.map(|store| store.unsent_count),
         "local_only_count": store.map(|store| store.local_only_count),
         "reject_count": store.map(|store| store.reject_count),
+        "auth_reject_count": store.map(|store| store.auth_reject_count),
         "routine_skip_count": store.map(|store| store.routine_skip_count),
         "epoch_holds": {
             "count": store.map(|_| usize::from(hold.is_some())),

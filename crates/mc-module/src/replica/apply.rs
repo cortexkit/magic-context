@@ -80,7 +80,7 @@ enum Opening {
     /// Its body.
     Body(Body),
     /// It can never be applied, for this reason: recorded and skipped.
-    Skip(String),
+    Skip(Rejection),
     /// It may open later: the round ends before it. `missing` is the fleet
     /// epoch this computer's vault doesn't hold, when that is why.
     Hold {
@@ -88,6 +88,11 @@ enum Opening {
         alert: bool,
         missing: Option<u64>,
     },
+}
+
+struct Rejection {
+    reason: String,
+    global_id: Option<String>,
 }
 
 impl Replica {
@@ -118,7 +123,7 @@ impl Replica {
         for (message, opening) in messages.iter().zip(openings) {
             let body = match opening {
                 Opening::Body(body) => Ok(body),
-                Opening::Skip(reason) => Err(reason),
+                Opening::Skip(rejection) => Err(rejection),
                 Opening::Hold {
                     why,
                     alert,
@@ -247,21 +252,30 @@ impl Replica {
         for (message, envelope) in messages.iter().zip(envelopes) {
             let envelope = match envelope {
                 Err(reason) => {
-                    openings.push(Opening::Skip(reason));
+                    openings.push(Opening::Skip(Rejection {
+                        reason,
+                        global_id: None,
+                    }));
                     continue;
                 }
                 Ok(envelope) => envelope,
+            };
+            let skip = |reason| {
+                Opening::Skip(Rejection {
+                    reason,
+                    global_id: Some(envelope.global_id.clone()),
+                })
             };
             openings.push(match opened.next() {
                 Some(Opened::Plaintext(bytes)) => match decode(&bytes, &envelope, &message.subject)
                 {
                     Ok(body) => Opening::Body(body),
-                    Err(reason) => Opening::Skip(reason),
+                    Err(reason) => skip(reason),
                 },
                 Some(Opened::Refused { code, .. }) if code == super::seal::ENVELOPE_INVALID => {
                     // Decided here without the vault: the envelope holds
                     // nothing the vault ever sealed.
-                    Opening::Skip(format!("not opened: {code}"))
+                    skip(format!("not opened: {code}"))
                 }
                 Some(Opened::Refused { code, class }) => {
                     let status = match status {
@@ -269,7 +283,7 @@ impl Replica {
                         None => *status.insert(self.epochs.status().await),
                     };
                     match unopened(&code, &class, envelope.epoch, status) {
-                        Unopened::Skip(reason) => Opening::Skip(reason),
+                        Unopened::Skip(reason) => skip(reason),
                         Unopened::Hold {
                             why,
                             alert,
@@ -319,9 +333,10 @@ impl Replica {
                 .await
                 .map_err(|error| format!("reading message {seq} again: {error}"))?;
             let opening = match &message {
-                None => Opening::Skip(format!(
-                    "the hub no longer holds message {seq}, which decides {global} on every computer; this computer keeps the row as it is"
-                )),
+                None => Opening::Skip(Rejection {
+                    reason: format!("the hub no longer holds message {seq}, which decides {global} on every computer; this computer keeps the row as it is"),
+                    global_id: None,
+                }),
                 Some(message) => self
                     .open(std::slice::from_ref(message))
                     .await?
@@ -343,7 +358,7 @@ impl Replica {
                     .map_err(|error| format!("applying {seq} again: {error}"))?,
                 (_, opening) => {
                     let why = match opening {
-                        Opening::Skip(why) => why,
+                        Opening::Skip(rejection) => rejection.reason,
                         _ => format!("message {seq} names another row than {global}"),
                     };
                     tracing::error!(
@@ -536,7 +551,7 @@ fn apply_message(
     conn: &mut Connection,
     box_id: &str,
     message: &HubMessage,
-    body: Result<Body, String>,
+    body: Result<Body, Rejection>,
 ) -> rusqlite::Result<Vec<Change>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute("INSERT INTO replica_applying (applying) VALUES (1)", [])?;
@@ -552,8 +567,8 @@ fn apply_message(
                 Vec::new()
             }
         },
-        Err(reason) => {
-            reject(&tx, message, &reason)?;
+        Err(rejection) => {
+            reject(&tx, message, &rejection)?;
             Vec::new()
         }
     };
@@ -600,12 +615,19 @@ fn restore_message(
     Ok(changes)
 }
 
-fn reject(tx: &Connection, message: &HubMessage, reason: &str) -> rusqlite::Result<()> {
+fn reject(tx: &Connection, message: &HubMessage, rejection: &Rejection) -> rusqlite::Result<()> {
+    let reason = &rejection.reason;
     tracing::info!(seq = %message.seq, %reason, "ck-mc: replica: skipped a stream message");
     tx.execute(
         "INSERT INTO replica_rejects (stream_seq, subject, global_id, reason, recorded_at)
-         VALUES (?1, ?2, NULL, ?3, ?4)",
-        params![message.seq as i64, message.subject, reason, now_ms()],
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            message.seq as i64,
+            message.subject,
+            rejection.global_id,
+            reason,
+            now_ms()
+        ],
     )?;
     Ok(())
 }

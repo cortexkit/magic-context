@@ -351,9 +351,12 @@ async fn an_authentication_reject_is_not_replayed_when_the_correct_key_arrives()
     assert!(receiver.live().is_empty());
     assert_eq!(
         receiver.texts("SELECT json_array(stream_seq, global_id, reason) FROM replica_rejects"),
-        [
-            r#"[1,null,"not opened: fleet_epoch_open_failed under epoch 1, which this computer's vault holds"]"#
-        ]
+        [serde_json::json!([
+            1,
+            sender.value::<String>("SELECT global_id FROM memories"),
+            "not opened: fleet_epoch_open_failed under epoch 1, which this computer's vault holds"
+        ])
+        .to_string()]
     );
 
     let calls = Calls::default();
@@ -376,5 +379,42 @@ async fn an_authentication_reject_is_not_replayed_when_the_correct_key_arrives()
             "get 1",
             "fetch 1"
         ]
+    );
+}
+
+#[tokio::test]
+async fn rejects_keep_global_ids_only_when_an_envelope_decodes() {
+    let hub = InMemoryHub::new();
+    let subject = super::wire::subject("memory", Some("project"), "pj-a").unwrap();
+    hub.inject(
+        &subject,
+        Some("malformed-fixture"),
+        b"not an envelope".to_vec(),
+    );
+    let global_id = "fixture-global-id";
+    let item = TestSealer::new(KEY, 1)
+        .seal_batch(&[SealInput {
+            aad: super::wire::aad(global_id, 1, &subject),
+            plaintext: zeroize::Zeroizing::new(b"not a message body".to_vec()),
+        }])
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let envelope = super::wire::Envelope {
+        global_id: global_id.into(),
+        revision: 1,
+        epoch: item.epoch,
+        nonce: item.nonce,
+        ciphertext: item.ciphertext,
+    };
+    hub.inject(&subject, Some("invalid-body-fixture"), envelope.to_bytes());
+
+    let receiver = Computer::new(&hub, 2);
+    assert_eq!(receiver.replica.follow().await, Ok(2));
+    assert_eq!(receiver.replica.position().unwrap(), 2);
+    assert_eq!(
+        receiver.texts("SELECT json_array(stream_seq, global_id, reason) FROM replica_rejects ORDER BY stream_seq"),
+        [r#"[1,null,"not a sealed envelope"]"#, r#"[2,"fixture-global-id","not a message body"]"#]
     );
 }

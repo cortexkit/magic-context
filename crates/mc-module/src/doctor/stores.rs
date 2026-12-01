@@ -466,6 +466,19 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
             Vec::new(),
         ));
     }
+    let (auth_reject_count, newest_reject_at) =
+        crate::replica::epochs::authentication_rejects(conn)?;
+    if let Some(newest) = newest_reject_at {
+        findings.push(finding(
+            "sharing.authentication_rejects",
+            Severity::Warning,
+            "These shared records could not be opened with this computer's keys, were skipped here, and remain on the hub.",
+            vec![
+                count("count", auth_reject_count),
+                evidence("newest_reject_at", EvidenceValue::TimestampMs(newest.min(WIRE_MAX_INTEGER))),
+            ],
+        ));
+    }
     let hold: Option<(u64, i64)> = conn
         .query_row(
             "SELECT held_epoch, held_since FROM replica_state
