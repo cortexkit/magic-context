@@ -298,6 +298,7 @@ import {
 	shouldResetRefusedUsage,
 } from "@magic-context/core/hooks/magic-context/transform-context-state";
 import {
+	createSyncStageSummary,
 	logTransformElapsed as logStageElapsed,
 	withTransformTimingSummary,
 } from "@magic-context/core/hooks/magic-context/transform-stage-logger";
@@ -313,6 +314,7 @@ import { recoveryReasoningPrefixes } from "@magic-context/core/shared/recovery-r
 import {
 	guardSqliteTransformPass,
 	type Statement as PreparedStatement,
+	SqliteAcquisitionBusyError,
 	withAsyncPrivilegedWriter,
 	withoutSqliteTransformPass,
 	withSqliteBackgroundWriter,
@@ -729,6 +731,50 @@ let thinkingFitInputObserverForTests:
 function logPiLkgRecovery(sessionId: string, message: string): void {
 	lkgRecoveryLogObserverForTests?.(message);
 	sessionLog(sessionId, message);
+}
+
+type PiRecoveryAttempt = "writer_retry" | "held_identity" | "failed_pass";
+
+function logPiRecoveryEntry(
+	sessionId: string | undefined,
+	attempt: PiRecoveryAttempt,
+	error?: unknown,
+): void {
+	try {
+		let failure = "degraded_pass";
+		if (attempt === "held_identity") failure = "held_identity_repair";
+		else if (error instanceof PiServedIdentityError)
+			failure = "served_identity";
+		else if (
+			isFailClosedBlockingError(error) ||
+			error instanceof EmergencyFailClosedError
+		)
+			failure = "fail_closed";
+		else {
+			const seen = new Set<unknown>();
+			let cause = error;
+			while (cause && typeof cause === "object" && !seen.has(cause)) {
+				seen.add(cause);
+				if (cause instanceof SqliteAcquisitionBusyError) {
+					failure = `storage_busy site=${cause.stage}`;
+					break;
+				}
+				if (isTransientPiStorageError(cause)) failure = "storage_busy";
+				cause = (cause as { cause?: unknown }).cause;
+			}
+		}
+		const line = `recovery entered: attempt=${attempt} failure=${failure}`;
+		if (sessionId) logPiLkgRecovery(sessionId, line);
+		else log(`[magic-context][pi] ${line}`);
+	} catch {
+		// Recording why the pass failed must not interrupt recovery.
+	}
+}
+
+function piRecoveryTiming(sessionId: string, attempt: PiRecoveryAttempt) {
+	return createSyncStageSummary(`recovery stages: attempt=${attempt}`, (line) =>
+		logPiLkgRecovery(sessionId, line),
+	);
 }
 
 export const __test = {
@@ -5065,34 +5111,45 @@ export function registerPiContextHandler(
 								isProviderOverflowFailClosedProven(sessionId)
 							)
 								return;
-							const replay = lkgCoordinator.replay(
-								snapshot,
-								(id) => ctx.sessionManager.getEntry?.(id)?.parentId,
-							);
-							if (!replay.ok) return;
+							logPiRecoveryEntry(sessionId, "writer_retry", error);
+							const timing = piRecoveryTiming(sessionId, "writer_retry");
 							try {
-								assertPiRawFallbackFits(
-									replay.messages,
-									rawFallbackLimit,
-									(line) => logPiLkgRecovery(sessionId, line),
-									error,
-									readPiLkgFitEnvelope(
+								const replay = lkgCoordinator.replay(
+									snapshot,
+									(id) => ctx.sessionManager.getEntry?.(id)?.parentId,
+									timing.start,
+								);
+								if (!replay.ok) return;
+								try {
+									timing.start("envelopeRead");
+									const envelope = readPiLkgFitEnvelope(
 										ctx,
 										pi,
 										lkgModelKey,
 										sessionDecisionCalibration(options.db, sessionId),
 										toolWireSchema,
-									),
-									replay.measuredPrefix,
+									);
+									timing.start("fitCheck");
+									assertPiRawFallbackFits(
+										replay.messages,
+										rawFallbackLimit,
+										(line) => logPiLkgRecovery(sessionId, line),
+										error,
+										envelope,
+										replay.measuredPrefix,
+									);
+								} catch {
+									return;
+								}
+								timing.end();
+								logPiLkgRecovery(
+									sessionId,
+									`TRANSIENT STORAGE FAILURE ${piStorageErrorReason(error)}: LKG replay served ${replay.messages.length} messages instead of raw ${rawMessageCount}`,
 								);
-							} catch {
-								return;
+								throw new PiLkgAdmissionReplay(replay.messages);
+							} finally {
+								timing.finish();
 							}
-							logPiLkgRecovery(
-								sessionId,
-								`TRANSIENT STORAGE FAILURE ${piStorageErrorReason(error)}: LKG replay served ${replay.messages.length} messages instead of raw ${rawMessageCount}`,
-							);
-							throw new PiLkgAdmissionReplay(replay.messages);
 						},
 					},
 				),
@@ -6254,48 +6311,61 @@ export function registerPiContextHandler(
 					}
 				},
 				tryReplayHeldIdentityRebuild: () => {
-					const replay = lkgCoordinator.replay(
-						snapshot,
-						(id) => ctx.sessionManager.getEntry?.(id)?.parentId,
-					);
-					if (!replay.ok) {
-						sessionLog(
-							sessionId,
-							`Pi held identity rebuild: prior prefix unavailable (${replay.reason}); applying the declared rebuild`,
-						);
-						return;
-					}
+					logPiRecoveryEntry(sessionId, "held_identity");
+					const timing = piRecoveryTiming(sessionId, "held_identity");
 					try {
-						assertPiRawFallbackFits(
-							replay.messages,
-							rawFallbackLimit,
-							(line) => logPiLkgRecovery(sessionId, line),
-							undefined,
-							readPiLkgFitEnvelope(
+						const replay = lkgCoordinator.replay(
+							snapshot,
+							(id) => ctx.sessionManager.getEntry?.(id)?.parentId,
+							timing.start,
+						);
+						if (!replay.ok) {
+							timing.end();
+							sessionLog(
+								sessionId,
+								`Pi held identity rebuild: prior prefix unavailable (${replay.reason}); applying the declared rebuild`,
+							);
+							return;
+						}
+						try {
+							timing.start("envelopeRead");
+							const envelope = readPiLkgFitEnvelope(
 								ctx,
 								pi,
 								lkgModelKey,
 								sessionDecisionCalibration(options.db, sessionId),
 								toolWireSchema,
-							),
-							replay.measuredPrefix,
-						);
-					} catch (error) {
-						sessionLog(
+							);
+							timing.start("fitCheck");
+							assertPiRawFallbackFits(
+								replay.messages,
+								rawFallbackLimit,
+								(line) => logPiLkgRecovery(sessionId, line),
+								undefined,
+								envelope,
+								replay.measuredPrefix,
+							);
+						} catch (error) {
+							timing.end();
+							sessionLog(
+								sessionId,
+								`Pi held identity rebuild: prior prefix cannot fit (${String(error)}); applying the declared rebuild`,
+							);
+							return;
+						}
+						timing.end();
+						logPiLkgRecovery(
 							sessionId,
-							`Pi held identity rebuild: prior prefix cannot fit (${String(error)}); applying the declared rebuild`,
+							"Pi held identity rebuild: replaying the served prefix and retaining the pending repair",
 						);
-						return;
+						throw new PiLkgAdmissionReplay(
+							replay.messages,
+							"held tag-identity rebuild: replaying the served prefix",
+							"held_identity_repair",
+						);
+					} finally {
+						timing.finish();
 					}
-					logPiLkgRecovery(
-						sessionId,
-						"Pi held identity rebuild: replaying the served prefix and retaining the pending repair",
-					);
-					throw new PiLkgAdmissionReplay(
-						replay.messages,
-						"held tag-identity rebuild: replaying the served prefix",
-						"held_identity_repair",
-					);
 				},
 			};
 			if (!options.compactionOff)
@@ -7819,6 +7889,8 @@ export function registerPiContextHandler(
 			}
 			budget.assertOutcome();
 			budget.stage = "recovery";
+			if (!(err instanceof PiLkgAdmissionReplay))
+				logPiRecoveryEntry(sessionIdForError, "failed_pass", err);
 			if (err instanceof PiServedIdentityError) {
 				// Identity safety errors outside optional publication retain their existing
 				// refusal policy. Post-commit mirror failures are handled at the successful-result boundary.
@@ -7891,9 +7963,12 @@ export function registerPiContextHandler(
 				!lkgEmergencyRecoveryArmed
 			) {
 				budget.recovery = "recovery started";
+				const timing = piRecoveryTiming(sessionIdForError, "failed_pass");
 				try {
-					const replay = lkgCoordinator.recoveryFor(lkgPassSnapshot)
-						.rebuildReason
+					const replay = lkgCoordinator.recoveryFor(
+						lkgPassSnapshot,
+						timing.start,
+					).rebuildReason
 						? {
 								ok: false as const,
 								reason:
@@ -7902,16 +7977,23 @@ export function registerPiContextHandler(
 						: lkgCoordinator.replay(
 								lkgPassSnapshot,
 								(id) => ctx.sessionManager.getEntry?.(id)?.parentId,
+								timing.start,
 							);
+					timing.end();
 					if (replay.ok) {
 						budget.recovery = "saved request rebuilt";
+						timing.start("reasoningPrefixCheck");
 						const reasoningPrefixes = recoveryReasoningPrefixes(
 							replay.messages,
 							"content",
 						);
 						// A later write can fail after earlier drops committed. Render those
 						// decisions on the saved request now, not for the first time on defer.
-						const entryIds = lkgCoordinator.recoveryEntryIds(lkgPassSnapshot);
+						const entryIds = lkgCoordinator.recoveryEntryIds(
+							lkgPassSnapshot,
+							timing.start,
+						);
+						timing.start("transcriptBuild");
 						const recoverySessionId = sessionIdForError;
 						const recoveryTranscript = createPiTranscript(
 							replay.messages,
@@ -7934,11 +8016,14 @@ export function registerPiContextHandler(
 									}),
 							},
 						);
+						timing.start("tagSnapshotCheck");
 						assertPiTagSnapshotReady(lkgOptions.db, sessionIdForError);
+						timing.start("tagSnapshotSync");
 						const drops = projectPiReplayDrops(
 							recoveryTranscript,
 							getPiPassTagSnapshotView(lkgOptions.db, sessionIdForError),
 						);
+						timing.start("storedDropApplication");
 						const changed = applyFlushedStatuses(
 							sessionIdForError,
 							lkgOptions.db,
@@ -7957,6 +8042,7 @@ export function registerPiContextHandler(
 						// Removing every thinking block needs a successful rebuild that also
 						// persists those omissions. Refuse here instead of removing thinking
 						// on a fallback that may run while scheduled edits are deferred.
+						timing.start("reasoningPrefixCheck");
 						if (
 							JSON.stringify(
 								recoveryReasoningPrefixes(replay.messages, "content"),
@@ -7966,10 +8052,20 @@ export function registerPiContextHandler(
 								"lkg-reasoning-prefix-changed",
 								{ cause: err },
 							);
+						timing.start("replayRebuild");
 						const recoveryIds = replay.messages.map(
 							(message) => idsByOutput.get(message) ?? null,
 						);
 						// A valid stored prefix does not bound the newly appended raw tail.
+						timing.start("envelopeRead");
+						const envelope = readPiLkgFitEnvelope(
+							ctx,
+							pi,
+							resolvePiContextModelKey(ctx),
+							sessionDecisionCalibration(baseOptions.db, sessionIdForError),
+							toolWireSchema,
+						);
+						timing.start("fitCheck");
 						assertPiRawFallbackFits(
 							replay.messages,
 							rawFallbackLimit,
@@ -7978,24 +8074,20 @@ export function registerPiContextHandler(
 									logPiLkgRecovery(sessionIdForError, line);
 							},
 							err,
-							readPiLkgFitEnvelope(
-								ctx,
-								pi,
-								resolvePiContextModelKey(ctx),
-								sessionDecisionCalibration(baseOptions.db, sessionIdForError),
-								toolWireSchema,
-							),
+							envelope,
 							changed ? undefined : replay.measuredPrefix,
 							(reason) => {
 								budget.recovery = `saved request did not pass the fit check: ${reason}`;
 							},
 						);
+						timing.end();
 						const reason = piStorageErrorReason(err);
 						logPiLkgRecovery(
 							sessionIdForError,
 							`${failureLabel} ${reason}: LKG replay served ${replay.messages.length} messages instead of raw ${rawMessageCount}`,
 						);
 						budget.assertOutcome();
+						timing.start("recoveryPublication");
 						lkgCoordinator.noteRecovery(
 							lkgPassSnapshot,
 							replay.messages,
@@ -8019,6 +8111,7 @@ export function registerPiContextHandler(
 						`${failureLabel} ${piStorageErrorReason(err)}: LKG unavailable (${replay.reason}); refusing unreduced ${rawMessageCount}-message input`,
 					);
 				} catch (replayError) {
+					timing.end();
 					if (replayError instanceof PiTagHydrationError) throw replayError;
 					budget.assertOutcome();
 					if (replayError instanceof DegradedPassRefusalError)
@@ -8028,6 +8121,8 @@ export function registerPiContextHandler(
 						sessionIdForError,
 						`${failureLabel} ${piStorageErrorReason(err)}: LKG replay unavailable (${replayError instanceof Error ? replayError.message : String(replayError)}); refusing unreduced ${rawMessageCount}-message input`,
 					);
+				} finally {
+					timing.finish();
 				}
 			} else if (replayOrRefuse && sessionIdForError) {
 				const refusal = lkgCompactionOff

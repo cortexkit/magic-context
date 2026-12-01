@@ -193,6 +193,43 @@ for (const [index, fixture] of cases.entries()) {
 			const returned = (await emit("context", { messages: raw })) as {
 				messages: unknown[];
 			};
+			const summaries = logs.filter((line) =>
+				line.startsWith("recovery stages:"),
+			);
+			if (fixture.earlyProbe) {
+				expect(logs).toContain(
+					"recovery entered: attempt=writer_retry failure=storage_busy site=BEGIN IMMEDIATE",
+				);
+				expect(summaries).toEqual([
+					"recovery stages: attempt=writer_retry savedRequestLoad=0.0ms identityCheck=0.0ms replayRebuild=0.0ms envelopeRead=0.0ms fitCheck=0.0ms slow>=100ms=[]",
+				]);
+			} else if (fixture.envelope !== undefined) {
+				expect(logs[0]).toBe(
+					"recovery entered: attempt=failed_pass failure=degraded_pass",
+				);
+				expect(summaries).toHaveLength(1);
+				for (const stage of [
+					"savedRequestLoad",
+					"identityCheck",
+					"replayRebuild",
+					"transcriptBuild",
+					"tagSnapshotCheck",
+					"tagSnapshotSync",
+					"storedDropApplication",
+					"reasoningPrefixCheck",
+					"fitCheck",
+				])
+					expect(summaries[0]).toContain(`${stage}=0.0ms`);
+				expect(summaries[0]).toContain(
+					`envelopeRead=${(fixture.elapsed - 20999).toFixed(1)}ms`,
+				);
+				expect(summaries[0]).toEndWith("slow>=100ms=[envelopeRead]");
+			} else if (fixture.elapsed < 25000) {
+				expect(summaries).toHaveLength(1);
+				expect(summaries[0]).not.toContain("fitCheck=");
+			} else {
+				expect(summaries).toEqual([]);
+			}
 			if (fixture.fitLog) expect(logs.join("\n")).toContain(fixture.fitLog);
 			if (fixture.served) {
 				expect(aborts).toBe(0);

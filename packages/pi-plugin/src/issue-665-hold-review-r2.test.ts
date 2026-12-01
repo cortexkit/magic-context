@@ -1205,6 +1205,15 @@ for (const { model, withCarriedRepair } of RULING_ROUTES) {
 			try {
 				fixture.heldStep();
 				const previous = await fixture.serve();
+				if (withCarriedRepair) {
+					const recovery = logs.mock.calls
+						.map(([, line]) => line)
+						.filter((line) => line.startsWith("recovery stages:"));
+					expect(recovery).toHaveLength(1);
+					expect(recovery[0]).toMatch(
+						/attempt=held_identity .*savedRequestLoad=.*identityCheck=.*replayRebuild=.*envelopeRead=.*fitCheck=/,
+					);
+				}
 				const pairBefore = fixture.pair();
 				// The held pass above replayed its last-known-good prefix and left the repair pending.
 				expect(

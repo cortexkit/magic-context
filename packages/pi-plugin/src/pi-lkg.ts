@@ -242,8 +242,14 @@ export interface PiLkgCoordinator {
 		messages: readonly unknown[],
 		entryIds?: readonly (string | null)[],
 	): void;
-	recoveryEntryIds(snapshot: PiLkgPassSnapshot): (string | null)[];
-	recoveryFor(snapshot: PiLkgPassSnapshot): {
+	recoveryEntryIds(
+		snapshot: PiLkgPassSnapshot,
+		onStage?: PiLkgStageObserver,
+	): (string | null)[];
+	recoveryFor(
+		snapshot: PiLkgPassSnapshot,
+		onStage?: PiLkgStageObserver,
+	): {
 		prefix?: PiLkgRecoveryPrefix;
 		rebuildReason?: string;
 	};
@@ -259,6 +265,7 @@ export interface PiLkgCoordinator {
 	replay(
 		snapshot: PiLkgPassSnapshot,
 		parentOf?: (id: string) => string | null | undefined,
+		onStage?: PiLkgStageObserver,
 	): PiLkgReplayResult;
 	/** Provider evidence for a healthy output, without performing a replay. */
 	measureOutgoingPrefix(
@@ -279,6 +286,8 @@ export interface PiLkgCoordinator {
 		hostEnvelopeSignature?: string;
 	}): PiLkgSerializedOutput | undefined;
 }
+
+type PiLkgStageObserver = Parameters<typeof replayLkg>[0]["onStage"];
 
 /** A request that cannot be saved for replay can still be served with its admitted tag numbers recorded. */
 export class PiLkgUncapturable extends Error {
@@ -647,26 +656,35 @@ export function createPiLkgCoordinator(
 		}
 		return state;
 	};
-	const recoveryFor: PiLkgCoordinator["recoveryFor"] = (snapshot) => {
+	const recoveryFor: PiLkgCoordinator["recoveryFor"] = (snapshot, onStage) => {
 		const state = stateFor(snapshot.sessionId);
 		const prefix = state.recoveryPrefix;
 		if (!prefix) {
+			onStage?.("savedRequestLoad");
 			const slot = getSlot(snapshot.sessionId);
-			return lkgRecoveryFenceUnclean(snapshot.sessionId) ||
-				(slot &&
-					lkgFenceRequiresRebuild(
-						snapshot.sessionId,
-						state.acceptedInputs
-							? slot
-							: (loadPersistedLkgSlot(db, snapshot.sessionId) ?? slot),
-						!!state.acceptedInputs,
-					))
+			onStage?.("identityCheck");
+			if (lkgRecoveryFenceUnclean(snapshot.sessionId))
+				return { rebuildReason: "lkg_restart_rebuild" };
+			if (!slot) return {};
+			let durableSlot = slot;
+			if (!state.acceptedInputs) {
+				onStage?.("savedRequestLoad");
+				durableSlot = loadPersistedLkgSlot(db, snapshot.sessionId) ?? slot;
+				onStage?.("identityCheck");
+			}
+			return lkgFenceRequiresRebuild(
+				snapshot.sessionId,
+				durableSlot,
+				!!state.acceptedInputs,
+			)
 				? { rebuildReason: "lkg_restart_rebuild" }
 				: {};
 		}
+		onStage?.("savedRequestLoad");
 		const durableSlot =
 			loadPersistedLkgSlot(db, snapshot.sessionId) ??
 			getSlot(snapshot.sessionId);
+		onStage?.("identityCheck");
 		if (
 			snapshot.preparationFailure ||
 			!durableSlot ||
@@ -681,9 +699,14 @@ export function createPiLkgCoordinator(
 			return { rebuildReason: "lkg_recovery_input_rebuild" };
 		return { prefix };
 	};
-	const recoveryEntryIds: PiLkgCoordinator["recoveryEntryIds"] = (snapshot) => {
+	const recoveryEntryIds: PiLkgCoordinator["recoveryEntryIds"] = (
+		snapshot,
+		onStage,
+	) => {
 		const anchor = snapshot.replayAnchorInputIndex;
+		onStage?.("savedRequestLoad");
 		const slot = getSlot(snapshot.sessionId);
+		onStage?.("identityCheck");
 		if (
 			snapshot.preparationFailure ||
 			anchor === null ||
@@ -889,8 +912,9 @@ export function createPiLkgCoordinator(
 			previousMessages: JSON.parse(request.jsonPrefix) as unknown[],
 		};
 	};
-	const replay: PiLkgCoordinator["replay"] = (snapshot, parentOf) => {
+	const replay: PiLkgCoordinator["replay"] = (snapshot, parentOf, onStage) => {
 		if (snapshot.replayFailure) {
+			onStage?.("identityCheck");
 			if (snapshot.replayFailure === "lkg_invalidated_reshape") {
 				dropSlot(snapshot.sessionId, snapshot.replayFailure);
 				stateFor(snapshot.sessionId).acceptedInputs = null;
@@ -901,9 +925,12 @@ export function createPiLkgCoordinator(
 			snapshot.replayAnchorInputIndex === null ||
 			snapshot.pristineTail === null
 		) {
+			onStage?.("identityCheck");
 			return { ok: false, reason: "lkg_miss" };
 		}
+		onStage?.("savedRequestLoad");
 		const slot = getSlot(snapshot.sessionId);
+		onStage?.("identityCheck");
 		const start = slot?.inputIdSeq.indexOf(snapshot.inputs[0]?.id ?? "") ?? -1;
 		if (slot && start > 0) {
 			const ownership = slot.piOutputEntryIds;
@@ -936,8 +963,11 @@ export function createPiLkgCoordinator(
 			)
 				return { ok: false, reason: "lkg_content_mismatch" };
 			const removed = new Set(slot.inputIdSeq.slice(0, start));
+			onStage?.("replayRebuild");
 			const prefix = JSON.parse(slot.jsonPrefix) as MessageLike[];
+			onStage?.("identityCheck");
 			const measuredPrefix = measuredPrefixFor(snapshot, slot, parentOf);
+			onStage?.("replayRebuild");
 			return {
 				ok: true,
 				...(measuredPrefix ? { measuredPrefix } : {}),
@@ -983,8 +1013,10 @@ export function createPiLkgCoordinator(
 			// complete prior AgentMessage[] ending at a JSONL entry boundary, so its
 			// stable-id/content fences are the applicable seam proof.
 			skipSeamValidation: true,
+			...(onStage && { onStage }),
 		});
 		if (!result.ok) stateFor(snapshot.sessionId).acceptedInputs = null;
+		else onStage?.("identityCheck");
 		const measuredPrefix = result.ok
 			? measuredPrefixFor(snapshot, slot, parentOf)
 			: undefined;
@@ -1386,8 +1418,8 @@ export function createPiLkgCoordinator(
 					.map((message) => JSON.stringify(message)),
 			};
 		},
-		replay(snapshot, parentOf) {
-			const result = replay(snapshot, parentOf);
+		replay(snapshot, parentOf, onStage) {
+			const result = replay(snapshot, parentOf, onStage);
 			if (!result.ok) return result;
 			const systems = result.messages
 				.filter(isPiSystemEntry)
