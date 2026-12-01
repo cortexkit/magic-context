@@ -78,6 +78,24 @@ return { createPiForeignSessionIndex, piForeignEvidence, piProtectPreparedRows }
 	// The host/storage stubs skip SQL, but the real native-budget lease still
 	// participates in request retention. Exercise its actual lifetime helpers.
 	sources.unshift(...leaseDeclarations.map((node) => node.getText(sqlite)));
+	// An Oh My Pi side turn runs the whole handler inside the request-only
+	// calibration scope, an AsyncLocalStorage store. Use the real scope and its
+	// model-key canonicalization, so the runner measures what that store keeps.
+	sources.unshift(
+		...(await declarationsOf("../../plugin/src/shared/harness-provider-map.ts", [
+			"PI_TO_CANONICAL_PROVIDER",
+			"remapProviderPrefix",
+			"piModelRefToCanonical",
+		])),
+		...(await declarationsOf(
+			"../../plugin/src/features/magic-context/session-decision-calibration.ts",
+			[
+				"requestOnlyCalibrationScope",
+				"canonicalRequestModelKey",
+				"runWithRequestOnlyCalibration",
+			],
+		)),
+	);
 	sources.push(
 		await readFile(
 			new URL(
@@ -96,6 +114,7 @@ return { createPiForeignSessionIndex, piForeignEvidence, piProtectPreparedRows }
 	const names = new Set([
 		"createPiContextGenerationGuard",
 		"registerPiContextHandler",
+		"resolvePiContextModelKey",
 	]);
 	const functions = handler.statements.filter(
 		(node) =>
@@ -126,6 +145,32 @@ afterAll(async () => {
 	if (directory) await rm(directory, { recursive: true, force: true });
 });
 
+/** The source text of the named top-level functions and variables of a file. */
+async function declarationsOf(
+	path: string,
+	names: readonly string[],
+): Promise<string[]> {
+	const file = ts.createSourceFile(
+		path,
+		await readFile(new URL(path, import.meta.url), "utf8"),
+		ts.ScriptTarget.Latest,
+		true,
+	);
+	const wanted = new Set(names);
+	const found = file.statements.filter((node) =>
+		ts.isFunctionDeclaration(node)
+			? node.name !== undefined && wanted.has(node.name.text)
+			: ts.isVariableStatement(node) &&
+				node.declarationList.declarations.some(
+					(declaration) =>
+						ts.isIdentifier(declaration.name) &&
+						wanted.has(declaration.name.text),
+				),
+	);
+	expect(found).toHaveLength(wanted.size);
+	return found.map((node) => node.getText(file));
+}
+
 interface Checkpoint {
 	requests: number;
 	retained_events: number;
@@ -133,6 +178,7 @@ interface Checkpoint {
 	retained_budgets: number;
 	retained_snapshots: number;
 	retained_historical_frozen_requests: number;
+	retained_scopes: number;
 }
 
 interface LivenessResult {
@@ -181,6 +227,13 @@ for (const runtime of ["Node", "Bun"] as const) {
 			for (const point of result.checkpoints) {
 				expect(point.retained_events).toBeLessThanOrEqual(1);
 				expect(point.retained_historical_events).toBe(0);
+				if (mode !== "side") continue;
+				// A side turn runs inside the request-only calibration scope. Neither
+				// the scope nor anything the turn left behind may keep its budget,
+				// snapshots or scope alive beyond the latest turn.
+				expect(point.retained_budgets).toBeLessThanOrEqual(1);
+				expect(point.retained_snapshots).toBe(0);
+				expect(point.retained_scopes).toBeLessThanOrEqual(1);
 			}
 		});
 	}
