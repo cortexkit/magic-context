@@ -655,29 +655,40 @@ impl Session {
                 list(&unknown)
             ));
         }
+        let first = self
+            .features
+            .keep_first_message
+            .then(|| {
+                crate::neutral::first_request_entry(self.index.entries())
+                    .map(|entry| entry.mid.as_str())
+            })
+            .flatten();
+        let edited = self.edited(self.cut);
+        let mut stamped = 0;
         let mut self_stamps = 0;
         let mut skipped = Vec::new();
         let mut conflicts = Vec::new();
         let mut selected = Vec::new();
         for tag in tags {
             let (entry, part) = find(tag).expect("all tags resolved");
-            if crate::neutral::protects_from_explicit_drop(entry) {
-                skipped.push(format!("§{tag}§ is a kept notice from the person"));
-            } else if matches!(&part.body, PartBody::File(_))
-                && crate::neutral::protects_from_automatic_reclaim(entry)
-            {
-                skipped.push(format!("§{tag}§ is a file in a protected message"));
-            } else if matches!(&part.body, PartBody::Tool(tool) if lanes::normalize_tool_name(&tool.name) == "ctx_reduce")
-            {
-                self_stamps += 1;
-            } else if entry.role == cortexkit_role_compaction::read::Role::Assistant
-                && matches!(&part.body, PartBody::Text { text } if text.trim().is_empty())
-            {
-                skipped.push(format!("§{tag}§ is provider framing, nothing to reclaim"));
-            } else if self.cut.is_some_and(|cut| entry.ordinal <= cut) {
-                conflicts.push(format!("§{tag}§ is from before compaction"));
-            } else {
-                selected.push((entry.mid.clone(), part.id.clone()));
+            match reduce::classify_stamp(
+                entry,
+                part,
+                self.cut,
+                first,
+                edited.covers(&entry.mid, &part.id),
+                &self.queued,
+            ) {
+                reduce::Stamp::Queue(key) => {
+                    selected.push(key);
+                    stamped += 1;
+                }
+                reduce::Stamp::AcknowledgeOnly => stamped += 1,
+                reduce::Stamp::Skip(reason) => skipped.push(format!("§{tag}§ {reason}")),
+                reduce::Stamp::SelfCall => self_stamps += 1,
+                reduce::Stamp::BeforeCut => {
+                    conflicts.push(format!("§{tag}§ is from before compaction"))
+                }
             }
         }
         if !conflicts.is_empty() {
@@ -686,18 +697,8 @@ impl Session {
                 conflicts.join("; ")
             ));
         }
-        let first_mid = crate::neutral::first_request_entry(self.index.entries())
-            .map(|entry| entry.mid.clone());
-        let edited = self.edited(self.cut);
-        let stamped = selected.len();
         let mut added = false;
-        for (mid, part) in selected {
-            if (self.features.keep_first_message && Some(&mid) == first_mid.as_ref())
-                || edited.covers(&mid, &part)
-            {
-                continue;
-            }
-            let key = (mid, part);
+        for key in selected {
             if self.queued.insert(key.clone()) {
                 self.app_projection.dirty.insert(key.0.clone());
                 self.app.stamps.insert(key, crate::app_read::now_ms());

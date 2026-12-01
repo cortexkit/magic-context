@@ -305,7 +305,7 @@ fn host_frame_does_not_count_as_reminder_reclaim_or_notice_age() {
         keep_first_message: false,
         signed_floor: None,
     };
-    let measurement = crate::nudges::measure(&context, None, &Default::default());
+    let measurement = crate::nudges::measure(&context, None, &Default::default(), None);
     assert_eq!(
         measurement.u,
         crate::tokens::part(&session.index.entries()[0].parts[0])

@@ -629,6 +629,21 @@ fn role_describe_lists_every_reminder_template_with_digest_and_delivery() {
         .as_array()
         .unwrap();
     assert_eq!(listed.len(), sender.templates.len());
+    let reduce_ids: Vec<_> = sender
+        .templates
+        .iter()
+        .filter(|template| template.id.starts_with("mc.ctx_reduce."))
+        .map(|template| template.id.clone())
+        .collect();
+    let mut expected_ids = Vec::new();
+    for kind in ["gentle", "firm", "urgent", "again", "ceiling"] {
+        for variant in ["n0", "n1"] {
+            for hints in 0..=4 {
+                expected_ids.push(format!("mc.ctx_reduce.{kind}.{variant}.h{hints}.v2"));
+            }
+        }
+    }
+    assert_eq!(reduce_ids, expected_ids);
     for (template, entry) in sender.templates.iter().zip(listed) {
         assert_eq!(entry["id"], json!(template.id));
         assert_eq!(

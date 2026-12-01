@@ -28,7 +28,7 @@ impl Session {
             lanes::default_protected_tokens(pass::usable_window(&self.conditions))
         });
         let protected_from = lanes::protected_cutoff(&context, floor);
-        let measurement = crate::nudges::measure(&context, protected_from, &self.queued);
+        let measurement = crate::nudges::measure(&context, protected_from, &self.queued, self.cut);
         let turns = self.pruned_turns + crate::nudges::person_turns(self.index.entries());
         let reminders = self.nudges.decide(&measurement, rebuilt, turns, cut_moved);
         let sends = [

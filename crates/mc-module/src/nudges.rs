@@ -23,10 +23,9 @@
 //!
 //! Each reminder is a plan template send (compaction contract SR1): a runner stores
 //! a send without a template as if the person had typed it. The templates
-//! hold the plugin's wording with integer and `part_tag` slots only, since
-//! a template takes no free text; the oldest reclaimable outputs are named by
-//! their part, and the runner renders the number it shows for each, so the
-//! plugin's tool names after those numbers are left out.
+//! hold the wording with slots for integers and part references only. The
+//! runner turns each reference to a suggested tool, file or notice into its
+//! visible tag.
 //!
 //! Two rules keep a reminder from being caused by ck-mc itself:
 //! - a pass that published a view fires nothing. Removing content lowers `T`
@@ -48,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::lanes::{self, Context, PartKey};
+use crate::reduce::{self, Stamp};
 use crate::tokens;
 
 const MIN_TAIL_TOKENS: u64 = 60_000;
@@ -60,7 +60,8 @@ const CEILING_SHARE: f64 = 0.75;
 const CEILING_FLOOR_TOKENS: u64 = 50_000;
 /// Turns by a person between two same-band reminders.
 const REFIRE_TURN_GAP: u64 = 5;
-/// Hints skip outputs known to be smaller than this.
+/// Minimum result weight for a tool hint, or reclaimable weight for any
+/// other hint.
 const HINT_MIN_TOKENS: u64 = 250;
 const HINT_COUNT: usize = 4;
 /// Coordination and control tools: poor suggestions for a reduction, though
@@ -89,19 +90,19 @@ pub const KEEP_TEMPLATE: &str = "mc.ctx_keep.v1";
 /// send never carries a value its slot refuses.
 const SLOT_MAX: i64 = 100_000_000;
 
-/// The reminder bodies, with `{summary}` for the outputs and tokens.
+/// The reminder bodies, with `{summary}` for the counts and tokens.
 const BODIES: [(&str, &str); 5] = [
     (
         "gentle",
-        "Housekeeping: {summary} are reclaimable. Stamp each output with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.",
+        "Housekeeping: reclaimable now: {summary}. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.",
     ),
     (
         "firm",
-        "{summary} are reclaimable. Make a ctx_reduce pass now over the outputs you've already used, then continue.",
+        "Reclaimable now: {summary}. Make a ctx_reduce pass now over what you've already used, then continue.",
     ),
     (
         "urgent",
-        "{summary} are still unstamped. Call ctx_reduce now, before your next tool call, on every output you've already used.",
+        "Still unstamped: {summary}. Call ctx_reduce now, before your next tool call, on everything you've already used.",
     ),
     (
         "again",
@@ -109,39 +110,45 @@ const BODIES: [(&str, &str); 5] = [
     ),
     (
         "ceiling",
-        "Your next step: call ctx_reduce on the outputs you've already used ({summary}). Then continue your task.",
+        "Your next step: call ctx_reduce on what you've already used. Reclaimable now: {summary}. Then continue your task.",
     ),
 ];
+const NOTICE_EXPLANATION: &str = " A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.";
 
 /// Every template ck-mc sends, for the plan's `senders` entry.
 pub fn templates() -> Vec<Template> {
     let integer = |min| Slot::Integer { min, max: SLOT_MAX };
     let mut templates = Vec::new();
     for (kind, body) in BODIES {
-        for count in ["zero", "one", "many"] {
+        for variant in ["n0", "n1"] {
             for hints in 0..=HINT_COUNT {
-                let mut slots = BTreeMap::from([("tokens_k".to_owned(), integer(0))]);
-                let outputs = match count {
-                    "zero" => "spent tool outputs",
-                    "one" => "1 spent tool output",
-                    _ => {
-                        slots.insert("count".into(), integer(2));
-                        "{count} spent tool outputs"
-                    }
+                let mut slots = BTreeMap::from([
+                    ("count".to_owned(), integer(0)),
+                    ("tokens_k".to_owned(), integer(0)),
+                ]);
+                let summary = if variant == "n1" {
+                    slots.insert("notices".into(), integer(0));
+                    "outputs: {count} · notices: {notices} · ~{tokens_k}k tokens"
+                } else {
+                    "outputs: {count} · ~{tokens_k}k tokens"
                 };
-                let summary = format!("{outputs} (~{{tokens_k}}k tokens)");
-                let mut text =
-                    format!("<system-reminder>\n{}", body.replace("{summary}", &summary));
+                let mut text = format!("<system-reminder>\n{}", body.replace("{summary}", summary));
+                if variant == "n1" {
+                    text.push_str(NOTICE_EXPLANATION);
+                }
                 if hints > 0 {
                     let names: Vec<String> = (0..hints).map(|i| format!("{{tag{i}}}")).collect();
-                    text.push_str(&format!("\noldest reclaimable: {}.", names.join(" · ")));
+                    text.push_str(&format!(
+                        "\nreclaimable, for example: {}.",
+                        names.join(" · ")
+                    ));
                     for i in 0..hints {
                         slots.insert(format!("tag{i}"), Slot::PartTag);
                     }
                 }
                 text.push_str("\n</system-reminder>");
                 templates.push(Template::new(
-                    format!("mc.ctx_reduce.{kind}.{count}.h{hints}.v1"),
+                    format!("mc.ctx_reduce.{kind}.{variant}.h{hints}.v2"),
                     text,
                     slots,
                 ));
@@ -241,13 +248,14 @@ pub enum Level {
     Urgent,
 }
 
-/// `T`, `U`, how many tool results make up `U`, and the oldest of them worth
-/// suggesting.
+/// The visible token weight `T`, reclaimable weight `U`, its counts of tool
+/// outputs and standalone files versus notice text parts, and hint parts.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Measurement {
     pub t: u64,
     pub u: u64,
     pub outputs: usize,
+    pub notices: usize,
     pub hints: Vec<PartRef>,
 }
 
@@ -282,11 +290,13 @@ impl Measurement {
 }
 
 /// Measure what the model sees. `protected_from` is the lowest tag of the
-/// protected tail; `queued` the parts the model already asked to drop.
+/// protected tail, `queued` the parts the model already asked to drop, and
+/// `cut` the last ordinal already covered by compaction.
 pub fn measure(
     context: &Context,
     protected_from: Option<u64>,
     queued: &BTreeSet<PartKey>,
+    cut: Option<u64>,
 ) -> Measurement {
     let _timing = crate::notice_cost_timing::span("nudges.measure");
     let protected_tools = lanes::protected_tool_parts(context.index, context.protected_tools);
@@ -298,11 +308,13 @@ pub fn measure(
         })
         .flatten();
     let mut measurement = Measurement::default();
-    let mut candidates: Vec<(u8, u64, PartRef)> = Vec::new();
+    let mut tool_hints: Vec<(u8, u64, PartRef)> = Vec::new();
+    let mut other_hints: Vec<(u64, u64, PartRef)> = Vec::new();
     for entry in context.index.entries() {
         let protected_entry = crate::neutral::protects_from_automatic_reclaim(entry);
         for part in crate::neutral::carried_authored_parts(entry) {
-            if context.edited.covers(&entry.mid, &part.id) {
+            let covered = context.edited.covers(&entry.mid, &part.id);
+            if covered {
                 continue;
             }
             let (weight, tool) = match &part.body {
@@ -321,13 +333,15 @@ pub fn measure(
             let Some(tag) = part.tag else {
                 continue;
             };
-            let key = {
-                let _timing = crate::notice_cost_timing::span("nudges.part_key");
-                (entry.mid.clone(), part.id.clone())
+            if protected_from.is_some_and(|from| tag >= from) {
+                continue;
+            }
+            let Stamp::Queue(key) =
+                reduce::classify_stamp(entry, part, cut, first, covered, queued)
+            else {
+                continue;
             };
-            let protected =
-                protected_from.is_some_and(|from| tag >= from) || protected_tools.contains(&key);
-            if protected || queued.contains(&key) || Some(entry.mid.as_str()) == first {
+            if protected_tools.contains(&key) {
                 continue;
             }
             let reclaimable = stamp_room.tokens(entry, part, tag, weight);
@@ -342,22 +356,35 @@ pub fn measure(
                     && !name.starts_with("ctx_")
                     && !HINT_EXCLUDED_TOOLS.contains(&name.as_str())
                 {
-                    candidates.push((
+                    tool_hints.push((
                         lanes::emergency_tier(&tool.name),
                         tag,
-                        PartRef::new(entry.mid.clone(), part.id.clone()),
+                        PartRef::new(key.0, key.1),
                     ));
+                }
+            } else {
+                if matches!(&part.body, PartBody::File(_)) {
+                    measurement.outputs += 1;
+                } else {
+                    measurement.notices += 1;
+                }
+                if reclaimable >= HINT_MIN_TOKENS {
+                    other_hints.push((reclaimable, tag, PartRef::new(key.0, key.1)));
                 }
             }
         }
     }
     // Miscellaneous tools first, then edits and searches, then navigation;
     // oldest first within each.
-    candidates.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
-    measurement.hints = candidates
+    tool_hints.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    if tool_hints.len() < HINT_COUNT {
+        other_hints.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    }
+    measurement.hints = tool_hints
         .into_iter()
-        .take(HINT_COUNT)
         .map(|(_, _, part)| part)
+        .chain(other_hints.into_iter().map(|(_, _, part)| part))
+        .take(HINT_COUNT)
         .collect();
     measurement
 }
@@ -499,20 +526,26 @@ pub fn person_turns(entries: &[Entry]) -> u64 {
         .count() as u64
 }
 
-/// The reminder of `kind` (one of [`BODIES`]) for this measurement, as the
-/// plugin words it.
+/// The reminder of `kind` (one of [`BODIES`]) for this measurement.
 fn reminder(kind: &str, measurement: &Measurement) -> TemplateUse {
-    let mut slots = Map::from_iter([(
-        "tokens_k".to_owned(),
-        json!(((measurement.u as f64 / 1_000.0).round() as i64).min(SLOT_MAX)),
-    )]);
-    let count = match measurement.outputs {
-        0 => "zero",
-        1 => "one",
-        outputs => {
-            slots.insert("count".into(), json!((outputs as i64).min(SLOT_MAX)));
-            "many"
-        }
+    let mut slots = Map::from_iter([
+        (
+            "count".to_owned(),
+            json!(measurement.outputs.min(SLOT_MAX as usize)),
+        ),
+        (
+            "tokens_k".to_owned(),
+            json!(((measurement.u as f64 / 1_000.0).round() as i64).min(SLOT_MAX)),
+        ),
+    ]);
+    let variant = if measurement.notices == 0 {
+        "n0"
+    } else {
+        slots.insert(
+            "notices".into(),
+            json!(measurement.notices.min(SLOT_MAX as usize)),
+        );
+        "n1"
     };
     let hints = measurement.hints.len().min(HINT_COUNT);
     for (i, part) in measurement.hints.iter().take(hints).enumerate() {
@@ -521,13 +554,16 @@ fn reminder(kind: &str, measurement: &Measurement) -> TemplateUse {
             serde_json::to_value(part).expect("part references serialize"),
         );
     }
-    template_use(&format!("mc.ctx_reduce.{kind}.{count}.h{hints}.v1"), slots)
+    template_use(
+        &format!("mc.ctx_reduce.{kind}.{variant}.h{hints}.v2"),
+        slots,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cortexkit_role_compaction::part::{Seal, ToolPart, ToolStatus};
+    use cortexkit_role_compaction::part::{FileMedia, Seal, ToolPart, ToolStatus};
     use cortexkit_role_compaction::read::NoticeOrigin;
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::tokens::PartTokens;
@@ -556,6 +592,20 @@ mod tests {
         )
     }
 
+    fn counted_file(number: u64, count: u64) -> Entry {
+        counted_entry(
+            number,
+            Role::User,
+            PartBody::File(FileMedia::inline("text/plain", None)),
+            PartTokens::count(count),
+        )
+    }
+
+    fn counted_notice(number: u64, count: u64) -> Entry {
+        counted_text(number, Role::User, "Peer update", count)
+            .with_notice(NoticeOrigin::new("peer"))
+    }
+
     fn measure_entries(entries: Vec<Entry>, edited: &lanes::Edited) -> Measurement {
         let mut index = crate::index::Index::default();
         index.extend_counted(entries, Some("test"));
@@ -569,6 +619,7 @@ mod tests {
             },
             None,
             &BTreeSet::new(),
+            None,
         )
     }
 
@@ -593,6 +644,165 @@ mod tests {
         assert_eq!(measurement.u, 0);
         assert_eq!(measurement.outputs, 0);
         assert!(measurement.hints.is_empty());
+    }
+
+    #[test]
+    fn reminders_name_notices_when_the_substantial_tool_outputs_are_stamped() {
+        let entries = vec![
+            counted_text(1, Role::User, "Initial task", 24_000),
+            counted_tool(2, "read", 30_000),
+            counted_tool(3, "bash", 26_000),
+            counted_tool(4, "ctx_reduce", 40),
+            counted_tool(5, "ctx_reduce", 40),
+            counted_tool(6, "ctx_reduce", 40),
+            counted_notice(7, 17_000),
+            counted_notice(8, 22_000),
+            counted_notice(9, 17_000),
+        ];
+        let edited = lanes::Edited::default()
+            .including(&[("m2".into(), "p".into()), ("m3".into(), "p".into())]);
+        let measurement = measure_entries(entries, &edited);
+        let send = State::default().decide(&measurement, false, 1, false);
+        let template = send
+            .tool_result
+            .expect("the notices raise an urgent reminder");
+        let actual =
+            cortexkit_role_llm_runner::delivery_order::render(&templates(), &template, |part| {
+                [(8, "m8"), (7, "m7"), (9, "m9")]
+                    .into_iter()
+                    .find_map(|(tag, mid)| (part == &PartRef::new(mid, "p")).then_some(tag))
+            })
+            .unwrap();
+        assert_eq!(measurement.t, 80_150);
+        assert_eq!(
+            actual,
+            "<system-reminder>\nStill unstamped: outputs: 0 · notices: 3 · ~56k tokens. Call ctx_reduce now, before your next tool call, on everything you've already used. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\nreclaimable, for example: §8§ · §7§ · §9§.\n</system-reminder>"
+        );
+        assert_eq!(measurement.u, 56_000);
+        assert_eq!(measurement.outputs, 0);
+    }
+
+    #[test]
+    fn a_ctx_reduce_call_alone_never_raises_a_band() {
+        let measurement = measure_entries(
+            vec![
+                counted_text(1, Role::User, "Task", 100),
+                counted_tool(2, "ctx_reduce", 65_000),
+            ],
+            &lanes::Edited::default(),
+        );
+        assert_eq!(measurement.t, 65_110);
+        assert_eq!(measurement.level(), None);
+        assert!(!measurement.at_ceiling());
+        assert_eq!(measurement.u, 0);
+    }
+
+    #[test]
+    fn every_reclaimable_token_belongs_to_a_counted_output_or_notice() {
+        let task = counted_text(1, Role::User, "Initial task", 20_000);
+        let cases = [
+            (counted_tool(2, "read", 800), 1, 0, 800),
+            (counted_file(3, 900), 1, 0, 900),
+            (counted_notice(4, 1_000), 0, 1, 1_000),
+            (counted_notice(5, 249), 0, 1, 249),
+            (counted_tool(6, "ctx_reduce", 60), 0, 0, 0),
+            (counted_tool(7, "edit", 250), 1, 0, 250),
+            (counted_tool(8, "task", 400), 1, 0, 400),
+            (counted_file(9, 1_000), 1, 0, 1_000),
+            (counted_notice(10, 250), 0, 1, 250),
+        ];
+        for (entry, outputs, notices, reclaimable) in &cases {
+            let mut isolated = entry.clone();
+            isolated.ordinal = 2;
+            let measured = measure_entries(vec![task.clone(), isolated], &lanes::Edited::default());
+            assert_eq!(measured.u, *reclaimable, "{}", entry.mid);
+            assert_eq!(measured.outputs, *outputs, "{}", entry.mid);
+            assert_eq!(measured.notices, *notices, "{}", entry.mid);
+        }
+        let totals = measure_entries(
+            std::iter::once(task)
+                .chain(cases.iter().map(|(entry, ..)| entry.clone()))
+                .collect(),
+            &lanes::Edited::default(),
+        );
+        assert_eq!(totals.outputs, 5);
+        assert_eq!(totals.notices, 3);
+        assert_eq!(totals.u, 4_849);
+        assert_eq!(
+            totals.hints,
+            [
+                PartRef::new("m7", "p"),
+                PartRef::new("m2", "p"),
+                PartRef::new("m4", "p"),
+                PartRef::new("m9", "p"),
+            ]
+        );
+        let floor = measure_entries(
+            vec![
+                counted_text(1, Role::User, "Task", 100),
+                counted_notice(2, 249),
+                counted_notice(3, 250),
+            ],
+            &lanes::Edited::default(),
+        );
+        assert_eq!(floor.hints, [PartRef::new("m3", "p")]);
+    }
+
+    #[test]
+    fn plain_transcript_keeps_its_bands_and_decision_sequence() {
+        let transcript = [
+            counted_text(1, Role::User, "Initial task", 50_000),
+            counted_file(2, 30_000),
+            counted_tool(3, "read", 15_000),
+            counted_tool(4, "read", 40_000),
+            counted_tool(5, "read", 100_000),
+        ];
+        let mut state = State::default();
+        let cases = [
+            (1, 0, None, None, None),
+            (2, 30_000, Some(Level::Gentle), Some("gentle"), None),
+            (3, 45_000, Some(Level::Firm), Some("firm"), None),
+            (4, 85_000, Some(Level::Urgent), Some("urgent"), None),
+            (5, 185_000, Some(Level::Urgent), None, Some("ceiling")),
+            (5, 185_000, Some(Level::Urgent), None, None),
+        ];
+        for (len, u, level, tool_result, ceiling) in cases {
+            let measurement =
+                measure_entries(transcript[..len].to_vec(), &lanes::Edited::default());
+            assert_eq!(measurement.u, u);
+            assert_eq!(measurement.level(), level);
+            let sends = state.decide(&measurement, false, 1, false);
+            let kind = |send: &TemplateUse| send.id.split('.').nth(2).unwrap().to_owned();
+            assert_eq!(sends.tool_result.as_ref().map(kind).as_deref(), tool_result);
+            assert_eq!(sends.ceiling.as_ref().map(kind).as_deref(), ceiling);
+        }
+    }
+
+    #[test]
+    fn reminders_render_zero_one_and_many_counts_without_plural_forms() {
+        for outputs in [0, 1, 12] {
+            let measurement = Measurement {
+                outputs,
+                ..Default::default()
+            };
+            let template = reminder("gentle", &measurement);
+            assert_eq!(template.id, "mc.ctx_reduce.gentle.n0.h0.v2");
+            assert_eq!(text(Some(template)), format!(
+                "<system-reminder>\nHousekeeping: reclaimable now: outputs: {outputs} · ~0k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish.\n</system-reminder>"
+            ));
+        }
+        for notices in [1, 12] {
+            let entries = std::iter::once(counted_text(1, Role::User, "Task", 100))
+                .chain((2..2 + notices).map(|n| counted_notice(n, 100)))
+                .collect();
+            let measurement = measure_entries(entries, &lanes::Edited::default());
+            let template = reminder("gentle", &measurement);
+            assert_eq!(template.id, "mc.ctx_reduce.gentle.n1.h0.v2");
+            assert_eq!(text(Some(template)), format!(
+                "<system-reminder>\nHousekeeping: reclaimable now: outputs: 0 · notices: {notices} · ~{}k tokens. Stamp each one with ctx_reduce as soon as you've taken what you need from it; don't wait for the task to finish. A notice is a system-reminder block you have acted on: a room digest, a worker's result, a peer message.\n</system-reminder>",
+                notices * 100 / 1000
+            ));
+        }
     }
 
     #[test]
@@ -654,7 +864,8 @@ mod tests {
         assert_eq!(measurement.u, 40_000);
         assert_eq!(measurement.level(), Some(Level::Urgent));
         assert_eq!(measurement.outputs, 0);
-        assert!(measurement.hints.is_empty());
+        assert_eq!(measurement.notices, 1);
+        assert_eq!(measurement.hints, [PartRef::new("m2", "p")]);
     }
 
     #[test]
@@ -727,6 +938,7 @@ mod tests {
             t,
             u,
             outputs: 3,
+            notices: 0,
             hints: vec![PartRef::new("m4", "p1")],
         }
     }
@@ -804,9 +1016,8 @@ mod tests {
     fn a_rising_band_fires_once_and_regrowth_needs_turns() {
         let mut state = State::default();
         let first = state.decide(&at(30_000, 100_000), false, 1, false);
-        assert!(
-            text(first.tool_result).contains("Housekeeping: 3 spent tool outputs (~30k tokens)")
-        );
+        assert!(text(first.tool_result)
+            .contains("Housekeeping: reclaimable now: outputs: 3 · ~30k tokens"));
         assert_eq!(
             state.decide(&at(31_000, 100_000), false, 1, false),
             Reminders::default()
@@ -859,7 +1070,7 @@ mod tests {
         let first = state.decide(&at(80_000, 100_000), false, 1, false);
         assert_eq!(
             text(first.ceiling),
-            "<system-reminder>\nYour next step: call ctx_reduce on the outputs you've already used (3 spent tool outputs (~80k tokens)). Then continue your task.\noldest reclaimable: §12§.\n</system-reminder>"
+            "<system-reminder>\nYour next step: call ctx_reduce on what you've already used. Reclaimable now: outputs: 3 · ~80k tokens. Then continue your task.\nreclaimable, for example: §12§.\n</system-reminder>"
         );
         assert_eq!(first.tool_result, None);
         assert_eq!(

@@ -2,6 +2,59 @@
 //! holds them for the next view. Nothing is dropped by the call itself; the
 //! drops land on the next pass that may rebuild.
 
+use std::collections::BTreeSet;
+
+use cortexkit_role_compaction::part::{Part, PartBody};
+use cortexkit_role_compaction::read::{Entry, Role};
+
+use crate::lanes::{self, PartKey};
+
+pub(crate) enum Stamp {
+    Queue(PartKey),
+    AcknowledgeOnly,
+    Skip(&'static str),
+    SelfCall,
+    BeforeCut,
+}
+
+/// Classify a resolved tag for `ctx_reduce` and for reminders about what it
+/// could queue. A part can count toward the tool's acknowledgement without
+/// changing the queue: it was already queued, processed, or kept in place.
+pub(crate) fn classify_stamp(
+    entry: &Entry,
+    part: &Part,
+    cut: Option<u64>,
+    first_kept: Option<&str>,
+    covered: bool,
+    queued: &BTreeSet<PartKey>,
+) -> Stamp {
+    if crate::neutral::protects_from_explicit_drop(entry) {
+        Stamp::Skip("is a kept notice from the person")
+    } else if matches!(&part.body, PartBody::File(_))
+        && crate::neutral::protects_from_automatic_reclaim(entry)
+    {
+        Stamp::Skip("is a file in a protected message")
+    } else if matches!(&part.body, PartBody::Tool(tool) if lanes::normalize_tool_name(&tool.name) == "ctx_reduce")
+    {
+        Stamp::SelfCall
+    } else if entry.role == Role::Assistant
+        && matches!(&part.body, PartBody::Text { text } if text.trim().is_empty())
+    {
+        Stamp::Skip("is provider framing, nothing to reclaim")
+    } else if cut.is_some_and(|cut| entry.ordinal <= cut) {
+        Stamp::BeforeCut
+    } else if Some(entry.mid.as_str()) == first_kept || covered {
+        Stamp::AcknowledgeOnly
+    } else {
+        let key = (entry.mid.clone(), part.id.clone());
+        if queued.contains(&key) {
+            Stamp::AcknowledgeOnly
+        } else {
+            Stamp::Queue(key)
+        }
+    }
+}
+
 /// The most numbers one range may name, so a typo such as `1-999999999`
 /// cannot make a call expand into millions of numbers.
 pub const MAX_RANGE: u64 = 1_000;

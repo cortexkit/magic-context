@@ -4,8 +4,8 @@ use crate::runner_capabilities::RunnerCapabilities;
 use cortexkit_role_llm_runner::delivery_order::Mode;
 use serde_json::json;
 
-const ROUTINE: &str = "mc.ctx_reduce.gentle.many.h0.v1";
-const CEILING: &str = "mc.ctx_reduce.ceiling.many.h0.v1";
+const ROUTINE: &str = "mc.ctx_reduce.gentle.n0.h0.v2";
+const CEILING: &str = "mc.ctx_reduce.ceiling.n0.h0.v2";
 
 fn describe(modes: Value) -> Value {
     json!({

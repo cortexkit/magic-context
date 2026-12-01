@@ -4052,9 +4052,9 @@ async fn a_reduce_reminder_rides_the_next_tool_result_once_and_a_reduce_quiets_i
     let reminder = &delivered[9][0];
     assert!(
         reminder.starts_with(
-            "<system-reminder>\n6 spent tool outputs (~42k tokens) are still unstamped. \
-             Call ctx_reduce now, before your next tool call, on every output you've already used.\n\
-             oldest reclaimable: §3§ · §5§ · §7§ · §9§.\n</system-reminder>"
+            "<system-reminder>\nStill unstamped: outputs: 6 · ~42k tokens. \
+             Call ctx_reduce now, before your next tool call, on everything you've already used.\n\
+             reclaimable, for example: §3§ · §5§ · §7§ · §9§.\n</system-reminder>"
         ),
         "{reminder}"
     );
@@ -4076,7 +4076,7 @@ async fn a_reduce_reminder_rides_the_next_tool_result_once_and_a_reduce_quiets_i
         .collect();
     assert_eq!(
         templates,
-        [Some("mc.ctx_reduce.urgent.many.h4.v1".to_owned())]
+        [Some("mc.ctx_reduce.urgent.n0.h4.v2".to_owned())]
     );
 }
 
