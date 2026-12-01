@@ -64,8 +64,10 @@ impl Health {
             metrics["replica_auth_rejects"] = auth_rejects;
             metrics["replica_hub_state_holds"] =
                 metrics["replica"]["hub_state_holds"]["count"].clone();
-            metrics["replica_hub_join_holds"] =
-                metrics["replica"]["hub_join_holds"]["count"].clone();
+            metrics["replica_hub_join_holds"] = json!(self
+                .replica
+                .as_deref()
+                .map(crate::replica::health::Health::join_hold_count));
             let headline = metrics["headline"].as_array_mut().expect("headline array");
             headline.push(json!("replica_unsent_count"));
             headline.push(json!("replica_epoch_holds"));
@@ -156,9 +158,6 @@ fn replica(
         "hub_state_holds": {
             "count": health.map(|_| usize::from(hub_hold.is_some())),
             "age_seconds": hub_hold.map(|age| age.as_secs()),
-        },
-        "hub_join_holds": {
-            "count": health.map(crate::replica::health::Health::join_hold_count),
         },
     })
 }
