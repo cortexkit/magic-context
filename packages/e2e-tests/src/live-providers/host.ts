@@ -12,6 +12,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { configureOfflineOpenCode1Boot } from "../opencode-runner/spawn";
 import { prepareContextDatabase } from "../prepare-context-db";
 import { assertThrowawayRoot, authPluginPath, writeAuthConfig } from "./auth";
 import type { AuthPlugin, ProviderRoute } from "./types";
@@ -157,7 +158,6 @@ async function startHostInRoot(options: HostOptions): Promise<Host> {
         MAGIC_CONTEXT_LOG_PATH: mcLogPath,
         TMPDIR: dirs.tmp,
         OPENCODE_DISABLE_AUTOUPDATE: "true",
-        OPENCODE_DISABLE_MODELS_FETCH: "true",
         ...writeAuthConfig(root, route, options.apiKey, options.recorderBaseURL),
     };
     const version = Bun.spawnSync([options.binary, "--version"], { env, windowsHide: true }).stdout.toString().trim();
@@ -166,7 +166,7 @@ async function startHostInRoot(options: HostOptions): Promise<Host> {
     const child: ChildProcess = spawn(
         options.binary,
         ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"],
-        { cwd: dirs.work, env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
+        { cwd: dirs.work, env: configureOfflineOpenCode1Boot(env), stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
     );
     let logs = "";
     child.stdout?.on("data", (chunk) => (logs += chunk));

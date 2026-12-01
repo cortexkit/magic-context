@@ -102,8 +102,14 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
         let _ = conn.commit_hook(None::<fn() -> bool>);
     }
     let key = SessionRef::new("runner", HARNESS, GONE);
-    assert_eq!(state(&reference_host.conn.lock().unwrap()).as_deref(), Some("deleted"));
-    assert!(total > 5, "the fixture must cross many commits, got {total}");
+    assert_eq!(
+        state(&reference_host.conn.lock().unwrap()).as_deref(),
+        Some("deleted")
+    );
+    assert!(
+        total > 5,
+        "the fixture must cross many commits, got {total}"
+    );
     let mut expected = dump(&reference_host.conn.lock().unwrap());
     normalize(&mut expected);
     drop(reference_host);
@@ -117,7 +123,9 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
         {
             let seen_hook = Arc::clone(&seen);
             let mut conn = host.conn.lock().unwrap();
-            let _ = conn.commit_hook(Some(move || seen_hook.fetch_add(1, Ordering::SeqCst) + 1 == cut));
+            let _ = conn.commit_hook(Some(move || {
+                seen_hook.fetch_add(1, Ordering::SeqCst) + 1 == cut
+            }));
         }
         Retire::new(Arc::new(Scripted::default()), Arc::clone(&host))
             .delete_agent(OLD)
@@ -146,7 +154,11 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
         Retire::new(Arc::new(Scripted::default()), Arc::clone(&restarted))
             .resume()
             .await;
-        assert_eq!(state(&restarted.conn.lock().unwrap()).as_deref(), Some("deleted"), "cut {cut}");
+        assert_eq!(
+            state(&restarted.conn.lock().unwrap()).as_deref(),
+            Some("deleted"),
+            "cut {cut}"
+        );
         assert!(restarted.store.memory_context(&key).is_none(), "cut {cut}");
         let mut actual = dump(&restarted.conn.lock().unwrap());
         normalize(&mut actual);
@@ -189,5 +201,8 @@ async fn a_retire_cut_between_the_stores_resumes_and_clears_sessions_db() {
         .resume()
         .await;
     assert!(host.store.memory_context(&key).is_none());
-    assert_eq!(state(&host.conn.lock().unwrap()).as_deref(), Some("deleted"));
+    assert_eq!(
+        state(&host.conn.lock().unwrap()).as_deref(),
+        Some("deleted")
+    );
 }

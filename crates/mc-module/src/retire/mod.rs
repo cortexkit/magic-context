@@ -237,9 +237,12 @@ impl<R: Registry, H: Host> Retire<R, H> {
         };
         for (session, refs) in pending {
             for session_ref in refs {
-                let answer = tokio::time::timeout(DISCARD_BUDGET, self.host.discard(session_ref.clone()))
-                    .await
-                    .unwrap_or_else(|_| Err(crate::client::DoorRefusal::unavailable("no answer in time")));
+                let answer =
+                    tokio::time::timeout(DISCARD_BUDGET, self.host.discard(session_ref.clone()))
+                        .await
+                        .unwrap_or_else(|_| {
+                            Err(crate::client::DoorRefusal::unavailable("no answer in time"))
+                        });
                 match discard_outcome(&answer) {
                     Discard::Done => {
                         let (session, session_ref) = (session.clone(), session_ref.clone());
@@ -505,7 +508,8 @@ impl<R: Registry, H: Host> Retire<R, H> {
         .await?;
         match self.registry.gone_list().await {
             Ok(gone) => {
-                let known: HashSet<String> = agents.iter().map(|(agent, _)| agent.clone()).collect();
+                let known: HashSet<String> =
+                    agents.iter().map(|(agent, _)| agent.clone()).collect();
                 let gone: Vec<String> = gone
                     .into_iter()
                     .filter(|(agent, why)| {
@@ -618,9 +622,7 @@ impl<R: Registry, H: Host> Retire<R, H> {
                 Resolution::Merged(into) if !seen.insert(into.clone()) => return Some(false),
                 Resolution::Merged(into) => current = into,
                 Resolution::Failed(_) => return None,
-                Resolution::Live | Resolution::Unknown | Resolution::Deleted => {
-                    return Some(false)
-                }
+                Resolution::Live | Resolution::Unknown | Resolution::Deleted => return Some(false),
             }
         }
         // A chain this long names no agent this one is.
@@ -739,9 +741,7 @@ impl<R: Registry, H: Host> Retire<R, H> {
                     .collect();
                 let mut held: BTreeSet<String> =
                     holders.into_iter().map(|(_, harness)| harness).collect();
-                held.extend(
-                    decide::context_harnesses(conn, &session).map_err(|e| e.to_string())?,
-                );
+                held.extend(decide::context_harnesses(conn, &session).map_err(|e| e.to_string())?);
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(|e| e.to_string())?;
@@ -749,7 +749,8 @@ impl<R: Registry, H: Host> Retire<R, H> {
                     .map_err(|e| e.to_string())?;
                 match decision {
                     decide::Decision::Delete => {
-                        rows::begin_delete(&tx, &session, &agent, now).map_err(|e| e.to_string())?;
+                        rows::begin_delete(&tx, &session, &agent, now)
+                            .map_err(|e| e.to_string())?;
                         // Engram is asked to discard this module's stream in
                         // every session the chat was held in, once it is
                         // deleted ([`Retire::discard_pending`]).
@@ -757,7 +758,9 @@ impl<R: Registry, H: Host> Retire<R, H> {
                             rows::stamps(&tx, &session)
                                 .map_err(|e| e.to_string())?
                                 .into_iter()
-                                .map(|(runner, harness, _)| engram_ref(&runner, &harness, &session)),
+                                .map(|(runner, harness, _)| {
+                                    engram_ref(&runner, &harness, &session)
+                                }),
                         );
                         let refs: Vec<String> = refs.into_iter().collect();
                         rows::record_discards(&tx, &session, &refs).map_err(|e| e.to_string())?;
@@ -866,7 +869,9 @@ pub(crate) fn discard_outcome(
         Ok(result) if result.get("floor").is_some_and(serde_json::Value::is_u64) => Discard::Done,
         Ok(result) => Discard::Unrecognised(format!("a reply without a floor: {result}")),
         Err(refusal) if DISCARD_RETRY.contains(&refusal.code.as_str()) => Discard::Later,
-        Err(refusal) => Discard::Unrecognised(format!("refused {}: {}", refusal.code, refusal.message)),
+        Err(refusal) => {
+            Discard::Unrecognised(format!("refused {}: {}", refusal.code, refusal.message))
+        }
     }
 }
 
@@ -882,7 +887,11 @@ fn merged_into(gone: &[(String, wire::ListedGone)], agent: &str) -> Vec<String> 
         let mut next = Vec::new();
         for (id, why) in gone {
             if let wire::ListedGone::Merged(into) = why {
-                if frontier.contains(into) && id != agent && usable_agent(id) && found.insert(id.clone()) {
+                if frontier.contains(into)
+                    && id != agent
+                    && usable_agent(id)
+                    && found.insert(id.clone())
+                {
                     next.push(id.clone());
                 }
             }

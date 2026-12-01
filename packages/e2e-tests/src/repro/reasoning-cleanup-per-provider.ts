@@ -6,6 +6,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { configureOfflineOpenCode1Boot } from "../opencode-runner/spawn";
 
 const arg = (key: string) => {
 	const i = process.argv.indexOf(`--${key}`);
@@ -89,12 +90,12 @@ const env = {
 	XDG_CACHE_HOME: dirs.cache!, XDG_STATE_HOME: dirs.state!, XDG_RUNTIME_DIR: dirs.runtime!,
 	OPENCODE_CONFIG_DIR: dirs.config!, OPENCODE_DB: join(dirs.data!, "opencode", "wire.db"),
 	MAGIC_CONTEXT_STORAGE_DIR: join(dirs.data!, "mc"), MAGIC_CONTEXT_LOG_PATH: join(out, "mc.log"),
-	TMPDIR: dirs.tmp!, OPENCODE_DISABLE_AUTOUPDATE: "true", OPENCODE_DISABLE_MODELS_FETCH: "true",
+	TMPDIR: dirs.tmp!, OPENCODE_DISABLE_AUTOUPDATE: "true",
 };
 const version = Bun.spawnSync([binary, "--version"], { env }).stdout.toString().trim();
 if (version !== "1.18.30") throw new Error(`Expected 1.18.30, got ${version}`);
 const port = 22000 + Math.floor(Math.random() * 20000);
-const child = spawn(binary, ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"], { cwd: dirs.work, env, stdio: ["ignore", "pipe", "pipe"] });
+const child = spawn(binary, ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"], { cwd: dirs.work, env: configureOfflineOpenCode1Boot(env), stdio: ["ignore", "pipe", "pipe"] });
 let logs = "";
 child.stdout?.on("data", c => logs += c);
 child.stderr?.on("data", c => logs += c);

@@ -165,7 +165,7 @@ fn host_parts_are_not_turns_or_reminder_mass() {
         keep_first_message: false,
         signed_floor: None,
     };
-    let measurement = crate::nudges::measure(&context, None, &Default::default());
+    let measurement = crate::nudges::measure(&context, None, &Default::default(), None);
     assert_eq!(
         measurement.t,
         crate::tokens::part(&session.index.entries()[0].parts[0])

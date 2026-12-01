@@ -107,9 +107,13 @@ fn generated_transcripts_match_the_carried_parts_baseline() {
             .flat_map(|entry| &entry.parts)
             .map(|part| (tokens::part(part), tokens::removed_by_summary(part)))
             .collect();
-        let nudge = mc_module::nudges::measure(&context, cutoff, &BTreeSet::new());
+        let nudge = mc_module::nudges::measure(&context, cutoff, &BTreeSet::new(), None);
+        assert_eq!(nudge.notices, 0, "this corpus has no notices");
+        // Keep the existing fingerprint independent of new fields. It pins
+        // the original counts, weights and hints for these same transcripts.
         estimates.update(format!(
-            "{weights:?}{cutoff:?}{mark:?}{notice_mark:?}{nudge:?}\n"
+            "{weights:?}{cutoff:?}{mark:?}{notice_mark:?}Measurement {{ t: {}, u: {}, outputs: {}, hints: {:?} }}\n",
+            nudge.t, nudge.u, nudge.outputs, nudge.hints,
         ));
 
         let counter = Counter::for_model(None);

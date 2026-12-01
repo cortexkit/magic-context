@@ -2326,10 +2326,8 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                     }
                     Job::Discard { cut, cause } => {
                         let what = match cause {
-                            Dropped::Replaced => {
-                                "had its rows replaced with another machine's copy"
-                            }
-                            Dropped::Released => "was released to another machine",
+                            Dropped::Replaced => "had its rows replaced by an installed snapshot",
+                            Dropped::Released => "was released from this machine",
                             Dropped::Retired => {
                                 tracing::info!(
                                     runner = %held_key.runner,
@@ -2348,7 +2346,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                             state = %what,
                             %cut,
                             job_count = %held.len(),
-                            "ck-mc: session: discarding Setup, notice and summary jobs held during an agent-data move"
+                            "ck-mc: session: discarding Setup, notice and summary jobs held during an agent-data cut"
                         );
                         break;
                     }

@@ -616,8 +616,10 @@ async fn never_ran_turn_two_and_recovery_return_facts_without_spending_attempts(
     let outcome = run(&other_client, &other_db, &other_job).await;
     assert!(matches!(outcome, Outcome::AccountWait(_)), "{outcome:?}");
     let other_stage = other_client.sends.lock().unwrap()[0].1.send_id.clone();
-    // Keep another fixture's stage claimed to simulate overlap with a parallel test.
-    let _working = Working::claim(&other_stage).expect("claim the other fixture's stage");
+    // Another store's stage of the same key stays claimed throughout, as a
+    // parallel test's would; it must not affect the stores below.
+    let _working =
+        Working::claim(&other_db, &other_stage).expect("claim the other fixture's stage");
 
     let mut clients: Vec<_> = not_delivered()
         .into_iter()

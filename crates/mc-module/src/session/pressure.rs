@@ -76,7 +76,7 @@ impl Session {
         // view, which cut before that history.
         self.head_stale
             || self.numbers_view_due()
-            || (execute && (force || !self.summary_on_its_way()) && !hold)
+            || (execute && (force || !self.summary_on_its_way(settings)) && !hold)
     }
 
     /// Judge the reading the conditions just taken carry, once the notice's

@@ -59,6 +59,12 @@ struct NoticeTrace {
     child_runs: usize,
 }
 
+struct ReminderAttempt {
+    id: String,
+    send_id: String,
+    refused: bool,
+}
+
 #[derive(Clone, Default)]
 struct HostClient {
     child_harnesses: Arc<Mutex<Vec<(String, String)>>>,
@@ -99,6 +105,7 @@ struct HostClient {
     long_head_started: Option<std::time::Instant>,
     runner_capabilities: Arc<mc_module::runner_capabilities::RunnerCapabilities>,
     describe: Arc<Mutex<Option<Result<Value, String>>>>,
+    reminder_attempts: Arc<Mutex<Vec<ReminderAttempt>>>,
 }
 
 /// What ck-mc asked the stand-in routing provider, and what it answers.
@@ -317,11 +324,31 @@ impl RunnerClient for HostClient {
         request: SendRequest,
     ) -> Result<SendReply, ClientError> {
         let request: SendRequest = through_wire(&request);
+        let template = request
+            .delivery_order()
+            .unwrap_or_default()
+            .and_then(|order| order.template)
+            .filter(|template| template.id.starts_with("mc.ctx_reduce."));
+        let send_id = template.as_ref().map(|_| request.send_id.clone());
         let reply = self
             .host()?
             .send(&session.session, request)
-            .map_err(|refusal| ClientError::new(format!("{refusal:?}")))?;
-        read_wrapped(&reply)
+            .map_err(|refusal| ClientError {
+                detail: refusal.detail.clone(),
+                message: format!("{refusal:?}"),
+                ..ClientError::refused(refusal.code, refusal.message)
+            });
+        if let Some((template, send_id)) = template.zip(send_id) {
+            self.reminder_attempts
+                .lock()
+                .unwrap()
+                .push(ReminderAttempt {
+                    id: template.id,
+                    send_id,
+                    refused: reply.is_err(),
+                });
+        }
+        read_wrapped(&reply?)
     }
 
     async fn send_child(
@@ -3999,12 +4026,33 @@ async fn a_persons_message_after_a_gap_gets_a_hint_of_related_memory_and_no_time
 
 #[tokio::test]
 async fn a_reduce_reminder_rides_the_next_tool_result_once_and_a_reduce_quiets_it() {
+    reduce_reminder_in_a_frozen_plan(true, true).await;
+}
+
+#[tokio::test]
+async fn a_v1_only_plan_gets_the_original_reduce_reminder() {
+    reduce_reminder_in_a_frozen_plan(true, false).await;
+}
+
+#[tokio::test]
+async fn a_v2_only_plan_gets_the_current_reduce_reminder() {
+    reduce_reminder_in_a_frozen_plan(false, true).await;
+}
+
+async fn reduce_reminder_in_a_frozen_plan(v1: bool, v2: bool) {
     // A large window, so piling up results never reaches the execute
     // threshold: only the reminders act. Each read adds about 7,000 tokens;
     // the newest three are protected. After nine, 6 of 9 results are spent:
     // U/T is about 0.67, the urgent band.
     let mut config = config("worker", Kind::OpenAi, free());
     config.context_window = 400_000;
+    // The mock captures this plan at session creation and admits sends from
+    // it, independently of what the module publishes at send time.
+    config.templates.retain(|template| {
+        !template.id.starts_with("mc.ctx_reduce.")
+            || (v1 && template.id.ends_with(".v1"))
+            || (v2 && template.id.ends_with(".v2"))
+    });
     let mut runner = start(config).await;
     let mut steps = vec![user("Survey the repository.")];
     steps.extend((0..10).map(|_| read_file(50)));
@@ -4018,6 +4066,24 @@ async fn a_reduce_reminder_rides_the_next_tool_result_once_and_a_reduce_quiets_i
     steps.push(answer());
     runner.play(&steps).await;
     assert_clean(&runner);
+    const V1: &str = "mc.ctx_reduce.urgent.many.h4.v1";
+    const V2: &str = "mc.ctx_reduce.urgent.n0.h4.v2";
+    let attempts = runner.provider().client.reminder_attempts.lock().unwrap();
+    let expected_attempts = if v2 {
+        vec![(V2, false)]
+    } else {
+        vec![(V2, true), (V1, false)]
+    };
+    assert_eq!(
+        attempts
+            .iter()
+            .map(|attempt| (attempt.id.as_str(), attempt.refused))
+            .collect::<Vec<_>>(),
+        expected_attempts,
+    );
+    if !v2 {
+        assert_ne!(attempts[0].send_id, attempts[1].send_id);
+    }
     // A reminder rides a tool result in the tool part's delivered list,
     // after the result, never inside the tool's own output.
     let delivered: Vec<Vec<String>> = runner
@@ -4050,14 +4116,16 @@ async fn a_reduce_reminder_rides_the_next_tool_result_once_and_a_reduce_quiets_i
         .iter()
         .all(|output| !output.contains("<system-reminder>")));
     let reminder = &delivered[9][0];
-    assert!(
-        reminder.starts_with(
-            "<system-reminder>\n6 spent tool outputs (~42k tokens) are still unstamped. \
+    let expected_text = if v2 {
+        "<system-reminder>\n~42k tokens (outputs: 6) are still unstamped. \
+             Call ctx_reduce now, before your next tool call, on everything you've already used.\n\
+             reclaimable, for example: §3§ · §5§ · §7§ · §9§.\n</system-reminder>"
+    } else {
+        "<system-reminder>\n6 spent tool outputs (~42k tokens) are still unstamped. \
              Call ctx_reduce now, before your next tool call, on every output you've already used.\n\
              oldest reclaimable: §3§ · §5§ · §7§ · §9§.\n</system-reminder>"
-        ),
-        "{reminder}"
-    );
+    };
+    assert!(reminder.starts_with(expected_text), "{reminder}");
     // It was a plan template send, so the runner knows it for a notice and
     // never as something the person typed.
     let templates: Vec<Option<String>> = runner
@@ -4074,10 +4142,7 @@ async fn a_reduce_reminder_rides_the_next_tool_result_once_and_a_reduce_quiets_i
             _ => None,
         })
         .collect();
-    assert_eq!(
-        templates,
-        [Some("mc.ctx_reduce.urgent.many.h4.v1".to_owned())]
-    );
+    assert_eq!(templates, [Some(if v2 { V2 } else { V1 }.to_owned())]);
 }
 
 /// A runner that never answers any call about the session named `stuck`,

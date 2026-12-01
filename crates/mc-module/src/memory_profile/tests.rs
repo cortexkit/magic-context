@@ -65,6 +65,47 @@ fn vendored_bytes_match_every_checksum() {
 }
 
 #[test]
+fn review_common_files_member_not_an_array() {
+    let packages = bundled::packages();
+    let child = json!({
+        "schema": "ck-package/v1",
+        "kind": "memory-profile",
+        "name": "@example/memory-project",
+        "version": "1.0.0",
+        "license": "MIT",
+        "source": "https://example.com/pack",
+        "summary": "A sample project memory pack.",
+        "files": [],
+        "requires": {"capabilities": [], "packages": {"@cortexkit/memory-base": "^1"}},
+        "body": {
+            "schema": "mc/memory-profile@1",
+            "abstract": false,
+            "extends": "@cortexkit/memory-base",
+            "serves": ["@example/domain-project"],
+            "default_for": ["@example/domain-project"]
+        }
+    });
+    for files in [json!([]), json!({}), Value::Null, json!("x")] {
+        let mut env = child.clone();
+        env["files"] = files.clone();
+        let profile = Package::decode(&serde_json::to_vec(&env).unwrap(), Default::default())
+            .and_then(|pkg| load_chain(&[packages[0].clone(), pkg]))
+            .unwrap_or_else(|error| panic!("files={files}: {error:?}"));
+        assert_eq!(profile.name, "@example/memory-project");
+    }
+
+    let mut env = packages[1].env.clone();
+    env["files"] = json!({});
+    let refusal = Package::decode(
+        &serde_json::to_vec(&env).unwrap(),
+        packages[1].files.clone(),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, "body_ref_missing");
+    assert_eq!(refusal.detail, "archive members differ from files");
+}
+
+#[test]
 fn bundled_packages_load_and_base_cannot_be_an_agent() {
     let packages = bundled::packages();
     assert_eq!(packages.len(), 2);
@@ -442,6 +483,298 @@ fn one_changed_ck_byte_refuses_pin_identity() {
     let mut pin = swe_pin();
     pin["manifest_sha256"] = sha256(&bytes).into();
     assert_eq!(outcome(None, vec![pin], &[]).profile.state, "unavailable");
+}
+
+fn decode_body(package: &Package, edit: impl FnOnce(&mut Value)) -> Result<Package> {
+    let mut env = package.env.clone();
+    edit(&mut env["body"]);
+    Package::decode(&serde_json::to_vec(&env).unwrap(), package.files.clone())
+}
+
+fn without_default(body: &mut Value) {
+    body.as_object_mut().unwrap().remove("default_for");
+}
+
+#[test]
+fn both_unchanged_bundled_manifests_validate() {
+    for manifest in [
+        include_str!("../../profiles/memory-base/manifest.json"),
+        include_str!("../../profiles/memory-swe/manifest.json"),
+    ] {
+        let env: Value = serde_json::from_str(manifest).unwrap();
+        schema::validate(&env["body"]).unwrap();
+    }
+    assert!(bundled::swe().unwrap().body.get("role").is_none());
+    assert_eq!(bundled::swe().unwrap().role, None);
+}
+
+#[test]
+fn all_roleless_fixture_packs_validate() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/memory_profile");
+    for dir in std::fs::read_dir(root).unwrap() {
+        let dir = dir.unwrap().path();
+        if dir.is_dir() {
+            for name in ["ck.json", "manifest.json"] {
+                let path = dir.join(name);
+                if path.is_file() {
+                    let env: Value =
+                        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                    assert!(env["body"].get("role").is_none(), "{path:?}");
+                    schema::validate(&env["body"]).unwrap();
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn roleless_pack_still_requires_default_for() {
+    let err = decode_body(&bundled::packages()[1], without_default).unwrap_err();
+    assert_eq!(err.detail, "body: missing required field \"default_for\"");
+}
+
+#[test]
+fn roleless_property_fault_precedes_the_conditional_default_requirement() {
+    // Whether default_for is required depends on role, so the schema checks
+    // it in allOf, after the property checks. A body with both faults is
+    // still refused, but its first detail names the property fault.
+    for (field, invalid, detail) in [
+        ("zzz", json!(1), "body: unknown field zzz"),
+        ("serves", json!("x"), "body.serves: expected \"array\""),
+        (
+            "schema",
+            json!("wrong"),
+            "body.schema: must be \"mc/memory-profile@1\"",
+        ),
+        (
+            "tag",
+            json!("not a tag"),
+            "body.categories[0].tag: \"not a tag\" does not match ^[A-Z][A-Z0-9_]{1,31}$",
+        ),
+    ] {
+        let error = decode_body(&bundled::packages()[1], |body| {
+            without_default(body);
+            if field == "tag" {
+                body["categories"][0]["tag"] = invalid;
+            } else {
+                body[field] = invalid;
+            }
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "profile_schema_invalid", "{field}");
+        assert_eq!(error.detail, detail, "{field}");
+    }
+}
+
+#[test]
+fn project_pack_loads_with_and_without_a_default() {
+    let [base, swe] = bundled::packages() else {
+        panic!("expected two bundled packages")
+    };
+    for keep_default in [true, false] {
+        let leaf = decode_body(swe, |body| {
+            body["role"] = json!("project");
+            if !keep_default {
+                without_default(body);
+            }
+        })
+        .unwrap();
+        let profile = load_chain(&[base.clone(), leaf]).unwrap();
+        assert_eq!(profile.role, Some(load::Role::Project));
+        assert_eq!(profile.name, "@cortexkit/memory-swe");
+        assert_eq!(profile.effective_category("NAMING"), Some("swe:naming"));
+    }
+}
+
+#[test]
+fn project_defaults_still_have_to_be_served_unique_and_owned() {
+    let input = &bundled::packages()[1];
+    for (default, serves, detail) in [
+        (
+            json!(["@cortexkit/domain-other"]),
+            None,
+            "default_for is not in serves",
+        ),
+        (
+            json!(["@cortexkit/domain-software", "@cortexkit/domain-software"]),
+            None,
+            "body.default_for: items are not unique",
+        ),
+        (
+            json!(["software"]),
+            None,
+            "body.default_for[0]: \"software\" does not match",
+        ),
+        (
+            json!(["@example/domain-other"]),
+            Some(json!(["@example/domain-other"])),
+            "default_scope_mismatch: publisher does not own domain",
+        ),
+    ] {
+        let error = decode_body(input, |body| {
+            body["role"] = json!("project");
+            body["default_for"] = default;
+            if let Some(serves) = serves {
+                body["serves"] = serves;
+            }
+        })
+        .unwrap_err();
+        assert!(error.detail.starts_with(detail), "{error:?}");
+    }
+}
+
+#[test]
+fn non_project_packs_accept_empty_or_omitted_defaults_but_not_a_claim() {
+    for role in ["agent", "base"] {
+        // A non-abstract pack already serving the domain proves refusal comes
+        // from its role, not the abstract-pack or serves rules.
+        let input = &bundled::packages()[1];
+        let error = decode_body(input, |body| body["role"] = json!(role)).unwrap_err();
+        assert_eq!(error.detail, "body.default_for: violates maxItems 0");
+        for omit in [false, true] {
+            let leaf = decode_body(input, |body| {
+                body["role"] = json!(role);
+                body["default_for"] = json!([]);
+                if omit {
+                    without_default(body);
+                }
+            })
+            .unwrap();
+            load_chain(&[bundled::packages()[0].clone(), leaf]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn unknown_and_non_string_roles_are_refused_at_the_member() {
+    for (role, detail) in [
+        (json!("persona"), "body.role: not in enum"),
+        (json!(7), "body.role: expected \"string\""),
+        (Value::Null, "body.role: expected \"string\""),
+    ] {
+        let err = decode_body(&bundled::packages()[1], |body| body["role"] = role).unwrap_err();
+        assert_eq!(err.code, "profile_schema_invalid");
+        assert_eq!(err.detail, detail);
+    }
+}
+
+fn legal_role(role: &str) -> (Profile, Value) {
+    let package = decode_body(&legal_package(), |body| {
+        body["role"] = json!(role);
+        if role != "project" {
+            without_default(body);
+        }
+    })
+    .unwrap();
+    let mut pin = swe_pin();
+    for key in ["name", "version"] {
+        pin[key] = package.env[key].clone();
+    }
+    pin["manifest_sha256"] = json!(sha256(&package.ck_bytes));
+    (
+        load_chain(&[bundled::packages()[0].clone(), package]).unwrap(),
+        pin,
+    )
+}
+
+#[test]
+fn agent_pin_leaves_project_resolution_unchanged_but_keeps_raw_pin() {
+    let (agent, pin) = legal_role("agent");
+    for domain in [
+        None,
+        Some("@cortexkit/domain-software"),
+        Some("@example/no-default"),
+    ] {
+        let expected = outcome(domain, vec![], &[]);
+        let mut actual = outcome(domain, vec![pin.clone()], std::slice::from_ref(&agent));
+        assert_eq!(actual.profile.pin.take(), Some(pin.clone()));
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn base_pin_is_unavailable_like_a_bundled_abstract_pin() {
+    let (base, pin) = legal_role("base");
+    let mut abstract_pin = swe_pin();
+    let bundled_base = &bundled::packages()[0];
+    for key in ["name", "version"] {
+        abstract_pin[key] = bundled_base.env[key].clone();
+    }
+    abstract_pin["manifest_sha256"] = json!(sha256(&bundled_base.ck_bytes));
+    for (pin, packs) in [(pin, vec![base]), (abstract_pin, vec![])] {
+        let context = outcome(None, vec![pin.clone()], &packs);
+        assert_eq!(context.profile.state, "unavailable");
+        assert_eq!(context.profile.name, None);
+        assert_eq!(context.profile.pin, Some(pin));
+    }
+}
+
+#[test]
+fn project_pin_preserves_legacy_full_pack_selection() {
+    let (project_pack, pin) = legal_role("project");
+    let actual = outcome(None, vec![pin.clone()], std::slice::from_ref(&project_pack));
+    let legacy = legal();
+    let mut legacy_pin = pin;
+    legacy_pin["manifest_sha256"] = json!(sha256(&legacy.packages.last().unwrap().ck_bytes));
+    let mut expected = outcome(None, vec![legacy_pin], &[legacy]);
+    // A new manifest has new digests, but the choice, category ids, and all
+    // other serialized context fields are unchanged.
+    expected.profile.pin = actual.profile.pin.clone();
+    expected.profile.digest = Some(project_pack.digest);
+    assert_eq!(
+        serde_json::to_vec(&actual).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+}
+
+#[test]
+fn stored_non_project_choices_are_unavailable_and_name_the_role() {
+    for role in ["agent", "base"] {
+        let (pack, _) = legal_role(role);
+        install(pack.clone());
+        let mut context = outcome(None, vec![], &[]);
+        context.profile.name = Some(pack.name.clone());
+        context.profile.version = Some(pack.version.clone());
+        context.profile.digest = Some(pack.digest.clone());
+        context.category_ids = Some(
+            list(&pack.body, "categories")
+                .iter()
+                .map(|c| (text(c, "tag").to_owned(), text(c, "id").to_owned()))
+                .collect(),
+        );
+        let state = crate::memory_categories::pack_state(Some(&context));
+        assert_eq!(state.state, "unavailable");
+        assert_eq!(state.name, Some(pack.name.as_str()));
+        assert!(state.reason.unwrap().contains(role));
+        let authority = crate::memory_levels::Authority::from_context(&context).unwrap();
+        assert_eq!(authority.categories.refused(), state.reason);
+        assert_eq!(
+            prompt_profile(Some(&context)).unwrap().digest,
+            bundled::swe().unwrap().digest
+        );
+    }
+}
+
+#[test]
+fn non_project_packs_are_not_domain_defaults() {
+    for role in ["agent", "base"] {
+        let (mut pack, _) = legal_role(role);
+        assert_eq!(
+            outcome(Some("@acme/domain-legal"), vec![], &[pack.clone()])
+                .profile
+                .state,
+            "unresolved"
+        );
+        // The resolver also receives loaded profiles directly. A stale or
+        // synthesized candidate must not claim the domain with this role.
+        pack.body["default_for"] = json!(["@acme/domain-legal"]);
+        assert_eq!(
+            outcome(Some("@acme/domain-legal"), vec![], &[pack])
+                .profile
+                .state,
+            "unresolved"
+        );
+    }
 }
 
 fn same_profile(kept: &Profile, loaded: &Profile) {

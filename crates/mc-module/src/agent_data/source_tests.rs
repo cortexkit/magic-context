@@ -302,6 +302,9 @@ mod samples;
 #[path = "source_retire_tests.rs"]
 mod retire;
 
+#[path = "release_tests.rs"]
+mod release_tests;
+
 fn key(session: &str) -> SessionRef {
     SessionRef::new(RUNNER, HARNESS, session)
 }
@@ -1116,11 +1119,12 @@ async fn release_tombstones_the_session_and_keeps_its_facts_reserved() {
             cut: CUT.into(),
             holder: "mac-b".into(),
             holder_box: Some(BOX.into()),
+            archive: None,
         })
     );
     // The worker discards what it held once it gets to its last job.
     let discarded = format!(
-        "session: discarding Setup, notice and summary jobs held during an agent-data move runner=thalamus-harness harness=pi session=s1 state=was released to another machine cut={CUT} job_count=1"
+        "session: discarding Setup, notice and summary jobs held during an agent-data cut runner=thalamus-harness harness=pi session=s1 state=was released from this machine cut={CUT} job_count=1"
     );
     for _ in 0..100 {
         if log.text().contains(&discarded) {
@@ -1263,6 +1267,7 @@ async fn a_release_without_a_holder_box_names_no_computer() {
             cut: CUT.into(),
             holder: "mac-b".into(),
             holder_box: None,
+            archive: None,
         })
     );
     match f.module.notice(&key("s1"), notice(3)) {

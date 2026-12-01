@@ -14,7 +14,11 @@ use sha2::{Digest, Sha256};
 const BEFORE: &str = "c49bea76bccb900d826cbbd9f38d8618a3f7f94dc1a79808d25b5f3ad51811fe";
 
 fn entry(ordinal: u64, text: &str) -> Entry {
-    let role = if ordinal % 3 == 0 { Role::Assistant } else { Role::User };
+    let role = if ordinal % 3 == 0 {
+        Role::Assistant
+    } else {
+        Role::User
+    };
     let body = if text.is_empty() {
         Vec::new()
     } else {
@@ -82,7 +86,14 @@ fn reused_statements_write_the_same_index_rows_as_statements_prepared_per_row() 
     // Older messages changed after a restart are rebuilt.
     let mut edited = chat(1_450, "second");
     edited[10] = entry(11, "an edited older line");
-    super::reconcile(&mut conn, &super::IndexGeneration::default(), "pi", "s-1", &edited).unwrap();
+    super::reconcile(
+        &mut conn,
+        &super::IndexGeneration::default(),
+        "pi",
+        "s-1",
+        &edited,
+    )
+    .unwrap();
     let found = digest(&conn);
     eprintln!("index rows digest: {found}");
     assert_eq!(found, BEFORE);

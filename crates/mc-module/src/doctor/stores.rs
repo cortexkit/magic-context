@@ -279,7 +279,9 @@ fn retire_left_stored(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlit
             "SELECT reason, COUNT(*) FROM retire_chats WHERE state = 'left_stored'
               GROUP BY reason ORDER BY reason",
         )?
-        .query_map([], |row| Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?)))?
+        .query_map([], |row| {
+            Ok((row.get(0)?, crate::store::read_unsigned(row, 1)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let total: u64 = reasons.iter().map(|(_, n)| n).sum();
     if total > 0 {

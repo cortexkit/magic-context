@@ -42,8 +42,16 @@ for (const mode of ["manual", "scheduled"] as const) {
             const client = OpenCode.make({ baseUrl: host.url, headers: { authorization: `Basic ${btoa(`opencode:${host.password}`)}` } });
             await waitForPluginActive(client, host.cwd);
             host.mock.setDefault({ text: "ordinary reply", usage: { input_tokens: 100, output_tokens: 10 } });
+            let scheduledWake: { marker: string; makeDue: () => void } | undefined;
             host.mock.addMatcher(body => {
                 if (providerSystemText(body).includes("friction")) return { text: "n", usage: { input_tokens: 120, output_tokens: 5 } };
+                if (scheduledWake && JSON.stringify(body.input ?? "").includes(`${scheduledWake.marker}:`)) {
+                    // The host has stored this user turn and hasn't received its reply yet.
+                    // A queued execution from an earlier turn may consume the due slot,
+                    // so don't expose it until the scan can see this turn too.
+                    scheduledWake.makeDue();
+                    scheduledWake = undefined;
+                }
                 return null;
             });
             const sessions: string[] = [];
@@ -69,6 +77,12 @@ for (const mode of ["manual", "scheduled"] as const) {
             hostDb = new Database(gaDatabasePath(host.env.XDG_DATA_HOME!, "latest", host.env), { readonly: true, fileMustExist: true });
             hostDb.exec("PRAGMA busy_timeout = 5000");
             const project = (contextDb.prepare("SELECT project_path FROM session_projects WHERE session_id = ? AND harness = 'opencode2'").get(sessions[0]!) as { project_path: string }).project_path;
+            const promptAndWait = async (marker: string, text: string) => {
+                if (mode === "scheduled") scheduledWake = { marker, makeDue: () => reschedule(project) };
+                await client.session.prompt({ sessionID: sessions[0]!, text: `${marker}: ${text}` });
+                await client.session.wait({ sessionID: sessions[0]! }, { signal: AbortSignal.timeout(20000) });
+                expect(scheduledWake).toBeUndefined();
+            };
             expect(getDreamTaskBacklog(contextDb, project, "retrospective").pending).toBe(5);
             for (const id of sessions) expect(hostDb.prepare("SELECT id FROM session_message WHERE session_id = ? AND type = 'user'").get(id)).toBeTruthy();
             const beforePaths = inspectOpenFiles(host.pid!, host.root, host.env);
@@ -76,15 +90,15 @@ for (const mode of ["manual", "scheduled"] as const) {
             if (mode === "manual") {
                 await client.session.command({ sessionID: sessions[0]!, name: "ctx-dream", text: "retrospective" });
             } else {
-                reschedule(project);
-                await client.session.prompt({ sessionID: sessions[0]!, text: "RETROSPECTIVE_REAL_USER_WAKE: Please continue." });
-                await client.session.wait({ sessionID: sessions[0]! }, { signal: AbortSignal.timeout(20000) });
+                await promptAndWait("RETROSPECTIVE_REAL_USER_WAKE", "Please continue.");
             }
             const deadline = Date.now() + 20000;
             for (;;) {
                 const run = contextDb.prepare("SELECT tasks_json FROM dream_runs WHERE project_path = ? ORDER BY id DESC LIMIT 1").get(project) as { tasks_json: string } | undefined;
                 if (run && getDreamTaskBacklog(contextDb, project, "retrospective").pending === 0) break;
-                if (Date.now() > deadline) throw new Error(`No ${mode} retrospective run: ${host.pluginLog()}`);
+                if (Date.now() > deadline) {
+                    throw new Error(`${mode} retrospective did not drain: run=${run?.tasks_json ?? "missing"} pending=${getDreamTaskBacklog(contextDb, project, "retrospective").pending}\n${host.pluginLog()}`);
+                }
                 await Bun.sleep(50);
             }
             const run = contextDb.prepare("SELECT * FROM dream_runs WHERE project_path = ? ORDER BY id DESC LIMIT 1").get(project) as { tasks_json: string; tasks_succeeded: number };
@@ -94,20 +108,21 @@ for (const mode of ["manual", "scheduled"] as const) {
             expect(wire).toHaveLength(1);
             const input = JSON.stringify(wire[0]!.body.input);
             for (let index = 0; index < 5; index++) expect(input).toContain(`RETROSPECTIVE_REAL_USER_${index}`);
+            if (mode === "scheduled") expect(input).toContain("RETROSPECTIVE_REAL_USER_WAKE");
             expect(input).not.toContain("ordinary reply");
             expect(getDreamTaskBacklog(contextDb, project, "retrospective").pending).toBe(0);
             // A later real user turn must reopen the gate on the same root;
             // completion-time or missing activity keys can falsely hide it.
-            if (mode === "scheduled") reschedule(project);
-            await client.session.prompt({ sessionID: sessions[0]!, text: "RETROSPECTIVE_REAL_USER_NEXT: Please revisit that rule." });
-            await client.session.wait({ sessionID: sessions[0]! }, { signal: AbortSignal.timeout(20000) });
+            await promptAndWait("RETROSPECTIVE_REAL_USER_NEXT", "Please revisit that rule.");
             if (mode === "manual") await client.session.command({ sessionID: sessions[0]!, name: "ctx-dream", text: "retrospective" });
             const secondDeadline = Date.now() + 20000;
             let second: { tasks_json: string };
             for (;;) {
                 const runs = contextDb.prepare("SELECT tasks_json FROM dream_runs WHERE project_path = ? ORDER BY id").all(project) as Array<{ tasks_json: string }>;
                 if (runs.length === 2 && getDreamTaskBacklog(contextDb, project, "retrospective").pending === 0) { second = runs[1]!; break; }
-                if (Date.now() > secondDeadline) throw new Error("Later user activity did not reopen retrospective");
+                if (Date.now() > secondDeadline) {
+                    throw new Error(`Later user activity did not drain: runs=${JSON.stringify(runs)} pending=${getDreamTaskBacklog(contextDb, project, "retrospective").pending}\n${host.pluginLog()}`);
+                }
                 await Bun.sleep(50);
             }
             expect(JSON.parse(second.tasks_json)[0]).toMatchObject({ status: "completed", backlog: { pendingAtStart: 1, pendingAtEnd: 0, processed: 1 } });

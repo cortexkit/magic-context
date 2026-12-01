@@ -13,7 +13,12 @@ esac
 work=$(mktemp -d "${RUNNER_TEMP:?}/mc-nats.XXXXXXXX")
 name="nats-server-v${version}-${platform}"
 archive="$work/$name.tar.gz"
-curl --proto '=https' --fail --silent --show-error --location --retry 3 \
+# --retry-all-errors: by default curl retries only a few status codes, and the
+# release download host sometimes answers with others (a 618 failed a CI job).
+# Retrying any failure is safe here because the checksum below decides whether
+# the archive is used.
+curl --proto '=https' --fail --silent --show-error --location \
+  --retry 5 --retry-delay 5 --retry-all-errors \
   --connect-timeout 15 --max-time 120 --output "$archive" \
   "https://github.com/nats-io/nats-server/releases/download/v${version}/$name.tar.gz"
 printf '%s  %s\n' "$sha256" "$archive" | sha256sum --check --strict

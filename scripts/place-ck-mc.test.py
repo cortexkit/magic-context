@@ -70,7 +70,8 @@ class PlacementTests(unittest.TestCase):
 case "$1" in
  --version) echo 'ck-mc 0.1.0 ({NEW})' ;;
  --print-fences) echo "${{FAKE_STAGED_FENCES:-context.db=91 sessions.db=50}}" ;;
- --print-tool-pins) printf '%s\n' "${{FAKE_STAGED_PINS:-ctx_memory 1 aaa current}}" ;;
+  --print-tool-pins) printf '%s\n' "${{FAKE_STAGED_PINS:-ctx_memory 1 aaa current}}" ;;
+  --print-templates) printf '%s\n' "${{FAKE_STAGED_TEMPLATES:-mc.reminder.v1 aaa}}" ;;
  *) exit 2 ;;
 esac
 ''')
@@ -78,7 +79,10 @@ esac
 case "$1" in
  --version) echo 'ck-mc 0.1.0 ({OLD})' ;;
  --print-fences) echo "${{FAKE_DEPLOYED_FENCES:-context.db=90 store.db=49}}" ;;
- --print-tool-pins) printf '%s\n' "${{FAKE_DEPLOYED_PINS:-ctx_memory 1 aaa current}}" ;;
+  --print-tool-pins) printf '%s\n' "${{FAKE_DEPLOYED_PINS:-ctx_memory 1 aaa current}}" ;;
+  --print-templates)
+    echo asked >> "$FAKE_TEMPLATE_PROBES"
+    printf '%s\n' "${{FAKE_DEPLOYED_TEMPLATES:-mc.reminder.v1 aaa}}" ;;
  *) exit 2 ;;
 esac
 ''')
@@ -89,7 +93,14 @@ esac
 python3 -c 'import os,sys; print(os.stat(sys.argv[-1]).st_ino)' "$@"
 ''',
             "git": f'''#!/bin/sh
-if [ "$1" = show ]; then
+ if [ "$1" = show ]; then
+  if [ "$2" = '{OLD}:crates/mc-module/src/main.rs' ]; then
+    case "${{FAKE_TEMPLATE_DISPATCH:-present}}" in
+      present) cat crates/mc-module/src/main.rs; exit 0 ;;
+      comment) echo '        // .any(|arg| arg == "--print-templates")'; exit 0 ;;
+      unavailable) exit 128 ;;
+    esac
+  fi
   case "$2:${{FAKE_MISSING_EPOCHS:-}}" in
     {OLD}:crates/mc-module/src/lib.rs:old|{NEW}:crates/mc-module/src/lib.rs:new|*:crates/mc-module/src/lib.rs:both)
       echo '// No render epochs in this revision.'; exit 0 ;;
@@ -173,6 +184,7 @@ printf '0000000100000000 T _main\\n'
                         PYTHONPYCACHEPREFIX=str(root / "pycache"), XDG_CACHE_HOME=str(root / "cache"),
                          FAKE_DEPLOYED=str(self.bin / "ck-mc"), FAKE_POLL_COUNT=str(root / "poll-count"),
                          FAKE_STOPPED=str(root / "stopped"), FAKE_LIFECYCLE=str(root / "lifecycle"),
+                         FAKE_TEMPLATE_PROBES=str(root / "template-probes"),
                         # The deployed fake reports pins: its revision contains the commit
                         # that added the flag.
                         PLACE_CK_MC_TOOL_PINS_COMMIT=OLD,
@@ -416,14 +428,54 @@ esac
 ''')
         (self.bin / "ck-mc").write_bytes(old.read_bytes())
         self.env["FAKE_STARTED"] = str(Path(self.tmp.name) / "started")
-        # Its revision predates the commit that added the flag.
+        # Its revision predates the commits that added the reporting flags, so
+        # its source shows no template dispatch either.
         self.env["PLACE_CK_MC_TOOL_PINS_COMMIT"] = NEW
+        self.env["FAKE_TEMPLATE_DISPATCH"] = "unavailable"
         run = self.run_script()
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("--tool-pins-reviewed", run.stderr)
         self.assertFalse(Path(self.env["FAKE_STARTED"]).exists())
         run = self.run_script("--tool-pins-reviewed")
         self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_templates_skip_an_unavailable_revision_or_a_comment_about_the_flag(self):
+        for dispatch in ("unavailable", "comment"):
+            with self.subTest(dispatch=dispatch):
+                self.env["FAKE_TEMPLATE_DISPATCH"] = dispatch
+                run = self.run_script()
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("templates: the deployed build cannot list its templates; check skipped", run.stdout)
+                self.assertFalse(Path(self.env["FAKE_TEMPLATE_PROBES"]).exists())
+
+    def test_templates_accept_a_superset(self):
+        self.env["FAKE_STAGED_TEMPLATES"] = "mc.reminder.v1 aaa\nmc.reminder.v2 bbb"
+        run = self.run_script()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("templates: every template the deployed build publishes is still published", run.stdout)
+        self.assertTrue(Path(self.env["FAKE_TEMPLATE_PROBES"]).exists())
+
+    def test_templates_refuse_missing_ids_and_changed_digests_without_retirement(self):
+        self.env["FAKE_DEPLOYED_TEMPLATES"] = "mc.changed.v1 aaa\nmc.missing.v1 bbb\nmc.same.v1 ccc"
+        self.env["FAKE_STAGED_TEMPLATES"] = "mc.changed.v1 bbb\nmc.same.v1 ccc"
+        run = self.run_script()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("--retire-templates", run.stderr)
+        allowed = self.run_script("--retire-templates")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        for attempt in (run, allowed):
+            summaries = [line for line in (attempt.stdout + attempt.stderr).splitlines()
+                         if line.startswith("templates:")]
+            self.assertEqual(len(summaries), 1, attempt.stdout + attempt.stderr)
+            self.assertIn("mc.changed.v1", summaries[0])
+            self.assertIn("mc.missing.v1", summaries[0])
+            self.assertNotIn("mc.same.v1", summaries[0])
+
+    def test_templates_refuse_a_staged_build_that_cannot_list_templates(self):
+        self.env["FAKE_STAGED_TEMPLATES"] = "ck-mc 0.1.0 (unknown)"
+        run = self.run_script()
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("templates: staged build cannot list its templates", run.stderr)
 
     def test_epoch_change_advises_or_refuses(self):
         allowed = self.run_script()

@@ -16,9 +16,11 @@ check nextest-inventory-self-test python3 scripts/check-nextest-inventory.py --s
 check artifact-wait-self-test python3 scripts/wait-ci-artifact.py --self-test
 check artifact-download-self-test python3 scripts/download-ci-artifact.py --self-test
 check opencode-installer-tests python3 tests/docker/install-opencode.test.py
+check opencode-docker-lane-tests python3 tests/docker/test-opencode-lane.test.py -v
 check ci-evidence-tests timeout 180s python3 scripts/ci-gate.test.py -v
 check release-tests timeout 180s python3 scripts/release.test.py -v
 check merge-tests timeout 180s python3 scripts/merge-pr.test.py -v
+check placement-script-tests timeout 180s python3 scripts/place-ck-mc.test.py -v
 check cargo-path-dependencies timeout 180s python3 scripts/check-cargo-path-dependencies.py
 check cargo-path-self-test timeout 180s python3 scripts/check-cargo-path-dependencies.py --self-test
 check golden-checker-tests python3 scripts/check-goldens.test.py -v
@@ -40,6 +42,7 @@ check e2e-harness-tests bash -c 'cd packages/e2e-tests && bun test \
     src/mock-provider/historian-protocol.test.ts \
     src/mock-provider/server.test.ts \
     src/mock-routing.test.ts \
+    src/opencode-runner/offline-boot.test.ts \
     src/opencode-runner/spawn.test.ts \
     src/opencode2-runner/cli-resolution.test.ts \
     src/opencode2-runner/open-file-inventory.test.ts \

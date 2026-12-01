@@ -66,6 +66,7 @@ const PROJECT: &str = "git:wire-project";
 /// The method of the stand-in Entorhinal's own management op that sends
 /// one agent-data request to ck-mc and answers with ck-mc's reply.
 const DRIVE: &str = "wire.agent_data";
+const DRIVE_PACK_PREVIEW: &str = "wire.memory_pack_preview";
 
 /// Not a test of its own: the stand-in modules' entry point. The daemon
 /// launches this test binary again with this test's name and the
@@ -132,6 +133,7 @@ fn entorhinal_manifest(module_id: &str) -> ModuleManifest {
                 operation("context.project", ManagementOperationKind::Query),
                 operation("context.session", ManagementOperationKind::Query),
                 operation(DRIVE, ManagementOperationKind::Mutate),
+                operation(DRIVE_PACK_PREVIEW, ManagementOperationKind::Query),
             ],
             config_schema: json!({}),
             observability: vec![],
@@ -256,7 +258,7 @@ impl StandIn {
                     )),
                 }
             }
-            DRIVE => {
+            DRIVE | DRIVE_PACK_PREVIEW => {
                 let consumer = self
                     .consumer
                     .get_or_try_init(|| {
@@ -264,12 +266,19 @@ impl StandIn {
                     })
                     .await
                     .map_err(|error| refused("unavailable", format!("{error:?}"), None))?;
+                let target = if method == DRIVE_PACK_PREVIEW {
+                    RouteTarget::ManagementSurface {
+                        module_id: PROVIDER.into(),
+                    }
+                } else {
+                    RouteTarget::InternalService {
+                        module_id: PROVIDER.into(),
+                        service_id: contract::SERVICE_ID.into(),
+                    }
+                };
                 let reply = consumer
                     .call(
-                        RouteTarget::InternalService {
-                            module_id: PROVIDER.into(),
-                            service_id: contract::SERVICE_ID.into(),
-                        },
+                        target,
                         BindIdentity::new("agent-data", "entorhinal"),
                         serde_json::to_vec(&params).unwrap(),
                         CallOptions {
@@ -400,6 +409,66 @@ impl StandIn {
             )),
         }
     }
+}
+
+#[tokio::test]
+#[ignore = "needs the pinned daemon and mock runner"]
+async fn only_entorhinal_can_preview_a_memory_pack_over_the_management_wire() {
+    let world = World::new();
+    let dir = prepare_machine(&world, "pack-preview");
+    let machine = start_machine(&world, &dir, "pack-preview", false).await;
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../testdata/memory-pack-preview-v1/two-categories.json"
+    ))
+    .unwrap();
+    let request = &sample["request"];
+    machine.conn().execute(
+        "INSERT INTO memories (level, owner_id, category, origin_category, content, normalized_hash,
+          first_seen_at, created_at, updated_at, last_seen_at)
+         VALUES ('project', 'pj-sample', 'swe:naming', 'NAMING', 'Sample fact', 'sample-hash', 1, 1, 1, 1)",
+        [],
+    ).unwrap();
+    let method = "memory.pack_change_preview";
+    let answer = machine
+        .manage(
+            "entorhinal",
+            DRIVE_PACK_PREVIEW,
+            &json!({"method":method,"params":request}),
+        )
+        .await
+        .unwrap();
+    let result: Value = serde_json::from_str(
+        answer["result"]["reply"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{answer}")),
+    )
+    .unwrap();
+    assert_eq!(result["op"], method);
+    assert_eq!(result["project_id"], "pj-sample");
+    assert_eq!(
+        result["unmaintained"],
+        json!({"memories":1,"by_category":[{"id":"swe:naming","memories":1}]})
+    );
+    assert!(machine
+        .claims()
+        .await
+        .iter()
+        .any(|claim| claim == "memory-pack/v1"));
+
+    let other = machine
+        .manage(
+            "entorhinal",
+            DRIVE_PACK_PREVIEW,
+            &json!({"method":"role.describe","params":{}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        other["result"]["refused"]["code"], "unknown_method",
+        "{other}"
+    );
+    let error = machine.manage(PROVIDER, method, request).await.unwrap_err();
+    assert_eq!(error.established_refusal().unwrap().code, "unknown_method");
 }
 
 fn stream_path(shared: &Path, session_ref: &str) -> PathBuf {

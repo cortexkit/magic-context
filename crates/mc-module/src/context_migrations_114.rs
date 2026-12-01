@@ -323,7 +323,9 @@ pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
         Fence::Kept
     } else {
         if missing_fence(&tx)?.len() < triggers().len() {
-            tracing::info!("ck-mc: retire: no chat is being deleted; the fence is removed at start");
+            tracing::info!(
+                "ck-mc: retire: no chat is being deleted; the fence is removed at start"
+            );
         }
         drop_fence(&tx)?;
         Fence::Dropped
@@ -345,6 +347,7 @@ pub(crate) fn triggers() -> Vec<String> {
 /// `testdata/retire-fence-triggers.json`, which the upgrade rehearsal's
 /// schema check reads, so a store copied between a retire and the next
 /// start is accepted there.
+#[cfg(test)]
 pub(crate) fn triggers_with_tables() -> Vec<(String, String)> {
     let mut all: Vec<(String, String)> = FENCED
         .iter()

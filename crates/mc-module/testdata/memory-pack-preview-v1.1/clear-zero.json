@@ -1,0 +1,27 @@
+{
+  "request": {
+    "clear": {
+      "domain": null
+    },
+    "project_id": "pj-sample",
+    "schema": 1
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1800000000000,
+      "default": {
+        "name": "@cortexkit/memory-swe",
+        "selected_by": "bundled_default",
+        "state": "chosen",
+        "version": "1.1.0"
+      },
+      "op": "memory.pack_change_preview",
+      "project_id": "pj-sample",
+      "schema": 1,
+      "unmaintained": {
+        "by_category": [],
+        "memories": 0
+      }
+    }
+  }
+}

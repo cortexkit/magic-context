@@ -317,7 +317,7 @@ fn surface_reclaimable_tokens_exclude_text_in_the_protected_tail() {
     let cutoff = lanes::protected_cutoff(&context, 1);
     assert_eq!(cutoff, Some(2));
     assert_eq!(
-        crate::nudges::measure(&context, cutoff, &BTreeSet::new()).u,
+        crate::nudges::measure(&context, cutoff, &BTreeSet::new(), None).u,
         0
     );
 }

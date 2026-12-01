@@ -25,7 +25,11 @@ fn refusal(code: &str) -> DoorRefusal {
 
 /// The retired chat held in `sessions.db` under one runner and stamped
 /// under another harness, already deleted.
-async fn deleted() -> (Arc<Retire<Arc<Scripted>, Arc<TestHost>>>, Arc<TestHost>, tempfile::TempDir) {
+async fn deleted() -> (
+    Arc<Retire<Arc<Scripted>, Arc<TestHost>>>,
+    Arc<TestHost>,
+    tempfile::TempDir,
+) {
     let dir = tempfile::tempdir().unwrap();
     let conn = store(dir.path());
     for session in [GONE, OTHER] {
@@ -48,7 +52,10 @@ async fn deleted() -> (Arc<Retire<Arc<Scripted>, Arc<TestHost>>>, Arc<TestHost>,
     let retire = Retire::new(Arc::new(Scripted::default()), Arc::clone(&host));
     retire.delete_agent(AGENT).await;
     assert_eq!(
-        rows::decided(&host.conn.lock().unwrap(), GONE).unwrap().map(|(state, _)| state).as_deref(),
+        rows::decided(&host.conn.lock().unwrap(), GONE)
+            .unwrap()
+            .map(|(state, _)| state)
+            .as_deref(),
         Some("deleted")
     );
     (retire, host, dir)
@@ -59,7 +66,10 @@ fn pending(host: &TestHost) -> Vec<(String, Vec<String>)> {
 }
 
 fn refs() -> Vec<String> {
-    let mut refs = vec![engram_ref(RUNNER, HARNESS, GONE), engram_ref("broca", HARNESS, GONE)];
+    let mut refs = vec![
+        engram_ref(RUNNER, HARNESS, GONE),
+        engram_ref("broca", HARNESS, GONE),
+    ];
     refs.sort();
     refs
 }
@@ -94,7 +104,10 @@ async fn a_discard_refused_for_now_stays_pending_and_succeeds_later() {
         retire.discard_pending().await;
         assert_eq!(pending(&host), [(GONE.to_owned(), refs())], "{code}");
         assert_eq!(
-            rows::decided(&host.conn.lock().unwrap(), GONE).unwrap().map(|(state, _)| state).as_deref(),
+            rows::decided(&host.conn.lock().unwrap(), GONE)
+                .unwrap()
+                .map(|(state, _)| state)
+                .as_deref(),
             Some("deleted")
         );
         retire.discard_pending().await;
@@ -115,10 +128,13 @@ async fn an_answer_this_build_does_not_know_stays_pending_and_is_logged_once_per
             detail: Some(json!({"method": "session.discard", "service": "session-door"})),
         })
     };
-    host.discard_answers
-        .lock()
-        .unwrap()
-        .extend([unknown(), unknown(), unknown(), unknown(), Ok(json!({"floorless": true}))]);
+    host.discard_answers.lock().unwrap().extend([
+        unknown(),
+        unknown(),
+        unknown(),
+        unknown(),
+        Ok(json!({"floorless": true})),
+    ]);
     let log = crate::test_log::capture();
     retire.discard_pending().await;
     retire.discard_pending().await;
@@ -130,7 +146,11 @@ async fn an_answer_this_build_does_not_know_stays_pending_and_is_logged_once_per
     );
     assert_eq!(pending(&host), [(GONE.to_owned(), refs())]);
     retire.discard_pending().await;
-    assert_eq!(pending(&host).len(), 1, "a reply without a floor is not a success");
+    assert_eq!(
+        pending(&host).len(),
+        1,
+        "a reply without a floor is not a success"
+    );
 }
 
 /// A chat left stored asks Engram for nothing.
@@ -172,22 +192,55 @@ fn sample(text: &str) -> Value {
 #[test]
 fn engrams_discard_samples_are_pinned_and_classified() {
     let files: [(&str, &str); 10] = [
-        ("01-empty.json", include_str!("../../testdata/engram-session-discard-v1/01-empty.json")),
-        ("02-populated.json", include_str!("../../testdata/engram-session-discard-v1/02-populated.json")),
-        ("03-repeated.json", include_str!("../../testdata/engram-session-discard-v1/03-repeated.json")),
-        ("04-read-below-floor.json", include_str!("../../testdata/engram-session-discard-v1/04-read-below-floor.json")),
-        ("05-admit-at-end.json", include_str!("../../testdata/engram-session-discard-v1/05-admit-at-end.json")),
-        ("06-cut-with-stream.json", include_str!("../../testdata/engram-session-discard-v1/06-cut-with-stream.json")),
-        ("07-cut-without-stream.json", include_str!("../../testdata/engram-session-discard-v1/07-cut-without-stream.json")),
-        ("08-lease-acquiring.json", include_str!("../../testdata/engram-session-discard-v1/08-lease-acquiring.json")),
-        ("09-invalid-session-ref.json", include_str!("../../testdata/engram-session-discard-v1/09-invalid-session-ref.json")),
-        ("README.md", include_str!("../../testdata/engram-session-discard-v1/README.md")),
+        (
+            "01-empty.json",
+            include_str!("../../testdata/engram-session-discard-v1/01-empty.json"),
+        ),
+        (
+            "02-populated.json",
+            include_str!("../../testdata/engram-session-discard-v1/02-populated.json"),
+        ),
+        (
+            "03-repeated.json",
+            include_str!("../../testdata/engram-session-discard-v1/03-repeated.json"),
+        ),
+        (
+            "04-read-below-floor.json",
+            include_str!("../../testdata/engram-session-discard-v1/04-read-below-floor.json"),
+        ),
+        (
+            "05-admit-at-end.json",
+            include_str!("../../testdata/engram-session-discard-v1/05-admit-at-end.json"),
+        ),
+        (
+            "06-cut-with-stream.json",
+            include_str!("../../testdata/engram-session-discard-v1/06-cut-with-stream.json"),
+        ),
+        (
+            "07-cut-without-stream.json",
+            include_str!("../../testdata/engram-session-discard-v1/07-cut-without-stream.json"),
+        ),
+        (
+            "08-lease-acquiring.json",
+            include_str!("../../testdata/engram-session-discard-v1/08-lease-acquiring.json"),
+        ),
+        (
+            "09-invalid-session-ref.json",
+            include_str!("../../testdata/engram-session-discard-v1/09-invalid-session-ref.json"),
+        ),
+        (
+            "README.md",
+            include_str!("../../testdata/engram-session-discard-v1/README.md"),
+        ),
     ];
     let sums = include_str!("../../testdata/engram-session-discard-v1/SHA256SUMS");
     for (name, text) in files {
         use sha2::{Digest, Sha256};
         let line = format!("{:x}  {name}", Sha256::digest(text.as_bytes()));
-        assert!(sums.lines().any(|sum| sum == line), "{name} does not match SHA256SUMS");
+        assert!(
+            sums.lines().any(|sum| sum == line),
+            "{name} does not match SHA256SUMS"
+        );
     }
     assert_eq!(sums.lines().count(), files.len());
     let expected = [

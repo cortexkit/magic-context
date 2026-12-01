@@ -2,7 +2,7 @@
 //! between module processes): the handler that serves the provider ops, and
 //! the client that calls a session's runner back.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -202,6 +202,7 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
     let mut claims = vec![
         subc_protocol::peer::OBSERVED_PEER_CAPABILITY.to_owned(),
         subc_protocol::peer::OPERATOR_APP_CAPABILITY.to_owned(),
+        "memory-pack/v1".to_owned(),
         COMPACTION_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_OMITTED_PARTS_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_ENTRY_SPEAKS_FOR_PROVIDES.to_owned(),
@@ -1730,6 +1731,7 @@ pub struct Handler {
     bound: Mutex<HashMap<u16, Bound>>,
     app_bound: Mutex<HashMap<u16, AppCaller>>,
     command_bound: Mutex<HashMap<u16, Principal>>,
+    pack_preview_bound: Mutex<HashSet<u16>>,
     local_lab_routes: Mutex<std::collections::HashSet<u16>>,
     context_bound: Mutex<std::collections::HashSet<u16>>,
     /// Every bound `agent-data` route, by channel, with the caller the
@@ -1839,6 +1841,9 @@ impl AppCaller {
             stamped = self.operator_app.is_some(),
             app = self.operator_app.as_deref().unwrap_or("none"),
             surface,
+            // The caller's own name for itself, so an unstamped local caller
+            // can be told from the desktop app in the log.
+            harness = %self.harness,
             "ck-mc: app read route admitted"
         );
     }
@@ -2089,6 +2094,33 @@ impl RouteRole {
 }
 
 impl Handler {
+    async fn pack_preview_dispatch(
+        &self,
+        channel: u16,
+        body: &[u8],
+    ) -> Option<Result<Value, Refusal>> {
+        use crate::memory_profile::PACK_CHANGE_PREVIEW;
+        // Only the dedicated route inspects the body here. Session traffic
+        // can carry large frames and already has its own decoder.
+        if !self
+            .pack_preview_bound
+            .lock()
+            .expect("pack preview routes")
+            .contains(&channel)
+        {
+            return None;
+        }
+        let mut request = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
+        let params = match crate::app_read::object(&request, &["method", "params"])
+            .and_then(|envelope| crate::app_read::string(envelope, "method"))
+        {
+            Ok(PACK_CHANGE_PREVIEW) => request["params"].take(),
+            Ok(other) => return Some(Err(Refusal::unknown_method(other))),
+            Err(error) => return Some(Err(error)),
+        };
+        Some(self.module.app_read().pack_change_preview(params).await)
+    }
+
     pub fn new(module: Module<SubcRunnerClient>) -> Self {
         Self {
             module,
@@ -2096,6 +2128,7 @@ impl Handler {
             bound: Mutex::default(),
             app_bound: Mutex::default(),
             command_bound: Mutex::default(),
+            pack_preview_bound: Mutex::default(),
             local_lab_routes: Mutex::default(),
             context_bound: Mutex::default(),
             agent_data_bound: Mutex::default(),
@@ -2836,6 +2869,10 @@ impl ModuleHandler for Handler {
             .lock()
             .expect("command routes")
             .remove(&request.handle.channel);
+        self.pack_preview_bound
+            .lock()
+            .expect("pack preview routes")
+            .remove(&request.handle.channel);
         self.local_lab_routes
             .lock()
             .expect("lab command routes")
@@ -2859,6 +2896,17 @@ impl ModuleHandler for Handler {
         }
         if matches!(&request.target, RouteTarget::ManagementSurface { module_id } if module_id == crate::MODULE_ID)
         {
+            // Bind before command and discovery admission: this connection
+            // may preview a pack, not exercise any other management privilege.
+            if cortexkit_role_agent_data::caller_admitted(&principal_text(
+                request.principal.as_ref(),
+            )) {
+                self.pack_preview_bound
+                    .lock()
+                    .expect("pack preview routes")
+                    .insert(request.handle.channel);
+                return BindDecision::accept();
+            }
             let principal = request.principal.clone().unwrap_or(Principal::Unverified);
             self.command_bound
                 .lock()
@@ -2895,9 +2943,10 @@ impl ModuleHandler for Handler {
             }
         }
         // First: app admission below takes every other internal-service
-        // route and would judge Entorhinal as an app caller. With moves off
-        // an agent-data route goes on like a route to any service ck-mc
-        // does not declare, and is refused the same way.
+        // route and would judge Entorhinal as an app caller. When this build
+        // does not serve agent moves (the `agent-data` service is off), an
+        // agent-data route goes on like a route to any service ck-mc does
+        // not declare, and is refused the same way.
         if self.module.agent_data_enabled() && agent_data_route(request) {
             return match agent_data_admission(request) {
                 Ok(caller) => {
@@ -3060,7 +3109,22 @@ impl ModuleHandler for Handler {
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
         let started = Instant::now();
         let channel = ctx.route_handle().channel;
-        let outcome = if let Some(answer) = self.flow_request(channel, &body).await {
+        let outcome = if let Some(answer) = self.pack_preview_dispatch(channel, &body).await {
+            match answer {
+                Ok(result) => HandlerOutcome::Response(crate::app_read::result_bytes(result)),
+                Err(error) => match error.detail {
+                    Some(detail) => HandlerOutcome::ErrorWithDetail {
+                        code: error.code,
+                        message: error.message,
+                        detail,
+                    },
+                    None => HandlerOutcome::Error {
+                        code: error.code,
+                        message: error.message,
+                    },
+                },
+            }
+        } else if let Some(answer) = self.flow_request(channel, &body).await {
             answer
         } else if let Some(answer) = self.attribution_read(channel, &body) {
             answer
@@ -3279,6 +3343,7 @@ fn call_error(method: &str, error: &subc_client_rs::CallError) -> ClientError {
         },
         code,
         detail: refusal.and_then(|body| body.detail.clone()),
+        refusal_message: refusal.map(|body| body.message.clone()),
         // A request may have reached the runner when the client wrote it and
         // saw no answer (`OutcomeUnknown`), and also when a `NotSent` can't
         // prove it stayed unsent (`never_forwarded() == Some(false)`: the
@@ -4401,6 +4466,7 @@ mod manifest_tests {
             "compaction-statement-seq/v1",
             "tool-provider/v1",
             "step-transform-provider/v2",
+            "memory-pack/v1",
         ] {
             assert!(provides.contains(&claim), "{claim} missing: {provides:?}");
         }
@@ -4442,6 +4508,10 @@ mod manifest_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "transport_pack_preview_tests.rs"]
+mod pack_preview_route_tests;
 
 #[cfg(test)]
 mod flow_tests {

@@ -19,8 +19,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cortexkit_role_agent_data::refs::Refs;
+use cortexkit_role_agent_data::release::ArchiveId;
 use cortexkit_role_agent_data::step::Step;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::gate::Gate;
 
@@ -193,10 +195,9 @@ pub struct SessionEntry {
     /// refused `session_moving`.
     #[serde(default)]
     pub moving: Option<Moving>,
-    /// Set when the session was released to another machine. Without a move
-    /// in flight the session is refused `session_moved`. It stays while a
-    /// move back is staged, so an aborted move back still refuses the
-    /// session with the holder it had.
+    /// Set when the session was released to another machine or an archive.
+    /// It stays while a move back or restore is staged, so aborting still
+    /// refuses the session with the destination it had before.
     #[serde(default)]
     pub released: Option<Released>,
     /// The digest of the session's snapshot body at its last move, which
@@ -241,26 +242,111 @@ impl MovingState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Released {
     pub cut: String,
     /// The `holder` the release named: an identifier of the receiving
     /// computer's backup author, recorded as the release gave it. It is not
-    /// an address, so no refusal or log line names it.
+    /// an address, so no refusal or log line names it. Empty for an archive.
     pub holder: String,
     /// The `holderBox` the release named: the permanent box id of the
     /// computer that holds the session now. Absent when the driver sent
     /// none, and then nothing here names the computer.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub holder_box: Option<String>,
+    /// The archive file's id. Absent for a release to another computer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<ArchiveId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename = "Released")]
+struct ReleasedFields {
+    cut: String,
+    holder: String,
+    #[serde(default)]
+    holder_box: Option<String>,
+    #[serde(default, deserialize_with = "present_archive")]
+    archive: Option<ArchiveId>,
+}
+
+fn present_archive<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ArchiveId>, D::Error> {
+    ArchiveId::deserialize(deserializer).map(Some)
+}
+
+impl<'de> Deserialize<'de> for Released {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ReleasedVisitor;
+
+        impl<'de> Visitor<'de> for ReleasedVisitor {
+            type Value = Released;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a release tombstone")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Released, A::Error> {
+                ReleasedFields::deserialize(de::value::MapAccessDeserializer::new(map))?
+                    .try_into()
+                    .map_err(de::Error::custom)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Released, A::Error> {
+                // Older readers also accept a positional move record. Keep
+                // that shape at three fields; only named records carry archives.
+                let cut = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let holder = seq
+                    .next_element()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                let holder_box = seq.next_element()?.unwrap_or_default();
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(4, &self));
+                }
+                Ok(Released {
+                    cut,
+                    holder,
+                    holder_box,
+                    archive: None,
+                })
+            }
+        }
+
+        deserializer.deserialize_struct(
+            "Released",
+            &["cut", "holder", "holder_box", "archive"],
+            ReleasedVisitor,
+        )
+    }
+}
+
+impl TryFrom<ReleasedFields> for Released {
+    type Error = &'static str;
+
+    fn try_from(fields: ReleasedFields) -> Result<Self, Self::Error> {
+        if fields.archive.is_some() && (fields.holder_box.is_some() || !fields.holder.is_empty()) {
+            return Err("an archive tombstone requires an empty holder and no holder_box");
+        }
+        Ok(Self {
+            cut: fields.cut,
+            holder: fields.holder,
+            holder_box: fields.holder_box,
+            archive: fields.archive,
+        })
+    }
 }
 
 impl Released {
-    /// The computer the session moved to, as refusals and logs name it:
-    /// by its box id when the release named one, otherwise unnamed.
+    /// The archive id, or the receiving computer as named by its box id
+    /// when the release supplied one, otherwise unnamed.
     pub fn destination(&self) -> String {
-        destination(self.holder_box.as_deref())
+        match &self.archive {
+            Some(archive) => format!("archive {}", archive.as_str()),
+            None => destination(self.holder_box.as_deref()),
+        }
     }
 }
 
@@ -457,7 +543,7 @@ fn log_held(contents: &Contents, agent_data: bool) {
                 cut = %released.cut,
                 holder_box = released.holder_box.as_deref(),
                 destination = %released.destination(),
-                "ck-mc: session: released by an agent-data cut and refused session_moved here; only a move back to this machine serves it here again"
+                "ck-mc: session: released by an agent-data cut and refused session_moved here; a move back or a restore can serve it here again"
             ),
             (None, None) => {}
         }

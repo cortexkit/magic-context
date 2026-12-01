@@ -139,7 +139,10 @@ pub(crate) fn stamped_sessions(conn: &Connection, agent: &str) -> rusqlite::Resu
 }
 
 /// Every stamp of chat id `session`: `(runner, harness, agent_id)`.
-pub(crate) fn stamps(conn: &Connection, session: &str) -> rusqlite::Result<Vec<(String, String, String)>> {
+pub(crate) fn stamps(
+    conn: &Connection,
+    session: &str,
+) -> rusqlite::Result<Vec<(String, String, String)>> {
     conn.prepare_cached(
         "SELECT runner, harness, agent_id FROM session_agent WHERE session = ?1
           ORDER BY runner, harness",
@@ -149,7 +152,10 @@ pub(crate) fn stamps(conn: &Connection, session: &str) -> rusqlite::Result<Vec<(
 }
 
 /// What a retire decided for chat id `session`: its state and agent.
-pub(crate) fn decided(conn: &Connection, session: &str) -> rusqlite::Result<Option<(String, String)>> {
+pub(crate) fn decided(
+    conn: &Connection,
+    session: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
     conn.query_row(
         "SELECT state, agent_id FROM retire_chats WHERE session = ?1",
         [session],
@@ -161,9 +167,11 @@ pub(crate) fn decided(conn: &Connection, session: &str) -> rusqlite::Result<Opti
 /// Every chat id being deleted, with its agent: a delete cut off by a
 /// restart or an error, which the next check finishes.
 pub(crate) fn deleting(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
-    conn.prepare("SELECT session, agent_id FROM retire_chats WHERE state = 'deleting' ORDER BY session")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect()
+    conn.prepare(
+        "SELECT session, agent_id FROM retire_chats WHERE state = 'deleting' ORDER BY session",
+    )?
+    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
 }
 
 /// Every chat id closed on this computer: being deleted or deleted, with
@@ -220,7 +228,11 @@ pub(crate) fn begin_delete(
 
 /// Record, with the decision to delete chat id `session`, the Engram session
 /// refs to discard once it is deleted.
-pub(crate) fn record_discards(conn: &Connection, session: &str, refs: &[String]) -> rusqlite::Result<()> {
+pub(crate) fn record_discards(
+    conn: &Connection,
+    session: &str,
+    refs: &[String],
+) -> rusqlite::Result<()> {
     if refs.is_empty() {
         return Ok(());
     }
@@ -237,7 +249,9 @@ pub(crate) fn pending_discards(conn: &Connection) -> rusqlite::Result<Vec<(Strin
         "SELECT session, discards FROM retire_chats
           WHERE state = 'deleted' AND discards IS NOT NULL ORDER BY session",
     )?
-    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+    .query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?
     .map(|row| {
         row.map(|(session, refs)| (session, serde_json::from_str(&refs).unwrap_or_default()))
     })
@@ -246,7 +260,11 @@ pub(crate) fn pending_discards(conn: &Connection) -> rusqlite::Result<Vec<(Strin
 
 /// Engram discarded `session_ref` of chat id `session`: it is no longer
 /// pending.
-pub(crate) fn discarded(conn: &Connection, session: &str, session_ref: &str) -> rusqlite::Result<()> {
+pub(crate) fn discarded(
+    conn: &Connection,
+    session: &str,
+    session_ref: &str,
+) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE retire_chats SET discards = (
              SELECT CASE WHEN count(*) = 0 THEN NULL ELSE json_group_array(value) END
@@ -277,7 +295,11 @@ pub(crate) fn leave_stored(
 /// Mark chat id `session` deleted, the last step of deleting its data, and
 /// return how many writes the fence dropped while it was being deleted. The
 /// row stays, ids only, and closes the chat id on this computer.
-pub(crate) fn finish_delete(conn: &Connection, session: &str, now_ms: i64) -> rusqlite::Result<i64> {
+pub(crate) fn finish_delete(
+    conn: &Connection,
+    session: &str,
+    now_ms: i64,
+) -> rusqlite::Result<i64> {
     let fenced: i64 = conn
         .query_row(
             "SELECT fenced_writes FROM retire_chats WHERE session = ?1",

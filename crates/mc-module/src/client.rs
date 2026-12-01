@@ -34,6 +34,8 @@ pub struct ClientError {
     pub code: Option<String>,
     /// The refusal's `detail`, when the runner's error body carried one.
     pub detail: Option<serde_json::Value>,
+    /// The error body's message, without the call context kept in `message`.
+    pub refusal_message: Option<String>,
     /// The request may have left ck-mc, but no answer came back: its
     /// deadline passed, the connection or route ended after it was sent, or
     /// the client could not prove it stayed unsent. The runner may have
@@ -48,13 +50,16 @@ impl ClientError {
             message: message.into(),
             code: None,
             detail: None,
+            refusal_message: None,
             outcome_unknown: false,
         }
     }
 
     pub fn refused(code: impl Into<String>, message: impl Into<String>) -> Self {
+        let message = message.into();
         Self {
-            message: message.into(),
+            refusal_message: Some(message.clone()),
+            message,
             code: Some(code.into()),
             detail: None,
             outcome_unknown: false,

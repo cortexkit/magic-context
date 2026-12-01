@@ -235,6 +235,8 @@ pub struct Session {
     /// The runner held a summarizer send back until an account has room:
     /// no summary run starts before the time it named. Kept in memory only.
     account_wait: Option<crate::summary::account_wait::Waiting>,
+    /// Consecutive routing readiness refusals, forgotten on restart.
+    routing_not_ready_streak: u8,
     /// What the summary run in flight changed when it started, so a run the
     /// runner refuses for an account can give it back.
     run_start: Option<RunStart>,
@@ -305,6 +307,7 @@ pub struct Session {
     lost_view_offer: Option<LostViewOffer>,
     /// The `ctx_reduce` reminders' cadence.
     nudges: crate::nudges::State,
+    reduce_reminder_plan: reminders::ReduceReminderPlan,
     /// When the session last got a clock note, and whether its plan refused
     /// one ([`crate::clock_note`]).
     clock_note: crate::clock_note::State,

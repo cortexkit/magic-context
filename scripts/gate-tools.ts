@@ -95,6 +95,8 @@ export function requiredTools(mode: string, part: string): string[] {
             "bun",
             "node",
             "python3",
+            "shasum",
+            "sqlite3",
             "cargo",
             "rustc",
             "rustfmt",
@@ -110,6 +112,8 @@ export function requiredTools(mode: string, part: string): string[] {
         "node",
         "npm",
         "python3",
+        "shasum",
+        "sqlite3",
         "cargo",
         "rustc",
         "rustfmt",
@@ -173,9 +177,9 @@ export async function prepareTestTools(
     }
     print(`PASS OS prerequisites: ${requiredTools(mode, part).join(", ")}`);
     if (mode !== "full") return undefined;
-    for (const optional of ["sqlite3", "mkfifo", "expect"])
+    for (const optional of ["mkfifo", "expect"])
         print(
-            `Conditional test tool ${optional}: ${host.which(optional) ?? "not installed; recovery, FIFO, or key-capture scenarios may require it"}`,
+            `Conditional test tool ${optional}: ${host.which(optional) ?? "not installed; FIFO or key-capture scenarios may require it"}`,
         );
     const available = host.which("lsof");
     if (available) {

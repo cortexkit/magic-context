@@ -103,6 +103,7 @@ impl Session {
             stretch_check_pending: false,
             pending_publication: None,
             account_wait: None,
+            routing_not_ready_streak: 0,
             run_start: None,
             last_served_ms: 0,
             fold_due: false,
@@ -112,6 +113,7 @@ impl Session {
             lost_view_offers: 0,
             lost_view_offer: None,
             nudges: crate::nudges::State::default(),
+            reduce_reminder_plan: Default::default(),
             clock_note: crate::clock_note::State::default(),
             cut: None,
             pruned_turns: 0,
@@ -653,6 +655,7 @@ impl Session {
         self.preset = crate::catalog::Preset::parse(&request.preset).expect("validated preset");
         self.tools_only = false;
         self.suspended = false;
+        self.reduce_reminder_plan.setup();
         // A new Setup can follow a plan change or a runner restart, so a plan
         // that refused the clock note may hold it now: the next due tool turn
         // tries once more.

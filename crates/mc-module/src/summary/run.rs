@@ -21,7 +21,7 @@ use cortexkit_role_llm_runner::send::SendRequest;
 use serde_json::{json, Map, Value};
 
 use super::account_wait::{
-    caller_next_ms, refusal_retry_after_secs, AccountWait, Reselect, SendKind,
+    caller_next_ms, refusal_retry_after_secs, AccountWait, Reselect, SendKind, MAX_RETRY_HINT,
 };
 use super::two_pass::turn_one;
 use super::{chunk, fit};
@@ -352,6 +352,11 @@ async fn run_inner<C: RunnerClient + Router>(
                     // Waiting charges no failure, so a fallback refusal must not
                     // erase the route failure that made the fallback necessary.
                     if paid_failure.is_none() && failure.is_none() {
+                        if let Some(wait) =
+                            AccountWait::of_routing_not_ready(&error, SendKind::TurnOne, now_ms())
+                        {
+                            return Err(SummaryError::NeverRan(wait));
+                        }
                         if let Some(wait) =
                             AccountWait::of_routing(&error, SendKind::TurnOne, now_ms())
                         {
@@ -971,9 +976,7 @@ pub(super) fn summary_run_id(child: &str) -> &str {
 }
 
 pub(crate) fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as i64)
+    super::account_wait::now_ms()
 }
 
 pub(super) struct FirstTurn<'a> {
@@ -2025,7 +2028,7 @@ fn retry_floor(hint: Option<f64>) -> Option<Duration> {
     let seconds = hint
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
         .unwrap_or_default();
-    (seconds <= 30.0).then(|| Duration::from_secs_f64(seconds))
+    (seconds <= MAX_RETRY_HINT.as_secs_f64()).then(|| Duration::from_secs_f64(seconds))
 }
 
 /// The wait before retry `retry` (0 or 1): 2 to 3 s, then 6 to 8 s, with

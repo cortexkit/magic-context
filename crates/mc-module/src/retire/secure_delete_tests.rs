@@ -151,13 +151,19 @@ fn secure_delete_leaves_no_deleted_word_in_the_index_and_what_it_costs() {
                 format!("m-{n}"),
                 Role::User,
                 n,
-                vec![Part::new(format!("p{n}"), PartBody::Text { text: text.into() })],
+                vec![Part::new(
+                    format!("p{n}"),
+                    PartBody::Text { text: text.into() },
+                )],
             )
         };
         let mut all: Vec<Entry> = Vec::new();
         let started = Instant::now();
         for page in 0..100u64 {
-            all.extend((page * 1000 + 1..=page * 1000 + 1000).map(|n| entry(n, format!("a searchable line number {n}"))));
+            all.extend(
+                (page * 1000 + 1..=page * 1000 + 1000)
+                    .map(|n| entry(n, format!("a searchable line number {n}"))),
+            );
             crate::search::messages::index(&mut conn, HARNESS, "ses_live", &all).unwrap();
         }
         let indexed = started.elapsed();

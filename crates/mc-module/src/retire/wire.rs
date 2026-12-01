@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use cortexkit_agent_identity::{
     AgentListParams, AgentListReply, AgentResolveParams, AgentResolveReply, AgentSessionsParams,
-    AgentSessionsReply, AgentStatus, GoneReason, Outcome, Presence,
-    RefusalCode, Request, SessionRole,
+    AgentSessionsReply, AgentStatus, GoneReason, Outcome, Presence, RefusalCode, Request,
+    SessionRole,
 };
 
 use super::rows::Role;
@@ -159,7 +159,9 @@ pub(crate) const LIST_PAGES: usize = 200;
 /// refusal, no answer, an undecodable page, a repeated cursor or too many
 /// pages fail the whole read. Returns the gone agents and how many entries
 /// were skipped for a reason this build does not know.
-pub(crate) async fn read_list<F, Fut>(mut fetch: F) -> Result<(Vec<(String, ListedGone)>, usize), String>
+pub(crate) async fn read_list<F, Fut>(
+    mut fetch: F,
+) -> Result<(Vec<(String, ListedGone)>, usize), String>
 where
     F: FnMut(Option<String>) -> Fut,
     Fut: Future<Output = Answer>,
@@ -337,5 +339,7 @@ pub(crate) async fn all_sessions<R: Registry>(
             }
         }
     }
-    Err(format!("the agent has more than {SESSIONS_PAGES} pages of chats"))
+    Err(format!(
+        "the agent has more than {SESSIONS_PAGES} pages of chats"
+    ))
 }

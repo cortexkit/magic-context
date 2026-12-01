@@ -210,7 +210,13 @@ async fn two_gone_answers_a_minute_apart_delete_only_that_agents_sessions() {
     assert_eq!(f.recorded(GONE), None);
     // The decision stays as a record of ids, and closes the chat id here.
     assert_eq!(f.state(GONE).as_deref(), Some("deleted"));
-    assert!(f.host.dropped.lock().unwrap().iter().all(|stopped| stopped == GONE));
+    assert!(f
+        .host
+        .dropped
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|stopped| stopped == GONE));
     // The live agent's session and the unattributed one are untouched.
     for session in [OTHER, UNATTRIBUTED] {
         assert!(f.rows_of(session) > 0, "{session}");

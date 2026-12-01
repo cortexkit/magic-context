@@ -36,7 +36,9 @@ fn key_column(column: &str) -> bool {
 fn text_columns(conn: &Connection, table: &str) -> Vec<String> {
     conn.prepare("SELECT name, upper(type) FROM pragma_table_xinfo(?1) WHERE hidden = 0")
         .unwrap()
-        .query_map([table], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .query_map([table], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap()
@@ -167,7 +169,10 @@ async fn no_marker_of_a_deleted_chat_is_left_in_either_store() {
     )
     .unwrap();
     let host = Arc::new(TestHost::new(conn, dir.path()));
-    keep_state(&host.store, &SessionRef::new("thalamus-harness", HARNESS, GONE));
+    keep_state(
+        &host.store,
+        &SessionRef::new("thalamus-harness", HARNESS, GONE),
+    );
     let sessions = Connection::open(dir.path().join("sessions.db")).unwrap();
     for table in ["memory_contexts", "session_states"] {
         let _ = sessions.execute(
@@ -187,7 +192,10 @@ async fn no_marker_of_a_deleted_chat_is_left_in_either_store() {
     let retire = Retire::new(Arc::new(Scripted::default()), Arc::clone(&host));
     retire.delete_agent(AGENT).await;
     assert_eq!(
-        rows::decided(&host.conn.lock().unwrap(), GONE).unwrap().map(|(state, _)| state).as_deref(),
+        rows::decided(&host.conn.lock().unwrap(), GONE)
+            .unwrap()
+            .map(|(state, _)| state)
+            .as_deref(),
         Some("deleted")
     );
     assert_eq!(holding(&host.conn.lock().unwrap()), Vec::<String>::new());
@@ -215,8 +223,11 @@ async fn the_index_after_a_retire_is_format_five_and_still_works() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());
     assert!(seed_session(&conn, GONE, HARNESS, 3).is_empty());
-    crate::retire::delete::delete_session(&mut conn, super::fixture_tests::everything(HARNESS, GONE))
-        .unwrap();
+    crate::retire::delete::delete_session(
+        &mut conn,
+        super::fixture_tests::everything(HARNESS, GONE),
+    )
+    .unwrap();
     let config: Vec<(String, i64)> = conn
         .prepare("SELECT k, v FROM message_history_fts_config ORDER BY k")
         .unwrap()
@@ -224,7 +235,10 @@ async fn the_index_after_a_retire_is_format_five_and_still_works() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(config, [("secure-delete".to_owned(), 0), ("version".to_owned(), 5)]);
+    assert_eq!(
+        config,
+        [("secure-delete".to_owned(), 0), ("version".to_owned(), 5)]
+    );
     use cortexkit_role_compaction::part::{Part, PartBody};
     use cortexkit_role_compaction::read::{Entry, Role as Speaker};
     let entries: Vec<Entry> = (1..=3)

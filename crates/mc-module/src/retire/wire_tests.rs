@@ -317,9 +317,13 @@ async fn entorhinal_list_vectors_decode_and_page_to_a_complete_read() {
     .await
     .unwrap();
     assert_eq!(skipped, 0);
-    assert!(gone.contains(&("agent_0000000000000703".into(), ListedGone::Deleted)), "{gone:?}");
     assert!(
-        gone.iter().any(|(_, why)| matches!(why, ListedGone::Merged(_))),
+        gone.contains(&("agent_0000000000000703".into(), ListedGone::Deleted)),
+        "{gone:?}"
+    );
+    assert!(
+        gone.iter()
+            .any(|(_, why)| matches!(why, ListedGone::Merged(_))),
         "{gone:?}"
     );
 }
@@ -338,7 +342,10 @@ async fn an_incomplete_list_read_is_unavailable_and_unknown_reasons_are_skipped(
         }
         serde_json::to_vec(&json!({"result": result})).unwrap()
     };
-    let first = page(json!([{"agent_id": "a1", "gone": {"at": 1, "reason": "deleted"}}]), Some(json!("c1")));
+    let first = page(
+        json!([{"agent_id": "a1", "gone": {"at": 1, "reason": "deleted"}}]),
+        Some(json!("c1")),
+    );
     // The second page never comes.
     let missing = read_list(|cursor| {
         let first = first.clone();

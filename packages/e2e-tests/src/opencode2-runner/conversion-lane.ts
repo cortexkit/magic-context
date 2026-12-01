@@ -32,7 +32,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { pinMockAgents } from "../mock-routing";
 import type { MockProvider, MockResponse } from "../mock-provider/server";
-import { waitForReady } from "../opencode-runner/spawn";
+import { configureOfflineOpenCode1Boot, startupDiagnostics, waitForReady } from "../opencode-runner/spawn";
 import { prepareContextDatabase } from "../prepare-context-db";
 import { withOpenCode1PromptDiagnostics } from "./opencode1-prompt-diagnostics";
 import { isolateStoreDirectories } from "./store-directories";
@@ -359,11 +359,16 @@ export async function spawnOpencode1(
 	const child: ChildProcess = spawn(
 		cli,
 		["serve", "--port", "0", "--hostname", "127.0.0.1"],
-		{ cwd: fixture.cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] },
+		{ cwd: fixture.cwd, env: configureOfflineOpenCode1Boot(env), detached: true, stdio: ["ignore", "pipe", "pipe"] },
 	);
 	if (child.pid) liveGroups.add(child.pid);
 	let stdout = "";
 	let stderr = "";
+	let spawnError: Error | undefined;
+	child.once("error", (error) => {
+		spawnError = error;
+		stderr += String(error);
+	});
 	child.stdout?.on("data", (chunk: Buffer) => {
 		stdout += chunk.toString();
 	});
@@ -371,6 +376,7 @@ export async function spawnOpencode1(
 		stderr += chunk.toString();
 	});
 	const exited = new Promise<void>((done) => child.once("close", () => done()));
+	const host = { child, stdout: () => stdout, stderr: () => stderr };
 	const stop = async () => {
 		let safetyError: unknown;
 		try {
@@ -396,17 +402,19 @@ export async function spawnOpencode1(
 				port = Number(match[1]);
 				break;
 			}
-			if (child.exitCode !== null || child.signalCode !== null) {
-				throw new Error(`v1 exited before reporting its port\n${stdout}\n${stderr}`);
+			if (spawnError || child.exitCode !== null || child.signalCode !== null) {
+				throw new Error(`v1 exited before reporting its port\n${await startupDiagnostics(host)}`);
 			}
 			await Bun.sleep(25);
 		}
-		if (port === 0) throw new Error(`v1 did not report a port\n${stdout}\n${stderr}`);
+		if (port === 0) throw new Error(`v1 did not report a port\n${await startupDiagnostics(host)}`);
 		const url = `http://127.0.0.1:${port}`;
 		await waitForReady(url, fixture.cwd, 120_000, {
 			expectedMagicContextState: "enabled",
+			pluginLogPath,
 			mockProviderID: SHARED_MOCK_PROVIDER_ID,
 			mockModelID: SHARED_MOCK_MODEL_ID,
+			host,
 		});
 		if (child.pid) inspectOpenCode1Files(child.pid, fixture, cli);
 		return {

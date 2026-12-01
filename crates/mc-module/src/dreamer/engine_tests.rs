@@ -796,6 +796,150 @@ async fn a_failed_model_counts_a_failure_and_releases_the_lock() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn routing_not_ready_parks_a_nightly_task_without_spending_an_attempt_or_budget() {
+    let (_dir, db) = store();
+    let engine = engine(1);
+    let client = Arc::new(Client::new(&["p/a"], &[Ends::Reply("ok")]));
+    client
+        .route_script
+        .lock()
+        .unwrap()
+        .push_back(Err(crate::routing::RouteError {
+            code: "routing_not_ready".into(),
+            message: "waiting for the daemon's settings view; retry shortly".into(),
+            detail: Some(json!({"retryable": true, "retry_after_ms": 1_500})),
+        }));
+    let settings = Settings::default();
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
+    make_due(&db);
+    db.with_connection(|conn| conn.execute("UPDATE dream_schedules SET failures = 2", []))
+        .unwrap();
+
+    let before = now_ms();
+    engine.tick(&db, &client, &settings, before);
+    settled(&engine).await;
+    let after = now_ms();
+    let (outcome, failure_class, input, output, batches) = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT outcome, failure_class, input_tokens, output_tokens, batches_json
+                 FROM dream_task_runs",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(outcome, "waiting");
+    assert_eq!(failure_class, None);
+    assert_eq!((input, output), (0, 0));
+    let batches: serde_json::Value = serde_json::from_str(&batches.unwrap()).unwrap();
+    assert_eq!(batches[0]["code"], "routing_not_ready");
+    let deadline = batches[0]["wait_until"].as_i64().unwrap();
+    assert!((before + 1_500..=after + 1_500).contains(&deadline));
+    let (failure_streak, last_run): (i64, Option<i64>) = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT failures, last_run_at FROM dream_schedules",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!((failure_streak, last_run), (2, None));
+    assert_eq!(locks(&db), 0);
+    assert!(client.sends.lock().unwrap().is_empty());
+    assert!(client.reports.lock().unwrap().is_empty());
+
+    let (_, status, _, next) = schedule(&db);
+    assert_eq!(status.as_deref(), Some("waiting"));
+    let slot = cron::next_due(default_schedule("classify-memories"), after).unwrap();
+    let next = next.unwrap();
+    assert_eq!(next, slot.min(deadline));
+    engine.tick(&db, &client, &settings, next - 1);
+    settled(&engine).await;
+    assert_eq!(client.selects.lock().unwrap().len(), 1);
+    assert_eq!(runs(&db).len(), 1);
+
+    // The module calls tick again after the regular dreamer sleep. Model
+    // that tick without sleeping for a minute or overriding the schedule.
+    let next_tick = after + TICK.as_millis() as i64;
+    assert!(next_tick >= deadline);
+    engine.tick(&db, &client, &settings, next_tick);
+    settled(&engine).await;
+    assert_eq!(client.selects.lock().unwrap().len(), 2);
+    assert_eq!(client.sends.lock().unwrap().len(), 1);
+    assert_eq!(runs(&db)[1].1.as_deref(), Some("applied"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_tenth_consecutive_nightly_routing_refusal_fails_until_the_next_slot() {
+    let (_dir, db) = store();
+    let engine = engine(1);
+    let mut client = Client::new(&["p/a"], &[]);
+    client.refuse = Some(crate::routing::RouteError {
+        code: "routing_not_ready".into(),
+        message: "waiting for the daemon's settings view; retry shortly".into(),
+        detail: Some(json!({"retry_after_ms": 1_000})),
+    });
+    let client = Arc::new(client);
+    let settings = Settings::default();
+    engine.see_project(&db, PROJECT, FOLDER, profile(), &settings, 1);
+    make_due(&db);
+
+    let mut tick = now_ms();
+    for refusal in 1..=10 {
+        engine.tick(&db, &client, &settings, tick);
+        settled(&engine).await;
+        let expected = if refusal == 10 { "failed" } else { "waiting" };
+        let runs = runs(&db);
+        assert_eq!(runs.len(), refusal);
+        assert_eq!(
+            runs.last().unwrap().1.as_deref(),
+            Some(expected),
+            "refusal {refusal}"
+        );
+        assert_eq!(client.selects.lock().unwrap().len(), refusal);
+        let (failures, last_run, tokens): (i64, Option<i64>, i64) = db
+            .with_connection(|conn| conn.query_row(
+                "SELECT failures, last_run_at, (SELECT SUM(input_tokens + output_tokens) FROM dream_task_runs)
+                 FROM dream_schedules", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))))
+            .unwrap();
+        assert_eq!(failures, i64::from(refusal == 10));
+        assert_eq!(last_run.is_some(), refusal == 10);
+        assert_eq!(tokens, 0);
+        tick += TICK.as_millis() as i64;
+    }
+    let (_, status, error, next) = schedule(&db);
+    assert_eq!(status.as_deref(), Some("failed"));
+    assert!(error
+        .as_deref()
+        .is_some_and(|error| error.contains("routing_not_ready")));
+    let next = next.unwrap();
+    let after = now_ms();
+    assert_eq!(
+        next,
+        cron::next_due(default_schedule("classify-memories"), after).unwrap()
+    );
+    engine.tick(&db, &client, &settings, next - 1);
+    settled(&engine).await;
+    assert_eq!(client.selects.lock().unwrap().len(), 10);
+    assert!(client.sends.lock().unwrap().is_empty());
+
+    engine.tick(&db, &client, &settings, next);
+    settled(&engine).await;
+    assert_eq!(client.selects.lock().unwrap().len(), 11);
+    assert_eq!(runs(&db)[10].1.as_deref(), Some("waiting"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn nightly_restart_pause_is_cancelled_at_the_same_deadline_as_an_active_run() {
     for state in [states::ACTIVE, states::PAUSED] {
         let (_dir, db) = store();

@@ -1,0 +1,19 @@
+{
+  "request": {
+    "manifests": [
+      7
+    ],
+    "project_id": "pj-sample",
+    "schema": 1
+  },
+  "response": {
+    "error": {
+      "code": "manifest_unreadable",
+      "detail": {
+        "index": 0,
+        "reason": "invalid ck-package/v1 envelope fields"
+      },
+      "message": "The proposed memory pack could not be read."
+    }
+  }
+}

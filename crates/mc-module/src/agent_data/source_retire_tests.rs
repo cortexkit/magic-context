@@ -38,10 +38,7 @@ impl crate::agent_data::Host for PausePark {
     async fn ready_participants(&self, capability: &str) -> Result<Vec<String>, String> {
         crate::agent_data::Host::ready_participants(&self.module, capability).await
     }
-    async fn entorhinal(
-        &self,
-        body: Vec<u8>,
-    ) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
+    async fn entorhinal(&self, body: Vec<u8>) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
         crate::agent_data::Host::entorhinal(&self.module, body).await
     }
     async fn park(&self, session: &SessionRef, budget: Duration) -> crate::agent_data::Park {
@@ -101,7 +98,11 @@ fn decided(f: &Fixture) -> Option<String> {
 
 fn summaries(f: &Fixture) -> i64 {
     f.conn()
-        .query_row("SELECT count(*) FROM compartments WHERE session_id = 's1'", [], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM compartments WHERE session_id = 's1'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap()
 }
 
@@ -121,13 +122,21 @@ async fn a_move_that_started_first_keeps_the_chat_from_a_retire() {
         parked: Arc::clone(&paused),
         go_on: Arc::clone(&go_on),
     };
-    let names: cortexkit_role_agent_data::refs::Refs = serde_json::from_value(refs(&["s1"])).unwrap();
+    let names: cortexkit_role_agent_data::refs::Refs =
+        serde_json::from_value(refs(&["s1"])).unwrap();
     let moving = tokio::spawn(async move { source::prepare(&host, CUT, &names).await });
     paused.notified().await;
 
-    let retire = crate::retire::Retire::new(Arc::new(Scripted::default()), f.module.retire_host().unwrap());
+    let retire = crate::retire::Retire::new(
+        Arc::new(Scripted::default()),
+        f.module.retire_host().unwrap(),
+    );
     retire.delete_agent(AGENT).await;
-    assert_eq!(decided(&f), None, "the retire decided about a chat a move holds");
+    assert_eq!(
+        decided(&f),
+        None,
+        "the retire decided about a chat a move holds"
+    );
     assert_eq!(summaries(&f), 1);
     assert_eq!(f.module.inner.journal.gate().retired("s1"), None);
 

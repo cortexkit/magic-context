@@ -43,7 +43,10 @@ pub(crate) enum Decision {
 /// Every harness under which `context.db` keeps rows of chat id `session`,
 /// in the tables the delete covers. Read before the decision's transaction
 /// (some tables have no index by chat id); the chat id is held meanwhile.
-pub(crate) fn context_harnesses(conn: &Connection, session: &str) -> rusqlite::Result<BTreeSet<String>> {
+pub(crate) fn context_harnesses(
+    conn: &Connection,
+    session: &str,
+) -> rusqlite::Result<BTreeSet<String>> {
     let mut found = BTreeSet::new();
     for table in DELETED {
         let Scope::Harness(filter) = table.scope else {

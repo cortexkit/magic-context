@@ -178,7 +178,10 @@ fn migration_114_fresh_store_has_the_session_agent_schema() {
                 rusqlite::params![agent, role],
             )
         };
-        assert!(insert("a", "worker").is_err(), "a role other than head or delegated");
+        assert!(
+            insert("a", "worker").is_err(),
+            "a role other than head or delegated"
+        );
         assert!(insert("", "head").is_err(), "an empty agent id");
         assert!(insert("  ", "head").is_err(), "a blank agent id");
         let decide = |session: &str, state: &str, reason: Option<&str>| {
@@ -188,10 +191,22 @@ fn migration_114_fresh_store_has_the_session_agent_schema() {
                 rusqlite::params![session, state, reason],
             )
         };
-        assert!(decide("s1", "recorded", None).is_err(), "a state other than the three");
-        assert!(decide("s2", "left_stored", None).is_err(), "left stored without a reason");
-        assert!(decide("s3", "left_stored", Some("guess")).is_err(), "an unknown reason");
-        assert!(decide("s4", "deleted", Some("unknown_table")).is_err(), "a reason on a delete");
+        assert!(
+            decide("s1", "recorded", None).is_err(),
+            "a state other than the three"
+        );
+        assert!(
+            decide("s2", "left_stored", None).is_err(),
+            "left stored without a reason"
+        );
+        assert!(
+            decide("s3", "left_stored", Some("guess")).is_err(),
+            "an unknown reason"
+        );
+        assert!(
+            decide("s4", "deleted", Some("unknown_table")).is_err(),
+            "a reason on a delete"
+        );
         assert!(decide("", "deleted", None).is_err(), "an empty chat id");
         decide("s5", "left_stored", Some("unknown_table")).unwrap();
         decide("s6", "deleting", None).unwrap();

@@ -66,6 +66,9 @@ mod broca_plan_note_writer_tests;
 #[path = "reminder_delivery_tests.rs"]
 mod reminder_delivery_tests;
 
+#[path = "reduce_reminder_tests.rs"]
+mod reduce_reminder_tests;
+
 #[path = "session/clock_note_tests.rs"]
 mod clock_note_tests;
 

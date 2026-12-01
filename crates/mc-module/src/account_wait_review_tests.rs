@@ -10,6 +10,9 @@ use cortexkit_role_compaction::read::StepUsage;
 use cortexkit_role_llm_runner::run::RunError;
 use serde_json::json;
 
+#[path = "session/summary_lift_tests.rs"]
+mod summary_lift_tests;
+
 /// A head session at a 20% execute threshold of a 100,000-token usable
 /// window, with no protected tail of its own.
 fn head(entries: Vec<Entry>) -> (Session, Client, Settings) {

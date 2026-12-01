@@ -375,6 +375,7 @@ async fn every_surface_refuses_a_held_session_at_admission_and_serves_others() {
                 cut: "cut-1".into(),
                 holder: "mac-b".into(),
                 holder_box: Some(BOX.into()),
+                archive: None,
             });
         })
         .unwrap();
@@ -530,6 +531,7 @@ async fn moves_recorded_with_moves_on_stay_enforced_after_a_restart_with_them_of
                                 cut: cut.into(),
                                 holder: "mac-b".into(),
                                 holder_box: Some(BOX.into()),
+                                archive: None,
                             })
                         }
                     }
@@ -555,7 +557,7 @@ async fn moves_recorded_with_moves_on_stay_enforced_after_a_restart_with_them_of
         (
             "runner/mock/released",
             "cut-r",
-            "only a move back to this machine serves it here again",
+            "a move back or a restore can serve it here again",
         ),
     ] {
         assert!(

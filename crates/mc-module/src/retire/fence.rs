@@ -37,9 +37,11 @@ static RUN_MARKS: Mutex<BTreeMap<i64, i64>> = Mutex::new(BTreeMap::new());
 const RUN_MARKS_KEPT: usize = 1024;
 
 fn newest_decision(conn: &Connection) -> rusqlite::Result<i64> {
-    conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM retire_chats", [], |row| {
-        row.get(0)
-    })
+    conn.query_row(
+        "SELECT COALESCE(MAX(rowid), 0) FROM retire_chats",
+        [],
+        |row| row.get(0),
+    )
 }
 
 /// Remember, when nightly run `run_id` starts and before it reads anything,
@@ -59,7 +61,10 @@ pub(crate) fn mark_run(conn: &Connection, run_id: i64) -> rusqlite::Result<()> {
 /// model may come from that chat. Any chat counts, not only the ones the run
 /// read: retires are rare, and a discarded run is planned again from where
 /// it left off. Checked in the write gate's transaction.
-pub(crate) fn chat_closed_since(conn: &Connection, run_id: i64) -> rusqlite::Result<Option<String>> {
+pub(crate) fn chat_closed_since(
+    conn: &Connection,
+    run_id: i64,
+) -> rusqlite::Result<Option<String>> {
     let Some(mark) = RUN_MARKS
         .lock()
         .expect("retire run marks")

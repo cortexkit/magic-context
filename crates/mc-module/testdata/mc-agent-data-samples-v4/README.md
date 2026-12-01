@@ -1,12 +1,16 @@
 # mc-agent-data-samples-v4
 
 Same wire format as v3, from a ck-mc whose `context.db` is at schema version
-114. The new `session_agent` table, which records the agent each session
-belongs to, is not part of a moved session; the receiver records the session
-for its agent at its first Setup there.
+114. The tables that version adds for deleting a retired agent's chats
+(`session_agent`, `retire_chats`, `retire_agents`) are not part of a moved
+session; the receiver records a chat for its agent at its first Setup there.
+A chat whose data a retire is deleting or deleted is not moved: prepare
+refuses it `not_exportable` (`unavailable` while the retire is still
+deciding), and import refuses to install it over such a chat.
 
 These are JSON bodies accepted or produced by ck-mc's `agent-data/v1`
-participant, using `cortexkit-role-agent-data` 0.3.0. Each JSON file is one
+participant, using `cortexkit-role-agent-data` 0.4.0. The two `describe` replies
+declare `"archive": true`: this build accepts the archive target. Each JSON file is one
 message, not a request/response wrapper. Requests contain `method` and
 `params`. Successful reply bodies are shown bare; on the wire each one
 travels inside `{"result": <body>}`, the envelope every module reply uses.

@@ -254,6 +254,20 @@ test("preflight overlaps independent checks but keeps generated-output readers a
     expect(events.indexOf("start:after-build-0")).toBeGreaterThan(events.indexOf("end:dists"));
 });
 
+test("preflight and CI run the placement tests with their historical Git fixtures", async () => {
+    const steps = workflow.jobs.preflight!.steps;
+    const checkout = steps.find((step) => step.uses === "actions/checkout@v5");
+    expect(String(checkout?.with?.["fetch-depth"])).toBe("0");
+    const script = "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh";
+    expect(steps.find((step) => step.run === `bash ${script}`)).toMatchObject({
+        if: "${{ !cancelled() }}",
+        env: { GATE_PREFLIGHT_PHASE: "independent" },
+    });
+    expect((await Bun.file(join(root, script)).text()).split("\n")).toContain(
+        "check placement-script-tests timeout 180s python3 scripts/place-ck-mc.test.py -v",
+    );
+});
+
 test("split full parts partition the CI graph and only the four Docker lanes are CI-only", () => {
     expect([...ciOnlyJobs.keys()].sort()).toEqual([
         "e2e-omp",

@@ -106,7 +106,11 @@ async fn the_checks_calls_on_thirty_thousand_chats_of_forty_agents() {
             .conn
             .lock()
             .unwrap()
-            .query_row("SELECT count(*) FROM retire_chats WHERE state = 'deleted'", [], |row| row.get(0))
+            .query_row(
+                "SELECT count(*) FROM retire_chats WHERE state = 'deleted'",
+                [],
+                |row| row.get(0),
+            )
             .unwrap();
         assert_eq!(deleted as usize, CHATS / AGENTS * RETIRED);
         let (resolves, pages, lists) = counts(&first);

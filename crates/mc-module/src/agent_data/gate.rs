@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::RwLock;
 
+use cortexkit_role_agent_data::release::ArchiveId;
 use cortexkit_role_compaction::read::SessionRef;
 use cortexkit_role_compaction::wire::Refusal;
 use serde_json::{json, Value};
@@ -21,7 +22,7 @@ use super::journal::{self, Contents, MovingState};
 /// source, staged or being installed at the receiver. Every session also
 /// gets it while the journal cannot be read.
 pub const SESSION_MOVING: &str = "session_moving";
-/// The refusal for a session released to another machine.
+/// The refusal for a session released to another machine or an archive.
 pub const SESSION_MOVED: &str = "session_moved";
 
 /// Why a session is not served.
@@ -37,7 +38,8 @@ pub struct Gated {
     pub retired: bool,
     /// `{"cut": ...}` for a moving session. For a moved one, `{"holder":
     /// ...}` naming the receiving computer's box id when the release named
-    /// one, and `{}` when it named none. Nothing for an unreadable journal.
+    /// one, and `{}` when it named none. `{"archive": ...}` for an archived
+    /// session. Nothing for an unreadable journal.
     pub detail: Option<Value>,
 }
 
@@ -73,6 +75,7 @@ enum Kind {
     Moved {
         holder_box: Option<String>,
     },
+    Archived(ArchiveId),
 }
 
 #[derive(Debug, Default)]
@@ -150,7 +153,11 @@ impl Gate {
             // A retire holds the chat id under every harness: an empty
             // harness stands for any.
             let retired = self.retired.read().expect("agent-data gate");
-            held.extend(retired.keys().map(|session| (String::new(), session.clone())));
+            held.extend(
+                retired
+                    .keys()
+                    .map(|session| (String::new(), session.clone())),
+            );
         }
         if !self.any.load(Ordering::Acquire) {
             return Some(held);
@@ -306,7 +313,8 @@ impl Gate {
         if retired.get(session) == Some(&Retired::Deciding) {
             retired.remove(session);
         }
-        self.any_retired.store(!retired.is_empty(), Ordering::Release);
+        self.any_retired
+            .store(!retired.is_empty(), Ordering::Release);
     }
 
     fn check_moves(&self, harness: &str, session: &str, runner: Option<&str>) -> Result<(), Gated> {
@@ -360,6 +368,17 @@ impl Gate {
                     None => json!({}),
                 }),
             },
+            Kind::Archived(archive) => Gated {
+                code: SESSION_MOVED,
+                cut: Some(hold.cut.clone()),
+                message: format!(
+                    "Session {harness}/{session} belongs to an agent that was archived as {} by agent-data cut {} and is no longer served here.",
+                    archive.as_str(),
+                    hold.cut
+                ),
+                retired: false,
+                detail: Some(json!({"archive": archive})),
+            },
         })
     }
 
@@ -369,13 +388,16 @@ impl Gate {
         let mut holds: HashMap<String, Vec<Hold>> = HashMap::new();
         for entry in &contents.sessions {
             // A move in flight wins over an older tombstone: the session
-            // is being moved back here, so it is moving, not moved.
+            // is coming back here, so it is moving, not moved or archived.
             let kind = match (&entry.moving, &entry.released) {
                 (Some(moving), _) => Some((moving.cut.clone(), Kind::Moving(moving.state))),
                 (None, Some(released)) => Some((
                     released.cut.clone(),
-                    Kind::Moved {
-                        holder_box: released.holder_box.clone(),
+                    match &released.archive {
+                        Some(archive) => Kind::Archived(archive.clone()),
+                        None => Kind::Moved {
+                            holder_box: released.holder_box.clone(),
+                        },
                     },
                 )),
                 (None, None) => None,

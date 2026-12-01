@@ -1,6 +1,57 @@
 //! The `ctx_reduce` and `ctx_keep` reminders a pass sends.
 
 use super::*;
+use crate::{client::ClientError, nudges};
+use std::time::Duration;
+use tokio::time::Instant;
+
+const FALLBACK_INTERVAL: Duration = Duration::from_secs(3_600);
+
+/// A runner's plan can outlive a module build, but Setup can also replace it.
+/// Keep the observation in memory, separate from the durable reminder cadence.
+#[derive(Clone, Default)]
+pub(super) struct ReduceReminderPlan {
+    v1_until: Option<Instant>,
+    last_logged: Option<Instant>,
+}
+
+impl ReduceReminderPlan {
+    pub(super) fn setup(&mut self) {
+        self.v1_until = None;
+    }
+
+    fn use_v1(&self, now: Instant) -> bool {
+        self.v1_until.is_some_and(|until| now < until)
+    }
+
+    /// Also decide whether to log; Setup does not reset the log's rate limit.
+    fn refused_v2(&mut self, now: Instant) -> bool {
+        self.v1_until = Some(now + FALLBACK_INTERVAL);
+        if self
+            .last_logged
+            .is_some_and(|last| now - last < FALLBACK_INTERVAL)
+        {
+            return false;
+        }
+        self.last_logged = Some(now);
+        true
+    }
+}
+
+fn refused_template(error: &ClientError) -> bool {
+    error.code.as_deref() == Some("invalid_params")
+        && !error.outcome_unknown
+        && match &error.detail {
+            Some(detail) => detail.get("field").and_then(Value::as_str) == Some("template"),
+            None => matches!(
+                error.refusal_message.as_deref(),
+                Some(
+                    "cannot render the sender's template: UnknownTemplate"
+                        | "the send's template cannot render"
+                )
+            ),
+        }
+}
 
 impl Session {
     /// Send the `ctx_reduce` reminders this pass calls for (see
@@ -28,33 +79,63 @@ impl Session {
             lanes::default_protected_tokens(pass::usable_window(&self.conditions))
         });
         let protected_from = lanes::protected_cutoff(&context, floor);
-        let measurement = crate::nudges::measure(&context, protected_from, &self.queued);
-        let turns = self.pruned_turns + crate::nudges::person_turns(self.index.entries());
+        let measurement = nudges::measure(&context, protected_from, &self.queued, self.cut);
+        let turns = self.pruned_turns + nudges::person_turns(self.index.entries());
         let reminders = self.nudges.decide(&measurement, rebuilt, turns, cut_moved);
         let sends = [
-            (reminders.tool_result, crate::nudges::REMINDER_KIND),
-            (reminders.ceiling, crate::nudges::CEILING_KIND),
+            (reminders.tool_result, nudges::REMINDER_KIND),
+            (reminders.ceiling, nudges::CEILING_KIND),
         ];
-        for (template, kind) in sends {
-            let Some(template) = template else {
+        for (template_kind, kind) in sends {
+            let Some(template_kind) = template_kind else {
                 continue;
             };
-            if kind == crate::nudges::CEILING_KIND {
-                self.nudges.ceiling_sent = false;
+            if self
+                .send_reduce_reminder(client, &measurement, template_kind, kind)
+                .await
+                && kind == nudges::CEILING_KIND
+            {
+                self.nudges.ceiling_sent = true;
             }
+        }
+    }
+
+    async fn send_reduce_reminder<C: RunnerClient>(
+        &mut self,
+        client: &C,
+        measurement: &nudges::Measurement,
+        template_kind: &str,
+        kind: &str,
+    ) -> bool {
+        let mut v1 = self.reduce_reminder_plan.use_v1(Instant::now());
+        loop {
             let Some(send_id) = self.next_reminder_id(kind) else {
-                continue;
+                return false;
+            };
+            let template = if v1 {
+                nudges::reminder_v1(template_kind, measurement)
+            } else {
+                nudges::reminder(template_kind, measurement)
             };
             let request = self.reminder(client, send_id, template, kind).await;
-            if let Err(error) = client.send(&self.key, request).await {
+            let Err(error) = client.send(&self.key, request).await else {
+                return true;
+            };
+            if v1 || !refused_template(&error) {
                 tracing::warn!(
                     session = %self.key.session,
                     ?error,
                     "ck-mc: session: session.send failed"
                 );
-            } else if kind == crate::nudges::CEILING_KIND {
-                self.nudges.ceiling_sent = true;
+                return false;
             }
+            if self.reduce_reminder_plan.refused_v2(Instant::now()) {
+                tracing::info!(
+                    session = %self.key.session,
+                    "ck-mc: session: the runner's plan predates this build's reminder templates; sending the earlier form"
+                );
+            }
+            v1 = true;
         }
     }
 

@@ -120,10 +120,7 @@ fn key(session: &str) -> String {
 /// The session's facts (of its publications, in any state) and
 /// classification items as they are now, joined with what an earlier,
 /// cut-off run saved.
-pub(crate) fn collect(
-    conn: &Connection,
-    session: &str,
-) -> rusqlite::Result<Material> {
+pub(crate) fn collect(conn: &Connection, session: &str) -> rusqlite::Result<Material> {
     let mut material = saved(conn, session)?.unwrap_or_default();
     let mut facts = conn.prepare(
         "SELECT f.id, f.project_path FROM memory_pending_facts f WHERE f.publication_id IN
@@ -146,10 +143,7 @@ pub(crate) fn collect(
 }
 
 /// What an earlier run saved for the session, if it did.
-pub(crate) fn saved(
-    conn: &Connection,
-    session: &str,
-) -> rusqlite::Result<Option<Material>> {
+pub(crate) fn saved(conn: &Connection, session: &str) -> rusqlite::Result<Option<Material>> {
     let text: Option<String> = conn
         .query_row(
             "SELECT value FROM schema_migrations_meta WHERE key = ?1",
@@ -161,11 +155,7 @@ pub(crate) fn saved(
 }
 
 /// Save the material before any of it is deleted.
-pub(crate) fn save(
-    conn: &Connection,
-    session: &str,
-    material: &Material,
-) -> rusqlite::Result<()> {
+pub(crate) fn save(conn: &Connection, session: &str, material: &Material) -> rusqlite::Result<()> {
     conn.execute(
         "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",

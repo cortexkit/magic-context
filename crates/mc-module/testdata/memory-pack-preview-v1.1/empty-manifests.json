@@ -1,0 +1,16 @@
+{
+  "request": {
+    "manifests": [],
+    "project_id": "pj-sample",
+    "schema": 1
+  },
+  "response": {
+    "error": {
+      "code": "invalid_params",
+      "detail": {
+        "field": "manifests"
+      },
+      "message": "Invalid manifests."
+    }
+  }
+}

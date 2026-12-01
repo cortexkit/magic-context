@@ -11,7 +11,9 @@ use std::time::Duration;
 use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::{params, Connection};
 
-use super::fixture_tests::{dump, seed_session, store, without_retire, AGENT, GONE, HARNESS, OTHER};
+use super::fixture_tests::{
+    dump, seed_session, store, without_retire, AGENT, GONE, HARNESS, OTHER,
+};
 use super::support_tests::{keep_state, listed, Scripted, TestHost};
 use crate::context_migrations::retire_114::{missing_fence, triggers};
 use crate::retire::decide;
@@ -458,7 +460,10 @@ async fn a_two_step_chain_of_merges_to_the_heir_is_followed() {
 #[tokio::test]
 async fn an_agent_that_is_not_the_heir_leaves_the_chat_stored() {
     for answers in [
-        vec![(AGENT, Resolution::Merged("agent-other-heir".into())), ("agent-other-heir", Resolution::Live)],
+        vec![
+            (AGENT, Resolution::Merged("agent-other-heir".into())),
+            ("agent-other-heir", Resolution::Live),
+        ],
         vec![(AGENT, Resolution::Live)],
         vec![
             (AGENT, Resolution::Merged("agent-loop".into())),

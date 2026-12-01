@@ -2,6 +2,7 @@
 # Shared by GitHub Actions and scripts/gate.sh; workflow orchestration stays in YAML.
 set -euo pipefail
 set -uo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/../../tests/docker/opencode1-offline.sh"
 
 # Random unprivileged port
 PORT=$((30000 + RANDOM % 30000))
@@ -20,7 +21,7 @@ unset NODE_ENV
 export ANTHROPIC_API_KEY="test-key-not-real"
 
 # Tee stdout+stderr to files so we can inspect after probing.
-opencode serve --hostname "$HOSTNAME" --port "$PORT" \
+opencode1_offline opencode serve --hostname "$HOSTNAME" --port "$PORT" \
   > "$WORKDIR/stdout.log" 2> "$WORKDIR/stderr.log" &
 SERVE_PID=$!
 echo "opencode serve pid: $SERVE_PID"

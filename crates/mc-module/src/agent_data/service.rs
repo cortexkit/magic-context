@@ -29,6 +29,7 @@ use std::time::Duration;
 use contract::describe::{sync_class, DescribeReply, Store};
 use contract::errors::{may_refuse, Detail, ErrorBody, InvalidStateDetail, RefusalCode};
 use contract::idempotency::{self, Repeat};
+use contract::release::ReleaseTarget;
 use contract::request::Request;
 use contract::status::StatusReply;
 use contract::step::{self, Step, StepRefusal};
@@ -56,6 +57,10 @@ const STORES: &[(&str, &str)] = &[
 /// How long `describe` waits for the daemon's catalog. A catalog that does
 /// not answer in time counts as one that could not be read.
 const CATALOG_BUDGET: Duration = Duration::from_secs(5);
+
+/// Turn on writing and advertising together, only after the deployed
+/// rollback build can read an archive tombstone.
+const ARCHIVE_RELEASES: bool = true;
 
 /// What the service needs from the module it runs in. The module itself
 /// ([`crate::module::Module`]) is the one real host; tests use stand-ins.
@@ -196,7 +201,7 @@ fn carry_out<H: Host>(host: &H, after: Vec<After>) {
                     runner = %session.runner,
                     harness = %session.harness,
                     session = %session.session,
-                    "ck-mc: session: released to another machine by an agent-data cut; refusing session_moved here and dropping its worker, Setup and cached project"
+                    "ck-mc: session: released by an agent-data cut; refusing session_moved here and dropping its worker, Setup and cached project"
                 );
                 host.forget(&session, &cut);
             }
@@ -224,13 +229,19 @@ fn carry_out<H: Host>(host: &H, after: Vec<After>) {
 pub struct Service {
     /// Whether this build serves moves at all ([`super::switch`]).
     enabled: bool,
+    archive_releases: bool,
     locks: CutLocks,
 }
 
 impl Service {
     pub fn new(enabled: bool) -> Self {
+        Self::with_archive_releases(enabled, ARCHIVE_RELEASES)
+    }
+
+    pub(crate) fn with_archive_releases(enabled: bool, archive_releases: bool) -> Self {
         Self {
             enabled,
+            archive_releases,
             locks: CutLocks::default(),
         }
     }
@@ -266,15 +277,25 @@ impl Service {
         }
         let request = decode(body)?;
         let op = request.op();
+        let refuse_first = (!self.archive_releases
+            && matches!(&request, Request::Release(release) if matches!(release.target, ReleaseTarget::Archive { .. })))
+            .then(|| {
+                ErrorBody::new(
+                    RefusalCode::InvalidRequest,
+                    "This build of ck-mc does not accept archive releases.",
+                )
+            });
         let answer = match &request {
-            Request::Describe(_) => describe(host).await,
+            Request::Describe(_) => describe(host, self.archive_releases).await,
             Request::Busy(busy) => super::busy::busy(host, &busy.refs).await,
             Request::Status(status) => status_reply(host.journal(), status.cut_id.as_str()),
             Request::Diverged(diverged) => {
                 super::receiver::diverged(host, diverged.cut_id.as_str(), &diverged.refs).await
             }
             _ => self
-                .keyed_then(host.journal(), &request, |cut| run(host, &request, cut))
+                .keyed_then(host.journal(), &request, refuse_first, |cut| {
+                    run(host, &request, cut)
+                })
                 .await
                 .map(|(reply, after)| {
                     carry_out(host, after);
@@ -296,7 +317,7 @@ impl Service {
         F: FnOnce(Option<Cut>) -> Fut,
         Fut: Future<Output = Result<Done, ErrorBody>>,
     {
-        self.keyed_then(journal, request, run)
+        self.keyed_then(journal, request, None, run)
             .await
             .map(|(reply, _)| reply)
     }
@@ -305,15 +326,17 @@ impl Service {
     /// before the receipt is looked up and held until the reply and its
     /// receipt are durable, so a second request for the cut, a repeat of
     /// this one included, waits and then replays the receipt or runs
-    /// against the state this one left. `run` is given the cut's record as
-    /// it stands, and only runs for a first request the step machine and the
-    /// one-ref-set rule allow. A refusal records nothing, so the same
-    /// request is decided afresh next time. A replayed reply leaves nothing
-    /// to do afterwards: the first one did it.
-    pub(crate) async fn keyed_then<F, Fut>(
+    /// against the state this one left. `refuse_first` can block a new
+    /// request before the step machine without blocking a recorded reply.
+    /// `run` gets the cut's record as it stands, and only runs for a first
+    /// request the step machine and one-ref-set rule allow. A refusal records
+    /// nothing, so the same request is decided afresh next time. A replayed
+    /// reply leaves nothing to do afterwards: the first one did it.
+    async fn keyed_then<F, Fut>(
         &self,
         journal: &Journal,
         request: &Request,
+        refuse_first: Option<ErrorBody>,
         run: F,
     ) -> Result<(Vec<u8>, Vec<After>), ErrorBody>
     where
@@ -327,7 +350,10 @@ impl Service {
             .expect("every state-changing op carries refs")
             .clone();
         let _lock = self.locks.lock(&cut_id).await;
-        let contents = journal.contents().ok_or_else(journal_unreadable)?;
+        let contents = match journal.contents() {
+            Some(contents) => contents,
+            None => return Err(refuse_first.unwrap_or_else(journal_unreadable)),
+        };
         let record = contents.cuts.get(&cut_id).cloned();
         if let Some(receipt) = record
             .as_ref()
@@ -346,6 +372,11 @@ impl Service {
                 }
                 Repeat::NewKey | Repeat::Exempt => {}
             }
+        }
+        // A rollback build still answers recorded archive releases. It
+        // declines new ones even when the cut has not reached export.
+        if let Some(refusal) = refuse_first {
+            return Err(refusal);
         }
         let current = record.as_ref().map_or(Step::None, |cut| cut.step);
         let next = step::advance(op, current).map_err(|refusal| step_refused(&cut_id, refusal))?;
@@ -437,7 +468,7 @@ impl Service {
                 "ck-mc: agent-data cut: finishing the install that the last run of ck-mc started"
             );
             match self
-                .keyed_then(host.journal(), &request, |record| {
+                .keyed_then(host.journal(), &request, None, |record| {
                     run(host, &request, record)
                 })
                 .await
@@ -477,14 +508,7 @@ async fn run<H: Host>(host: &H, request: &Request, cut: Option<Cut>) -> Result<D
         }
         Request::Release(release) => {
             let cut = cut.expect("the step machine lets release run only after export");
-            source::release(
-                host,
-                release.cut_id.as_str(),
-                &cut,
-                &release.holder,
-                release.holder_box.as_deref(),
-            )
-            .await
+            source::release(host, release.cut_id.as_str(), &cut, &release.target)
         }
         Request::Import(import) => {
             receiver::import(host, import.cut_id.as_str(), &import.refs).await
@@ -575,7 +599,7 @@ fn allowed(op: Op, refusal: ErrorBody) -> ErrorBody {
 /// between this read and Entorhinal's call to it; the move's later steps
 /// then fail at that owner. When the catalog cannot be read, or does not
 /// answer in time, nothing is declared, for the same reason.
-async fn describe<H: Host>(host: &H) -> Result<Vec<u8>, ErrorBody> {
+async fn describe<H: Host>(host: &H, archive_releases: bool) -> Result<Vec<u8>, ErrorBody> {
     let providers = match tokio::time::timeout(
         CATALOG_BUDGET,
         host.ready_participants(contract::PROVIDES),
@@ -606,7 +630,9 @@ async fn describe<H: Host>(host: &H) -> Result<Vec<u8>, ErrorBody> {
         .iter()
         .map(|(name, class)| Store::new(*name, *class))
         .collect();
-    Ok(canonical(&DescribeReply::new(ref_kinds, stores, false)))
+    Ok(canonical(
+        &DescribeReply::new(ref_kinds, stores, false).with_archive(archive_releases),
+    ))
 }
 
 /// The ids of the modules in `catalog` that claim `capability` and would

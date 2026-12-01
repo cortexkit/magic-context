@@ -57,7 +57,7 @@ use cortexkit_role_agent_data::errors::{
 use cortexkit_role_agent_data::export::{ExportReply, ExportedItem};
 use cortexkit_role_agent_data::prepare::{PrepareReply, PreparedItem};
 use cortexkit_role_agent_data::refs::{Ref, Refs};
-use cortexkit_role_agent_data::release::ReleaseReply;
+use cortexkit_role_agent_data::release::{ReleaseReply, ReleaseTarget};
 use cortexkit_role_agent_data::step::Step;
 use cortexkit_role_agent_data::{EmptyReply, Op};
 use cortexkit_role_compaction::read::SessionRef;
@@ -349,19 +349,15 @@ pub(crate) async fn export<H: Host>(
     })
 }
 
-/// `release {refs, cutId, holder, holderBox?}`: the freeze becomes a
-/// tombstone, so every surface refuses the session `session_moved`, reads
-/// included, and nothing this process keeps for it outlives the move. The
-/// tombstone records both members; refusals name the new computer by
-/// `holderBox` alone, and name none when the driver sent none. Its facts
-/// stay reserved, so this machine never decides them again; a move back
-/// replaces them.
-pub(crate) async fn release<H: Host>(
+/// Turn the freeze into a tombstone carrying the archive id or the new
+/// computer's identity. Every surface then refuses the session, including
+/// reads, and its worker state is discarded. Its facts stay reserved, so
+/// this machine never decides them again; a move back or restore replaces them.
+pub(crate) fn release<H: Host>(
     host: &H,
     cut: &str,
     record: &Cut,
-    holder: &str,
-    holder_box: Option<&str>,
+    target: &ReleaseTarget,
 ) -> Result<Done, ErrorBody> {
     let contents = host.journal().contents().ok_or_else(journal_unreadable)?;
     let sessions: Vec<SessionRef> = record
@@ -388,8 +384,26 @@ pub(crate) async fn release<H: Host>(
     if let Some(db) = host.context_db() {
         after.push(After::Remove(cut_folder(&db, cut)));
     }
-    let (cut, holder) = (cut.to_owned(), holder.to_owned());
-    let holder_box = holder_box.map(str::to_owned);
+    let tombstone = match target {
+        ReleaseTarget::Holder { holder, holder_box } => Released {
+            cut: cut.to_owned(),
+            holder: holder.clone(),
+            holder_box: holder_box.clone(),
+            archive: None,
+        },
+        ReleaseTarget::Archive { archive } => Released {
+            cut: cut.to_owned(),
+            holder: String::new(),
+            holder_box: None,
+            archive: Some(archive.clone()),
+        },
+        _ => {
+            return Err(ErrorBody::new(
+                RefusalCode::InvalidRequest,
+                "Unsupported release target.",
+            ))
+        }
+    };
     Ok(Done {
         reply: canonical(&ReleaseReply::new(true)),
         edit: Box::new(move |contents| {
@@ -397,11 +411,7 @@ pub(crate) async fn release<H: Host>(
                 let entry =
                     contents.session_mut(&session.runner, &session.harness, &session.session);
                 entry.moving = None;
-                entry.released = Some(Released {
-                    cut: cut.clone(),
-                    holder: holder.clone(),
-                    holder_box: holder_box.clone(),
-                });
+                entry.released = Some(tombstone.clone());
             }
         }),
         after,

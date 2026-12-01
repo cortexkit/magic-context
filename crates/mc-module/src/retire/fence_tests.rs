@@ -67,9 +67,7 @@ fn every_fenced_table_drops_and_counts_a_late_write_for_a_chat_being_deleted() {
             .collect()
     };
     let before = totals(&conn);
-    assert!(
-        rows::begin_delete(&conn, GONE, AGENT, 5).unwrap()
-    );
+    assert!(rows::begin_delete(&conn, GONE, AGENT, 5).unwrap());
     let mut written = 0;
     for (table, ..) in FENCED {
         if seed_row(&conn, table, GONE, HARNESS, 900).is_ok() {
@@ -157,9 +155,7 @@ fn other_connections_and_a_vacuum_copy_see_the_fence() {
             |row| row.get(0),
         )
         .unwrap();
-    assert!(
-        rows::begin_delete(&conn, GONE, AGENT, 5).unwrap()
-    );
+    assert!(rows::begin_delete(&conn, GONE, AGENT, 5).unwrap());
     let again: i64 = reader
         .query_row(
             "SELECT count(*) FROM tags WHERE session_id = ?1",
@@ -230,9 +226,7 @@ fn the_message_indexer_writes_no_text_for_a_chat_being_deleted() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());
     record(&conn, RUNNER, HARNESS, AGENT);
-    assert!(
-        rows::begin_delete(&conn, GONE, AGENT, 5).unwrap()
-    );
+    assert!(rows::begin_delete(&conn, GONE, AGENT, 5).unwrap());
     use cortexkit_role_compaction::part::{Part, PartBody};
     use cortexkit_role_compaction::read::{Entry, Role as Speaker};
     let entries = vec![Entry::new(
@@ -292,7 +286,10 @@ async fn the_fence_is_a_backstop_that_fires_only_for_a_forced_late_write() {
         assert_eq!(count(&conn, "tags"), 0, "late: {late}");
         assert_eq!(fenced_writes(&conn) > 0, late);
         assert_eq!(
-            rows::decided(&conn, GONE).unwrap().map(|(state, _)| state).as_deref(),
+            rows::decided(&conn, GONE)
+                .unwrap()
+                .map(|(state, _)| state)
+                .as_deref(),
             Some("deleted")
         );
     }
@@ -313,10 +310,16 @@ fn the_gate_holds_a_chat_id_under_every_runner_and_harness() {
         let refused = gate.check(key).unwrap_err();
         assert_eq!(refused.code, SESSION_MOVING);
         assert!(refused.retired);
-        assert_eq!(refused.detail, Some(serde_json::json!({"retired": "deciding"})));
+        assert_eq!(
+            refused.detail,
+            Some(serde_json::json!({"retired": "deciding"}))
+        );
     }
     assert!(gate.check_any_runner("opencode", GONE).is_err());
-    assert_eq!(gate.held_sessions(), Some(vec![(String::new(), GONE.into())]));
+    assert_eq!(
+        gate.held_sessions(),
+        Some(vec![(String::new(), GONE.into())])
+    );
     // Left stored: served again.
     gate.release_retired(GONE);
     assert!(gate.check(&chat).is_ok());
@@ -326,7 +329,10 @@ fn the_gate_holds_a_chat_id_under_every_runner_and_harness() {
     gate.release_retired(GONE);
     let refused = gate.check(&other_runner).unwrap_err();
     assert_eq!(refused.code, SESSION_MOVED);
-    assert_eq!(refused.detail, Some(serde_json::json!({"retired": "deleted"})));
+    assert_eq!(
+        refused.detail,
+        Some(serde_json::json!({"retired": "deleted"}))
+    );
     // A move check ignores retire holds.
     assert!(gate.check_moves_session(GONE).is_ok());
 }

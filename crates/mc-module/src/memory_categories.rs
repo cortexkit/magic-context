@@ -287,10 +287,17 @@ pub(crate) fn pack_state(context: Option<&MemoryContext>) -> PackState<'_> {
         ),
         Some("blocked") => ("blocked", Some("This session's memory pack is blocked")),
         Some("unavailable") => ("unavailable", Some(NOT_HERE)),
-        _ if context.is_some_and(crate::memory_profile::chosen_pack_missing) => {
-            ("unavailable", Some(NOT_HERE))
+        _ => {
+            if let Some(reason) =
+                context.and_then(crate::memory_profile::stored_project_role_refusal)
+            {
+                ("unavailable", Some(reason))
+            } else if context.is_some_and(crate::memory_profile::chosen_pack_missing) {
+                ("unavailable", Some(NOT_HERE))
+            } else {
+                ("chosen", None)
+            }
         }
-        _ => ("chosen", None),
     };
     let name = pin.and_then(|pin| pin.name.as_deref());
     let version = pin.and_then(|pin| pin.version.as_deref());

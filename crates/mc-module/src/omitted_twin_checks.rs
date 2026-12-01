@@ -590,7 +590,7 @@ pub(crate) fn index_checks(entries: &[Entry], keep_first: bool) -> Checks {
         "nudges.measure".into(),
         format!(
             "{:?}",
-            crate::nudges::measure(&ctx, cutoff, &BTreeSet::new())
+            crate::nudges::measure(&ctx, cutoff, &BTreeSet::new(), None)
         ),
     );
     for signed in [SignedParts::None, SignedParts::Bound] {
