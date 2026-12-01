@@ -1,4 +1,6 @@
-//! A confirmed join supplies direct mappings to the same bounded mover.
+//! Moving rows after a confirmed fleet join. The join names each old id and
+//! its new id directly, and `Move` applies those pairs with the same batched
+//! writes the folder-key move in this module uses.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -132,9 +134,11 @@ impl<'a> Move<'a> {
                 }
                 self.cleanup_at = 0;
                 self.settling = false;
-                // Legacy membership guards moves inferred from local
-                // folders. A confirmed join came from the identity registry,
-                // which already assigned the target and its workspace.
+                // The folder-key move refuses to combine projects of two
+                // workspaces, because it infers its pairs from local folders.
+                // A join's pairs come from Entorhinal's registry, which has
+                // already assigned the target project and its workspace, so
+                // that refusal does not apply here.
                 let (count, time) = pace::join_write(conn, |tx| {
                     let before = tx.total_changes();
                     let batch = pool::move_batch(
@@ -205,8 +209,11 @@ impl<'a> Move<'a> {
             self.settling = true;
         }
         // The marker says the first move and outbox cleanup finished. A row
-        // written after the scan waits until the next round: the replica
-        // opens on the marker but claim and reset still skip old owners.
+        // written after the scan waits until the next round. Memory sharing
+        // starts again once the marker exists, but it still sends nothing
+        // under an old id: `replica::publish::claim` and the stream reset in
+        // `replica::start_over` both skip rows whose owner is in
+        // `join_outbox::OldProjects`.
         if applied(conn, self.join)? {
             return Ok(Step::Settled {
                 newly_applied: false,

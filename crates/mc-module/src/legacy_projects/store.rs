@@ -165,8 +165,8 @@ pub(super) fn shape(
     for (index, is_unique, partial) in indexes {
         // A partial index holds only some rows, so a lookup on its columns
         // alone could report a collision that isn't one and delete a row.
-        // The docs proposal mover handles its partial index by staling a
-        // pending source only when the target's pending slot is taken.
+        // The one table that has such an index, `docs_proposals`, is moved
+        // by `docs_proposals::move_joined`, which knows the index's condition.
         if !is_unique || partial {
             continue;
         }

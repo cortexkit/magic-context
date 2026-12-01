@@ -1,4 +1,6 @@
-//! Entorhinal's complete list of finished joins, and the local divergence record.
+//! The list of every finished fleet join, read from Entorhinal (the module
+//! that owns project and agent ids), and the local record of a list that
+//! disagrees with the joins already applied here.
 
 use std::sync::{Arc, Mutex};
 
