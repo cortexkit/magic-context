@@ -1567,17 +1567,36 @@ export function createTransform(deps: TransformDeps) {
             compartmentDirectory.length > 0;
         const fallbackModelId = deps.getFallbackModelId?.(sessionId);
 
+        // OpenCode 2 supplies the current request model on the draft. OpenCode 1
+        // selects it from the newest user message; the last assistant may still
+        // belong to the previous model on a switching turn.
+        const liveModel = deps.liveModelBySession?.get(sessionId);
+        const currentOutgoingModel =
+            (deps.storeGeneration === "v2" ? liveModel : findNewestUserModel(messages)) ??
+            liveModel ??
+            findLastAssistantModel(messages);
+        const recoveredBudgetModel = !currentOutgoingModel
+            ? host.hostModelFallback(sessionId)
+            : null;
+        const modelForCalibration = currentOutgoingModel ?? recoveredBudgetModel;
+        const calibrationModelKey = modelForCalibration
+            ? resolveModelKey(modelForCalibration.providerID, modelForCalibration.modelID)
+            : deps.getModelKey?.(sessionId);
+        const passCalibration = sessionDecisionCalibration(db, sessionId, {
+            modelKey: calibrationModelKey,
+            bustPermitted: false,
+            adoptOnModelSwitch: true,
+            bustReason: "model-switch",
+            onAdopt: (message) => sessionLog(sessionId, message),
+        });
+
         // A foreign commit (including message indexing) invalidates even a warm
         // owner digest. Preparing it without waiting can skip the only pass with
         // enough pressure to start the historian. Wait before taking usage and
         // decision snapshots, not after preparing the render from those snapshots.
         if (fullFeatureMode && !compactionOff && historianRunnable) {
             const tOwners = performance.now();
-            await waitForTagOwners(
-                db,
-                sessionId,
-                sessionDecisionCalibration(db, sessionId).proseRatio,
-            );
+            await waitForTagOwners(db, sessionId, passCalibration.proseRatio);
             sessionMeta = getOrCreateSessionMeta(db, sessionId);
             logTransformTiming(sessionId, "tagOwners.prepare", tOwners);
         }
@@ -1596,23 +1615,6 @@ export function createTransform(deps: TransformDeps) {
         // usage, so threshold checks (95% blocking, 80% emergency nudge) and the
         // history budget don't run on the previous model's numbers.
         if (deps.liveModelBySession) {
-            // The model the request will ACTUALLY go to. The newest USER message
-            // carries the selected (possibly just-switched) model, and OpenCode
-            // resolves the outgoing request from it (`lastUser.model`). On a
-            // switching turn the array ends with [..., OLD assistant, NEW user]:
-            // the last ASSISTANT still reads OLD (assistant model is flat
-            // info.providerID/modelID) while the newest USER reads NEW (nested
-            // info.model). Prefer the newest user; if that message somehow
-            // carries no model, prefer the live map (chat.message set it to the
-            // just-selected model BEFORE this pass) over the last assistant. The
-            // last assistant still reads the OLD model on a switching turn, so
-            // falling straight to it would reintroduce the mis-resolution. Use the
-            // last assistant only when neither is available (fork / cold-start
-            // replay with an empty live map).
-            const currentOutgoingModel =
-                findNewestUserModel(messages) ??
-                deps.liveModelBySession.get(sessionId) ??
-                findLastAssistantModel(messages);
             if (currentOutgoingModel) {
                 // Always track the outgoing model as the live model (seeds an
                 // empty map after restart; keeps it current otherwise).
@@ -1976,7 +1978,7 @@ export function createTransform(deps: TransformDeps) {
         // deliberately fall through to the live-usage path inside the resolver.
         let modelForBudget = deps.liveModelBySession?.get(sessionId);
         if (!modelForBudget) {
-            const recovered = host.hostModelFallback(sessionId);
+            const recovered = currentOutgoingModel ?? recoveredBudgetModel;
             if (recovered) {
                 modelForBudget = recovered;
                 // Seed the live map so the scheduler / notification / sidebar
@@ -3662,7 +3664,7 @@ export function createTransform(deps: TransformDeps) {
                     : "unknown";
         sessionDecisionCalibration(db, sessionId, {
             bustPermitted: protectionCacheBustingPass,
-            modelKey: hardModelKey || currentModelKeyForBoundary,
+            modelKey: calibrationModelKey,
             bustReason: calibrationBustReason,
             onAdopt: (message) => sessionLog(sessionId, message),
         });

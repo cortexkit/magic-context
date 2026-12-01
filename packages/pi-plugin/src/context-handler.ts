@@ -5308,7 +5308,7 @@ export function registerPiContextHandler(
 				strictEntryIds,
 				alignedEntryIds,
 			);
-			const lkgModelKey = resolvePiContextModelKey(ctx) ?? null;
+			const lkgModelKey = deliveryModelKey ?? null;
 			const lkgContextModel = (ctx as { model?: { provider?: unknown } }).model;
 			const lkgProviderKey =
 				typeof lkgContextModel?.provider === "string"
@@ -5413,7 +5413,15 @@ export function registerPiContextHandler(
 							options.db,
 							sessionId,
 						);
-						return getOrCreateSessionMeta(options.db, sessionId);
+						const meta = getOrCreateSessionMeta(options.db, sessionId);
+						sessionDecisionCalibration(options.db, sessionId, {
+							modelKey: deliveryModelKey,
+							bustPermitted: false,
+							adoptOnModelSwitch: true,
+							bustReason: "model-switch",
+							onAdopt: (message) => sessionLog(sessionId, message),
+						});
+						return meta;
 					},
 					{
 						signal,
@@ -5842,7 +5850,7 @@ export function registerPiContextHandler(
 				}
 			}
 			const previousModelKey = liveModelBySession.get(sessionId);
-			const currentModelKey = resolvePiContextModelKey(ctx);
+			const currentModelKey = deliveryModelKey;
 			const refusedInputTokens =
 				options.compactionOff || sessionId !== passSessionId
 					? undefined
@@ -6659,6 +6667,7 @@ export function registerPiContextHandler(
 				projectIdentity,
 				projectDirectory,
 				sessionMeta,
+				requestModelKey: deliveryModelKey,
 				effectiveSystemHash: systemHashForPass,
 				messages: event.messages,
 				richTextRows,
@@ -10078,6 +10087,7 @@ interface RunPipelineArgs {
 	sideTurn?: boolean;
 	providerOverflowRecovery?: boolean;
 	refusedInputTokens?: number;
+	requestModelKey?: string;
 	dropBranchEntries?: readonly unknown[];
 	evaluateHistorianBeforeReclaim?: (
 		result: Pick<
@@ -14432,13 +14442,14 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						: args.schedulerDecision === "execute"
 							? "execute"
 							: "unknown";
-	// Earlier reclaim decisions use the previously frozen ratio. Adopt only
-	// after work proves the Pi pass rebuilt; the next pass starts with the new ratio.
+	// A model switch has already adopted its ratio. For the same model, wait
+	// until work proves the pass rebuilt before updating the frozen policy.
 	const activeCalibration = sessionDecisionCalibration(
 		args.db,
 		args.sessionId,
 		{
 			bustPermitted: bustedThisPass,
+			modelKey: args.requestModelKey,
 			bustReason: calibrationBustReason,
 			onAdopt: (message) => sessionLog(args.sessionId, message),
 		},

@@ -86,4 +86,53 @@ for (const harness of ["pi", "omp"] as const) {
 			_resetHarnessForTesting();
 		}
 	});
+
+	test(`${harness} switches ratios without rewriting a deferred subagent request`, async () => {
+		const db = createTestDb();
+		_resetHarnessForTesting();
+		setHarness(harness);
+		const id = `${harness}-deferred-switch`;
+		const permissions: boolean[] = [];
+		const restore = contextInternals.setPipelineResultObserverForTests(
+			(session, result) => {
+				if (session === id) permissions.push(result.prefixBustPermitted);
+			},
+		);
+		try {
+			updateSessionMeta(db, id, { piStableIdScheme: 1, isSubagent: true });
+			const fake = createFakePi();
+			registerPiContextHandler(fake.pi as never, { db });
+			const pass = async (idOfModel: string) => {
+				const messages = [userMessage("Start the task", 1)];
+				const ctx = fakeContext(id, process.cwd(), ["u1"], messages);
+				const result = (await fake.handlers.get("context")!(
+					{ messages } as never,
+					{
+						...ctx,
+						model: {
+							provider: "gateway",
+							id: idOfModel,
+							contextWindow: 100_000,
+						},
+					} as never,
+				)) as { messages: unknown[] };
+				return JSON.stringify(result.messages);
+			};
+			await pass("gpt-5");
+			sessionDecisionCalibration(db, id, {
+				bustPermitted: true,
+				modelKey: "gateway/gpt-5",
+			});
+			const before = await pass("gpt-5");
+			permissions.length = 0;
+			expect(await pass("claude-opus-5")).toBe(before);
+			expect(permissions).toEqual([false]);
+			expect(sessionDecisionCalibration(db, id).toolsRatio).toBe(1.551639);
+		} finally {
+			restore();
+			clearContextHandlerSession(id);
+			closeQuietly(db);
+			_resetHarnessForTesting();
+		}
+	});
 }

@@ -35,6 +35,7 @@ interface SessionCalibrationRow {
 export interface SessionDecisionCalibrationPass {
     bustPermitted: boolean;
     modelKey?: string | null;
+    adoptOnModelSwitch?: boolean;
     bustReason?: string;
     onAdopt?: (message: string) => void;
 }
@@ -218,7 +219,9 @@ function persistNamespace(
 
 /**
  * Read the calibration frozen with the active session generation. A new table is
- * adopted only when the caller already has permission to replace cached decisions.
+ * adopted only when the caller already has permission to replace cached decisions
+ * or the request goes to a different model. A switch updates accounting, not
+ * permission to edit the request.
  */
 export function sessionDecisionCalibration(
     db: Database,
@@ -228,13 +231,18 @@ export function sessionDecisionCalibration(
     const row = readSessionRow(db, sessionId);
     const root = parseStateRoot(row?.deferred_execute_state);
     const namespace = parseNamespace(root);
-    if (!pass?.bustPermitted) {
-        return namespace.active
-            ? thawCalibration(namespace.active)
-            : resolveDecisionCalibration(undefined, undefined);
+    const active = namespace.active ? thawCalibration(namespace.active) : undefined;
+    const requestKey = pass?.modelKey ? piModelRefToCanonical(pass.modelKey).toLowerCase() : null;
+    const modelSwitched =
+        pass?.adoptOnModelSwitch === true &&
+        requestKey !== null &&
+        active !== undefined &&
+        active.modelKey !== requestKey;
+    if (!pass || (!pass.bustPermitted && !modelSwitched)) {
+        return active ?? resolveDecisionCalibration(undefined, undefined);
     }
 
-    const key = piModelRefToCanonical(pass.modelKey ?? row?.model_key ?? "");
+    const key = requestKey ?? piModelRefToCanonical(row?.model_key ?? "");
     const calibration = calibrationForModelKey(key);
     const candidate = freezeCalibration(calibration);
     if (!namespace.active || !sameCalibration(namespace.active, candidate)) {
