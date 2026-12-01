@@ -161,3 +161,11 @@ sessions sessions deleted harness,runner,session,state the chat's state, cleared
 sessions state_text_refs deleted harness,id,runner,session the chat's state, cleared with it
 sessions state_texts deleted id,text a text no remaining chat refers to goes with the chat
 sessions view_decisions deleted at_ms,harness,record,runner,session,view_version the chat's state, cleared with it
+# Historic leftovers: tables no current migration creates that real stores
+# carry from earlier plugin versions. A store may hold any of them or none;
+# regeneration keeps this section as it is.
+context mirror_memory_repair_state kept dirty,id,updated_at a singleton dirty-repair latch of an older mirror writer (created by context-authority.ts from b8c13169f3, 2026-07-23, until 9b3968653d); no chat data
+context recalls deleted created_at,original_content,session_id,tag_id originals of the chat's messages recalled by the first plugin versions (before this repository's extraction, 2026-03); chat text, deleted for the chat
+context session_notes deleted content,created_at,id,session_id the chat's notes as the first plugin versions kept them (storage-db.ts from f41ebbf11b, 2026-03-17, until bad700cedb, 2026-04-24; migration 1 moved them into notes and dropped the table, which later opens recreated empty); deleted for the chat
+context session_project_backfill_state kept completed_at,harness,holder_id,lease_expires_at,started_at,status a per-harness lease ledger of the 0.49 project backfill (session-project-backfill.ts from 67affbffeb, 2026-07-04); no chat data
+context smart_notes kept content,created_at,created_session_id,id,last_checked_at,project_path,ready_at,ready_reason,status,surface_condition,updated_at the old home of smart notes (storage-db.ts from 2c9230f707, 2026-03-30, until bad700cedb; migration 1 moved them into notes as type smart): project property, kept as smart notes in notes are, created_session_id left as it is

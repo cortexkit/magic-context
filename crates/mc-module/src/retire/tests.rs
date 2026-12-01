@@ -23,6 +23,8 @@ pub(crate) mod fixture_tests;
 mod inflight_tests;
 #[path = "interruption_tests.rs"]
 mod interruption_tests;
+#[path = "legacy_tables_tests.rs"]
+mod legacy_tables_tests;
 #[path = "marker_tests.rs"]
 mod marker_tests;
 #[path = "replica_tests.rs"]

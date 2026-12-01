@@ -101,6 +101,7 @@ pub(super) fn check_with_open(
         Err(_) => record_unreadable(data, &mut unreadable, "sessions", SESSION_DB),
         _ => (),
     }
+    let mut sessions_unknown = Vec::new();
     if !scan.expired(budget) {
         let mut sessions = data.sidecars(SESSION_DB);
         if sessions_current
@@ -111,7 +112,12 @@ pub(super) fn check_with_open(
                 budget,
                 &mut scan,
                 immutable,
-                |conn| super::packs::read(&conn, budget, findings),
+                |conn| {
+                    // Tables a retire does not know, named in its finding.
+                    sessions_unknown = crate::retire::decide::unknown_tables_in(&conn, "sessions")
+                        .unwrap_or_default();
+                    super::packs::read(&conn, budget, findings)
+                },
             )
         {
             record_unreadable(data, &mut unreadable, "sessions", SESSION_DB);
@@ -139,7 +145,16 @@ pub(super) fn check_with_open(
                 budget,
                 &mut scan,
                 open,
-                |mut conn| read_context(&mut conn, budget, unix_ms, sessions.clear(), findings),
+                |mut conn| {
+                    read_context(
+                        &mut conn,
+                        budget,
+                        unix_ms,
+                        sessions.clear(),
+                        &sessions_unknown,
+                        findings,
+                    )
+                },
             ) {
                 record_unreadable(data, &mut unreadable, "context", CONTEXT_DB);
             }
@@ -247,6 +262,7 @@ fn read_context(
     budget: &Budget,
     unix_ms: i64,
     sessions_closed: bool,
+    sessions_unknown: &[String],
     findings: &mut Vec<Finding>,
 ) -> rusqlite::Result<()> {
     attach_progress_handler(conn, budget)?;
@@ -257,7 +273,7 @@ fn read_context(
         // A session-store sidecar means the module may still be running, so
         // report sharing state only when neither store has signs of an active writer.
         sharing(conn, unix_ms, findings)?;
-        retire_left_stored(conn, findings)?;
+        retire_left_stored(conn, sessions_unknown, findings)?;
     }
     Ok(())
 }
@@ -265,7 +281,11 @@ fn read_context(
 /// Chats of a retired agent this computer left stored, whole, because not
 /// everything stored under their chat id could be shown to be that agent's;
 /// one count with the count of each reason.
-fn retire_left_stored(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
+fn retire_left_stored(
+    conn: &Connection,
+    sessions_unknown: &[String],
+    findings: &mut Vec<Finding>,
+) -> rusqlite::Result<()> {
     let present: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')",
         [],
@@ -287,6 +307,27 @@ fn retire_left_stored(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlit
     if total > 0 {
         let mut details = vec![count("count", total)];
         details.extend(reasons.iter().map(|(reason, n)| count(reason, *n)));
+        // Chats left stored because a store holds tables this build does
+        // not know: name the tables, so the inventory can name them.
+        if reasons
+            .iter()
+            .any(|(reason, _)| reason == crate::retire::decide::UNKNOWN_TABLE)
+        {
+            let tables = crate::retire::decide::unknown_tables(conn)?
+                .into_iter()
+                .map(|table| format!("context.{table}"))
+                .chain(
+                    sessions_unknown
+                        .iter()
+                        .map(|table| format!("sessions.{table}")),
+                );
+            for (n, table) in tables.enumerate() {
+                details.push(code(
+                    &format!("unknown_table_{}_code", n + 1),
+                    &table_code(&table),
+                ));
+            }
+        }
         findings.push(finding(
             "retire.left_stored",
             Severity::Info,
@@ -295,6 +336,22 @@ fn retire_left_stored(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlit
         ));
     }
     Ok(())
+}
+
+/// A table name as a doctor code value: lower case, with any other byte a
+/// code can't hold shown as `-`, at most 64 bytes.
+fn table_code(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || "_.-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(64)
+        .collect()
 }
 
 pub(super) fn attach_progress_handler(
@@ -565,3 +622,7 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "stores_retire_tests.rs"]
+mod retire_tests;

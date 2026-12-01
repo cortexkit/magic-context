@@ -460,3 +460,22 @@ pub(crate) fn without_retire(
         .map(|(table, rows)| (table.clone(), rows.clone()))
         .collect()
 }
+
+/// The historic leftover tables real stores carry from earlier plugin
+/// versions, as those versions created them (the shapes the upgrade
+/// rehearsal's legacy profiles pin, `scripts/lib/upgrade-schema.ts`).
+pub(crate) const LEGACY_TABLES_SQL: &str = "
+    CREATE TABLE recalls(tag_id INTEGER,session_id TEXT,original_content TEXT,created_at INTEGER,PRIMARY KEY(session_id,tag_id));
+    CREATE INDEX idx_recalls_session ON recalls(session_id);
+    CREATE TABLE session_notes(id INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,content TEXT NOT NULL,created_at INTEGER NOT NULL);
+    CREATE INDEX idx_session_notes_session ON session_notes(session_id);
+    CREATE TABLE session_project_backfill_state(harness TEXT PRIMARY KEY,status TEXT NOT NULL CHECK (status IN ('running','completed')),started_at INTEGER,lease_expires_at INTEGER,completed_at INTEGER,holder_id TEXT);
+    CREATE TABLE mirror_memory_repair_state(id INTEGER PRIMARY KEY CHECK(id = 1),dirty INTEGER NOT NULL DEFAULT 0 CHECK(dirty IN (0,1)),updated_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE smart_notes(id INTEGER PRIMARY KEY AUTOINCREMENT,project_path TEXT NOT NULL,content TEXT NOT NULL,surface_condition TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',created_session_id TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,last_checked_at INTEGER,ready_at INTEGER,ready_reason TEXT);
+    CREATE INDEX idx_smart_notes_project_status ON smart_notes(project_path, status);
+";
+
+/// Give a store every historic leftover table.
+pub(crate) fn add_legacy_tables(conn: &Connection) {
+    conn.execute_batch(LEGACY_TABLES_SQL).unwrap();
+}

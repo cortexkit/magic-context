@@ -558,6 +558,7 @@ const TEMPLATE_DATA = [
 "ck-mc: agent-data cut: installation cannot resume because the recorded refs do not make an activate request",
 "ck-mc: ctx_search rerank fallback from a Synapse module; keeping the original ranking until it scores again",
 "ck-mc: MAGIC_CONTEXT_CONFIG_PATH file not found; continuing without user config (no XDG or legacy fallback)",
+"ck-mc: retire: a retired agent's chat was left stored, whole: a store holds tables this build does not know",
 "ck-mc: retire: a session is running for an agent Entorhinal reports gone; it is not recorded for that agent",
 "ck-mc: rewrote the user file in the shape of the daemon's managed settings and saved a copy of the original",
 "clone-inheritance: skipped source=unknown dest=unknown stage=destination-guard reason=destination-not-empty",

@@ -81,9 +81,28 @@ pub(crate) fn context_harnesses(
 pub(crate) const SCHEMA_INVENTORY: &str =
     include_str!("../../testdata/retire-schema-inventory.txt");
 
-/// Every table this build creates in `store` (`context` or `sessions`),
-/// by exact name, with the full-text indexes' own shadow tables: the names
-/// of the schema inventory, which a test keeps equal to a fresh store's.
+/// The line that starts the inventory's historic section: tables no current
+/// migration creates that real stores carry from earlier plugin versions.
+pub(crate) const HISTORIC_HEADER: &str = "# Historic leftovers";
+
+/// The `context.db` tables of the inventory's historic section: a store may
+/// hold any of them or none.
+pub(crate) fn historic_tables() -> BTreeSet<&'static str> {
+    SCHEMA_INVENTORY
+        .split_once(HISTORIC_HEADER)
+        .map_or("", |(_, historic)| historic)
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.strip_prefix("context ")?.split(' ').next())
+        .collect()
+}
+
+/// Every table a store of this product can hold in `store` (`context` or
+/// `sessions`), by exact name: what this build creates, with the full-text
+/// indexes' own shadow tables, and the historic leftovers of earlier plugin
+/// versions ([`historic_tables`]). Tests keep the inventory equal to a
+/// fresh store's tables, and to a store upgraded from the last released
+/// plugin schema.
 pub(crate) fn known_tables(store: &str) -> BTreeSet<&'static str> {
     SCHEMA_INVENTORY
         .lines()

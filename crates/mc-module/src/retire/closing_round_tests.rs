@@ -104,10 +104,18 @@ async fn a_table_referring_to_the_chat_only_indirectly_leaves_the_chat_stored() 
                SELECT id, 'retired secret' FROM compartments WHERE session_id = 'ses_retired' LIMIT 1;",
         )
         .unwrap();
+    let log = crate::test_log::capture();
     retire.delete_agent(AGENT).await;
     assert_eq!(
         left_stored_for(&host, GONE).as_deref(),
         Some("unknown_table")
+    );
+    // The log names the table, so the inventory can name it next.
+    assert_eq!(
+        log.count("unknown_tables=context.summary_quotes"),
+        1,
+        "{}",
+        log.text()
     );
     let quotes: i64 = host
         .conn

@@ -118,6 +118,22 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
             continue;
         }
         let rows = discover(conn, &step, target)?;
+        if PLAIN_TEXT_TABLES.contains(&step.table.as_str()) && !rows.is_empty() {
+            // These tables hold the chat's text in ordinary columns: with
+            // SQLite's secure_delete on, a deleted row's bytes are overwritten
+            // rather than left in freed pages. Restored to what it was right
+            // after.
+            let before: i64 = conn
+                .pragma_query_value(None, "secure_delete", |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            conn.pragma_update(None, "secure_delete", 1)
+                .map_err(|e| e.to_string())?;
+            let applied = apply(conn, &step, &rows, target, &mut removed);
+            conn.pragma_update(None, "secure_delete", before)
+                .map_err(|e| e.to_string())?;
+            applied?;
+            continue;
+        }
         if step.scope == Scope::MessageText && !rows.is_empty() {
             // FTS5 otherwise keeps a deleted row's words in the index's
             // segment data until it next merges them; with `secure-delete`
@@ -258,6 +274,10 @@ fn steps(conn: &Connection) -> Result<Vec<Step>, String> {
     }
     Ok(steps)
 }
+
+/// Tables of the first plugin versions whose rows are the chat's text in
+/// ordinary columns ([`super::tables`]).
+const PLAIN_TEXT_TABLES: &[&str] = &["recalls", "session_notes"];
 
 /// Turn FTS5's `secure-delete` option of the message search index on or
 /// off.

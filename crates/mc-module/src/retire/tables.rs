@@ -160,6 +160,19 @@ pub(crate) const DELETED: &[Deleted] = &[
     deleted("lkg_slot_chunks", S, HOST),
     deleted("lkg_served_markers", S, HOST),
     deleted("plugin_messages", S, HOST),
+    // Tables of the first plugin versions that real stores still carry and
+    // no migration creates now (the inventory's historic section). Present
+    // only in stores that lived through those versions.
+    deleted(
+        "recalls",
+        S,
+        "originals of the chat's messages recalled by the first plugin versions; no current migration creates or drops the table",
+    ),
+    deleted(
+        "session_notes",
+        S,
+        "the chat's notes as the first plugin versions kept them; migration 1 moved them into notes, and versions until late April 2026 recreated the table empty",
+    ),
     deleted("host_runner_entries", H, HOST),
     deleted("host_runner_ids", H, HOST),
     deleted("host_runner_views", H, HOST),

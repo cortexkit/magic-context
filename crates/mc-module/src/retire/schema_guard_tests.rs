@@ -111,9 +111,21 @@ fn inventory(text: &str) -> BTreeMap<(String, String), Line> {
         .collect()
 }
 
-/// Every way the stores' schema and the inventory disagree.
+/// The keys of the inventory's historic section: a store may lack them.
+fn historic(text: &str) -> BTreeSet<(String, String)> {
+    inventory(
+        text.split_once(crate::retire::decide::HISTORIC_HEADER)
+            .map_or("", |(_, historic)| historic),
+    )
+    .into_keys()
+    .collect()
+}
+
+/// Every way the stores' schema and the inventory disagree. A table of the
+/// historic section is checked when the store has it and may be absent.
 fn check(stores: &[(&str, &Connection)], text: &str) -> Vec<String> {
     let listed = inventory(text);
+    let historic = historic(text);
     let mut problems = Vec::new();
     let mut seen = BTreeSet::new();
     for (name, conn) in stores {
@@ -184,7 +196,7 @@ fn check(stores: &[(&str, &Connection)], text: &str) -> Vec<String> {
         }
     }
     for key in listed.keys() {
-        if !seen.contains(key) {
+        if !seen.contains(key) && !historic.contains(key) {
             problems.push(format!(
                 "{}.{}: named in the inventory but not in the schema",
                 key.0, key.1
@@ -279,7 +291,14 @@ fn every_table_a_retire_deletes_from_is_in_the_fences_one_list() {
     let dir = tempfile::tempdir().unwrap();
     let (context, _) = stores(dir.path());
     let listed = triggers();
-    for table in DELETED.iter().filter(|t| t.name != "message_history_fts") {
+    // The full-text index can't carry a trigger, and the historic leftover
+    // tables have no writer on this line (a test scans the source for one),
+    // so nothing can write them while a chat is being deleted.
+    let historic = crate::retire::decide::historic_tables();
+    for table in DELETED
+        .iter()
+        .filter(|t| t.name != "message_history_fts" && !historic.contains(t.name))
+    {
         assert!(
             listed.contains(&crate::context_migrations::retire_114::fence_trigger(
                 table.name
@@ -374,6 +393,11 @@ fn regenerate(stores: &[(&str, &Connection)]) -> String {
             ));
         }
     }
+    // The historic section is not in a fresh store: it is kept as written.
+    if let Some((_, historic)) = INVENTORY.split_once(crate::retire::decide::HISTORIC_HEADER) {
+        out.push_str(crate::retire::decide::HISTORIC_HEADER);
+        out.push_str(historic);
+    }
     out
 }
 
@@ -403,4 +427,62 @@ fn the_pinned_list_of_fence_triggers_matches_the_fence() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(created, list);
+}
+
+/// A store that carries every historic leftover table passes the guard as
+/// a fresh one does: the historic section names them, columns and all.
+#[test]
+fn a_store_with_every_historic_table_passes_the_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let (context, sessions) = stores(dir.path());
+    super::fixture_tests::add_legacy_tables(&context);
+    let problems = check(&[("context", &context), ("sessions", &sessions)], INVENTORY);
+    assert!(problems.is_empty(), "{problems:#?}");
+    assert!(crate::retire::decide::unknown_tables(&context)
+        .unwrap()
+        .is_empty());
+}
+
+/// A store built the way a 0.49 user's store is (the released plugin's
+/// schema, version 95) and taken through this build's migrations holds only
+/// tables the inventory names, so a retire there is not stopped by
+/// `unknown_table`. It prints what the upgrade leaves beyond a fresh store.
+#[test]
+fn a_store_upgraded_from_the_released_plugin_schema_holds_only_tables_the_inventory_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            &include_str!("../../testdata/context-schema-95.sql").replace(":applied_at", "0"),
+        )
+        .unwrap();
+    drop(crate::context_db::ContextDb::open(&path).unwrap());
+    let upgraded = Connection::open(&path).unwrap();
+    assert_eq!(
+        crate::context_db::live_schema_version(&upgraded).unwrap(),
+        i64::from(crate::context_db::SCHEMA_VERSION)
+    );
+    let tables = |conn: &Connection| -> BTreeSet<String> {
+        conn.prepare(
+            "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    let fresh_dir = tempfile::tempdir().unwrap();
+    let fresh = tables(&store(fresh_dir.path()));
+    let upgraded_tables = tables(&upgraded);
+    eprintln!(
+        "upgraded from 95, beyond a fresh store: {:?}; in a fresh store only: {:?}",
+        upgraded_tables.difference(&fresh).collect::<Vec<_>>(),
+        fresh.difference(&upgraded_tables).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        crate::retire::decide::unknown_tables(&upgraded).unwrap(),
+        Vec::<String>::new()
+    );
 }

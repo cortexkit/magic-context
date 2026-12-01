@@ -91,6 +91,9 @@ fn every_session_keyed_table_is_deleted_or_named_as_kept() {
 #[test]
 fn every_listed_table_exists_and_its_scope_fits_its_columns() {
     let conn = ContextDb::fresh_in_memory();
+    // The historic leftovers are in a store that lived through the plugin
+    // versions that made them.
+    super::fixture_tests::add_legacy_tables(&conn);
     let present: BTreeSet<String> = tables(&conn).into_iter().collect();
     let mut seen = BTreeSet::new();
     for table in DELETED {

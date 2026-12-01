@@ -155,11 +155,23 @@ fn holding(conn: &Connection) -> Vec<String> {
 async fn no_marker_in_the_text_columns_of_the_chats_context_rows_is_left_in_either_store() {
     let dir = tempfile::tempdir().unwrap();
     let conn = store(dir.path());
+    // A store that lived through the first plugin versions: their leftover
+    // tables with chat text are marked and must be cleared too.
+    super::fixture_tests::add_legacy_tables(&conn);
     for session in [GONE, OTHER] {
         assert!(seed_session(&conn, session, HARNESS, 3).is_empty());
     }
     let marked = mark(&conn);
     assert!(marked > 60, "only {marked} columns took the marker");
+    let legacy_marked = holding(&conn);
+    for column in ["recalls.original_content", "session_notes.content"] {
+        assert!(
+            legacy_marked
+                .iter()
+                .any(|held| held.starts_with(&format!("{column} ("))),
+            "{column} did not take the marker: {legacy_marked:?}"
+        );
+    }
     rows::insert(
         &conn,
         &Row {

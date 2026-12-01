@@ -12,6 +12,9 @@ use crate::retire::tables::{Scope, DELETED};
 /// Seed the session to retire and another one, three rows each.
 fn seeded(dir: &std::path::Path) -> Connection {
     let conn = store(dir);
+    // As a store that lived through the first plugin versions: the chat's
+    // rows of their leftover tables are seeded and go too.
+    super::fixture_tests::add_legacy_tables(&conn);
     let refused = seed_session(&conn, GONE, HARNESS, 3);
     let refused_other = seed_session(&conn, OTHER, HARNESS, 3);
     assert!(refused.is_empty(), "{refused:#?}");

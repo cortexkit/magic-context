@@ -752,7 +752,7 @@ impl<R: Registry, H: Host> Retire<R, H> {
         // A table of sessions.db this build does not know may hold the chat's
         // state, which its delete would leave behind.
         let sessions_unknown = match self.host.unknown_session_tables() {
-            Ok(unknown) => !unknown.is_empty(),
+            Ok(unknown) => unknown,
             Err(error) => {
                 self.host.release(session);
                 return Err(error);
@@ -774,12 +774,28 @@ impl<R: Registry, H: Host> Retire<R, H> {
                 let tx = conn
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(|e| e.to_string())?;
-                let decision = if sessions_unknown {
+                let decision = if !sessions_unknown.is_empty() {
                     decide::Decision::LeaveStored(decide::UNKNOWN_TABLE)
                 } else {
                     decide::decide(&tx, &session, &agent, &same, &listed, &held)
                         .map_err(|e| e.to_string())?
                 };
+                // Which tables, by name, so the log says what to add.
+                let unknown: Vec<String> =
+                    if decision == decide::Decision::LeaveStored(decide::UNKNOWN_TABLE) {
+                        decide::unknown_tables(&tx)
+                            .map_err(|e| e.to_string())?
+                            .into_iter()
+                            .map(|table| format!("context.{table}"))
+                            .chain(
+                                sessions_unknown
+                                    .iter()
+                                    .map(|table| format!("sessions.{table}")),
+                            )
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 match decision {
                     decide::Decision::Delete => {
                         rows::begin_delete(&tx, &session, &agent, now)
@@ -804,12 +820,12 @@ impl<R: Registry, H: Host> Retire<R, H> {
                     }
                 }
                 tx.commit().map_err(|e| e.to_string())?;
-                Ok(decision)
+                Ok((decision, unknown))
             })
             .await
         };
-        let decision = match decision {
-            Ok(decision) => decision,
+        let (decision, unknown) = match decision {
+            Ok(decided) => decided,
             Err(error) => {
                 self.host.release(session);
                 return Err(error);
@@ -818,7 +834,11 @@ impl<R: Registry, H: Host> Retire<R, H> {
         match decision {
             decide::Decision::LeaveStored(reason) => {
                 self.host.release(session);
-                tracing::info!(agent = %agent, session = %session, reason = %reason, "ck-mc: retire: a retired agent's chat was left stored, whole: not everything stored under its id could be shown to be that agent's");
+                if unknown.is_empty() {
+                    tracing::info!(agent = %agent, session = %session, reason = %reason, "ck-mc: retire: a retired agent's chat was left stored, whole: not everything stored under its id could be shown to be that agent's");
+                } else {
+                    tracing::info!(agent = %agent, session = %session, reason = %reason, unknown_tables = %unknown.join(","), "ck-mc: retire: a retired agent's chat was left stored, whole: a store holds tables this build does not know");
+                }
                 Ok(Done::Settled)
             }
             decide::Decision::Delete => {
