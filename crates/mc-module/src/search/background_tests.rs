@@ -908,6 +908,51 @@ async fn failed_database_write_retries_without_advancing_the_watermark() {
 }
 
 #[tokio::test]
+async fn failed_reconcile_keeps_its_mark_until_the_retry_finishes() {
+    let f = Fixture::new(251);
+    let mut conn = Connection::open(&f.path).unwrap();
+    let original = f.client.entries.lock().unwrap().clone();
+    super::super::messages::index(&mut conn, &f.key.harness, &f.key.session, &original).unwrap();
+    *f.client.entries.lock().unwrap() = entries(251, "new");
+    let mut mark = f.client.mark(None);
+    mark.entries = Arc::new(f.client.entries.lock().unwrap().clone());
+    mark.reconcile = Some(1);
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER fail_later BEFORE INSERT ON message_history_source
+         WHEN new.message_ordinal = 151 BEGIN SELECT RAISE(ABORT, 'later batch'); END;",
+    )
+    .unwrap();
+    let generation = super::super::messages::IndexGeneration::default();
+    let mut activity = Activity::default();
+    assert!(index_batch(
+        f.client.as_ref(),
+        &mut conn,
+        &generation,
+        &f.key,
+        &mut mark,
+        &mut activity
+    )
+    .await
+    .unwrap_err()
+    .contains("later batch"));
+    assert_eq!(mark.reconcile, Some(1));
+    conn.execute_batch("DROP TRIGGER fail_later").unwrap();
+    assert!(!index_batch(
+        f.client.as_ref(),
+        &mut conn,
+        &generation,
+        &f.key,
+        &mut mark,
+        &mut activity
+    )
+    .await
+    .unwrap());
+    assert_eq!(mark.reconcile, None);
+    f.assert_rows(251);
+    assert_eq!(f.client.reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn restart_resumes_a_partially_committed_gap_without_duplicates() {
     let f = Fixture::new(501);
     let worker = f.worker();

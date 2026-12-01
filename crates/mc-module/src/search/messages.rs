@@ -8,8 +8,9 @@
 //! output, reasoning, notices and agent relays are not.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cortexkit_role_compaction::part::PartBody;
 use cortexkit_role_compaction::read::{Entry, Role};
@@ -28,6 +29,10 @@ mod excerpt;
 /// Messages indexed in one transaction, so a long first catch-up never holds
 /// the write lock long.
 const INDEX_BATCH: usize = 200;
+const RECONCILE_MAX_ROWS: usize = 100;
+const RECONCILE_TARGET: Duration = Duration::from_millis(25);
+// Leave time for SQLite to commit the work done so far.
+const RECONCILE_WRITE_WINDOW: Duration = Duration::from_millis(20);
 /// Reciprocal-rank-fusion constant for the query and its probes.
 const RRF_K: f64 = 60.0;
 /// A probe whose literal a message holds verbatim earns one extra first-place
@@ -102,6 +107,10 @@ fn content_of(entry: &Entry) -> String {
 #[cfg(test)]
 #[path = "messages_tests.rs"]
 mod reach_tests;
+
+#[cfg(test)]
+#[path = "reconcile_tests.rs"]
+mod reconcile_tests;
 
 #[cfg(test)]
 mod attribution_tests {
@@ -458,40 +467,111 @@ pub(super) fn reconcile(
 ) -> rusqlite::Result<()> {
     let mark = watermark(conn, session)?.max(0) as u64;
     let mut changed = Vec::new();
-    for entry in entries.iter().filter(|entry| entry.ordinal <= mark) {
-        let stored: Option<(String, String, String, String)> = conn.query_row(
+    {
+        let mut source = conn.prepare_cached(
             "SELECT message_id,source_version,normalized_content_hash,role FROM message_history_source WHERE session_id=?1 AND message_ordinal=?2",
-            params![session, entry.ordinal as i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        ).optional()?;
-        if stored.as_ref().is_none_or(|(mid, digest, hash, role)| {
-            mid != &entry.mid
-                || digest != &entry.digest
-                || role != role_name(entry)
-                || hash != &content_hash(&content_of(entry))
-        }) {
-            changed.push(entry);
+        )?;
+        for entry in entries.iter().filter(|entry| entry.ordinal <= mark) {
+            let stored: Option<(String, String, String, String)> = source
+                .query_row(params![session, entry.ordinal as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .optional()?;
+            if stored.as_ref().is_none_or(|(mid, digest, hash, role)| {
+                mid != &entry.mid
+                    || digest != &entry.digest
+                    || role != role_name(entry)
+                    || hash != &content_hash(&content_of(entry))
+            }) {
+                changed.push(entry);
+            }
         }
     }
-    if changed.is_empty() {
-        return Ok(());
+
+    // Each commit replaces source, FTS and mapping together. On retry the
+    // source versions identify which entries already committed, independently
+    // of the watermark (which still describes how much is indexed).
+    let mut changed = changed.into_iter();
+    let mut prepared = VecDeque::new();
+    let mut limit = RECONCILE_MAX_ROWS;
+    loop {
+        prepared.extend(
+            changed
+                .by_ref()
+                .take(limit.saturating_sub(prepared.len()))
+                .map(|entry| (entry, content_of(entry))),
+        );
+        if prepared.is_empty() {
+            break;
+        }
+        #[cfg(test)]
+        let wrapper_started = Instant::now();
+        let (
+            (rows, advance_generation),
+            crate::write_lock_timing::Timing {
+                held,
+                commit: _commit,
+            },
+        ) = crate::write_lock_timing::immediate(conn, |tx| {
+            let started = Instant::now();
+            let mut index_changed = false;
+            let mut rows = 0;
+            while rows < limit {
+                let Some((entry, content)) = prepared.pop_front() else {
+                    break;
+                };
+                index_changed |= replace_reconciled(tx, harness, session, entry, &content)?;
+                rows += 1;
+                if started.elapsed() >= RECONCILE_WRITE_WINDOW {
+                    break;
+                }
+            }
+            // Pair this commit with the reader's first SQLite read, just
+            // like IndexGeneration::commit does for the other writers.
+            let advance_generation = index_changed.then(|| generation.lock());
+            #[cfg(test)]
+            reconcile_tests::wrote(started);
+            Ok((rows, advance_generation))
+        })?;
+        if let Some(mut generation) = advance_generation {
+            *generation += 1;
+        }
+        #[cfg(test)]
+        reconcile_tests::timing(held, _commit, wrapper_started.elapsed());
+
+        limit = reconcile_batch_size(rows, held);
+        if !prepared.is_empty() || changed.len() > 0 {
+            // Give waiting writers a chance to acquire the lock before this
+            // dedicated thread starts another immediate transaction.
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut index_changed = false;
-    for entry in changed {
-        let number = entry.ordinal as i64;
-        index_changed |= delete_fts_range(&tx, session, number, number, -1)?.1;
-        index_changed |= tx.execute(
-            "DELETE FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=?2",
-            params![session, number],
-        )? > 0;
-        tx.execute(
-            "DELETE FROM message_history_source WHERE session_id=?1 AND message_ordinal=?2",
-            params![session, number],
-        )?;
-        index_changed |= insert(&tx, harness, session, entry, &content_of(entry))?;
-    }
-    generation.commit(tx, index_changed)
+    Ok(())
+}
+
+fn reconcile_batch_size(rows: usize, held: Duration) -> usize {
+    let proposed = rows as u128 * RECONCILE_TARGET.as_nanos() / held.as_nanos().max(1);
+    proposed.clamp(1, (rows * 2).min(RECONCILE_MAX_ROWS) as u128) as usize
+}
+
+fn replace_reconciled(
+    tx: &Connection,
+    harness: &str,
+    session: &str,
+    entry: &Entry,
+    content: &str,
+) -> rusqlite::Result<bool> {
+    let number = entry.ordinal as i64;
+    let mut index_changed = delete_fts_range(tx, session, number, number, -1)?.1;
+    index_changed |= tx.execute(
+        "DELETE FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=?2",
+        params![session, number],
+    )? > 0;
+    tx.execute(
+        "DELETE FROM message_history_source WHERE session_id=?1 AND message_ordinal=?2",
+        params![session, number],
+    )?;
+    Ok(index_changed | insert(tx, harness, session, entry, content)?)
 }
 
 fn insert(
@@ -650,11 +730,14 @@ pub fn forget_from(
 pub(crate) struct IndexGeneration(std::sync::Mutex<u64>);
 
 impl IndexGeneration {
-    pub(crate) fn snapshot<T>(&self, read_first: impl FnOnce() -> T) -> (u64, T) {
-        let generation = self
-            .0
+    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn snapshot<T>(&self, read_first: impl FnOnce() -> T) -> (u64, T) {
+        let generation = self.lock();
         (*generation, read_first())
     }
 
@@ -666,10 +749,7 @@ impl IndexGeneration {
         if !coverage_changed {
             return tx.commit();
         }
-        let mut generation = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut generation = self.lock();
         tx.commit()?;
         *generation += 1;
         Ok(())
