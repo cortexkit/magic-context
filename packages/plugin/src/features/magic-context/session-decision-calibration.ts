@@ -17,6 +17,7 @@ export interface FrozenSessionDecisionCalibration {
     toolsRatio: number;
     proseRatio: number;
     source: DecisionCalibration["source"];
+    modelIdFallbackAccepted?: true;
 }
 
 interface CalibrationStateNamespace {
@@ -45,6 +46,10 @@ function finitePositive(value: unknown): value is number {
 function parseFrozenCalibration(value: unknown): FrozenSessionDecisionCalibration | null {
     if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
     const candidate = value as Partial<FrozenSessionDecisionCalibration>;
+    const { source } = candidate;
+    // Older releases stored model-name matches but never used them on replay.
+    // Leave those entries unread until the normal adoption pass writes a new one.
+    const markedModelId = source === "model-id" && candidate.modelIdFallbackAccepted === true;
     if (
         typeof candidate.revision !== "string" ||
         candidate.revision.length === 0 ||
@@ -53,7 +58,7 @@ function parseFrozenCalibration(value: unknown): FrozenSessionDecisionCalibratio
         !finitePositive(candidate.systemRatio) ||
         !finitePositive(candidate.toolsRatio) ||
         !finitePositive(candidate.proseRatio) ||
-        (candidate.source !== "seed" && candidate.source !== "family-fallback")
+        (source !== "seed" && source !== "family-fallback" && !markedModelId)
     ) {
         return null;
     }
@@ -64,7 +69,8 @@ function parseFrozenCalibration(value: unknown): FrozenSessionDecisionCalibratio
         systemRatio: candidate.systemRatio,
         toolsRatio: candidate.toolsRatio,
         proseRatio: candidate.proseRatio,
-        source: candidate.source,
+        source,
+        ...(markedModelId ? { modelIdFallbackAccepted: true } : {}),
     };
 }
 
@@ -132,6 +138,7 @@ function freezeCalibration(calibration: DecisionCalibration): FrozenSessionDecis
         toolsRatio: calibration.toolsRatio,
         proseRatio: calibration.proseRatio,
         source: calibration.source,
+        ...(calibration.source === "model-id" ? { modelIdFallbackAccepted: true } : {}),
     };
 }
 
@@ -228,14 +235,15 @@ export function sessionDecisionCalibration(
     }
 
     const key = piModelRefToCanonical(pass.modelKey ?? row?.model_key ?? "");
-    const candidate = freezeCalibration(calibrationForModelKey(key));
+    const calibration = calibrationForModelKey(key);
+    const candidate = freezeCalibration(calibration);
     if (!namespace.active || !sameCalibration(namespace.active, candidate)) {
         const previousRevision = namespace.active?.revision ?? "unfrozen";
         persistNamespace(db, sessionId, row?.deferred_execute_state, root, {
             ...namespace,
             active: candidate,
         });
-        if (namespace.active) {
+        if (namespace.active || calibration.seeded) {
             pass.onAdopt?.(
                 `calibration revision ${previousRevision} → ${candidate.revision} adopted (bust=${pass.bustReason ?? "unknown"})`,
             );
