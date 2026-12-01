@@ -1,7 +1,28 @@
 //! Notices: what the runner reports between requests, and the pass each one
 //! runs.
 
+use std::collections::HashSet;
+
+use cortexkit_role_compaction::read::Entry;
+
 use super::*;
+
+#[cfg(test)]
+#[path = "notice_clamp_tests.rs"]
+mod clamp_tests;
+
+fn shared_prefix(entries: &[Entry], held_before: &[(u64, String)]) -> usize {
+    // The restart can begin at a different ordinal. Match both coordinates,
+    // but index the old window once rather than searching it for every entry.
+    let held: HashSet<_> = held_before
+        .iter()
+        .map(|(ordinal, mid)| (*ordinal, mid.as_str()))
+        .collect();
+    entries
+        .iter()
+        .take_while(|entry| held.contains(&(entry.ordinal, entry.mid.as_str())))
+        .count()
+}
 
 impl Session {
     /// Handle a notice. Returns a summarizer run for the worker to start, when
@@ -242,16 +263,7 @@ impl Session {
             if extended == Extend::Diverged && self.transcript_behind.is_none() {
                 // A change with no event: clamp to what the new transcript
                 // still shares with the old one.
-                let shared = self
-                    .index
-                    .entries()
-                    .iter()
-                    .take_while(|entry| {
-                        held_before
-                            .iter()
-                            .any(|(ordinal, mid)| *ordinal == entry.ordinal && *mid == entry.mid)
-                    })
-                    .count();
+                let shared = shared_prefix(self.index.entries(), &held_before);
                 self.clamp_bookmark_to(shared);
             }
         } else if extended == Extend::Gap || !self.index.ends_at(notice.newest.as_ref()) {
