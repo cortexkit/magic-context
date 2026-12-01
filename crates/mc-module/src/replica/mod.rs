@@ -456,8 +456,8 @@ impl Replica {
     }
 
     /// One round: join (once), read what arrived, send what changed.
-    /// Returns how many messages it read and sent. The replica task
-    /// ([`live`]) runs rounds while the hub is reachable.
+    /// Counts ordinary follow reads and sends, not startup catch-up. The replica
+    /// task ([`live`]) runs rounds while the hub is reachable.
     async fn run_admitted(&self, admission: &Admission<'_>) -> Result<usize, RoundError> {
         self.join_admitted(admission).await?;
         let arrived = self.follow_admitted(admission).await?;

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use super::hub::{Ack, Hub, HubError, HubMessage, InMemoryHub, StreamInfo};
-use super::hub_gate::{HubGate, HubStatus, MoveStatus};
+use super::hub_gate::{Admission, HubGate, HubStatus, MoveStatus, RoundError};
 use super::live::registry_marker;
 use super::seal::{OpenInput, Opened, SealError, SealInput, Sealed, Sealer};
 use super::test_support::{box_of, memory, Computer, TestSealer, KEY};
@@ -122,18 +122,51 @@ impl Hub for TraceHub {
     }
 }
 
-struct TraceVault(Arc<TestSealer>, Calls);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VaultCall {
+    Open,
+    Seal,
+}
+
+struct TraceVault {
+    inner: Arc<TestSealer>,
+    calls: Calls,
+    refuse: Option<VaultCall>,
+}
+
+impl TraceVault {
+    fn new(inner: Arc<TestSealer>, calls: Calls) -> Self {
+        Self {
+            inner,
+            calls,
+            refuse: None,
+        }
+    }
+
+    fn check(&self, call: VaultCall) -> Result<(), SealError> {
+        if self.refuse == Some(call) {
+            Err(SealError {
+                code: "fixture: vault unavailable".into(),
+                transient: true,
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
 
 #[async_trait]
 impl Sealer for TraceVault {
     async fn seal_batch(&self, items: &[SealInput]) -> Result<Vec<Sealed>, SealError> {
-        self.1.add(format!("seal {}", items.len()));
-        self.0.seal_batch(items).await
+        self.calls.add(format!("seal {}", items.len()));
+        self.check(VaultCall::Seal)?;
+        self.inner.seal_batch(items).await
     }
 
     async fn open_batch(&self, items: &[OpenInput]) -> Result<Vec<Opened>, SealError> {
-        self.1.add(format!("open {}", items.len()));
-        self.0.open_batch(items).await
+        self.calls.add(format!("open {}", items.len()));
+        self.check(VaultCall::Open)?;
+        self.inner.open_batch(items).await
     }
 }
 
@@ -178,7 +211,7 @@ impl Fixture {
         computer.replica = Replica::new(
             computer.db.clone(),
             Arc::new(TraceHub(stream.clone(), calls.clone(), !same_stream)),
-            Arc::new(TraceVault(TestSealer::new(key, 1), calls.clone())),
+            Arc::new(TraceVault::new(TestSealer::new(key, 1), calls.clone())),
             box_of(1),
         );
         if same_stream {
@@ -195,11 +228,11 @@ impl Fixture {
     }
 
     async fn round(&self, stream_id: Option<&str>) -> Option<usize> {
-        self.computer
-            .replica
-            .round(&self.gate, stream_id)
-            .await
-            .unwrap()
+        self.round_result(stream_id).await.unwrap()
+    }
+
+    async fn round_result(&self, stream_id: Option<&str>) -> Result<Option<usize>, String> {
+        self.computer.replica.round(&self.gate, stream_id).await
     }
 
     fn outbox(&self) -> Vec<String> {
@@ -214,15 +247,45 @@ impl Fixture {
     }
 
     fn status_at(&self, call: &'static str, reply: Reply, mark: bool) {
+        self.calls.on(call, self.change_status(reply, mark));
+    }
+
+    fn change_status(&self, reply: Reply, mark: bool) -> impl FnOnce() + Send + 'static {
         let status = self.status.clone();
         let gate = self.gate.clone();
-        self.calls.on(call, move || {
+        move || {
             *status.reply.lock().unwrap() = reply;
             if mark {
                 let (_, _, changed) = registry_marker(Arc::new(tokio::sync::Notify::new()), gate);
                 changed();
             }
-        });
+        }
+    }
+
+    fn restore_first_message(&self) {
+        self.computer.execute(
+            "INSERT INTO replica_restore (global_id, seq)
+             SELECT global_id, 1 FROM memories WHERE content = 'Already shared.'",
+        );
+    }
+
+    fn assert_reads_unchanged(&self, outbox: &[String]) {
+        assert_eq!(self.computer.replica.position().unwrap(), 1);
+        assert!(self.acked().is_empty());
+        assert_eq!(self.outbox(), outbox);
+        self.assert_no_rejects();
+    }
+
+    fn assert_frozen_send(&self) {
+        assert_eq!(
+            self.computer.texts(
+                "SELECT state FROM replica_outbox WHERE sender IS NOT NULL AND frozen IS NOT NULL"
+            ),
+            ["sending"]
+        );
+        assert_eq!(self.outbox().len(), 1);
+        assert_eq!(self.stream.messages().len(), 3);
+        self.assert_no_rejects();
     }
 
     async fn hold_trace(&self) -> Vec<String> {
@@ -419,6 +482,299 @@ fn without_status(calls: &[String]) -> Vec<String> {
         .filter(|call| *call != "status")
         .cloned()
         .collect()
+}
+
+#[tokio::test]
+async fn marker_after_entry_preserves_the_copied_stores_identity() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.catch_up_again();
+    fixture
+        .computer
+        .execute("UPDATE replica_state SET box_id = 'previous box' WHERE id = 1");
+    let store_id = fixture.computer.store_id();
+    let outbox = fixture.outbox();
+
+    // The marker can arrive on another thread after entry admission, before
+    // catch-up starts. Place it in that gap without a scheduling race.
+    let admission = Admission::new(&fixture.gate, Some(STREAM_ID));
+    admission.boundary().await.unwrap();
+    fixture.change_status(JOIN_PENDING, true)();
+    let result = fixture.computer.replica.catch_up(&admission).await;
+
+    assert_eq!(
+        fixture.computer.store_id(),
+        store_id,
+        "no store id rotation"
+    );
+    assert_eq!(
+        fixture
+            .computer
+            .value::<String>("SELECT box_id FROM replica_state WHERE id = 1"),
+        "previous box"
+    );
+    assert!(matches!(result, Err(RoundError::Held)));
+    assert!(without_status(&fixture.calls.take()).is_empty());
+    fixture.assert_reads_unchanged(&outbox);
+}
+
+#[tokio::test]
+async fn marker_at_new_consumer_stops_before_stream_info() {
+    let mut fixture = Fixture::new(INSTALLED, true).await;
+    fixture.computer.replica.hub = Arc::new(TraceHub(
+        fixture.stream.clone(),
+        fixture.calls.clone(),
+        true,
+    ));
+    let outbox = fixture.outbox();
+    fixture.status_at("starts_consumer 1", JOIN_PENDING, true);
+
+    assert_eq!(
+        without_status(&fixture.hold_trace().await),
+        ["starts_consumer 1"],
+        "do not ask the hub for stream info after the marker"
+    );
+    fixture.assert_reads_unchanged(&outbox);
+}
+
+#[tokio::test]
+async fn marker_at_position_read_preserves_unrecorded_stream_creation_time() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    fixture.catch_up_again();
+    // An older store can have a matching position and message id without a
+    // creation time. Recording the stream then changes metadata, not position.
+    fixture
+        .computer
+        .execute("UPDATE replica_state SET stream_created = NULL WHERE id = 1");
+    let creation_time = || {
+        fixture
+            .computer
+            .value::<Option<String>>("SELECT stream_created FROM replica_state WHERE id = 1")
+    };
+    let info = fixture.stream.info().await.unwrap();
+    let stored = fixture.stream.get(1).await.unwrap();
+    fixture.computer.db.with_connection(|conn| {
+        assert_eq!(
+            super::stream_recreated(conn, &info, 1, Some(&stored)).unwrap(),
+            None
+        );
+    });
+    let outbox = fixture.outbox();
+    let store_id = fixture.computer.store_id();
+    fixture.status_at("get 1", JOIN_PENDING, true);
+
+    assert_eq!(
+        without_status(&fixture.hold_trace().await),
+        ["info", "get 1"]
+    );
+    assert_eq!(creation_time(), None, "no metadata write after the marker");
+    assert_eq!(fixture.computer.store_id(), store_id, "no stream reset");
+    fixture.assert_reads_unchanged(&outbox);
+
+    fixture.change_status(INSTALLED, false)();
+    assert_eq!(fixture.round(Some(STREAM_ID)).await, Some(1));
+    assert_eq!(creation_time(), Some(info.created));
+    assert_eq!(fixture.computer.store_id(), store_id);
+    assert_eq!(fixture.acked(), [2, 3]);
+}
+
+#[tokio::test]
+async fn marker_at_consumer_probe_without_restores_stops_before_fetch() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    let outbox = fixture.outbox();
+    fixture.status_at("starts_consumer 1", JOIN_PENDING, true);
+
+    assert_eq!(
+        without_status(&fixture.hold_trace().await),
+        ["starts_consumer 1"],
+        "do not fetch new arrivals after the marker"
+    );
+    fixture.assert_reads_unchanged(&outbox);
+}
+
+#[tokio::test]
+async fn marker_at_consumer_probe_stops_before_restore_get() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    let outbox = fixture.outbox();
+    fixture.restore_first_message();
+    let queued = || {
+        fixture
+            .computer
+            .texts("SELECT json_array(global_id, seq) FROM replica_restore")
+    };
+    let before = queued();
+    assert_eq!(before.len(), 1);
+    fixture.status_at("starts_consumer 1", JOIN_PENDING, true);
+
+    assert_eq!(
+        without_status(&fixture.hold_trace().await),
+        ["starts_consumer 1"],
+        "do not retrieve a queued restore after the marker"
+    );
+    assert_eq!(queued(), before);
+    fixture.assert_reads_unchanged(&outbox);
+}
+
+#[tokio::test]
+async fn restore_batch_rereads_state_before_the_257th_get_without_a_marker() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    let outbox = fixture.outbox();
+    // The stream ends at sequence 3. Restoring a missing sequence removes the
+    // queued entry without calling the vault, advancing position, or writing a reject.
+    fixture.computer.execute(
+        "WITH RECURSIVE seqs(seq) AS (
+            SELECT 4 UNION ALL SELECT seq + 1 FROM seqs WHERE seq < 260
+         ) INSERT INTO replica_restore (global_id, seq)
+         SELECT printf('missing-%d', seq), seq FROM seqs",
+    );
+    fixture.status_at("get 259", JOIN_PENDING, false);
+
+    let calls = fixture.hold_trace().await;
+    let expected: Vec<_> = std::iter::once("starts_consumer 1".to_owned())
+        .chain((4..=259).map(|seq| format!("get {seq}")))
+        .collect();
+    let queued = || {
+        fixture
+            .computer
+            .texts("SELECT global_id FROM replica_restore ORDER BY seq")
+    };
+    assert_eq!(
+        queued(),
+        ["missing-260"],
+        "only the current restore batch may finish"
+    );
+    assert_eq!(without_status(&calls), expected);
+    fixture.assert_reads_unchanged(&outbox);
+
+    fixture.change_status(INSTALLED, false)();
+    assert_eq!(fixture.round(Some(STREAM_ID)).await, Some(3));
+    assert!(queued().is_empty());
+    assert_eq!(fixture.acked(), [2, 3]);
+}
+
+#[tokio::test]
+async fn restore_auth_failure_keeps_the_queue_when_the_installed_hub_changed() {
+    let mut fixture = Fixture::with_receiver_key(INSTALLED, true, [0xab; 32]).await;
+    let outbox = fixture.outbox();
+    fixture.restore_first_message();
+    fixture.status_at("open 1", Reply::Status("installed", Some(OTHER_ID)), false);
+
+    assert_eq!(
+        without_status(&fixture.hold_trace().await),
+        ["starts_consumer 1", "get 1", "open 1"]
+    );
+    assert_eq!(
+        fixture
+            .computer
+            .texts("SELECT global_id FROM replica_restore WHERE seq = 1"),
+        fixture
+            .computer
+            .texts("SELECT global_id FROM memories WHERE content = 'Already shared.'"),
+        "an authentication failure after the hub change must not discard a restore"
+    );
+    fixture.assert_reads_unchanged(&outbox);
+
+    fixture.computer.replica.sealer = Arc::new(TraceVault::new(
+        TestSealer::new(KEY, 1),
+        fixture.calls.clone(),
+    ));
+    fixture.change_status(INSTALLED, false)();
+    assert_eq!(fixture.round(Some(STREAM_ID)).await, Some(3));
+    assert_eq!(
+        fixture
+            .computer
+            .value::<i64>("SELECT COUNT(*) FROM replica_restore"),
+        0
+    );
+    assert_eq!(fixture.acked(), [2, 3]);
+    fixture.assert_no_rejects();
+}
+
+#[tokio::test]
+async fn marker_during_refused_open_returns_a_hold_not_a_vault_failure() {
+    let mut fixture = Fixture::new(INSTALLED, true).await;
+    let outbox = fixture.outbox();
+    fixture.computer.replica.sealer = Arc::new(TraceVault {
+        refuse: Some(VaultCall::Open),
+        ..TraceVault::new(TestSealer::new(KEY, 1), fixture.calls.clone())
+    });
+    fixture.status_at("open 2", JOIN_PENDING, true);
+
+    let result = fixture.round_result(Some(STREAM_ID)).await;
+    assert_eq!(
+        without_status(&fixture.calls.take()),
+        ["starts_consumer 1", "fetch 1", "open 2"]
+    );
+    fixture.assert_reads_unchanged(&outbox);
+    assert_eq!(
+        result,
+        Ok(None),
+        "the hub hold takes precedence over the vault error"
+    );
+}
+
+#[tokio::test]
+async fn marker_during_claim_leaves_frozen_outbox_before_seal() {
+    let fixture = Fixture::new(INSTALLED, true).await;
+    let admission = Admission::new(&fixture.gate, Some(STREAM_ID));
+    // Start at sending so the next SQLite write commit is the outbox claim,
+    // not the apply transaction for an incoming record.
+    let mark = Mutex::new(Some(fixture.change_status(JOIN_PENDING, true)));
+    fixture.computer.db.with_connection(|conn| {
+        conn.commit_hook(Some(move || {
+            if let Some(mark) = mark.lock().unwrap().take() {
+                mark();
+            }
+            false // Allow the already admitted claim to commit.
+        }))
+        .unwrap();
+    });
+
+    let result = fixture.computer.replica.publish_admitted(&admission).await;
+    assert!(
+        without_status(&fixture.calls.take()).is_empty(),
+        "do not seal a claimed record after the marker"
+    );
+    assert!(matches!(result, Err(RoundError::Held)));
+    fixture.assert_frozen_send();
+    assert_eq!(fixture.computer.replica.position().unwrap(), 1);
+    assert!(fixture.acked().is_empty());
+
+    fixture.change_status(INSTALLED, false)();
+    assert_eq!(fixture.round(Some(STREAM_ID)).await, Some(3));
+    assert_eq!(fixture.round(Some(STREAM_ID)).await, Some(1));
+    assert_eq!(fixture.stream.messages().len(), 4);
+    assert!(fixture.outbox().is_empty());
+}
+
+#[tokio::test]
+async fn marker_during_refused_seal_returns_a_hold_with_the_send_retryable() {
+    let mut fixture = Fixture::new(INSTALLED, true).await;
+    fixture.computer.replica.sealer = Arc::new(TraceVault {
+        refuse: Some(VaultCall::Seal),
+        ..TraceVault::new(TestSealer::new(KEY, 1), fixture.calls.clone())
+    });
+    fixture.status_at("seal 1", JOIN_PENDING, true);
+
+    let result = fixture.round_result(Some(STREAM_ID)).await;
+    assert_eq!(
+        without_status(&fixture.calls.take()),
+        [
+            "starts_consumer 1",
+            "fetch 1",
+            "open 2",
+            "ack 2",
+            "ack 3",
+            "seal 1"
+        ]
+    );
+    assert_eq!(fixture.computer.replica.position().unwrap(), 3);
+    assert_eq!(fixture.acked(), [2, 3]);
+    fixture.assert_frozen_send();
+    assert_eq!(
+        result,
+        Ok(None),
+        "the hub hold takes precedence over the vault error"
+    );
 }
 
 #[tokio::test]
@@ -637,7 +993,7 @@ async fn flip_during_restore_is_seen_before_the_new_arrivals_batch() {
 }
 
 #[tokio::test]
-async fn marker_mid_apply_stops_before_the_next_record_and_the_round_retries_it() {
+async fn marker_during_ack_stops_before_the_next_apply_and_the_round_retries_it() {
     let fixture = Fixture::new(INSTALLED, true).await;
     fixture.status_at("ack 2", JOIN_PENDING, true);
 
@@ -734,7 +1090,7 @@ async fn auth_failure_forces_a_status_read_and_hold_even_without_a_marker() {
 }
 
 #[tokio::test]
-async fn auth_failures_in_an_installed_batch_cost_just_one_status_read() {
+async fn auth_failures_in_an_installed_batch_add_one_status_read() {
     let fixture = Fixture::with_receiver_key(INSTALLED, true, [0xab; 32]).await;
     assert_eq!(fixture.round(Some(STREAM_ID)).await, Some(3));
     let calls = fixture.calls.take();
@@ -806,7 +1162,10 @@ async fn an_authentication_reject_is_not_replayed_when_the_correct_key_arrives()
     receiver.replica = Replica::new(
         receiver.db.clone(),
         Arc::new(TraceHub(hub.clone(), calls.clone(), true)),
-        Arc::new(TraceVault(TestSealer::new([0xab; 32], 1), calls.clone())),
+        Arc::new(TraceVault::new(
+            TestSealer::new([0xab; 32], 1),
+            calls.clone(),
+        )),
         box_of(2),
     );
     assert_eq!(receiver.replica.run_round().await, Ok(0));
