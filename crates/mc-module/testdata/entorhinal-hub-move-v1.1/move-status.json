@@ -4,5 +4,7 @@
   {"op":"hub.move_status","request":{},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"result":{"installed_hub_id":"1111111111111111111111111111111111111111111111111111111111111111","moves_held":true,"state":"seeding"}}},
   {"op":"hub.move_status","request":{},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"result":{"installed_hub_id":"1111111111111111111111111111111111111111111111111111111111111111","moves_held":true,"state":"fenced"}}},
   {"op":"hub.move_status","request":{},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"result":{"installed_hub_id":"1111111111111111111111111111111111111111111111111111111111111111","moves_held":false,"state":"backfill_incomplete"}}},
-  {"op":"hub.move_status","request":{"unknown":true},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"code":"invalid_params","detail":null,"message":"unknown field `unknown`, there are no fields"}}
+  {"op":"hub.move_status","request":{"unknown":true},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"code":"invalid_params","detail":null,"message":"unknown field `unknown`, there are no fields"}},
+  {"op":"hub.move_status","request":{},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"result":{"installed_hub_id":"1111111111111111111111111111111111111111111111111111111111111111","moves_held":true,"state":"join_pending"}}},
+  {"op":"hub.move_status","request":{},"principal":{"kind":"reserved","moduleId":"phone"},"reply":{"result":{"installed_hub_id":null,"moves_held":false,"state":"installed"}}}
 ]

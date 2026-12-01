@@ -50,7 +50,7 @@ impl MoveStatus for EntorhinalStatus {
     }
 }
 
-// The management read is pinned to Entorhinal's tagged `hub-move-v1`
+// The management read is pinned to Entorhinal's tagged `hub-move-v1.1`
 // samples. Replace these wire types and reader when cortexkit-agent-identity
 // publishes the typed operation.
 fn request() -> Vec<u8> {
@@ -88,12 +88,12 @@ mod tests {
 
     macro_rules! sample {
         ($file:literal) => {
-            include_bytes!(concat!("../../testdata/entorhinal-hub-move-v1/", $file))
+            include_bytes!(concat!("../../testdata/entorhinal-hub-move-v1.1/", $file))
         };
     }
 
     const SUMS: &[u8] = sample!("SHA256SUMS");
-    const SUMS_SHA256: &str = "acdde243f44d1433022cf4f7467aa714333866485b1539e2a0b6b6a05b9656f0";
+    const SUMS_SHA256: &str = "aeab6b7c465d65224cb2842ad641feaacf378db11a0674d2052dfa02fdbc095a";
     const MOVE_STATUS: &[u8] = sample!("move-status.json");
     const HUB_ID: &str = "1111111111111111111111111111111111111111111111111111111111111111";
 
@@ -125,29 +125,35 @@ mod tests {
         }
     }
 
+    fn entries() -> Vec<Value> {
+        serde_json::from_slice(MOVE_STATUS).unwrap()
+    }
+
     #[tokio::test]
     async fn every_tagged_move_status_reply_decodes_and_gates_as_expected() {
-        let entries: Vec<Value> = serde_json::from_slice(MOVE_STATUS).unwrap();
+        let entries = entries();
         let expected = [
-            Some("installed"),
-            Some("installed"),
-            Some("seeding"),
-            Some("fenced"),
-            Some("backfill_incomplete"),
+            Some(("installed", Some(HUB_ID))),
+            Some(("installed", Some(HUB_ID))),
+            Some(("seeding", Some(HUB_ID))),
+            Some(("fenced", Some(HUB_ID))),
+            Some(("backfill_incomplete", Some(HUB_ID))),
             None,
+            Some(("join_pending", Some(HUB_ID))),
+            Some(("installed", None)),
         ];
         assert_eq!(entries.len(), expected.len());
-        for (entry, expected_state) in entries.into_iter().zip(expected) {
+        for (entry, expected_status) in entries.into_iter().zip(expected) {
             assert_eq!(entry["op"], "hub.move_status");
             let reply = serde_json::to_vec(&entry["reply"]).unwrap();
-            if let Some(state) = expected_state {
+            if let Some((state, id)) = expected_status {
                 assert_eq!(
                     serde_json::from_slice::<Value>(&request()).unwrap(),
                     json!({"method": entry["op"], "params": entry["request"]})
                 );
                 let decoded = decode(&reply).unwrap();
                 assert_eq!(decoded.state, state);
-                assert_eq!(decoded.installed_hub_id.as_deref(), Some(HUB_ID));
+                assert_eq!(decoded.installed_hub_id.as_deref(), id);
             } else {
                 assert_eq!(entry["reply"]["code"], "invalid_params");
                 assert!(decode(&reply).is_none());
@@ -155,9 +161,23 @@ mod tests {
             let gate = HubGate::new(Arc::new(SampleReply(reply)));
             assert_eq!(
                 gate.may_use_stream(Some(HUB_ID)).await,
-                expected_state == Some("installed")
+                expected_status == Some(("installed", Some(HUB_ID)))
             );
         }
+    }
+
+    #[tokio::test]
+    async fn installed_without_a_hub_id_does_not_open_the_gate() {
+        let entry = entries()
+            .pop()
+            .expect("the final fixture entry is the installed state with no recorded hub");
+        let status = &entry["reply"]["result"];
+        assert_eq!(status["state"], "installed");
+        assert_eq!(status.get("installed_hub_id"), Some(&Value::Null));
+        let reply = serde_json::to_vec(&entry["reply"]).unwrap();
+        let gate = HubGate::new(Arc::new(SampleReply(reply)));
+        assert!(!gate.may_use_stream(Some(HUB_ID)).await);
+        assert!(!gate.may_use_stream(None).await);
     }
 
     #[tokio::test]
@@ -168,10 +188,8 @@ mod tests {
             r#"{"result":{"installed_hub_id":"hub"}}"#,
             r#"{"result":{"state":true,"installed_hub_id":"hub"}}"#,
             r#"{"result":{"state":"installed"}}"#,
-            r#"{"result":{"state":"installed","installed_hub_id":null}}"#,
             r#"{"result":{"state":"installed","installed_hub_id":""}}"#,
             r#"{"result":{"state":"installed","installed_hub_id":42}}"#,
-            r#"{"result":{"state":"join_pending","installed_hub_id":"hub"}}"#,
             r#"{"result":{"state":"new_state","installed_hub_id":"hub"}}"#,
         ] {
             let gate = HubGate::new(Arc::new(SampleReply(reply.as_bytes().to_vec())));
