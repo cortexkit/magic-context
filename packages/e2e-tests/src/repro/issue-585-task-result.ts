@@ -11,6 +11,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { MockProvider, type MockResponse } from "../mock-provider/server";
+import { configureOfflineOpenCode1Boot } from "../opencode-runner/spawn";
 
 const arg = (name: string) => {
 	const i = process.argv.indexOf(`--${name}`);
@@ -245,6 +246,7 @@ const env = {
 	XDG_DATA_HOME: dirs.data,
 	XDG_CACHE_HOME: dirs.cache,
 	XDG_STATE_HOME: dirs.state,
+	XDG_RUNTIME_DIR: dirs.tmp,
 	OPENCODE_CONFIG_DIR: dirs.config,
 	OPENCODE_DB: "issue-repro.db",
 	MAGIC_CONTEXT_STORAGE_DIR: storage,
@@ -261,7 +263,7 @@ const port = 22000 + Math.floor(Math.random() * 20000);
 const child = spawn(
 	binary,
 	["serve", "--port", String(port), "--hostname", "127.0.0.1", "--print-logs"],
-	{ cwd: dirs.work, env, stdio: ["ignore", "pipe", "pipe"] },
+	{ cwd: dirs.work, env: configureOfflineOpenCode1Boot(env), stdio: ["ignore", "pipe", "pipe"] },
 );
 let serverLog = "";
 child.stdout?.on("data", (c) => (serverLog += c));

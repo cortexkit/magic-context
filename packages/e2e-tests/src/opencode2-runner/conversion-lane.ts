@@ -286,7 +286,6 @@ export async function spawnOpencode1(
 		MAGIC_CONTEXT_LOG_SYNC: "1",
 		ANTHROPIC_API_KEY: "mock-key-not-real",
 	};
-	configureOfflineOpenCode1Boot(env);
 	// Same environment guard the v2 runner applies, against the same root.
 	assertIsolation(fixture.root, env);
 	const references = isolateStoreDirectories(fixture.root, fixture.openCodeDbPath, fixture.contextDbPath);
@@ -360,7 +359,7 @@ export async function spawnOpencode1(
 	const child: ChildProcess = spawn(
 		cli,
 		["serve", "--port", "0", "--hostname", "127.0.0.1"],
-		{ cwd: fixture.cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] },
+		{ cwd: fixture.cwd, env: configureOfflineOpenCode1Boot(env), detached: true, stdio: ["ignore", "pipe", "pipe"] },
 	);
 	if (child.pid) liveGroups.add(child.pid);
 	let stdout = "";

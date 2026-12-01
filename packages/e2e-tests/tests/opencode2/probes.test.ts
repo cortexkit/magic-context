@@ -5,7 +5,9 @@ import { EventEmitter } from "node:events";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { OpenCode } from "@opencode/client";
+import { inspectHostOpenFiles } from "../../src/host-open-files";
 import { MockProvider } from "../../src/mock-provider/server";
+import { configureOfflineOpenCode1Boot } from "../../src/opencode-runner/spawn";
 import { assertIsolation, isolation, spawnOpencode2, waitForPluginActive } from '../../src/opencode2-runner/spawn';
 
 const root = resolve(import.meta.dir, "../../src/opencode2-runner");
@@ -40,12 +42,26 @@ async function v1Body(): Promise<Record<string, unknown>> {
 		}),
 	);
 	assertIsolation(fixture.root, fixture.env);
+	const registryRequest = Promise.withResolvers<string>();
+	const releaseRegistry = Promise.withResolvers<void>();
+	const registry = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			registryRequest.resolve(new URL(request.url).pathname);
+			await releaseRegistry.promise;
+			return new Response(null, { status: 503 });
+		},
+	});
+	const npmrc = `registry=${registry.url}\nfetch-retries=0\n`;
+	writeFileSync(join(fixture.cwd, ".npmrc"), npmrc);
+	writeFileSync(join(fixture.env.HOME!, ".npmrc"), npmrc);
 	const child = spawn(
 		"opencode",
 		["serve", "--hostname", "127.0.0.1", "--port", "0"],
 		{
 			cwd: fixture.cwd,
-			env: fixture.env,
+			env: configureOfflineOpenCode1Boot(fixture.env),
 			detached: true,
 			stdio: ["ignore", "pipe", "pipe"],
 		},
@@ -87,23 +103,33 @@ async function v1Body(): Promise<Record<string, unknown>> {
 				reject(new Error(`v1 exited ${code}: ${stderr}`));
 			});
 		});
-		const sessionResponse = await fetch(`${url}/session`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: "{}",
-			signal: AbortSignal.timeout(90000),
+		const unexpectedRegistry = registryRequest.promise.then((path) => {
+			throw new Error(`OpenCode 1 payload probe tried to contact npm: ${path}`);
 		});
-		expect(sessionResponse.ok).toBe(true);
-		const session = (await sessionResponse.json()) as { id: string };
-		const prompt = await fetch(`${url}/session/${session.id}/message`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({
-				model: { providerID: "mock-anthropic", modelID: "mock-model" },
-				parts: [{ type: "text", text: "continue probe" }],
+		const sessionResponse = await Promise.race([
+			fetch(`${url}/session`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: "{}",
+				signal: AbortSignal.timeout(90000),
 			}),
-			signal: AbortSignal.timeout(90000),
-		});
+			unexpectedRegistry,
+		]);
+		expect(sessionResponse.ok).toBe(true);
+		inspectHostOpenFiles(child.pid!, fixture.root, join(fixture.env.XDG_DATA_HOME!, "opencode", fixture.env.OPENCODE_DB!));
+		const session = (await sessionResponse.json()) as { id: string };
+		const prompt = await Promise.race([
+			fetch(`${url}/session/${session.id}/message`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					model: { providerID: "mock-anthropic", modelID: "mock-model" },
+					parts: [{ type: "text", text: "continue probe" }],
+				}),
+				signal: AbortSignal.timeout(90000),
+			}),
+			unexpectedRegistry,
+		]);
 		expect(prompt.ok).toBe(true);
 		const request = mock
 			.requests()
@@ -113,6 +139,8 @@ async function v1Body(): Promise<Record<string, unknown>> {
 	} finally {
 		reap();
 		await exited;
+		releaseRegistry.resolve();
+		registry.stop(true);
 		EventEmitter.prototype.removeListener.call(process, "exit", reap);
 		await mock.stop();
 	}
