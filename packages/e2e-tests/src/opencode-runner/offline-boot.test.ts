@@ -122,7 +122,9 @@ test("every OpenCode serve launch configures offline boot or has a named excepti
                         launches++;
                         const options = bunCommand ? command : node.arguments[style === "bun" ? 1 : 2];
                         const env = property(options, "env");
-                        // The two primary capture branches share the spawn, but only v1 needs npm offline.
+                        // `primary-request-capture.ts` starts either an OpenCode 1 or an OpenCode 2
+                        // host from one spawn call. Only OpenCode 1 waits on the npm registry at
+                        // start, so its env must be the configured one in the `generation === 1` arm.
                         const mixed = site === mixedSite && env && ts.isConditionalExpression(env) &&
                             /^generation\s*===\s*1$/.test(env.condition.getText()) && isConfigured(env.whenTrue, source);
                         if (!exceptions.delete(site) && !mixed && !isConfigured(env, source)) {
