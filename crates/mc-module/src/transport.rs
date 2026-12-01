@@ -1841,6 +1841,9 @@ impl AppCaller {
             stamped = self.operator_app.is_some(),
             app = self.operator_app.as_deref().unwrap_or("none"),
             surface,
+            // The caller's own name for itself, so an unstamped local caller
+            // can be told from the desktop app in the log.
+            harness = %self.harness,
             "ck-mc: app read route admitted"
         );
     }
