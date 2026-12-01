@@ -7,6 +7,27 @@ interface IdleWindow {
     timer?: ReturnType<typeof setTimeout>;
 }
 
+export function publishedHistoryCanRide({
+    directoryResolved,
+    percentage,
+    executeThreshold,
+    publishedEnd,
+    servedEnd,
+}: {
+    directoryResolved: boolean;
+    percentage: number;
+    executeThreshold: number;
+    publishedEnd: string | null;
+    servedEnd: string | null;
+}): boolean {
+    return (
+        directoryResolved &&
+        percentage >= executeThreshold &&
+        publishedEnd !== null &&
+        publishedEnd !== servedEnd
+    );
+}
+
 /** Schedule a host fold only during a proved idle response window. */
 export class HostFoldIdle {
     private readonly windows = new Map<string, IdleWindow>();

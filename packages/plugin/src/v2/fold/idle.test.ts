@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { HostFoldIdle } from "./idle";
+import { HostFoldIdle, publishedHistoryCanRide } from "./idle";
 
 function fixture() {
     let now = 10_000;
@@ -131,4 +131,29 @@ test("a publication cannot fold a finite cache before expiry or recover unknown 
     expect(f.calls).toHaveLength(0);
     f.advance(300_001);
     expect(f.calls).toHaveLength(1);
+});
+
+const waiting = {
+    directoryResolved: true,
+    percentage: 65,
+    executeThreshold: 65,
+    publishedEnd: "unserved",
+    servedEnd: "served",
+};
+
+test("a waiting publication can ride at the exact execute threshold but not below", () => {
+    expect(publishedHistoryCanRide(waiting)).toBe(true);
+    expect(publishedHistoryCanRide({ ...waiting, percentage: 64.999 })).toBe(false);
+});
+
+test("a waiting publication cannot checkpoint while the session folder is unresolved", () => {
+    expect(publishedHistoryCanRide({ ...waiting, directoryResolved: false })).toBe(false);
+});
+
+test("a publication cannot checkpoint if its history was already served", () => {
+    expect(publishedHistoryCanRide({ ...waiting, publishedEnd: "served" })).toBe(false);
+});
+
+test("a session with no published history cannot checkpoint on the publication path", () => {
+    expect(publishedHistoryCanRide({ ...waiting, publishedEnd: null })).toBe(false);
 });
