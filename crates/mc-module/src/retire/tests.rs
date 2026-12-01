@@ -7,6 +7,8 @@ mod attribution_tests;
 mod check_tests;
 #[path = "delete_tests.rs"]
 mod delete_tests;
+#[path = "fence_cost_tests.rs"]
+mod fence_cost_tests;
 #[path = "fence_tests.rs"]
 mod fence_tests;
 #[path = "fixture_tests.rs"]
