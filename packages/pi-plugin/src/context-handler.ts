@@ -7890,6 +7890,7 @@ export function registerPiContextHandler(
 				!lkgCompactionOff &&
 				!lkgEmergencyRecoveryArmed
 			) {
+				budget.recovery = "recovery started";
 				try {
 					const replay = lkgCoordinator.recoveryFor(lkgPassSnapshot)
 						.rebuildReason
@@ -7903,6 +7904,7 @@ export function registerPiContextHandler(
 								(id) => ctx.sessionManager.getEntry?.(id)?.parentId,
 							);
 					if (replay.ok) {
+						budget.recovery = "saved request rebuilt";
 						const reasoningPrefixes = recoveryReasoningPrefixes(
 							replay.messages,
 							"content",
@@ -7984,6 +7986,9 @@ export function registerPiContextHandler(
 								toolWireSchema,
 							),
 							changed ? undefined : replay.measuredPrefix,
+							(reason) => {
+								budget.recovery = `saved request did not pass the fit check: ${reason}`;
+							},
 						);
 						const reason = piStorageErrorReason(err);
 						logPiLkgRecovery(
