@@ -100,8 +100,11 @@ pub(crate) struct TestHost {
     pub gate: crate::agent_data::gate::Gate,
     /// Run when a chat is stopped, before the wait ends: a test writes the
     /// late rows of an in-flight job here.
-    pub on_stop: Mutex<Option<Box<dyn FnMut(&Connection) + Send>>>,
+    pub on_stop: Mutex<Option<LateWrite>>,
 }
+
+/// Rows a test writes as an in-flight job of a chat being stopped would.
+pub(crate) type LateWrite = Box<dyn FnMut(&Connection) + Send>;
 
 impl TestHost {
     pub(crate) fn new(conn: Connection, dir: &std::path::Path) -> Self {

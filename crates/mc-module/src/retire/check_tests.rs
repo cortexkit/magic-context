@@ -485,21 +485,22 @@ async fn an_empty_or_blank_agent_id_is_refused_at_every_entry() {
     for blank in ["", "  "] {
         // The row insert refuses it, and so does the table.
         let f = fixture();
-        let conn = f.host.conn.lock().unwrap();
-        let row = Row {
-            session: key(UNATTRIBUTED),
-            agent_id: blank.into(),
-            role: Role::Head,
-        };
-        assert!(!rows::insert(&conn, &row, 1).unwrap());
-        assert!(conn
-            .execute(
-                "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
-                 VALUES ('r', 'h', 's', ?1, 'head', 1)",
-                [blank],
-            )
-            .is_err());
-        drop(conn);
+        {
+            let conn = f.host.conn.lock().unwrap();
+            let row = Row {
+                session: key(UNATTRIBUTED),
+                agent_id: blank.into(),
+                role: Role::Head,
+            };
+            assert!(!rows::insert(&conn, &row, 1).unwrap());
+            assert!(conn
+                .execute(
+                    "INSERT INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
+                     VALUES ('r', 'h', 's', ?1, 'head', 1)",
+                    [blank],
+                )
+                .is_err());
+        }
         // The wire never treats it as retired.
         let retired = serde_json::to_vec(&serde_json::json!({"result": {
             "agent_id": blank, "status": "retired", "gone": {"reason": "deleted", "at": 1},

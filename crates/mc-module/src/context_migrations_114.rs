@@ -332,6 +332,13 @@ pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
         |row| row.get(0),
     )?;
     let fence = if deleting {
+        let missing = missing_fence(&tx)?;
+        if !missing.is_empty() {
+            tracing::warn!(
+                missing = missing.len(),
+                "ck-mc: retire: a chat is being deleted but the store lacks part of the fence; it is restored"
+            );
+        }
         create_fence(&tx)?;
         Fence::Kept
     } else {
