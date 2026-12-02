@@ -1209,6 +1209,61 @@ fn samples_v26() {
     check_tagged_samples(&testdata, "v26", samples);
 }
 
+/// The tagged sample set `mc-app-read-samples-v27`: the v26 set, with each
+/// `sessions.page` row's `note_count` and each `dreamer.status` task's
+/// `title` and `description` where its kind has them. Every v26 sample of
+/// those two reads is read again from the fixture store with the request
+/// it recorded; every other v26 file is copied byte for byte.
+///
+/// Regenerate deliberately from the workspace root:
+/// `MC_REGENERATE_APP_READ_SAMPLES=1 cargo test --locked -p mc-module --lib
+/// app_read::tests::samples_v27 -- --exact`.
+#[test]
+fn samples_v27() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let v26 = tagged_json_samples(&testdata.join("mc-app-read-samples-v26"));
+    let mut samples = v26.clone();
+    let fixture = super::fixture_tests::Fixture::new();
+    let mut replica = fixture.replica();
+    let mut changed = Vec::new();
+    for (name, bytes) in &v26 {
+        let mut sample: Value = serde_json::from_slice(bytes).unwrap();
+        let method = sample["request"]["method"].as_str().unwrap().to_owned();
+        if !matches!(method.as_str(), "sessions.page" | "dreamer.status") {
+            continue;
+        }
+        // A refusal has no row to add a member to.
+        let Ok(mut result) = replica.read(&method, &sample["request"]["params"]) else {
+            continue;
+        };
+        result["as_of_ms"] = json!(1_700_000_000_000_u64);
+        // An app pinned to v26 reads the new body: without the new members
+        // it is the v26 body.
+        let mut prior = result.clone();
+        super::without_v27_members(&method, &mut prior);
+        assert_eq!(prior, sample["response"]["result"], "{name}");
+        sample["response"]["result"] = result;
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
+        if bytes != v26[name] {
+            changed.push(name.clone());
+        }
+        samples.insert(name.clone(), bytes);
+    }
+    // The fixture's other dreamer samples show no task with a kind
+    // (`dreamer-status-forms`) or no task at all, and the empty sessions
+    // page no row, so they stay as they were.
+    assert_eq!(
+        changed,
+        [
+            "dreamer-status.json",
+            "fed-app-sessions-page.json",
+            "sessions-page-2.json",
+            "sessions-page.json",
+        ]
+    );
+    check_tagged_samples(&testdata, "v27", samples);
+}
+
 fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_to_string(root.join("SHA256SUMS"))
         .unwrap()

@@ -77,6 +77,9 @@ async fn samples_v15() {
     let mut read = |name: &str, method: &str, params: Value| -> Value {
         let mut response = replica.read(method, &params);
         // Freeze the historical envelope while still checking every member it had.
+        if let Ok(value) = &mut response {
+            super::without_v27_members(method, value);
+        }
         if method == "memories.stats" {
             if let Ok(value) = &mut response {
                 let fields = value.as_object_mut().unwrap();
