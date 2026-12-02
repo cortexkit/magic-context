@@ -3,6 +3,7 @@ import {
 	type DecisionCalibration,
 	providerMass,
 } from "@magic-context/core/hooks/magic-context/decision-calibration";
+import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { UNKNOWN_FIT_RATIO } from "@magic-context/core/hooks/magic-context/tokenizer-calibration";
 import { resolveUnknownUsageFromWireEstimate } from "@magic-context/core/hooks/magic-context/transform-context-state";
 import {
@@ -22,11 +23,31 @@ export function piRecoveryFitCalibration(calibration: DecisionCalibration): {
 }
 
 /**
- * Image token cost of each tool result, by tool call id. Use the same price as
- * the whole-request estimate so the planner does not count image data as text.
+ * After a provider rejects a request, its cause may be a body-size limit.
+ * Keep the recovery planner's serialized image credit so dropping an image
+ * can make room in that body. This credit is not an admission count.
  */
+export function piRecoveryToolImageTokens(
+	messages: readonly unknown[],
+): Map<string, number> {
+	return piToolResultImageTokens(messages, (part) =>
+		estimateTokens(JSON.stringify(part)),
+	);
+}
+
+/** Image token cost by tool call id against a successful provider reading. */
 export function piToolImageCostTokens(
 	messages: readonly unknown[],
+): Map<string, number> {
+	return piToolResultImageTokens(messages, () => PI_IMAGE_TOKENS);
+}
+
+/**
+ * A reused call id makes it unclear which result these images belong to.
+ */
+function piToolResultImageTokens(
+	messages: readonly unknown[],
+	priceImage: (part: unknown) => number,
 ): Map<string, number> {
 	const counts = new Map<string, number>();
 	const seen = new Set<string>();
@@ -43,7 +64,6 @@ export function piToolImageCostTokens(
 		)
 			continue;
 		if (seen.has(message.toolCallId)) {
-			// A reused call id makes it unclear which tool-result images this count belongs to.
 			counts.delete(message.toolCallId);
 			continue;
 		}
@@ -52,7 +72,7 @@ export function piToolImageCostTokens(
 			if (part?.type === "image")
 				counts.set(
 					message.toolCallId,
-					(counts.get(message.toolCallId) ?? 0) + PI_IMAGE_TOKENS,
+					(counts.get(message.toolCallId) ?? 0) + priceImage(part),
 				);
 		}
 	}
@@ -69,12 +89,27 @@ export function countPiOverflowRecoveryInput(
 	envelope: PiFitEnvelope | undefined,
 	options: { fitEnvelope?: boolean } = {},
 ): { tokens: number; imageParts: number } | undefined {
+	return measurePiOverflowRecoveryInput(servedMessages, envelope, {
+		fitEnvelope: options.fitEnvelope ?? true,
+		includeReclaim: false,
+	});
+}
+
+function measurePiOverflowRecoveryInput(
+	servedMessages: readonly unknown[],
+	envelope: PiFitEnvelope | undefined,
+	options: { fitEnvelope: boolean; includeReclaim: boolean },
+):
+	| { tokens: number; imageParts: number; reclaimInputTokens: number }
+	| undefined {
 	if (!envelope || !estimatePiOutgoingInputTokens([], envelope).trusted) return;
 	// Images the model cannot take go out as a short note.
 	const messages = piMessagesWithWireImages(servedMessages, {
 		modelAcceptsImages: envelope.modelAcceptsImages !== false,
 	});
 	let imageParts = 0;
+	let reclaimToolDelta = 0;
+	let reclaimProseDelta = 0;
 	for (const value of messages) {
 		if (!value || typeof value !== "object") return;
 		const message = value as { role?: string; content?: unknown };
@@ -105,6 +140,11 @@ export function countPiOverflowRecoveryInput(
 			if (part.type === "image") {
 				if (typeof part.data !== "string") return;
 				imageParts++;
+				if (options.includeReclaim) {
+					const delta = estimateTokens(JSON.stringify(part)) - PI_IMAGE_TOKENS;
+					if (message.role === "toolResult") reclaimToolDelta += delta;
+					else reclaimProseDelta += delta;
+				}
 			} else if (
 				!["text", "thinking", "redacted_thinking", "toolCall"].includes(
 					part.type ?? "",
@@ -114,27 +154,41 @@ export function countPiOverflowRecoveryInput(
 		}
 	}
 	const raw = tokenizePiMessages([...messages]);
+	const calibration =
+		envelope.calibration ?? calibrationForModelKey(envelope.modelKey);
+	const mass = {
+		system: envelope.systemTokens,
+		tools: envelope.toolDefinitionTokens + raw.toolCall,
+		prose: raw.conversation,
+	};
+	const tokens = providerMass(mass, calibration, options.fitEnvelope);
 	return {
-		tokens: providerMass(
-			{
-				system: envelope.systemTokens,
-				tools: envelope.toolDefinitionTokens + raw.toolCall,
-				prose: raw.conversation,
-			},
-			envelope.calibration ?? calibrationForModelKey(envelope.modelKey),
-			options.fitEnvelope ?? true,
-		),
+		tokens,
 		imageParts,
+		reclaimInputTokens: options.includeReclaim
+			? providerMass(
+					{
+						...mass,
+						tools: mass.tools + reclaimToolDelta,
+						prose: mass.prose + reclaimProseDelta,
+					},
+					calibration,
+					options.fitEnvelope,
+				)
+			: tokens,
 	};
 }
 
-export function estimatePiOverflowRecoveryInputTokens(
+/** Size a refused draft for reclaim only, including its serialized image mass. */
+export function estimatePiOverflowReclaimInputTokens(
 	servedMessages: readonly unknown[],
 	envelope: PiFitEnvelope | undefined,
 	options?: { fitEnvelope?: boolean },
 ): number | undefined {
-	return countPiOverflowRecoveryInput(servedMessages, envelope, options)
-		?.tokens;
+	return measurePiOverflowRecoveryInput(servedMessages, envelope, {
+		fitEnvelope: options?.fitEnvelope ?? true,
+		includeReclaim: true,
+	})?.reclaimInputTokens;
 }
 
 export function resolvePiOverflowRecoveryUsage(args: {
@@ -144,16 +198,25 @@ export function resolvePiOverflowRecoveryUsage(args: {
 	messages: readonly unknown[];
 	envelope: PiFitEnvelope | undefined;
 	usableHardLimit: number | undefined;
-}): { inputTokens: number; percentage: number } {
+}): { inputTokens: number; percentage: number; fitInputTokens?: number } {
 	if (!args.pricedPass || !args.providerOverflow || args.usage.inputTokens > 0)
 		return args.usage;
-	return resolveUnknownUsageFromWireEstimate({
+	const measured = measurePiOverflowRecoveryInput(
+		args.messages,
+		args.envelope,
+		{
+			fitEnvelope: true,
+			includeReclaim: true,
+		},
+	);
+	if (!measured) return args.usage;
+	const reclaimUsage = resolveUnknownUsageFromWireEstimate({
 		usage: args.usage,
 		pricedPass: args.pricedPass,
-		wireEstimateTokens: estimatePiOverflowRecoveryInputTokens(
-			args.messages,
-			args.envelope,
-		),
+		wireEstimateTokens: measured.reclaimInputTokens,
 		windowTokens: args.usableHardLimit,
 	});
+	// This separate count is only evidence that the retry can be measured.
+	// The pipeline still uses the original reclaim reading and percentage.
+	return { ...reclaimUsage, fitInputTokens: measured.tokens };
 }

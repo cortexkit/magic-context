@@ -499,8 +499,9 @@ import {
 } from "./pi-ordinal-alignment";
 import {
 	countPiOverflowRecoveryInput,
-	estimatePiOverflowRecoveryInputTokens,
+	estimatePiOverflowReclaimInputTokens,
 	piRecoveryFitCalibration,
+	piRecoveryToolImageTokens,
 	piToolImageCostTokens,
 	resolvePiOverflowRecoveryUsage,
 } from "./pi-overflow-recovery";
@@ -1526,7 +1527,7 @@ function countFrozenPiRequest(
 	envelope: NonNullable<ReturnType<typeof readPiLkgFitEnvelope>>,
 ): () => number | undefined {
 	return () =>
-		estimatePiOverflowRecoveryInputTokens(JSON.parse(json), envelope, {
+		estimatePiOverflowReclaimInputTokens(JSON.parse(json), envelope, {
 			fitEnvelope: false,
 		});
 }
@@ -6424,7 +6425,7 @@ export function registerPiContextHandler(
 						),
 						usagePercentage,
 						executeThresholdPercentage: effectiveExecuteThresholdPercentage,
-						refusedInputTokens,
+						hasProviderSizeRefusal: refusedInputTokens !== undefined,
 						// The same inputs the pipeline's emergency gate reads below
 						// (`forceMaterialization` and `contextUsage`). Compaction-off
 						// runs its own pipeline with no force band.
@@ -7465,7 +7466,10 @@ export function registerPiContextHandler(
 					});
 					if (
 						recoverUnknownUsage &&
-						(!(recoveryUsage.inputTokens > 0) ||
+						(!(
+							(recoveryUsage.fitInputTokens ??
+								pipelineArgs.contextUsage.inputTokens) > 0
+						) ||
 							!((emergencyCeilingTokens ?? 0) > 0) ||
 							!Number.isFinite(outgoingFitLimit) ||
 							!((outgoingFitLimit ?? 0) > 0))
@@ -10230,7 +10234,7 @@ function resolvePiSignedThinkingHold(args: {
 	executeThresholdPercentage: number;
 	/** `piForceBandPressure` for the reading the pipeline will read. */
 	forceBandPressure: boolean;
-	refusedInputTokens?: number | undefined;
+	hasProviderSizeRefusal: boolean;
 }): boolean {
 	if (!args.prefixBound) return false;
 	let proseRatio: number | undefined;
@@ -10238,8 +10242,7 @@ function resolvePiSignedThinkingHold(args: {
 		messages: args.messages,
 		usagePercentage: args.usagePercentage,
 		executeThresholdPercentage: args.executeThresholdPercentage,
-		forceBandPressure: args.forceBandPressure,
-		refusedInputTokens: args.refusedInputTokens,
+		forceBandPressure: args.forceBandPressure || args.hasProviderSizeRefusal,
 		estimateTextTokens: (text) => {
 			proseRatio ??= sessionDecisionCalibration(
 				args.db,
@@ -11928,8 +11931,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		: undefined;
 	const queuedDropTags = new Set(pendingOps.map((op) => op.tagId));
 	// Images inside tool results are mass the emergency drop can remove, so
-	// both the planner and the measurement before the drain count them at the
-	// same per-image token cost as the request estimate. Only images the request
+	// both the planner and the measurement before the drain count them. A
+	// provider refusal may be a body-size limit, so recovery keeps serialized
+	// image credit for reclaim. Admission measures the token window separately.
+	// Only images the request
 	// carries count: one the processed-image strip froze, or one the model cannot
 	// take, goes out as text and is no image mass (piMessagesWithWireImages).
 	const emergencyToolImageTokens = () => {
@@ -11937,7 +11942,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			modelAcceptsImages: args.modelAcceptsImages !== false,
 			strippedMessage: imageStrippedMessage,
 		});
-		return piToolImageCostTokens(sent);
+		return args.providerOverflowRecovery === true
+			? piRecoveryToolImageTokens(sent)
+			: piToolImageCostTokens(sent);
 	};
 	const emergencyServedBeforeDrain =
 		emergencyPlannerMayRun && shouldApplyPendingOps && queuedDropTags.size > 0
