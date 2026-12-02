@@ -9,9 +9,16 @@ enum Sealed {
     RetryWithoutCut,
 }
 
+/// The size an over-limit ride's emergency drop works from.
 #[derive(Clone, Copy)]
 pub(super) enum RefusalBasis {
-    Legacy(u64),
+    /// One number for the whole request: the count the provider stated, or,
+    /// without one, the usable window or a larger last reading. The drop
+    /// infers the fixed part as what the transcript does not explain.
+    Total(u64),
+    /// The module's own count of the request it served, used when the
+    /// provider stated none and this count is the largest number known. Its
+    /// fixed part is counted, not inferred.
     Own {
         count: lanes::SizedRequest,
         surface_tokens: u64,
@@ -67,7 +74,7 @@ impl Session {
         }
         let over_limit = ride.has(RideCause::OverLimit).then(|| {
             ride.request_tokens
-                .map_or_else(|| self.estimate_refused_request(), RefusalBasis::Legacy)
+                .map_or_else(|| self.estimate_refused_request(), RefusalBasis::Total)
         });
         // Only a cause that changes the request's bytes before the
         // conversation folds the head for free. A forgotten cache (expiry, a
@@ -121,9 +128,14 @@ impl Session {
         Some(view)
     }
 
+    /// The size to work from when a provider refused a request for its size
+    /// and stated no count: the largest of the usable window, the last
+    /// provider reading and the module's own count of what it served.
     fn estimate_refused_request(&self) -> RefusalBasis {
         // A refusal says the request exceeded the window, not by how much.
-        // Unmeasured transcript growth can make even the window a large undercount.
+        // Tool output added since the last reading can put the real request
+        // far above the window, and a drop sized from the window alone then
+        // removes too little, so the next request is refused again.
         let floor = pass::usable_window(&self.conditions)
             .max(self.conditions.last_prompt_tokens.unwrap_or(0));
         let surface_tokens = [self.surface_tokens.0, self.surface_tokens.1]
@@ -148,10 +160,14 @@ impl Session {
                 surface_tokens,
             }
         } else {
-            RefusalBasis::Legacy(floor)
+            RefusalBasis::Total(floor)
         }
     }
 
+    /// The module's own count of a request: the indexed parts the given
+    /// edits still serve, the history head they insert, and the system and
+    /// tool-definition counts the runner reported (`surface_tokens`). The
+    /// head and those surfaces are the fixed part.
     fn size_served_request<'a>(
         &self,
         ops: impl IntoIterator<Item = &'a EditOp>,
@@ -335,7 +351,7 @@ impl Session {
     ) -> (Option<View>, u64) {
         self.build_for(
             settings,
-            over_limit.map(RefusalBasis::Legacy),
+            over_limit.map(RefusalBasis::Total),
             prefix_changes,
             keep,
             false,
@@ -578,7 +594,7 @@ impl Session {
                         });
                     (None, Some(projected))
                 }
-                Some(RefusalBasis::Legacy(tokens)) => (Some(tokens), None),
+                Some(RefusalBasis::Total(tokens)) => (Some(tokens), None),
                 None => (None, None),
             };
             let removed_tokens = if known_request.is_some() {
