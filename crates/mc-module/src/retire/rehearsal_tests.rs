@@ -206,13 +206,13 @@ const CHAT_PROBES: &[(&str, &str)] = &[
     ("session_agent", "session"),
 ];
 
+/// The context tables that hold a chat, and its `(runner, harness)`
+/// holders in `sessions.db`.
+type StoredIn = (Vec<&'static str>, Vec<(String, String)>);
+
 /// Where chat id `session` is stored: the context tables that hold it, and
 /// its holders in `sessions.db`.
-fn stored_in(
-    conn: &Connection,
-    store: &Store,
-    session: &str,
-) -> Result<(Vec<&'static str>, Vec<(String, String)>), String> {
+fn stored_in(conn: &Connection, store: &Store, session: &str) -> Result<StoredIn, String> {
     let mut tables = Vec::new();
     for (table, column) in CHAT_PROBES {
         if !table_exists(conn, table) {

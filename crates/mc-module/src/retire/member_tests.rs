@@ -41,6 +41,9 @@ fn bytes(value: &Value) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
 }
 
+/// A change made to a reply.
+type Change<'a> = Box<dyn Fn(&mut Value) + 'a>;
+
 #[test]
 fn an_unknown_member_is_named_by_its_place_and_never_by_its_value() {
     assert!(
@@ -48,7 +51,7 @@ fn an_unknown_member_is_named_by_its_place_and_never_by_its_value() {
         "the base reply reads"
     );
     let value = json!("a value that must never be reported");
-    let cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+    let cases: Vec<(&str, Change<'_>)> = vec![
         (
             "beside_result",
             Box::new(|r: &mut Value| r["beside_result"] = value.clone()),
