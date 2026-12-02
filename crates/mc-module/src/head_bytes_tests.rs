@@ -549,10 +549,33 @@ fn no_text_history_matches_the_integration_bytes_at_six_budgets() {
         std::fs::write(path, serde_json::to_string_pretty(&blocks).unwrap() + "\n").unwrap();
         return;
     }
-    let expected: Vec<String> = serde_json::from_str(include_str!(
+    let pinned: Vec<String> = serde_json::from_str(include_str!(
         "summary/stretch/print/no-text-history-f5c471da89.json"
     ))
     .unwrap();
+    // The pinned bytes predate the line that opens a block starting after
+    // message 1. That line is added after the budget fit, so each block is
+    // the pinned block with the line inserted when it starts later, and the
+    // pinned block exactly otherwise: the empty block, and the two blocks
+    // starting at message 1. Those two come from folds after folds that
+    // showed the line, so a fold that brings message 1 back drops it.
+    let older = |last: u32| {
+        format!("<session-history>\nMessages 1-{last} are older than this history and are not shown. ctx_search finds them; ctx_expand(start, end) opens a range.\n")
+    };
+    let expected: Vec<String> = pinned
+        .iter()
+        .zip([None, Some(92), Some(80), Some(48), None, None])
+        .map(|(block, last)| match last {
+            Some(last) => block.replacen("<session-history>\n", &older(last), 1),
+            None => block.clone(),
+        })
+        .collect();
+    assert_eq!(expected.len(), 6);
+    assert!(expected[1].starts_with(&format!("{}## 93-96 ", older(92))));
+    assert!(expected[2].starts_with(&format!("{}## 81-84 ", older(80))));
+    assert!(expected[3].starts_with(&format!("{}## 49-56 ", older(48))));
+    assert!(expected[4].starts_with("<session-history>\n## 1-28 "));
+    assert!(expected[5].starts_with("<session-history>\n## 1-4 "));
     assert_eq!(blocks, expected);
 }
 

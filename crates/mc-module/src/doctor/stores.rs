@@ -473,6 +473,24 @@ fn sharing(conn: &Connection, unix_ms: i64, findings: &mut Vec<Finding>) -> rusq
             ],
         ));
     }
+    if let Some(since) = crate::replica::sharing::join_history_unreadable_since(conn)? {
+        let at = chrono::DateTime::from_timestamp_millis(since).map_or_else(
+            || format!("{since} ms since the Unix epoch"),
+            |at| at.to_rfc3339(),
+        );
+        let (waiting, _) = crate::replica::sharing::backlog(conn)?;
+        let changes = if waiting == 1 { "change" } else { "changes" };
+        // A finding's summary holds at most 200 characters.
+        findings.push(finding(
+            "sharing.join_history_unreadable",
+            Severity::Warning,
+            &format!("The module's last recorded observation, since {at}: sharing held, Entorhinal's fleet join history unreadable (needs 0.1.105 or later). {waiting} {changes} waiting."),
+            vec![
+                count("waiting_changes", waiting),
+                evidence("observed_since", EvidenceValue::TimestampMs(u64::try_from(since).unwrap_or_default().min(WIRE_MAX_INTEGER))),
+            ],
+        ));
+    }
     if crate::replica::FEATURE && crate::replica::sharing::last_observed_not_set_up(conn)? {
         findings.push(finding(
             "sharing.not_set_up",

@@ -10,12 +10,12 @@ use super::test_support::{memory, Computer, TestSealer, KEY};
 use super::wire;
 use crate::legacy_projects::joins;
 
-const OLD: &str = "pj-0000000000000001";
-const NEW: &str = "pj-0000000000000002";
+pub(super) const OLD: &str = "pj-0000000000000001";
+pub(super) const NEW: &str = "pj-0000000000000002";
 const OTHER: &str = "pj-0000000000000003";
-const HUB: &str = "new-hub";
+pub(super) const HUB: &str = "new-hub";
 
-fn done() -> FinishedJoin {
+pub(super) fn done() -> FinishedJoin {
     FinishedJoin {
         seq: 1,
         hub_id: HUB.into(),
@@ -28,7 +28,7 @@ fn done() -> FinishedJoin {
     }
 }
 
-struct Installed;
+pub(super) struct Installed;
 
 #[async_trait]
 impl MoveStatus for Installed {
@@ -40,16 +40,16 @@ impl MoveStatus for Installed {
     }
 }
 
-fn status_for(join: &FinishedJoin) -> JoinStatus {
+pub(super) fn status_for(join: &FinishedJoin) -> JoinStatus {
     JoinStatus::Done {
         hub_id: join.hub_id.clone(),
         done_at_ms: join.done_at_ms,
     }
 }
 
-type Replies = (Option<JoinStatus>, Option<Vec<FinishedJoin>>);
+pub(super) type Replies = (Option<JoinStatus>, Option<Vec<FinishedJoin>>);
 
-struct JoinReader(Mutex<Replies>);
+pub(super) struct JoinReader(pub(super) Mutex<Replies>);
 
 #[async_trait]
 impl JoinStatusReader for JoinReader {
@@ -65,7 +65,7 @@ impl JoinHistoryReader for JoinReader {
     }
 }
 
-fn with_reader(computer: &Computer, reader: Arc<JoinReader>) -> HubGate {
+pub(super) fn with_reader(computer: &Computer, reader: Arc<JoinReader>) -> HubGate {
     HubGate::with_join(
         Arc::new(Installed),
         reader.clone(),
@@ -89,7 +89,7 @@ fn gate(computer: &Computer) -> HubGate {
     for_history(computer, Some(status_for(&done())), Some(vec![done()]))
 }
 
-fn owns(computer: &Computer, owner: &str) -> i64 {
+pub(super) fn owns(computer: &Computer, owner: &str) -> i64 {
     computer.value(&format!(
         "SELECT count(*) FROM memories WHERE owner_id = '{owner}'"
     ))
@@ -100,7 +100,7 @@ fn old_outbox(computer: &Computer) -> i64 {
         WHERE owner = '{OLD}' OR CASE WHEN json_valid(frozen) THEN json_extract(frozen, '$.project_id') END = '{OLD}'"))
 }
 
-async fn drain(computer: &Computer, gate: &HubGate) {
+pub(super) async fn drain(computer: &Computer, gate: &HubGate) {
     for _ in 0..50 {
         if computer.replica.round(gate, Some(HUB)).await.unwrap() == Some(0) {
             return;
@@ -401,11 +401,14 @@ async fn fleet_join_history_divergence_holds_and_persists_only_on_change() {
         *reader.0.lock().unwrap() = (Some(status_for(&first)), None);
         assert!(!gate.may_use_stream(Some(HUB)).await);
         assert_eq!(report(&reopened), Some(persisted));
-        assert_eq!(writes(&reopened), before);
+        // The only write is the doctor's record that the history could not
+        // be read; the divergence record stays as it was.
+        assert_eq!(writes(&reopened), before + 1);
         *reader.0.lock().unwrap() = (Some(status_for(&first)), Some(vec![first]));
         assert!(gate.may_use_stream(Some(HUB)).await);
         assert_eq!(report(&reopened), None);
-        assert_eq!(writes(&reopened), before + 1);
+        // Both records go: the divergence and the unreadable history.
+        assert_eq!(writes(&reopened), before + 3);
         assert_eq!(reopened.db.join_history.conflict(), None);
     }
 }

@@ -310,6 +310,84 @@ fn ride_over_limit_without_a_count_never_floors_below_the_last_reading() {
     ));
 }
 
+#[test]
+fn ride_over_limit_without_a_count_uses_the_same_basis_for_workers_and_readers() {
+    use cortexkit_role_compaction::tokens::SurfaceTokens;
+
+    for preset in [
+        crate::catalog::Preset::Worker,
+        crate::catalog::Preset::Reader,
+    ] {
+        let logs = crate::test_log::capture();
+        let (mut session, settings) = head_with_unmeasured_growth();
+        session.preset = preset;
+        session.features = crate::preset::features(preset.as_str()).unwrap();
+        session.conditions.context_window = 51_000;
+        session.surface_tokens = (
+            Some(SurfaceTokens::new(500, true)),
+            Some(SurfaceTokens::new(100, false)),
+        );
+        let request = RideRequest::new(
+            vec![RideCause::OverLimit],
+            1_000,
+            session.conditions.clone(),
+        );
+        let view = session.ride(&settings, &request).unwrap();
+        // The 50k window alone would reclaim just three of the five outputs.
+        assert_eq!(reclaimed_tools(Some(&view)), 5, "{preset:?}");
+        assert!(
+            logs.text()
+                .contains("floor_tokens=82600 own_tokens=82600 own_fixed_tokens=600"),
+            "{preset:?}: {}",
+            logs.text(),
+        );
+    }
+}
+
+#[test]
+fn ride_over_limit_does_not_infer_fixed_overhead_from_calibrated_replacement_text() {
+    use cortexkit_role_compaction::{part::FileMedia, setup::ModelRef};
+
+    let logs = crate::test_log::capture();
+    let (mut session, settings) = head_with_unmeasured_growth();
+    session.preset = crate::catalog::Preset::Worker;
+    session.features = crate::preset::features(session.preset.as_str()).unwrap();
+    session.conditions.context_window = 11_000;
+    session.conditions.model = ModelRef::new("meta", "muse-spark");
+    let file = Part::new(
+        "file",
+        PartBody::File(FileMedia::inline("image/png", Some(100))),
+    );
+    let expect = file.digest.clone();
+    session
+        .index
+        .extend([Entry::new(7, "image", Role::User, 7, vec![file])]);
+    let replacement = "word ".repeat(12_000);
+    let locally_counted =
+        crate::count::Counter::for_model(Some("meta/muse-spark")).count(&replacement);
+    let replacement_tokens = (locally_counted as f64 * 0.923366).ceil() as u64;
+    assert!(replacement_tokens >= 8_000 && replacement_tokens != locally_counted);
+    let served = session.seal_unchecked(vec![EditOp::Replace {
+        mid: "image".into(),
+        part: "file".into(),
+        field: "text".into(),
+        value: serde_json::Value::String(replacement),
+        expect,
+    }]);
+    session.accept(served.clone());
+    session.runner_holds(served.version);
+    let mut request = ride(&session, vec![RideCause::OverLimit], 3_000);
+    request.applied_view = Some(served.applied());
+    let view = session.ride(&settings, &request).unwrap();
+    // The selector excludes this replaced part from its uncovered transcript.
+    // Its served text would fill the safety margin if misread as fixed cost.
+    assert_eq!(reclaimed_tools(Some(&view)), 5);
+    let expected = 82_000 + replacement_tokens;
+    assert!(logs.text().contains(&format!(
+        "floor_tokens={expected} own_tokens={expected} own_fixed_tokens=0"
+    )));
+}
+
 /// A head whose served view shows one summary in `m[0]`, with a newer summary
 /// published since and not yet shown: a fold would move it into `m[0]`.
 /// Returns the session and the `m[0]` the runner was served.

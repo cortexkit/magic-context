@@ -57,6 +57,7 @@ const ROUTINE_SKIPS_KEY: &str = "replica_routine_skips";
 pub mod hub;
 pub mod hub_gate;
 pub(crate) mod join_history;
+pub(crate) mod join_ids;
 pub(crate) mod join_outbox;
 pub(crate) mod join_status;
 pub mod live;
@@ -92,6 +93,8 @@ pub(crate) fn local_only_outbox_count(conn: &Connection, states: &str) -> rusqli
 #[cfg(test)]
 mod capture_tests;
 #[cfg(test)]
+mod claim_race_tests;
+#[cfg(test)]
 mod entorhinal_epoch_samples_tests;
 #[cfg(test)]
 mod epochs_tests;
@@ -104,7 +107,11 @@ mod fuzz_tests;
 #[cfg(test)]
 mod hub_gate_tests;
 #[cfg(test)]
+mod join_return_tests;
+#[cfg(test)]
 mod join_tests;
+#[cfg(test)]
+mod join_unreadable_tests;
 #[cfg(test)]
 mod live_tests;
 #[cfg(test)]

@@ -207,13 +207,13 @@ enum Cursor {
 }
 
 pub(super) struct Selected {
-    table: Table,
+    pub(super) table: Table,
     filter: &'static str,
     ids: Vec<i64>,
 }
 
 impl Selected {
-    fn rows(&self, conn: &Connection, from: &str) -> rusqlite::Result<Vec<Row>> {
+    pub(super) fn rows(&self, conn: &Connection, from: &str) -> rusqlite::Result<Vec<Row>> {
         store::selected_rows(conn, &self.table, self.filter, from, &self.ids)
     }
 }
@@ -245,6 +245,11 @@ impl Progress {
             self.tables = Some(tables);
         }
         Ok(self.tables.clone().unwrap_or_default())
+    }
+
+    /// Whether this round already read what `to` held of its own.
+    pub(super) fn has_own(&self, to: &str) -> bool {
+        self.own.contains_key(to)
     }
 
     pub(super) fn restart_scan(&mut self) {

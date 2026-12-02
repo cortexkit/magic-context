@@ -106,7 +106,7 @@ impl Own {
     }
 }
 
-fn is_live(row: &Row) -> bool {
+pub(super) fn is_live(row: &Row) -> bool {
     matches!(row.text("status"), None | Some("active" | "permanent"))
 }
 
@@ -114,13 +114,13 @@ fn is_live(row: &Row) -> bool {
 /// white space as one space. The texts are normalized here rather than
 /// trusting the stored hashes, which may be stale; a hash match with
 /// different text is not a duplicate.
-fn same_text(left: &Row, right: &Row) -> bool {
+pub(super) fn same_text(left: &Row, right: &Row) -> bool {
     let normalized = |row: &Row| normalized_hash(row.text("content").unwrap_or_default());
     normalized(left) == normalized(right)
 }
 
 /// The target's live memory with `row`'s category and hash, if any.
-fn live_duplicate(
+pub(super) fn live_duplicate(
     conn: &Connection,
     table: &Table,
     row: &Row,
@@ -348,7 +348,7 @@ fn mark_review(
 
 /// A hash a colliding memory with different text takes, so it can live
 /// beside the other: a stale or colliding hash is no reason to drop text.
-fn conflict_hash(row: &Row, id: i64) -> String {
+pub(super) fn conflict_hash(row: &Row, id: i64) -> String {
     format!(
         "{}:identity-conflict:{id}",
         row.text("normalized_hash").unwrap_or_default()

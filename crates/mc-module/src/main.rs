@@ -59,6 +59,13 @@ impl fmt::Debug for CliPathRefusal {
 impl Error for CliPathRefusal {}
 
 fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
+    // Before any command starts a thread or a runtime (see
+    // `mc_module::thread_protection`). Commands that only print run after it
+    // too, so every path out of `main` starts from a protected thread.
+    if let Err(error) = mc_module::thread_protection::protect_current_thread() {
+        eprintln!("ck-mc: could not protect the main thread: {error}");
+        return Ok(ExitCode::FAILURE);
+    }
     let started = tokio::time::Instant::now();
     let mut args = std::env::args_os().skip(1).peekable();
     let command = args.next();
@@ -199,6 +206,7 @@ fn run_module_cli(started: tokio::time::Instant) -> Result<(), Box<dyn Error + S
         return move_in();
     }
     let module = tokio::runtime::Builder::new_multi_thread()
+        .on_thread_start(mc_module::thread_protection::runtime_thread_start)
         .enable_all()
         .build()?;
     let dreamer = build_dreamer_runtime()?;
@@ -238,6 +246,7 @@ fn lab_run() -> Result<String, String> {
     let (command, spec) = lab_args(std::env::args_os().skip(2))?;
     let spec = spec.to_str().ok_or("spec path must be UTF-8")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .on_thread_start(mc_module::thread_protection::runtime_thread_start)
         .enable_all()
         .build()
         .map_err(|_| "could not start the local daemon client")?;

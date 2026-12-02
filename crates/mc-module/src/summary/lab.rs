@@ -109,6 +109,8 @@ impl Spec {
 }
 
 fn make_dir(path: &Path) -> Result<(), String> {
+    // Only Unix sets a mode on the builder, so elsewhere it is never mutated.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

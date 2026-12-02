@@ -8,6 +8,7 @@ use crate::count::Counter;
 use crate::memory_profile::history_settings;
 use crate::summary::head::fit_history_attempts;
 use crate::summary::line::{self, PieceCounts};
+use crate::summary::prompts::{fill, frame};
 use crate::summary::render::{
     heading_days, history_body, render_history_counted, DecayRenderCompartment, HistoryCounts,
     UndatedHistoryCounts,
@@ -156,6 +157,14 @@ fn render_attempts(
         },
         &estimate,
     );
+    // The block's first heading starts at the oldest message it shows.
+    let first_shown = printed
+        .items
+        .iter()
+        .map(|stretch| stretch.first_message)
+        .chain(summary_items.iter().map(|&(i, _, _)| rows[i].start_message))
+        .min();
+    let block = open_with_older_line(block, first_shown);
     FoldedHistory {
         block,
         summary_items,
@@ -182,6 +191,31 @@ fn printable<'a>(stretch: &'a HistoryStretch, rows: &[StoredCompartment]) -> Pri
                 .map(|body| format!("{heading}\n{}", history_body(body)))
         }),
     }
+}
+
+/// The MC frame that opens a history block starting after the session's
+/// first message.
+const OLDER_FRAME: &str = "main-agent/session-history.older";
+
+/// Open `block` with a line naming the messages older than its first shown
+/// message, `first_shown`, so a reader does not take a block that starts
+/// later for the whole session and stop looking further back. Message
+/// numbers count from 1 in every session (a moved session is renumbered into
+/// the runner's numbering), so the line names 1 as the first.
+///
+/// The line is added after the budget fit has chosen what the block shows:
+/// counting it there could push one more old stretch out, hiding more of what
+/// the line points to. A block starting at message 1, or an empty one, is
+/// returned unchanged.
+fn open_with_older_line(block: String, first_shown: Option<i64>) -> String {
+    let Some(first) = first_shown.filter(|&first| first > 1) else {
+        return block;
+    };
+    let Some(body) = block.strip_prefix("<session-history>\n") else {
+        return block;
+    };
+    let line = fill(frame(OLDER_FRAME), &[("last", &(first - 1).to_string())]);
+    format!("<session-history>\n{line}\n{body}")
 }
 
 pub(super) fn undated_heading(stretch: &HistoryStretch) -> String {

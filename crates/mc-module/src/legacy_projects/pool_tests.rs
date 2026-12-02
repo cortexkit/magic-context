@@ -204,7 +204,7 @@ fn all_batch_sizes_preserve_the_same_legacy_and_join_results() {
                 new_id: "pj-fleet".into(),
             }],
         };
-        let mut movement = Move::new(&db, &stamp).unwrap();
+        let mut movement = Move::new(&db, std::slice::from_ref(&stamp)).unwrap();
         db.with_connection(|conn| {
             while matches!(movement.step(conn, limit).unwrap(), Step::Moved { .. }) {}
             let dump = |sql| {

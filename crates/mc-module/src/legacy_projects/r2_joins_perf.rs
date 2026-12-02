@@ -71,7 +71,7 @@ struct Measured {
 
 fn measure(db: &ContextDb, join: &FinishedJoin) -> Measured {
     let started = Instant::now();
-    let mut movement = Move::new(db, join).unwrap();
+    let mut movement = Move::new(db, std::slice::from_ref(join)).unwrap();
     let mut longest_hold = Duration::ZERO;
     let mut steps = 0;
     loop {

@@ -167,6 +167,9 @@ impl Background {
         let thread = std::thread::Builder::new()
             .name("mc-message-index".into())
             .spawn(move || {
+                // No caller waits on this thread's start, so it has no way to
+                // report a failure.
+                crate::thread_protection::protect_or_abort("message index");
                 let mut db = None;
                 #[cfg(test)]
                 let mut last_historian_write = None;

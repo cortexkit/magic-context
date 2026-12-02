@@ -12,18 +12,39 @@ use crate::replica::{join_history::FinishedJoin, join_status::Kind};
 pub(super) struct OldProjects {
     ids: BTreeSet<String>,
     json: String,
+    /// The joins the ids were found in, so a later check can add the joins
+    /// this computer has recorded since.
+    joins: Vec<FinishedJoin>,
 }
 
 impl OldProjects {
     pub(super) fn from_joins(joins: impl IntoIterator<Item = FinishedJoin>) -> Self {
-        let ids: BTreeSet<_> = joins
-            .into_iter()
-            .flat_map(|join| join.id_changes)
-            .filter(|pair| pair.kind == Kind::Project)
-            .map(|pair| pair.old_id)
-            .collect();
+        let joins: Vec<FinishedJoin> = joins.into_iter().collect();
+        // The old ids are the ones the joins, composed in order, place
+        // elsewhere: an id a later join brings back is not old. A history
+        // with a malformed entry is never applied, so sharing waits anyway;
+        // until then every id any entry gave up counts as old.
+        let ids: BTreeSet<_> = match super::join_ids::changes(&joins) {
+            Ok(changes) => changes
+                .into_iter()
+                .filter(|pair| pair.kind == Kind::Project)
+                .map(|pair| pair.old_id)
+                .collect(),
+            Err(_) => joins
+                .iter()
+                .flat_map(|join| &join.id_changes)
+                .filter(|pair| pair.kind == Kind::Project)
+                .map(|pair| pair.old_id.clone())
+                .collect(),
+        };
         let json = serde_json::to_string(&ids).expect("ids serialize");
-        Self { ids, json }
+        Self { ids, json, joins }
+    }
+
+    /// These ids and the ones the joins recorded in the store now add.
+    pub(super) fn with_recorded(&self, conn: &Connection) -> rusqlite::Result<Self> {
+        let recorded = crate::legacy_projects::joins::recorded(conn)?;
+        Ok(Self::from_joins(self.joins.iter().cloned().chain(recorded)))
     }
 
     pub(super) fn json(&self) -> Option<&str> {
@@ -43,7 +64,7 @@ const FIXED_PROJECT: &str = "CASE
     WHEN o.kind = 'observation' AND json_valid(o.frozen) THEN json_extract(o.frozen, '$.project_id')
 END";
 
-pub(super) fn fixed_project() -> &'static str {
+pub(crate) fn fixed_project() -> &'static str {
     FIXED_PROJECT
 }
 

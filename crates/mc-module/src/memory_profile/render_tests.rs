@@ -202,6 +202,12 @@ const STANDALONE: &[(&str, &str)] = &[
         "main-agent/ctx_memory_list.description",
         "memory_profile/today/main-agent/ctx_memory_list.description.md",
     ),
+    // The module opens a history block with this line when the block starts
+    // after the session's first message; no profile places it.
+    (
+        "main-agent/session-history.older",
+        "memory_profile/today/main-agent/session-history.older.md",
+    ),
 ];
 
 /// Replace each runtime marker `⟦name⟧` with its value.

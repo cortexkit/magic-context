@@ -92,6 +92,55 @@ fn still_claimed(conn: &Connection, items: &[Claimed]) -> rusqlite::Result<HashS
     current
 }
 
+/// Whether `item`'s claim still stands, read right before its publish: its
+/// outbox row is still there, still being sent with the same message
+/// identity, and its project is not an old id of a join this computer
+/// listed or has recorded since. A join can be applied while an earlier
+/// record of the batch is being published, without any notice reaching
+/// the gate, so the store is asked again for every record.
+fn claim_stands(
+    conn: &Connection,
+    item: &Claimed,
+    listed: &join_outbox::OldProjects,
+) -> rusqlite::Result<bool> {
+    let project: Option<Option<String>> = conn
+        .prepare_cached(&format!(
+            "SELECT {} FROM replica_outbox o
+              WHERE o.id = ?1 AND o.state = 'sending' AND o.global_id = ?2
+                AND o.revision = ?3 AND o.sender = ?4",
+            join_outbox::fixed_project()
+        ))?
+        .query_row(
+            params![
+                item.outbox_id,
+                item.body.global_id,
+                item.body.revision,
+                item.body.writer.store_id
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match project {
+        None => Ok(false),
+        Some(None) => Ok(true),
+        Some(Some(project)) => Ok(!listed.with_recorded(conn)?.contains(&project)),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Off only in a test that compares the sends with and without the
+    /// per-record check.
+    pub(super) static RECHECK_EACH_RECORD: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+fn recheck_each_record() -> bool {
+    #[cfg(test)]
+    return RECHECK_EACH_RECORD.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    true
+}
+
 #[cfg(test)]
 #[test]
 #[ignore = "synthetic sealed-batch validation timing"]
@@ -199,11 +248,13 @@ impl Replica {
             .with_connection(|conn| still_claimed(conn, &claimed))
             .map_err(|error| format!("rechecking the sealed outbox batch: {error}"))?;
         let mut failure = None;
+        let mut listed = admission.old_projects();
         for (index, (item, sealed)) in claimed.iter().zip(sealed).enumerate() {
             // Unsent claims stay in `sending`, just as after an interrupted
             // publish, so the next round retries their frozen message ids.
             if admission.checkpoint_changed().await? {
                 changed_projects = Some(admission.old_projects());
+                listed = admission.old_projects();
             }
             // A join may have retired a snapshot while it was being sealed.
             if !current.contains(&item.outbox_id)
@@ -212,6 +263,19 @@ impl Replica {
                     .zip(item.project.as_deref())
                     .is_some_and(|(projects, id)| projects.contains(id))
             {
+                continue;
+            }
+            // Or while an earlier record of this batch was being published:
+            // ask the store again for this one. A record whose claim no
+            // longer stands is skipped, not failed; the move queued its
+            // replacement. The only send that can still finish after a join
+            // lands is the publish already awaited below when it landed.
+            let stands = !recheck_each_record()
+                || self
+                    .db
+                    .with_connection(|conn| claim_stands(conn, item, &listed))
+                    .map_err(|error| format!("rechecking an outbox claim: {error}"))?;
+            if !stands {
                 continue;
             }
             let envelope = Envelope {

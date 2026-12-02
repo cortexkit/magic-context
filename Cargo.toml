@@ -46,7 +46,7 @@ subc-control = "=0.43.0"
 subc-transport = "=0.18.0"
 subc-client-rs = "=0.43.0"
 subc-config = "=0.1.12"
-subc-os = "=0.1.55"
+subc-os = "=0.1.60"
 # The daemon the registration live suite boots in-process
 # (crates/mc-module/tests/registration_live.rs), with its test support on.
 # This release supports project settings and uses subc-control 0.43, as the SDK does.

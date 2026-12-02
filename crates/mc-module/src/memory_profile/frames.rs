@@ -60,6 +60,7 @@ pub(crate) const FRAMES: &[(&str, &str)] = &[
     frame!("main-agent/ctx_memory.description.full"),
     frame!("main-agent/ctx_memory.description.light"),
     frame!("main-agent/ctx_memory_list.description"),
+    frame!("main-agent/session-history.older"),
 ];
 
 /// The full name of the frame `name` refers to in `frames`: the name itself,

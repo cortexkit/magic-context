@@ -50,9 +50,44 @@ struct JoinGate {
     db: Arc<ContextDb>,
     held: AtomicBool,
     projects: Mutex<Arc<OldProjects>>,
+    /// The last history read gave no answer.
+    history_unreadable: AtomicBool,
+    /// What the store records of that, once this process has written it.
+    history_recorded: Mutex<Option<bool>>,
 }
 
 impl JoinGate {
+    /// Keep the doctor's record of an unreadable history in step with the
+    /// latest read, writing only when the observation changes.
+    async fn observe_history(&self, unreadable: bool) {
+        self.history_unreadable.store(unreadable, Ordering::Release);
+        if *self
+            .history_recorded
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            == Some(unreadable)
+        {
+            return;
+        }
+        let db = Arc::clone(&self.db);
+        let written = tokio::task::spawn_blocking(move || {
+            db.with_connection(|conn| {
+                super::sharing::record_join_history_unreadable(
+                    conn,
+                    unreadable,
+                    crate::memory_writes::now_ms(),
+                )
+            })
+        })
+        .await;
+        if matches!(written, Ok(Ok(()))) {
+            *self
+                .history_recorded
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(unreadable);
+        }
+    }
+
     async fn admitted(&self) -> bool {
         // Check a fresh pair at each boundary. An old reply from either read
         // could miss a join that finished just before sharing starts.
@@ -60,6 +95,7 @@ impl JoinGate {
             self.reader.read(),
             join_history::checked(self.history.as_ref(), &self.db)
         );
+        self.observe_history(checked.is_none()).await;
         let Some(checked) = checked else {
             return false;
         };
@@ -104,6 +140,8 @@ impl HubGate {
                 db,
                 held: AtomicBool::new(false),
                 projects: Mutex::new(Arc::new(OldProjects::default())),
+                history_unreadable: AtomicBool::new(false),
+                history_recorded: Mutex::new(None),
             }),
             ..Self::new(reader)
         }
@@ -114,6 +152,14 @@ impl HubGate {
         self.join
             .as_ref()
             .is_some_and(|join| join.held.load(Ordering::Acquire))
+    }
+
+    /// Sharing is held because the join history read gave no answer.
+    #[cfg(feature = "memory-replica")]
+    pub(super) fn join_history_unreadable(&self) -> bool {
+        self.join.as_ref().is_some_and(|join| {
+            join.held.load(Ordering::Acquire) && join.history_unreadable.load(Ordering::Acquire)
+        })
     }
 
     #[cfg(feature = "memory-replica")]

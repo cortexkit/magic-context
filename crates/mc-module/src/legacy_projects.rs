@@ -42,6 +42,7 @@ mod key;
 mod memories;
 mod pace;
 mod pool;
+mod pre_read;
 mod store;
 pub(crate) use store::{keys_with_rows, PROJECT_COLUMNS};
 
@@ -72,6 +73,8 @@ pub(crate) fn move_legacy_project_for_test(db: &ContextDb, from: &str, to: &str)
 mod pool_size_tests;
 #[cfg(test)]
 mod pool_tests;
+#[cfg(test)]
+mod pre_read_tests;
 #[cfg(test)]
 mod round_tests;
 #[cfg(test)]

@@ -470,3 +470,93 @@ fn rest_attribution_and_warm_counts_still_follow_full_summary_indices() {
         cold.known(counter, &rows[2..])
     );
 }
+
+const OLDER_LINE_TEXT: &str = "are older than this history and are not shown. ctx_search finds them; ctx_expand(start, end) opens a range.";
+
+fn by_length(text: &str) -> usize {
+    text.len() / 4
+}
+
+/// A block whose first heading starts at message 1 gets no line, from
+/// summaries alone or from a printed stretch; neither does an empty block.
+#[test]
+fn a_block_starting_at_the_first_message_has_no_older_line() {
+    let rows = [summary(1, "First"), summary(2, "Second")];
+    let plain = attempt(&[], &rows, 10_000.0, by_length);
+    assert!(
+        plain
+            .block
+            .starts_with("<session-history>\n## 1-10 · First\n"),
+        "{}",
+        plain.block
+    );
+    assert!(!plain.block.contains(OLDER_LINE_TEXT));
+
+    let due = [stretch(1, [Some("Stretch text"), None, None, Some("Cue")])];
+    let printed = attempt(&due, &rows, 10_000.0, by_length);
+    assert!(
+        printed.block.starts_with("<session-history>\n## 1-10\n"),
+        "{}",
+        printed.block
+    );
+    assert!(!printed.block.contains(OLDER_LINE_TEXT));
+
+    let empty = attempt(&[], &[], 10_000.0, by_length);
+    assert_eq!(empty.block, HISTORY_EMPTY);
+}
+
+/// A block whose first heading starts later opens with one line naming the
+/// messages before it, then the block's headings exactly as they render
+/// without it. Message numbers count from 1 in every session, so a first
+/// summary at message 2 names message 1 alone.
+#[test]
+fn a_block_starting_later_opens_with_the_messages_it_does_not_show() {
+    let rows = [summary(2, "Second"), summary(3, "Third")];
+    let history = attempt(&[], &rows, 10_000.0, by_length);
+    assert_eq!(
+        history.block,
+        "<session-history>\n\
+         Messages 1-10 are older than this history and are not shown. ctx_search finds them; ctx_expand(start, end) opens a range.\n\
+         ## 11-20 · Second\nBody of an ordinary summary\n\n\
+         ## 21-30 · Third\nBody of an ordinary summary\n\
+         </session-history>"
+    );
+
+    let mut at_two = summary(1, "Starts at two");
+    at_two.start_message = 2;
+    let history = attempt(&[], std::slice::from_ref(&at_two), 10_000.0, by_length);
+    assert!(
+        history.block.starts_with(
+            "<session-history>\nMessages 1-1 are older than this history and are not shown. ctx_search finds them; ctx_expand(start, end) opens a range.\n## 2-10 · Starts at two\n"
+        ),
+        "{}",
+        history.block
+    );
+}
+
+/// A printed stretch that starts later sets the line's last message: the
+/// first heading is the stretch's, ahead of the summaries after it.
+#[test]
+fn a_printed_stretch_starting_later_sets_the_older_line() {
+    let rows = [summary(2, "Second"), summary(3, "Third")];
+    let due = [stretch(2, [Some("Stretch text"), None, None, Some("Cue")])];
+    let history = attempt(&due, &rows, 10_000.0, by_length);
+    assert_eq!(history.printed_stretches.len(), 1);
+    assert!(
+        history.block.starts_with(
+            "<session-history>\nMessages 1-10 are older than this history and are not shown. ctx_search finds them; ctx_expand(start, end) opens a range.\n## 11-20\n"
+        ),
+        "{}",
+        history.block
+    );
+}
+
+/// The line comes from its MC frame, whose only runtime marker is the last
+/// message before the block.
+#[test]
+fn the_older_line_is_its_frame_with_the_last_message_filled_in() {
+    assert_eq!(
+        crate::summary::prompts::frame(OLDER_FRAME),
+        format!("Messages 1-⟦last⟧ {OLDER_LINE_TEXT}")
+    );
+}

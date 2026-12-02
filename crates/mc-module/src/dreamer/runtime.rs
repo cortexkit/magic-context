@@ -9,6 +9,7 @@ use tokio::task::{AbortHandle, JoinError};
 /// can make progress concurrently without using the session workers.
 pub fn build() -> std::io::Result<Runtime> {
     Builder::new_multi_thread()
+        .on_thread_start(crate::thread_protection::runtime_thread_start)
         .worker_threads(2)
         .thread_name("ck-mc-dreamer")
         .enable_all()

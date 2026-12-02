@@ -63,6 +63,11 @@ impl Health {
         usize::from(self.gate.join_held())
     }
 
+    /// Sharing is held because Entorhinal's join history cannot be read.
+    pub(crate) fn join_history_unreadable(&self) -> bool {
+        self.gate.join_history_unreadable()
+    }
+
     /// The loop is the only writer. Never hold the snapshot lock across SQL,
     /// and cap the read rate even during catch-up or repeated local writes.
     pub(super) fn refresh(&self, db: &ContextDb) {

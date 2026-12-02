@@ -537,6 +537,9 @@ impl AppRead {
         std::thread::Builder::new()
             .name("mc-app-read".into())
             .spawn(move || {
+                // No caller waits on this thread's start, so it has no way to
+                // report a failure.
+                crate::thread_protection::protect_or_abort("app read");
                 let store_expected = store.is_some();
                 let store = store.and_then(|path| {
                     Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()

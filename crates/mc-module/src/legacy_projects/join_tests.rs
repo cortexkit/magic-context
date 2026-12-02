@@ -89,7 +89,7 @@ fn fleet_join_settle_scan_finds_a_row_inserted_behind_the_walk() {
     let other = Connection::open(&path).unwrap();
     other.execute("INSERT INTO notes (id, type, content, project_path, created_at, updated_at) VALUES (10, 'smart', 'first', ?1, 1, 1)", [OLD]).unwrap();
     let stamp = join();
-    let mut movement = joins::Move::new(&db, &stamp).unwrap();
+    let mut movement = joins::Move::new(&db, std::slice::from_ref(&stamp)).unwrap();
     assert!(matches!(
         db.with_connection(|conn| movement.step(conn, 1)).unwrap(),
         joins::Step::Moved { .. }
@@ -191,7 +191,7 @@ fn fleet_join_generic_rows_advance_the_wake_revision_once_per_batch() {
         crate::memory_changed::revision(conn).unwrap()
     });
     let stamp = join();
-    let mut movement = joins::Move::new(&db, &stamp).unwrap();
+    let mut movement = joins::Move::new(&db, std::slice::from_ref(&stamp)).unwrap();
     db.with_connection(|conn| {
         assert!(matches!(
             movement.step(conn, 2).unwrap(),

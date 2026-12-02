@@ -258,7 +258,7 @@ fn every_rust_file(dir: &Path, files: &mut Vec<PathBuf>) {
 /// or through a link), so every existing file is known by the walk's
 /// spelling of the same real file: two spellings of one file are one file,
 /// and the set comes back in the walk's spelling.
-fn test_only_files(src: &Path) -> BTreeSet<PathBuf> {
+pub(crate) fn test_only_files(src: &Path) -> BTreeSet<PathBuf> {
     let mut files = Vec::new();
     every_rust_file(src, &mut files);
     let spelled: BTreeMap<PathBuf, PathBuf> = files
