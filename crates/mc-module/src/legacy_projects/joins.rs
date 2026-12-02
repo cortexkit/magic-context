@@ -14,6 +14,10 @@ use crate::replica::join_history::{self, FinishedJoin, JoinHistoryReader};
 use crate::replica::join_outbox;
 use crate::replica::join_status::{IdChange, Kind};
 
+#[cfg(test)]
+#[path = "r2_joins_perf.rs"]
+mod perf_tests;
+
 fn key(join: &FinishedJoin) -> String {
     format!(
         "hub_join_applied_seq:{:019}/{}/{}",
@@ -130,17 +134,6 @@ impl<'a> Move<'a> {
     }
 
     fn step_with(
-        &mut self,
-        conn: &mut Connection,
-        fixed_limit: Option<usize>,
-        before_marker: impl FnOnce(),
-    ) -> rusqlite::Result<Step> {
-        crate::agent_data::journal::while_stable(|| {
-            self.step_locked(conn, fixed_limit, before_marker)
-        })
-    }
-
-    fn step_locked(
         &mut self,
         conn: &mut Connection,
         fixed_limit: Option<usize>,

@@ -38,6 +38,8 @@ mod samples;
 
 #[path = "agent-restore-review-1-1202-tests.rs"]
 mod archive_review;
+#[path = "r2_baseline.rs"]
+mod baseline_tests;
 #[path = "restore_tests.rs"]
 mod restore;
 
@@ -420,6 +422,17 @@ impl Machine {
         snapshot::fingerprint(&self.conn(), HARNESS, session).unwrap()
     }
 
+    fn marked_fingerprint(&self, session: &str) -> String {
+        snapshot::fingerprint_for(
+            &self.conn(),
+            HARNESS,
+            session,
+            snapshot::BaselineForm::ProjectNeutral,
+        )
+        .unwrap()
+        .digest
+    }
+
     fn gate(&self, session: &str) -> Result<(), &'static str> {
         self.module
             .journal()
@@ -664,7 +677,7 @@ async fn a_move_installs_the_session_and_a_move_back_replaces_the_hidden_rows() 
     assert_eq!(b.fingerprint("s1"), before);
     assert_eq!(b.gate("s1"), Ok(()));
     let entry = b.entry("s1").unwrap();
-    assert_eq!(entry.baseline, Some(before.digest.clone()));
+    assert_eq!(entry.baseline, Some(a.marked_fingerprint("s1")));
     assert_eq!((entry.moving, entry.released), (None, None));
     assert_eq!(facts(&b.conn(), "pub-s1"), [waiting(0), applied(1)]);
     assert_eq!(
@@ -696,7 +709,7 @@ async fn a_move_installs_the_session_and_a_move_back_replaces_the_hidden_rows() 
     assert_eq!(facts(&a.conn(), "pub-s1"), [waiting(0), applied(1)]);
     assert_eq!(commit_orders(&a.conn()), [("pub-s1".to_owned(), 1)]);
     let entry = a.entry("s1").unwrap();
-    assert_eq!(entry.baseline, Some(before.digest));
+    assert_eq!(entry.baseline, Some(a.marked_fingerprint("s1")));
     assert_eq!(entry.released, None);
 }
 
@@ -1047,7 +1060,7 @@ async fn an_install_cut_short_is_finished_by_a_repeat_and_never_aborted() {
     assert_eq!(b.status(CUT).await, "activated");
     assert_eq!(facts(&b.conn(), "pub-s1"), [waiting(0), applied(1)]);
     let entry = b.entry("s1").unwrap();
-    assert_eq!(entry.baseline, Some(a.fingerprint("s1").digest));
+    assert_eq!(entry.baseline, Some(a.marked_fingerprint("s1")));
     assert_eq!(entry.moving, None);
     assert!(b.module.journal().contents().unwrap().cuts[CUT]
         .activate_request
@@ -1223,7 +1236,7 @@ async fn a_cut_of_two_sessions_installs_both() {
         assert_eq!(b.fingerprint(session), a.fingerprint(session), "{session}");
         assert_eq!(
             b.entry(session).unwrap().baseline,
-            Some(a.fingerprint(session).digest)
+            Some(a.marked_fingerprint(session))
         );
         assert_eq!(
             facts(&b.conn(), &format!("pub-{session}")),
@@ -1452,7 +1465,7 @@ async fn a_broca_session_moves_to_a_machine_whose_entorhinal_does_not_bind_it_ye
     assert_eq!(b.broca_gate("s1"), Ok(()));
     assert_eq!(
         b.broca_entry("s1").unwrap().baseline,
-        Some(before.digest.clone())
+        Some(a.marked_fingerprint("s1"))
     );
 
     // Entorhinal binds the ref once the move is activated. The first
@@ -1469,7 +1482,7 @@ async fn a_broca_session_moves_to_a_machine_whose_entorhinal_does_not_bind_it_ye
     assert_eq!(a.fingerprint("s1"), before);
     let entry = a.broca_entry("s1").unwrap();
     assert_eq!((entry.moving, entry.released), (None, None));
-    assert_eq!(entry.baseline, Some(before.digest));
+    assert_eq!(entry.baseline, Some(a.marked_fingerprint("s1")));
     assert_eq!(b.broca_gate("s1"), Err(SESSION_MOVED));
 }
 

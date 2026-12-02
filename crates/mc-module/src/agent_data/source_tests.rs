@@ -1010,8 +1010,10 @@ async fn export_admits_the_snapshot_in_pages_and_resumes_from_what_the_door_hold
         );
         assert_eq!(door.streams[&session_ref], bytes);
     }
-    let header = snapshot::decode(&bytes).unwrap().header;
-    assert_eq!(baseline(&f), Some(header.body_sha256));
+    assert_eq!(
+        baseline(&f),
+        Some(snapshot::export_baseline(&bytes).unwrap())
+    );
     assert_eq!(f.status(CUT).await, "exported");
     // A repeat replays the reply and admits nothing again.
     assert_eq!(f.export(CUT, &["s1"]).await.unwrap(), reply);

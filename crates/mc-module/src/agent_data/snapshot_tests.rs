@@ -684,7 +684,8 @@ fn a_move_back_replaces_the_hidden_rows_and_drops_a_decided_publication() {
     assert_eq!(back.header.rows["memory_publications"], 1);
 
     let incoming = snapshot::decode(&back.bytes).unwrap();
-    let local = snapshot::local(&mut original, &incoming, false).unwrap();
+    let local =
+        snapshot::local(&mut original, &incoming, false, snapshot::BaselineForm::Raw).unwrap();
     assert_eq!(local.colliding, 0, "the hidden copy is the session's own");
     assert_eq!(local.fingerprint.digest, first.header.body_sha256);
     install(&mut original, &back, "cut-2");
@@ -972,7 +973,8 @@ fn rows_outside_the_selection_that_hold_an_installed_key_are_local() {
     let incoming = snapshot::decode(&read(&mut source).bytes).unwrap();
 
     let mut receiver = store(dir.path(), "receiver.db");
-    let empty = snapshot::local(&mut receiver, &incoming, false).unwrap();
+    let empty =
+        snapshot::local(&mut receiver, &incoming, false, snapshot::BaselineForm::Raw).unwrap();
     assert!(!empty.any());
 
     // Another harness's summary under the same session id and sequence.
@@ -981,7 +983,8 @@ fn rows_outside_the_selection_that_hold_an_installed_key_are_local() {
     compartment(&receiver, SESSION, "opencode", 9);
     // A publication id already present, outside the session's selection.
     publication(&receiver, "pub-4", "s7", Some(1), "published");
-    let local = snapshot::local(&mut receiver, &incoming, false).unwrap();
+    let local =
+        snapshot::local(&mut receiver, &incoming, false, snapshot::BaselineForm::Raw).unwrap();
     assert_eq!(local.fingerprint.rows, 0);
     assert_eq!(
         local.colliding, 3,

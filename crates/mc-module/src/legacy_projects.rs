@@ -42,9 +42,12 @@ mod key;
 mod memories;
 mod pace;
 mod pool;
-mod session_holds;
 mod store;
-pub(crate) use store::keys_with_rows;
+pub(crate) use store::{keys_with_rows, PROJECT_COLUMNS};
+
+pub(crate) fn is_legacy_key(project: &str) -> bool {
+    project.starts_with("git:") || project.starts_with("dir:")
+}
 
 #[cfg(test)]
 pub(crate) fn move_legacy_project_for_test(db: &ContextDb, from: &str, to: &str) {
@@ -457,9 +460,24 @@ pub struct Wake {
     known: Mutex<HashSet<String>>,
     notify: Notify,
     join_notify: Notify,
+    installed: Notify,
+    #[cfg(test)]
+    active_round_completed: Notify,
 }
 
 impl Wake {
+    /// An install can add an old key after the last round settled all keys.
+    pub(crate) fn installed_legacy_rows(&self) {
+        self.installed.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn install_woke(&self, within: Duration) -> bool {
+        tokio::time::timeout(within, self.installed.notified())
+            .await
+            .is_ok()
+    }
+
     /// A Setup stamped `project` on its route.
     pub(crate) fn saw(&self, project: &str) {
         if project.starts_with("pj-")
@@ -509,14 +527,35 @@ pub(crate) async fn run<C: RunnerClient>(client: &C, db: Arc<ContextDb>, wake: A
                 BACKSTOP
             }
         };
+        #[cfg(test)]
+        wake.active_round_completed.notify_one();
         tokio::select! {
             () = tokio::time::sleep(pause) => {}
             () = wake.notify.notified() => {}
+            () = wake.installed.notified() => {
+                // The registry can be unchanged even though the store now
+                // has more rows to re-key with that registry.
+                mover.seen = None;
+                retry = RETRY_FIRST;
+            }
         }
     }
     tracing::info!(
         "ck-mc: no legacy project rows are left; no more legacy project rounds this run"
     );
+}
+
+/// Once the old-key scan has settled, stay idle until an install adds more
+/// work. This does not poll the store or schedule another fleet join pass.
+pub(crate) async fn run_for_installs<C: RunnerClient>(
+    client: &C,
+    db: Arc<ContextDb>,
+    wake: Arc<Wake>,
+) {
+    loop {
+        run(client, Arc::clone(&db), Arc::clone(&wake)).await;
+        wake.installed.notified().await;
+    }
 }
 
 /// The pause before the next try, and the one after it.

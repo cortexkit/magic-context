@@ -699,6 +699,38 @@ async fn describe_omits_formats_when_a_ready_runner_has_no_local_store() {
 }
 
 #[tokio::test]
+async fn describe_warns_once_per_unreadable_store_episode_with_a_reason() {
+    let (_directory, host) = Stand::with_store();
+    let path = host.db.as_ref().unwrap();
+    let offline = path.with_extension("offline");
+    let service = Service::new(true);
+    let query = || call(&service, &host, contract::ops::DESCRIBE, json!({}));
+    let capture = crate::test_log::capture();
+    for _ in 0..2 {
+        std::fs::rename(path, &offline).unwrap();
+        for _ in 0..2 {
+            let reply = query().await.unwrap();
+            assert_eq!(reply["ref_kinds"], json!([]));
+            assert!(reply.get("formats").is_none());
+        }
+        std::fs::rename(&offline, path).unwrap();
+        assert!(query().await.unwrap().get("formats").is_some());
+    }
+    let lines = capture.text();
+    let warnings: Vec<_> = lines
+        .lines()
+        .filter(|line| line.contains("the context.db version could not be read"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{lines}");
+    assert!(
+        warnings
+            .iter()
+            .all(|line| line.contains("WARN") && line.contains("reason=")),
+        "{lines}"
+    );
+}
+
+#[tokio::test]
 async fn busy_reply_bytes_still_omit_detail_for_idle_and_busy_refs() {
     let host = Stand::new(Journal::in_memory());
     for session in ["s1", "s2"] {

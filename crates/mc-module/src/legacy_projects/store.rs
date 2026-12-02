@@ -11,7 +11,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 /// `project_identity` are the ones the 0.49 merge re-keyed; `project_id` is
 /// the module's own (`memory_observations`). `memories` is keyed by `level`
 /// and `owner_id` and is handled on its own (see the `memories` module).
-pub(super) const PROJECT_COLUMNS: &[&str] = &["project_path", "project_identity", "project_id"];
+pub(crate) const PROJECT_COLUMNS: &[&str] = &["project_path", "project_identity", "project_id"];
 
 /// Full-text tables, their shadow tables and their rowid maps mirror another
 /// table through triggers, so they follow when that table changes.
@@ -632,12 +632,6 @@ pub(super) fn copy_row<'a>(
 
 /// Every 0.49 legacy key that still has rows in a table this move handles.
 pub(crate) fn keys_with_rows(conn: &Connection) -> rusqlite::Result<BTreeSet<String>> {
-    let holds = super::session_holds::Holds::read(conn);
-    if matches!(holds, super::session_holds::Holds::Unreadable) {
-        // Keep polling after a bad journal rather than settling a scan in
-        // which every chat row is provisionally ineligible.
-        return Err(rusqlite::Error::InvalidQuery);
-    }
     let mut keys: BTreeSet<String> = conn
         .prepare(&format!(
             "SELECT DISTINCT owner_id FROM memories WHERE level = 'project' AND {}",
@@ -648,11 +642,10 @@ pub(crate) fn keys_with_rows(conn: &Connection) -> rusqlite::Result<BTreeSet<Str
     for table in discover(conn)? {
         let found: Vec<String> = conn
             .prepare(&format!(
-                "SELECT DISTINCT {column} FROM {name} WHERE {range} AND ({eligible})",
+                "SELECT DISTINCT {column} FROM {name} WHERE {range}",
                 column = quoted(&table.column),
                 name = quoted(&table.name),
-                range = legacy_range(&table.column),
-                eligible = holds.eligible(&table),
+                range = legacy_range(&table.column)
             ))?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;

@@ -40,18 +40,6 @@ pub fn path(context_db: &Path) -> PathBuf {
     folder(context_db).join("journal.json")
 }
 
-/// A project re-key batch and a journal change are ordered in this process.
-/// If the batch wins, the later freeze exports the new keys; if the freeze
-/// wins, the batch sees the hold and won't change those rows. This guard
-/// never spans asynchronous work or waits for a session worker.
-pub(crate) fn while_stable<T>(run: impl FnOnce() -> T) -> T {
-    static WRITES: Mutex<()> = Mutex::new(());
-    let _locked = WRITES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    run()
-}
-
 /// Everything the journal holds. Unknown fields make the file unreadable on
 /// purpose, for the same reason as an unknown format.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,8 +200,8 @@ pub struct SessionEntry {
     /// refuses the session with the destination it had before.
     #[serde(default)]
     pub released: Option<Released>,
-    /// The digest of the session's snapshot body at its last move, which
-    /// tells a later move back whether the rows here changed since.
+    /// The fingerprint at the last export or install. A marked digest
+    /// ignores project ids; an unmarked digest is the raw snapshot body hash.
     #[serde(default)]
     pub baseline: Option<String>,
 }
@@ -473,13 +461,6 @@ impl Journal {
     /// Validate and edit under one lock; a refused edit must leave neither
     /// a receipt nor a tentative change to the session gate.
     pub(crate) fn try_change<R, E>(
-        &self,
-        edit: impl FnOnce(&mut Contents) -> Result<R, E>,
-    ) -> Result<Result<R, E>, ChangeError> {
-        while_stable(|| self.try_change_locked(edit))
-    }
-
-    fn try_change_locked<R, E>(
         &self,
         edit: impl FnOnce(&mut Contents) -> Result<R, E>,
     ) -> Result<Result<R, E>, ChangeError> {

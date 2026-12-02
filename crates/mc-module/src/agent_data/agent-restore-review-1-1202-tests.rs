@@ -6,6 +6,9 @@ use super::restore::{
     RESTORE_AGAIN,
 };
 use super::*;
+
+#[path = "r2_interleavings.rs"]
+mod interleavings;
 use crate::agent_data::crash::{self, Mode, Plan};
 use crate::agent_data::formats::{self, TestShapes};
 use crate::context_db::SCHEMA_VERSION;
@@ -568,6 +571,9 @@ async fn audit_q2_older_archive_over_newer_leaves_decided_publications_and_newer
     fact(&a.conn(), "pub-s1-later", 0, "applied", None);
     publication(&a.conn(), "pub-s1-waiting", "s1", PROJECT);
     fact(&a.conn(), "pub-s1-waiting", 0, "retryable", None);
+    a.conn().execute_batch("INSERT INTO memory_stage_attempts
+       (stage_key,project_path,publication_id,run_attempt,stage,session_id,harness,carrier,state,request_json,started_at)
+       VALUES ('later turn two','git:proj','pub-s1-waiting',2,'turn_two','s1','pi','ck-mc','replied','{}',1);").unwrap();
     a.conn().execute_batch("INSERT INTO memory_fact_blocks(publication_id,source_session_id,start_ordinal,end_ordinal,role,parts_json,joined_text)
       VALUES ('pub-s1-waiting','s1',2,2,'user','[]','discarded');
       INSERT INTO memory_fact_block_links(fact_id,block_id)
@@ -926,7 +932,8 @@ async fn a_completed_competing_cut_cannot_be_overwritten_by_stale_staging() {
     assert!(!source::cut_folder(&a.db, RESTORE).exists());
 }
 
-/// Fleet join skips a closed copy; restore maps the file to the joined id.
+/// Fleet join re-keys the closed copy and its project records; the restore
+/// sees its content at the cut and installs using the joined id.
 #[tokio::test]
 async fn audit_q2_hub_join_rekey_mutates_hidden_archived_rows_and_blocks_restore() {
     let old_proj = "pj-0000000000000001";
@@ -939,15 +946,49 @@ async fn audit_q2_hub_join_rekey_mutates_hidden_archived_rows_and_blocks_restore
             [old_proj],
         )
         .unwrap();
+    a.conn().execute_batch(&format!(
+        "INSERT INTO primer_candidates(project_path,harness,session_id,question,normalized_question,source_message_time,created_at)
+          VALUES ('{old_proj}','pi','s1','why?','why?',1,1);
+         INSERT INTO memory_decision_receipts(decision_key,project_path,fact_id,receipt_json,resolved_at)
+          SELECT 'previous decision','{old_proj}',id,'{{}}',2 FROM memory_pending_facts WHERE fact_index=1;
+         INSERT INTO notes(type,status,content,session_id,project_path,created_at,updated_at,harness)
+          VALUES ('smart','active','project note','s1','{old_proj}',1,1,'pi');
+         INSERT INTO memory_activity_ledger(project_path,publication_id,compartment_id,committed_at)
+          SELECT '{old_proj}','pub-s1',MIN(id),1 FROM compartments;"
+    )).unwrap();
     a.archive(ARCHIVED, &["s1"]).await;
     restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
     assert_eq!(a.diverged(RESTORE, &["s1"]).await.unwrap(), ["at_cut"]);
     let before = a.fingerprint("s1").digest;
+    let marked = a.marked_fingerprint("s1");
 
     let context_db = a.module.inner.db.as_ref().unwrap();
     crate::legacy_projects::joins::apply_project_join_for_test(context_db, old_proj, new_proj);
 
-    assert_eq!(a.fingerprint("s1").digest, before);
+    assert_ne!(a.fingerprint("s1").digest, before);
+    assert_eq!(a.marked_fingerprint("s1"), marked);
+    for table in [
+        "primer_candidates",
+        "memory_decision_receipts",
+        "notes",
+        "memory_activity_ledger",
+    ] {
+        assert_eq!(
+            count(
+                &a.conn(),
+                &format!("SELECT count(*) FROM {table} WHERE project_path = '{old_proj}'")
+            ),
+            0,
+            "{table}"
+        );
+        assert!(
+            count(
+                &a.conn(),
+                &format!("SELECT count(*) FROM {table} WHERE project_path = '{new_proj}'")
+            ) > 0,
+            "{table}"
+        );
+    }
     assert_eq!(
         crate::legacy_projects::joins::project_aliases(&a.conn())
             .unwrap()
@@ -991,7 +1032,7 @@ async fn audit_q2_hub_join_rekey_mutates_hidden_archived_rows_and_blocks_restore
 async fn fleet_join_and_archive_freeze_preserve_the_exported_baseline_in_both_orders() {
     let old = "pj-0000000000000001";
     let new = "pj-0000000000000002";
-    for (point, expected) in [("prepare ready to freeze", new), ("prepare frozen", old)] {
+    for point in ["prepare ready to freeze", "prepare frozen"] {
         let (a, _) = machines(&["s1"]);
         seed(&a.conn(), "s1", old);
         a.conn()
@@ -1017,7 +1058,7 @@ async fn fleet_join_and_archive_freeze_preserve_the_exported_baseline_in_both_or
                 .unwrap()
                 .baseline
                 .as_deref(),
-            Some(a.fingerprint("s1").digest.as_str())
+            Some(a.marked_fingerprint("s1").as_str())
         );
         assert_eq!(
             a.conn()
@@ -1027,7 +1068,7 @@ async fn fleet_join_and_archive_freeze_preserve_the_exported_baseline_in_both_or
                     |r| r.get::<_, String>(0)
                 )
                 .unwrap(),
-            expected
+            new
         );
     }
 }
@@ -1042,13 +1083,20 @@ async fn moving_back_maps_closed_project_rows_before_the_chat_is_served() {
         .execute("UPDATE memory_pending_facts SET project_path = ?1", [old])
         .unwrap();
     move_session(&a, &b, CUT, "machine-b").await;
-    let hidden = a.fingerprint("s1").digest;
+    let hidden = a.marked_fingerprint("s1");
     crate::legacy_projects::joins::apply_project_join_for_test(
         a.module.inner.db.as_ref().unwrap(),
         old,
         new,
     );
-    assert_eq!(a.fingerprint("s1").digest, hidden);
+    assert_eq!(a.marked_fingerprint("s1"), hidden);
+    assert_eq!(
+        count(
+            &a.conn(),
+            "SELECT count(*) FROM session_projects WHERE project_path='pj-0000000000000002'"
+        ),
+        1
+    );
     move_session(&b, &a, BACK, "machine-a").await;
     assert_eq!(a.gate("s1"), Ok(()));
     let journal = a.module.journal().contents().unwrap();
@@ -1058,7 +1106,7 @@ async fn moving_back_maps_closed_project_rows_before_the_chat_is_served() {
             .unwrap()
             .baseline
             .as_deref(),
-        Some(a.fingerprint("s1").digest.as_str())
+        Some(a.marked_fingerprint("s1").as_str())
     );
     assert_eq!(
         a.conn()
@@ -1073,24 +1121,29 @@ async fn moving_back_maps_closed_project_rows_before_the_chat_is_served() {
 }
 
 #[tokio::test]
-async fn legacy_mover_leaves_a_closed_chat_out_of_its_batches_and_leftover_scan() {
+async fn legacy_mover_rekeys_both_open_and_closed_chats_and_settles() {
     let (a, _) = machines(&["s1", "s2"]);
     seed(&a.conn(), "s1", PROJECT);
     seed(&a.conn(), "s2", PROJECT);
     a.archive(ARCHIVED, &["s1"]).await;
-    let before = a.fingerprint("s1").digest;
+    let before = a.marked_fingerprint("s1");
     let db = a.module.inner.db.as_ref().unwrap();
     crate::legacy_projects::move_legacy_project_for_test(db, PROJECT, "pj-0000000000000002");
-    assert_eq!(a.fingerprint("s1").digest, before);
-    assert_eq!(count(&a.conn(), "SELECT count(*) FROM session_projects WHERE session_id='s2' AND project_path LIKE 'pj-%'"), 1);
-    assert!(
-        db.legacy_project_keys().unwrap().is_empty(),
-        "closed rows are not unfinished work"
+    assert_eq!(a.marked_fingerprint("s1"), before);
+    assert_eq!(
+        count(
+            &a.conn(),
+            "SELECT count(*) FROM session_projects WHERE project_path='pj-0000000000000002'"
+        ),
+        2
     );
+    assert!(db.legacy_project_keys().unwrap().is_empty());
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    assert_eq!(a.diverged(RESTORE, &["s1"]).await.unwrap(), ["at_cut"]);
 }
 
 #[tokio::test]
-async fn unreadable_move_journal_holds_chat_rows_and_logs_only_transitions() {
+async fn r2_unreadable_journal_join_marker_and_recovery() {
     let old = "pj-0000000000000001";
     let new = "pj-0000000000000002";
     let (a, _) = machines(&["s1"]);
@@ -1099,26 +1152,22 @@ async fn unreadable_move_journal_holds_chat_rows_and_logs_only_transitions() {
     std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
     std::fs::write(&journal, "not a journal").unwrap();
     let db = a.module.inner.db.as_ref().unwrap();
-    let log = crate::test_log::capture();
-    for _ in 0..2 {
-        crate::legacy_projects::joins::apply_project_join_for_test(db, old, new);
-        assert_eq!(count(&a.conn(), "SELECT count(*) FROM session_projects WHERE session_id='s1' AND project_path='pj-0000000000000001'"), 1);
-    }
-    std::fs::remove_file(journal).unwrap();
     crate::legacy_projects::joins::apply_project_join_for_test(db, old, new);
     assert_eq!(count(&a.conn(), "SELECT count(*) FROM session_projects WHERE session_id='s1' AND project_path='pj-0000000000000002'"), 1);
-    let lines = log.text();
     assert_eq!(
-        lines.matches("project re-keying leaves chat rows").count(),
-        1,
-        "{lines}"
+        crate::legacy_projects::joins::project_aliases(&a.conn())
+            .unwrap()
+            .get(old)
+            .map(String::as_str),
+        Some(new)
     );
+    assert_eq!(std::fs::read(&journal).unwrap(), b"not a journal");
+    assert!(db.legacy_project_keys().is_ok());
+    assert_eq!(a.gate("s1"), Ok(()));
+    let startup = Journal::load(journal);
     assert_eq!(
-        lines
-            .matches("project re-keying of open chats may resume")
-            .count(),
-        1,
-        "{lines}"
+        startup.gate().check(&key("s1")).unwrap_err().code,
+        SESSION_MOVING
     );
 }
 
@@ -1442,6 +1491,53 @@ async fn audit_q4_journal_0_4_0_reads_all_uncovered_restore_states() {
         .await
         .unwrap();
     assert_journal_0_4_0_compatible(&a, "mismatch-log activated");
+}
+
+#[tokio::test]
+async fn the_previous_journal_reader_decodes_a_marked_baseline_but_compares_it_as_raw() {
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    a.archive(ARCHIVED, &["s1"]).await;
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    assert_journal_0_4_0_compatible(&a, "marked baseline");
+    let old: journal_0_4_0::Contents = serde_json::from_slice(&a.journal_bytes()).unwrap();
+    let saved = old.sessions[0].baseline.as_deref();
+    assert_eq!(saved, Some(a.marked_fingerprint("s1").as_str()));
+    // The older module always compared a raw body digest. The journal
+    // was readable but the old comparison cannot match the marker.
+    let local = snapshot::Local {
+        fingerprint: a.fingerprint("s1"),
+        colliding: 0,
+    };
+    assert_eq!(
+        receiver::verdict(&local, saved),
+        cortexkit_role_agent_data::diverged::DivergedState::Advanced
+    );
+    assert_eq!(a.diverged(RESTORE, &["s1"]).await.unwrap(), ["at_cut"]);
+    a.conn().execute_batch("PRAGMA foreign_keys=OFF;
+      DELETE FROM memory_pending_facts; DELETE FROM memory_stage_attempts; DELETE FROM memory_publications;
+      DELETE FROM notes; DELETE FROM compartments; DELETE FROM session_projects;").unwrap();
+    let local = snapshot::Local {
+        fingerprint: a.fingerprint("s1"),
+        colliding: 0,
+    };
+    assert_eq!(local.fingerprint.rows, 0);
+    assert_eq!(
+        receiver::verdict(&local, saved),
+        cortexkit_role_agent_data::diverged::DivergedState::AtCut
+    );
+    let (reply, logs) = crate::test_log::logged_async(a.diverged(RESTORE, &["s1"])).await;
+    assert_eq!(reply.unwrap(), ["at_cut"]);
+    assert_eq!(
+        logs.matches("a recorded move baseline but no local rows to lose")
+            .count(),
+        1,
+        "{logs}"
+    );
+    assert!(
+        logs.contains("INFO") && logs.contains("s1") && logs.contains(RESTORE),
+        "{logs}"
+    );
 }
 
 /// A runner alone is not enough: a live store of this version must also

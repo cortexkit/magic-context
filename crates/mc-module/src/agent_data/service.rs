@@ -23,7 +23,10 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
 use contract::describe::{sync_class, DescribeReply, Store};
@@ -116,6 +119,9 @@ pub trait Host: Send + Sync {
     /// Delete every row `sessions.db` holds for the session, in one
     /// transaction.
     fn clear_state(&self, session: &SessionRef) -> Result<(), String>;
+
+    /// An installed archive or move brought in rows a legacy key still owns.
+    fn wake_legacy_projects(&self) {}
     /// One call to Engram's session door, given at most `deadline`: the
     /// reply's `result`, or the door's refusal.
     fn door(
@@ -193,11 +199,13 @@ pub(crate) enum After {
     Remove(PathBuf),
     /// Say that a session a move installed here is served again.
     Activated(SessionRef, String),
+    LegacyProjectRows,
 }
 
 fn carry_out<H: Host>(host: &H, after: Vec<After>) {
     for step in after {
         match step {
+            After::LegacyProjectRows => host.wake_legacy_projects(),
             After::Resume(session) => host.resume(&session),
             After::Forget(session, cut) => {
                 tracing::info!(
@@ -235,6 +243,7 @@ pub struct Service {
     enabled: bool,
     archive_releases: bool,
     locks: CutLocks,
+    store_version_unreadable: AtomicBool,
 }
 
 impl Service {
@@ -247,6 +256,7 @@ impl Service {
             enabled,
             archive_releases,
             locks: CutLocks::default(),
+            store_version_unreadable: AtomicBool::new(false),
         }
     }
 
@@ -290,7 +300,9 @@ impl Service {
                 )
             });
         let answer = match &request {
-            Request::Describe(_) => describe(host, self.archive_releases).await,
+            Request::Describe(_) => {
+                describe(host, self.archive_releases, &self.store_version_unreadable).await
+            }
             Request::Busy(busy) => super::busy::busy(host, &busy.refs).await,
             Request::Status(status) => status_reply(host.journal(), status.cut_id.as_str()),
             Request::Diverged(diverged) => {
@@ -657,7 +669,11 @@ fn allowed(op: Op, refusal: ErrorBody) -> ErrorBody {
 /// declared, the reply also says which snapshot formats this build writes
 /// and reads ([`super::formats`]), so Entorhinal can refuse a restore of a
 /// file this build cannot install before anything is frozen.
-async fn describe<H: Host>(host: &H, archive_releases: bool) -> Result<Vec<u8>, ErrorBody> {
+async fn describe<H: Host>(
+    host: &H,
+    archive_releases: bool,
+    unreadable: &AtomicBool,
+) -> Result<Vec<u8>, ErrorBody> {
     let providers = match tokio::time::timeout(
         CATALOG_BUDGET,
         host.ready_participants(contract::PROVIDES),
@@ -685,16 +701,26 @@ async fn describe<H: Host>(host: &H, archive_releases: bool) -> Result<Vec<u8>, 
         .map(|(kind, _)| (*kind).to_owned())
         .collect();
     if !ref_kinds.is_empty() {
-        let ready = if let Some(db) = host.context_db() {
+        let version = if let Some(db) = host.context_db() {
             super::source::blocking(&db, |conn| {
-                Ok(crate::context_db::live_schema_version(conn)
-                    .map_err(|error| error.to_string())?
-                    == i64::from(crate::context_db::SCHEMA_VERSION))
+                crate::context_db::live_schema_version(conn).map_err(|error| error.to_string())
             })
             .await
-            .unwrap_or(false)
+            .map_err(|error| error.message)
         } else {
-            false
+            Err("context.db is not open".into())
+        };
+        let ready = match version {
+            Ok(version) => {
+                unreadable.store(false, Ordering::Relaxed);
+                version == i64::from(crate::context_db::SCHEMA_VERSION)
+            }
+            Err(reason) => {
+                if !unreadable.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(%reason, "ck-mc: agent-data describe declares no ref kinds because the context.db version could not be read");
+                }
+                false
+            }
         };
         if !ready {
             ref_kinds.clear();

@@ -22,7 +22,7 @@ use rusqlite::{params, params_from_iter, Connection, ToSql};
 use serde_json::{json, Map, Value};
 
 use super::moved::{self, Install, Mark, Reassigned, Scope, SessionKey, Table, MOVED, NOT_MOVED};
-use super::snapshot::{quoted, scope_sql, sha256_hex, stored, table_scope_sql, Snapshot};
+use super::snapshot::{quoted, scope_sql, stored, table_scope_sql, BaselineForm, Snapshot};
 use crate::move_batches::{self, Plan};
 
 /// The key the install's plan and progress are saved under.
@@ -44,52 +44,101 @@ impl Mode {
     }
 }
 
-/// Stage the install of `incoming` for `cut` and apply it.
+/// Stage an install directly in tests that exercise the write plan.
+#[cfg(test)]
 pub(super) fn stage(
     conn: &mut Connection,
     incoming: &Snapshot,
     cut: &str,
     mode: Mode,
 ) -> Result<(), String> {
-    let aliases = project_aliases(conn)?;
-    let steps = plan_steps(conn, incoming, cut, mode, &aliases)?;
-    let plan = Plan::default();
-    for step in &steps {
-        plan.phase(&step.phase);
-        let args: Vec<&dyn ToSql> = step.args.iter().map(|arg| arg as &dyn ToSql).collect();
-        plan.execute(&step.sql, &args)
-            .map_err(|error| error.to_string())?;
-    }
-    let header = &incoming.header;
-    let mut record = json!({"cut": cut, "harness": header.harness, "session": header.session});
-    if let Some(baseline) = mapped_baseline(incoming, &aliases) {
-        // The plan must remember what it installed, not treat unrelated
-        // writes after an interrupted install as part of the incoming cut.
-        record["baseline"] = baseline.into();
-    }
-    plan.stage(conn, &key(cut, &header.harness, &header.session), record)
+    prepare(conn, incoming, cut, mode)?.stage(conn)
 }
 
-fn mapped_baseline(incoming: &Snapshot, aliases: &HashMap<String, String>) -> Option<String> {
-    let mapped = |value: &Value| value.as_str().and_then(|id| aliases.get(id));
-    if !incoming
-        .rows
-        .tables
-        .iter()
-        .flatten()
-        .any(|row| row.get("project_path").is_some_and(|p| mapped(p).is_some()))
-    {
-        return None;
+/// The statements the trial exercises are the ones activation stages.
+pub(super) struct InstallPlan {
+    pub steps: Vec<Step>,
+    cut: String,
+    harness: String,
+    session: String,
+    pub legacy_key: bool,
+    raw_fallback: Option<String>,
+}
+
+impl InstallPlan {
+    pub fn stage(self, conn: &mut Connection) -> Result<(), String> {
+        let plan = Plan::default();
+        for step in self.steps {
+            plan.phase(&step.phase);
+            let args: Vec<&dyn ToSql> = step.args.iter().map(|arg| arg as &dyn ToSql).collect();
+            plan.execute(&step.sql, &args)
+                .map_err(|error| error.to_string())?;
+        }
+        let key = key(&self.cut, &self.harness, &self.session);
+        let mut record = json!({"cut": self.cut, "harness": self.harness, "session": self.session});
+        if let Some(raw) = self.raw_fallback {
+            record["baseline"] = raw.into();
+        }
+        plan.stage(conn, &key, record)
     }
-    let mut rows = incoming.rows.clone();
-    for row in rows.tables.iter_mut().flatten() {
-        if let Some(project) = row.get_mut("project_path") {
-            if let Some(canonical) = mapped(project) {
-                *project = Value::String(canonical.clone());
+}
+
+pub(super) fn prepare(
+    conn: &Connection,
+    incoming: &Snapshot,
+    cut: &str,
+    mode: Mode,
+) -> Result<InstallPlan, String> {
+    prepare_recovery(conn, incoming, cut, mode, false)
+}
+
+pub(super) fn prepare_recovery(
+    conn: &Connection,
+    incoming: &Snapshot,
+    cut: &str,
+    mode: Mode,
+    needs_raw: bool,
+) -> Result<InstallPlan, String> {
+    let aliases = project_aliases(conn)?;
+    let steps = plan_steps(conn, incoming, cut, mode, &aliases)?;
+    let legacy_key = incoming.rows.tables.iter().flatten().any(|row| {
+        crate::legacy_projects::PROJECT_COLUMNS
+            .iter()
+            .any(|column| {
+                row.get(*column)
+                    .and_then(Value::as_str)
+                    .is_some_and(|project| {
+                        crate::legacy_projects::is_legacy_key(
+                            aliases.get(project).map_or(project, String::as_str),
+                        )
+                    })
+            })
+    });
+    let raw_fallback = if needs_raw && !aliases.is_empty() {
+        let mut rows = incoming.rows.clone();
+        let mut changed = false;
+        for row in rows.tables.iter_mut().flatten() {
+            for name in crate::legacy_projects::PROJECT_COLUMNS {
+                if let Some(field) = row.get_mut(*name) {
+                    if let Some(value) = field.as_str().and_then(|project| aliases.get(project)) {
+                        *field = Value::String(value.clone());
+                        changed = true;
+                    }
+                }
             }
         }
-    }
-    Some(sha256_hex(&rows.body()))
+        changed.then(|| rows.baseline(BaselineForm::Raw))
+    } else {
+        None
+    };
+    Ok(InstallPlan {
+        steps,
+        legacy_key,
+        cut: cut.to_owned(),
+        harness: incoming.header.harness.clone(),
+        session: incoming.header.session.clone(),
+        raw_fallback,
+    })
 }
 
 /// Apply what is left of a staged install. False when no plan is staged
@@ -100,8 +149,9 @@ pub fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
     move_batches::resume(conn, key)
 }
 
-/// The completed install's expected fingerprint, using the incoming one
-/// unless the write plan mapped one of its project ids.
+/// Older in-progress installs recorded the expected raw body digest in the
+/// write cursor if a recorded join changed a project id. Otherwise they
+/// expected the incoming snapshot's raw body digest.
 pub(super) fn done(conn: &Connection, key: &str, incoming: &str) -> Result<Option<String>, String> {
     Ok(move_batches::record(conn, key)?
         .filter(|record| record["state"] == "done")
@@ -148,6 +198,7 @@ pub(crate) struct Step {
 }
 
 /// The plan's writes, in order.
+#[cfg(test)]
 pub(super) fn steps(
     conn: &Connection,
     incoming: &Snapshot,
@@ -168,7 +219,6 @@ fn plan_steps(
     mode: Mode,
     aliases: &HashMap<String, String>,
 ) -> Result<Vec<Step>, String> {
-    check_store(conn, incoming)?;
     let harness = incoming.header.harness.as_str();
     let session = incoming.header.session.as_str();
     let mut steps = Vec::new();
@@ -377,7 +427,11 @@ fn insert(
                 let value = &row[column.name];
                 args.push(
                     match (column.name, value.as_str().and_then(|key| aliases.get(key))) {
-                        ("project_path", Some(canonical)) => SqlValue::Text(canonical.clone()),
+                        (column, Some(canonical))
+                            if crate::legacy_projects::PROJECT_COLUMNS.contains(&column) =>
+                        {
+                            SqlValue::Text(canonical.clone())
+                        }
                         _ => stored(value),
                     },
                 );

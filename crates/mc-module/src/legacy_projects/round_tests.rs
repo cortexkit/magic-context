@@ -433,6 +433,68 @@ async fn rounds_stop_once_no_legacy_rows_are_left() {
 }
 
 #[tokio::test]
+async fn an_install_wakes_the_legacy_mover_after_its_rounds_have_settled() {
+    let fixture = Fixture::new();
+    let repo = fixture.checkout("repo");
+    let client = Arc::new(entorhinal(answer(1, &[("pj-a", &[(&repo, "bound")])])));
+    let wake = Arc::<Wake>::default();
+    let log = crate::test_log::capture();
+    let task = {
+        let (db, wake, client) = (
+            Arc::clone(&fixture.db),
+            Arc::clone(&wake),
+            Arc::clone(&client),
+        );
+        tokio::spawn(async move { super::run_for_installs(client.as_ref(), db, wake).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while log.count("no legacy project rows are left") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the initial scan reaches idle");
+    assert_eq!(client.calls.load(Ordering::SeqCst), 0);
+    fixture.memory(
+        "dir:/unregistered",
+        "An unclaimed key keeps the rounds running.",
+    );
+    fixture.memory(&golden_key(), "A legacy row from a new install.");
+    wake.installed_legacy_rows();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while fixture.memories("pj-a").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the install reopens the settled scan");
+    assert_eq!(
+        fixture.memories("pj-a"),
+        vec!["A legacy row from a new install."]
+    );
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wake.active_round_completed.notified(),
+    )
+    .await
+    .unwrap();
+    fixture.memory(
+        &golden_key(),
+        "Another install with the same registry generation.",
+    );
+    wake.installed_legacy_rows();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        wake.active_round_completed.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fixture.memories("pj-a").len(), 2);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
 async fn discovery_can_finish_while_the_shared_writer_connection_is_busy() {
     let fixture = Fixture::new();
     fixture.memory(

@@ -103,10 +103,109 @@ impl Rows {
         }
         body
     }
+
+    /// A comparison digest, separate from the byte-exact digest in the wire
+    /// header. Hash it a row at a time instead of materializing another body.
+    pub(crate) fn baseline(&self, form: BaselineForm) -> String {
+        let mut digest = Sha256::new();
+        for (table, rows) in MOVED.iter().zip(&self.tables) {
+            for row in rows {
+                form.hash_row(&mut digest, table.name, row);
+            }
+        }
+        form.finish(digest)
+    }
 }
 
 fn line(table: &str, row: &Map<String, Value>) -> Vec<u8> {
     serde_jcs::to_vec(&(table, row)).expect("a row of text, integers and nulls serializes")
+}
+
+const PROJECT_NEUTRAL: &str = "project-neutral-v1:";
+const PROJECT_SLOT: &str = "<project>";
+
+#[derive(Clone, Copy)]
+pub(crate) enum BaselineForm {
+    Raw,
+    ProjectNeutral,
+}
+
+impl BaselineForm {
+    pub(crate) fn of_saved(baseline: Option<&str>) -> Self {
+        if baseline.is_some_and(|digest| digest.starts_with(PROJECT_NEUTRAL)) {
+            Self::ProjectNeutral
+        } else {
+            Self::Raw
+        }
+    }
+
+    fn hash_row(self, digest: &mut Sha256, table: &str, row: &Map<String, Value>) {
+        use crate::legacy_projects::PROJECT_COLUMNS;
+        let encoded = if matches!(self, Self::ProjectNeutral)
+            && PROJECT_COLUMNS
+                .iter()
+                .any(|column| row.contains_key(*column))
+        {
+            let mut row = row.clone();
+            for column in PROJECT_COLUMNS {
+                if let Some(value) = row.get_mut(*column).filter(|value| value.is_string()) {
+                    *value = Value::String(PROJECT_SLOT.to_owned());
+                }
+            }
+            if table == "memory_stage_attempts" {
+                if let Some(value) = row.get_mut("stage_key") {
+                    if let Some(key) = value.as_str().and_then(neutral_stage_key) {
+                        *value = Value::String(key);
+                    }
+                }
+            }
+            line(table, &row)
+        } else {
+            line(table, row)
+        };
+        digest.update(encoded);
+        digest.update(b"\n");
+    }
+
+    fn finish(self, digest: Sha256) -> String {
+        let prefix = match self {
+            Self::Raw => "",
+            Self::ProjectNeutral => PROJECT_NEUTRAL,
+        };
+        format!("{prefix}{:x}", digest.finalize())
+    }
+}
+
+/// A first-turn key stores the project separately from its publication,
+/// attempt number and stage. Do not ignore changes to any other spelling.
+fn neutral_stage_key(key: &str) -> Option<String> {
+    let fields = serde_json::from_str::<(String, String, i64, String)>(key).ok()?;
+    if fields.3 != "turn_one" || serde_json::to_string(&fields).ok()?.as_str() != key {
+        return None;
+    }
+    serde_json::to_string(&(PROJECT_SLOT, fields.1, fields.2, fields.3)).ok()
+}
+
+/// Export compares against the bytes from prepare, not a second store
+/// read. The wire digest has already been checked before this is called.
+pub(crate) fn export_baseline(bytes: &[u8]) -> Result<String, String> {
+    let size = bytes.get(..4).ok_or("missing snapshot header length")?;
+    let size = u32::from_be_bytes(size.try_into().expect("four bytes")) as usize;
+    let body = bytes
+        .get(
+            4usize
+                .checked_add(size)
+                .ok_or("snapshot header too large")?..,
+        )
+        .ok_or("missing snapshot body")?;
+    let form = BaselineForm::ProjectNeutral;
+    let mut digest = Sha256::new();
+    for raw in body.split_inclusive(|byte| *byte == b'\n') {
+        let (table, row): (String, Map<String, Value>) =
+            serde_json::from_slice(raw).map_err(|error| error.to_string())?;
+        form.hash_row(&mut digest, &table, &row);
+    }
+    Ok(form.finish(digest))
 }
 
 /// An encoded snapshot.
@@ -169,10 +268,24 @@ pub struct Fingerprint {
 /// The fingerprint of the session's current rows. Run it inside a read
 /// transaction when it must agree with another read.
 pub fn fingerprint(conn: &Connection, harness: &str, session: &str) -> Result<Fingerprint, String> {
-    let rows = read_rows(conn, harness, session)?;
+    fingerprint_for(conn, harness, session, BaselineForm::Raw)
+}
+
+pub(crate) fn fingerprint_for(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+    form: BaselineForm,
+) -> Result<Fingerprint, String> {
+    let mut digest = Sha256::new();
+    let mut rows = 0;
+    visit_rows(conn, harness, session, |index, row| {
+        rows += 1;
+        form.hash_row(&mut digest, MOVED[index].name, &row);
+    })?;
     Ok(Fingerprint {
-        digest: sha256_hex(&rows.body()),
-        rows: rows.count(),
+        digest: form.finish(digest),
+        rows,
     })
 }
 
@@ -195,27 +308,29 @@ impl Local {
 
 /// The session's fingerprint and its colliding rows for `incoming`, in one
 /// read transaction.
-pub fn local(
+pub(crate) fn local(
     conn: &mut Connection,
     incoming: &Snapshot,
     replacing_publications: bool,
+    form: BaselineForm,
 ) -> Result<Local, String> {
     let tx = conn.transaction().map_err(|error| error.to_string())?;
-    let local = local_on(&tx, incoming, replacing_publications)?;
+    let local = local_on(&tx, incoming, replacing_publications, form)?;
     tx.finish().map_err(|error| error.to_string())?;
     Ok(local)
 }
 
 /// [`local`], read on `conn` inside whatever transaction it has open.
-pub fn local_on(
+pub(crate) fn local_on(
     conn: &Connection,
     incoming: &Snapshot,
     replacing_publications: bool,
+    form: BaselineForm,
 ) -> Result<Local, String> {
     let harness = &incoming.header.harness;
     let session = &incoming.header.session;
     Ok(Local {
-        fingerprint: fingerprint(conn, harness, session)?,
+        fingerprint: fingerprint_for(conn, harness, session, form)?,
         colliding: colliding(conn, incoming, replacing_publications)?,
     })
 }
@@ -442,7 +557,10 @@ pub(crate) fn natural_key(table: &Table, row: &Map<String, Value>) -> Value {
 /// it, and a row whose required reference has no target is left out and
 /// counted as a dangling reference.
 pub fn read_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows, String> {
-    let mut rows = Rows::default();
+    let mut rows = Rows {
+        tables: vec![Vec::new(); MOVED.len()],
+        dropped: BTreeMap::new(),
+    };
     let uncommitted: i64 = conn
         .query_row(
             &format!(
@@ -457,10 +575,28 @@ pub fn read_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows
         rows.dropped
             .insert(UNCOMMITTED_PUBLICATION.to_owned(), uncommitted as u64);
     }
+    let dangling = visit_rows(conn, harness, session, |index, row| {
+        rows.tables[index].push(row)
+    })?;
+    if dangling > 0 {
+        rows.dropped.insert(DANGLING_REFERENCE.to_owned(), dangling);
+    }
+    Ok(rows)
+}
+
+/// Visit carried rows in wire order without retaining their payloads. An
+/// install trial needs the fingerprint of its result, not a second snapshot.
+fn visit_rows(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+    mut carry: impl FnMut(usize, Map<String, Value>),
+) -> Result<u64, String> {
+    let mut dangling = 0;
     // Per referenced table: this machine's id of each carried row, and the
     // natural key the body names that row by.
     let mut keys: HashMap<&str, HashMap<Id, Value>> = HashMap::new();
-    for table in MOVED {
+    for (index, table) in MOVED.iter().enumerate() {
         let columns: Vec<&moved::Column> = table
             .columns
             .iter()
@@ -476,16 +612,15 @@ pub fn read_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows
             table.order_by
         );
         let mut statement = conn.prepare(&sql).map_err(|error| error.to_string())?;
-        let stored: Vec<Vec<SqlValue>> = statement
+        let stored = statement
             .query_map(params![session, harness], |row| {
                 (0..=columns.len()).map(|index| row.get(index)).collect()
             })
-            .map_err(|error| error.to_string())?
-            .collect::<Result<_, _>>()
             .map_err(|error| error.to_string())?;
-        let mut carried = Vec::with_capacity(stored.len());
+        let mut rank = 0;
         let mut own = HashMap::new();
         'rows: for values in stored {
+            let values: Vec<SqlValue> = values.map_err(|error| error.to_string())?;
             let value_of = |name: &str| {
                 columns
                     .iter()
@@ -522,10 +657,7 @@ pub fn read_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows
                                 row.insert(column.name.to_owned(), key);
                             }
                             None if required(table, rule, value_of) => {
-                                *rows
-                                    .dropped
-                                    .entry(DANGLING_REFERENCE.to_owned())
-                                    .or_default() += 1;
+                                dangling += 1;
                                 continue 'rows;
                             }
                             None => {
@@ -534,7 +666,7 @@ pub fn read_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows
                         }
                     }
                     Mark::Reassigned(Reassigned::CommitOrder) => {
-                        row.insert(column.name.to_owned(), (carried.len() as i64 + 1).into());
+                        row.insert(column.name.to_owned(), (rank + 1).into());
                     }
                     Mark::Reassigned(Reassigned::FactState) => {
                         state = Some((column.name, value.clone()));
@@ -564,14 +696,14 @@ pub fn read_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows
                     own.insert(source, natural_key(table, &row));
                 }
             }
-            carried.push(row);
+            rank += 1;
+            carry(index, row);
         }
         if table.id.is_some() {
             keys.insert(table.name, own);
         }
-        rows.tables.push(carried);
     }
-    Ok(rows)
+    Ok(dangling)
 }
 
 /// A stored value as the body carries it: text, an integer or null.

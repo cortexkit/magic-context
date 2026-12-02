@@ -538,7 +538,10 @@ async fn an_activate_stopped_between_its_two_refs_finishes_both_before_it_succee
         assert_eq!(facts(&b.conn(), "pub-s2"), [waiting(0), applied(1)]);
         for (session, body) in BOTH.iter().zip(&staged) {
             assert_eq!(b.gate(session), Ok(()), "{stop:?}");
-            assert_eq!(b.entry(session).unwrap().baseline.as_ref(), Some(body));
+            assert_eq!(
+                b.entry(session).unwrap().baseline,
+                Some(a.marked_fingerprint(session))
+            );
             assert_eq!(&a.fingerprint(session).digest, body);
         }
         assert_ne!(b.fingerprint("s1").digest, staged[0], "the turn changed s1");

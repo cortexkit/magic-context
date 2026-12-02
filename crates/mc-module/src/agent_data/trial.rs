@@ -6,16 +6,19 @@ use rusqlite::{params_from_iter, Connection, ErrorCode};
 
 use super::install;
 use super::moved::{Install, Scope, SessionKey, MOVED, NOT_MOVED, OWNED_PUBLICATIONS};
-use super::snapshot::{quoted, table_scope_sql, Snapshot};
+use super::snapshot::{fingerprint_for, quoted, table_scope_sql, BaselineForm, Snapshot};
+
+#[cfg(test)]
+#[path = "r2_trial.rs"]
+mod perf_tests;
 
 pub(super) fn run(
     live: &Connection,
     incoming: &Snapshot,
-    cut: &str,
     mode: install::Mode,
-) -> Result<(), Failure> {
-    install::check_store(live, incoming).map_err(Failure::Constraint)?;
-    let steps = install::steps(live, incoming, cut, mode).map_err(Failure::Unavailable)?;
+    steps: &[install::Step],
+    read_baseline: bool,
+) -> Result<Option<String>, Failure> {
     let trial = Connection::open_in_memory().map_err(why)?;
     let ddl = live
         .prepare(
@@ -61,6 +64,7 @@ pub(super) fn run(
         .pragma_update(None, "recursive_triggers", recursive)
         .map_err(why)?;
     trial.execute_batch("BEGIN").map_err(why)?;
+    let mut existing = foreign_key_failures(&trial)?;
     for step in steps {
         let changed = trial
             .prepare_cached(&step.sql)
@@ -80,21 +84,48 @@ pub(super) fn run(
             )));
         }
     }
-    let broken: Option<String> = {
-        let mut statement = trial.prepare("PRAGMA foreign_key_check").map_err(why)?;
-        let mut rows = statement.query([]).map_err(why)?;
-        rows.next()
-            .map_err(why)?
-            .map(|row| row.get(0))
-            .transpose()
-            .map_err(why)?
-    };
-    if let Some(table) = broken {
-        return Err(Failure::Constraint(format!(
-            "foreign key check failed for {table}"
-        )));
+    for (failure, count) in foreign_key_failures(&trial)? {
+        if count > existing.remove(&failure).unwrap_or_default() {
+            let (table, _, _, _) = failure;
+            return Err(Failure::Constraint(format!(
+                "foreign key check failed for {table}"
+            )));
+        }
     }
-    trial.execute_batch("ROLLBACK").map_err(why)
+    let baseline = if read_baseline {
+        Some(
+            fingerprint_for(
+                &trial,
+                &incoming.header.harness,
+                &incoming.header.session,
+                BaselineForm::ProjectNeutral,
+            )
+            .map_err(Failure::Unavailable)?
+            .digest,
+        )
+    } else {
+        None
+    };
+    trial.execute_batch("ROLLBACK").map_err(why)?;
+    Ok(baseline)
+}
+
+type ForeignKeyFailures = std::collections::BTreeMap<(String, Option<i64>, String, i64), usize>;
+
+/// Count the identities SQLite reports, including multiplicity when it has
+/// no rowid to report. Only failures added by these steps may refuse them.
+fn foreign_key_failures(db: &Connection) -> Result<ForeignKeyFailures, Failure> {
+    let mut found = ForeignKeyFailures::new();
+    let mut statement = db.prepare("PRAGMA foreign_key_check").map_err(why)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .map_err(why)?;
+    for row in rows {
+        *found.entry(row.map_err(why)?).or_default() += 1;
+    }
+    Ok(found)
 }
 
 #[derive(Debug)]
@@ -208,13 +239,19 @@ mod tests {
         super::super::snapshot::decode(&outgoing.bytes).unwrap()
     }
 
+    fn verify(store: &Connection, incoming: &Snapshot) -> Result<Option<String>, Failure> {
+        let mode = install::Mode::SameLineage;
+        let plan = install::prepare(store, incoming, "restore", mode).unwrap();
+        run(store, incoming, mode, &plan.steps, true)
+    }
+
     #[test]
     fn silent_trigger_refusals_do_not_pass_the_trial() {
         let mut store = crate::context_db::ContextDb::fresh_in_memory();
         store.execute(INSERT, params![1, "old summary"]).unwrap();
         let incoming = snapshot(&mut store);
         store.execute_batch("CREATE TRIGGER skip_summary BEFORE INSERT ON compartments BEGIN SELECT RAISE(IGNORE); END;").unwrap();
-        let error = run(&store, &incoming, "restore", install::Mode::SameLineage).unwrap_err();
+        let error = verify(&store, &incoming).unwrap_err();
         assert!(
             matches!(&error, Failure::Constraint(why) if why.contains("did not insert its row")),
             "{error:?}"
@@ -231,7 +268,7 @@ mod tests {
             CREATE TABLE session_projects(session_id TEXT NOT NULL, harness TEXT NOT NULL,
               project_path TEXT NOT NULL REFERENCES project_state(project_path), updated_at INTEGER NOT NULL,
               PRIMARY KEY(session_id,harness));").unwrap();
-        let error = run(&store, &incoming, "restore", install::Mode::SameLineage).unwrap_err();
+        let error = verify(&store, &incoming).unwrap_err();
         assert!(
             matches!(&error, Failure::Constraint(why) if why.contains("foreign key check failed for session_projects")),
             "{error:?}"
@@ -259,7 +296,9 @@ mod tests {
         for phase in ["import", "activate"] {
             let started = std::time::Instant::now();
             let tx = live.transaction().unwrap();
-            run(&tx, &incoming, "restore", install::Mode::SameLineage).unwrap();
+            let mode = install::Mode::SameLineage;
+            let plan = install::prepare(&tx, &incoming, "restore", mode).unwrap();
+            run(&tx, &incoming, mode, &plan.steps, phase == "activate").unwrap();
             tx.rollback().unwrap();
             eprintln!(
                 "5000-summary {phase} trial took {} ms while a live writer held the lock",
@@ -267,6 +306,77 @@ mod tests {
             );
         }
         writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn a_live_writer_commits_while_the_trial_holds_its_read_view() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("context.db");
+        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+        let mut live = Connection::open(&path).unwrap();
+        live.execute(INSERT, params![1, "summary"]).unwrap();
+        let incoming = snapshot(&mut live);
+        let mode = install::Mode::SameLineage;
+        let plan = install::prepare(&live, &incoming, "restore", mode).unwrap();
+        let (begin, awaiting) = mpsc::channel();
+        let (complete, completed) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let conn = Connection::open(path).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            awaiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            let result = conn.execute_batch("BEGIN IMMEDIATE;
+                INSERT INTO context_store_meta(key,value) VALUES ('trial writer witness','committed'); COMMIT;");
+            complete.send(result).unwrap();
+        });
+        let armed = Arc::new(AtomicBool::new(false));
+        let witness = Arc::new(Mutex::new(None));
+        let (signal, wrote) = (Arc::clone(&armed), Arc::clone(&witness));
+        let completed = Mutex::new(completed);
+        live.progress_handler(
+            1,
+            Some(move || {
+                if signal.swap(false, Ordering::SeqCst) && begin.send(()).is_ok() {
+                    *wrote.lock().unwrap() = completed
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .ok();
+                }
+                false
+            }),
+        )
+        .unwrap();
+        let tx = live.transaction().unwrap();
+        tx.query_row("SELECT count(*) FROM compartments", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap();
+        armed.store(true, Ordering::SeqCst);
+        run(&tx, &incoming, mode, &plan.steps, true).unwrap();
+        assert!(
+            matches!(witness.lock().unwrap().as_ref(), Some(Ok(()))),
+            "the writer must commit before the paused trial can go on"
+        );
+        tx.rollback().unwrap();
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn trial_copies_the_singleton_read_by_a_summary_rewrite_trigger() {
+        let mut store = crate::context_db::ContextDb::fresh_in_memory();
+        store.execute(INSERT, params![1, "summary"]).unwrap();
+        let incoming = snapshot(&mut store);
+        store.execute_batch("PRAGMA recursive_triggers=ON;
+            INSERT OR REPLACE INTO context_privilege_state(id,enabled) VALUES (1,1);
+            CREATE TRIGGER exercise_summary_rewrite_mode AFTER INSERT ON compartments BEGIN
+              UPDATE compartments SET title=NEW.title WHERE id=NEW.id;
+              SELECT CASE WHEN (SELECT rewrite_version FROM compartment_history_versions
+                WHERE session_id=NEW.session_id) <> 0 THEN RAISE(ABORT, 'unexpected rewrite version') END;
+            END;").unwrap();
+        verify(&store, &incoming).unwrap();
     }
 
     #[test]

@@ -208,13 +208,13 @@ enum Cursor {
 
 pub(super) struct Selected {
     table: Table,
-    filter: String,
+    filter: &'static str,
     ids: Vec<i64>,
 }
 
 impl Selected {
     fn rows(&self, conn: &Connection, from: &str) -> rusqlite::Result<Vec<Row>> {
-        store::selected_rows(conn, &self.table, &self.filter, from, &self.ids)
+        store::selected_rows(conn, &self.table, self.filter, from, &self.ids)
     }
 }
 
@@ -259,7 +259,6 @@ impl Progress {
         copy: bool,
         limit: usize,
     ) -> rusqlite::Result<Vec<Selected>> {
-        let holds = super::session_holds::Holds::read(conn);
         let mut selected = Vec::new();
         let mut left = limit;
         for table in self.move_tables(conn, kind)? {
@@ -281,13 +280,12 @@ impl Progress {
             } else {
                 "1"
             };
-            let filter = format!("({filter}) AND ({})", holds.eligible(&table));
             let after = match self.cursors.get(&table.name) {
                 Some(Cursor::After(after)) => Some(*after),
                 Some(Cursor::Exhausted) => continue,
                 None => None,
             };
-            let ids = store::next_ids(conn, &table, &filter, from, after, left)?;
+            let ids = store::next_ids(conn, &table, filter, from, after, left)?;
             let cursor = if ids.len() == left {
                 Cursor::After(*ids.last().expect("full batch has a last row"))
             } else {
@@ -354,20 +352,6 @@ impl Progress {
 /// moves whole rows, so the next one, in this process or after a restart,
 /// starts where it ended.
 pub(crate) fn move_step(
-    conn: &mut Connection,
-    progress: &mut Progress,
-    from: &str,
-    to: &str,
-    group: &BTreeSet<String>,
-    now: i64,
-    limit: usize,
-) -> rusqlite::Result<Outcome> {
-    crate::agent_data::journal::while_stable(|| {
-        move_step_locked(conn, progress, from, to, group, now, limit)
-    })
-}
-
-fn move_step_locked(
     conn: &mut Connection,
     progress: &mut Progress,
     from: &str,
@@ -530,19 +514,6 @@ pub(super) fn move_batch(
 /// nothing: the pool is copied once, to the projects that claim the key when
 /// it is.
 pub(crate) fn copy_step(
-    conn: &mut Connection,
-    progress: &mut Progress,
-    from: &str,
-    targets: &BTreeSet<String>,
-    now: i64,
-    limit: usize,
-) -> rusqlite::Result<Outcome> {
-    crate::agent_data::journal::while_stable(|| {
-        copy_step_locked(conn, progress, from, targets, now, limit)
-    })
-}
-
-fn copy_step_locked(
     conn: &mut Connection,
     progress: &mut Progress,
     from: &str,

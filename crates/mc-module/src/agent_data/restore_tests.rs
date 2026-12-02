@@ -5,6 +5,9 @@
 //! `export` admitted, sealed again under the restore's own cut.
 
 use super::*;
+
+#[path = "r2_cross.rs"]
+mod cross_tests;
 use crate::agent_data::formats::{self, TestShapes};
 use crate::context_db::SCHEMA_VERSION;
 
@@ -180,7 +183,7 @@ async fn a_restore_on_the_mac_that_archived_replaces_the_hidden_copy_and_lifts_t
     let entry = a.entry("s1").unwrap();
     assert_eq!(
         (entry.moving, entry.released, entry.baseline),
-        (None, None, Some(before.digest))
+        (None, None, Some(a.marked_fingerprint("s1")))
     );
     assert!(!source::cut_folder(&a.db, RESTORE).exists());
 
@@ -232,7 +235,7 @@ async fn a_restore_on_a_mac_that_never_held_the_chat_is_a_first_time_import() {
     assert_eq!(c.gate("s1"), Ok(()));
     let entry = c.entry("s1").unwrap();
     assert_eq!((entry.moving, entry.released), (None, None));
-    assert_eq!(entry.baseline, Some(before.digest));
+    assert_eq!(entry.baseline, Some(a.marked_fingerprint("s1")));
 }
 
 /// An agent archived twice, with the older file restored: the tombstone here

@@ -274,8 +274,7 @@ async fn prepare_one<H: Host>(
 
 /// `export {refs, cutId}`: admit each prepared snapshot to the door, from
 /// wherever the door's stream already ends, and record each session's
-/// baseline: its snapshot body's digest, which a later move back compares
-/// this machine's rows with.
+/// baseline: the snapshot's fingerprint with local project ids removed.
 pub(crate) async fn export<H: Host>(
     host: &H,
     cut: &str,
@@ -284,6 +283,7 @@ pub(crate) async fn export<H: Host>(
 ) -> Result<Done, ErrorBody> {
     let db = host.context_db().ok_or_else(no_store)?;
     let mut items = Vec::with_capacity(refs.len());
+    let mut baselines = Vec::with_capacity(refs.len());
     for r in refs.iter() {
         let one = record
             .prepared
@@ -310,20 +310,26 @@ pub(crate) async fn export<H: Host>(
                 file.display()
             )));
         }
+        let baseline = snapshot::export_baseline(&bytes).map_err(|why| {
+            unavailable(format!(
+                "the prepared snapshot at {} cannot make a comparison baseline ({why})",
+                file.display()
+            ))
+        })?;
         door::admit(host, &one.session_ref, one.start, &bytes)
             .await
             .map_err(|error| door_refusal(Op::Export, r, record.step, error))?;
         crash::point("export admitted").await;
         items.push(ExportedItem::new(&one.session_ref, one.end));
+        baselines.push((one.clone(), baseline));
     }
-    let prepared = record.prepared.clone();
     Ok(Done {
         reply: canonical(&ExportReply::new(items)),
         edit: Box::new(move |contents, _| {
-            for one in prepared {
+            for (one, baseline) in baselines {
                 contents
                     .session_mut(&one.runner, &one.harness, &one.session)
-                    .baseline = Some(one.body);
+                    .baseline = Some(baseline);
             }
             Ok(())
         }),
