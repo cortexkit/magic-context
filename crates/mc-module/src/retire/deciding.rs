@@ -6,8 +6,9 @@
 //! long one), nothing may install another holder of a later chat id of the
 //! same round: each is held in the Gate before the first row of any goes,
 //! and marked closed in the store before it, so a move's activate and the
-//! offline mover, which check the closed state inside their own writes,
-//! are refused.
+//! offline `ck-mc move-in` command (both write through a re-keying plan,
+//! [`crate::move_batches`], which checks the closed state inside each of
+//! its writes) are refused.
 //!
 //! The look for holders reads whole tables a page at a time, so it never
 //! runs inside a write transaction. The decision transaction re-checks only
