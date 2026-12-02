@@ -113,6 +113,7 @@ mod testing {
         /// records the points passed.
         target: Option<(String, usize)>,
         mode: Mode,
+        replay_writes: bool,
         passed: Mutex<Vec<String>>,
         stopped: AtomicBool,
         stopping: Notify,
@@ -122,18 +123,24 @@ mod testing {
     impl Plan {
         /// A plan that stops nowhere and records the points an op passes.
         pub(crate) fn record() -> Arc<Self> {
-            Self::new(None, Mode::Crash)
+            Self::new(None, Mode::Crash, true)
+        }
+
+        /// Observe an op for diagnostics without changing its write grouping.
+        pub(crate) fn observe() -> Arc<Self> {
+            Self::new(None, Mode::Crash, false)
         }
 
         /// A plan that stops the op at the `occurrence`th pass of `name`.
         pub(crate) fn at(name: &str, occurrence: usize, mode: Mode) -> Arc<Self> {
-            Self::new(Some((name.to_owned(), occurrence)), mode)
+            Self::new(Some((name.to_owned(), occurrence)), mode, true)
         }
 
-        fn new(target: Option<(String, usize)>, mode: Mode) -> Arc<Self> {
+        fn new(target: Option<(String, usize)>, mode: Mode, replay_writes: bool) -> Arc<Self> {
             Arc::new(Self {
                 target,
                 mode,
+                replay_writes,
                 passed: Mutex::default(),
                 stopped: AtomicBool::new(false),
                 stopping: Notify::new(),
@@ -144,6 +151,11 @@ mod testing {
         /// Every point passed so far, in order.
         pub(crate) fn passed(&self) -> Vec<String> {
             self.passed.lock().unwrap().clone()
+        }
+
+        /// A watchdog must not wait on the thread it is diagnosing.
+        pub(crate) fn last_point(&self) -> Option<String> {
+            self.passed.try_lock().ok()?.last().cloned()
         }
 
         /// Whether the op reached the point this plan stops at.
@@ -210,7 +222,10 @@ mod testing {
         }
         // A replay targets a numbered commit from an earlier run. Keep
         // the writer's grouping identical, regardless of scheduler pauses.
-        let clock = plan.as_ref().map(|_| fixed_clock(Clock::Continue, 1));
+        let clock = plan
+            .as_ref()
+            .filter(|plan| plan.replay_writes)
+            .map(|_| fixed_clock(Clock::Continue, 1));
         ON_THREAD.with_borrow_mut(|current| *current = plan);
         Left { _clock: clock }
     }
