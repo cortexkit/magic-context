@@ -1,5 +1,7 @@
 use super::*;
 use crate::agent_data::moved::{Install, NOT_MOVED};
+use std::future::{poll_fn, Future};
+use std::task::Poll;
 use std::time::Duration;
 
 const PLAIN: &str = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
@@ -41,61 +43,67 @@ async fn competitor(a: &Machine, which: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r2_g3_interleave_at_every_point() {
-    let probe = closed().await;
-    let mut phases = Vec::new();
-    for phase in ["import", "activate"] {
-        let plan = Plan::record();
-        crash::PLAN
-            .scope(
-                Arc::clone(&plan),
-                probe.restore(phase, RESTORE, Some(ARCHIVED), &["s1"]),
-            )
-            .await
-            .unwrap();
-        phases.push((phase, plan.passed()));
-    }
+    let before_import = closed().await.into_image().await;
+    let probe = before_import.machine();
+    let plan = Plan::record();
+    crash::PLAN
+        .scope(
+            Arc::clone(&plan),
+            probe.restore("import", RESTORE, Some(ARCHIVED), &["s1"]),
+        )
+        .await
+        .unwrap();
+    let imported = plan.passed();
+    let before_activate = probe.into_image().await;
+    let probe = before_activate.machine();
+    let plan = Plan::record();
+    crash::PLAN
+        .scope(
+            Arc::clone(&plan),
+            probe.restore("activate", RESTORE, Some(ARCHIVED), &["s1"]),
+        )
+        .await
+        .unwrap();
+    let phases = [
+        ("import", imported, before_import),
+        ("activate", plan.passed(), before_activate),
+    ];
     let mut exercised = 0;
-    for (phase, points) in phases {
+    for (phase, points, image) in phases {
         for (index, point) in points.iter().enumerate() {
             let occurrence = points[..index].iter().filter(|p| *p == point).count();
             for other in ["restore", "move", "archive", "recover"] {
                 if point.starts_with("commit ") && other != "recover" {
                     continue;
                 }
-                let a = closed().await;
-                if phase == "activate" {
-                    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
-                        .await
-                        .unwrap();
-                }
+                let a = image.machine();
                 let plan = Plan::at(point, occurrence, Mode::Pause);
-                let (reply, ()) = tokio::time::timeout(Duration::from_secs(30), async {
-                    tokio::join!(
-                        crash::PLAN.scope(
-                            Arc::clone(&plan),
-                            a.restore(phase, RESTORE, Some(ARCHIVED), &["s1"])
-                        ),
-                        async {
-                            plan.reached().await;
-                            let next = competitor(&a, other);
-                            tokio::pin!(next);
-                            if other == "recover" && phase == "activate" {
-                                // The same-cut recovery may wait for the
-                                // paused call's lock. Resume it first.
-                                if tokio::time::timeout(Duration::from_millis(20), &mut next)
-                                    .await
-                                    .is_err()
-                                {
-                                    plan.go_on();
-                                    next.await;
-                                    return;
-                                }
-                            } else {
-                                next.await;
-                            }
-                            plan.go_on();
+                let reply = tokio::time::timeout(Duration::from_secs(30), async {
+                    let op = crash::PLAN.scope(Arc::clone(&plan), a.restore(phase, RESTORE, Some(ARCHIVED), &["s1"]));
+                    tokio::pin!(op);
+                    let finished = tokio::select! {
+                        biased;
+                        () = plan.reached() => None,
+                        reply = &mut op => {
+                            assert!(plan.stopped(), "{phase} {point}#{occurrence} with {other}: op ended without reaching the recorded point");
+                            Some(reply)
                         }
-                    )
+                    };
+                    let next = competitor(&a, other);
+                    tokio::pin!(next);
+                    if other == "recover" && phase == "activate" {
+                        // Poll recovery while the original call holds the cut.
+                        // If it waits for that lock, let the original finish.
+                        let running = poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx).is_pending())).await;
+                        plan.go_on();
+                        let reply = match finished { Some(reply) => reply, None => op.await };
+                        if running { next.await; }
+                        reply
+                    } else {
+                        next.await;
+                        plan.go_on();
+                        match finished { Some(reply) => reply, None => op.await }
+                    }
                 })
                 .await
                 .unwrap_or_else(|_| panic!("{phase} {point} with {other} timed out"));
@@ -160,7 +168,9 @@ async fn r2_crash_at_every_write_of_an_other_lineage_activate() {
             .unwrap();
         (a, older)
     }
-    let (probe, _) = staged().await;
+    let (seed, older) = staged().await;
+    let image = seed.into_image().await;
+    let probe = image.machine();
     let plan = Plan::record();
     stopped_at(
         &plan,
@@ -171,9 +181,10 @@ async fn r2_crash_at_every_write_of_an_other_lineage_activate() {
     .unwrap();
     let points = plan.passed();
     assert_eq!(points.len(), 54);
+    eprintln!("Other-lineage restore write points: {}", points.len());
     for (index, point) in points.iter().enumerate() {
         let occurrence = points[..index].iter().filter(|p| *p == point).count();
-        let (a, older) = staged().await;
+        let a = image.machine();
         let before = stores_and_journal(&a);
         let old_baseline = a.entry("s1").unwrap().baseline;
         let crash = Plan::at(point, occurrence, Mode::Crash);

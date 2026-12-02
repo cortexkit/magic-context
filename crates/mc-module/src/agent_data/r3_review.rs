@@ -557,7 +557,10 @@ async fn r3_crash_at_every_write_of_a_plain_move_back_after_a_join() {
         joins::apply(a.module.inner.db.as_ref().unwrap(), &join(1, P1, P2)).unwrap();
         (a, b)
     }
-    let (probe, _b) = staged().await;
+    let (a, b) = staged().await;
+    drop(b);
+    let image = a.into_image().await;
+    let probe = image.machine();
     let plan = Plan::record();
     stopped_at(&plan, probe.op("activate", BACK, &["s1"]))
         .await
@@ -568,7 +571,7 @@ async fn r3_crash_at_every_write_of_a_plain_move_back_after_a_join() {
     let expected_rows = probe.marked_fingerprint("s1");
     for (index, point) in points.iter().enumerate() {
         let occurrence = points[..index].iter().filter(|p| *p == point).count();
-        let (a, _b) = staged().await;
+        let a = image.machine();
         let crash = Plan::at(point, occurrence, Mode::Crash);
         assert!(
             stopped_at(&crash, a.op("activate", BACK, &["s1"]))

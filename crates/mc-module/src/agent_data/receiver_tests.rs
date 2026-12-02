@@ -51,7 +51,7 @@ mod restore_samples;
 /// Engram's session door, shared by both machines: one append-only stream
 /// per session, and the cuts Entorhinal sealed, each with its end and
 /// digest per session.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Door {
     streams: HashMap<String, Vec<u8>>,
     sealed: HashMap<(String, String), (usize, String)>,
@@ -66,6 +66,18 @@ struct Shared {
     ready_participants: Mutex<Vec<String>>,
     transcript: Mutex<Vec<cortexkit_role_compaction::read::Entry>>,
     registry: Mutex<Option<Value>>,
+}
+
+impl Shared {
+    fn copy(&self) -> Self {
+        Self {
+            bindings: Mutex::new(self.bindings.lock().unwrap().clone()),
+            door: Mutex::new(self.door.lock().unwrap().clone()),
+            ready_participants: Mutex::new(self.ready_participants.lock().unwrap().clone()),
+            transcript: Mutex::new(self.transcript.lock().unwrap().clone()),
+            registry: Mutex::new(self.registry.lock().unwrap().clone()),
+        }
+    }
 }
 
 /// One machine's runner, Entorhinal and door, as a move meets them.
@@ -272,6 +284,48 @@ struct Machine {
     dir: tempfile::TempDir,
 }
 
+/// A pre-crash fixture with its stores closed. Each replay makes its own
+/// copy of the files and mock door so one crash cannot affect the next.
+struct MachineImage {
+    shared: Arc<Shared>,
+    dir: tempfile::TempDir,
+}
+
+impl MachineImage {
+    fn machine(&self) -> Machine {
+        fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(from)? {
+                let entry = entry?;
+                let dst = to.join(entry.file_name());
+                if entry.file_type()?.is_dir() {
+                    std::fs::create_dir(&dst)?;
+                    copy_tree(&entry.path(), &dst)?;
+                    std::fs::set_permissions(dst, entry.metadata()?.permissions())?;
+                } else {
+                    assert!(
+                        entry.file_type()?.is_file(),
+                        "unexpected file in test fixture"
+                    );
+                    std::fs::copy(entry.path(), dst)?;
+                }
+            }
+            Ok(())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        copy_tree(self.dir.path(), dir.path()).unwrap();
+        let db = dir.path().join("context.db");
+        let shared = Arc::new(self.shared.copy());
+        let module = Machine::module(&shared, &dir, &db, ContextDb::open(&db).unwrap());
+        Machine {
+            module,
+            shared,
+            db,
+            dir,
+        }
+    }
+}
+
 fn key(session: &str) -> SessionRef {
     SessionRef::new(RUNNER, HARNESS, session)
 }
@@ -317,9 +371,7 @@ impl Machine {
         )
     }
 
-    /// The same machine after a restart: a new module over the same stores
-    /// and journal, which finishes any install the journal records started.
-    async fn restart(self) -> Self {
+    async fn into_image(self) -> MachineImage {
         let Self {
             module,
             shared,
@@ -327,8 +379,35 @@ impl Machine {
             dir,
         } = self;
         drop(module);
-        let context = ContextDb::open(&db).unwrap();
-        let module = Self::module(&shared, &dir, &db, context);
+        crate::agent_data::crash::drain_store_work(&db).await;
+        MachineImage { shared, dir }
+    }
+
+    /// The same machine after a restart: a new module over the same stores
+    /// and journal, which finishes any install the journal records started.
+    async fn restart(self) -> Self {
+        self.reboot(true).await
+    }
+
+    async fn reboot(self, agent_data: bool) -> Self {
+        let Self {
+            module,
+            shared,
+            db,
+            dir,
+        } = self;
+        drop(module);
+        crate::agent_data::crash::drain_store_work(&db).await;
+        let journal = Arc::new(Journal::load(journal_file::path(&db)));
+        source::sweep(&db, &journal);
+        let module = Module::with_journal(
+            Mover(Arc::clone(&shared)),
+            Settings::default(),
+            Some(ContextDb::open(&db).unwrap()),
+            Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
+            journal,
+            agent_data,
+        );
         module.inner.agent_data.recover(&module).await;
         Self {
             module,

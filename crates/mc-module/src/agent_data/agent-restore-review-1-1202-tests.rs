@@ -17,30 +17,7 @@ use crate::context_db::SCHEMA_VERSION;
 use cortexkit_role_agent_data::errors::DriverAction;
 
 async fn reboot_machine(machine: Machine, agent_data: bool) -> Machine {
-    let Machine {
-        module,
-        shared,
-        db,
-        dir,
-    } = machine;
-    drop(module);
-    let journal = Arc::new(Journal::load(journal_file::path(&db)));
-    source::sweep(&db, &journal);
-    let module = Module::with_journal(
-        Mover(Arc::clone(&shared)),
-        Settings::default(),
-        Some(ContextDb::open(&db).unwrap()),
-        Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
-        journal,
-        agent_data,
-    );
-    module.inner.agent_data.recover(&module).await;
-    Machine {
-        module,
-        shared,
-        db,
-        dir,
-    }
+    machine.reboot(agent_data).await
 }
 
 const ARCHIVED_SECOND: &str = "8e4b0d3f6c9e52a7b1d4fac8e3a95b26";
@@ -1190,7 +1167,9 @@ async fn audit_q2_crash_at_every_write_of_restore_activate_and_abort_rules() {
         (a, archived_fp)
     };
 
-    let (probe_machine, expected_fp) = setup().await;
+    let (a, expected_fp) = setup().await;
+    let image = a.into_image().await;
+    let probe_machine = image.machine();
     let plan = Plan::record();
     let params = restore_params(RESTORE, Some(ARCHIVED), &["s1"]);
     let expected_reply = stopped_at(
@@ -1202,19 +1181,19 @@ async fn audit_q2_crash_at_every_write_of_restore_activate_and_abort_rules() {
     .unwrap();
     let points = plan.passed();
     assert!(!points.is_empty());
+    eprintln!("Same-lineage restore write points: {}", points.len());
     drop(probe_machine);
 
     for (index, point) in points.iter().enumerate() {
         let occurrence = points[..index].iter().filter(|seen| *seen == point).count();
-        let (a, _) = setup().await;
+        let a = image.machine();
         let crash_plan = Plan::at(point, occurrence, Mode::Crash);
-        if stopped_at(&crash_plan, a.call("agent_data.activate", params.clone()))
-            .await
-            .is_some()
-        {
-            assert!(point.starts_with("commit "));
-            continue;
-        }
+        assert!(
+            stopped_at(&crash_plan, a.call("agent_data.activate", params.clone()))
+                .await
+                .is_none(),
+            "{point}#{occurrence} was not reached"
+        );
 
         let before_step_4 = point == "activate undo image written";
         if before_step_4 {

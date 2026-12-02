@@ -874,7 +874,11 @@ pub(crate) async fn blocking<T: Send + 'static>(
     // so the install's commits can be stopped at too.
     #[cfg(test)]
     let plan = crash::current();
+    #[cfg(test)]
+    let store_work = crash::track_store_work(&db);
     tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _store_work = store_work;
         #[cfg(test)]
         let _plan = crash::enter(plan);
         let mut conn = connect(&db)?;
