@@ -35,7 +35,7 @@ export XDG_STATE_HOME="$scratch/state" XDG_RUNTIME_DIR="$scratch/runtime" XDG_CA
 export OPENCODE_DB="$XDG_DATA_HOME/opencode/opencode.db" MAGIC_CONTEXT_STORAGE_DIR="$scratch/context"
 export MC_DEGRADED_RESIDUALS_HOST=1
 mkdir -p "$TMPDIR" "$HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$XDG_CACHE_HOME" "$MAGIC_CONTEXT_STORAGE_DIR"
-OPENCODE_VERSION=1.18.30 bash tests/docker/install-opencode.sh
+bash scripts/ci/install-opencode1.sh 1.18.30
 export PATH="$HOME/.opencode/bin:$PATH"
 bash scripts/ci/e2e-host-opencode-verify-opencode-on-path.sh
 

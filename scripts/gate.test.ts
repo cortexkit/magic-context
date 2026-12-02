@@ -59,6 +59,12 @@ test("shared workspace installs and package wrappers serialize without blocking 
     ).rejects.toThrow("install failed");
     expect(await serial(async () => "next install ran")).toBe("next install ran");
     expect(writesWorkspace("bun install --frozen-lockfile\n", "e2e-rust-hermetic")).toBe(true);
+    expect(
+        writesWorkspace(
+            "bash scripts/ci/install-workspace.sh --frozen-lockfile",
+            "e2e-rust-hermetic",
+        ),
+    ).toBe(true);
     expect(writesWorkspace("bash scripts/ci/unit.sh", "unit-plugin")).toBe(true);
     expect(writesWorkspace("bash scripts/ci/slow.sh", "slow-unit")).toBe(true);
     expect(writesWorkspace("bun install --cwd target/private-host", "e2e-host-opencode2")).toBe(

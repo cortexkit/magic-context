@@ -58,7 +58,7 @@ jobs:
       - uses: ./.github/actions/setup-bun
         with:
           bun-version: latest
-      - run: bun install --frozen-lockfile
+      - run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - run: bun run build
       - name: Require full corpora and isolated timing checks on the release candidate
         env:
@@ -84,7 +84,7 @@ jobs:
           node-version: "24"
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: TypeScript typecheck
         run: bun run typecheck
@@ -138,7 +138,7 @@ jobs:
           bun-version: latest
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: TypeScript typecheck
         run: bun run --cwd packages/pi-plugin typecheck
@@ -163,7 +163,7 @@ jobs:
           bun-version: latest
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: TypeScript typecheck
         run: bun run --cwd packages/cli typecheck
@@ -189,7 +189,7 @@ jobs:
           bun-version: latest
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       - name: Build OpenCode plugin
         run: bun run --cwd packages/plugin build
@@ -222,7 +222,7 @@ jobs:
           bun-version: latest
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       - name: Build Pi plugin
         run: bun run --cwd packages/pi-plugin build
@@ -260,7 +260,7 @@ jobs:
           bun-version: latest
 
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       # Install opencode the same way the Docker image does — the host
       # suite spawns `opencode serve` from PATH.
@@ -268,7 +268,7 @@ jobs:
         # Float to LATEST (the version users run). See ci.yml for the rationale
         # + re-pin escape hatch for known-bad upstream builds.
         run: |
-          OPENCODE_VERSION=latest bash tests/docker/install-opencode.sh
+          bash scripts/ci/install-opencode1.sh latest
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
       - name: Verify opencode on PATH
@@ -314,7 +314,7 @@ jobs:
       # @earendil-works/pi-coding-agent, which is a workspace dep of
       # packages/pi-plugin.
       - name: Install workspace deps
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
       # pi-cross-harness.test.ts spawns BOTH a Pi runner and an OpenCode
       # serve to verify cross-harness memory sharing, so this job needs
@@ -322,7 +322,7 @@ jobs:
       # (see ci.yml for the rationale + re-pin escape hatch).
       - name: Install opencode
         run: |
-          OPENCODE_VERSION=latest bash tests/docker/install-opencode.sh
+          bash scripts/ci/install-opencode1.sh latest
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
 
       - name: Verify opencode on PATH
@@ -453,7 +453,7 @@ jobs:
         with:
           bun-version: latest
       - name: Install workspace dependencies
-        run: bun install --frozen-lockfile
+        run: bash scripts/ci/install-workspace.sh --frozen-lockfile
       - name: Download hermetic binaries (retry transient failures and verify digest)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -467,7 +467,7 @@ jobs:
           chmod +x packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e packages/e2e-tests/.cache/prebuilt/ckdev-mc-e2e-drive-fault packages/e2e-tests/.cache/prebuilt/ckdev-subc
       - name: Install pinned OpenCode
         run: |
-          OPENCODE_VERSION=1.18.32 bash tests/docker/install-opencode.sh
+          bash scripts/ci/install-opencode1.sh 1.18.32
           echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
       - name: Build host plugins
         run: |
@@ -509,14 +509,14 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Ensure latest npm (for trusted publishing)
-        run: npm install -g npm@latest
+        run: bash scripts/ci/install-publishing-npm.sh
 
       - uses: ./.github/actions/setup-bun
         with:
           bun-version: latest
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: Sync version from tag
         run: node scripts/version-sync.mjs --from-tag
@@ -561,14 +561,14 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Ensure latest npm (for trusted publishing)
-        run: npm install -g npm@latest
+        run: bash scripts/ci/install-publishing-npm.sh
 
       - uses: ./.github/actions/setup-bun
         with:
           bun-version: latest
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: Sync version from tag
         run: node scripts/version-sync.mjs --from-tag
@@ -608,14 +608,14 @@ jobs:
           registry-url: "https://registry.npmjs.org"
 
       - name: Ensure latest npm (for trusted publishing)
-        run: npm install -g npm@latest
+        run: bash scripts/ci/install-publishing-npm.sh
 
       - uses: ./.github/actions/setup-bun
         with:
           bun-version: latest
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       - name: Sync version from tag
         run: node scripts/version-sync.mjs --from-tag
