@@ -36,7 +36,7 @@ export const ciOnlyJobs = new Map([
 ]);
 const localActions = new Set([
     "actions/checkout@v5",
-    "oven-sh/setup-bun@v2",
+    "./.github/actions/setup-bun",
     "actions/setup-node@v4",
     "dtolnay/rust-toolchain@stable",
     "taiki-e/install-action@v2",
