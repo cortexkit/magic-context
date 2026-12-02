@@ -57,8 +57,8 @@ subc-client-rs = { workspace = true }
 subc-config = { workspace = true, optional = true }
 subc-jsonc = { version = "=0.1.5", optional = true }
 subc-protocol = { workspace = true }
-# Only the registration live suite's helper binaries use it directly; ck-mc
-# reaches it through subc-client-rs.
+# Every thread ck-mc starts protects itself first (`thread_protection`); the
+# registration live suite's helper binaries use it directly too.
 subc-os = { workspace = true }
 regex = "1"
 mc-tokenizer = { workspace = true }
@@ -147,6 +147,10 @@ cortexkit-test-support = "=0.1.14"
 
 [target.'cfg(unix)'.dev-dependencies]
 cortexkit-doctor-conformance = "=0.4.0"
+
+[target.'cfg(windows)'.dev-dependencies]
+# The thread protection test opens a protected thread to show it is refused.
+windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
 [[bin]]
 name = "ck-mc"

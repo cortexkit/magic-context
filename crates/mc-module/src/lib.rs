@@ -143,6 +143,9 @@ pub mod store;
 mod store_text;
 pub mod summary;
 mod synapse_catalog;
+pub mod thread_protection;
+#[cfg(test)]
+mod thread_protection_tests;
 pub mod tokens;
 mod tool_output;
 pub mod tool_timing;

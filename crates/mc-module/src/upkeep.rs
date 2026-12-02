@@ -767,15 +767,19 @@ fn run_git(root: &Path, args: &[String]) -> Result<String, String> {
     let mut stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
     // Both pipes are drained while git runs, so a large log cannot block it.
+    // A reader that cannot protect its thread drops its pipe unread, and the
+    // run fails below.
     let out = std::thread::spawn(move || {
+        crate::thread_protection::protect_current_thread()?;
         let mut bytes = Vec::new();
         let _ = stdout.read_to_end(&mut bytes);
-        bytes
+        Ok::<_, std::io::Error>(bytes)
     });
     let err = std::thread::spawn(move || {
+        crate::thread_protection::protect_current_thread()?;
         let mut bytes = Vec::new();
         let _ = stderr.read_to_end(&mut bytes);
-        bytes
+        Ok::<_, std::io::Error>(bytes)
     });
     let deadline = Instant::now() + GIT_TIMEOUT;
     let status = loop {
@@ -790,8 +794,13 @@ fn run_git(root: &Path, args: &[String]) -> Result<String, String> {
             Err(error) => return Err(format!("git: {error}")),
         }
     };
-    let stdout = out.join().unwrap_or_default();
-    let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
+    // A reader that panicked counts as one that read nothing.
+    let stdout = out.join().unwrap_or_else(|_| Ok(Vec::new()));
+    let stderr = err.join().unwrap_or_else(|_| Ok(Vec::new()));
+    let (stdout, stderr) = match (stdout, stderr) {
+        (Ok(stdout), Ok(stderr)) => (stdout, String::from_utf8_lossy(&stderr).into_owned()),
+        (Err(error), _) | (_, Err(error)) => return Err(format!("git: {error}")),
+    };
     match status {
         None => Err("git log timed out".to_owned()),
         Some(status) if !status.success() => Err(stderr),

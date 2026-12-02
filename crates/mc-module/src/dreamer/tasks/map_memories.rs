@@ -612,8 +612,10 @@ fn run_git(
     let mut stdout = child.stdout.take().expect("stdout is piped");
     // The output is drained while git runs, so a long listing can't block
     // it. Only the first `max_output` bytes are kept; the rest is read and
-    // counted as too much.
+    // counted as too much. A reader that cannot protect its thread drops the
+    // pipe unread, and the run fails below.
     let reader = std::thread::spawn(move || {
+        crate::thread_protection::protect_current_thread()?;
         let mut kept = Vec::new();
         let mut too_long = false;
         let mut chunk = [0_u8; 64 * 1024];
@@ -627,7 +629,7 @@ fn run_git(
                 }
             }
         }
-        (kept, too_long)
+        Ok::<_, std::io::Error>((kept, too_long))
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -646,7 +648,11 @@ fn run_git(
             }
         }
     };
-    let (output, too_long) = reader.join().unwrap_or_default();
+    // A reader that panicked counts as one that read nothing.
+    let (output, too_long) = reader
+        .join()
+        .unwrap_or_else(|_| Ok(Default::default()))
+        .map_err(|error| GitError::Start(error.to_string()))?;
     match status {
         None => Err(GitError::TimedOut),
         Some(_) if too_long => Err(GitError::TooLong),

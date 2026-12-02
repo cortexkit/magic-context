@@ -95,6 +95,9 @@ impl ContextRead {
         std::thread::Builder::new()
             .name("mc-context-read".into())
             .spawn(move || {
+                // No caller waits on this thread's start, so it has no way to
+                // report a failure.
+                crate::thread_protection::protect_or_abort("context read");
                 let reader = Reader {
                     context,
                     store,

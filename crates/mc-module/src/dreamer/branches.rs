@@ -441,15 +441,17 @@ impl Copy {
             }
         };
         // Both error streams are drained while the two run, so neither can
-        // stop on a full pipe.
+        // stop on a full pipe. A reader that cannot protect its thread drops
+        // its pipe unread, and the copy fails below.
         let drain = |child: &mut std::process::Child| {
             let stderr = child.stderr.take();
             std::thread::spawn(move || {
+                crate::thread_protection::protect_current_thread()?;
                 let mut text = String::new();
                 if let Some(mut stderr) = stderr {
                     let _ = stderr.read_to_string(&mut text);
                 }
-                text.trim().chars().take(300).collect::<String>()
+                Ok::<_, std::io::Error>(text.trim().chars().take(300).collect::<String>())
             })
         };
         let archive_errors = drain(&mut archive);
@@ -475,8 +477,13 @@ impl Copy {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let archive_errors = archive_errors.join().unwrap_or_default();
-        let unpack_errors = unpack_errors.join().unwrap_or_default();
+        // A reader that panicked counts as one that read nothing.
+        let archive_errors = archive_errors.join().unwrap_or_else(|_| Ok(String::new()));
+        let unpack_errors = unpack_errors.join().unwrap_or_else(|_| Ok(String::new()));
+        let (archive_errors, unpack_errors) = match (archive_errors, unpack_errors) {
+            (Ok(archive_errors), Ok(unpack_errors)) => (archive_errors, unpack_errors),
+            (Err(error), _) | (_, Err(error)) => return Err(format!("git archive: {error}")),
+        };
         if !archived.is_some_and(|status| status.success()) {
             return Err(format!("git archive failed: {archive_errors}"));
         }
