@@ -49,7 +49,10 @@ pub(crate) fn quoted(name: &str) -> String {
 
 /// Completed backfills provide an indexed session -> FTS rowid lookup. Older
 /// stores may contain unmapped rows: walk bounded rowid pages in autocommit
-/// mode, releasing each read snapshot before reading the next page.
+/// mode, releasing each read snapshot before reading the next page. Old
+/// stores also hold index rows with no chat id or no message id: a row with
+/// no chat id is no chat's and is passed over, and one with no message id is
+/// returned with an empty one, so neither stops a delete half way.
 pub(crate) fn message_rows(
     conn: &Connection,
     session: &str,
@@ -75,7 +78,7 @@ pub(crate) fn message_rows(
                 ORDER BY m.fts_rowid LIMIT {DISCOVERY_ROWS}"
                 ))?
                 .query_map(params![session, cursor], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
+                    Ok((row.get(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default()))
                 })?
                 .collect::<Result<_, _>>()?;
             if rows.is_empty() {
@@ -91,7 +94,7 @@ pub(crate) fn message_rows(
     let mut cursor = i64::MIN;
     let mut relation = ">=";
     loop {
-        let rows: Vec<(i64, String, String)> = conn.prepare(&format!(
+        let rows: Vec<(i64, Option<String>, Option<String>)> = conn.prepare(&format!(
             "SELECT rowid, session_id, message_id FROM message_history_fts WHERE rowid {relation} ?1 ORDER BY rowid LIMIT {DISCOVERY_ROWS}"))?
             .query_map(params![cursor], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?.collect::<Result<_,_>>()?;
         if rows.is_empty() {
@@ -101,8 +104,8 @@ pub(crate) fn message_rows(
         relation = ">";
         found.extend(
             rows.into_iter()
-                .filter(|(_, owner, _)| owner == session)
-                .map(|(id, _, mid)| (id, mid)),
+                .filter(|(_, owner, _)| owner.as_deref() == Some(session))
+                .map(|(id, _, mid)| (id, mid.unwrap_or_default())),
         );
     }
     Ok(found)

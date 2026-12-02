@@ -209,6 +209,12 @@ fn check_rollback_114(conn: &Connection, give_up_deleted: bool) -> Result<(), St
             "{deleted} chat(s) of a retired agent were deleted on this computer; rolling back loses that record, and a deleted chat id could then be started again here. Pass --give-up-deleted-record to roll back anyway"
         ));
     }
+    let parked = count("parked")?;
+    if parked > 0 && !give_up_deleted {
+        return Err(format!(
+            "{parked} chat(s) of a retired agent have a delete that was parked after failing at three starts, and part of their data may remain; rolling back loses the record that keeps them closed. Pass --give-up-deleted-record to roll back anyway"
+        ));
+    }
     Ok(())
 }
 

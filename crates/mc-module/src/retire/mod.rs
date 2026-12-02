@@ -166,6 +166,9 @@ pub(crate) struct Retire<L, H> {
     timer: Mutex<Option<tokio::time::Instant>>,
     /// The list was found unknown since start (logged once).
     list_warned: AtomicBool,
+    /// The next round is the first since the module started: a delete it
+    /// fails to finish counts toward parking it.
+    starting: AtomicBool,
     repeat_after: Duration,
 }
 
@@ -199,6 +202,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             sightings: Mutex::default(),
             timer: Mutex::default(),
             list_warned: AtomicBool::new(false),
+            starting: AtomicBool::new(true),
             repeat_after,
         })
     }
@@ -276,7 +280,8 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
     /// Engram for the discards still due, then read Entorhinal's list and
     /// act on it ([`round`]).
     pub(crate) async fn check(self: &Arc<Self>) {
-        self.resume().await;
+        let at_start = self.starting.swap(false, Ordering::SeqCst);
+        self.resume_counting(at_start).await;
         self.discard_pending().await;
         let listing = self.source.read().await;
         self.decide(listing).await;
@@ -285,7 +290,17 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
     /// Finish every delete a restart or an error cut off. A chat in
     /// `deleting` was decided and is partly deleted and fenced: it is
     /// finished without asking again.
+    #[cfg(test)]
     pub(crate) async fn resume(self: &Arc<Self>) {
+        self.resume_counting(false).await;
+    }
+
+    /// [`Self::resume`]; `at_start` says this is the first round since the
+    /// module started. A delete that fails the same way at
+    /// [`rows::PARK_AFTER`] starts in a row would fail at every start: it is
+    /// parked instead, so it stops holding the fence up and stops making
+    /// every nightly run be thrown away, and `ck doctor` reports it.
+    async fn resume_counting(self: &Arc<Self>, at_start: bool) {
         let deleting = match on_writer(&self.host, |conn| {
             rows::deleting(conn).map_err(|e| e.to_string())
         })
@@ -298,7 +313,26 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             }
         };
         for (session, agent) in deleting {
-            if let Err(error) = self.finish(&agent, &session).await {
+            let Err(error) = self.finish(&agent, &session).await else {
+                continue;
+            };
+            if !at_start {
+                tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: finishing a chat's delete failed; it is tried again at the next check");
+                continue;
+            }
+            let (owned, failure) = (session.clone(), error.clone());
+            let now = now_ms();
+            let parked = on_writer(&self.host, move |conn| {
+                let starts = rows::failed_at_start(conn, &owned, &failure).map_err(|e| e.to_string())?;
+                if starts >= rows::PARK_AFTER {
+                    return rows::park(conn, &owned, now).map_err(|e| e.to_string());
+                }
+                Ok(false)
+            })
+            .await;
+            if parked == Ok(true) {
+                tracing::error!(agent = %agent, session = %session, %error, "ck-mc: retire: a chat's delete failed the same way at three starts in a row; it is parked and no longer tried, and the chat stays closed");
+            } else {
                 tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: finishing a chat's delete failed; it is tried again at the next check");
             }
         }

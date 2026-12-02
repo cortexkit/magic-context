@@ -314,6 +314,41 @@ pub(crate) fn replace_refs(conn: &Connection, found: &FoundRefs, now_ms: i64) ->
     tx.commit()
 }
 
+/// After how many module starts in a row that failed to finish a chat's
+/// delete with the same error the delete is parked.
+pub(crate) const PARK_AFTER: i64 = 3;
+
+/// Finishing the delete of chat id `session` failed with `error` at a
+/// module start: count the start, starting over at one when the error
+/// differs from the last. Returns the count.
+pub(crate) fn failed_at_start(conn: &Connection, session: &str, error: &str) -> rusqlite::Result<i64> {
+    conn.execute(
+        "UPDATE retire_chats
+            SET failed_starts = CASE WHEN last_error IS ?2 THEN failed_starts + 1 ELSE 1 END,
+                last_error = ?2
+          WHERE session = ?1 AND state = 'deleting'",
+        params![session, error],
+    )?;
+    conn.query_row(
+        "SELECT failed_starts FROM retire_chats WHERE session = ?1",
+        [session],
+        |row| row.get(0),
+    )
+    .optional()
+    .map(Option::unwrap_or_default)
+}
+
+/// Park the delete of chat id `session`: it is no longer tried, its chat id
+/// stays closed, and `ck doctor` reports it. Returns whether it was parked.
+pub(crate) fn park(conn: &Connection, session: &str, now_ms: i64) -> rusqlite::Result<bool> {
+    conn.execute(
+        "UPDATE retire_chats SET state = 'parked', state_at = ?2
+          WHERE session = ?1 AND state = 'deleting'",
+        params![session, now_ms],
+    )
+    .map(|changed| changed == 1)
+}
+
 /// Mark chat id `session` deleted, the last step of deleting its data, and
 /// return how many writes the fence dropped while it was being deleted. The
 /// row stays, ids only, and closes the chat id on this computer.

@@ -296,6 +296,19 @@ fn retire_left_stored(
         return Ok(());
     }
     retire_refs(conn, findings)?;
+    let parked: u64 = conn.query_row(
+        "SELECT COUNT(*) FROM retire_chats WHERE state = 'parked'",
+        [],
+        |row| crate::store::read_unsigned(row, 0),
+    )?;
+    if parked > 0 {
+        findings.push(finding(
+            "retire.parked",
+            Severity::Warning,
+            "The delete of some chats of a retired Alfonso failed the same way at three starts in a row and is no longer tried; those chats stay closed and part of their data may remain.",
+            vec![count("count", parked)],
+        ));
+    }
     let reasons: Vec<(String, u64)> = conn
         .prepare(
             "SELECT reason, COUNT(*) FROM retire_chats WHERE state = 'left_stored'

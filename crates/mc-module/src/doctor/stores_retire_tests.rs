@@ -48,3 +48,26 @@ fn the_left_stored_finding_names_no_table_without_an_unknown_table_reason() {
         .unwrap()
         .is_empty());
 }
+
+/// A parked delete is reported, and so are moved chats that hold nothing
+/// here, apart from the chats left stored.
+#[test]
+fn a_parked_delete_and_moved_chats_with_nothing_here_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    conn.execute_batch(
+        "INSERT INTO retire_chats (session, agent_id, state, state_at)
+             VALUES ('ses_p', 'agent-a', 'parked', 1);
+         INSERT INTO retire_refs (ref_kind, ref, found, seen_at)
+             VALUES ('pi-session', 'r1', 'nothing_stored_here', 1),
+                    ('pi-session', 'r2', 'journal_unreadable', 1);",
+    )
+    .unwrap();
+    let mut findings = Vec::new();
+    super::retire_left_stored(&conn, &[], &mut findings).unwrap();
+    let text = format!("{findings:?}");
+    assert!(text.contains("retire.parked"), "{text}");
+    assert!(text.contains("retire.moved_chats_not_here"), "{text}");
+    assert!(text.contains("nothing_stored_here"), "{text}");
+    assert!(!text.contains("retire.left_stored"), "{text}");
+}
