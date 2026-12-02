@@ -30,9 +30,18 @@ if (isolatedTestFiles.length !== SPAWN_SYNC_TESTS.size) {
     process.exit(1);
 }
 
+// Tests here write and fsync real files. On a shared CI machine one such write
+// can stall for several seconds, which is longer than Bun's default limit of
+// five seconds per test. The plugin and Pi packages already run with this
+// limit; a caller's own --timeout wins.
+const callerArgs = process.argv.slice(2);
+const timeoutArgs = callerArgs.some((arg) => arg === "--timeout" || arg.startsWith("--timeout="))
+    ? []
+    : ["--timeout", "30000"];
+
 function runTestFiles(files: string[]): Promise<number> {
     return new Promise((resolveExitCode) => {
-        const child = spawn(process.execPath, ["test", ...process.argv.slice(2), ...files], {
+        const child = spawn(process.execPath, ["test", ...timeoutArgs, ...callerArgs, ...files], {
             windowsHide: true,
             cwd: packageRoot,
             env: process.env,
