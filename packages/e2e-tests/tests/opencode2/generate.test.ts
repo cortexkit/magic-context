@@ -361,102 +361,113 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
             await unmanaged.stop();
             closeDatabase();
         }
-        const mainBodies: string[] = [];
-        for (const side of [false, true]) {
-            assertStoresClosed([dbPath, hostDb], f.root, `before-restore-${side}`);
-            for (const { path, bytes } of saved) {
-                for (const suffix of ["-wal", "-shm"])
-                    if (existsSync(path + suffix)) unlinkSync(path + suffix);
-                writeFileSync(path, bytes);
-            }
-            const arm = await spawnOpencode2({
-                existingIsolation: f,
-                includeMagicContext: false,
-                probePlugin: probe,
-                compactionAuto: false,
-                magicContextConfig: {
-                    dreamer: { disable: true },
-                    memory: { enabled: false },
-                    historian: { disable: true },
-                    temporal_awareness: false,
-                },
-            });
-            try {
-                const armClient = OpenCode.make({
-                    baseUrl: arm.url,
-                    headers: {
-                        authorization: `Basic ${btoa(`opencode:${arm.password}`)}`,
+        // The host adds a "Today's date is now" message to the first request it
+        // sends on a new calendar day. The two arms below are comparable only if
+        // both ran on the same day, so a run that crosses midnight repeats them.
+        // Each arm starts from the saved stores, so a repeat is a clean run.
+        let mainBodies: string[] = [];
+        for (let attempt = 0; ; attempt += 1) {
+            const day = new Date().toDateString();
+            mainBodies = [];
+            for (const side of [false, true]) {
+                assertStoresClosed([dbPath, hostDb], f.root, `before-restore-${side}`);
+                for (const { path, bytes } of saved) {
+                    for (const suffix of ["-wal", "-shm"])
+                        if (existsSync(path + suffix)) unlinkSync(path + suffix);
+                    writeFileSync(path, bytes);
+                }
+                const arm = await spawnOpencode2({
+                    existingIsolation: f,
+                    includeMagicContext: false,
+                    probePlugin: probe,
+                    compactionAuto: false,
+                    magicContextConfig: {
+                        dreamer: { disable: true },
+                        memory: { enabled: false },
+                        historian: { disable: true },
+                        temporal_awareness: false,
                     },
                 });
-                await waitForPluginActive(armClient, arm.cwd);
-                const turn = async (text: string) => {
-                    await armClient.session.prompt({
-                        sessionID: session.id,
-                        text,
+                try {
+                    const armClient = OpenCode.make({
+                        baseUrl: arm.url,
+                        headers: {
+                            authorization: `Basic ${btoa(`opencode:${arm.password}`)}`,
+                        },
                     });
-                    await armClient.session.wait(
-                        { sessionID: session.id },
-                        { signal: AbortSignal.timeout(60000) },
-                    );
-                    await Bun.sleep(500);
-                };
-                arm.mock.setDefault({
-                    openaiOutput: [
-                        {
-                            type: "message",
-                            id: "msg_counterfactual_fixed",
-                            role: "assistant",
-                            content: [
-                                {
-                                    type: "output_text",
-                                    text: "fixture reply",
-                                    annotations: [],
-                                    logprobs: [],
-                                },
-                            ],
-                        },
-                    ],
-                    usage: { input_tokens: 100, output_tokens: 10 },
-                });
-                await turn("PRIME-CACHE");
-                if (side) {
-                    const previous = snapshot(dbPath);
-                    const result = await fetch(
-                        `${arm.url}/api/session/${session.id}/generate`,
-                        {
-                            method: "POST",
-                            headers: {
-                                authorization: `Basic ${btoa(`opencode:${arm.password}`)}`,
-                                "content-type": "application/json",
+                    await waitForPluginActive(armClient, arm.cwd);
+                    const turn = async (text: string) => {
+                        await armClient.session.prompt({
+                            sessionID: session.id,
+                            text,
+                        });
+                        await armClient.session.wait(
+                            { sessionID: session.id },
+                            { signal: AbortSignal.timeout(60000) },
+                        );
+                        await Bun.sleep(500);
+                    };
+                    arm.mock.setDefault({
+                        openaiOutput: [
+                            {
+                                type: "message",
+                                id: "msg_counterfactual_fixed",
+                                role: "assistant",
+                                content: [
+                                    {
+                                        type: "output_text",
+                                        text: "fixture reply",
+                                        annotations: [],
+                                        logprobs: [],
+                                    },
+                                ],
                             },
-                            body: JSON.stringify({
-                                prompt: "COUNTERFACTUAL-SIDE",
-                            }),
-                            signal: AbortSignal.timeout(60000),
-                        },
+                        ],
+                        usage: { input_tokens: 100, output_tokens: 10 },
+                    });
+                    await turn("PRIME-CACHE");
+                    if (side) {
+                        const previous = snapshot(dbPath);
+                        const result = await fetch(
+                            `${arm.url}/api/session/${session.id}/generate`,
+                            {
+                                method: "POST",
+                                headers: {
+                                    authorization: `Basic ${btoa(`opencode:${arm.password}`)}`,
+                                    "content-type": "application/json",
+                                },
+                                body: JSON.stringify({
+                                    prompt: "COUNTERFACTUAL-SIDE",
+                                }),
+                                signal: AbortSignal.timeout(60000),
+                            },
+                        );
+                        expect(result.status).toBe(200);
+                        await result.text();
+                        expect(snapshot(dbPath)).toBe(previous);
+                    }
+                    await turn("COUNTERFACTUAL-MAIN");
+                    const main = arm.mock
+                        .requests()
+                        .filter((request) =>
+                            JSON.stringify(request.body).includes(
+                                "COUNTERFACTUAL-MAIN",
+                            ),
+                        );
+                    expect(main).toHaveLength(1);
+                    mainBodies.push(JSON.stringify(main[0]!.body));
+                    writeFileSync(
+                        join(f.root, `counterfactual-${side}.json`),
+                        mainBodies.at(-1)!,
                     );
-                    expect(result.status).toBe(200);
-                    await result.text();
-                    expect(snapshot(dbPath)).toBe(previous);
+                } finally {
+                    await arm.stop();
+                    closeDatabase();
                 }
-                await turn("COUNTERFACTUAL-MAIN");
-                const main = arm.mock
-                    .requests()
-                    .filter((request) =>
-                        JSON.stringify(request.body).includes(
-                            "COUNTERFACTUAL-MAIN",
-                        ),
-                    );
-                expect(main).toHaveLength(1);
-                mainBodies.push(JSON.stringify(main[0]!.body));
-                writeFileSync(
-                    join(f.root, `counterfactual-${side}.json`),
-                    mainBodies.at(-1)!,
-                );
-            } finally {
-                await arm.stop();
-                closeDatabase();
             }
+            if (new Date().toDateString() === day) break;
+            // Midnight can pass once during a test of this length, not twice.
+            expect(attempt).toBe(0);
         }
         expect(mainBodies[1]).toBe(mainBodies[0]);
         console.info(
