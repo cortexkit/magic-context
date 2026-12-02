@@ -141,11 +141,13 @@ def windows_fixture(root, scratch):
     checkout.mkdir()
     bin_dir = scratch / "bin"
     bin_dir.mkdir()
+    compiler_dir = scratch / "compiler tools"
+    compiler_dir.mkdir()
     (checkout / "crates/mc-module").mkdir(parents=True)
     (checkout / "scripts").symlink_to(root / "scripts", target_is_directory=True)
 
-    def stub(name, text):
-        path = bin_dir / name
+    def stub(name, text, directory=bin_dir):
+        path = directory / name
         path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + text)
         path.chmod(0o755)
 
@@ -153,13 +155,15 @@ def windows_fixture(root, scratch):
     stub("pwsh.exe", "exit 0\n")
     stub("git", "exit 0\n")
     target = "x86_64-pc-windows-msvc"
-    stub("rustc", f"printf 'host: {target}\\n'\n")
-    stub("rustup", 'test "$*" = "run $RUSTUP_TOOLCHAIN rustc -vV"\nexec rustc -vV\n')
+    stub("cargo", 'printf "Unexpected Cargo invocation\\n" >&2\nexit 1\n', compiler_dir)
+    stub("rustc", f"printf 'rustc 1.100.0\\nhost: {target}\\n'\n", compiler_dir)
+    stub("rustup", 'test "$*" = "run $RUSTUP_TOOLCHAIN rustc -vV"\nexec rustc -vV\n', compiler_dir)
     env = {**os.environ, "GITHUB_WORKSPACE": str(checkout), "GITHUB_SHA": "commit",
            "RUNNER_TEMP": str(scratch), "USERPROFILE": str(scratch), "MC_WINDOWS_TARGET": target,
            "MC_WINDOWS_LIB_PARTS": "8", "MC_WINDOWS_LIB_STEP_CAPS": "[0,21,33,33,34,18,27,32,18]",
-           "RUSTUP_TOOLCHAIN": f"stable-{target}",
-           "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+           "RUNNER_ARCH": "X64", "RUSTUP_TOOLCHAIN": f"stable-{target}",
+           "CARGO": str(compiler_dir / "cargo"), "RUSTC": str(compiler_dir / "rustc"),
+           "PATH": os.pathsep.join((str(bin_dir), str(compiler_dir), os.environ["PATH"]))}
     return checkout, env, stub
 
 
@@ -168,11 +172,15 @@ def downloaded_archive_fixture(checkout, env, stub):
     archive.mkdir()
     target = env["MC_WINDOWS_TARGET"]
     stub("mc-module.exe", 'test "$PWD" = "$GITHUB_WORKSPACE/crates/mc-module"\nprintf "running 1 test\\n"\n')
-    stub("cargo", 'printf "Unexpected Cargo invocation\\n" >&2\nexit 1\n')
     (archive / "cargo-nextest.exe").write_text('''#!/usr/bin/env bash
 set -euo pipefail
 test "$1" = nextest
+for tool in cargo rustc rustup; do
+    if command -v "$tool"; then printf '%s still on PATH\\n' "$tool" >&2; exit 1; fi
+done
+test -z "${CARGO:-}${RUSTC:-}${RUSTUP_TOOLCHAIN:-}"
 subcommand=$2
+if [[ $subcommand == --version ]]; then printf 'cargo-nextest 0.9.138\\n'; exit 0; fi
 while (( $# > 0 )); do
     case "$1" in
         --workspace-remap) test "$2" = "$GITHUB_WORKSPACE"; shift ;;
@@ -190,14 +198,14 @@ fi
     for file, manifest in (("archive.tar.zst", "archive.sha256"), ("cargo-nextest.exe", "cargo-nextest.sha256")):
         (archive / manifest).write_bytes(subprocess.check_output(["sha256sum", file], cwd=archive))
     (archive / "identity.txt").write_text(f"commit\n{target}\ndefault\n{checkout}\n")
-    (archive / "rustc.txt").write_text(f"host: {target}\n")
+    (archive / "rustc.txt").write_text(f"rustc 1.100.1\nhost: {target}\n")
     (archive / "lib-1-names.txt").write_text("mock_test\n")
     (archive / "cargo-ignored.txt").write_text("0 tests, 0 benchmarks\n")
     return archive
 
 
 class FreshCheckoutTests(unittest.TestCase):
-    def test_both_consumers_prepare_the_extract_directory_on_a_fresh_checkout(self):
+    def test_both_consumers_use_the_archive_without_the_image_compiler(self):
         root = Path(__file__).resolve().parents[2]
         for lane, args in [("part", ["default", "1"]), ("probes", [])]:
             with self.subTest(lane=lane), tempfile.TemporaryDirectory() as scratch:
@@ -206,8 +214,25 @@ class FreshCheckoutTests(unittest.TestCase):
                 self.assertFalse((checkout / "target").exists())
                 result = subprocess.run(["bash", f"scripts/ci/rust-windows-lib-{lane}.sh", *args], cwd=checkout,
                                         env=env, capture_output=True, text=True)
-                log = checkout / "target/windows-rust-logs" / ("lib-run.log" if lane == "part" else "extract-archive.log")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr + log.read_text())
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                logs = checkout / "target/windows-rust-logs"
+                log = logs / ("lib-run.log" if lane == "part" else "extract-archive.log")
+                self.assertTrue(log.is_file(), f"{lane} never ran from the fresh extraction directory")
+                verification = (logs / "verify-archive.log").read_text()
+                self.assertIn("Producer rustc -vV:\nrustc 1.100.1", verification)
+                self.assertIn("cargo-nextest 0.9.138", verification)
+
+    def test_consumer_rejects_an_archive_for_the_wrong_runner_architecture(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as scratch:
+            checkout, env, stub = windows_fixture(root, Path(scratch))
+            downloaded_archive_fixture(checkout, env, stub)
+            env["RUNNER_ARCH"] = "ARM64"
+            result = subprocess.run(["bash", "scripts/ci/rust-windows-lib-part.sh", "default", "1"], cwd=checkout,
+                                    env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("x86_64-pc-windows-msvc is not the native runner target aarch64-pc-windows-msvc", result.stdout)
+            self.assertFalse((checkout / "target/windows-rust-extracted").exists())
 
     def test_both_consumers_reject_corrupt_nextest_before_execution(self):
         root = Path(__file__).resolve().parents[2]

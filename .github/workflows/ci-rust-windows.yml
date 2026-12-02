@@ -143,7 +143,6 @@ jobs:
         include: *windows-runners
     env:
       MC_WINDOWS_TARGET: ${{ matrix.target }}
-      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
       - *windows-python
@@ -191,7 +190,6 @@ jobs:
         include: *windows-runners
     env:
       MC_WINDOWS_TARGET: ${{ matrix.target }}
-      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
       - *windows-python

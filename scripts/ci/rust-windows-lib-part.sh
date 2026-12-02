@@ -11,6 +11,7 @@ bounded_minutes=$("$python" -c 'import json, os, sys; print(json.loads(os.enviro
 workspace=$(windows_lib_path)
 export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
 
+windows_lib_remove_compilers
 record verify-archive verify_windows_lib_archive
 if (( status != 0 )); then cat "$logs/verify-archive.log"; exit "$status"; fi
 if [[ ! -s $archive/lib-$part-names.txt || ! -s $archive/cargo-ignored.txt ]]; then
