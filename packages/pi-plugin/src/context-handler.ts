@@ -8834,9 +8834,12 @@ function spawnPiHistorianRun(args: {
 			await (historianStartYieldForTests?.() ??
 				new Promise<void>((resolve) => setTimeout(resolve, 0)));
 			if (controller.signal.aborted) return;
-			// Registration admitted this background work. A refusal aborts the
-			// foreground turn, not the summary it is waiting for. Keep the start
-			// cutoff, but no longer consult that turn's signal or ownership.
+			// The pass that registered this run may since have refused its own
+			// turn (for example because the request does not fit yet). That
+			// refusal ends the turn, not this summary: its notice tells the
+			// person a summary is on its way. So only the start cutoff applies
+			// here, and the turn's abort signal and pass ownership are not
+			// consulted again.
 			if (startBefore !== undefined && performance.now() >= startBefore) return;
 			runControl.pendingStart = false;
 			const lease = acquireCompartmentLease(db, sessionId, holderId);
