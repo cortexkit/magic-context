@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 /// Whether the message text of chat id `session` must not be indexed now:
 /// a retire is deleting the chat or deleted it while the fence still stands
@@ -31,41 +31,59 @@ pub(crate) fn message_text_fenced(conn: &Connection, session: &str) -> rusqlite:
     Ok(fenced > 0)
 }
 
-/// The newest `retire_chats` row each nightly run saw when it started, by
-/// run id. A run's ids only grow, so the oldest are dropped past a bound.
-static RUN_MARKS: Mutex<BTreeMap<i64, i64>> = Mutex::new(BTreeMap::new());
+/// What each nightly run saw of the retire when it started, by run id. A
+/// run's ids only grow, so the oldest are dropped past a bound.
+static RUN_MARKS: Mutex<BTreeMap<i64, Mark>> = Mutex::new(BTreeMap::new());
 const RUN_MARKS_KEPT: usize = 1024;
 
-fn newest_decision(conn: &Connection) -> rusqlite::Result<i64> {
+/// What a nightly run saw of the retire when it started.
+#[derive(Clone, Copy, Debug)]
+struct Mark {
+    /// How many chats were deleted or had their delete parked. Those rows
+    /// are never removed while the module runs, so the count only grows.
+    closed: i64,
+    /// Whether a chat was being deleted: its rows were still there to read.
+    deleting: bool,
+}
+
+fn mark(conn: &Connection) -> rusqlite::Result<Mark> {
     conn.query_row(
-        "SELECT COALESCE(MAX(rowid), 0) FROM retire_chats",
+        "SELECT (SELECT count(*) FROM retire_chats WHERE state IN ('deleted', 'parked')),
+                EXISTS (SELECT 1 FROM retire_chats WHERE state = 'deleting')",
         [],
-        |row| row.get(0),
+        |row| {
+            Ok(Mark {
+                closed: row.get(0)?,
+                deleting: row.get(1)?,
+            })
+        },
     )
 }
 
 /// Remember, when nightly run `run_id` starts and before it reads anything,
-/// which retire decisions already existed.
+/// what the retire had decided.
 pub(crate) fn mark_run(conn: &Connection, run_id: i64) -> rusqlite::Result<()> {
-    let newest = newest_decision(conn)?;
+    let seen = mark(conn)?;
     let mut marks = RUN_MARKS.lock().expect("retire run marks");
-    marks.insert(run_id, newest);
+    marks.insert(run_id, seen);
     while marks.len() > RUN_MARKS_KEPT {
         marks.pop_first();
     }
     Ok(())
 }
 
-/// Why nightly run `run_id`'s result must be discarded, whole: a retire
-/// started deleting a chat after the run started, so what the run showed a
-/// model may come from that chat. Any chat counts, not only the ones the run
-/// read: retires are rare, and a discarded run is planned again from where
-/// it left off. Checked in the write gate's transaction.
+/// Why nightly run `run_id`'s result must be discarded, whole: a chat was
+/// being deleted when the run started, or one is being deleted now, or one
+/// was deleted since. In each case what the run showed a model may come
+/// from that chat. Any chat counts, not only the ones the run read: retires
+/// are rare, and a discarded run is planned again from where it left off.
+/// A parked delete does not count once parked: it would otherwise discard
+/// every run for good. Checked in the write gate's transaction.
 pub(crate) fn chat_closed_since(
     conn: &Connection,
     run_id: i64,
 ) -> rusqlite::Result<Option<String>> {
-    let Some(mark) = RUN_MARKS
+    let Some(started) = RUN_MARKS
         .lock()
         .expect("retire run marks")
         .get(&run_id)
@@ -73,17 +91,13 @@ pub(crate) fn chat_closed_since(
     else {
         return Ok(None);
     };
-    conn.query_row(
-        "SELECT session FROM retire_chats
-          WHERE rowid > ?1 AND state IN ('deleting', 'deleted') LIMIT 1",
-        [mark],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .map(|closed| {
-        closed.map(|session| {
-            format!("chat {session} was deleted by a retire of its agent since this run started")
-        })
+    let now = mark(conn)?;
+    Ok(if started.deleting || now.deleting {
+        Some("a chat was being deleted by a retire of its agent while this run ran".into())
+    } else if now.closed > started.closed {
+        Some("a chat was deleted by a retire of its agent since this run started".into())
+    } else {
+        None
     })
 }
 

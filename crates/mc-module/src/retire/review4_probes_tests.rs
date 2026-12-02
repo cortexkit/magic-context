@@ -236,3 +236,42 @@ fn review4_historic_recalls_without_rowid_still_overwrites_deleted_text_with_sec
         "recalls without rowids bypassed secure_delete and left recalled chat text in context.db pages"
     );
 }
+
+/// Probe 11: a nightly run that started while a chat was being deleted
+/// read the chat's rows that were still there, so its result is discarded.
+#[test]
+fn review4_dreamer_write_gate_discards_a_run_started_while_a_chat_was_still_deleting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    let now = 1_000_000i64;
+    conn.execute(
+        "INSERT INTO memory_observations (content, session_id, agent_id, created_at, consumed_at)
+         VALUES ('retired user preference secret', ?1, ?2, ?3, NULL)",
+        params![GONE, AGENT, now],
+    )
+    .unwrap();
+
+    // 1. The delete begins (`deleting`), before the observations go.
+    assert!(rows::begin_delete(&conn, GONE, AGENT, now).unwrap());
+
+    // 2. Nightly run 77 starts and reads the chat's observation.
+    crate::retire::fence::mark_run(&conn, 77).unwrap();
+    let read_by_run =
+        crate::dreamer::tasks::review_user_memories::pending_candidates(&conn, now).unwrap();
+    assert!(
+        read_by_run.iter().any(|c| c.session == GONE),
+        "expected run 77 to read the deleting chat's observation"
+    );
+
+    // 3. The chat's delete runs to its end (`deleted`).
+    crate::retire::delete::delete_session(&mut conn, super::fixture_tests::everything(HARNESS, GONE))
+        .unwrap();
+    rows::finish_delete(&conn, GONE, now + 10).unwrap();
+
+    // 4. Run 77 reaches the write gate: refused.
+    let closed = crate::retire::fence::chat_closed_since(&conn, 77).unwrap();
+    assert!(
+        closed.is_some(),
+        "the write gate let through a run that read a chat being deleted"
+    );
+}
