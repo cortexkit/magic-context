@@ -86,7 +86,7 @@ try {
 			[
 				process.execPath,
 				"test",
-				"src/issue-665-hold-review-r2.test.ts",
+				"./src/issue-665-hold-review-r2.test.ts",
 				"--parallel=1",
 				"--timeout",
 				"600000",

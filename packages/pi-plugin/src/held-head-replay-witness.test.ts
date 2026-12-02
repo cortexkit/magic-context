@@ -1,12 +1,11 @@
 import { expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
+import { runR2Driver } from "./__tests__/r2-driver-child";
 
 // Keeping the newest 16 read results makes this session exceed the model window.
 // The changed prefix needs a shared calibrated estimate above that window, no
 // active-turn signed blocks in the output, and actual rebuild permission.
 test("held-head witness: over-window replay requires a stripped, permitted rebuild", () => {
-	const root = resolve(import.meta.dir, "../../..");
 	const env: NodeJS.ProcessEnv = {
 		...process.env,
 		BUN_JSC_useOMGJIT: "0",
@@ -22,20 +21,16 @@ test("held-head witness: over-window replay requires a stripped, permitted rebui
 		R2_CONTINUATION_RATE: "0",
 	};
 	delete env.OPENCODE_DB;
-	const result = spawnSync(
-		process.execPath,
-		[
-			"test",
-			"--preload",
-			resolve(import.meta.dir, "__tests__/held-head-retained-tools.preload.ts"),
-			resolve(import.meta.dir, "issue-665-hold-review-r2.test.ts"),
-			"-t",
-			"Pi held driver seed 8:",
-			"--timeout",
-			"180000",
-		],
-		{ cwd: root, env, encoding: "utf8", timeout: 180000, windowsHide: true },
-	);
+	const result = runR2Driver({
+		preload: resolve(
+			import.meta.dir,
+			"__tests__/held-head-retained-tools.preload.ts",
+		),
+		testNamePattern: "Pi held driver seed 8:",
+		testTimeout: 180000,
+		env,
+		timeout: 180000,
+	});
 	expect(result.stderr).toContain("Pi held driver seed 8:");
 	expect(result.status, result.stdout + result.stderr).toBe(0);
 	const prefix = "PI_OVER_WINDOW_REBUILD ";
