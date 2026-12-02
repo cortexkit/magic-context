@@ -493,11 +493,9 @@ impl Host for Arc<RehearsalHost> {
 
     fn clear_sessions_db(&self, runner: &str, harness: &str, session: &str) -> Result<u64, String> {
         let started = Instant::now();
-        let cleared =
-            self.store
-                .clear_session_counted(&cortexkit_role_compaction::read::SessionRef::new(
-                    runner, harness, session,
-                ));
+        let cleared = self.store.clear_session_overwriting(
+            &cortexkit_role_compaction::read::SessionRef::new(runner, harness, session),
+        );
         let took = started.elapsed();
         let mut longest = self.sessions_longest.lock().unwrap();
         *longest = (*longest).max(took);
@@ -511,6 +509,10 @@ impl Host for Arc<RehearsalHost> {
 
     fn unknown_session_tables(&self) -> Result<Vec<String>, String> {
         self.store.unknown_tables()
+    }
+
+    fn reset_sessions_log(&self) -> Result<crate::retire::wal::Reset, String> {
+        self.store.reset_log()
     }
 
     fn discard(&self, session_ref: String) -> crate::retire::Discarding {

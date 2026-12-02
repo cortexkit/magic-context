@@ -258,6 +258,46 @@ pub(crate) fn session_tables(connection: &Connection) -> rusqlite::Result<Vec<St
     Ok(result)
 }
 
+/// Delete every row of `key` in each per-session table, with the long texts
+/// no other session refers to, in one transaction; how many rows went.
+fn clear_rows(connection: &mut Connection, key: &SessionRef) -> Result<u64, String> {
+    let mut removed = 0u64;
+    let transaction = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("session {}: clearing its state failed: {e}", key.session))?;
+    let retired: Vec<String> = transaction
+        .prepare("SELECT id FROM state_text_refs WHERE runner=?1 AND harness=?2 AND session=?3")
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![key.runner, key.harness, key.session], |row| {
+                    row.get(0)
+                })?
+                .collect()
+        })
+        .map_err(|e| e.to_string())?;
+    for table in session_tables(&transaction).map_err(|e| e.to_string())? {
+        let quoted = table.replace('"', "\"\"");
+        removed += transaction
+            .execute(
+                &format!("DELETE FROM \"{quoted}\" WHERE runner=?1 AND harness=?2 AND session=?3"),
+                params![key.runner, key.harness, key.session],
+            )
+            .map_err(|e| e.to_string())? as u64;
+    }
+    for id in &retired {
+        removed += transaction
+            .execute(
+                "DELETE FROM state_texts WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM state_text_refs WHERE id=?1)",
+                [id],
+            )
+            .map_err(|e| e.to_string())? as u64;
+    }
+    transaction
+        .commit()
+        .map_err(|e| format!("session {}: clearing its state failed: {e}", key.session))?;
+    Ok(removed)
+}
+
 /// The newest sessions.db schema this build can read and write. Version 6 adds
 /// `owner_command_answers`, the stored answers of commands a person runs on
 /// memories, notes and the dreamer rather than on one session. Version 7
@@ -765,45 +805,39 @@ impl Store {
 
     /// [`Self::clear_session`], returning how many rows went.
     pub(crate) fn clear_session_counted(&self, key: &SessionRef) -> Result<u64, String> {
-        let mut removed = 0u64;
+        self.clear_session_with(key, false)
+    }
+
+    /// [`Self::clear_session_counted`] with SQLite's `secure_delete` on for
+    /// the clear, as a retire clears a deleted chat: the rows' bytes, and a
+    /// page the clear frees, are overwritten with zeros rather than left in
+    /// the file, where the chat's text could be read back. The setting is
+    /// restored to what it was afterwards, also when the clear fails.
+    pub(crate) fn clear_session_overwriting(&self, key: &SessionRef) -> Result<u64, String> {
+        self.clear_session_with(key, true)
+    }
+
+    fn clear_session_with(&self, key: &SessionRef, overwrite: bool) -> Result<u64, String> {
         let mut saved = self.last_saved.lock().expect("last saved session state");
         let mut cached = self.text_cache.lock().expect("store text cache");
         let mut connection = self.lock();
-        let transaction = connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|e| format!("session {}: clearing its state failed: {e}", key.session))?;
-        let retired: Vec<String> = transaction
-            .prepare("SELECT id FROM state_text_refs WHERE runner=?1 AND harness=?2 AND session=?3")
-            .and_then(|mut statement| {
-                statement
-                    .query_map(params![key.runner, key.harness, key.session], |row| {
-                        row.get(0)
-                    })?
-                    .collect()
-            })
-            .map_err(|e| e.to_string())?;
-        for table in session_tables(&transaction).map_err(|e| e.to_string())? {
-            let quoted = table.replace('"', "\"\"");
-            removed += transaction
-                .execute(
-                    &format!(
-                        "DELETE FROM \"{quoted}\" WHERE runner=?1 AND harness=?2 AND session=?3"
-                    ),
-                    params![key.runner, key.harness, key.session],
-                )
-                .map_err(|e| e.to_string())? as u64;
-        }
-        for id in &retired {
-            removed += transaction
-                .execute(
-                    "DELETE FROM state_texts WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM state_text_refs WHERE id=?1)",
-                    [id],
-                )
-                .map_err(|e| e.to_string())? as u64;
-        }
-        transaction
-            .commit()
-            .map_err(|e| format!("session {}: clearing its state failed: {e}", key.session))?;
+        let removed = if overwrite {
+            let before: i64 = connection
+                .pragma_query_value(None, "secure_delete", |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            connection
+                .pragma_update(None, "secure_delete", 1)
+                .map_err(|e| e.to_string())?;
+            let cleared = clear_rows(&mut connection, key);
+            let restored = connection
+                .pragma_update(None, "secure_delete", before)
+                .map_err(|e| e.to_string());
+            let cleared = cleared?;
+            restored?;
+            cleared
+        } else {
+            clear_rows(&mut connection, key)?
+        };
         if saved.as_ref().is_some_and(|(old, _)| old == key) {
             *saved = None;
         }
@@ -818,6 +852,12 @@ impl Store {
     pub(crate) fn unknown_tables(&self) -> Result<Vec<String>, String> {
         crate::retire::decide::unknown_tables_in(&self.lock(), "sessions")
             .map_err(|e| e.to_string())
+    }
+
+    /// Try once, without waiting for any lock, to empty this store's
+    /// write-ahead log ([`crate::retire::wal::try_reset`]).
+    pub(crate) fn reset_log(&self) -> Result<crate::retire::wal::Reset, String> {
+        crate::retire::wal::try_reset(&self.lock())
     }
 
     pub(crate) fn session_holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
@@ -1357,6 +1397,15 @@ impl Store {
         self.connection
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The store connection's `secure_delete` setting, for tests that check
+    /// a clear restores it.
+    #[cfg(test)]
+    pub(crate) fn secure_delete_setting(&self) -> i64 {
+        self.lock()
+            .pragma_query_value(None, "secure_delete", |row| row.get(0))
+            .unwrap()
     }
 
     /// Run a person's command whose subject is not a session at most once per

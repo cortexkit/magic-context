@@ -33,6 +33,52 @@ fn the_left_stored_finding_names_the_unknown_tables_of_both_stores() {
     assert!(text.contains("unknown_table_1_code"), "{text}");
 }
 
+/// An unknown trigger is named as an unknown table is: by store, with the
+/// table it is on and its name. A store with more unknown parts than a
+/// finding can name still makes a finding, naming as many as fit and
+/// counting them all.
+#[test]
+fn the_store_not_known_finding_names_an_unknown_trigger() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    conn.execute_batch(
+        "CREATE TRIGGER copy_summaries AFTER DELETE ON compartments BEGIN SELECT 1; END;",
+    )
+    .unwrap();
+    let mut findings = Vec::new();
+    super::retire_left_stored(&conn, &[], &mut findings).unwrap();
+    let store_finding = format!("{:?}", findings[0]);
+    assert!(
+        store_finding.contains("retire.store_not_known"),
+        "{store_finding}"
+    );
+    assert!(
+        store_finding.contains("unknown_trigger_1_code"),
+        "{store_finding}"
+    );
+    assert!(
+        store_finding.contains("context.compartments.copy_summaries"),
+        "{store_finding}"
+    );
+    assert!(
+        !store_finding.contains("unknown_table_1_code"),
+        "{store_finding}"
+    );
+
+    for n in 0..14 {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER copy_{n} AFTER DELETE ON tags BEGIN SELECT 1; END;"
+        ))
+        .unwrap();
+    }
+    let mut findings = Vec::new();
+    super::retire_left_stored(&conn, &["future_a".to_owned()], &mut findings).unwrap();
+    let many = format!("{:?}", findings[0]);
+    // The count and fifteen names fill the finding's sixteen details.
+    assert!(many.contains("unknown_trigger_15_code"), "{many}");
+    assert!(!many.contains("unknown_table_1_code"), "{many}");
+}
+
 /// Chats left stored for other reasons name no tables, and a store whose
 /// historic leftover tables are all known names none either.
 #[test]

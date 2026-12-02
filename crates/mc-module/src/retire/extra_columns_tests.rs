@@ -154,8 +154,9 @@ async fn a_table_whose_rows_go_whole_missing_a_column_leaves_the_chat_stored() {
 }
 
 /// A column this build does not expect, in a table where a row of the chat
-/// can stay (kept, cleared, partly deleted, the retire's own, unrelated),
-/// could keep the chat's text: the chat stays stored and nothing changes.
+/// can stay (kept, cleared, partly deleted, edited for other chats by the
+/// scrub, the retire's own, unrelated), could keep the chat's text: the
+/// chat stays stored and nothing changes.
 #[tokio::test(start_paused = true)]
 async fn an_extra_column_where_a_row_of_the_chat_can_stay_leaves_the_chat_stored() {
     for (table, change) in [
@@ -172,6 +173,15 @@ async fn an_extra_column_where_a_row_of_the_chat_can_stay_leaves_the_chat_stored
         (
             "dream_locks",
             "ALTER TABLE dream_locks ADD COLUMN quoted TEXT",
+        ),
+        // Tables whose rows of other chats the scrub edits.
+        (
+            "memory_stage_attempts",
+            "ALTER TABLE memory_stage_attempts ADD COLUMN legacy_prompt TEXT",
+        ),
+        (
+            "memory_check_attempts",
+            "ALTER TABLE memory_check_attempts ADD COLUMN legacy_prompt TEXT",
         ),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -326,4 +336,194 @@ fn every_trigger_compiles_against_the_inventorys_columns() {
         }
     }
     assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// A table whose rows of other chats the scrub edits is never declared as
+/// one whose rows all go with a chat: the scrub cannot clear a copy in a
+/// column it does not know, in a row that stays. The scrub's list is held
+/// to the statements in its source, so a table it starts writing later has
+/// to be added there, and then fails here while declared every row going.
+#[test]
+fn a_table_the_scrub_edits_is_never_declared_every_row_goes() {
+    use crate::retire::scrub::EDITED;
+    const SOURCE: &str = include_str!("scrub.rs");
+    // The scrub's record of the chat's saved fact ids, keyed by the chat
+    // itself: not another chat's row.
+    const OWN_RECORD: &str = "schema_migrations_meta";
+    // The scrub's SQL is written in capitals, so prose in comments does not
+    // match.
+    let statement = regex::Regex::new(
+        r"\b(?:UPDATE|DELETE\s+FROM|INSERT(?:\s+OR\s+[A-Z]+)?\s+INTO|REPLACE\s+INTO)\s+([A-Za-z_][A-Za-z0-9_]*)",
+    )
+    .unwrap();
+    let written: std::collections::BTreeSet<String> = statement
+        .captures_iter(SOURCE)
+        .map(|found| found[1].to_owned())
+        .filter(|table| table != "SET")
+        .collect();
+    let listed: std::collections::BTreeSet<String> =
+        EDITED.iter().map(|table| (*table).to_owned()).collect();
+    let unlisted: Vec<&String> = written
+        .iter()
+        .filter(|table| !listed.contains(*table) && *table != OWN_RECORD)
+        .collect();
+    assert!(
+        unlisted.is_empty(),
+        "the scrub writes {unlisted:?}, which its list does not name"
+    );
+    let stale: Vec<&String> = listed
+        .iter()
+        .filter(|table| !written.contains(*table))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "the scrub's list names {stale:?}, which it never writes"
+    );
+    for table in EDITED {
+        assert!(
+            !all_rows_go("context", table),
+            "{table} is declared every row going"
+        );
+        if let Some(one) = DELETED.iter().find(|one| one.name == *table) {
+            assert_eq!(one.rows, ChatRows::SomeStay, "{table}");
+        }
+    }
+}
+
+/// Rebuild `table` with one more column, `extra` (a column definition) put
+/// first and filled with `fill`, keeping its rows, indexes and every trigger
+/// whose SQL names the table: a table of the same name as an older build
+/// could have created it (SQLite refuses to add such a column later).
+fn recreate_with_extra(conn: &Connection, table: &str, extra: &str, fill: &str) {
+    let create: String = conn
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let triggers: Vec<(String, String)> = conn
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'trigger' AND sql LIKE '%' || ?1 || '%'")
+        .unwrap()
+        .query_map([table], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let indexes: Vec<String> = conn
+        .prepare("SELECT sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = ?1 AND sql IS NOT NULL")
+        .unwrap()
+        .query_map([table], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let columns: Vec<String> = conn
+        .prepare("SELECT '\"' || name || '\"' FROM pragma_table_info(?1)")
+        .unwrap()
+        .query_map([table], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let columns = columns.join(", ");
+    let open = create.find('(').unwrap() + 1;
+    let created = format!("{}{extra}, {}", &create[..open], &create[open..]);
+    let extra_name = extra.split_whitespace().next().unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    for (name, _) in &triggers {
+        conn.execute_batch(&format!("DROP TRIGGER \"{name}\";"))
+            .unwrap();
+    }
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE extra_copy AS SELECT * FROM \"{table}\";
+         DROP TABLE \"{table}\";
+         {created};
+         INSERT INTO \"{table}\" ({columns}, {extra_name}) SELECT {columns}, {fill} FROM temp.extra_copy;
+         DROP TABLE temp.extra_copy;"
+    ))
+    .unwrap();
+    for sql in indexes {
+        conn.execute_batch(&sql).unwrap();
+    }
+    for (_, sql) in triggers {
+        conn.execute_batch(&sql).unwrap();
+    }
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+}
+
+/// An extra column named like SQLite's row id (`rowid`, `oid`, `_rowid_`,
+/// in any case) hides the row id from the delete's statements, which then
+/// find other rows than the chat's: on a table with an index on the chat
+/// id the delete would stop half way, on one without it would end with the
+/// chat's rows left. Such a column is never accepted, even where every row
+/// goes: the chat is left stored, with nothing removed.
+#[tokio::test(start_paused = true)]
+async fn an_extra_column_named_like_the_row_id_leaves_the_chat_stored() {
+    let unindexed: String = {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = store(dir.path());
+        assert!(seed_session(&conn, GONE, HARNESS, 2).is_empty());
+        DELETED
+            .iter()
+            .filter(|one| matches!(one.scope, Scope::Harness("") | Scope::Session))
+            .map(|one| one.name)
+            .filter(|table| all_rows_go("context", table))
+            .find(|table| {
+                let indexed: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_index_list(?1) l
+                            JOIN pragma_index_info(l.name) i WHERE i.seqno = 0 AND i.name = 'session_id' AND l.partial = 0)",
+                        [table],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let without_rowid: Option<bool> = conn
+                    .query_row(
+                        "SELECT wr FROM pragma_table_list(?1) WHERE schema = 'main' AND type = 'table'",
+                        [table],
+                        |row| row.get(0),
+                    )
+                    .ok();
+                let rows: i64 = conn
+                    .query_row(
+                        &format!("SELECT count(*) FROM \"{table}\" WHERE session_id = ?1"),
+                        [GONE],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                !indexed && without_rowid == Some(false) && rows > 0
+            })
+            .expect("a removed-whole table without an index on the chat id")
+            .to_owned()
+    };
+    for (table, column) in [("tags", "rowid"), (unindexed.as_str(), "_ROWID_")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (retire, host) = fixture(dir.path(), "");
+        recreate_with_extra(
+            &host.conn.lock().unwrap(),
+            table,
+            &format!("{column} INTEGER"),
+            "NULL",
+        );
+        assert_eq!(
+            unknown_tables(&host.conn.lock().unwrap()).unwrap(),
+            [table],
+            "{table}"
+        );
+        let before = dump_without_retire(&host.conn.lock().unwrap());
+        two_reads(&retire).await;
+        assert_eq!(
+            state(&host, GONE),
+            Some(format!("left_stored:{STORE_NOT_KNOWN}")),
+            "{table}"
+        );
+        assert_eq!(
+            dump_without_retire(&host.conn.lock().unwrap()),
+            before,
+            "{table}"
+        );
+    }
+    // The third spelling, on its own.
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    recreate_with_extra(&conn, "tags", "OiD INTEGER", "NULL");
+    assert_eq!(unknown_tables(&conn).unwrap(), ["tags"]);
 }

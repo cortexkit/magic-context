@@ -346,6 +346,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             }
         }
         // 5. Delete them, one by one.
+        let mut finished = false;
         for (session, done) in marked {
             if done != Done::Deleted {
                 continue;
@@ -355,9 +356,16 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                 .iter()
                 .find(|(s, _)| *s == session)
                 .map_or(String::new(), |(_, a)| a.clone());
-            if let Err(error) = self.finish_counting(&agent, &session).await {
-                tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: a retired agent's chat could not be deleted to the end; it is finished at a later check");
+            match self.finish_counting(&agent, &session).await {
+                Ok(()) => finished = true,
+                Err(error) => {
+                    tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: a retired agent's chat could not be deleted to the end; it is finished at a later check");
+                }
             }
+        }
+        // 6. Empty the stores' write-ahead logs of the deleted chats' pages.
+        if finished {
+            self.reset_logs().await;
         }
         waiting
     }

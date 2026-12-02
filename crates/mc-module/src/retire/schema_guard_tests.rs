@@ -489,3 +489,69 @@ fn a_store_upgraded_from_the_released_plugin_schema_holds_only_tables_the_invent
         Vec::<String>::new()
     );
 }
+
+/// The trigger inventory as a fresh pair of stores of this build gives it.
+fn trigger_inventory(stores: &[(&str, &Connection)]) -> String {
+    let mut out = String::from(
+        "# Every trigger of a fresh context.db and sessions.db of this build, with its table.\n\
+         # store trigger table\n\
+         # Regenerate with MC_REGENERATE_RETIRE_TRIGGERS=<path>, then review every change.\n",
+    );
+    for (name, conn) in stores {
+        let triggers: Vec<(String, String)> = conn
+            .prepare("SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY name, tbl_name")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for (trigger, table) in triggers {
+            out.push_str(&format!("{name} {trigger} {table}\n"));
+        }
+    }
+    out
+}
+
+/// Fails when a trigger of a fresh store of this build is not in the
+/// trigger inventory, or the inventory names one a fresh store does not
+/// have, so a trigger added by a migration cannot be forgotten: the retire
+/// would otherwise refuse every store that has it. The fence's triggers are
+/// known from the code and never in a fresh store.
+#[test]
+fn every_trigger_of_both_stores_is_in_the_trigger_inventory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (context, sessions) = stores(dir.path());
+    let generated = trigger_inventory(&[("context", &context), ("sessions", &sessions)]);
+    if let Some(out) = std::env::var_os("MC_REGENERATE_RETIRE_TRIGGERS") {
+        std::fs::write(out, &generated).unwrap();
+    }
+    assert_eq!(
+        crate::retire::decide::TRIGGER_INVENTORY,
+        generated,
+        "the trigger inventory is stale; regenerate it with MC_REGENERATE_RETIRE_TRIGGERS=<path>"
+    );
+    assert!(
+        crate::retire::decide::unknown_triggers_in(&context, "context")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        crate::retire::decide::unknown_triggers_in(&sessions, "sessions")
+            .unwrap()
+            .is_empty()
+    );
+    // The fence, once raised, is known too, and none of its names is one a
+    // migration creates.
+    crate::context_migrations::retire_114::create_fence(&context).unwrap();
+    assert!(
+        crate::retire::decide::unknown_triggers_in(&context, "context")
+            .unwrap()
+            .is_empty()
+    );
+    for (trigger, _) in crate::context_migrations::retire_114::triggers_with_tables() {
+        assert!(
+            !generated.contains(&format!(" {trigger} ")),
+            "{trigger} is both a fence trigger and a migration's"
+        );
+    }
+}

@@ -58,17 +58,18 @@ pub(crate) struct Deleted {
     pub reason: &'static str,
 }
 
-/// Whether a delete removes every row a chat has in a table. A store is
-/// accepted with columns this build does not know only in a table where
-/// every row of the chat goes, since the text such a column holds goes with
-/// its row ([`super::decide::unknown_tables_in`]). Where some of the chat's
-/// rows stay (a conditional scope, or a row other chats share), an unknown
-/// column could keep the chat's text in a row that stays.
+/// Whether a delete removes every row a chat has in a table and writes no
+/// other row there. A store is accepted with columns this build does not
+/// know only in such a table, since the text such a column holds goes with
+/// its row ([`super::decide::unknown_tables_in`]). Where a row can stay (a
+/// conditional scope, a row other chats share, or another chat's row the
+/// delete edits to remove a copy of this chat's text), an unknown column
+/// could keep the chat's text in a row that stays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChatRows {
-    /// Every row of the chat goes.
+    /// Every row of the chat goes, and no other row is written.
     AllGo,
-    /// Some rows of the chat stay.
+    /// A row the chat's text can be in stays.
     SomeStay,
 }
 
@@ -164,8 +165,11 @@ pub(crate) const DELETED: &[Deleted] = &[
     deleted("memory_pending_facts", Scope::OfPublication, ALL, SECOND_TURN),
     deleted("memory_fact_blocks", Scope::OfPublication, ALL, SECOND_TURN),
     deleted("memory_activity_ledger", Scope::OfPublication, ALL, SECOND_TURN),
-    deleted("memory_stage_attempts", H, ALL, SECOND_TURN),
-    deleted("memory_check_attempts", H, ALL, SECOND_TURN),
+    // Some rows stay: the scrub edits other chats' rows here (their
+    // copies of this chat's facts), and an unknown column of such a row
+    // could keep a copy the scrub cannot clear.
+    deleted("memory_stage_attempts", H, SOME_STAY, SECOND_TURN),
+    deleted("memory_check_attempts", H, SOME_STAY, SECOND_TURN),
     deleted("memory_publications", Scope::Publication, ALL, SECOND_TURN),
     deleted("memory_tool_proposals", Scope::SourceSession, ALL, "proposals against project memory from the chat; a leftover of an older plugin line that nothing writes, reads or decides today"),
     deleted("message_history_fts", Scope::MessageText, ALL, SEARCH),

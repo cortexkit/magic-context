@@ -1,8 +1,8 @@
 //! Whether the stores are ones this build fully knows. A chat is deleted
-//! only from stores whose every table this build knows, with every column
-//! it expects, and no other column except in tables whose rows of a chat
-//! go whole: anything else may hold a chat's rows, or a reference to them,
-//! that the delete would leave behind, or stop the delete half way.
+//! only from stores whose every table and trigger this build knows, with
+//! every column it expects, and no other column except in tables whose rows
+//! of a chat go whole: anything else may hold a chat's rows, or a reference
+//! to them, that the delete would leave behind, or stop the delete half way.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,6 +33,61 @@ pub(crate) fn historic_tables() -> BTreeSet<&'static str> {
         .filter(|line| !line.starts_with('#'))
         .filter_map(|line| line.strip_prefix("context ")?.split(' ').next())
         .collect()
+}
+
+/// The trigger inventory: every trigger of a fresh store of this build,
+/// both stores, with the table it is on. A test keeps it equal to a fresh
+/// store, as it does the table inventory.
+pub(crate) const TRIGGER_INVENTORY: &str =
+    include_str!("../../testdata/retire-trigger-inventory.txt");
+
+/// How an unknown trigger is named among [`unknown_tables_in`]'s entries.
+const TRIGGER_ENTRY: &str = "trigger ";
+
+/// A trigger entry of [`unknown_tables_in`]: `(trigger, table)`, or `None`
+/// for a table.
+pub(crate) fn trigger_entry(entry: &str) -> Option<(&str, &str)> {
+    entry.strip_prefix(TRIGGER_ENTRY)?.rsplit_once(" on ")
+}
+
+/// The triggers `store` (`context` or `sessions`) may hold, with their
+/// tables: the trigger inventory's, and for `context.db` the retire's own
+/// fence triggers, which stand from a delete until the next start.
+pub(crate) fn known_triggers(store: &str) -> BTreeSet<(String, String)> {
+    let mut known: BTreeSet<(String, String)> = TRIGGER_INVENTORY
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            (fields.next() == Some(store)).then_some(())?;
+            Some((fields.next()?.to_owned(), fields.next()?.to_owned()))
+        })
+        .collect();
+    if store == "context" {
+        known.extend(crate::context_migrations::retire_114::triggers_with_tables());
+    }
+    known
+}
+
+/// The triggers of a store this build does not know, by name and table,
+/// sorted. Such a trigger fires inside the delete and may copy a chat's
+/// text into a row that stays, or stop the delete half way. A view is not
+/// checked: it holds no rows and the delete writes none.
+pub(crate) fn unknown_triggers_in(
+    conn: &Connection,
+    store: &str,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let known = known_triggers(store);
+    let found: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY name, tbl_name",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(found
+        .into_iter()
+        .filter(|trigger| !known.contains(trigger))
+        .collect())
 }
 
 /// Every table a store of this product can hold in `store` (`context` or
@@ -85,15 +140,17 @@ pub(crate) fn removed_whole(store: &str) -> BTreeSet<&'static str> {
 static EXTRA_COLUMNS_LOGGED: std::sync::Mutex<BTreeSet<String>> =
     std::sync::Mutex::new(BTreeSet::new());
 
-/// The tables of a store that this build does not fully know: a table it
+/// The parts of a store that this build does not fully know: a table it
 /// does not know by exact name, whatever its columns; a table it knows that
-/// lacks a column it expects; and a table it knows with a column it does
-/// not expect, unless the table is one whose rows of a chat a retire removes
-/// whole ([`removed_whole`]). Such a table may hold a chat's rows, or a
-/// reference to them, that the delete would leave behind, or make the
-/// delete stop half way, so no chat is deleted from a store that has one
-/// ([`STORE_NOT_KNOWN`]). SQLite's own tables (`sqlite_*`) are not the
-/// store's.
+/// lacks a column it expects, or has a column named like SQLite's row id;
+/// a table it knows with a column it does not expect, unless the table is
+/// one whose rows of a chat a retire removes whole ([`removed_whole`]); and
+/// a trigger it does not know by name and table ([`unknown_triggers_in`]),
+/// named `trigger <name> on <table>` ([`trigger_entry`]). Such a part may
+/// hold a chat's rows, or a reference to them, or a copy of its text, that
+/// the delete would leave behind, or make the delete stop half way, so no
+/// chat is deleted from a store that has one ([`STORE_NOT_KNOWN`]).
+/// SQLite's own tables (`sqlite_*`) are not the store's.
 ///
 /// Extra columns are accepted where the chat's rows go whole, because the
 /// text such a column holds goes with its row. Earlier plugin versions
@@ -130,12 +187,25 @@ pub(crate) fn unknown_tables_in(conn: &Connection, store: &str) -> rusqlite::Res
             .map(String::as_str)
             .filter(|column| !expected.contains(column))
             .collect();
-        if missing || (!extra.is_empty() && !whole.contains(table.as_str())) {
+        // A column named like SQLite's row id hides the row id from every
+        // statement that names it, so the delete would find other rows than
+        // the chat's: never accepted.
+        let hides_rowid = extra.iter().any(|column| {
+            ["rowid", "oid", "_rowid_"]
+                .iter()
+                .any(|alias| column.eq_ignore_ascii_case(alias))
+        });
+        if missing || hides_rowid || (!extra.is_empty() && !whole.contains(table.as_str())) {
             unknown.push(table);
         } else if !extra.is_empty() {
             log_extra_columns(store, &table, &extra);
         }
     }
+    unknown.extend(
+        unknown_triggers_in(conn, store)?
+            .into_iter()
+            .map(|(trigger, table)| format!("{TRIGGER_ENTRY}{trigger} on {table}")),
+    );
     Ok(unknown)
 }
 

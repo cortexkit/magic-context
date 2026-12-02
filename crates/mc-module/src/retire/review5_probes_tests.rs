@@ -674,9 +674,11 @@ async fn review5_defect_5_parked_delete_does_not_leak_into_nightly_tasks_or_skip
     assert!(rows::begin_delete(&conn, GONE, AGENT, 1).unwrap());
     // Fail at `compartments` (step 28 of 49): steps 1..27 (`memory_pending_facts` included)
     // succeed and commit, while `compartments`, `primer_candidates`, and `memory_observations`
-    // remain stored when the chat is parked after 3 starts.
+    // remain stored when the chat is parked after 3 starts. A temporary
+    // trigger on the delete's connection: a stored one is a trigger the
+    // build does not know, which stops the delete before it starts.
     conn.execute_batch(
-        "CREATE TRIGGER fail_compartments BEFORE DELETE ON compartments
+        "CREATE TEMP TRIGGER fail_compartments BEFORE DELETE ON compartments
          BEGIN SELECT RAISE(ABORT, 'simulated compartments failure'); END;",
     )
     .unwrap();
@@ -879,9 +881,12 @@ async fn review5_defect_7_failing_delete_without_restarts_or_with_varying_error_
     let conn_a = store(dir_a.path());
     assert!(seed_session(&conn_a, GONE, HARNESS, 1).is_empty());
     assert!(rows::begin_delete(&conn_a, GONE, AGENT, 1).unwrap());
+    // The failing triggers are temporary ones on the delete's connection: a
+    // stored trigger is one the build does not know, which stops the delete
+    // before it starts.
     conn_a
         .execute_batch(
-            "CREATE TRIGGER stuck_a BEFORE DELETE ON compartments
+            "CREATE TEMP TRIGGER stuck_a BEFORE DELETE ON compartments
              BEGIN SELECT RAISE(ABORT, 'persistent error'); END;",
         )
         .unwrap();
@@ -909,8 +914,8 @@ async fn review5_defect_7_failing_delete_without_restarts_or_with_varying_error_
             .lock()
             .unwrap()
             .execute_batch(&format!(
-                "DROP TRIGGER IF EXISTS stuck_b;
-                 CREATE TRIGGER stuck_b BEFORE DELETE ON compartments
+                "DROP TRIGGER IF EXISTS temp.stuck_b;
+                 CREATE TEMP TRIGGER stuck_b BEFORE DELETE ON compartments
                  BEGIN SELECT RAISE(ABORT, 'disk I/O error at pid {}'); END;",
                 1000 + start_num
             ))
@@ -1476,8 +1481,9 @@ async fn review5_control_q2_multi_agent_delete_file_bytes_and_sibling_preservati
     assert!(has_bytes(&ctx_path, OTHER_QUOTE));
     assert!(has_bytes(&ctx_path, PERSON_NOTE));
 
-    // Also verify FTS5 `secure-delete` config left on when interrupted right after the
-    // last `message_history_fts` batch commits (before `secure_delete(conn, false)`).
+    // The FTS5 `secure-delete` option after a delete interrupted right after the last
+    // `message_history_fts` batch commits: it is turned off on the way out of the step,
+    // and a resume that finds the step done turns it off too, so it is never left on.
     {
         let dir2 = tempfile::tempdir().unwrap();
         let mut conn2 = store(dir2.path());
@@ -1488,15 +1494,12 @@ async fn review5_control_q2_multi_agent_delete_file_bytes_and_sibling_preservati
                 [],
             )
             .unwrap();
-        // Batch 1 deletes GONE's single `message_history_fts` row (`Writer::limit` starts at 1):
-        // cutting right after batch 1 leaves `message_history_fts` empty and `secure-delete=1` set!
+        // Batch 1 deletes GONE's single `message_history_fts` row (`Writer::limit` starts at 1).
         crate::retire::delete::interrupt::after(1);
         let first_try =
             crate::retire::delete::delete_session(&mut conn2, everything(HARNESS, GONE));
         crate::retire::delete::interrupt::clear();
         assert!(first_try.is_err());
-        // Resume finishes the delete, leaving `secure-delete = 1` in `message_history_fts_config`
-        // because `rows` for `message_history_fts` is now empty.
         crate::retire::delete::delete_session(&mut conn2, everything(HARNESS, GONE)).unwrap();
         let fts_sd: Option<i64> = conn2
             .query_row(
@@ -1506,7 +1509,7 @@ async fn review5_control_q2_multi_agent_delete_file_bytes_and_sibling_preservati
             )
             .ok();
         eprintln!("Q2-FTS-CONFIG after crash post-FTS-batch + resume: secure-delete={fts_sd:?}");
-        assert_eq!(fts_sd, Some(1));
+        assert_eq!(fts_sd, Some(0));
     }
 }
 

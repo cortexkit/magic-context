@@ -420,8 +420,11 @@ async fn r6_park_then_restart() {
         S,
     );
     assert!(summaries > 0);
+    // A temporary trigger on the delete's connection: a stored one is a
+    // trigger the build does not know, which stops the delete before it
+    // starts.
     conn.execute_batch(
-        "CREATE TRIGGER refuse_summary_delete BEFORE DELETE ON compartments
+        "CREATE TEMP TRIGGER refuse_summary_delete BEFORE DELETE ON compartments
          WHEN OLD.session_id = 'ses_shared'
          BEGIN SELECT RAISE(ABORT, 'disk says no'); END;",
     )

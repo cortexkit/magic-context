@@ -25,6 +25,8 @@ mod file_text_tests;
 pub(crate) mod fixture_tests;
 #[path = "holders_tests.rs"]
 mod holders_tests;
+#[path = "index_option_tests.rs"]
+mod index_option_tests;
 #[path = "inflight_tests.rs"]
 mod inflight_tests;
 #[path = "interruption_tests.rs"]
@@ -61,12 +63,18 @@ mod schema_guard_tests;
 mod scrub_tests;
 #[path = "secure_delete_tests.rs"]
 mod secure_delete_tests;
+#[path = "session_file_text_tests.rs"]
+mod session_file_text_tests;
 #[path = "setup_tests.rs"]
 mod setup_tests;
 #[path = "support_tests.rs"]
 pub(crate) mod support_tests;
 #[path = "tables_tests.rs"]
 mod tables_tests;
+#[path = "triggers_tests.rs"]
+mod triggers_tests;
+#[path = "wal_tests.rs"]
+mod wal_tests;
 #[path = "wire_tests.rs"]
 mod wire_tests;
 

@@ -179,7 +179,7 @@ impl Host for Arc<TestHost> {
 
     fn clear_sessions_db(&self, runner: &str, harness: &str, session: &str) -> Result<u64, String> {
         self.store
-            .clear_session_counted(&SessionRef::new(runner, harness, session))
+            .clear_session_overwriting(&SessionRef::new(runner, harness, session))
     }
 
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
@@ -193,6 +193,10 @@ impl Host for Arc<TestHost> {
 
     fn unknown_session_tables(&self) -> Result<Vec<String>, String> {
         self.store.unknown_tables()
+    }
+
+    fn reset_sessions_log(&self) -> Result<crate::retire::wal::Reset, String> {
+        self.store.reset_log()
     }
 
     fn discard(&self, session_ref: String) -> crate::retire::Discarding {

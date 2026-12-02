@@ -25,6 +25,7 @@ pub(crate) mod round;
 pub(crate) mod rows;
 pub(crate) mod scrub;
 pub(crate) mod tables;
+pub(crate) mod wal;
 pub(crate) mod wire;
 
 #[cfg(test)]
@@ -80,6 +81,9 @@ pub(crate) trait Host: Send + Sync + 'static {
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String>;
     /// The tables of `sessions.db` this build does not know.
     fn unknown_session_tables(&self) -> Result<Vec<String>, String>;
+    /// Try once, without waiting, to empty `sessions.db`'s write-ahead log
+    /// ([`wal::try_reset`]).
+    fn reset_sessions_log(&self) -> Result<wal::Reset, String>;
     /// Ask Engram to discard this module's stream in a session
     /// (`session.discard {sessionRef}`): the reply's result, or the refusal.
     fn discard(&self, session_ref: String) -> Discarding;
@@ -447,6 +451,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             }
         };
         let now = tokio::time::Instant::now();
+        let mut finished = false;
         for (session, agent) in deleting {
             let due = self
                 .next_attempt
@@ -458,7 +463,51 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
                 self.wake_at(due);
                 continue;
             }
-            let _ = self.finish_counting(&agent, &session).await;
+            finished |= self.finish_counting(&agent, &session).await.is_ok();
+        }
+        if finished {
+            self.reset_logs().await;
+        }
+    }
+
+    /// After deletes: try to reset both stores' write-ahead logs, which
+    /// still hold older versions of the pages the deletes overwrote. Each
+    /// try waits for no lock; a store whose log a reader or writer is using
+    /// is tried again [`wal::APART`] later, [`wal::ATTEMPTS`] times in all,
+    /// and then left to ordinary work, which resets the log later. The
+    /// outcome is logged per store.
+    pub(crate) async fn reset_logs(self: &Arc<Self>) {
+        let mut pending: Vec<(&str, String)> =
+            vec![("context", String::new()), ("sessions", String::new())];
+        for attempt in 1..=wal::ATTEMPTS {
+            let mut still = Vec::new();
+            for (store, _) in pending {
+                let tried = if store == "context" {
+                    on_writer(&self.host, |conn| wal::try_reset(conn)).await
+                } else {
+                    self.host.reset_sessions_log()
+                };
+                match tried {
+                    Ok(wal::Reset::Done) => {
+                        tracing::info!(store = %store, attempt = attempt, "ck-mc: retire: a store's write-ahead log was emptied after a delete");
+                    }
+                    Ok(wal::Reset::NoLog) => {}
+                    Ok(wal::Reset::Busy) => {
+                        still.push((store, "a reader or writer was using the log".to_owned()));
+                    }
+                    Err(error) => still.push((store, error)),
+                }
+            }
+            pending = still;
+            if pending.is_empty() {
+                return;
+            }
+            if attempt < wal::ATTEMPTS {
+                tokio::time::sleep(wal::APART).await;
+            }
+        }
+        for (store, reason) in pending {
+            tracing::info!(store = %store, attempts = wal::ATTEMPTS, reason = %reason, "ck-mc: retire: a store's write-ahead log could not be emptied after a delete; ordinary work empties it later");
         }
     }
 
@@ -542,6 +591,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         if let Some((state, _)) = decided {
             if state == "deleting" {
                 self.finish_counting(agent, session).await?;
+                self.reset_logs().await;
                 return Ok(Done::Deleted);
             }
             if state == "deleted" || state == "parked" {
@@ -591,6 +641,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             Done::Deleted => {
                 self.host.hold(session, Retired::Deleting);
                 self.finish_counting(agent, session).await?;
+                self.reset_logs().await;
             }
             Done::LeftStored(reason) => {
                 self.host.release(session);
@@ -776,7 +827,9 @@ impl Host for ModuleHost {
 
     fn clear_sessions_db(&self, runner: &str, harness: &str, session: &str) -> Result<u64, String> {
         match &self.store {
-            Some(store) => store.clear_session_counted(&SessionRef::new(runner, harness, session)),
+            Some(store) => {
+                store.clear_session_overwriting(&SessionRef::new(runner, harness, session))
+            }
             None => Ok(0),
         }
     }
@@ -792,6 +845,13 @@ impl Host for ModuleHost {
         match &self.store {
             Some(store) => store.unknown_tables(),
             None => Ok(Vec::new()),
+        }
+    }
+
+    fn reset_sessions_log(&self) -> Result<wal::Reset, String> {
+        match &self.store {
+            Some(store) => store.reset_log(),
+            None => Ok(wal::Reset::NoLog),
         }
     }
 

@@ -36,3 +36,39 @@ fn a_long_write_transaction_shrinks_the_next_batch_and_short_ones_grow_it() {
     assert!((1..=3).contains(&after), "{after}");
     writer.finish().unwrap();
 }
+
+/// Through the delete itself: with the mover's window held open (a fixed
+/// test clock), only the adaptive bound limits a batch, which starts at one
+/// row and at most doubles: 100 rows of one table take 7 transactions
+/// (1, 2, 4, 8, 16, 32 and the last 37), not one.
+#[test]
+fn the_delete_batches_obey_the_adaptive_row_bound() {
+    use crate::move_in::tests::writer::{fixed_clock, Clock};
+    use crate::retire::delete::delete_session;
+    use crate::retire::tests::fixture_tests::{everything, store, GONE, HARNESS};
+
+    let transactions = |tags: i64| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = store(dir.path());
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+             INSERT INTO tags (session_id, harness, message_id, type, tag_number, byte_size)
+             SELECT ?1, ?2, 'msg-' || i, 'message', i, 10 FROM n WHERE ?3 > 0",
+            rusqlite::params![GONE, HARNESS, tags],
+        )
+        .unwrap();
+        let _clock = fixed_clock(Clock::Continue, 1);
+        let removed = delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+        (removed.rows, removed.transactions)
+    };
+    let (none, base) = transactions(0);
+    assert_eq!(none, 0);
+    let (rows, with_tags) = transactions(100);
+    // The tags, and the chat's `session_meta` row their trigger keeps.
+    assert_eq!(rows, 101);
+    assert_eq!(
+        with_tags - base,
+        8,
+        "{with_tags} transactions, {base} without the tags: 7 for the tags, 1 for session_meta"
+    );
+}

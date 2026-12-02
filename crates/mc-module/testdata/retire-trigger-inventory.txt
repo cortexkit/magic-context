@@ -1,0 +1,42 @@
+# Every trigger of a fresh context.db and sessions.db of this build, with its table.
+# store trigger table
+# Regenerate with MC_REGENERATE_RETIRE_TRIGGERS=<path>, then review every change.
+context compartment_history_ad compartments
+context compartment_history_ai compartments
+context compartment_history_au compartments
+context compartment_score_selections_no_update compartment_score_selections
+context git_commits_fts_delete git_commits
+context git_commits_fts_insert git_commits
+context git_commits_fts_update git_commits
+context memories_ad memories
+context memories_ai memories
+context memories_au memories
+context memories_replica_ad memories
+context memories_replica_ai memories
+context memories_replica_au memories
+context memories_replica_raised memories
+context memory_conflict_links_replica_ad memory_conflict_links
+context memory_conflict_links_replica_ai memory_conflict_links
+context memory_conflict_links_replica_au memory_conflict_links
+context memory_observations_replica_ad memory_observations
+context memory_observations_replica_ai memory_observations
+context memory_observations_replica_au memory_observations
+context memory_successor_links_replica_ad memory_successor_links
+context memory_successor_links_replica_ai memory_successor_links
+context memory_successor_links_replica_au memory_successor_links
+context memory_verifications_replica_ad memory_verifications
+context memory_verifications_replica_ai memory_verifications
+context memory_verifications_replica_au memory_verifications
+context primers_ad primers
+context primers_ai primers
+context primers_au primers
+context primers_replica_ad primers
+context primers_replica_ai primers
+context primers_replica_au primers
+context rescore_snapshots_frozen rescore_snapshots
+context session_meta_chunks_revision_ad session_meta_chunks
+context session_meta_chunks_revision_ai session_meta_chunks
+context session_meta_chunks_revision_au session_meta_chunks
+context tags_version_ad tags
+context tags_version_ai tags
+context tags_version_au tags

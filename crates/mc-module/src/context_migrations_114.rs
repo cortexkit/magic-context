@@ -488,11 +488,11 @@ pub(crate) fn triggers() -> Vec<String> {
         .collect()
 }
 
-/// Every trigger of the fence with the table it is on, sorted. Pinned in
-/// `testdata/retire-fence-triggers.json`, which the upgrade rehearsal's
-/// schema check reads, so a store copied between a retire and the next
-/// start is accepted there.
-#[cfg(test)]
+/// Every trigger of the fence with the table it is on, sorted. The retire's
+/// check of a store's triggers knows them ([`crate::retire::decide`]); they
+/// are also pinned in `testdata/retire-fence-triggers.json`, which the
+/// upgrade rehearsal's schema check reads, so a store copied between a
+/// retire and the next start is accepted there.
 pub(crate) fn triggers_with_tables() -> Vec<(String, String)> {
     let mut all: Vec<(String, String)> = FENCED
         .iter()

@@ -330,20 +330,9 @@ fn retire_left_stored(
             .iter()
             .any(|(reason, _)| reason == crate::retire::decide::STORE_NOT_KNOWN)
         {
-            let tables = crate::retire::decide::unknown_tables(conn)?
-                .into_iter()
-                .map(|table| format!("context.{table}"))
-                .chain(
-                    sessions_unknown
-                        .iter()
-                        .map(|table| format!("sessions.{table}")),
-                );
-            for (n, table) in tables.enumerate() {
-                details.push(code(
-                    &format!("unknown_table_{}_code", n + 1),
-                    &table_code(&table),
-                ));
-            }
+            let context = crate::retire::decide::unknown_tables(conn)?;
+            let room = MOST_EVIDENCE.saturating_sub(details.len());
+            details.extend(unknown_parts(&context, &sessions_unknown, room));
         }
         // Chats left stored while a move's plan is unfinished: name the
         // plans, so a mover that died is found and resumed.
@@ -362,7 +351,8 @@ fn retire_left_stored(
             for session in sessions {
                 plans.extend(crate::retire::rows::unfinished_plans(conn, &session)?);
             }
-            for (n, plan) in plans.iter().take(20).enumerate() {
+            let room = MOST_EVIDENCE.saturating_sub(details.len());
+            for (n, plan) in plans.iter().take(room.min(20)).enumerate() {
                 details.push(code(
                     &format!("unfinished_plan_{}_code", n + 1),
                     &table_code(plan),
@@ -389,29 +379,20 @@ fn retire_store_not_known(
     sessions_unknown: &[String],
     findings: &mut Vec<Finding>,
 ) -> rusqlite::Result<()> {
-    let tables: Vec<String> = crate::retire::decide::unknown_tables(conn)?
-        .into_iter()
-        .map(|table| format!("context.{table}"))
-        .chain(
-            sessions_unknown
-                .iter()
-                .map(|table| format!("sessions.{table}")),
-        )
-        .collect();
-    if tables.is_empty() {
+    let context = crate::retire::decide::unknown_tables(conn)?;
+    if context.is_empty() && sessions_unknown.is_empty() {
         return Ok(());
     }
-    let mut details = vec![count("count", tables.len() as u64)];
-    for (n, table) in tables.iter().enumerate() {
-        details.push(code(
-            &format!("unknown_table_{}_code", n + 1),
-            &table_code(table),
-        ));
-    }
+    let mut details = vec![count(
+        "count",
+        (context.len() + sessions_unknown.len()) as u64,
+    )];
+    let room = MOST_EVIDENCE.saturating_sub(details.len());
+    details.extend(unknown_parts(&context, sessions_unknown, room));
     findings.push(finding(
         "retire.store_not_known",
         Severity::Warning,
-        "A store holds tables this build does not fully know, so retire deletes no chat of a retired Alfonso until the module is updated.",
+        "A store holds tables or triggers this build does not fully know, so retire deletes no chat of a retired Alfonso until the module is updated.",
         details,
     ));
     Ok(())
@@ -475,6 +456,46 @@ fn retire_list_member(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlit
     ));
     Ok(())
 }
+
+/// The details that name what of the two stores a retire does not fully
+/// know (`context` and `sessions` are [`crate::retire::decide::unknown_tables_in`]'s
+/// entries): each table as `unknown_table_<n>_code` (`store.table`), each
+/// trigger as `unknown_trigger_<n>_code` (`store.table.trigger`, the table
+/// it is on and its name). At most `room` are named, since a finding holds
+/// at most [`MOST_EVIDENCE`] details; the finding's count says how many
+/// there are.
+fn unknown_parts(context: &[String], sessions: &[String], room: usize) -> Vec<Evidence> {
+    let mut details = Vec::new();
+    let (mut tables, mut triggers) = (0, 0);
+    for (store, entry) in context
+        .iter()
+        .map(|entry| ("context", entry))
+        .chain(sessions.iter().map(|entry| ("sessions", entry)))
+        .take(room)
+    {
+        match crate::retire::decide::trigger_entry(entry) {
+            Some((trigger, table)) => {
+                triggers += 1;
+                details.push(code(
+                    &format!("unknown_trigger_{triggers}_code"),
+                    &table_code(&format!("{store}.{table}.{trigger}")),
+                ));
+            }
+            None => {
+                tables += 1;
+                details.push(code(
+                    &format!("unknown_table_{tables}_code"),
+                    &table_code(&format!("{store}.{entry}")),
+                ));
+            }
+        }
+    }
+    details
+}
+
+/// How many details one doctor finding may hold (`cortexkit-doctor`'s
+/// limit).
+const MOST_EVIDENCE: usize = 16;
 
 /// A table name as a doctor code value: lower case, with any other byte a
 /// code can't hold shown as `-`, at most 64 bytes.

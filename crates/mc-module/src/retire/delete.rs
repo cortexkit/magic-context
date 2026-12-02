@@ -138,17 +138,27 @@ fn delete_overwriting(conn: &mut Connection, target: Target) -> Result<Removed, 
             continue;
         }
         let rows = discover(conn, &step, target)?;
-        if step.scope == Scope::MessageText && !rows.is_empty() {
+        if step.scope == Scope::MessageText {
             // FTS5 otherwise keeps a deleted row's words in the index's
             // segment data until it next merges them; with `secure-delete`
             // on, each delete removes them at once. The option is a stored
-            // setting of the table, so it is turned off again right after;
-            // a crash in between leaves it on, which only makes later
-            // deletes of the index slower. Once used, the index is FTS5
-            // format 5, which SQLite before 3.42 cannot read.
+            // setting of the table that makes every later delete from the
+            // index several times slower, so it is off again whenever this
+            // step ends: after its rows, after a failure part way, and when
+            // a retry finds the rows already gone after an earlier attempt
+            // was cut off before it could turn the option off. A crash in
+            // between leaves it on until the next start turns it off. Once
+            // used, the index is FTS5 format 5, which SQLite before 3.42
+            // cannot read.
+            if rows.is_empty() {
+                secure_delete_off(conn)?;
+                continue;
+            }
             secure_delete(conn, true)?;
-            apply(conn, &step, &rows, target, &mut removed)?;
-            secure_delete(conn, false)?;
+            let applied = apply(conn, &step, &rows, target, &mut removed);
+            let off = secure_delete(conn, false);
+            applied?;
+            off?;
             continue;
         }
         apply(conn, &step, &rows, target, &mut removed)?;
@@ -343,6 +353,23 @@ fn secure_delete(conn: &Connection, on: bool) -> Result<(), String> {
     )
     .map(|_| ())
     .map_err(|error| format!("message_history_fts secure-delete: {error}"))
+}
+
+/// Turn FTS5's `secure-delete` option of the message search index off when
+/// its stored setting says it is on; otherwise write nothing.
+fn secure_delete_off(conn: &Connection) -> Result<(), String> {
+    let on: Option<i64> = conn
+        .query_row(
+            "SELECT CAST(v AS INTEGER) FROM message_history_fts_config WHERE k = 'secure-delete'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("message_history_fts secure-delete: {error}"))?;
+    if on.unwrap_or(0) != 0 {
+        secure_delete(conn, false)?;
+    }
+    Ok(())
 }
 
 fn indexed_by_session(conn: &Connection, table: &str) -> Result<bool, String> {

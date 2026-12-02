@@ -11,13 +11,15 @@ use crate::retire::rows;
 use crate::retire::Retire;
 
 /// A chat whose delete was decided and cannot finish: every delete of its
-/// summaries is refused.
+/// summaries is refused. The refusing trigger is a temporary one, on the
+/// connection the delete runs on: a trigger stored in the file is one the
+/// build does not know, and would stop the delete before it starts.
 fn stuck(dir: &std::path::Path) -> Arc<TestHost> {
     let conn = store(dir);
     assert!(seed_session(&conn, GONE, HARNESS, 2).is_empty());
     assert!(rows::begin_delete(&conn, GONE, AGENT, 1).unwrap());
     conn.execute_batch(
-        "CREATE TRIGGER stuck BEFORE DELETE ON compartments BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        "CREATE TEMP TRIGGER stuck BEFORE DELETE ON compartments BEGIN SELECT RAISE(ABORT, 'refused'); END;",
     )
     .unwrap();
     let host = Arc::new(TestHost::new(conn, dir));
@@ -92,8 +94,8 @@ async fn a_failure_with_another_error_still_counts() {
         .lock()
         .unwrap()
         .execute_batch(
-            "DROP TRIGGER stuck;
-             CREATE TRIGGER stuck BEFORE DELETE ON memory_observations BEGIN SELECT RAISE(ABORT, 'refused elsewhere'); END;",
+            "DROP TRIGGER temp.stuck;
+             CREATE TEMP TRIGGER stuck BEFORE DELETE ON memory_observations BEGIN SELECT RAISE(ABORT, 'refused elsewhere'); END;",
         )
         .unwrap();
     start(&host).await;
