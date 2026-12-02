@@ -226,3 +226,20 @@ fn a_start_resets_the_search_index_secure_delete_option() {
         .unwrap();
     assert_eq!(on, 0);
 }
+
+/// The record of who started a chat is never written for a closed chat id,
+/// even by a Setup's write queued before the chat was closed.
+#[test]
+fn no_record_of_who_started_a_closed_chat_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    assert!(rows::begin_delete(&conn, "ses_closed", "agent-1", 1).unwrap());
+    let row = |session: &str| rows::Row {
+        session: cortexkit_role_compaction::read::SessionRef::new("thalamus", "pi", session),
+        agent_id: "agent-1".into(),
+        role: rows::Role::Head,
+    };
+    assert!(!rows::insert(&conn, &row("ses_closed"), 1).unwrap());
+    assert!(rows::insert(&conn, &row("ses_open"), 1).unwrap());
+    assert!(rows::stamps(&conn, "ses_closed").unwrap().is_empty());
+}

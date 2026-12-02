@@ -3,6 +3,8 @@
 
 #[path = "closed_tests.rs"]
 mod closed_tests;
+#[path = "decision_cost_tests.rs"]
+mod decision_cost_tests;
 #[path = "decision_tests.rs"]
 mod decision_tests;
 #[path = "delete_tests.rs"]

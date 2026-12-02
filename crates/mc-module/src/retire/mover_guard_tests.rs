@@ -162,3 +162,34 @@ fn every_plan_names_its_chat_ids() {
         assert_eq!(text.matches(needle).count(), staged, "{path}");
     }
 }
+
+/// After the start that follows a delete the fence is gone, but the chat id
+/// stays closed: a plan that staged before and resumes then, re-keying rows
+/// into the closed id, is refused by its own check in the batch's
+/// transaction, which the fence no longer backs up.
+#[test]
+fn a_plan_resumed_into_a_closed_id_after_the_fence_came_down_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = seeded(dir.path());
+    let before = tags(&conn, S);
+    let plan = rekey_plan(&conn, &[S, T]);
+    crate::move_in::tests::exit_after_phase("stage/ready");
+    assert!(plan
+        .stage(&mut conn, "mode3_rekey:test", serde_json::json!({}))
+        .is_err());
+    conn.execute(
+        "INSERT INTO retire_chats (session, agent_id, state, state_at) VALUES (?1, 'agent-1', 'deleted', 1)",
+        [T],
+    )
+    .unwrap();
+    crate::context_migrations::retire_114::drop_fence(&conn).unwrap();
+    let refused = move_batches::resume(&mut conn, "mode3_rekey:test");
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.starts_with("session_retired")),
+        "{refused:?}"
+    );
+    assert_eq!(tags(&conn, S), before);
+    assert_eq!(tags(&conn, T), 0);
+}
