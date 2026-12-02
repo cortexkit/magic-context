@@ -20,16 +20,20 @@ import {
     startDream,
 } from "./dreamer-timeout-support";
 
-test("OpenCode 1 Curate names a survivor using the advertised dreamer tool", async () => {
+async function witness(agentAllowsAll: boolean): Promise<void> {
     const h = await TestHarness.create({
         magicContextConfig: { embedding: { provider: "off" }, dreamer: curateOnly },
+        ...(agentAllowsAll
+            ? { openCodeConfigExtra: { agent: { build: { permission: { "*": "allow" } } } } }
+            : {}),
     });
     let db: Database | undefined;
     try {
         assertIsolatedStores(h);
         const session = await h.createSession();
         await h.sendPrompt(session, PRIMARY_MARKER);
-        capturePrimaryTools(h.requests());
+        // The build agent's allow-all still exposes the older list tool.
+        capturePrimaryTools(h.requests(), agentAllowsAll);
 
         const projectPath = projectIdentity(h);
         db = new Database(h.contextDbPath());
@@ -100,4 +104,15 @@ test("OpenCode 1 Curate names a survivor using the advertised dreamer tool", asy
         db?.close();
         await h.dispose();
     }
-}, 60_000);
+}
+
+test(
+    "OpenCode 1 Curate names a survivor using the advertised dreamer tool",
+    () => witness(false),
+    60_000,
+);
+test(
+    "OpenCode 1 keeps Curate private when the build agent allows all tools",
+    () => witness(true),
+    60_000,
+);

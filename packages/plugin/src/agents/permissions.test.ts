@@ -3,8 +3,93 @@ import { DREAMER_CURATE_ALLOWED_TOOLS, DREAMER_DOCS_ALLOWED_TOOLS } from "./drea
 import {
     applyDisallowedTools,
     buildAllowOnlyPermission,
+    denyCurateToolToOtherAgents,
+    denyTaskRoutingToCallerAgents,
     HISTORIAN_ALLOWED_TOOLS,
 } from "./permissions";
+
+describe("OpenCode 1 config hook Curate permissions", () => {
+    const configure = (agents: Parameters<typeof denyCurateToolToOtherAgents>[0]) =>
+        denyCurateToolToOtherAgents(denyTaskRoutingToCallerAgents(agents, ["dreamer"]));
+
+    it("places the deny after an agent's wildcard allow and preserves the list allow", () => {
+        const configured = configure({
+            custom: { permission: { read: "ask", "*": "allow", ctx_memory_list: "allow" } },
+        });
+        expect(Object.entries(configured.custom!.permission as object)).toEqual([
+            ["read", "ask"],
+            ["*", "allow"],
+            ["ctx_memory_list", "allow"],
+            ["ctx_memory_curate", "deny"],
+        ]);
+    });
+
+    it("preserves a whole-agent string allow but puts the Curate deny last", () => {
+        expect(configure({ custom: { permission: "allow" } }).custom?.permission).toEqual({
+            "*": "allow",
+            ctx_memory_curate: "deny",
+        });
+    });
+
+    it("denies Curate even when a deprecated tools entry allows it", () => {
+        const tools = { ctx_memory_curate: true, ctx_memory_list: true };
+        // The host normalizes deprecated tools into permissions before the hook.
+        const configured = configure({
+            custom: { tools, permission: { ctx_memory_curate: "allow", ctx_memory_list: "allow" } },
+        });
+        expect(configured.custom).toEqual({
+            tools,
+            permission: { ctx_memory_list: "allow", ctx_memory_curate: "deny" },
+        });
+    });
+
+    it("replaces an explicit Curate allow, preserving user-key order across reloads", () => {
+        const configured = configure({
+            build: {
+                permission: { ctx_memory_curate: "allow", read: "ask", "ctx_memory_*": "allow" },
+            },
+        });
+        expect(Object.entries(configured.build!.permission as object)).toEqual([
+            ["read", "ask"],
+            ["ctx_memory_*", "allow"],
+            ["task", { dreamer: "deny" }],
+            ["ctx_memory_curate", "deny"],
+        ]);
+        expect(JSON.stringify(configure(configured))).toBe(JSON.stringify(configured));
+    });
+
+    it("adds only a deny to a prompt-only agent and leaves the dreamer untouched", () => {
+        const dreamer = { permission: { "*": "deny", ctx_memory_curate: "allow" } };
+        const configured = configure({ custom: { prompt: "Keep the project style." }, dreamer });
+        expect(configured.custom).toEqual({
+            prompt: "Keep the project style.",
+            permission: { ctx_memory_curate: "deny" },
+        });
+        expect(configured.dreamer).toBe(dreamer);
+    });
+
+    it("adds a final deny to built-ins without overriding their other defaults", () => {
+        const configured = configure({});
+        expect(Object.keys(configured).sort()).toEqual([
+            "build",
+            "compaction",
+            "explore",
+            "general",
+            "plan",
+            "summary",
+            "title",
+        ]);
+        for (const id of ["general", "explore", "compaction", "title", "summary"]) {
+            expect(configured[id]).toEqual({ permission: { ctx_memory_curate: "deny" } });
+        }
+        for (const id of ["build", "plan"]) {
+            expect(Object.entries(configured[id]!.permission as object).at(-1)).toEqual([
+                "ctx_memory_curate",
+                "deny",
+            ]);
+        }
+    });
+});
 
 describe("buildAllowOnlyPermission", () => {
     it("starts with wildcard deny so nothing is allowed by default", () => {

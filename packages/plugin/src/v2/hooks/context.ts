@@ -204,7 +204,10 @@ import {
     withSqliteTransformPass,
 } from "../../shared/sqlite";
 import { renderUserFacingFailure, userFacingFailureCode } from "../../shared/user-facing-codes";
-import { DREAMER_ONLY_MEMORY_TOOL_NAMES } from "../../tools/ctx-memory/constants";
+import {
+    CTX_MEMORY_CURATE_TOOL_NAME,
+    DREAMER_ONLY_MEMORY_TOOL_NAMES,
+} from "../../tools/ctx-memory/constants";
 import { CTX_NOTE_DESCRIPTION, withoutSmartNoteText } from "../../tools/ctx-note/constants";
 import { CTX_NOTE_LIGHT_DESCRIPTION } from "../../tools/light-descriptions";
 import { applyJsonSchemaParameterDescriptions } from "../../tools/parameter-descriptions";
@@ -988,9 +991,12 @@ export function catalogModels(
     return models;
 }
 
-export function removeDreamerOnlyTools(draft: SessionContext): void {
+export function removeDreamerOnlyTools(
+    draft: SessionContext,
+    ids: readonly (typeof DREAMER_ONLY_MEMORY_TOOL_NAMES)[number][] = DREAMER_ONLY_MEMORY_TOOL_NAMES,
+): void {
     if (!draft.tools) return;
-    for (const id of DREAMER_ONLY_MEMORY_TOOL_NAMES) delete draft.tools[id];
+    for (const id of ids) delete draft.tools[id];
 }
 
 /** Rewrite Magic Context ctx_* tool descriptions for this draft's model. */
@@ -2662,7 +2668,12 @@ async function setupContext(
         }
         // Leaving `result` unset hands the request back to the host, exactly as if
         // no hook were registered.
-        if (compactionOff) return;
+        if (compactionOff) {
+            // Native compaction bypasses the ordinary context hook. Preserve the
+            // legacy list tool on this request but do not offer Curate's tool.
+            removeDreamerOnlyTools(draft, [CTX_MEMORY_CURATE_TOOL_NAME]);
+            return;
+        }
         if (nativeFoldReplay) rememberHostMedia(draft.messages);
         const reader = openStoreReader();
         try {

@@ -6,7 +6,7 @@ import {
     buildZenReadAgentRegistrations,
 } from "./agents/hidden-agent-registrations";
 import { withContentLanguageDirective } from "./agents/language-directive";
-import { denyTaskRoutingToCallerAgents } from "./agents/permissions";
+import { denyCurateToolToOtherAgents, denyTaskRoutingToCallerAgents } from "./agents/permissions";
 import { loadPluginConfigDetailed } from "./config";
 import { isCompactionEnabled, isDreamerRunnable } from "./config/agent-disable";
 import { logConfigDependencyNotesOnce } from "./config/dependency-notes";
@@ -1191,7 +1191,9 @@ const server: Plugin = async (ctx) => {
                     agentConfigRecord,
                     internalAgentIds,
                 );
-                config.agent = callerAgentConfig as NonNullable<typeof config.agent>;
+                config.agent = denyCurateToolToOtherAgents(callerAgentConfig) as NonNullable<
+                    typeof config.agent
+                >;
             } catch (error) {
                 // A failure registering commands/agents must NEVER fail the whole
                 // plugin load — that would also disable the transform/compaction

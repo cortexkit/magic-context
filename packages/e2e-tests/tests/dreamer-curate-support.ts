@@ -53,7 +53,10 @@ export function assertCurateTools(requests: readonly CapturedRequest[]): void {
     expect(schema?.required).not.toContain("superseded_by");
 }
 
-export function capturePrimaryTools(requests: readonly CapturedRequest[]): void {
+export function capturePrimaryTools(
+    requests: readonly CapturedRequest[],
+    expectList = false,
+): void {
     const primary = requests.find(
         ({ body, rawBody }) =>
             rawBody?.includes(PRIMARY_MARKER) &&
@@ -62,7 +65,7 @@ export function capturePrimaryTools(requests: readonly CapturedRequest[]): void 
     expect(primary).toBeDefined();
     const tools = toolsOf(primary!.body);
     expect(tools.map(({ name }) => name)).not.toContain(CURATE_TOOL);
-    expect(tools.map(({ name }) => name)).not.toContain("ctx_memory_list");
+    expect(tools.some(({ name }) => name === "ctx_memory_list")).toBe(expectList);
     const bytes = JSON.stringify(tools);
     const capturePath = process.env.MC_E2E_CURATE_PRIMARY_OUT;
     if (capturePath) writeFileSync(capturePath, bytes);
