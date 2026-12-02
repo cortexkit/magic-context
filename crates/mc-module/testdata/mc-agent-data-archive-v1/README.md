@@ -19,14 +19,34 @@ A restore uses its own `cutId`. `import`, `activate` and `abort` also carry
 does. Without `sourceCutId` every request and reply is byte-identical to a
 plain move's (`mc-agent-data-samples-v3`).
 
+## One setup
+
+Every file describes the same computer: a ck-mc whose `context.db` is at
+store version 113, on which both session runners, `broca` and
+`thalamus-harness`, are ready, verified `agent-data/v1` participants. The
+main describe sample therefore declares all four ref kinds, and every ref
+kind a request of this set names (`pi-session`) appears in that reply's
+`ref_kinds` and in its `formats.writes`. A test checks this on each run.
+The one file recorded under another setup is
+`service-describe-formats-broca-only-reply.json`, named so.
+
 ## Files
 
-- `service-describe-formats`: `describe` while a session runner
-  participates. `formats.writes` names, for every declared ref kind, the
-  snapshot format this build writes, `mc-agent-data-session/1+context.db/113`.
-  `formats.reads` lists every store version from the oldest this build can
-  install to its own; today that is only 113. A `describe` that declares no
-  ref kind sends no `formats`.
+- `service-describe-formats`: `describe` with both runners ready. It
+  declares `broca-session`, `opencode2-session`, `pi-session` and
+  `claude-code-session`. `formats.writes` names, for every declared ref
+  kind, the snapshot format this build writes,
+  `mc-agent-data-session/1+context.db/113`. `formats.reads` lists every
+  store version from the oldest this build can install to its own; today
+  that is only 113. A `describe` that declares no ref kind sends no
+  `formats`.
+- `service-describe-formats-broca-only`: the same `describe` when only
+  `broca` is ready, as on a Mac that runs no THALAMUS harness. It declares
+  only `broca-session`, with one `formats.writes` entry. ck-mc declares a
+  ref kind only while the runner that owns it is a ready participant,
+  because that runner moves the session's transcript: a kind declared
+  without it would let a session move or restore with Magic Context's rows
+  and no transcript.
 - `archive-release`: `release` of an exported cut to an archive file. The
   sessions stay here, hidden, and are refused `session_moved` with the
   archive id.
@@ -50,4 +70,5 @@ plain move's (`mc-agent-data-samples-v3`).
 `sha256sum` format. To regenerate after an intended change, run the two
 producing tests (`agent_data_archive_samples_v1_describe` and
 `agent_data_archive_samples_v1_restore`) one at a time with
-`MC_REGENERATE_AGENT_DATA_SAMPLES=1`.
+`MC_REGENERATE_AGENT_DATA_SAMPLES=1`. The check that every request's ref
+kind is declared is `agent_data_archive_samples_v1_request_ref_kinds_are_declared`.

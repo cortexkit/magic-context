@@ -6,11 +6,17 @@
       "mc-agent-data-session/1+context.db/113"
     ],
     "writes": {
-      "broca-session": "mc-agent-data-session/1+context.db/113"
+      "broca-session": "mc-agent-data-session/1+context.db/113",
+      "claude-code-session": "mc-agent-data-session/1+context.db/113",
+      "opencode2-session": "mc-agent-data-session/1+context.db/113",
+      "pi-session": "mc-agent-data-session/1+context.db/113"
     }
   },
   "ref_kinds": [
-    "broca-session"
+    "broca-session",
+    "opencode2-session",
+    "pi-session",
+    "claude-code-session"
   ],
   "stores": [
     {

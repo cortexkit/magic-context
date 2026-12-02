@@ -11,7 +11,7 @@ async fn capture(
     name: &str,
     op: &str,
     params: Value,
-) {
+) -> Value {
     let name = format!("service-{name}");
     let method = format!("agent_data.{op}");
     let body = samples.request(&name, &method, params);
@@ -19,8 +19,16 @@ async fn capture(
         .handle(host, ENTORHINAL, &serde_json::to_vec(&body).unwrap())
         .await
     {
-        Ok(bytes) => samples.reply(&name, op, &serde_json::from_slice(&bytes).unwrap()),
-        Err(error) => samples.refusal(&name, &serde_json::to_value(error).unwrap()),
+        Ok(bytes) => {
+            let value = serde_json::from_slice(&bytes).unwrap();
+            samples.reply(&name, op, &value);
+            value
+        }
+        Err(error) => {
+            let value = serde_json::to_value(error).unwrap();
+            samples.refusal(&name, &value);
+            value
+        }
     }
 }
 
@@ -170,23 +178,96 @@ async fn agent_data_samples_v1_service() {
     samples.finish("service-");
 }
 
-/// `describe` with `formats`, for `mc-agent-data-archive-v1`.
+/// `describe` with `formats`, for `mc-agent-data-archive-v1`: the main
+/// sample with both runner owners ready, which declares every ref kind the
+/// archive and restore samples name, and the Broca-only reply beside it.
 #[tokio::test]
 async fn agent_data_archive_samples_v1_describe() {
     let mut samples = files::Samples::default();
     let host = Stand::new(Journal::in_memory());
-    capture(
-        &mut samples,
-        &Service::new(true),
-        &host,
-        "describe-formats",
-        "describe",
-        json!({}),
-    )
-    .await;
+    let service = Service::new(true);
+    let ours = participant("magic-context");
+    for (name, catalog, kinds) in [
+        (
+            "describe-formats",
+            vec![
+                participant("broca"),
+                participant("thalamus-harness"),
+                ours.clone(),
+            ],
+            json!([
+                "broca-session",
+                "opencode2-session",
+                "pi-session",
+                "claude-code-session"
+            ]),
+        ),
+        (
+            "describe-formats-broca-only",
+            vec![participant("broca"), ours.clone()],
+            json!(["broca-session"]),
+        ),
+    ] {
+        *host.catalog.lock().unwrap() = Ok(catalog);
+        let reply = capture(&mut samples, &service, &host, name, "describe", json!({})).await;
+        assert_eq!(reply["ref_kinds"], kinds, "{name}");
+    }
     samples.finish_in(
         "testdata/mc-agent-data-archive-v1",
         &["service-"],
         &["service-", "archive-", "restore-"],
     );
+}
+
+/// The archive set is one setup: every ref kind a request of the set names
+/// is one the main describe sample declares and gives a written format, so
+/// the set never shows a computer moving data of a kind it did not
+/// advertise.
+#[test]
+fn agent_data_archive_samples_v1_request_ref_kinds_are_declared() {
+    fn collect(value: &Value, kinds: &mut Vec<String>) {
+        match value {
+            Value::Object(members) => {
+                for (key, member) in members {
+                    match (key.as_str(), member) {
+                        ("ref_kind", Value::String(kind)) => kinds.push(kind.clone()),
+                        _ => collect(member, kinds),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| collect(item, kinds)),
+            _ => {}
+        }
+    }
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/mc-agent-data-archive-v1");
+    let read = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+    };
+    let describe = read("service-describe-formats-reply.json");
+    let declared = describe["ref_kinds"].as_array().unwrap();
+    let writes = describe["formats"]["writes"].as_object().unwrap();
+    let mut named = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        if !name.ends_with("-request.json") {
+            continue;
+        }
+        let mut kinds = Vec::new();
+        collect(&read(&name)["params"], &mut kinds);
+        for kind in kinds {
+            assert!(
+                declared.contains(&json!(kind)),
+                "{name} names ref kind {kind}, which the describe sample does not declare"
+            );
+            assert!(
+                writes.contains_key(&kind),
+                "{name} names ref kind {kind}, for which the describe sample writes no format"
+            );
+            named.push(kind);
+        }
+    }
+    // A set whose requests named no kind would pass the loop above without
+    // checking anything.
+    assert!(named.iter().any(|kind| kind == "pi-session"), "{named:?}");
 }
