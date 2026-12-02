@@ -123,7 +123,7 @@ export async function oc2ContextFixture(
     for (const row of db.prepare("PRAGMA database_list").all() as Array<{ file: string }>)
         if (row.file && !row.file.startsWith(`${root}/`) && !row.file.startsWith(`${realRoot}/`))
             throw new Error("database escaped isolated root");
-    const config = MagicContextConfigSchema.parse({
+    const configInput = {
         auto_update: false,
         embedding: { provider: "off" },
         historian: { disable: !historian },
@@ -135,7 +135,8 @@ export async function oc2ContextFixture(
         commit_cluster_trigger: { enabled: false },
         cache_ttl: cacheTtl,
         ...configOverrides,
-    });
+    };
+    const config = MagicContextConfigSchema.parse(configInput);
     const configPath = join(process.env.XDG_CONFIG_HOME!, "cortexkit");
     mkdirSync(configPath, { recursive: true });
     writeFileSync(join(configPath, "magic-context.jsonc"), JSON.stringify(config));
@@ -295,12 +296,16 @@ export async function oc2ContextFixture(
             addRow("system", `Today's date is now: day ${n}.`);
     }
     persist();
+    // The context hook a restart registers: this release's, or another
+    // release's module graph loaded by a test (see `useRelease`).
+    let release: (context: V2Context) => ReturnType<typeof registerContext> = registerContext;
+    const cleanups: (() => Promise<void> | void)[] = [];
     const startHook = async () => {
         await duties?.dispose();
         resetCtxReduceRegisteredGloballyForTest();
         resetLkgSlotsForTest();
         hooks = new Map();
-        duties = await registerContext(hostContext);
+        duties = await release(hostContext);
         if (!hooks.has("context")) throw new Error("real context hook missing");
     };
     await startHook();
@@ -351,6 +356,19 @@ export async function oc2ContextFixture(
         sessionLogs: () => logs.mock.calls.map((args) => args.map(String).join(" ")),
         /** A new plugin process over the same stores (an upgrade restart). */
         restart: startHook,
+        /** The settings this fixture wrote, before this release's schema parsed them. */
+        configInput,
+        /**
+         * The release whose context hook later restarts register; undefined
+         * selects this release. Takes effect on the next `restart`.
+         */
+        useRelease(register?: (context: V2Context) => ReturnType<typeof registerContext>) {
+            release = register ?? registerContext;
+        },
+        /** Runs before the fixture closes its stores. */
+        onCleanup(cleanup: () => Promise<void> | void) {
+            cleanups.push(cleanup);
+        },
         get coveredThrough() {
             return coveredThrough;
         },
@@ -478,7 +496,7 @@ export async function oc2ContextFixture(
             recentOverride?: string,
             reason?: "manual",
             idOverride?: string,
-            outcome: "completed" | "failed" = "completed",
+            outcome: "completed" | "failed" | "running" = "completed",
         ) {
             if (!lastDraft) throw new Error("serve a request before folding");
             const id = idOverride ?? `native-${seed}-${nextSeq}`;
@@ -520,6 +538,9 @@ export async function oc2ContextFixture(
                 draft.result = { summary };
             } else await hooks.get("compaction")!(draft);
             if (!draft.result) throw new Error("native compaction hook supplied no summary");
+            // The host has not finished it: the stored row stays running, as
+            // another process sees it while the checkpoint is in progress.
+            if (outcome === "running") return id;
             if (outcome === "failed") {
                 raw.prepare("UPDATE session_message SET data=? WHERE id=?").run(
                     JSON.stringify({ status: "failed", reason }),
@@ -687,6 +708,7 @@ export async function oc2ContextFixture(
         },
         async cleanup() {
             await duties?.dispose();
+            for (const cleanup of cleanups.splice(0)) await cleanup();
             logs.mockRestore();
             probe?.mockRestore();
             load.mockRestore();

@@ -1,4 +1,7 @@
-import { readReplayEnvelope } from "../../features/magic-context/storage-replay-document";
+import {
+    readReplayEnvelope,
+    updateReplayDocument,
+} from "../../features/magic-context/storage-replay-document";
 import {
     type HostRowReclaim,
     hostInstructionRow,
@@ -34,6 +37,103 @@ export function retiredLiveInstructionIDs(db: Database, sessionID: string): Set<
 
 export function coveredInstructionSupersessionOn(db: Database, sessionID: string): boolean {
     return coveredOn(readReplayEnvelope(db, sessionID)[coveredNamespace]);
+}
+
+// The instruction rows a checkpoint record without the covered-row coordinate
+// (as 0.49.95 and 0.49.96 wrote them) left out of requests without recording
+// them as retired: every system row through `through`, and the rows in `ids`.
+// It is a fact about what this release sent, written once a request was sent
+// that way, and from then on no checkpoint record is consulted for those rows.
+// Records of this release are replaced, can fail or go missing, and a fact
+// worked out from them again on every pass changed when they did. Its own
+// namespace in the per-session replay document, so no schema change is needed;
+// older releases keep unknown namespaces and never read this one.
+const leftOutNamespace = "legacyCheckpointInstructionsLeftOut";
+
+export interface InstructionsLeftOut {
+    through: number;
+    ids: string[];
+}
+
+function decodeLeftOut(value: unknown): InstructionsLeftOut | undefined {
+    if (typeof value !== "object" || value === null) return undefined;
+    const { through, ids } = value as { through?: unknown; ids?: unknown };
+    if (
+        typeof through !== "number" ||
+        !Number.isSafeInteger(through) ||
+        through < -1 ||
+        !Array.isArray(ids) ||
+        !ids.every((id) => typeof id === "string" && id.length > 0)
+    )
+        return undefined;
+    return { through, ids: [...ids] };
+}
+
+/** The rows an old checkpoint record left out, once a request sent that way is recorded. */
+export function instructionsLeftOut(
+    db: Database,
+    sessionID: string,
+): InstructionsLeftOut | undefined {
+    let doc: ReturnType<typeof readReplayEnvelope>;
+    try {
+        doc = readReplayEnvelope(db, sessionID, "read");
+    } catch {
+        // An unreadable document cannot be written either; the pass works the
+        // value out from the checkpoint record, as before it was recorded.
+        return undefined;
+    }
+    return decodeLeftOut(doc[leftOutNamespace]);
+}
+
+/** Both values together: what either left out stays out. */
+export function mergeInstructionsLeftOut(
+    a: InstructionsLeftOut | undefined,
+    b: InstructionsLeftOut,
+): InstructionsLeftOut {
+    return {
+        through: Math.max(a?.through ?? -1, b.through),
+        ids: [...new Set([...(a?.ids ?? []), ...b.ids])],
+    };
+}
+
+/** Whether `next` leaves out a row `current` does not (or `current` is not recorded yet). */
+export function raisesInstructionsLeftOut(
+    current: InstructionsLeftOut | undefined,
+    next: InstructionsLeftOut,
+): boolean {
+    if (!current) return true;
+    const ids = new Set(current.ids);
+    return next.through > current.through || next.ids.some((id) => !ids.has(id));
+}
+
+/**
+ * Records `value`, merged with what is already recorded; the value is never
+ * lowered. False when the session's replay document cannot be written.
+ */
+export function recordInstructionsLeftOut(
+    db: Database,
+    sessionID: string,
+    value: InstructionsLeftOut,
+): boolean {
+    return updateReplayDocument(db, sessionID, (doc) => {
+        const current = decodeLeftOut(doc[leftOutNamespace]);
+        if (current && !raisesInstructionsLeftOut(current, value)) return false;
+        doc.version = 2;
+        doc[leftOutNamespace] = mergeInstructionsLeftOut(current, value);
+        return true;
+    });
+}
+
+/** Whether `row` is one of the rows `leftOut` names. */
+export function isLeftOutInstruction(
+    leftOut: InstructionsLeftOut | undefined,
+    row: { type: string; id: string; seq: number },
+): boolean {
+    return (
+        !!leftOut &&
+        row.type === "system" &&
+        (row.seq <= leftOut.through || leftOut.ids.includes(row.id))
+    );
 }
 
 let coveredSupersessionEnabled = true;
