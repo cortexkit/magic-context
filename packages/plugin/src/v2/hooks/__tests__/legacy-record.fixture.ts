@@ -255,7 +255,7 @@ export function oldRelease(f: Fixture) {
     const ignoreLeftOut = () => [
         spyOn(supersession, "instructionsLeftOut").mockReturnValue(undefined),
         spyOn(supersession, "recordInstructionsLeftOut").mockReturnValue(true),
-            spyOn(NativeFoldReplay.prototype, "leftOutForPass").mockResolvedValue({}),
+        spyOn(NativeFoldReplay.prototype, "leftOutForPass").mockResolvedValue({}),
     ];
     return {
         rejected: validators.rejected,
