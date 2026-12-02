@@ -73,3 +73,69 @@ fn the_delete_batches_obey_the_adaptive_row_bound() {
         "{with_tags} transactions, {base} without the tags: 7 for the tags, 1 for session_meta"
     );
 }
+
+/// A table without rowids (here the chunks of a chat's metadata, whose
+/// bodies can be large) is deleted under the same adaptive bound: its first
+/// transaction deletes one row, not a whole chunk of them, and the longest
+/// transaction is reported with its step, its rows and whether it was its
+/// step's first.
+#[test]
+fn a_table_without_rowids_starts_at_one_row_and_its_longest_transaction_is_named() {
+    use crate::move_in::tests::writer::{fixed_clock, Clock};
+    use crate::retire::delete::delete_session;
+    use crate::retire::tests::fixture_tests::{everything, store, GONE, HARNESS};
+
+    let run = |chunks: i64| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = store(dir.path());
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+             INSERT INTO session_meta_chunks (session_id, column_name, chunk, body)
+             SELECT ?1, 'notes', printf('%04d', i), zeroblob(64) FROM n WHERE ?2 > 0",
+            rusqlite::params![GONE, chunks],
+        )
+        .unwrap();
+        let _clock = fixed_clock(Clock::Continue, 1);
+        delete_session(&mut conn, everything(HARNESS, GONE)).unwrap()
+    };
+    let base = run(0);
+    let removed = run(100);
+    // The chunks in 7 transactions (1, 2, 4, 8, 16, 32, then the last 37),
+    // and the revision row their trigger wrote, in one; without chunks the
+    // step still makes its one transaction that finds none.
+    assert_eq!(removed.rows - base.rows, 101);
+    assert_eq!(
+        removed.transactions - base.transactions,
+        7,
+        "{} transactions, {} without the chunks",
+        removed.transactions,
+        base.transactions
+    );
+    assert!(!removed.longest_phase.is_empty());
+    assert!(removed.longest_rows >= 1);
+}
+
+/// The longest transaction is recorded with its step, its rows and whether
+/// it was its step's first; a shorter one later does not replace it.
+#[test]
+fn the_longest_transaction_is_recorded_with_its_step_rows_and_batch() {
+    let mut removed = crate::retire::delete::Removed::default();
+    removed.held("retire/tags", Duration::from_millis(10), 5, true);
+    removed.held(
+        "retire/session_meta_chunks",
+        Duration::from_millis(30),
+        1,
+        true,
+    );
+    removed.held(
+        "retire/session_meta_chunks",
+        Duration::from_millis(20),
+        2,
+        false,
+    );
+    assert_eq!(removed.transactions, 3);
+    assert_eq!(removed.longest, Duration::from_millis(30));
+    assert_eq!(removed.longest_phase, "retire/session_meta_chunks");
+    assert_eq!(removed.longest_rows, 1);
+    assert!(removed.longest_first);
+}

@@ -837,7 +837,7 @@ fn scan_store(path: &Path, needles: &Needles) -> BTreeSet<usize> {
 
 /// Where each of the needles `wanted` is in the store at `path` (after a
 /// checkpoint, so the database file holds every page): in a live row, as
-/// `table.column` and whose row it is (the deleted chat `chat`'s, another
+/// `table.column` and whose row it is (one of the deleted chats `chats`', another
 /// chat's, or no chat's), or else only in a page no live row uses: a page
 /// no table uses (a free page), or dead space inside a page a table uses,
 /// with that table. Page owners come from SQLite's `dbstat` table; page
@@ -846,7 +846,7 @@ fn where_left(
     path: &Path,
     needles: &Needles,
     wanted: &BTreeSet<usize>,
-    chat: &str,
+    chats: &[&str],
 ) -> BTreeMap<usize, BTreeSet<String>> {
     let mut places: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     if wanted.is_empty() {
@@ -905,7 +905,9 @@ fn where_left(
                 }
                 for hit in hits.intersection(wanted) {
                     let whose = match owner.map(|at| row.get_ref(at).unwrap()) {
-                        Some(rusqlite::types::ValueRef::Text(id)) if id == chat.as_bytes() => {
+                        Some(rusqlite::types::ValueRef::Text(id))
+                            if chats.iter().any(|chat| id == chat.as_bytes()) =>
+                        {
                             "the deleted chat's row"
                         }
                         Some(rusqlite::types::ValueRef::Text(id))
@@ -1029,8 +1031,16 @@ fn chosen_filters(conn: &Connection, store: &str) -> Vec<(String, Option<String>
 /// text or blob column of the rows the delete removes, in both stores.
 /// Fragments any other row of either store also holds are left out, and so
 /// are fragments not found in the store's file. Kept in memory only.
-fn stored_samples(census: &[(&str, &Connection, &Path)]) -> Vec<(String, Vec<u8>)> {
+///
+/// Also returns the ids those rows carry (the values of their id columns:
+/// `session`, `id`, and names ending in `_id`, of at least eight
+/// characters), so a fragment left after the delete can be told apart as an
+/// id rather than text.
+fn stored_samples(
+    census: &[(&str, &Connection, &Path)],
+) -> (Vec<(String, Vec<u8>)>, BTreeSet<Vec<u8>>) {
     let mut samples: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut ids: BTreeSet<Vec<u8>> = BTreeSet::new();
     for (store, conn, _) in census {
         for (table, filter) in chosen_filters(conn, store) {
             let Some(filter) = filter else { continue };
@@ -1044,6 +1054,14 @@ fn stored_samples(census: &[(&str, &Connection, &Path)]) -> Vec<(String, Vec<u8>
             let mut rows = statement.query([]).unwrap();
             while let Some(row) = rows.next().unwrap() {
                 for (n, name) in names.iter().enumerate() {
+                    let is_id = matches!(name.as_str(), "session" | "id") || name.ends_with("_id");
+                    if is_id {
+                        if let Ok(rusqlite::types::ValueRef::Text(value)) = row.get_ref(n) {
+                            if value.len() >= 8 {
+                                ids.insert(value.to_vec());
+                            }
+                        }
+                    }
                     let class = format!("{store}.{table}.{name}");
                     let have = samples.iter().filter(|(c, _)| *c == class).count();
                     if have >= STORED_PER_CLASS {
@@ -1064,7 +1082,7 @@ fn stored_samples(census: &[(&str, &Connection, &Path)]) -> Vec<(String, Vec<u8>
         }
     }
     if samples.is_empty() {
-        return samples;
+        return (samples, ids);
     }
     // Left out: what any row the delete keeps also holds.
     let all = Needles::of_bytes(samples.iter().map(|(_, piece)| piece.clone()).collect());
@@ -1099,12 +1117,117 @@ fn stored_samples(census: &[(&str, &Connection, &Path)]) -> Vec<(String, Vec<u8>
     for (_, _, path) in census {
         in_files.extend(scan_store(path, &all));
     }
-    samples
+    let samples = samples
         .into_iter()
         .enumerate()
         .filter(|(n, _)| !elsewhere.contains(n) && in_files.contains(n))
         .map(|(_, sample)| sample)
-        .collect()
+        .collect();
+    (samples, ids)
+}
+
+/// The shape of a fragment's bytes, for a leftover described without its
+/// text: `id-like` (one token of letters, digits, `_` or `-`), `prose`
+/// (a space, or a run of two or more punctuation bytes), or `other`.
+fn shape_of(piece: &[u8]) -> &'static str {
+    if piece
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'-')
+    {
+        return "id-like";
+    }
+    let punctuation_run = piece
+        .windows(2)
+        .any(|pair| pair.iter().all(u8::is_ascii_punctuation));
+    if piece.contains(&b' ') || punctuation_run {
+        "prose"
+    } else {
+        "other"
+    }
+}
+
+/// What the stored-form fragments still in the files after a checkpoint
+/// are, one line each, without their text: length, shape, whether they
+/// contain or are part of an id of the chosen chats' rows (the chat ids,
+/// message ids and the like, `ids`), and for each store file where each is
+/// left, the live rows holding it (`table.column`, and whose row) or the
+/// page space it is in. A leftover that is an id, held only by live rows
+/// of other or no chats, is an id the design keeps (the retire's records
+/// name a deleted chat by its id) and is reported `kept by design`; it does
+/// not count as left. Returns the lines, how many count as left, and how
+/// many of those look like text.
+fn stored_leftovers(
+    stores: &[&Path],
+    samples: &[(String, Vec<u8>)],
+    ids: &BTreeSet<Vec<u8>>,
+    chats: &[&str],
+) -> (Vec<String>, usize, usize) {
+    let needles = Needles::of_bytes(samples.iter().map(|(_, piece)| piece.clone()).collect());
+    let mut found: BTreeMap<usize, Vec<(String, BTreeSet<String>)>> = BTreeMap::new();
+    for path in stores {
+        let hits = scan_store(path, &needles);
+        if hits.is_empty() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        for (n, places) in where_left(path, &needles, &hits, chats) {
+            found.entry(n).or_default().push((name.clone(), places));
+        }
+    }
+    let (mut lines, mut left, mut text) = (Vec::new(), 0, 0);
+    for (n, files) in found {
+        let (class, piece) = &samples[n];
+        let shape = shape_of(piece);
+        let mut known_ids: Vec<&[u8]> = ids.iter().map(Vec::as_slice).collect();
+        known_ids.extend(chats.iter().map(|chat| chat.as_bytes()));
+        let id = known_ids.iter().any(|id| {
+            id.windows(piece.len())
+                .any(|window| window == piece.as_slice())
+                || piece.windows(id.len().max(1)).any(|window| window == *id)
+        });
+        let places: Vec<&String> = files.iter().flat_map(|(_, places)| places).collect();
+        let only_kept_rows = places.iter().all(|place| {
+            place.starts_with("live row:") && !place.contains("the deleted chat's row")
+        });
+        let kept_by_design = shape == "id-like" && id && only_kept_rows;
+        let held: Vec<String> = places
+            .iter()
+            .filter_map(|place| place.strip_prefix("live row: "))
+            .filter_map(|place| place.split(' ').next())
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let verdict = if kept_by_design {
+            format!("kept by design: {}", held.join(", "))
+        } else {
+            left += 1;
+            if shape == "prose" {
+                text += 1;
+                "LEFT, looks like text: a finding".to_owned()
+            } else {
+                "left".to_owned()
+            }
+        };
+        let where_found: Vec<String> = files
+            .iter()
+            .map(|(file, places)| {
+                format!(
+                    "{file}: {}",
+                    places.iter().cloned().collect::<Vec<_>>().join("; ")
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "fragment of {class}: {} bytes, {shape}, {} an id of the chosen chats' rows; {}; {verdict}",
+            piece.len(),
+            if id { "part of or containing" } else { "not" },
+            where_found.join(" | ")
+        ));
+    }
+    (lines, left, text)
 }
 
 /// For each file of both stores (the database and its write-ahead log), how
@@ -1876,7 +1999,7 @@ async fn retire_rehearse_on_store_copies() {
     // Beside the message text: fragments of the chosen chats' rows in the
     // form the stores keep them (app transcripts, state texts, and any
     // encoded column), so the search below can see them too.
-    let stored = stored_samples(&[
+    let (stored, stored_ids) = stored_samples(&[
         ("context", &census_context, context.as_path()),
         ("sessions", &census_sessions, sessions.as_path()),
     ]);
@@ -2016,7 +2139,24 @@ async fn retire_rehearse_on_store_copies() {
             )
         })
         .collect();
-        let line = format!("chat {session}: {}", numbers.join(" "));
+        let raw = |name: &str| {
+            line.split(&format!("{name}="))
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or("?")
+                .to_owned()
+        };
+        let first = match raw("longest_first_batch").as_str() {
+            "true" => "its step's first batch, before the bound had a measurement",
+            "false" => "a later batch of its step",
+            _ => "?",
+        };
+        let line = format!(
+            "chat {session}: {}; longest transaction: step {}, {} rows, {first}",
+            numbers.join(" "),
+            raw("longest_step"),
+            raw("longest_rows")
+        );
         say("3-delete", started, &line);
         summary.push(format!("step 3 module log {line}"));
     }
@@ -2156,6 +2296,28 @@ async fn retire_rehearse_on_store_copies() {
             summary.push(format!("step 3 stored form {line}"));
         }
     }
+    // What each stored-form fragment still in a file after the checkpoint
+    // is, and whether it counts as left.
+    {
+        let chat_ids: Vec<&str> = chosen.iter().map(|chat| chat.session.as_str()).collect();
+        let (lines, left, text) = stored_leftovers(
+            &[context.as_path(), sessions.as_path()],
+            &stored,
+            &stored_ids,
+            &chat_ids,
+        );
+        for line in &lines {
+            say("3-stored-left", started, line);
+            summary.push(format!("step 3 stored form leftover {line}"));
+        }
+        let line = format!(
+            "stored-form fragments left after a checkpoint: {left} of {} ({text} look like text; {} kept by design)",
+            stored.len(),
+            lines.len() - left
+        );
+        say("3-stored-left", started, &line);
+        summary.push(format!("step 3 {line}"));
+    }
     for chat in &chosen {
         let sampled = fragments.iter().filter(|(s, _)| *s == chat.session).count();
         let line = format!(
@@ -2186,7 +2348,7 @@ async fn retire_rehearse_on_store_copies() {
             if left.is_empty() {
                 continue;
             }
-            let places = where_left(path, &needles, &left, &chat.session);
+            let places = where_left(path, &needles, &left, &[chat.session.as_str()]);
             for (n, where_found) in places {
                 let number = mine.iter().position(|m| *m == n).unwrap_or(n) + 1;
                 let line = format!(

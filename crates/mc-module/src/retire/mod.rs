@@ -699,6 +699,9 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             sessions_rows = state_rows,
             transactions = removed.transactions,
             longest_transaction_ms = removed.longest.as_millis() as u64,
+            longest_step = %removed.longest_phase,
+            longest_rows = removed.longest_rows,
+            longest_first_batch = removed.longest_first,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "ck-mc: retire: deleted a retired agent's chat data for one chat"
         );

@@ -42,20 +42,27 @@ pub(crate) struct Removed {
     /// How many write transactions it took, and the longest one.
     pub transactions: usize,
     pub longest: Duration,
-    /// The table whose write transaction was the longest.
+    /// The step (its table) whose write transaction was the longest.
     pub longest_phase: String,
+    /// How many rows the longest transaction wrote.
+    pub longest_rows: u64,
+    /// Whether the longest transaction was its step's first, taken before
+    /// the adaptive bound had measured that step.
+    pub longest_first: bool,
 }
 
 impl Removed {
-    fn held(&mut self, phase: &str, held: Duration) {
+    pub(crate) fn held(&mut self, phase: &str, held: Duration, rows: u64, first: bool) {
         #[cfg(test)]
         if held > Duration::from_millis(20) {
-            eprintln!("retire: a {phase} transaction held the lock {held:?}");
+            eprintln!("retire: a {phase} transaction held the lock {held:?} ({rows} rows)");
         }
         self.transactions += 1;
         if held > self.longest {
             self.longest = held;
             self.longest_phase = phase.to_owned();
+            self.longest_rows = rows;
+            self.longest_first = first;
         }
     }
 }
@@ -517,10 +524,13 @@ fn apply(
 /// How many rows one statement of [`apply_keyed`] deletes at most.
 const KEYED_CHUNK: usize = 256;
 
-/// Delete the session's rows of a table without rowids, a chunk of at most
-/// [`KEYED_CHUNK`] rows per statement, in the mover's bounded write
-/// transactions, until none is left. Such tables hold small per-session
-/// state, and their key always starts with the session.
+/// Delete the session's rows of a table without rowids, by key, in the
+/// mover's bounded write transactions, until none is left. Such tables keep
+/// per-session state, some of it in large values (the chunks of a session's
+/// metadata and of its cached render), so each transaction deletes at most
+/// the adaptive bound's number of rows: one at first, then as many as the
+/// measured time allows, like every other step. Their key always starts
+/// with the session.
 fn apply_keyed(
     conn: &mut Connection,
     step: &Step,
@@ -548,32 +558,40 @@ fn apply_keyed(
         }
     }
     let sql = format!(
-        "DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} WHERE {filter} LIMIT {KEYED_CHUNK})"
+        "DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} WHERE {filter} LIMIT ?2)"
     );
     let phase = format!("retire/{}", step.table);
     let mut writer = Writer::new(conn)?;
+    let mut first = true;
     loop {
         let mut deleted = 0u64;
         let mut done = false;
+        let limit = writer.limit(&phase);
         writer.grouped(&phase, |tx| {
             let started = Instant::now();
             let mut count = 0;
-            while count == 0 || write_window_open(started) {
+            while count < limit && (count == 0 || write_window_open(started)) {
+                // A statement takes at most what is left of the bound, and
+                // at most a chunk, so one statement never runs long.
+                let take = (limit - count).min(KEYED_CHUNK);
                 let mut statement = tx.prepare_cached(&sql).map_err(|e| e.to_string())?;
                 let changed = statement
-                    .execute(rusqlite::params![session])
+                    .execute(rusqlite::params![session, take as i64])
                     .map_err(|e| format!("{}: {e}", step.table))?;
                 deleted += changed as u64;
-                count += 1;
-                if changed < KEYED_CHUNK {
+                count += changed;
+                if changed < take {
                     done = true;
                     break;
                 }
             }
-            Ok(count)
+            // The bound counts rows; a transaction that found none still
+            // counts as one unit of work.
+            Ok(count.max(1))
         })?;
         removed.rows += deleted;
-        removed.held(&phase, writer.last_held());
+        removed.held(&phase, writer.last_held(), deleted, first);
+        first = false;
         #[cfg(test)]
         interrupt::after_batch()?;
         if done {
@@ -600,9 +618,11 @@ fn batched(
     let mut pending = rows.next();
     let mut total = 0;
     let mut writer = Writer::new(conn)?;
+    let mut first = true;
     while pending.is_some() {
         let limit = writer.limit(phase);
         let mut changed = 0u64;
+        let mut written = 0u64;
         writer.grouped(phase, |tx| {
             let started = Instant::now();
             let mut count = 0;
@@ -611,11 +631,13 @@ fn batched(
                 changed += write(tx, rowid)?;
                 pending = rows.next();
                 count += 1;
+                written += 1;
             }
             Ok(count)
         })?;
         total += changed;
-        removed.held(phase, writer.last_held());
+        removed.held(phase, writer.last_held(), written, first);
+        first = false;
         #[cfg(test)]
         interrupt::after_batch()?;
     }
