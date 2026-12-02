@@ -3,7 +3,8 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use cortexkit_role_llm_runner::service_tier::{parse_request, ServiceTier};
+use serde::{Deserialize, Deserializer};
 
 const MAX_SPEC: usize = 1024 * 1024;
 const MAX_CONTEXT: usize = 2 * 1024 * 1024;
@@ -45,6 +46,8 @@ pub(super) struct Spec {
     pub rerank: bool,
     pub relevance_floor: Option<f64>,
     pub route: Option<Route>,
+    #[serde(default, deserialize_with = "service_tier")]
+    pub service_tier: Option<ServiceTier>,
     /// The most model steps the session takes. A spec leaves it out to run
     /// with no step limit: a session cut at a count has read for nothing,
     /// and a test must show what a session costs when it finishes.
@@ -53,6 +56,15 @@ pub(super) struct Spec {
     #[serde(default = "default_deadline_minutes")]
     pub deadline_minutes: u64,
     pub out_dir: PathBuf,
+}
+
+fn service_tier<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ServiceTier>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    parse_request(value.as_ref()).map_err(|_| {
+        serde::de::Error::custom("service_tier must be one of standard, fast, ultrafast")
+    })
 }
 
 /// The runner's plan needs a number, so this is one no session reaches.

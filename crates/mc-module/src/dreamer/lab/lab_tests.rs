@@ -20,6 +20,7 @@ mod related_tests;
 mod rerank_lab;
 mod round10_tests;
 mod second_look_tests;
+mod service_tier_tests;
 mod sidekick_catalog_tests;
 
 const SYSTEM: &str = include_str!("fixtures/PERSONA.md");

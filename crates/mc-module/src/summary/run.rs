@@ -1438,6 +1438,36 @@ pub(crate) struct ObservedSend {
     pub never_delivered: bool,
     pub not_sent: usize,
     pub error_class: Option<&'static str>,
+    lab: Option<LabSend>,
+}
+
+#[derive(Default)]
+struct LabSend {
+    requested: Option<cortexkit_role_llm_runner::service_tier::ServiceTier>,
+    applied: Option<String>,
+    refusal: Option<Value>,
+}
+
+impl ObservedSend {
+    pub(crate) fn for_dreamer_lab(
+        requested: Option<cortexkit_role_llm_runner::service_tier::ServiceTier>,
+    ) -> Self {
+        Self {
+            lab: Some(LabSend {
+                requested,
+                ..LabSend::default()
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn lab_service_tier_applied(&self) -> Option<&str> {
+        self.lab.as_ref()?.applied.as_deref()
+    }
+
+    pub(crate) fn lab_refusal(&self) -> Option<&Value> {
+        self.lab.as_ref()?.refusal.as_ref()
+    }
 }
 
 /// The same send, retaining the runner's receipt and exact aggregate usage.
@@ -1528,6 +1558,13 @@ async fn send_and_wait_inner<C: RunnerClient>(
         return Err(TIMED_OUT.to_owned().into());
     }
     let mut request = SendRequest::new(prompt, send_id.to_owned());
+    let service_tier = reported
+        .as_ref()
+        .and_then(|observed| observed.lab.as_ref())
+        .and_then(|lab| lab.requested);
+    if let Some(tier) = service_tier {
+        request.service_tier = Some(tier);
+    }
     request.session_class = session_class;
     request.cache = cache;
     request.retention_policy = retention_policy;
@@ -1591,6 +1628,26 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 .await
             {
                 Ok(Ok(reply)) => reply,
+                // A tiered experiment must report the refusal, not reselect a
+                // route or repeat a send the runner has explicitly rejected.
+                Ok(Err(error))
+                    if service_tier.is_some() && error.code.is_some() && !error.outcome_unknown =>
+                {
+                    let observed = reported.as_deref_mut().expect("observed lab send");
+                    observed.never_delivered = !observed.accepted;
+                    let mut refusal = json!({"code": error.code});
+                    for field in ["field", "reason"] {
+                        if let Some(value) = error
+                            .detail
+                            .as_ref()
+                            .and_then(|detail| detail[field].as_str())
+                        {
+                            refusal[field] = json!(value);
+                        }
+                    }
+                    observed.lab.as_mut().expect("lab send").refusal = Some(refusal);
+                    return Err(SummaryError::Failed(send_error(&error)).into());
+                }
                 Ok(Err(_)) if submission.is_some() => {
                     crate::run_ends::pause(watch.as_ref(), how.deadline).await;
                     continue;
@@ -1720,6 +1777,24 @@ async fn send_and_wait_inner<C: RunnerClient>(
         observe_withdrawal(reported.as_deref_mut(), error);
     }
     let result = result?;
+    if let Some(lab) = reported
+        .as_deref_mut()
+        .and_then(|observed| observed.lab.as_mut())
+    {
+        // The applied tier is the runner's report, not the requested level
+        // or a provider's statement about the tier it served.
+        let status_deadline = how
+            .deadline
+            .min(tokio::time::Instant::now() + CLEANUP_GRACE);
+        if let Ok(Ok(status)) = tokio::time::timeout_at(
+            status_deadline,
+            client.child_status(child, RunStatusRequest::new().with_run_id(&run_id)),
+        )
+        .await
+        {
+            lab.applied = status.usage.and_then(|usage| usage.service_tier_applied);
+        }
+    }
     if let Some(observed) = reported
         .as_deref_mut()
         .filter(|_| how.send == SendKind::Bench)
