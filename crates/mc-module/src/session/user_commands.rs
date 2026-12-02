@@ -583,6 +583,14 @@ impl Session {
         &self,
         ops: impl IntoIterator<Item = &'a EditOp>,
     ) -> (BTreeMap<lanes::PartKey, u64>, u64) {
+        self.served_costs_with(ops, |text| self.counter().count(text))
+    }
+
+    pub(super) fn served_costs_with<'a>(
+        &self,
+        ops: impl IntoIterator<Item = &'a EditOp>,
+        count_text: impl Fn(&str) -> u64,
+    ) -> (BTreeMap<lanes::PartKey, u64>, u64) {
         let mut drops = BTreeSet::new();
         let mut messages = BTreeSet::new();
         let mut replacements: BTreeMap<lanes::PartKey, Vec<(&str, &Value)>> = BTreeMap::new();
@@ -623,11 +631,7 @@ impl Session {
                         .map(|e| e.ordinal);
                 }
                 EditOp::Insert { message, .. } => {
-                    head += message
-                        .texts
-                        .iter()
-                        .map(|t| self.counter().count(t))
-                        .sum::<u64>();
+                    head += message.texts.iter().map(|t| count_text(t)).sum::<u64>();
                     head += message.images.len() as u64 * tokens::IMAGE_TOKENS;
                 }
                 _ => {}
@@ -646,9 +650,9 @@ impl Session {
                         match (*field, &part.body) {
                             ("output", PartBody::Tool(tool)) => {
                                 cost = cost.saturating_sub(tokens::tool_result(part, tool))
-                                    + self.counter().count(text);
+                                    + count_text(text);
                             }
-                            ("text", _) => cost = self.counter().count(text),
+                            ("text", _) => cost = count_text(text),
                             _ => {}
                         }
                     }

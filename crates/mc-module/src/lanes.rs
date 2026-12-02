@@ -1604,6 +1604,13 @@ pub struct Emergency {
     pub removed_tokens: u64,
 }
 
+/// A locally sized request with its fixed cost measured separately.
+#[derive(Clone, Copy)]
+pub(crate) struct SizedRequest {
+    pub prompt_tokens: u64,
+    pub fixed_tokens: u64,
+}
+
 /// The tiered emergency drop, from the force band on: tool outputs go,
 /// tier 3 first, oldest first within a tier, until the prompt is down to the
 /// fixed part plus 30% of the room up to the ceiling. The fixed part is what
@@ -1616,7 +1623,7 @@ pub fn emergency_drop(
     emergency: &Emergency,
     failed_parts: &BTreeSet<PartKey>,
 ) -> Vec<(PartKey, Shape)> {
-    emergency_drop_excluding(context, cutoff, emergency, |entry, part| {
+    emergency_drop_excluding(context, cutoff, emergency, None, |entry, part| {
         !failed_parts.is_empty() && failed_parts.contains(&(entry.mid.clone(), part.id.clone()))
     })
 }
@@ -1625,39 +1632,23 @@ pub(crate) fn emergency_drop_excluding(
     context: &Context,
     cutoff: Option<u64>,
     emergency: &Emergency,
+    known_request: Option<SizedRequest>,
     excluded: impl Fn(&Entry, &Part) -> bool,
 ) -> Vec<(PartKey, Shape)> {
-    if (emergency.prompt_tokens == 0 && emergency.request_tokens.unwrap_or(0) == 0)
+    if (known_request.is_none()
+        && emergency.prompt_tokens == 0
+        && emergency.request_tokens.unwrap_or(0) == 0)
         || (!emergency.over_limit && emergency.ceiling_tokens == 0)
     {
         return Vec::new();
     }
-    let transcript: u64 = context
-        .index
-        .entries()
-        .iter()
-        .flat_map(|entry| crate::neutral::carried_parts(entry).map(move |part| (entry, part)))
-        .filter(|(entry, part)| !context.edited.covers(&entry.mid, &part.id))
-        .map(|(_, part)| tokens::part(part))
-        .sum();
-    let account = |reported: u64| {
-        // A reading too small to contain both the remaining transcript and
-        // the measured removals cannot justify crediting all those removals.
-        let removed = emergency
-            .removed_tokens
-            .min(reported.saturating_sub(transcript));
-        let served = reported.saturating_sub(removed);
-        (served as f64, served.saturating_sub(transcript) as f64)
+    let (prompt, fixed) = match known_request {
+        // The estimate already separates fixed costs from transcript costs.
+        // A residual against the lane's uncovered parts would mistake retained
+        // placeholders and replacements for overhead.
+        Some(count) => (count.prompt_tokens as f64, count.fixed_tokens as f64),
+        None => emergency_reported_cost(context, emergency),
     };
-    let (served, measured_fixed) = account(emergency.prompt_tokens);
-    let mut fixed = emergency.notes.fixed_part(measured_fixed);
-    let mut prompt = served + fixed - measured_fixed;
-    if let Some(request) = emergency
-        .request_tokens
-        .filter(|&n| n as f64 > emergency.prompt_tokens as f64 + fixed - measured_fixed)
-    {
-        (prompt, fixed) = account(request);
-    }
     let mut ceiling = emergency.ceiling_tokens as f64;
     let fit_target = emergency.over_limit && fixed >= ceiling;
     if emergency.over_limit {
@@ -1742,6 +1733,35 @@ pub(crate) fn emergency_drop_excluding(
         return Vec::new();
     }
     selected
+}
+
+fn emergency_reported_cost(context: &Context, emergency: &Emergency) -> (f64, f64) {
+    let transcript: u64 = context
+        .index
+        .entries()
+        .iter()
+        .flat_map(|entry| crate::neutral::carried_parts(entry).map(move |part| (entry, part)))
+        .filter(|(entry, part)| !context.edited.covers(&entry.mid, &part.id))
+        .map(|(_, part)| tokens::part(part))
+        .sum();
+    let account = |reported: u64| {
+        // A reading too small to contain both the remaining transcript and
+        // the measured removals cannot justify crediting all those removals.
+        let removed = emergency
+            .removed_tokens
+            .min(reported.saturating_sub(transcript));
+        let served = reported.saturating_sub(removed);
+        (served as f64, served.saturating_sub(transcript) as f64)
+    };
+    let (served, measured_fixed) = account(emergency.prompt_tokens);
+    let fixed = emergency.notes.fixed_part(measured_fixed);
+    if let Some(request) = emergency
+        .request_tokens
+        .filter(|&n| n as f64 > emergency.prompt_tokens as f64 + fixed - measured_fixed)
+    {
+        return account(request);
+    }
+    (served + fixed - measured_fixed, fixed)
 }
 
 /// The last indexed `ctx_keep` call, which bounds the reach of its edit.

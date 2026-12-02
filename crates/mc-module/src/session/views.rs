@@ -9,6 +9,15 @@ enum Sealed {
     RetryWithoutCut,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RefusalBasis {
+    Legacy(u64),
+    Own {
+        count: lanes::SizedRequest,
+        surface_tokens: u64,
+    },
+}
+
 impl Session {
     /// A ride: the runner is about to send a request whose bytes before the
     /// conversation change anyway, or that would not fit, or whose cache the
@@ -57,18 +66,8 @@ impl Session {
             Standing::Older { .. } => self.judge_held_reading(was_stale, judged.as_ref()),
         }
         let over_limit = ride.has(RideCause::OverLimit).then(|| {
-            ride.request_tokens.unwrap_or_else(|| {
-                // The provider refused the request, so it exceeded the usable
-                // window even without a stated count. Keep any larger reading.
-                let floor = pass::usable_window(&self.conditions)
-                    .max(self.conditions.last_prompt_tokens.unwrap_or(0));
-                tracing::info!(
-                    session = %self.key.session,
-                    floor_tokens = %floor,
-                    "ck-mc: session: over_limit without request_tokens; using a request floor"
-                );
-                floor
-            })
+            ride.request_tokens
+                .map_or_else(|| self.estimate_refused_request(), RefusalBasis::Legacy)
         });
         // Only a cause that changes the request's bytes before the
         // conversation folds the head for free. A forgotten cache (expiry, a
@@ -105,7 +104,7 @@ impl Session {
         // ride that answers nothing it stays waiting for that notice.
         let kept = self.ready_keep(false).cloned();
         let view = self
-            .build(settings, over_limit, prefix_changes, kept.as_ref())
+            .build_for(settings, over_limit, prefix_changes, kept.as_ref(), false)
             .0?;
         // The size limit holds for a view in a ride's answer as for a pushed
         // one (compaction contract V5); an oversized one is answered as nothing.
@@ -120,6 +119,69 @@ impl Session {
         self.runner_holds(view.version);
         self.log_view_accepted(&view, None);
         Some(view)
+    }
+
+    fn estimate_refused_request(&self) -> RefusalBasis {
+        // A refusal says the request exceeded the window, not by how much.
+        // Unmeasured transcript growth can make even the window a large undercount.
+        let floor = pass::usable_window(&self.conditions)
+            .max(self.conditions.last_prompt_tokens.unwrap_or(0));
+        let surface_tokens = [self.surface_tokens.0, self.surface_tokens.1]
+            .into_iter()
+            .flatten()
+            .fold(0u64, |sum, surface| sum.saturating_add(surface.count));
+        let rendered = self.rendered_view(self.latest.as_ref());
+        let count = self.size_served_request(
+            rendered.iter().flat_map(|v| &v.edits).map(|e| &e.op),
+            surface_tokens,
+        );
+        tracing::info!(
+            session = %self.key.session,
+            floor_tokens = %floor.max(count.prompt_tokens),
+            own_tokens = %count.prompt_tokens,
+            own_fixed_tokens = %count.fixed_tokens,
+            "ck-mc: session: over_limit without request_tokens; using a request floor"
+        );
+        if count.prompt_tokens > floor {
+            RefusalBasis::Own {
+                count,
+                surface_tokens,
+            }
+        } else {
+            RefusalBasis::Legacy(floor)
+        }
+    }
+
+    fn size_served_request<'a>(
+        &self,
+        ops: impl IntoIterator<Item = &'a EditOp>,
+        surface_tokens: u64,
+    ) -> lanes::SizedRequest {
+        use crate::calibration::LocalMass;
+
+        let counter = self.counter();
+        let calibration = counter.calibration();
+        let (parts, head) = self.served_costs_with(ops, |text| {
+            // Only module-authored text needs conversion. Runner counts
+            // already describe the model, and indexed fallback weights must
+            // match the weights the selector can reclaim.
+            calibration.provider_mass(
+                LocalMass {
+                    prose: counter.count(text) as f64,
+                    ..LocalMass::default()
+                },
+                false,
+            ) as u64
+        });
+        let fixed_tokens = head.saturating_add(surface_tokens);
+        let prompt_tokens = parts
+            .values()
+            .copied()
+            .fold(fixed_tokens, u64::saturating_add);
+        lanes::SizedRequest {
+            prompt_tokens,
+            fixed_tokens,
+        }
     }
 
     /// The first view of a moved session: the history head and a cut through
@@ -203,7 +265,29 @@ impl Session {
         queued_ops: &[EditOp],
     ) -> u64 {
         let previous = || self.latest.iter().flat_map(|v| &v.edits).map(|e| &e.op);
-        let old_cut = previous().find_map(|op| match op {
+        let Some((cut_moves, replay)) = self.emergency_replay(previous(), history, queued_ops)
+        else {
+            return 0;
+        };
+        let (before, old_head) = self.served_costs(previous());
+        let (after, new_head) = self.served_costs(replay);
+        if !cut_moves {
+            return before
+                .iter()
+                .map(|(key, old)| old.saturating_sub(after.get(key).copied().unwrap_or(0)))
+                .sum();
+        }
+        (before.values().sum::<u64>() + old_head)
+            .saturating_sub(after.values().sum::<u64>() + new_head)
+    }
+
+    fn emergency_replay<'a>(
+        &self,
+        previous: impl Iterator<Item = &'a EditOp> + Clone,
+        history: &'a [EditOp],
+        queued_ops: &'a [EditOp],
+    ) -> Option<(bool, impl Iterator<Item = &'a EditOp>)> {
+        let old_cut = previous.clone().find_map(|op| match op {
             EditOp::Cut { through } => Some(through),
             _ => None,
         });
@@ -214,26 +298,15 @@ impl Session {
         // Without a replacement cut, the builder carries the old one until
         // the last summary is retired; missing history ops do not undo it.
         let cut_moves = old_cut != new_cut && (new_cut.is_some() || self.summaries.is_empty());
-        if !cut_moves && queued_ops.is_empty() {
-            return 0;
-        }
-        let (before, old_head) = self.served_costs(previous());
-        let (after, new_head) = self.served_costs(
-            previous()
-                .filter(|op| {
+        (cut_moves || !queued_ops.is_empty()).then_some((
+            cut_moves,
+            previous
+                .filter(move |op| {
                     !cut_moves || (!head::is_head(op) && !matches!(op, EditOp::Cut { .. }))
                 })
-                .chain(history.iter().filter(|_| cut_moves))
+                .chain(history.iter().filter(move |_| cut_moves))
                 .chain(queued_ops.iter()),
-        );
-        if !cut_moves {
-            return before
-                .iter()
-                .map(|(key, old)| old.saturating_sub(after.get(key).copied().unwrap_or(0)))
-                .sum();
-        }
-        (before.values().sum::<u64>() + old_head)
-            .saturating_sub(after.values().sum::<u64>() + new_head)
+        ))
     }
 
     /// A pass with permission to rebuild: every lane adds the parts it wants
@@ -260,7 +333,13 @@ impl Session {
         prefix_changes: bool,
         keep: Option<&BTreeSet<lanes::PartKey>>,
     ) -> (Option<View>, u64) {
-        self.build_for(settings, over_limit, prefix_changes, keep, false)
+        self.build_for(
+            settings,
+            over_limit.map(RefusalBasis::Legacy),
+            prefix_changes,
+            keep,
+            false,
+        )
     }
 
     pub(super) fn ready_keep(&self, after_notice: bool) -> Option<&BTreeSet<lanes::PartKey>> {
@@ -296,7 +375,7 @@ impl Session {
     pub(super) fn build_for(
         &mut self,
         settings: &Settings,
-        over_limit: Option<u64>,
+        over_limit: Option<RefusalBasis>,
         prefix_changes: bool,
         keep: Option<&BTreeSet<lanes::PartKey>>,
         flush: bool,
@@ -391,7 +470,7 @@ impl Session {
     fn build_lanes(
         &mut self,
         settings: &Settings,
-        over_limit: Option<u64>,
+        over_limit: Option<RefusalBasis>,
         prefix_changes: bool,
         history: &[EditOp],
         cut: Option<u64>,
@@ -482,10 +561,34 @@ impl Session {
                 .cloned()
                 .collect();
             let (queued_ops, queued_covered) = lanes::drop_ops(&context, &queued_for_emergency);
-            let removed_tokens = self.emergency_removed_tokens(history, &queued_ops);
+            let (request_tokens, known_request) = match over_limit {
+                Some(RefusalBasis::Own {
+                    count,
+                    surface_tokens,
+                }) => {
+                    // Reprice queued drops and a moved cut in the same units as
+                    // the original estimate. This also keeps any replacement
+                    // head in fixed cost, not in the reclaimable transcript.
+                    let rendered = self.rendered_view(self.latest.as_ref());
+                    let previous = rendered.iter().flat_map(|v| &v.edits).map(|e| &e.op);
+                    let projected = self
+                        .emergency_replay(previous, history, &queued_ops)
+                        .map_or(count, |(_, ops)| {
+                            self.size_served_request(ops, surface_tokens)
+                        });
+                    (None, Some(projected))
+                }
+                Some(RefusalBasis::Legacy(tokens)) => (Some(tokens), None),
+                None => (None, None),
+            };
+            let removed_tokens = if known_request.is_some() {
+                0
+            } else {
+                self.emergency_removed_tokens(history, &queued_ops)
+            };
             let emergency = lanes::Emergency {
                 prompt_tokens: self.pressure().last_prompt_tokens.unwrap_or(0),
-                request_tokens: over_limit,
+                request_tokens,
                 notes: self.notes.clone(),
                 ceiling_tokens: (usable as f64 * settings.execute_threshold_percentage / 100.0)
                     as u64,
@@ -503,6 +606,7 @@ impl Session {
                 &emergency_context,
                 cutoff,
                 &emergency,
+                known_request,
                 |entry, part| {
                     if self.failed_parts.is_empty() && keep.is_none() {
                         return false;
