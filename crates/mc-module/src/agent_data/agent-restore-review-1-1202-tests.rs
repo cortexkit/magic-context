@@ -1545,8 +1545,13 @@ async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
     );
     *b.shared.ready_participants.lock().unwrap() = vec!["thalamus-harness".into()];
     let good = b.call("agent_data.describe", json!({})).await.unwrap();
-    let v113 = formats::format(i64::from(SCHEMA_VERSION));
-    assert_eq!(good["formats"]["reads"], json!([v113]));
+    let current = formats::format(i64::from(SCHEMA_VERSION));
+    // Store 113's archives also install here: migration 114 changed no
+    // carried table.
+    assert_eq!(
+        good["formats"]["reads"],
+        json!([formats::format(113), current])
+    );
 
     // Advance `b`'s live `context.db` schema_migrations to 999 while `b` is running:
     b.conn()
@@ -1563,7 +1568,7 @@ async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
         assert_eq!(code(&err), "incompatible_version", "{op}");
         assert_eq!(
             err.detail,
-            Some(json!({"found": v113, "required": formats::format(999)}))
+            Some(json!({"found": current, "required": formats::format(999)}))
         );
     }
 }

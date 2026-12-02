@@ -773,7 +773,7 @@ impl Needles {
     /// Which needles `bytes` holds, each found on its own.
     fn found_in(&self, bytes: &[u8], into: &mut BTreeSet<usize>) {
         if let Some(set) = &self.set {
-            into.extend(set.matches(bytes).into_iter());
+            into.extend(set.matches(bytes));
         }
     }
 }
@@ -1202,6 +1202,10 @@ fn shape_of(piece: &[u8]) -> &'static str {
     }
 }
 
+/// One store file where a leftover fragment is: its name, its path, and the
+/// places [`where_left`] found it in.
+type FileLeftover<'a> = (String, &'a Path, BTreeSet<String>);
+
 /// What the stored-form fragments still in the files after a checkpoint
 /// are, one line each, without their text: length, shape, whether they
 /// contain or are part of an id of the chosen chats' rows (the chat ids,
@@ -1222,7 +1226,7 @@ fn stored_leftovers(
     chats: &[&str],
 ) -> (Vec<String>, usize, usize) {
     let needles = Needles::of_bytes(samples.iter().map(|(_, piece)| piece.clone()).collect());
-    let mut found: BTreeMap<usize, Vec<(String, &Path, BTreeSet<String>)>> = BTreeMap::new();
+    let mut found: BTreeMap<usize, Vec<FileLeftover>> = BTreeMap::new();
     for path in stores {
         let hits = scan_store(path, &needles);
         if hits.is_empty() {

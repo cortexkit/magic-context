@@ -523,20 +523,16 @@ async fn import(machine: &Machine, cut: &str) -> Result<Value, ErrorBody> {
 
 /// A snapshot read at an older store version installs into a current store
 /// only while the version's shape digest is this build's; a newer version
-/// never does. The older version here is synthetic and listed only for the
-/// test: the product table lists none.
+/// never does. The older version here is synthetic, below the product
+/// table's floor, and listed only for the test.
 #[tokio::test]
 async fn an_older_store_version_installs_only_with_the_current_shape() {
     let current = i64::from(SCHEMA_VERSION);
+    let older = formats::SHAPES[0].0 - 1;
     let (a, _) = machines(&["s1"]);
     seed(&a.conn(), "s1", PROJECT);
     let rows = a.fingerprint("s1");
-    seal_snapshot(
-        &a.shared,
-        RESTORE,
-        "s1",
-        &snapshot_at(&a, "s1", current - 1),
-    );
+    seal_snapshot(&a.shared, RESTORE, "s1", &snapshot_at(&a, "s1", older));
     seal_snapshot(
         &a.shared,
         RESTORE_AGAIN,
@@ -553,9 +549,9 @@ async fn an_older_store_version_installs_only_with_the_current_shape() {
         );
     };
 
-    // The product table lists no older version.
+    // The product table does not list a version below its floor.
     let c = Machine::new(&a.shared);
-    incompatible(import(&c, RESTORE).await.unwrap_err(), current - 1);
+    incompatible(import(&c, RESTORE).await.unwrap_err(), older);
     assert_eq!(
         code(&c.diverged(RESTORE, &["s1"]).await.unwrap_err()),
         "incompatible_version"
@@ -563,8 +559,8 @@ async fn an_older_store_version_installs_only_with_the_current_shape() {
 
     let other = Machine::new(&a.shared);
     {
-        let _shapes = TestShapes::set(vec![(current - 1, "other shape"), (current, "shape")]);
-        incompatible(import(&other, RESTORE).await.unwrap_err(), current - 1);
+        let _shapes = TestShapes::set(vec![(older, "other shape"), (current, "shape")]);
+        incompatible(import(&other, RESTORE).await.unwrap_err(), older);
     }
 
     let newer = Machine::new(&a.shared);
@@ -578,7 +574,7 @@ async fn an_older_store_version_installs_only_with_the_current_shape() {
 
     let same = Machine::new(&a.shared);
     {
-        let _shapes = TestShapes::set(vec![(current - 1, "shape"), (current, "shape")]);
+        let _shapes = TestShapes::set(vec![(older, "shape"), (current, "shape")]);
         assert_eq!(same.diverged(RESTORE, &["s1"]).await.unwrap(), ["at_cut"]);
         import(&same, RESTORE).await.unwrap();
     }
