@@ -109,27 +109,8 @@ fn join_history_unknown_members_missing_members_and_bad_order_are_unknown() {
 
 #[test]
 fn join_history_warns_once_per_observer_even_if_the_conflict_changes() {
-    #[derive(Clone, Default)]
-    struct Sink(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Sink {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(data);
-            Ok(data.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     let conn = ContextDb::fresh_in_memory();
     let observer = Observation::default();
-    let log = Sink::default();
-    let sink = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_writer(move || sink.clone())
-        .finish();
     let missing = Some(Divergence {
         seq: 1,
         form: Form::Missing,
@@ -138,7 +119,7 @@ fn join_history_warns_once_per_observer_even_if_the_conflict_changes() {
         seq: 2,
         form: Form::DifferentStamp,
     });
-    tracing::subscriber::with_default(subscriber, || {
+    let ((), text) = crate::test_log::logged(|| {
         observer.update(&conn, missing);
         observer.update(&conn, missing);
         observer.update(&conn, changed);
@@ -146,8 +127,6 @@ fn join_history_warns_once_per_observer_even_if_the_conflict_changes() {
         observer.update(&conn, changed);
         Observation::default().update(&conn, changed);
     });
-    let bytes = log.0.lock().unwrap();
-    let text = std::str::from_utf8(&bytes).unwrap();
     assert_eq!(
         text.matches("its store may have been restored").count(),
         2,
