@@ -43,6 +43,7 @@ import {
 	type OpenCode2Isolation,
 	PLUGIN,
 	ROOT_KEYS,
+	resampleTransientInventory,
 } from "./spawn";
 
 /** The 1.x host needs a separate config home because the host generations use different config shapes. */
@@ -165,16 +166,22 @@ export function inspectOpenCode1Files(
 	fixture: ConversionFixture,
 	cliPath: string,
 ): string[] {
-	const ps = spawnSync("ps", ["-axo", "pid=,pgid="], { encoding: "utf8" });
-	if (ps.status !== 0) throw new Error("Cannot inspect v1 process group");
-	const pids = ps.stdout
-		.trim()
-		.split("\n")
-		.map((line) => line.trim().split(/\s+/))
-		.filter(([, group]) => Number(group) === pid)
-		.map(([id]) => id);
-	if (!pids.length) throw new Error("v1 process group disappeared before fd inspection");
-	const result = spawnSync("lsof", ["-p", pids.join(","), "-Fin"], { encoding: "utf8" });
+	// lsof exits 1 with an empty error stream when one listed process has
+	// already exited. A short-lived member of the group can do that between ps
+	// and lsof, so the whole sample (group list and inventory) is taken again,
+	// and only an inventory that covers every listed process is accepted.
+	const result = resampleTransientInventory(() => {
+		const ps = spawnSync("ps", ["-axo", "pid=,pgid="], { encoding: "utf8" });
+		if (ps.status !== 0) throw new Error("Cannot inspect v1 process group");
+		const pids = ps.stdout
+			.trim()
+			.split("\n")
+			.map((line) => line.trim().split(/\s+/))
+			.filter(([, group]) => Number(group) === pid)
+			.map(([id]) => id);
+		if (!pids.length) throw new Error("v1 process group disappeared before fd inspection");
+		return spawnSync("lsof", ["-p", pids.join(","), "-Fin"], { encoding: "utf8" });
+	});
 	if (result.status !== 0) throw new Error(`Cannot inspect v1 open files: ${result.stderr}`);
 	const paths: string[] = [];
 	const writable: string[] = [];
