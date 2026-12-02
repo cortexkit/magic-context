@@ -745,11 +745,12 @@ fn candidates(conn: &Connection, rowids: &[i64]) -> Vec<String> {
     found
 }
 
-/// Fragments looked for in raw bytes.
+/// Fragments looked for in raw bytes. Each fragment is matched by itself:
+/// fragments sampled from one value overlap, and a search that resumes
+/// after each match would miss the second of two overlapping ones.
 struct Needles {
     texts: Vec<Vec<u8>>,
-    regex: Option<regex::bytes::Regex>,
-    index: std::collections::HashMap<Vec<u8>, usize>,
+    set: Option<regex::bytes::RegexSet>,
 }
 
 impl Needles {
@@ -759,44 +760,37 @@ impl Needles {
 
     /// Needles of any bytes, text or not: each byte is matched as itself.
     fn of_bytes(texts: Vec<Vec<u8>>) -> Self {
-        let regex = (!texts.is_empty()).then(|| {
-            let alternatives: Vec<String> = texts
-                .iter()
-                .map(|text| text.iter().map(|byte| format!("\\x{byte:02x}")).collect())
-                .collect();
-            regex::bytes::Regex::new(&format!("(?-u){}", alternatives.join("|"))).unwrap()
+        let set = (!texts.is_empty()).then(|| {
+            regex::bytes::RegexSetBuilder::new(texts.iter().map(|text| literal(text)))
+                .size_limit(1 << 30)
+                .dfa_size_limit(1 << 30)
+                .build()
+                .unwrap()
         });
-        let index = texts
-            .iter()
-            .enumerate()
-            .map(|(n, text)| (text.clone(), n))
-            .collect();
-        Self {
-            texts,
-            regex,
-            index,
-        }
+        Self { texts, set }
     }
 
-    /// Which needles `bytes` holds.
+    /// Which needles `bytes` holds, each found on its own.
     fn found_in(&self, bytes: &[u8], into: &mut BTreeSet<usize>) {
-        if let Some(regex) = &self.regex {
-            for found in regex.find_iter(bytes) {
-                if let Some(n) = self.index.get(found.as_bytes()) {
-                    into.insert(*n);
-                }
-            }
+        if let Some(set) = &self.set {
+            into.extend(set.matches(bytes).into_iter());
         }
     }
+}
+
+/// A pattern that matches exactly `bytes`.
+fn literal(bytes: &[u8]) -> String {
+    let escaped: String = bytes.iter().map(|byte| format!("\\x{byte:02x}")).collect();
+    format!("(?-u){escaped}")
 }
 
 /// Which needles a file's raw bytes hold, read in pieces that overlap by a
 /// needle's length.
 fn scan_file(path: &Path, needles: &Needles, into: &mut BTreeSet<usize>) {
     use std::io::Read;
-    let Some(regex) = &needles.regex else {
+    if needles.set.is_none() {
         return;
-    };
+    }
     let Ok(mut file) = std::fs::File::open(path) else {
         return;
     };
@@ -815,15 +809,75 @@ fn scan_file(path: &Path, needles: &Needles, into: &mut BTreeSet<usize>) {
             break;
         }
         let filled = carried + read;
-        for found in regex.find_iter(&buffer[..filled]) {
-            if let Some(n) = needles.index.get(found.as_bytes()) {
-                into.insert(*n);
-            }
-        }
+        needles.found_in(&buffer[..filled], into);
         let keep = overlap.min(filled);
         buffer.copy_within(filled - keep..filled, 0);
         carried = keep;
     }
+}
+
+/// How many copies of `piece` a file's raw bytes hold.
+fn file_copies(path: &Path, piece: &[u8]) -> usize {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let pattern = regex::bytes::Regex::new(&literal(piece)).unwrap();
+    let overlap = piece.len().saturating_sub(1);
+    let mut buffer = vec![0u8; 16 << 20];
+    let (mut carried, mut copies) = (0, 0);
+    loop {
+        let read = file.read(&mut buffer[carried..]).unwrap();
+        if read == 0 {
+            break;
+        }
+        let filled = carried + read;
+        // A copy that ends in this piece starts before its carried tail,
+        // which is too short to hold one, so none is counted twice.
+        copies += pattern.find_iter(&buffer[..filled]).count();
+        let keep = overlap.min(filled);
+        buffer.copy_within(filled - keep..filled, 0);
+        carried = keep;
+    }
+    copies
+}
+
+/// How many copies of `piece` the live rows of the database at `path` hold,
+/// over every ordinary and shadow table.
+fn live_copies(path: &Path, piece: &[u8]) -> usize {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let pattern = regex::bytes::Regex::new(&literal(piece)).unwrap();
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM pragma_table_list
+              WHERE schema = 'main' AND type IN ('table', 'shadow')
+                AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let mut copies = 0;
+    for table in tables {
+        let width = columns(&conn, &table).len();
+        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+        let mut statement = conn
+            .prepare(&format!("SELECT * FROM main.{quoted}"))
+            .unwrap();
+        let mut rows = statement.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for n in 0..width {
+                if let Ok(
+                    rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes),
+                ) = row.get_ref(n)
+                {
+                    copies += pattern.find_iter(bytes).count();
+                }
+            }
+        }
+    }
+    copies
 }
 
 /// Which needles a database or any of its sidecars holds.
@@ -1156,8 +1210,11 @@ fn shape_of(piece: &[u8]) -> &'static str {
 /// page space it is in. A leftover that is an id, held only by live rows
 /// of other or no chats, is an id the design keeps (the retire's records
 /// name a deleted chat by its id) and is reported `kept by design`; it does
-/// not count as left. Returns the lines, how many count as left, and how
-/// many of those look like text.
+/// not count as left. For each file it also counts the copies the database
+/// file holds and those its live rows hold, so a `kept by design` line says
+/// whether a further copy (the deleted row's own) is left beside them.
+/// Returns the lines, how many count as left, and how many of those look
+/// like text.
 fn stored_leftovers(
     stores: &[&Path],
     samples: &[(String, Vec<u8>)],
@@ -1165,7 +1222,7 @@ fn stored_leftovers(
     chats: &[&str],
 ) -> (Vec<String>, usize, usize) {
     let needles = Needles::of_bytes(samples.iter().map(|(_, piece)| piece.clone()).collect());
-    let mut found: BTreeMap<usize, Vec<(String, BTreeSet<String>)>> = BTreeMap::new();
+    let mut found: BTreeMap<usize, Vec<(String, &Path, BTreeSet<String>)>> = BTreeMap::new();
     for path in stores {
         let hits = scan_store(path, &needles);
         if hits.is_empty() {
@@ -1175,7 +1232,10 @@ fn stored_leftovers(
             .file_name()
             .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         for (n, places) in where_left(path, &needles, &hits, chats) {
-            found.entry(n).or_default().push((name.clone(), places));
+            found
+                .entry(n)
+                .or_default()
+                .push((name.clone(), *path, places));
         }
     }
     let (mut lines, mut left, mut text) = (Vec::new(), 0, 0);
@@ -1189,7 +1249,7 @@ fn stored_leftovers(
                 .any(|window| window == piece.as_slice())
                 || piece.windows(id.len().max(1)).any(|window| window == *id)
         });
-        let places: Vec<&String> = files.iter().flat_map(|(_, places)| places).collect();
+        let places: Vec<&String> = files.iter().flat_map(|(_, _, places)| places).collect();
         let only_kept_rows = places.iter().all(|place| {
             place.starts_with("live row:") && !place.contains("the deleted chat's row")
         });
@@ -1202,8 +1262,27 @@ fn stored_leftovers(
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        // Beside the live rows' own copies, how many more the database
+        // files hold: a live row holding the bytes does not show that the
+        // deleted row's own copy is gone.
+        let mut further = 0;
+        let where_found: Vec<String> = files
+            .iter()
+            .map(|(file, path, places)| {
+                let in_file = file_copies(path, piece);
+                let in_rows = live_copies(path, piece);
+                further += in_file.saturating_sub(in_rows);
+                format!(
+                    "{file}: {}; {in_file} copies in the file, {in_rows} in live rows",
+                    places.iter().cloned().collect::<Vec<_>>().join("; ")
+                )
+            })
+            .collect();
         let verdict = if kept_by_design {
-            format!("kept by design: {}", held.join(", "))
+            format!(
+                "kept by design: {}; {further} further copies beside the live rows'",
+                held.join(", ")
+            )
         } else {
             left += 1;
             if shape == "prose" {
@@ -1213,15 +1292,6 @@ fn stored_leftovers(
                 "left".to_owned()
             }
         };
-        let where_found: Vec<String> = files
-            .iter()
-            .map(|(file, places)| {
-                format!(
-                    "{file}: {}",
-                    places.iter().cloned().collect::<Vec<_>>().join("; ")
-                )
-            })
-            .collect();
         lines.push(format!(
             "fragment of {class}: {} bytes, {shape}, {} an id of the chosen chats' rows; {}; {verdict}",
             piece.len(),
@@ -2645,4 +2715,92 @@ fn make_rehearsal_fixture() {
         checkpoint(&dir.join(name));
     }
     println!("fixture written to {}", dir.display());
+}
+
+/// Fragments sampled from one value overlap (a value of 72 to 143 bytes
+/// gives three fragments at a third, a half and two thirds of it). Each is
+/// found in the value it came from: a search that resumed after each match
+/// found only the first.
+#[test]
+fn r8_q8_overlapping_fragments_of_one_value() {
+    let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let value: Vec<u8> = (0..110usize).map(|n| alphabet[(n * 7) % 36]).collect();
+    let pieces = windows_of(&value);
+    assert_eq!(pieces.len(), 3);
+    let needles = Needles::of_bytes(pieces);
+    let mut found = BTreeSet::new();
+    needles.found_in(&value, &mut found);
+    assert_eq!(found, BTreeSet::from([0, 1, 2]));
+    // The same through the file scan.
+    let dir = scratch_dir();
+    let path = dir.path().join("value.bin");
+    std::fs::write(&path, &value).unwrap();
+    let mut in_file = BTreeSet::new();
+    scan_file(&path, &needles, &mut in_file);
+    assert_eq!(in_file, BTreeSet::from([0, 1, 2]));
+}
+
+/// A deleted row's id-like fragment left in dead space of a page, once with
+/// a live row of no chat also holding the same bytes and once without. With
+/// the live row it is kept by design, and the line says one further copy is
+/// in the file beside the live row's; without it, it is left.
+#[test]
+fn r8_q8_dead_space_leftover_hidden_by_a_live_row_of_no_chat() {
+    fn file_with(path: &Path, dead: &[u8], live_no_chat: Option<&[u8]>) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA secure_delete = 0;
+             CREATE TABLE t (id INTEGER PRIMARY KEY, session_id TEXT, body BLOB);
+             CREATE TABLE kv (key TEXT PRIMARY KEY, value BLOB);",
+        )
+        .unwrap();
+        let mut body = b"start ".to_vec();
+        body.extend_from_slice(dead);
+        body.extend_from_slice(b" end of a long message body that is longer than the fragment");
+        conn.execute(
+            "INSERT INTO t (session_id, body) VALUES ('ses_retired', ?1)",
+            [&body],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO t (session_id, body) VALUES ('ses_other', 'filler')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM t WHERE session_id = 'ses_retired'", [])
+            .unwrap();
+        if let Some(live) = live_no_chat {
+            conn.execute("INSERT INTO kv (key, value) VALUES ('later', ?1)", [live])
+                .unwrap();
+        }
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+    let piece = b"ses_retired_q8x0y1z2w3v4".to_vec();
+    assert_eq!(piece.len(), FRAGMENT);
+    let samples = vec![(
+        "context.message_history_fts_content.c4".to_owned(),
+        piece.clone(),
+    )];
+    let ids: BTreeSet<Vec<u8>> = [b"ses_retired".to_vec()].into_iter().collect();
+    let dir = scratch_dir();
+
+    let with_live = dir.path().join("with-live-row.db");
+    file_with(&with_live, &piece, Some(&piece));
+    assert_eq!(file_copies(&with_live, &piece), 2);
+    assert_eq!(live_copies(&with_live, &piece), 1);
+    let (lines, left, text) =
+        stored_leftovers(&[with_live.as_path()], &samples, &ids, &["ses_retired"]);
+    assert_eq!((left, text), (0, 0), "{lines:?}");
+    assert!(
+        lines[0].contains("kept by design: kv.value; 1 further copies"),
+        "{lines:?}"
+    );
+
+    let dead_only = dir.path().join("dead-space-only.db");
+    file_with(&dead_only, &piece, None);
+    let (lines, left, _) =
+        stored_leftovers(&[dead_only.as_path()], &samples, &ids, &["ses_retired"]);
+    assert_eq!(left, 1, "{lines:?}");
+    assert!(lines[0].ends_with("; left"), "{lines:?}");
 }

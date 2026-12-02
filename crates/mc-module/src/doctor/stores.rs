@@ -324,19 +324,11 @@ fn retire_left_stored(
     if total > 0 {
         let mut details = vec![count("count", total)];
         details.extend(reasons.iter().map(|(reason, n)| count(reason, *n)));
-        // Chats left stored because a store holds tables this build does
-        // not know: name the tables, so the inventory can name them.
-        if reasons
-            .iter()
-            .any(|(reason, _)| reason == crate::retire::decide::STORE_NOT_KNOWN)
-        {
-            let context = crate::retire::decide::unknown_tables(conn)?;
-            let room = MOST_EVIDENCE.saturating_sub(details.len());
-            details.extend(unknown_parts(&context, sessions_unknown, room));
-        }
-        // Chats left stored while a move's plan is unfinished: name the
-        // plans, so a mover that died is found and resumed.
-        if reasons
+        // Chats left stored while a move's plan is unfinished: the plans,
+        // so a mover that died is found and resumed. Gathered first, so
+        // their count and their first names keep a place when the unknown
+        // parts of a store are named too.
+        let plans = if reasons
             .iter()
             .any(|(reason, _)| reason == crate::retire::deciding::MOVE_UNFINISHED)
         {
@@ -351,13 +343,33 @@ fn retire_left_stored(
             for session in sessions {
                 plans.extend(crate::retire::rows::unfinished_plans(conn, &session)?);
             }
-            let room = MOST_EVIDENCE.saturating_sub(details.len());
-            for (n, plan) in plans.iter().take(room.min(20)).enumerate() {
-                details.push(code(
-                    &format!("unfinished_plan_{}_code", n + 1),
-                    &table_code(plan),
-                ));
+            plans
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        if !plans.is_empty() {
+            details.push(count("unfinished_plans", plans.len() as u64));
+        }
+        // Chats left stored because a store holds tables this build does
+        // not know: name the tables, so the inventory can name them. With
+        // plans to name as well, they get half of the places left.
+        if reasons
+            .iter()
+            .any(|(reason, _)| reason == crate::retire::decide::STORE_NOT_KNOWN)
+        {
+            let context = crate::retire::decide::unknown_tables(conn)?;
+            let mut room = MOST_EVIDENCE.saturating_sub(details.len());
+            if !plans.is_empty() {
+                room /= 2;
             }
+            details.extend(unknown_parts(&context, sessions_unknown, room));
+        }
+        let room = MOST_EVIDENCE.saturating_sub(details.len());
+        for (n, plan) in plans.iter().take(room.min(20)).enumerate() {
+            details.push(code(
+                &format!("unfinished_plan_{}_code", n + 1),
+                &table_code(plan),
+            ));
         }
         findings.push(finding(
             "retire.left_stored",
@@ -461,36 +473,76 @@ fn retire_list_member(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlit
 /// know (`context` and `sessions` are [`crate::retire::decide::unknown_tables_in`]'s
 /// entries): each table as `unknown_table_<n>_code` (`store.table`), each
 /// trigger as `unknown_trigger_<n>_code` (`store.table.trigger`, the table
-/// it is on and its name). At most `room` are named, since a finding holds
-/// at most [`MOST_EVIDENCE`] details; the finding's count says how many
-/// there are.
+/// it is on and its name). A finding holds at most [`MOST_EVIDENCE`]
+/// details, so at most `room` details are returned. When not every part
+/// fits, the shown names are shared in turn between the four kinds (the
+/// first store's tables and triggers, the session store's tables and
+/// triggers), so a long list of one kind does not hide the others, and a
+/// last detail `not_shown` says how many parts are not named.
 fn unknown_parts(context: &[String], sessions: &[String], room: usize) -> Vec<Evidence> {
-    let mut details = Vec::new();
-    let (mut tables, mut triggers) = (0, 0);
-    for (store, entry) in context
-        .iter()
-        .map(|entry| ("context", entry))
-        .chain(sessions.iter().map(|entry| ("sessions", entry)))
-        .take(room)
-    {
-        match crate::retire::decide::trigger_entry(entry) {
-            Some((trigger, table)) => {
-                triggers += 1;
-                details.push(code(
-                    &format!("unknown_trigger_{triggers}_code"),
-                    &table_code(&format!("{store}.{table}.{trigger}")),
-                ));
-            }
-            None => {
-                tables += 1;
-                details.push(code(
-                    &format!("unknown_table_{tables}_code"),
-                    &table_code(&format!("{store}.{entry}")),
-                ));
+    let kinds: [Vec<(&str, &String)>; 4] = [
+        tables_of("context", context, false),
+        tables_of("context", context, true),
+        tables_of("sessions", sessions, false),
+        tables_of("sessions", sessions, true),
+    ];
+    let total: usize = kinds.iter().map(Vec::len).sum();
+    // One place for the count of what is not named, when not all fit.
+    let names = if total > room {
+        room.saturating_sub(1)
+    } else {
+        total
+    };
+    let mut shares = [0usize; 4];
+    let mut given = 0;
+    while given < names {
+        for (share, kind) in shares.iter_mut().zip(&kinds) {
+            if given < names && *share < kind.len() {
+                *share += 1;
+                given += 1;
             }
         }
     }
+    let mut details = Vec::new();
+    let (mut tables, mut triggers) = (0, 0);
+    for (kind, share) in kinds.iter().zip(shares) {
+        for (store, entry) in kind.iter().take(share) {
+            match crate::retire::decide::trigger_entry(entry) {
+                Some((trigger, table)) => {
+                    triggers += 1;
+                    details.push(code(
+                        &format!("unknown_trigger_{triggers}_code"),
+                        &table_code(&format!("{store}.{table}.{trigger}")),
+                    ));
+                }
+                None => {
+                    tables += 1;
+                    details.push(code(
+                        &format!("unknown_table_{tables}_code"),
+                        &table_code(&format!("{store}.{entry}")),
+                    ));
+                }
+            }
+        }
+    }
+    if total > given && room > 0 {
+        details.push(count("not_shown", (total - given) as u64));
+    }
     details
+}
+
+/// The entries of one store's list of unknown parts that are triggers
+/// (`triggers`) or tables, with the store's name.
+fn tables_of<'a>(
+    store: &'static str,
+    entries: &'a [String],
+    triggers: bool,
+) -> Vec<(&'static str, &'a String)> {
+    entries
+        .iter()
+        .filter(|entry| crate::retire::decide::trigger_entry(entry).is_some() == triggers)
+        .map(|entry| (store, entry))
+        .collect()
 }
 
 /// How many details one doctor finding may hold (`cortexkit-doctor`'s

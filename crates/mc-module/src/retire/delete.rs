@@ -162,6 +162,16 @@ fn delete_overwriting(conn: &mut Connection, target: Target) -> Result<Removed, 
                 continue;
             }
             secure_delete(conn, true)?;
+            // The adaptive bound sizes this step's transactions by measured
+            // time, but its 18 ms window times only the delete statements:
+            // with the index's secure-delete on, FTS5 rewrites the index's
+            // segments at commit, after the window. So a batch of long
+            // messages can hold the write lock for hundreds of milliseconds
+            // (535 ms measured in a 200,000-message delete), and the bound
+            // shrinks only after that slow commit. This is accepted: a
+            // retire is rare and other writers wait rather than fail. If it
+            // ever matters, the fix is a cap on the message text bytes per
+            // transaction.
             let applied = apply(conn, &step, &rows, target, &mut removed);
             let off = secure_delete(conn, false);
             applied?;

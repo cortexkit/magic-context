@@ -74,9 +74,97 @@ fn the_store_not_known_finding_names_an_unknown_trigger() {
     let mut findings = Vec::new();
     super::retire_left_stored(&conn, &["future_a".to_owned()], &mut findings).unwrap();
     let many = format!("{:?}", findings[0]);
-    // The count and fifteen names fill the finding's sixteen details.
-    assert!(many.contains("unknown_trigger_15_code"), "{many}");
-    assert!(!many.contains("unknown_table_1_code"), "{many}");
+    // Sixteen parts and fifteen places after the count: fourteen names,
+    // shared between the kinds, so the session store's one table is named
+    // beside thirteen triggers, and the last place says two are not named.
+    assert!(many.contains("unknown_trigger_13_code"), "{many}");
+    assert!(!many.contains("unknown_trigger_14_code"), "{many}");
+    assert!(many.contains("sessions.future_a"), "{many}");
+    assert!(many.contains("not_shown"), "{many}");
+}
+
+/// A store with forty unknown tables and forty unknown triggers, five
+/// unknown tables of the session store, a chat left stored for each reason
+/// and thirty unfinished move plans. Both findings stay within the doctor's
+/// sixteen details, say how many names they leave out, name triggers and the
+/// session store's tables beside the first store's tables, and the
+/// left-stored finding keeps the count of unfinished plans and the first of
+/// their names.
+#[test]
+fn r8_q6_forty_unknown_tables_and_triggers() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    for n in 0..40 {
+        conn.execute_batch(&format!(
+            "CREATE TABLE r8_unknown_{n} (x TEXT);
+             CREATE TRIGGER r8_trigger_{n} AFTER DELETE ON tags BEGIN SELECT 1; END;"
+        ))
+        .unwrap();
+    }
+    for (n, reason) in [
+        "not_caught_up",
+        "held_by_another",
+        "record_disagrees",
+        "store_not_known",
+        "list_unknown",
+        "holder_not_listed",
+        "move_unfinished",
+    ]
+    .iter()
+    .enumerate()
+    {
+        conn.execute(
+            "INSERT INTO retire_chats (session, agent_id, state, reason, state_at) VALUES (?1, 'agent-a', 'left_stored', ?2, 1)",
+            rusqlite::params![format!("ses_{n}"), reason],
+        )
+        .unwrap();
+    }
+    let plans: Vec<String> = (0..30).map(|n| format!("plan-{n}")).collect();
+    conn.execute(
+        "INSERT INTO schema_migrations_meta (key, value) VALUES ('retire_plan:ses_6', ?1)",
+        [serde_json::to_string(&plans).unwrap()],
+    )
+    .unwrap();
+    let sessions: Vec<String> = (0..5).map(|n| format!("future_{n}")).collect();
+    let mut findings = Vec::new();
+    super::retire_left_stored(&conn, &sessions, &mut findings).unwrap();
+    let store_not_known = findings
+        .iter()
+        .map(|finding| format!("{finding:?}"))
+        .find(|text| text.contains("retire.store_not_known"))
+        .unwrap();
+    let left_stored = findings
+        .iter()
+        .map(|finding| format!("{finding:?}"))
+        .find(|text| text.contains("retire.left_stored"))
+        .unwrap();
+    // 85 parts; the count, 14 names and the number not named.
+    assert!(store_not_known.contains("not_shown"), "{store_not_known}");
+    assert!(
+        store_not_known.contains("unknown_trigger_1_code"),
+        "{store_not_known}"
+    );
+    assert!(
+        store_not_known.contains("sessions.future_0"),
+        "{store_not_known}"
+    );
+    assert!(
+        store_not_known.contains("context.r8_unknown_"),
+        "{store_not_known}"
+    );
+    // The unfinished plans keep their count and their first names.
+    assert!(left_stored.contains("unfinished_plans"), "{left_stored}");
+    assert!(
+        left_stored.contains("unfinished_plan_1_code"),
+        "{left_stored}"
+    );
+    assert!(left_stored.contains("not_shown"), "{left_stored}");
+    assert!(
+        left_stored.contains("unknown_trigger_1_code"),
+        "{left_stored}"
+    );
+    // The doctor's own finding type refuses more than sixteen details with
+    // a panic, so reaching here shows both stayed within it.
 }
 
 /// Chats left stored for other reasons name no tables, and a store whose
