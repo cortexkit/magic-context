@@ -187,6 +187,8 @@ pub(crate) struct Retire<L, H> {
     known_schema: Mutex<Option<i64>>,
     /// The marker watch has reported the marker at least once.
     marker_seen: AtomicBool,
+    /// Wakes the start round when the marker watch first reports.
+    marker_first: Notify,
     /// How many reads in a row were unknown or not caught up: the next read
     /// waits longer each time, up to [`LIST_RETRY`]'s last step.
     list_retries: Mutex<usize>,
@@ -225,6 +227,9 @@ pub(crate) const LIST_RETRY: &[Duration] = &[
 /// third failure parks it ([`rows::PARK_AFTER`]).
 pub(crate) const ATTEMPT_RETRY: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(600)];
 
+/// How long the start round waits for the marker watch's first report.
+pub(crate) const MARKER_WAIT: Duration = Duration::from_secs(10);
+
 /// How long the second read that lets a chat be deleted comes after the
 /// first, at least.
 pub(crate) const REPEAT_AFTER: Duration = Duration::from_secs(60);
@@ -260,6 +265,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             first_read: AtomicBool::new(false),
             known_schema: Mutex::default(),
             marker_seen: AtomicBool::new(false),
+            marker_first: Notify::new(),
             list_retries: Mutex::default(),
             next_attempt: Mutex::default(),
             repeat_after,
@@ -319,20 +325,27 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
     }
 
     /// The marker watch reported the agent-identity marker. Its first report
-    /// after start is the marker as it stands, not a change: when it comes
-    /// before the start round has begun reading the list, that round
-    /// already sees what it describes, so it causes no second round.
+    /// is the marker as it stands, not a change: the start round waits for
+    /// it ([`Self::run`]) and then reads the list, so that report causes no
+    /// second round. A first report that comes after the start round began
+    /// reading (the watch took longer than [`MARKER_WAIT`]) may describe a
+    /// change the read missed, and causes one more.
     pub(crate) fn marker_changed(&self) {
         let first = !self.marker_seen.swap(true, Ordering::SeqCst);
-        if first && !self.first_read.load(Ordering::SeqCst) {
-            return;
+        if first {
+            self.marker_first.notify_one();
+            if !self.first_read.load(Ordering::SeqCst) {
+                return;
+            }
         }
         self.bump();
     }
 
-    /// A round at start, then a round after each change of the marker, for
-    /// as long as the module runs.
+    /// A round at start, once the marker watch has reported the marker (or
+    /// after [`MARKER_WAIT`]), then a round after each change of the marker,
+    /// for as long as the module runs.
     pub(crate) async fn run(self: Arc<Self>) {
+        let _ = tokio::time::timeout(MARKER_WAIT, self.marker_first.notified()).await;
         self.bump();
         loop {
             self.wake.notified().await;

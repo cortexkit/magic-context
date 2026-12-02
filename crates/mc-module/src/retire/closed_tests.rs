@@ -243,3 +243,35 @@ fn no_record_of_who_started_a_closed_chat_is_written() {
     assert!(rows::insert(&conn, &row("ses_open"), 1).unwrap());
     assert!(rows::stamps(&conn, "ses_closed").unwrap().is_empty());
 }
+
+/// At start the marker watch first reports the marker as it stands. The
+/// start round waits for that report and reads the list once; the report
+/// makes no second round.
+#[tokio::test(start_paused = true)]
+async fn the_marker_watchs_first_report_folds_into_the_start_round() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = std::sync::Arc::new(super::support_tests::TestHost::new(
+        store(dir.path()),
+        dir.path(),
+    ));
+    let listed = std::sync::Arc::new(super::support_tests::Listed::default());
+    let retire = crate::retire::Retire::new(std::sync::Arc::clone(&listed), host);
+    let running = tokio::spawn(std::sync::Arc::clone(&retire).run());
+    tokio::task::yield_now().await;
+    // The watch answers a moment after start.
+    tokio::time::advance(std::time::Duration::from_millis(300)).await;
+    retire.marker_changed();
+    for _ in 0..20 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(listed.reads(), 1);
+    // A later change makes one more.
+    retire.marker_changed();
+    for _ in 0..5 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(listed.reads(), 2);
+    running.abort();
+}

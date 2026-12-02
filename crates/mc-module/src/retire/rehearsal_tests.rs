@@ -2061,7 +2061,8 @@ fn the_rehearsal_refuses_a_chosen_chat_not_in_the_store() {
 /// Write a store pair to try the rehearsal on, into `MC_RETIRE_FIXTURE_DIR`
 /// (a folder under `target/scratch/`): a version-113 `context.db` with the
 /// historic leftover tables, chats with message text of their own, one chat
-/// that only the context store holds and one that only `sessions.db` holds.
+/// that only the context store holds, one that only `sessions.db` holds, and
+/// one (`ses_shared`) held under two harnesses.
 #[test]
 #[ignore = "writes a fixture for the rehearsal; run by hand"]
 fn make_rehearsal_fixture() {
@@ -2076,6 +2077,7 @@ fn make_rehearsal_fixture() {
         ("ses_context_only", 20),
         ("ses_other_1", 60),
         ("ses_other_2", 60),
+        ("ses_shared", 10),
     ];
     for (session, messages) in chats {
         assert!(seed_session(&conn, session, HARNESS, 3).is_empty());
@@ -2094,6 +2096,9 @@ fn make_rehearsal_fixture() {
             .unwrap();
         }
     }
+    // A chat id held under a second harness as well, as another agent's
+    // chat of the same id would be.
+    assert!(seed_session(&conn, "ses_shared", "opencode", 1).is_empty());
     drop(conn);
     crate::context_db::rollback_context_114(&dir.join("context.db")).unwrap();
     let sessions = Store::open(&dir.join("sessions.db")).unwrap();
@@ -2103,12 +2108,21 @@ fn make_rehearsal_fixture() {
         "ses_other_1",
         "ses_other_2",
         "ses_state_only",
+        "ses_shared",
     ] {
         super::tests::support_tests::keep_state(
             &sessions,
             &cortexkit_role_compaction::read::SessionRef::new("thalamus-pi", HARNESS, session),
         );
     }
+    super::tests::support_tests::keep_state(
+        &sessions,
+        &cortexkit_role_compaction::read::SessionRef::new(
+            "thalamus-opencode",
+            "opencode",
+            "ses_shared",
+        ),
+    );
     drop(sessions);
     for name in ["context.db", "sessions.db"] {
         checkpoint(&dir.join(name));
