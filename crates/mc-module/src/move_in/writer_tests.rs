@@ -20,9 +20,15 @@ struct Transaction {
     committed: bool,
 }
 
+struct Pauses {
+    held: Duration,
+    recorded: Vec<Duration>,
+}
+
 struct Observation {
     clock: Clock,
     seed: usize,
+    pauses: Option<Pauses>,
     probe: Option<Connection>,
     current: Option<Transaction>,
     transactions: Vec<Transaction>,
@@ -49,6 +55,7 @@ pub(crate) fn fixed_clock(clock: Clock, seed: usize) -> Guard {
         *state = Some(Observation {
             clock,
             seed,
+            pauses: None,
             probe: None,
             current: None,
             transactions: Vec::new(),
@@ -84,6 +91,47 @@ pub(crate) fn grouping_duration(held: Duration) -> Duration {
 
 pub(crate) fn initial_units() -> usize {
     OBSERVATION.with_borrow(|state| state.as_ref().map_or(1, |state| state.seed))
+}
+
+pub(crate) fn fix_pause_hold(held: Duration) {
+    OBSERVATION.with_borrow_mut(|state| {
+        state.as_mut().unwrap().pauses = Some(Pauses {
+            held,
+            recorded: Vec::new(),
+        });
+    });
+}
+
+pub(crate) fn pause_hold(measured: Duration) -> Duration {
+    OBSERVATION.with_borrow(
+        |state| match state.as_ref().and_then(|state| state.pauses.as_ref()) {
+            Some(pauses) => pauses.held,
+            None => measured,
+        },
+    )
+}
+
+pub(crate) fn record_pause(pause: Duration) -> bool {
+    OBSERVATION.with_borrow_mut(|state| {
+        let Some(pauses) = state.as_mut().and_then(|state| state.pauses.as_mut()) else {
+            return false;
+        };
+        pauses.recorded.push(pause);
+        true
+    })
+}
+
+pub(crate) fn recorded_pauses() -> Vec<Duration> {
+    OBSERVATION.with_borrow(|state| {
+        state
+            .as_ref()
+            .unwrap()
+            .pauses
+            .as_ref()
+            .unwrap()
+            .recorded
+            .clone()
+    })
 }
 
 pub(super) fn label(phase: &str) {
@@ -263,6 +311,36 @@ fn finish(db: Option<&ContextDb>) -> Observation {
     assert!(observation.current.is_none(), "write transaction left open");
     assert_eq!(observation.released, observation.transactions.len());
     observation
+}
+
+#[test]
+fn a_whole_move_caps_the_total_pause_after_slow_transactions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let (db, _) = fixture(&path, 100, 0);
+    let _guard = observe(&db, &path, Clock::Stop, 1);
+    fix_pause_hold(Duration::from_secs(15));
+
+    move_in(
+        db,
+        &Store::open(&dir.path().join("sessions.db")).unwrap(),
+        &crate::pass::Settings::default().into(),
+        &request(100),
+    )
+    .unwrap();
+
+    let observed = finish(None);
+    // The standalone fence commits too, but is not part of the batch writer.
+    let batches = observed
+        .transactions
+        .iter()
+        .filter(|tx| tx.phase != "fence")
+        .count();
+    let pauses = observed.pauses.unwrap().recorded;
+    assert!(batches > 1, "the fixture must exercise multiple batches");
+    assert_eq!(pauses.len(), batches, "one pause per batch transaction");
+    let total_pause: Duration = pauses.into_iter().sum();
+    assert!(total_pause <= Duration::from_secs(batches as u64));
 }
 
 #[test]
