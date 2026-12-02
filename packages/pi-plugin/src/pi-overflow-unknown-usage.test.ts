@@ -27,10 +27,11 @@ import { readPiLkgFitEnvelope } from "./pi-lkg-fit-envelope";
 import {
 	estimatePiOverflowRecoveryInputTokens,
 	piRecoveryFitCalibration,
-	piRecoveryToolImageTokens,
+	piToolImageCostTokens,
 	resolvePiOverflowRecoveryUsage,
 } from "./pi-overflow-recovery";
 import * as pressure from "./pi-pressure";
+import { handlePiProviderFailure } from "./provider-error-recovery-pi";
 import { resolvePiEffectiveSystemState } from "./system-entry-pi";
 import {
 	assistantMessage,
@@ -41,6 +42,7 @@ import {
 	toolResultMessage,
 	userMessage,
 } from "./test-utils.test";
+import { PI_IMAGE_TOKENS } from "./tokenize-pi-messages";
 
 beforeEach(() => {
 	_resetHarnessForTesting();
@@ -51,12 +53,13 @@ afterEach(_resetHarnessForTesting);
 const sessionId = "overflow-without-input-count";
 const modelKey = "mock/mock";
 
-function fixture(long = false, compactionOff = false) {
+function fixture(long = false, compactionOff = false, protectedImageBytes = 0) {
 	const db = createTestDb();
 	updateSessionMeta(db, sessionId, { piStableIdScheme: 1 });
 	const fake = createFakePi();
 	const pi = {
 		...fake.pi,
+		getActiveTools: () => ["read"],
 		getAllTools: () => [
 			{
 				name: "read",
@@ -65,10 +68,11 @@ function fixture(long = false, compactionOff = false) {
 			},
 		],
 	};
-	registerPiContextHandler(pi as never, {
+	const refusals = registerPiContextHandler(pi as never, {
 		compactionOff,
 		db,
 		protectedTags: 0,
+		protectedTokens: protectedImageBytes ? 5_000 : undefined,
 		heuristics: {},
 		scheduler: { executeThresholdPercentage: 65 },
 	});
@@ -77,7 +81,7 @@ function fixture(long = false, compactionOff = false) {
 	const build = () => {
 		const messages = [userMessage("Read both images", 1)];
 		if (long)
-			for (let i = 0; i < 400; i++)
+			for (let i = 0; i < (protectedImageBytes ? 60 : 400); i++)
 				messages.push(
 					assistantMessage(`Earlier answer ${i} ${"word ".repeat(20)}`, i + 2),
 				);
@@ -98,7 +102,21 @@ function fixture(long = false, compactionOff = false) {
 				],
 			} as never);
 		}
-		messages.push(userMessage("Continue", 510));
+		messages.push(
+			userMessage(
+				protectedImageBytes
+					? [
+							{ type: "text", text: "Continue" },
+							{
+								type: "image",
+								mimeType: "image/png",
+								data: "B".repeat(protectedImageBytes),
+							},
+						]
+					: "Continue",
+				510,
+			),
+		);
 		return messages;
 	};
 	return {
@@ -128,7 +146,12 @@ function fixture(long = false, compactionOff = false) {
 					getEntry: (id: string) => branch.find((entry) => entry.id === id),
 					getLeafId: () => branch.at(-1)?.id,
 				},
-				model: { provider: "mock", id: "mock", contextWindow: 100_000 },
+				model: {
+					provider: "mock",
+					id: "mock",
+					contextWindow: 100_000,
+					input: ["text", "image"],
+				},
 				getSystemPrompt: envelope
 					? () => "You are a helpful assistant."
 					: undefined,
@@ -152,6 +175,30 @@ function fixture(long = false, compactionOff = false) {
 				cacheTtl: "59m",
 			});
 		},
+		armWithRefusedRequest() {
+			const failure = handlePiProviderFailure({
+				db,
+				sessionId,
+				message: {
+					role: "assistant",
+					provider: "mock",
+					model: "mock",
+					errorMessage:
+						'413: {"message":"Request bodies must be at most 64 MiB. Please reduce the length of the messages or attachments, or run compaction.","type":"invalid_request_error","code":"context_length_exceeded"}',
+				},
+			});
+			expect(failure.kind).toBe("overflow");
+			const pass = refusals.latest(sessionId);
+			expect(pass).toBeDefined();
+			expect(refusals.retainsFrozenDraft(sessionId)).toBe(true);
+			refusals.refusal(sessionId, modelKey, pass);
+			expect(refusals.retainsFrozenDraft(sessionId)).toBe(false);
+		},
+		toolStatuses() {
+			return getTagsBySession(db, sessionId)
+				.filter((tag) => tag.type === "tool")
+				.map((tag) => tag.status);
+		},
 		close() {
 			clearContextHandlerSession(sessionId);
 			resetEmergencyRecoveryRegistryForTest();
@@ -160,20 +207,24 @@ function fixture(long = false, compactionOff = false) {
 	};
 }
 
-it("drops two large image results on a rebuilding proven-overflow pass with zero usage", async () => {
-	const f = fixture(true);
+it("keeps image results when the unknown-usage retry fits in token units", async () => {
+	const protectedImageBytes = 64_000;
+	const f = fixture(true, false, protectedImageBytes);
 	const log = spyOn(logger, "sessionLog");
 	try {
 		await f.run(1000, 1);
 		f.arm();
 		signalPiPendingMaterialization(sessionId);
 		const result = await f.run();
-		expect(
-			getTagsBySession(f.db, sessionId)
-				.filter((tag) => tag.type === "tool")
-				.map((tag) => tag.status),
-		).toEqual(["dropped", "dropped"]);
-		expect(JSON.stringify(result.messages)).not.toContain('"type":"image"');
+		expect(f.toolStatuses()).toEqual(["active", "active"]);
+		const images = result.messages.flatMap((message) => {
+			const { content } = message as { content?: unknown };
+			return Array.isArray(content)
+				? content.filter((part) => part?.type === "image")
+				: [];
+		});
+		expect(images).toHaveLength(3);
+		expect(images.at(-1)?.data).toBe("B".repeat(protectedImageBytes));
 		expect(getOrCreateSessionMeta(f.db, sessionId).lastInputTokens).toBe(0);
 		expect(
 			log.mock.calls.some(([, line]) =>
@@ -186,6 +237,31 @@ it("drops two large image results on a rebuilding proven-overflow pass with zero
 				.map(([, line]) => line)
 				.join("\n"),
 		);
+	} finally {
+		log.mockRestore();
+		f.close();
+	}
+});
+
+it("does not drop tool results on the strength of the frozen request's image bytes", async () => {
+	const f = fixture(true, false, 64_000);
+	const log = spyOn(logger, "sessionLog");
+	try {
+		await f.run(10_000, 10);
+		f.armWithRefusedRequest();
+		const result = await f.run(10_000, 10);
+		expect(f.toolStatuses()).toEqual(["active", "active"]);
+		expect(JSON.stringify(result.messages)).toContain('"type":"image"');
+		expect(
+			log.mock.calls.some(([, line]) =>
+				line.includes("overflow unknown-usage recovery:"),
+			),
+		).toBe(false);
+		expect(
+			log.mock.calls.some(([, line]) =>
+				line.includes("recovery request admitted"),
+			),
+		).toBe(true);
 	} finally {
 		log.mockRestore();
 		f.close();
@@ -440,6 +516,6 @@ it("keeps fractional calibrated reclaim units and declines ambiguous image owner
 		toolCallId: "reused",
 		content: [{ type: "image", data: "AAAA", mimeType: "image/png" }],
 	};
-	expect(piRecoveryToolImageTokens([result]).get("reused")).toBeGreaterThan(0);
-	expect(piRecoveryToolImageTokens([result, result]).size).toBe(0);
+	expect(piToolImageCostTokens([result]).get("reused")).toBe(PI_IMAGE_TOKENS);
+	expect(piToolImageCostTokens([result, result]).size).toBe(0);
 });

@@ -498,9 +498,9 @@ import {
 	resolvePiOrdinalAlignmentForContext,
 } from "./pi-ordinal-alignment";
 import {
+	countPiOverflowRecoveryInput,
 	estimatePiOverflowRecoveryInputTokens,
 	piRecoveryFitCalibration,
-	piRecoveryToolImageTokens,
 	piToolImageCostTokens,
 	resolvePiOverflowRecoveryUsage,
 } from "./pi-overflow-recovery";
@@ -6309,7 +6309,10 @@ export function registerPiContextHandler(
 			const ctxReduceCallable = piCtxReduceCallable(
 				pi,
 				options.compactionOff === true,
-				{ db: options.db, sessionId },
+				{
+					db: options.db,
+					sessionId,
+				},
 			);
 			// An Oh My Pi side turn renders its own request for the tools it sends,
 			// but that request is not the session's next one and records nothing
@@ -7736,7 +7739,7 @@ export function registerPiContextHandler(
 				recoveryLatch.emergencyRecoveryOrigin !== null &&
 				typeof recoveryWindow === "number"
 			) {
-				const served = estimatePiOverflowRecoveryInputTokens(
+				const served = countPiOverflowRecoveryInput(
 					outputMessages,
 					readPiLkgFitEnvelope(
 						ctx,
@@ -7755,12 +7758,12 @@ export function registerPiContextHandler(
 					recoveryWindow,
 					historyRemains,
 				);
-				if (served !== undefined && served > limit) {
+				if (served !== undefined && served.tokens > limit) {
 					sessionLog(
 						sessionId,
 						historyRemains
-							? `transform: recovery request still over the window: about ${served} tokens against the 95% line ${limit} of ${recoveryWindow}; not sending it, recovery stays armed for the next turn`
-							: `transform: recovery request still over the window: about ${served} tokens against the whole window ${limit}, with no older history left to summarize; not sending it`,
+							? `transform: recovery request still over the window: about ${served.tokens} tokens against the 95% line ${limit} of ${recoveryWindow}; imageParts=${served.imageParts}; not sending it, recovery stays armed for the next turn`
+							: `transform: recovery request still over the window: about ${served.tokens} tokens against the whole window ${limit}, with no older history left to summarize; imageParts=${served.imageParts}; not sending it`,
 					);
 					throw contextRefusalError(recoveryRefusalNotice(historyRemains));
 				}
@@ -7783,7 +7786,7 @@ export function registerPiContextHandler(
 					clearEmergencyRecovery(options.db, sessionId);
 					sessionLog(
 						sessionId,
-						`transform: recovery request admitted: about ${served} tokens, within ${limit} of ${recoveryWindow}; ${recoveryLatch.emergencyRecoveryOrigin} recovery ends`,
+						`transform: recovery request admitted: about ${served.tokens} tokens, within ${limit} of ${recoveryWindow}; ${recoveryLatch.emergencyRecoveryOrigin} recovery ends`,
 					);
 				}
 			}
@@ -8294,7 +8297,9 @@ export function registerPiContextHandler(
 						)
 							throw new DegradedPassRefusalError(
 								"lkg-reasoning-prefix-changed",
-								{ cause: err },
+								{
+									cause: err,
+								},
 							);
 						timing.start("replayRebuild");
 						const recoveryIds = replay.messages.map(
@@ -11903,10 +11908,8 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		: undefined;
 	const queuedDropTags = new Set(pendingOps.map((op) => op.tagId));
 	// Images inside tool results are mass the emergency drop can remove, so
-	// both the planner and the measurement before the drain count them. During
-	// provider-overflow recovery they count at their serialized size, the units
-	// of recovery's own request estimate; otherwise at the per-image token cost
-	// the provider's reading of the request reflects. Only images the request
+	// both the planner and the measurement before the drain count them at the
+	// same per-image token cost as the request estimate. Only images the request
 	// carries count: one the processed-image strip froze, or one the model cannot
 	// take, goes out as text and is no image mass (piMessagesWithWireImages).
 	const emergencyToolImageTokens = () => {
@@ -11914,9 +11917,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			modelAcceptsImages: args.modelAcceptsImages !== false,
 			strippedMessage: imageStrippedMessage,
 		});
-		return args.providerOverflowRecovery === true
-			? piRecoveryToolImageTokens(sent)
-			: piToolImageCostTokens(sent);
+		return piToolImageCostTokens(sent);
 	};
 	const emergencyServedBeforeDrain =
 		emergencyPlannerMayRun && shouldApplyPendingOps && queuedDropTags.size > 0

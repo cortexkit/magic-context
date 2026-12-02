@@ -3,7 +3,6 @@ import {
 	type DecisionCalibration,
 	providerMass,
 } from "@magic-context/core/hooks/magic-context/decision-calibration";
-import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { UNKNOWN_FIT_RATIO } from "@magic-context/core/hooks/magic-context/tokenizer-calibration";
 import { resolveUnknownUsageFromWireEstimate } from "@magic-context/core/hooks/magic-context/transform-context-state";
 import {
@@ -23,34 +22,11 @@ export function piRecoveryFitCalibration(calibration: DecisionCalibration): {
 }
 
 /**
- * Image mass of each tool result, by tool call id, as provider-overflow
- * recovery counts it: the serialized payload, the same units its whole-request
- * estimate uses (see estimatePiOverflowRecoveryInputTokens).
- */
-export function piRecoveryToolImageTokens(
-	messages: readonly unknown[],
-): Map<string, number> {
-	return piToolResultImageTokens(messages, (part) =>
-		estimateTokens(JSON.stringify(part)),
-	);
-}
-
-/**
- * Image mass of each tool result, by tool call id, at the fixed per-image token
- * cost the request's own token count uses (PI_IMAGE_TOKENS), whatever the
- * size of the base64 payload. The emergency planner uses it outside
- * provider-overflow recovery, where it is set against the provider's reading of
- * the previous request.
+ * Image token cost of each tool result, by tool call id. Use the same price as
+ * the whole-request estimate so the planner does not count image data as text.
  */
 export function piToolImageCostTokens(
 	messages: readonly unknown[],
-): Map<string, number> {
-	return piToolResultImageTokens(messages, () => PI_IMAGE_TOKENS);
-}
-
-function piToolResultImageTokens(
-	messages: readonly unknown[],
-	priceImage: (part: unknown) => number,
 ): Map<string, number> {
 	const counts = new Map<string, number>();
 	const seen = new Set<string>();
@@ -76,29 +52,29 @@ function piToolResultImageTokens(
 			if (part?.type === "image")
 				counts.set(
 					message.toolCallId,
-					(counts.get(message.toolCallId) ?? 0) + priceImage(part),
+					(counts.get(message.toolCallId) ?? 0) + PI_IMAGE_TOKENS,
 				);
 		}
 	}
 	return counts;
 }
 
-/** Recovery must share the planner's serialized-content units. Some Pi routes
- * charge inline image payloads as input text, unlike OpenCode's pixel-based images.
+/** Count the request against a token window: the tokenizer prices each image
+ * at its visual token cost, irrespective of how many bytes transport it.
  * `fitEnvelope: false` counts with calibrated ratios only (an unseeded model
  * counts neutrally), the way OpenCode counts a served request; the default
  * applies the fit envelope's margin for unseeded models. */
-export function estimatePiOverflowRecoveryInputTokens(
+export function countPiOverflowRecoveryInput(
 	servedMessages: readonly unknown[],
 	envelope: PiFitEnvelope | undefined,
 	options: { fitEnvelope?: boolean } = {},
-): number | undefined {
+): { tokens: number; imageParts: number } | undefined {
 	if (!envelope || !estimatePiOutgoingInputTokens([], envelope).trusted) return;
 	// Images the model cannot take go out as a short note.
 	const messages = piMessagesWithWireImages(servedMessages, {
 		modelAcceptsImages: envelope.modelAcceptsImages !== false,
 	});
-	const raw = tokenizePiMessages([...messages]);
+	let imageParts = 0;
 	for (const value of messages) {
 		if (!value || typeof value !== "object") return;
 		const message = value as { role?: string; content?: unknown };
@@ -128,9 +104,7 @@ export function estimatePiOverflowRecoveryInputTokens(
 			const part = value as { type?: string; data?: string };
 			if (part.type === "image") {
 				if (typeof part.data !== "string") return;
-				const delta = estimateTokens(JSON.stringify(part)) - PI_IMAGE_TOKENS;
-				if (message.role === "toolResult") raw.toolCall += delta;
-				else raw.conversation += delta;
+				imageParts++;
 			} else if (
 				!["text", "thinking", "redacted_thinking", "toolCall"].includes(
 					part.type ?? "",
@@ -139,15 +113,28 @@ export function estimatePiOverflowRecoveryInputTokens(
 				return;
 		}
 	}
-	return providerMass(
-		{
-			system: envelope.systemTokens,
-			tools: envelope.toolDefinitionTokens + raw.toolCall,
-			prose: raw.conversation,
-		},
-		envelope.calibration ?? calibrationForModelKey(envelope.modelKey),
-		options.fitEnvelope ?? true,
-	);
+	const raw = tokenizePiMessages([...messages]);
+	return {
+		tokens: providerMass(
+			{
+				system: envelope.systemTokens,
+				tools: envelope.toolDefinitionTokens + raw.toolCall,
+				prose: raw.conversation,
+			},
+			envelope.calibration ?? calibrationForModelKey(envelope.modelKey),
+			options.fitEnvelope ?? true,
+		),
+		imageParts,
+	};
+}
+
+export function estimatePiOverflowRecoveryInputTokens(
+	servedMessages: readonly unknown[],
+	envelope: PiFitEnvelope | undefined,
+	options?: { fitEnvelope?: boolean },
+): number | undefined {
+	return countPiOverflowRecoveryInput(servedMessages, envelope, options)
+		?.tokens;
 }
 
 export function resolvePiOverflowRecoveryUsage(args: {
