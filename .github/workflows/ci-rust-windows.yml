@@ -73,6 +73,11 @@ jobs:
         shell: bash
         timeout-minutes: 47
         run: bash scripts/ci/rust-windows-build-and-test.sh "${{ matrix.mode }}" "${{ matrix.lane }}"
+      - name: Run Cargo-dependent library tests
+        if: ${{ !cancelled() && matrix.lane == 'non-lib' }}
+        shell: bash
+        timeout-minutes: 15
+        run: bash scripts/ci/rust-windows-build-and-test.sh "${{ matrix.mode }}" cargo-lib
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
@@ -219,7 +224,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
-      - name: Summarize library part times and non-passing tests
+      - name: Summarize library coverage, part times and non-passing tests
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

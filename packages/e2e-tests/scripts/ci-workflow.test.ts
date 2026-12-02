@@ -291,6 +291,9 @@ test("Windows uses an independent archive per native target and feature set", as
     expect(Number(tool?.["timeout-minutes"])).toBeGreaterThan(0);
     expect(producer.needs).toBeUndefined();
     expect(nonLib.needs).toBeUndefined();
+    const cargoLib = nonLib.steps.find((step) => step.name === "Run Cargo-dependent library tests");
+    expect(cargoLib?.if).toBe("${{ !cancelled() && matrix.lane == 'non-lib' }}");
+    expect(cargoLib?.run).toBe('bash scripts/ci/rust-windows-build-and-test.sh "${{ matrix.mode }}" cargo-lib');
     const partCount = Number(windows.env.MC_WINDOWS_LIB_PARTS);
     expect(partCount).toBeGreaterThan(1);
     expect(partition.strategy.matrix.part).toEqual(Array.from({ length: partCount }, (_, index) => index + 1));
@@ -351,12 +354,14 @@ test("Windows checks exactly one partition per test without recompiling library 
     expect(common).not.toContain("rustup run");
     expect(common).toContain('"$nextest" nextest --version');
     expect(archive).toContain('--partition "hash:$part/$parts"');
+    expect(archive).toContain('-E "$exclude_cargo"');
     expect(archive).toContain("rust-windows-lib-inventory.py");
     expect(part).toContain("verify_windows_lib_archive");
     expect(part).toContain("windows_lib_remove_compilers");
     expect(part).toContain('"$nextest" nextest run --archive-file');
     expect(part).toContain("--profile ci-windows --no-fail-fast --verbose");
     expect(part).toContain('--partition "hash:$part/$parts"');
+    expect(part).toContain('-E "$exclude_cargo"');
     expect(part).not.toContain("cargo test");
     expect(results).toContain("scripts/check-nextest-inventory.py --junit");
     expect(probes).toContain('"$nextest" nextest list --archive-file');
@@ -367,6 +372,7 @@ test("Windows checks exactly one partition per test without recompiling library 
     expect(timing).toContain("verify_windows_lib_archive");
     expect(timing).toContain('"$nextest" nextest run --locked -p mc-module --lib');
     expect(nonLib).toContain('--no-run --bin ck-mc "${integration_args[@]}"');
+    expect(nonLib).toContain('"${features[@]}" -- --exact "$test_name"');
     expect(nonLib).toContain("test_module_binary integration-scenarios 10m --test scenarios");
     expect(nonLib).toContain("test_module_binary bin 3m --bin ck-mc");
     expect(nonLib).toContain("test_module_binary doc 5m --doc");

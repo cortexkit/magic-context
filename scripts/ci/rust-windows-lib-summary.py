@@ -13,6 +13,8 @@ import tempfile
 
 
 WINDOWS_CONFIG = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-inventory.py")))
+WINDOWS_TARGETS = ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
+WINDOWS_MODES = ("default", "live")
 INSTALL_STEPS = ("Install native Rust toolchain", "Install cargo-nextest")
 BAD_STEP_RESULTS = {"failure", "cancelled", "timed_out"}
 
@@ -37,8 +39,8 @@ def install_failures(job):
 
 
 def rows(jobs, parts):
-    for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
-        for mode in ("default", "live"):
+    for target in WINDOWS_TARGETS:
+        for mode in WINDOWS_MODES:
             key = f"Windows {target} {mode} lib"
             producer = jobs.get(f"Rust ({key} archive)", {})
             archive_built = step(producer, "Publish lib archive").get("conclusion") == "success"
@@ -58,6 +60,18 @@ def rows(jobs, parts):
                 else:
                     result = job.get("conclusion") or "incomplete"
                 yield target, mode, part, test, job, result
+
+
+def cargo_rows(jobs, names):
+    for target in WINDOWS_TARGETS:
+        for mode in WINDOWS_MODES:
+            job = jobs.get(f"Rust (Windows {target} {mode} non-lib)", {})
+            test = step(job, "Run Cargo-dependent library tests")
+            result = test.get("conclusion")
+            if result in (None, "skipped"):
+                result = "not run"
+            for name in names:
+                yield target, mode, name, result
 
 
 def failure_rows(target, mode, part, job):
@@ -84,6 +98,8 @@ def failure_table(failures, profile):
     for target, mode, part, test, elapsed, result in failures:
         limit = str(limits[test] * 60) if result == "TIMEOUT" else "—"
         yield "| " + " | ".join((target, mode, part, test, elapsed, limit, result)) + " |"
+    yield ""
+    yield "For the failure message, open `lib-run.log` or `junit.xml` in the matching target/features/part log artifact."
     if any(row[-1] == "TIMEOUT" for row in failures):
         yield ""
         yield "For an individual timeout, raise the limit in .config/nextest.toml if the test is not hung."
@@ -107,6 +123,12 @@ def main():
         if test.get("conclusion") in BAD_STEP_RESULTS:
             failures.extend(failure_rows(target, mode, part, job))
     summary.extend(["", f"{passed} of {total} parts passed."])
+    cargo = list(cargo_rows(jobs, WINDOWS_CONFIG["windows_cargo_tests"]()))
+    cargo_passed = sum(row[-1] == "success" for row in cargo)
+    summary.extend(["", "### Cargo-dependent library tests (non-lib jobs)", "",
+                    "| Target | Features | Test | Result |", "| --- | --- | --- | --- |"])
+    summary.extend("| " + " | ".join(row) + " |" for row in cargo)
+    summary.extend(["", f"{cargo_passed} of {len(cargo)} Cargo-dependent library executions passed."])
     installs = [(job, name, result) for job, info in jobs.items() for name, result in install_failures(info)]
     if installs:
         summary.extend(["", "### Tool install failures", "", "| Job | Install step | Result |", "| --- | --- | --- |"])
@@ -120,7 +142,7 @@ def main():
     print(output, end="")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
         file.write(output)
-    return 0 if total > 0 and passed == total else 1
+    return 0 if total > 0 and passed == total and cargo_passed == len(cargo) else 1
 
 
 if __name__ == "__main__":

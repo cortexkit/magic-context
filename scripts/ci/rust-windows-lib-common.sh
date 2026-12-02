@@ -5,6 +5,10 @@ nextest=$archive/cargo-nextest.exe
 python=python3
 if [[ ${RUNNER_OS:-} == Windows ]]; then python=python; fi
 
+windows_lib_inventory() {
+    "$python" scripts/ci/rust-windows-lib-inventory.py "$@" | tr -d '\r'
+}
+
 windows_lib_path() {
     local checkout workspace
     checkout=$(cygpath -am "${GITHUB_WORKSPACE:?missing checkout path}") || return
