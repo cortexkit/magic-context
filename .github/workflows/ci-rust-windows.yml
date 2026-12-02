@@ -23,12 +23,14 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_TERM_COLOR: never
   PYTHONUTF8: "1"
-  # Measure the initial split before fixing the part count and time budgets.
-  MC_WINDOWS_LIB_PARTS: "6"
+  MC_WINDOWS_LIB_PARTS: "8"
+  # Indexed by part, with index zero unused. Parts 3 and 4 carry tests
+  # whose individual 25-minute caps need a larger step budget.
+  MC_WINDOWS_LIB_STEP_CAPS: '[0, 25, 25, 35, 35, 25, 25, 25, 25]'
 
 jobs:
   rust-windows:
-    name: Rust (Windows ${{ matrix.target }} ${{ matrix.mode }} non-lib)
+    name: Rust (Windows ${{ matrix.target }} ${{ matrix.mode }} ${{ matrix.lane }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     strategy:
@@ -36,6 +38,7 @@ jobs:
       matrix:
         target: &windows-targets [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
         mode: &windows-modes [default, live]
+        lane: [non-lib, scenarios]
         include: &windows-runners
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
@@ -52,11 +55,11 @@ jobs:
         env:
           MC_WINDOWS_TARGET: ${{ matrix.target }}
           RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
-        run: bash scripts/ci/rust-windows-build-and-test.sh "${{ matrix.mode }}"
+        run: bash scripts/ci/rust-windows-build-and-test.sh "${{ matrix.mode }}" "${{ matrix.lane }}"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
-          name: rust-windows-non-lib-${{ matrix.target }}-${{ matrix.mode }}-${{ github.run_attempt }}
+          name: rust-windows-${{ matrix.lane }}-${{ matrix.target }}-${{ matrix.mode }}-${{ github.run_attempt }}
           path: target/windows-rust-logs/
           if-no-files-found: error
 
@@ -121,7 +124,7 @@ jobs:
       matrix:
         target: *windows-targets
         mode: *windows-modes
-        part: [1, 2, 3, 4, 5, 6]
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
         include: *windows-runners
     env:
       MC_WINDOWS_TARGET: ${{ matrix.target }}
@@ -149,7 +152,7 @@ jobs:
       - name: Run lib partition
         id: lib
         shell: bash
-        timeout-minutes: 35
+        timeout-minutes: ${{ fromJSON(env.MC_WINDOWS_LIB_STEP_CAPS)[matrix.part] }}
         run: bash scripts/ci/rust-windows-lib-part.sh "${{ matrix.mode }}" "${{ matrix.part }}"
       - name: Check every selected test executed and print timings
         if: ${{ always() && (steps.lib.outcome == 'success' || steps.lib.outcome == 'failure' || steps.lib.outcome == 'cancelled') }}

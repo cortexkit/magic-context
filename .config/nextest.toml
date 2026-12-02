@@ -10,6 +10,52 @@ inherits = "ci"
 status-level = "pass"
 failure-output = "immediate-final"
 success-output = "immediate"
-# Announce long-running tests every minute. Keep the initial test timeout
-# generous until we have timings from both Windows runners.
-slow-timeout = { period = "60s", terminate-after = 10 }
+# Announce long-running tests every minute; cap routine cases separately.
+slow-timeout = { period = "60s", terminate-after = 4 }
+
+[test-groups.windows-durable]
+max-threads = 1
+
+[[profile.ci-windows.overrides]]
+# Restart at each durable activation write boundary.
+filter = 'test(=module::agent_data_receiver_tests::crash_tests::a_crash_at_any_write_of_activate_is_finished_at_the_restart)'
+slow-timeout = { period = "60s", terminate-after = 25 }
+test-group = "windows-durable"
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Compare generated requests with and without every omitted case.
+filter = 'test(=session::lifecycle_tests::omitted_twin_cases::omitted_generated_request_twins)'
+slow-timeout = { period = "60s", terminate-after = 25 }
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Restart the importer at each transaction boundary and verify recovery.
+filter = 'test(=move_in::tests::crash_resume_at_every_transaction_boundary)'
+slow-timeout = { period = "60s", terminate-after = 17 }
+test-group = "windows-durable"
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Compare indexed boundary and scan decisions against the unindexed evaluator.
+filter = 'test(=summary::due::tests::indexed_boundaries_and_scans_match_the_unindexed_evaluator)'
+slow-timeout = { period = "60s", terminate-after = 12 }
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Repeat legacy-project and join reads across every batch size.
+filter = 'test(=legacy_projects::pool_tests::all_batch_sizes_preserve_the_same_legacy_and_join_results)'
+slow-timeout = { period = "60s", terminate-after = 11 }
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Drive persistent replicas through randomized sequences and compare convergence.
+filter = 'test(=replica::fuzz_tests::a_few_random_runs_with_every_kind_of_step_converge)'
+slow-timeout = { period = "60s", terminate-after = 8 }
+test-group = "windows-durable"
+priority = 10
+
+[[profile.ci-windows.overrides]]
+# Do not overlap prepare retries with other tests that repeatedly flush writes.
+filter = 'test(=module::agent_data_receiver_tests::crash_tests::a_crash_at_any_write_of_prepare_is_finished_by_its_repeat) | test(=module::agent_data_receiver_tests::crash_tests::a_crash_at_any_write_of_a_refused_prepare_is_undone_by_its_repeat)'
+test-group = "windows-durable"

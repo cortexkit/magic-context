@@ -7,6 +7,7 @@ source scripts/ci/rust-windows-lib-common.sh
 mode=${1:?expected default or live feature set}
 part=${2:?missing library part index}
 parts=${MC_WINDOWS_LIB_PARTS:?missing library part count}
+bounded_minutes=$(python3 -c 'import json, os, sys; print(json.loads(os.environ["MC_WINDOWS_LIB_STEP_CAPS"])[int(sys.argv[1])] - 1)' "$part")
 workspace=$(windows_lib_path)
 export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
 
@@ -23,7 +24,7 @@ extract_to=$(windows_lib_extract_path)
 # in-flight tests even if the outer deadline interrupts the entire part.
 # Leave time for the bounded command to report its timeout before Actions
 # stops the measurement step.
-record lib-run bounded 34m cargo nextest run --archive-file "$archive/archive.tar.zst" \
+record lib-run bounded "${bounded_minutes}m" cargo nextest run --archive-file "$archive/archive.tar.zst" \
     --workspace-remap "$workspace" --extract-to "$extract_to" \
     --profile ci-windows --no-fail-fast --verbose --color never --show-progress none \
     --partition "hash:$part/$parts"

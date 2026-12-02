@@ -12,7 +12,8 @@ import unittest
 import xml.etree.ElementTree as ET
 
 
-check = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-inventory.py")))["check"]
+inventory = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-inventory.py")))
+check = inventory["check"]
 timings = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-measure.py")))["timings"]
 rows = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-summary.py")))["rows"]
 
@@ -58,6 +59,18 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ignored-test policy differs"):
             check(self.directory, 2)
 
+    def test_removed_test_invalidates_its_override(self):
+        profile = {"slow-timeout": {"period": "60s", "terminate-after": 4},
+                   "overrides": [{"filter": "test(=a) | test(=renamed)"}]}
+        with self.assertRaisesRegex(ValueError, r"does not name a listed test: test\(=renamed\)"):
+            inventory["windows_limits"](profile, self.names)
+
+    def test_step_cap_reserves_time_after_the_longest_test(self):
+        limits = {"ordinary": 4, "crash": 25}
+        with self.assertRaisesRegex(ValueError, "cannot fit its 25m test cap"):
+            inventory["check_part_budget"]("lib-1", list(limits), limits, 25)
+        inventory["check_part_budget"]("lib-1", list(limits), limits, 35)
+
 
 class MeasurementTests(unittest.TestCase):
     def test_partial_log_names_timeouts_and_inflight_tests_without_junit(self):
@@ -94,29 +107,40 @@ class MeasurementTests(unittest.TestCase):
             self.assertIn("0 of 4 parts passed", summary.read_text(encoding="utf-8"))
 
 
+def windows_fixture(root, scratch):
+    checkout = scratch / "checkout"
+    checkout.mkdir()
+    bin_dir = scratch / "bin"
+    bin_dir.mkdir()
+    (checkout / "crates/mc-module").mkdir(parents=True)
+    (checkout / "scripts").symlink_to(root / "scripts", target_is_directory=True)
+
+    def stub(name, text):
+        path = bin_dir / name
+        path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + text)
+        path.chmod(0o755)
+
+    stub("cygpath", 'realpath -m "$2"\n')
+    stub("pwsh.exe", "exit 0\n")
+    stub("git", "exit 0\n")
+    target = "x86_64-pc-windows-msvc"
+    stub("rustc", f"printf 'host: {target}\\n'\n")
+    env = {**os.environ, "GITHUB_WORKSPACE": str(checkout), "GITHUB_SHA": "commit",
+           "RUNNER_TEMP": str(scratch), "USERPROFILE": str(scratch), "MC_WINDOWS_TARGET": target,
+           "MC_WINDOWS_LIB_PARTS": "8", "MC_WINDOWS_LIB_STEP_CAPS": "[0,25,25,35,35,25,25,25,25]",
+           "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    return checkout, env, stub
+
+
 class FreshCheckoutTests(unittest.TestCase):
     def test_both_consumers_prepare_the_extract_directory_on_a_fresh_checkout(self):
         root = Path(__file__).resolve().parents[2]
         for lane, args in [("part", ["default", "1"]), ("probes", [])]:
             with self.subTest(lane=lane), tempfile.TemporaryDirectory() as scratch:
-                scratch = Path(scratch)
-                checkout = scratch / "checkout"
+                checkout, env, stub = windows_fixture(root, Path(scratch))
                 archive = checkout / "ci-windows-rust-lib"
-                archive.mkdir(parents=True)
-                bin_dir = scratch / "bin"
-                bin_dir.mkdir()
-                (checkout / "crates/mc-module").mkdir(parents=True)
-                (checkout / "scripts").symlink_to(root / "scripts", target_is_directory=True)
-
-                def stub(name, text):
-                    path = bin_dir / name
-                    path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + text)
-                    path.chmod(0o755)
-
-                stub("cygpath", 'realpath -m "$2"\n')
-                stub("pwsh.exe", "exit 0\n")
-                target = "x86_64-pc-windows-msvc"
-                stub("rustc", f"printf 'host: {target}\\n'\n")
+                archive.mkdir()
+                target = env["MC_WINDOWS_TARGET"]
                 stub("mc-module.exe", 'test "$PWD" = "$GITHUB_WORKSPACE/crates/mc-module"\nprintf "running 1 test\\n"\n')
                 stub("cargo", '''subcommand=$2
 while (( $# > 0 )); do
@@ -140,13 +164,32 @@ fi
                 (archive / "lib-1-names.txt").write_text("mock_test\n")
                 (archive / "cargo-ignored.txt").write_text("0 tests, 0 benchmarks\n")
                 self.assertFalse((checkout / "target").exists())
-                env = {**os.environ, "GITHUB_WORKSPACE": str(checkout), "GITHUB_SHA": "commit",
-                       "RUNNER_TEMP": str(scratch), "USERPROFILE": str(scratch), "MC_WINDOWS_TARGET": target,
-                       "MC_WINDOWS_LIB_PARTS": "6", "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
                 result = subprocess.run(["bash", f"scripts/ci/rust-windows-lib-{lane}.sh", *args], cwd=checkout,
                                         env=env, capture_output=True, text=True)
                 log = checkout / "target/windows-rust-logs" / ("lib-run.log" if lane == "part" else "extract-archive.log")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr + log.read_text())
+
+    def test_integration_lanes_execute_each_target_once(self):
+        root = Path(__file__).resolve().parents[2]
+        tests = "crates/mc-module/tests"
+        expected = sorted(path.stem for path in (root / tests).glob("*.rs"))
+        for mode in ("default", "live"):
+            executed = []
+            for lane in ("non-lib", "scenarios"):
+                with self.subTest(mode=mode, lane=lane), tempfile.TemporaryDirectory() as scratch:
+                    checkout, env, stub = windows_fixture(root, Path(scratch))
+                    stub("cargo", "exit 0\n")
+                    (checkout / tests).mkdir()
+                    for test in expected:
+                        (checkout / tests / (test + ".rs")).touch()
+                    result = subprocess.run(["bash", "scripts/ci/rust-windows-build-and-test.sh", mode, lane],
+                                            cwd=checkout, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    results = checkout / "target/windows-rust-logs/results.tsv"
+                    commands = (line.split("\t", 1)[0] for line in results.read_text().splitlines())
+                    prefix = f"module-{mode}-test-integration-"
+                    executed.extend(name.removeprefix(prefix) for name in commands if name.startswith(prefix))
+            self.assertEqual(sorted(executed), expected)
 
 
 if __name__ == "__main__":
