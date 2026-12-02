@@ -222,7 +222,8 @@ process.stdin.on("data", (chunk) => {
 });
 `;
 
-test("MCP catalog replay keeps the newest restatement or the ordered deltas across rebuilds and compaction", async () => {
+for (const endConnected of [true, false]) {
+test(`MCP catalog replay keeps the newest restatement or the ordered deltas across rebuilds, and the checkpoint baseline alone states the current catalog (toggle server ${endConnected ? "connected" : "disconnected"})`, async () => {
     const fixture = isolation();
     fixture.env.MC_OC2_HOST_FOLD_ROWS = "999999";
     const script = join(fixture.root, "toy-mcp.mjs");
@@ -327,11 +328,15 @@ test("MCP catalog replay keeps the newest restatement or the ordered deltas acro
         }
         await client.session.command({ sessionID: session.id, name: "ctx-flush", text: "" });
         record("after flush", await turn("Continue after publishing history."));
-        for (let i = 8; i < 10; i++) {
+        // Disconnected is OpenCode's "disabled" state for a server the user
+        // turned off; the variant ending disconnected toggles once more.
+        const toggles = endConnected ? 10 : 11;
+        for (let i = 8; i < toggles; i++) {
             connected = !connected;
             await toggle(connected);
             record(`toggle ${i}`, await turn(`Toggle ${i}: toggle server ${connected ? "connected" : "disconnected"}.`));
         }
+        expect(connected).toBe(endConnected);
         const allDeltas = deltas ? catalogRows().map(row => row.text) : [];
         await client.session.compact({ sessionID: session.id });
         await client.session.wait({ sessionID: session.id }, { signal: AbortSignal.timeout(60000) });
@@ -350,9 +355,10 @@ test("MCP catalog replay keeps the newest restatement or the ordered deltas acro
         const compaction = source.prepare("SELECT data FROM session_message WHERE session_id=? AND type='compaction' ORDER BY seq DESC LIMIT 1").get(session.id) as { data: string };
         const storedSummary = (JSON.parse(compaction.data) as { summary?: string }).summary;
         await client.session.switchModel({ sessionID: session.id, model: { providerID: "openai", id: "mock-model" } });
-        record("rebuild after fold", await turn("Switching back rebuilds the prefix again."));
+        const rebuildAfterFold = await turn("Switching back rebuilds the prefix again.");
+        record("rebuild after fold", rebuildAfterFold);
         console.log("ISSUE886_MCP_TOGGLE_EVIDENCE", JSON.stringify({
-            version: hostVersion, root: fixture.root,
+            version: hostVersion, root: fixture.root, endConnected,
             rows: rows.map(row => ({ id: row.id, sources: row.metadata?.instructionSources,
                 chars: row.text.length, mcp: row.text.slice(row.text.lastIndexOf("\n\n") + 2, row.text.lastIndexOf("\n\n") + 120) })),
             catalogCopiesServed: served, postCompact,
@@ -369,26 +375,50 @@ test("MCP catalog replay keeps the newest restatement or the ordered deltas acro
         }
         // Before the rebuild every row is served, so each change adds a copy.
         expect([0, 1, 2, 3, 4, 5].map(i => served[`toggle ${i}`])).toEqual([1, 2, 3, 4, 5, 6]);
+        const lateToggles = Array.from({ length: toggles - 8 }, (_, k) => `toggle ${8 + k}`);
         if (deltas) {
             // OpenCode 2.3+ supplies an initial catalog and then ordered deltas.
             // A rebuild cannot safely retire the prior deltas like complete catalogs.
-            expect(allDeltas).toHaveLength(10);
-            for (let i = 0; i < 10; i++) expect(updates[`toggle ${i}`]).toEqual(allDeltas.slice(0, i + 1));
+            expect(allDeltas).toHaveLength(toggles);
+            for (let i = 0; i < toggles; i++) expect(updates[`toggle ${i}`]).toEqual(allDeltas.slice(0, i + 1));
             expect(updates["model switch rebuild"]).toEqual(allDeltas.slice(0, 6));
             expect(updates["after flush"]).toEqual(allDeltas.slice(0, 8));
-            // The checkpoint covers the older updates. The stable catalog and
-            // the two post-coverage toggles still reach the provider in order.
-            expect(wire(afterFold.body.input)).toContain("STABLE_SERVER_GUIDANCE");
-            expect(updates["after host fold"]).toEqual(allDeltas.slice(-2));
-            expect(updates["rebuild after fold"]).toEqual(allDeltas.slice(-2));
         } else {
             // Rebuilds keep only the latest full restatement; later changes append.
             expect(served["model switch rebuild"]).toBe(1);
             expect([served["toggle 6"], served["toggle 7"]]).toEqual([2, 3]);
             expect(served["after flush"]).toBe(1);
-            expect([served["toggle 8"], served["toggle 9"]]).toEqual([2, 3]);
-            expect(served["after host fold"]).toBe(1);
-            expect(served["rebuild after fold"]).toBe(1);
+            expect(lateToggles.map(key => served[key])).toEqual(lateToggles.map((_, k) => k + 2));
+        }
+        // A completed checkpoint restates every instruction source in the host's
+        // new baseline: the Code Mode catalog, each connected server's guidance,
+        // and nothing of a server that is no longer connected. Every update row
+        // stored before it is therefore redundant and none is sent, before and
+        // after the next rebuild. (Up to 0.49.96 the newest full restatement, or
+        // the deltas after the summary, were sent again next to that baseline.)
+        for (const [key, request] of [["after host fold", afterFold], ["rebuild after fold", rebuildAfterFold]] as const) {
+            if (deltas) expect(updates[key]).toEqual([]);
+            else expect(served[key]).toBe(0);
+            const body = wire(request.body);
+            for (const notice of [changedCatalog, replacementCatalog,
+                "Instructions for the following MCP servers are no longer available",
+                "New MCP server instructions are available in addition to those previously listed",
+                "New tools are available:", "The following tool namespaces are no longer available"])
+                expect(body).not.toContain(notice);
+            expect(body).toContain("# Code Mode");
+            expect(body).toContain("STABLE_SERVER_GUIDANCE");
+            expect(body).toContain("lookup_00");
+            // The catalog lists the toggle server's tool: with its description
+            // on hosts that show it, as a namespace entry where the catalog is
+            // partial ("- toggle (1 tool, none shown)" on 2.4.3).
+            const toggleTool = body.includes("Probe the toggling fixture server") || body.includes("- toggle (");
+            if (endConnected) {
+                expect(body).toContain("TOGGLE_SERVER_GUIDANCE");
+                expect(toggleTool).toBe(true);
+            } else {
+                expect(body).not.toContain("TOGGLE_SERVER_GUIDANCE");
+                expect(toggleTool).toBe(false);
+            }
         }
         // The manual /compact moved the published history into the frozen head,
         // so the pass after it serves a new head on every version. That rebuild
@@ -403,3 +433,4 @@ test("MCP catalog replay keeps the newest restatement or the ordered deltas acro
         expect(wire(afterFold.body.input)).toContain("HIST_SUMMARY");
     } finally { source.close(); await host.stop(); }
 }, 240000);
+}
