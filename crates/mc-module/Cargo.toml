@@ -149,8 +149,8 @@ cortexkit-test-support = "=0.1.14"
 cortexkit-doctor-conformance = "=0.4.0"
 
 [target.'cfg(windows)'.dev-dependencies]
-# The thread protection test opens a protected thread to show it is refused.
-windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_System_Threading"] }
+# The thread protection test checks kernel access with SeDebugPrivilege disabled.
+windows-sys = { version = "=0.61.2", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 [[bin]]
 name = "ck-mc"

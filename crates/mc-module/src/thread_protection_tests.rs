@@ -340,22 +340,135 @@ fn open_this_thread_to_suspend() -> Result<(), u32> {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)]
+fn disable_debug_privilege() -> std::io::Result<&'static str> {
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{
+        GetLastError, ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, LUID,
+    };
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let name: Vec<u16> = "SeDebugPrivilege\0".encode_utf16().collect();
+    let mut luid = LUID::default();
+    // SAFETY: name is NUL terminated and luid is writable.
+    if unsafe { LookupPrivilegeValueW(null_mut(), name.as_ptr(), &mut luid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut token = null_mut();
+    // SAFETY: the process pseudo-handle is valid and token is writable.
+    if unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenProcessToken returned a live handle owned by this test.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let change = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: 0,
+        }],
+    };
+    let mut previous = TOKEN_PRIVILEGES::default();
+    let mut previous_bytes = 0;
+    // SAFETY: the input specifies one privilege; the output fits one entry,
+    // and previous_bytes is writable.
+    let adjusted = unsafe {
+        AdjustTokenPrivileges(
+            token.as_raw_handle(),
+            0,
+            &change,
+            size_of::<TOKEN_PRIVILEGES>() as u32,
+            &mut previous,
+            &mut previous_bytes,
+        )
+    };
+    // SAFETY: read the status before another call can overwrite it. A token
+    // without SeDebugPrivilege reports NOT_ALL_ASSIGNED even on success.
+    let error = unsafe { GetLastError() };
+    match (adjusted != 0, error) {
+        (true, ERROR_NOT_ALL_ASSIGNED) => Ok("absent"),
+        (true, ERROR_SUCCESS)
+            if previous.PrivilegeCount == 1
+                && previous.Privileges[0].Attributes & SE_PRIVILEGE_ENABLED != 0 =>
+        {
+            Ok("enabled")
+        }
+        (true, ERROR_SUCCESS) => Ok("disabled"),
+        _ => Err(io::Error::from_raw_os_error(error as i32)),
+    }
+}
+
+#[cfg(windows)]
 #[test]
 fn on_windows_runtime_threads_refuse_to_be_opened_for_suspending() {
     use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
-    // An unprotected thread opens: the default access list lets this user
-    // suspend it. Were it refused too (an unusual token), the refusals below
-    // would prove nothing.
+    const CHILD: &str = "MC_THREAD_PROTECTION_TEST_CHILD";
+    const TEST: &str =
+        "thread_protection_tests::on_windows_runtime_threads_refuse_to_be_opened_for_suspending";
+
+    // OpenThread ignores the thread's access list with SeDebugPrivilege
+    // enabled. Change only a dedicated test process's token, not the one
+    // other tests use.
+    if std::env::var_os(CHILD).is_none() {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .expect("run the Windows thread access probe");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            child.status.success() && stdout.contains("1 passed"),
+            "Windows thread access probe: {}\n{stdout}\n{stderr}",
+            child.status
+        );
+        print!("{stdout}");
+        return;
+    }
+    let debug = disable_debug_privilege().expect("disable SeDebugPrivilege in the probe");
+    println!("SeDebugPrivilege before disabling: {debug}");
+
+    // Without this control, a token denied access to even an unprotected
+    // thread could make both protection checks pass for the wrong reason.
     let unprotected = std::thread::spawn(open_this_thread_to_suspend)
         .join()
         .unwrap();
+    println!("unprotected thread: {unprotected:?}");
     assert_eq!(unprotected, Ok(()), "an unprotected thread opens");
+
+    let caller = std::thread::current().id();
+    let probe = || {
+        (
+            std::thread::current().id(),
+            calls_on_this_thread(),
+            open_this_thread_to_suspend(),
+        )
+    };
     let runtime = crate::dreamer::runtime::build().unwrap();
-    let (worker, blocking) = runtime.block_on(async {
-        let worker = tokio::spawn(async { open_this_thread_to_suspend() });
-        let blocking = tokio::task::spawn_blocking(open_this_thread_to_suspend);
-        (worker.await.unwrap(), blocking.await.unwrap())
-    });
+    let ((worker_id, worker_calls, worker), (blocking_id, blocking_calls, blocking)) = runtime
+        .block_on(async {
+            let worker = tokio::spawn(async move { probe() });
+            let blocking = tokio::task::spawn_blocking(probe);
+            (worker.await.unwrap(), blocking.await.unwrap())
+        });
+    println!("block_on caller: {caller:?}; worker: {worker_id:?}, {worker_calls} calls, {worker:?}; blocking: {blocking_id:?}, {blocking_calls} calls, {blocking:?}");
+    assert_ne!(worker_id, caller);
+    assert_ne!(blocking_id, caller);
+    assert_ne!(worker_id, blocking_id);
     assert_eq!(worker, Err(ERROR_ACCESS_DENIED), "worker thread");
     assert_eq!(blocking, Err(ERROR_ACCESS_DENIED), "blocking-pool thread");
+    assert_eq!((worker_calls, blocking_calls), (1, 1));
 }
