@@ -10,9 +10,9 @@ source_junit=target/nextest/ci-windows/junit.xml
 if [[ -f $source_junit ]]; then
     cp "$source_junit" "$junit"
 fi
-python3 scripts/ci/rust-windows-lib-measure.py "$logs" "$junit" "$archive/lib-$part-names.txt"
+"$python" scripts/ci/rust-windows-lib-measure.py "$logs" "$junit" "$archive/lib-$part-names.txt"
 if [[ ! -f $junit ]]; then
     printf 'No JUnit produced; the in-flight and completed tests above are from the live log.\n' >&2
     exit 1
 fi
-python3 scripts/check-nextest-inventory.py --junit "$archive" "lib-$part" "$junit"
+"$python" scripts/check-nextest-inventory.py --junit "$archive" "lib-$part" "$junit"

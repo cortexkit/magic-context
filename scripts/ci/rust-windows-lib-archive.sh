@@ -15,7 +15,13 @@ if (( status != 0 )); then exit "$status"; fi
 start_windows_home "$MC_WINDOWS_TARGET"
 mkdir -p "$archive"
 
-record lib-build bounded 20m cargo nextest archive --locked -p mc-module --lib \
+# Build with the same executable every consumer will run.
+if ! installed_nextest=$(command -v cargo-nextest.exe); then
+    printf 'The installed cargo-nextest.exe is not on PATH.\n' >&2
+    exit 1
+fi
+cp -- "$installed_nextest" "$nextest"
+record lib-build bounded 20m "$nextest" nextest archive --locked -p mc-module --lib \
     "${features[@]}" --archive-file "$archive/archive.tar.zst"
 if (( status != 0 )); then finish_windows_home "$status"; fi
 printf 'Archive size: %s bytes\n' "$(wc -c < "$archive/archive.tar.zst")"
@@ -30,21 +36,20 @@ cp "$logs/cargo-ignored.log" "$archive/cargo-ignored.txt"
 archive_list() {
     local name=$1
     shift
-    bounded 3m cargo nextest list --archive-file "$archive/archive.tar.zst" \
+    bounded 3m "$nextest" nextest list --archive-file "$archive/archive.tar.zst" \
         --workspace-remap "$workspace" --run-ignored all --message-format json "$@" > "$archive/$name.json"
 }
 record discover-all archive_list all
 for ((part = 1; part <= parts; part++)); do
     record "discover-lib-$part" archive_list "lib-$part" --partition "hash:$part/$parts"
 done
-record verify-inventory bounded 2m python3 scripts/ci/rust-windows-lib-inventory.py "$archive" "$parts"
+record verify-inventory bounded 2m "$python" scripts/ci/rust-windows-lib-inventory.py "$archive" "$parts"
 cat "$logs/verify-inventory.log"
 if (( status != 0 )); then finish_windows_home "$status"; fi
 
-# Keep the full discovery evidence with the producer's logs. The consumer
-# needs only the ignored policy, names, provenance and executable archive.
+# Keep the full discovery evidence with the producer's logs.
 mv "$archive"/*.json "$archive/cargo-list.txt" "$logs/"
 windows_lib_identity > "$archive/identity.txt"
 bounded 2m rustc -vV > "$archive/rustc.txt"
-(cd "$archive" && sha256sum archive.tar.zst > archive.sha256)
+(cd "$archive" && sha256sum archive.tar.zst > archive.sha256 && sha256sum cargo-nextest.exe > cargo-nextest.sha256)
 finish_windows_home "$status"
