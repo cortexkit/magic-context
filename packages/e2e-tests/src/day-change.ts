@@ -22,6 +22,13 @@ function localDay(now: () => Date): string {
  * returns that result instead. Midnight can pass at most once during a test,
  * so a day change during the second run too throws.
  *
+ * A block may also throw, for example when it compares bytes inline. If it
+ * throws and the day changed during it, the second run's outcome (its result
+ * or its error) is the helper's outcome. If it throws and the day did not
+ * change, the error is rethrown unchanged without a second run. A second run
+ * that throws is rethrown as it is, whether or not the day changed again: its
+ * own error says more than the day-change error would.
+ *
  * `now` is the clock; tests of this helper inject one.
  */
 export async function repeatIfDayChanged<T>(
@@ -30,7 +37,13 @@ export async function repeatIfDayChanged<T>(
 ): Promise<T> {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
         const day = localDay(now);
-        const result = await block();
+        let result: T;
+        try {
+            result = await block();
+        } catch (error) {
+            if (attempt === 2 || localDay(now) === day) throw error;
+            continue;
+        }
         if (localDay(now) === day) return result;
     }
     throw new Error(

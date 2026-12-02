@@ -58,19 +58,25 @@ __setLocalEmbeddingPoolingTestFallback({
 afterAll(() => {
 	const packageDir = process.cwd();
 	const violations: string[] = [];
-	const scan = (directory: string): void => {
+	// The cwd's top-level `target/` holds build output and, on build servers,
+	// other tasks' scratch copies of the source tree with their own test data.
+	// None of it is this run's storage, so a store there is not a leak. Without
+	// this skip a run from the repository root fails on another task's files.
+	// `node_modules/` is skipped at every depth below.
+	const scan = (directory: string, top: boolean): void => {
 		for (const entry of readdirSync(directory, { withFileTypes: true })) {
 			const path = join(directory, entry.name);
 			if (entry.isDirectory()) {
 				if (entry.name === "node_modules" || entry.name === ".git") continue;
+				if (top && entry.name === "target") continue;
 				if (entry.name === "undefined") violations.push(path);
-				scan(path);
+				scan(path, false);
 			} else if (entry.isFile() && entry.name === "context.db") {
 				violations.push(path);
 			}
 		}
 	};
-	scan(packageDir);
+	scan(packageDir, true);
 	if (violations.length > 0) {
 		throw new Error(
 			`Test storage leaked into the package directory:\n${violations.join("\n")}`,
