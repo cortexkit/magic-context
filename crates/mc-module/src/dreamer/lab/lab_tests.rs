@@ -11,6 +11,7 @@ use crate::context_db::ContextDb;
 use crate::dreamer::run::tests::{Client, Ends};
 
 mod facts_tests;
+mod findings_tests;
 mod guidance_tests;
 #[path = "history_tools_tests.rs"]
 mod history_tools;

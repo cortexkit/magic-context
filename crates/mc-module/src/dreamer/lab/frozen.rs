@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
 use crate::search::lab::{HistoryScope, Origin, Timeline};
 
+use super::spec::Finding;
 use super::Spec;
 
 pub(super) fn open(path: &Path) -> Result<Connection, String> {
@@ -53,6 +54,15 @@ struct RelatedMemory {
     workspace: bool,
 }
 
+#[derive(Default)]
+struct Shown {
+    // Keep the original lists' pointers independent of findings, so that
+    // adding a finding cannot change a different judged memory's lists.
+    lists: BTreeMap<i64, i64>,
+    findings: BTreeMap<i64, i64>,
+    findings_under_parent: BTreeMap<i64, i64>,
+}
+
 impl Related {
     pub(super) fn load(spec: &Spec, deadline: Instant) -> Result<Self, String> {
         if spec.related.values().all(Vec::is_empty)
@@ -64,6 +74,10 @@ impl Related {
                 .newer
                 .as_ref()
                 .is_none_or(|newer| newer.values().all(Vec::is_empty))
+            && spec
+                .findings
+                .as_ref()
+                .is_none_or(|findings| findings.values().all(Vec::is_empty))
         {
             return Ok(Self::default());
         }
@@ -78,10 +92,11 @@ impl Related {
                 "SELECT level, owner_id, category, created_at, content FROM memories WHERE id = ?1",
             ).map_err(|e| format!("reading related memories: {e}"))?;
                 for (id, kind) in spec
-                    .related
-                    .values()
-                    .flatten()
-                    .map(|id| (*id, "related"))
+                    .findings
+                    .iter()
+                    .flat_map(|findings| findings.values().flatten())
+                    .map(|finding| (finding.id, "findings"))
+                    .chain(spec.related.values().flatten().map(|id| (*id, "related")))
                     .chain(
                         spec.twins
                             .iter()
@@ -188,29 +203,72 @@ impl Related {
                     .expect("a string is writable");
             } else {
                 first_shown.insert(*id, judged);
-                let RelatedMemory {
-                    category,
-                    created,
-                    content,
-                    workspace: _,
-                } = &self.0[id];
-                let day = chrono::DateTime::from_timestamp_millis(*created)
-                    .map_or_else(|| created.to_string(), |dt| dt.date_naive().to_string());
-                writeln!(text, "#{id} {category} ({day}): {content}")
-                    .expect("a string is writable");
+                let memory = &self.0[id];
+                write!(text, "#{id} ").expect("a string is writable");
+                memory.write_body(text, true);
             }
         }
         text.push('\n');
     }
 
-    fn render_twins(&self, text: &mut String, ids: &[i64], set: &BTreeSet<i64>) {
+    fn render_findings(
+        &self,
+        text: &mut String,
+        parent: i64,
+        findings: &[Finding],
+        set: &BTreeSet<i64>,
+        shown: &mut Shown,
+    ) {
+        if findings.is_empty() {
+            return;
+        }
+        writeln!(text, "What a first reader noticed:").expect("a string is writable");
+        for finding in findings {
+            let id = finding.id;
+            let memory = &self.0[&id];
+            text.push_str("- ");
+            memory.write_label(text, id, set.contains(&id));
+            let kind = finding.kind().expect("validated finding kind");
+            write!(text, " ({}) {kind}", memory.day()).expect("a string is writable");
+            let clause = unquote(finding.clause.trim()).trim();
+            if !clause.is_empty() {
+                text.push_str(": \"");
+                for ch in super::facts::escape_line_breaks(clause).chars() {
+                    if ch.is_control() || matches!(ch, '"' | '\u{2028}' | '\u{2029}') {
+                        text.extend(ch.escape_debug());
+                    } else {
+                        text.push(ch);
+                    }
+                }
+                text.push('"');
+            }
+            let first_parent = *shown.findings.entry(id).or_insert(parent);
+            shown.findings_under_parent.insert(id, first_parent);
+            if first_parent == parent {
+                text.push_str("\n  ");
+                memory.write_body(text, false);
+            } else {
+                write_pointer(text, first_parent);
+            }
+        }
+        text.push('\n');
+    }
+
+    fn render_twins(&self, text: &mut String, ids: &[i64], set: &BTreeSet<i64>, shown: &Shown) {
         if ids.is_empty() {
             return;
         }
         writeln!(text, "Written at the same moment from the same work:")
             .expect("a string is writable");
         for id in ids {
-            Self::write_full(text, *id, &self.0[id], set.contains(id), false);
+            let memory = &self.0[id];
+            memory.write_label(text, *id, set.contains(id));
+            if let Some(first_parent) = shown.findings_under_parent.get(id) {
+                write_pointer(text, *first_parent);
+            } else {
+                text.push(' ');
+                memory.write_body(text, false);
+            }
         }
         text.push('\n');
     }
@@ -222,7 +280,7 @@ impl Related {
         parent: i64,
         ids: &[i64],
         set: &BTreeSet<i64>,
-        first_shown: &mut BTreeMap<i64, i64>,
+        shown: &mut Shown,
     ) {
         if ids.is_empty() {
             return;
@@ -232,36 +290,90 @@ impl Related {
             let in_set = set.contains(id);
             // A pointer to a set memory's own entry would hide the text this
             // memory needs for comparison. Only outside memories get pointers.
-            if !in_set {
-                if let Some(first_parent) = first_shown.get(id) {
-                    writeln!(text, "#{id} (shown under memory {first_parent})")
-                        .expect("a string is writable");
-                    continue;
-                }
-                first_shown.insert(*id, parent);
+            let previous_list = if in_set {
+                None
+            } else if let Some(first_parent) = shown.lists.get(id) {
+                Some(*first_parent)
+            } else {
+                shown.lists.insert(*id, parent);
+                None
+            };
+            let memory = &self.0[id];
+            if let Some(first_parent) = shown.findings_under_parent.get(id) {
+                memory.write_label(text, *id, in_set);
+                write_pointer(text, *first_parent);
+            } else if let Some(first_parent) = previous_list {
+                write!(text, "#{id}").expect("a string is writable");
+                write_pointer(text, first_parent);
+            } else {
+                memory.write_label(text, *id, in_set);
+                text.push(' ');
+                memory.write_body(text, true);
             }
-            Self::write_full(text, *id, &self.0[id], in_set, true);
         }
         text.push('\n');
     }
+}
 
-    fn write_full(text: &mut String, id: i64, memory: &RelatedMemory, in_set: bool, dated: bool) {
-        write!(text, "#{id} ").expect("a string is writable");
+impl RelatedMemory {
+    fn write_label(&self, text: &mut String, id: i64, in_set: bool) {
+        write!(text, "#{id}").expect("a string is writable");
         if in_set {
-            text.push_str("(in your set) ");
-        } else if memory.workspace {
-            text.push_str("(workspace) ");
+            text.push_str(" (in your set)");
+        } else if self.workspace {
+            text.push_str(" (workspace)");
         }
+    }
+
+    fn day(&self) -> String {
+        chrono::DateTime::from_timestamp_millis(self.created).map_or_else(
+            || self.created.to_string(),
+            |dt| dt.date_naive().to_string(),
+        )
+    }
+
+    fn write_body(&self, text: &mut String, dated: bool) {
+        text.push_str(&self.category);
         if dated {
-            let created = memory.created;
-            let day = chrono::DateTime::from_timestamp_millis(created)
-                .map_or_else(|| created.to_string(), |dt| dt.date_naive().to_string());
-            writeln!(text, "{} ({day}): {}", memory.category, memory.content)
-                .expect("a string is writable");
-        } else {
-            writeln!(text, "{}: {}", memory.category, memory.content)
-                .expect("a string is writable");
+            write!(text, " ({})", self.day()).expect("a string is writable");
         }
+        writeln!(text, ": {}", self.content).expect("a string is writable");
+    }
+}
+
+fn write_pointer(text: &mut String, parent: i64) {
+    writeln!(text, " (shown under memory {parent})").expect("a string is writable");
+}
+
+fn unquote(text: &str) -> &str {
+    let mut chars = text.chars();
+    let (Some(open), Some(close)) = (chars.next(), chars.next_back()) else {
+        return text;
+    };
+    if matches!(
+        (open, close),
+        ('"', '"')
+            | ('\'', '\'')
+            | ('`', '`')
+            | ('＂', '＂')
+            | ('＇', '＇')
+            | ('“' | '‟', '”')
+            | ('‘' | '‛', '’')
+            | ('„', '“' | '”')
+            | ('‚', '‘' | '’')
+            | ('«', '»')
+            | ('»', '«')
+            | ('‹', '›')
+            | ('›', '‹')
+            | ('「', '」')
+            | ('『', '』')
+            | ('｢', '｣')
+            | ('❛', '❜')
+            | ('❝', '❞')
+    ) {
+        chars.as_str()
+    } else {
+        text
     }
 }
 
@@ -288,7 +400,7 @@ pub(super) fn memories(
     let mut origins = BTreeMap::new();
     let mut creation_times = BTreeMap::new();
     let mut origins_outside_scope = 0;
-    let mut first_shown = BTreeMap::new();
+    let mut shown = Shown::default();
     let set = spec.memory_ids.iter().copied().collect::<BTreeSet<_>>();
     for &id in &spec.memory_ids {
         let row = memory
@@ -363,12 +475,20 @@ pub(super) fn memories(
         match &spec.twins {
             None => {
                 if let Some(ids) = spec.related.get(&id) {
-                    related.render(&mut text, id, ids, &mut first_shown);
+                    related.render(&mut text, id, ids, &mut shown.lists);
                 }
             }
             Some(twins) => {
+                shown.findings_under_parent.clear();
+                if let Some(findings) = spec
+                    .findings
+                    .as_ref()
+                    .and_then(|findings| findings.get(&id))
+                {
+                    related.render_findings(&mut text, id, findings, &set, &mut shown);
+                }
                 if let Some(ids) = twins.get(&id) {
-                    related.render_twins(&mut text, ids, &set);
+                    related.render_twins(&mut text, ids, &set, &shown);
                 }
                 if let Some(ids) = spec.related.get(&id) {
                     related.render_dated_list(
@@ -377,7 +497,7 @@ pub(super) fn memories(
                         id,
                         ids,
                         &set,
-                        &mut first_shown,
+                        &mut shown,
                     );
                 }
                 if let Some(ids) = spec.newer.as_ref().and_then(|newer| newer.get(&id)) {
@@ -387,7 +507,7 @@ pub(super) fn memories(
                         id,
                         ids,
                         &set,
-                        &mut first_shown,
+                        &mut shown,
                     );
                 }
             }
