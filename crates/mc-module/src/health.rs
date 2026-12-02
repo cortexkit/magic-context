@@ -88,7 +88,22 @@ impl Health {
         let waiting = metrics["replica"]["unsent_count"]
             .as_u64()
             .unwrap_or_default();
-        metrics["memory_sharing"] = json!(self.sharing.headline(waiting));
+        #[cfg(feature = "memory-replica")]
+        let history_unreadable = self
+            .replica
+            .as_deref()
+            .is_some_and(crate::replica::health::Health::join_history_unreadable);
+        #[cfg(not(feature = "memory-replica"))]
+        let history_unreadable = false;
+        // The link can be up while the join gate holds every send because
+        // Entorhinal answers no history read; "on" would hide that.
+        metrics["memory_sharing"] = json!(if history_unreadable
+            && self.sharing == crate::replica::sharing::State::On
+        {
+            crate::replica::sharing::join_history_unreadable_headline(waiting)
+        } else {
+            self.sharing.headline(waiting)
+        });
         metrics["headline"]
             .as_array_mut()
             .expect("headline array")

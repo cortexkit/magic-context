@@ -401,11 +401,14 @@ async fn fleet_join_history_divergence_holds_and_persists_only_on_change() {
         *reader.0.lock().unwrap() = (Some(status_for(&first)), None);
         assert!(!gate.may_use_stream(Some(HUB)).await);
         assert_eq!(report(&reopened), Some(persisted));
-        assert_eq!(writes(&reopened), before);
+        // The only write is the doctor's record that the history could not
+        // be read; the divergence record stays as it was.
+        assert_eq!(writes(&reopened), before + 1);
         *reader.0.lock().unwrap() = (Some(status_for(&first)), Some(vec![first]));
         assert!(gate.may_use_stream(Some(HUB)).await);
         assert_eq!(report(&reopened), None);
-        assert_eq!(writes(&reopened), before + 1);
+        // Both records go: the divergence and the unreadable history.
+        assert_eq!(writes(&reopened), before + 3);
         assert_eq!(reopened.db.join_history.conflict(), None);
     }
 }

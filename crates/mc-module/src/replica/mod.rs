@@ -111,6 +111,8 @@ mod join_return_tests;
 #[cfg(test)]
 mod join_tests;
 #[cfg(test)]
+mod join_unreadable_tests;
+#[cfg(test)]
 mod live_tests;
 #[cfg(test)]
 mod nats_tests;

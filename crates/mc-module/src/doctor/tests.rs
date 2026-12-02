@@ -409,6 +409,47 @@ fn unreadable_journal_reports_only_its_path() {
 }
 
 #[test]
+fn doctor_reports_the_last_recorded_unreadable_join_history_with_waiting_changes() {
+    let f = Fixture::healthy();
+    f.context()
+        .execute(
+            "INSERT INTO schema_migrations_meta (key, value) VALUES ('replica_join_history_unreadable', '1000')",
+            [],
+        )
+        .unwrap();
+    f.context()
+        .execute_batch(
+            "INSERT INTO replica_outbox(kind, local_id, revision, base_revision, change, created_at, state, actor)
+             VALUES ('primer', 1, 1, 0, 'create', 1, 'pending', 'ck-mc'), ('primer', 2, 1, 0, 'create', 1, 'pending', 'ck-mc')",
+        )
+        .unwrap();
+    let findings = f.findings();
+    expect(
+        &findings,
+        "sharing.join_history_unreadable",
+        Severity::Warning,
+    );
+    let finding = findings
+        .iter()
+        .find(|f| f.id().as_str() == "sharing.join_history_unreadable")
+        .unwrap();
+    assert_eq!(
+        finding.summary(),
+        "The module's last recorded observation, since 1970-01-01T00:00:01+00:00: sharing held, Entorhinal's fleet join history unreadable (needs 0.1.105 or later). 2 changes waiting."
+    );
+    f.context()
+        .execute(
+            "DELETE FROM schema_migrations_meta WHERE key = 'replica_join_history_unreadable'",
+            [],
+        )
+        .unwrap();
+    assert!(!f
+        .findings()
+        .iter()
+        .any(|f| f.id().as_str() == "sharing.join_history_unreadable"));
+}
+
+#[test]
 fn memory_sharing_doctor_uses_a_recorded_refusal_not_the_absence_of_a_join() {
     let f = Fixture::healthy();
     let findings = || {
