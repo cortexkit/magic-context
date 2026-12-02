@@ -263,12 +263,21 @@ export function oldRelease(f: Fixture) {
         },
     };
 }
-/** A request as the old release sends it. */
-export async function oldReleasePass(f: Fixture) {
+/**
+ * Lets the work a pass defers to after its request finish, as it does in a
+ * plugin process that lives past the request: the last-good request is saved
+ * that way.
+ */
+export async function settle() {
+    for (let n = 0; n < 3; n++) await new Promise((resolve) => setImmediate(resolve));
+}
+/** A request as the old release sends it; `run` is how the test sends it. */
+export async function oldReleasePass(f: Fixture, run: () => Promise<Pass> = () => f.pass()) {
     if (realOldRelease) {
         await selectRelease(f, true);
         await f.restart();
-        const pass = await f.pass();
+        const pass = await run();
+        await settle();
         await selectRelease(f, false);
         await f.restart();
         return pass;
@@ -277,7 +286,9 @@ export async function oldReleasePass(f: Fixture) {
     // not record what it left out.
     const spy = spyOn(supersession, "recordInstructionsLeftOut").mockReturnValue(true);
     try {
-        return await f.pass();
+        const pass = await run();
+        await settle();
+        return pass;
     } finally {
         spy.mockRestore();
     }

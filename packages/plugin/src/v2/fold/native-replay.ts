@@ -1,6 +1,8 @@
 import { getLastCompartmentEndMessageId } from "../../features/magic-context/compartment-storage";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { readSessionMeta } from "../../features/magic-context/storage-meta-session";
+import { getSlot } from "../../hooks/magic-context/lkg-slot";
+import { loadPersistedLkgSlot } from "../../hooks/magic-context/lkg-persist";
 import { HEAD_IDS } from "../hooks/payload";
 import type { SessionContext, V2Context, V2Message } from "../hooks/types";
 import {
@@ -174,25 +176,19 @@ interface FloorCoverage {
  * without the covered-row coordinate, as 0.49.95 and 0.49.96 wrote every
  * record. Served natively, such a record hides every system row through its
  * floor and the rows it retires; through the managed-history fallback, only
- * the rows it retires. A record that no longer names the latest completed
- * checkpoint (`checkpointID`) is taken as served natively. Undefined for a
- * record with the coordinate, and for a floor before the first row, which
- * hides nothing.
+ * the rows it retires. Undefined for a record with the coordinate, and for a
+ * floor before the first row, which hides nothing.
  */
 function legacyLeftOut(
     record: AdmissionV3,
-    checkpointID: string | undefined,
     served: "native" | "fallback",
 ): InstructionsLeftOut | undefined {
     const replay = record.replay;
     if (replay.reclaimCoveredInstructionsThrough !== undefined || replay.floor.after < 0)
         return undefined;
     const retired = replay.retiredInstructionThrough ?? -1;
-    const native =
-        served === "native" ||
-        (checkpointID !== undefined && record.proof.admissionID !== checkpointID);
     return {
-        through: native ? Math.max(replay.floor.after, retired) : retired,
+        through: served === "native" ? Math.max(replay.floor.after, retired) : retired,
         ids: [...(replay.retiredInstructionIDs ?? [])],
     };
 }
@@ -361,13 +357,12 @@ export class NativeFoldReplay {
      *
      * Once a sent request is recorded, that record decides; the checkpoint
      * record can only add the rows a natively served pass leaves out of the
-     * very request it sends. Before that, the value comes from the record,
-     * also when the record no longer names the latest completed checkpoint
-     * (taken as served natively). A record with the coordinate, a missing or
-     * unreadable one, and one from another host database file leave nothing
-     * out this way: every row they leave out was recorded as retired on the
-     * permitted pass that left it out. What this pass adds is recorded by
-     * commitPassLeftOut once the pass is sent.
+     * very request it sends. Before that, the value is what the old release's
+     * own next request would have left out (see `legacyPath`). A record with
+     * the coordinate, a missing or unreadable one, and one from another host
+     * database file leave nothing out this way: every row they leave out was
+     * recorded as retired on the permitted pass that left it out. What this
+     * pass adds is recorded by commitPassLeftOut once the pass is sent.
      */
     async leftOutForPass(
         sessionID: string,
@@ -377,15 +372,104 @@ export class NativeFoldReplay {
     ): Promise<InstructionsLeftOut | undefined> {
         const stored = instructionsLeftOut(this.storage.db, sessionID);
         const record = await this.passRecord(sessionID, reader);
-        const legacy =
-            record?.proof.sourceDigest === foldDigest(reader.hostIdentity())
-                ? legacyLeftOut(record, cut.id, served)
-                : undefined;
-        const sent = served === "native" && record?.proof.admissionID === cut.id;
-        if (!legacy || (stored && !sent)) return stored;
+        if (!record || record.proof.sourceDigest !== foldDigest(reader.hostIdentity()))
+            return stored;
+        if (stored && served !== "native") return stored;
+        const legacy = legacyLeftOut(
+            record,
+            stored ? "native" : this.legacyPath(sessionID, record, cut, reader, served),
+        );
+        if (!legacy) return stored;
         const value = mergeInstructionsLeftOut(stored, legacy);
         if (raisesInstructionsLeftOut(stored, legacy)) this.passLeftOut.set(sessionID, value);
         return value;
+    }
+
+    /**
+     * The path the old release's next request would have taken over `record`
+     * in the state this code sees, when nothing this release sent is recorded
+     * yet. The old release served a record natively only while it named the
+     * latest completed checkpoint and its proof held (the same checks admits()
+     * makes); otherwise it rebuilt the request from managed history, which
+     * sends the summary-covered rows. A natively served pass of this code is
+     * that case. When the rule says managed history, the request the old
+     * release last sent can still show that it left the covered rows out: its
+     * checkpoint state can have changed after it (a checkpoint that failed
+     * or is still running), and then that request decides.
+     */
+    private legacyPath(
+        sessionID: string,
+        record: AdmissionV3,
+        cut: StoreRow<"compaction"> | undefined,
+        reader: V2StoreReader,
+        served?: "native" | "fallback",
+    ): "native" | "fallback" {
+        if (served === "native") return "native";
+        if (served === undefined && cut && this.oldReleaseAdmits(sessionID, record, cut, reader))
+            return "native";
+        return this.savedRequestCarriedCovered(sessionID, record, reader) === false
+            ? "native"
+            : "fallback";
+    }
+
+    /** Whether the old release would have replayed `record` natively for `cut`. */
+    private oldReleaseAdmits(
+        sessionID: string,
+        record: AdmissionV3,
+        cut: StoreRow<"compaction">,
+        reader: V2StoreReader,
+    ): boolean {
+        return (
+            isLocalCheckpoint(cut) &&
+            record.proof.admissionID === cut.id &&
+            record.proof.sourceDigest === foldDigest(reader.hostIdentity()) &&
+            record.proof.summaryDigest === foldDigest(cut.data.summary ?? "") &&
+            validFloor(reader, sessionID, record.replay.floor) &&
+            this.floorCovered(
+                sessionID,
+                record.replay.floor,
+                this.historyCoverage(sessionID, reader),
+                record.replay,
+            ) &&
+            record.proof.historyDigest ===
+                historyDigest(reader, sessionID, cut.seq - 1, record.replay.floor.after)
+        );
+    }
+
+    /**
+     * Whether the last request saved for the session carried system rows at
+     * or before the floor of `record`: true or false when it can tell,
+     * undefined when it cannot. A saved request names system rows only by
+     * position, so it counts them: before its first conversation row, a
+     * request served natively holds exactly the system rows between the floor
+     * and that row that the record does not retire; one rebuilt from managed
+     * history also holds the covered rows in front of them. A saved request
+     * whose first conversation row is not after the floor predates the record.
+     */
+    private savedRequestCarriedCovered(
+        sessionID: string,
+        record: AdmissionV3,
+        reader: V2StoreReader,
+    ): boolean | undefined {
+        let slot: ReturnType<typeof getSlot>;
+        try {
+            slot = getSlot(sessionID) ?? loadPersistedLkgSlot(this.storage.db, sessionID);
+        } catch {
+            return undefined;
+        }
+        if (!slot) return undefined;
+        const first = slot.inputIdSeq.findIndex((id) => !id.startsWith("\0"));
+        if (first < 0 || !slot.inputIdSeq.slice(0, first).every((id) => id.startsWith("\0mc-system:")))
+            return undefined;
+        const seq = reader.sequenceForId(sessionID, slot.inputIdSeq[first]!);
+        const floor = record.replay.floor.after;
+        if (seq === undefined || seq <= floor) return undefined;
+        const retired = instructionRetirement(record.replay);
+        const between = reader
+            .instructionRowsThrough(sessionID, seq - 1)
+            .filter((row) => row.seq > floor && !retired(row)).length;
+        if (first === between) return false;
+        return first > between ? true : undefined;
     }
 
     /** Records what this sent pass left out because of an old checkpoint record. */
@@ -420,22 +504,27 @@ export class NativeFoldReplay {
     /**
      * Before a record of this release replaces `previous`, a record without
      * the covered-row coordinate, remember what `previous` leaves out of the
-     * request, unless a sent request already recorded it. No request of this
-     * release was recorded, so the rows are taken as the native path left them
-     * out: the path the old release took unless the record's summary proof was
-     * invalid. False when it cannot be remembered; the caller then keeps
-     * `previous`, whose rows the next pass can still work out from it.
+     * request, unless a sent request already recorded it: what a pass in
+     * progress worked out, or else what the old release's next request would
+     * have left out (see `legacyPath`). False when it cannot be remembered;
+     * the caller then keeps `previous`, whose rows the next pass can still
+     * work out from it.
      */
     private rememberLegacyLeftOut(
         sessionID: string,
         previous: AdmissionV3 | undefined,
-        source: string,
+        reader: V2StoreReader,
     ): boolean {
-        if (!previous || previous.proof.sourceDigest !== foldDigest(source)) return true;
-        // A pass in progress already worked out what its request leaves out.
+        if (!previous || previous.proof.sourceDigest !== foldDigest(reader.hostIdentity()))
+            return true;
+        if (instructionsLeftOut(this.storage.db, sessionID)) return true;
         const leftOut =
-            this.passLeftOut.get(sessionID) ?? legacyLeftOut(previous, undefined, "native");
-        if (!leftOut || instructionsLeftOut(this.storage.db, sessionID)) return true;
+            this.passLeftOut.get(sessionID) ??
+            legacyLeftOut(
+                previous,
+                this.legacyPath(sessionID, previous, reader.latestCompaction(sessionID), reader),
+            );
+        if (!leftOut) return true;
         try {
             return recordInstructionsLeftOut(this.storage.db, sessionID, leftOut);
         } catch {
@@ -1815,7 +1904,7 @@ export class NativeFoldReplay {
                     const payload = encodeAdmissionV3(value);
                     // The refreshed record carries the covered-row coordinate;
                     // what a record without it left out must outlive it.
-                    if (!this.rememberLegacyLeftOut(draft.sessionID, saved, identity)) {
+                    if (!this.rememberLegacyLeftOut(draft.sessionID, saved, reader)) {
                         this.report(
                             draft.sessionID,
                             "admission refresh skipped: the instruction rows an older checkpoint record left out could not be recorded",
@@ -1929,7 +2018,7 @@ export class NativeFoldReplay {
                 !this.rememberLegacyLeftOut(
                     draft.sessionID,
                     await this.readV3(draft.sessionID),
-                    source,
+                    reader,
                 )
             ) {
                 this.report(
