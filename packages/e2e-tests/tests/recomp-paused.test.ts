@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { readRawSessionMessageIdOrdinalsFromDb } from "../../plugin/src/hooks/magic-context/read-session-raw";
 import { MagicContextRpcClient } from "../../plugin/src/shared/rpc-client";
 import { TestHarness } from "../src/harness";
+import { repeatIfDayChanged } from "../src/day-change";
 import { buildMockHistorianPayload, findHistorianOrdinalRange } from "../src/mock-historian";
 import { PiTestHarness } from "../src/pi-harness";
 import { childEnv, resolvePiHostInvocation } from "../src/pi-runner/spawn";
@@ -192,53 +193,65 @@ forEachHost(import.meta.url, "recomp pause and resume", (host) => {
                 expect(requests[0]?.rawBody).toBeString();
                 return requests[0]!.rawBody!;
             };
-            const control = await build();
-            assertIsolated(h);
-            const expected = await capture(control);
-            if (h instanceof PiTestHarness) await h.newSession();
-            const exercised = await build();
-            const before = snapshot(h, exercised);
-            const piMarker = async () => {
-                if (!(h instanceof PiTestHarness)) return [];
-                const state = await h.getState();
-                if (!state.sessionFile) throw new Error("Pi session journal not found");
-                return readFileSync(state.sessionFile, "utf8")
-                    .split("\n")
-                    .filter((line) => line.includes('"type":"compaction"'));
-            };
-            const ocMarker = () => {
-                if (!(h instanceof TestHarness)) return [];
-                const db = openTestDb(join(h.dataDir, "opencode", "opencode.db"), {
-                    readonly: true,
-                });
-                try {
-                    return db
-                        .prepare(
-                            "SELECT data FROM part WHERE session_id = ? AND json_extract(data, '$.type') = 'compaction' ORDER BY id",
-                        )
-                        .all(exercised);
-                } finally {
-                    db.close();
-                }
-            };
-            const piBefore = await piMarker();
-            const ocBefore = ocMarker();
-            phase = "pause";
-            const paused = await recomp(exercised, "Paused");
-            expect(paused).toContain("published=false");
-            expect(paused).toContain(
-                `Your current history is unchanged. Run /ctx-recomp again to continue from message ${stagedEnd + 1}.`,
-            );
-            expect(snapshot(h, exercised)).toEqual(before);
-            expect(await piMarker()).toEqual(piBefore);
-            expect(ocMarker()).toEqual(ocBefore);
-            expect(
-                h
-                    .contextDb()
-                    .prepare("SELECT end_message FROM recomp_compartments WHERE session_id = ?")
-                    .all(exercised),
-            ).toEqual([{ end_message: stagedEnd }]);
-            expect(await capture(exercised)).toBe(expected);
+            // OpenCode 1 freezes its "Today's date" system line per session at the
+            // session's first request, so the control and the exercised session
+            // compare only when both were built on one day. Each run builds two new
+            // sessions, so a repeat is a clean run.
+            let built = 0;
+            const { expected, exercised, probed } = await repeatIfDayChanged(async () => {
+                if (built++ > 0 && h instanceof PiTestHarness) await h.newSession();
+                phase = "build";
+                stagedEnd = 0;
+                histories.length = 0;
+                const control = await build();
+                assertIsolated(h);
+                const expected = await capture(control);
+                if (h instanceof PiTestHarness) await h.newSession();
+                const exercised = await build();
+                const before = snapshot(h, exercised);
+                const piMarker = async () => {
+                    if (!(h instanceof PiTestHarness)) return [];
+                    const state = await h.getState();
+                    if (!state.sessionFile) throw new Error("Pi session journal not found");
+                    return readFileSync(state.sessionFile, "utf8")
+                        .split("\n")
+                        .filter((line) => line.includes('"type":"compaction"'));
+                };
+                const ocMarker = () => {
+                    if (!(h instanceof TestHarness)) return [];
+                    const db = openTestDb(join(h.dataDir, "opencode", "opencode.db"), {
+                        readonly: true,
+                    });
+                    try {
+                        return db
+                            .prepare(
+                                "SELECT data FROM part WHERE session_id = ? AND json_extract(data, '$.type') = 'compaction' ORDER BY id",
+                            )
+                            .all(exercised);
+                    } finally {
+                        db.close();
+                    }
+                };
+                const piBefore = await piMarker();
+                const ocBefore = ocMarker();
+                phase = "pause";
+                const paused = await recomp(exercised, "Paused");
+                expect(paused).toContain("published=false");
+                expect(paused).toContain(
+                    `Your current history is unchanged. Run /ctx-recomp again to continue from message ${stagedEnd + 1}.`,
+                );
+                expect(snapshot(h, exercised)).toEqual(before);
+                expect(await piMarker()).toEqual(piBefore);
+                expect(ocMarker()).toEqual(ocBefore);
+                expect(
+                    h
+                        .contextDb()
+                        .prepare("SELECT end_message FROM recomp_compartments WHERE session_id = ?")
+                        .all(exercised),
+                ).toEqual([{ end_message: stagedEnd }]);
+                return { expected, exercised, probed: await capture(exercised) };
+            });
+            expect(probed).toBe(expected);
 
             phase = "resume";
             histories.length = 0;
@@ -343,77 +356,86 @@ forEachHost(import.meta.url, "recomp pause and resume", (host) => {
                     ),
                 };
             };
-            const control = await seed(false);
-            const capture = async (session: string) => {
-                const from = harness.mock.requests().length;
-                await harness.sendPrompt(session, probe);
-                const requests = harness.mock
-                    .requests()
-                    .slice(from)
-                    .filter(
-                        ({ body }) =>
-                            body.model !== historianModel && JSON.stringify(body).includes(probe),
-                    );
-                expect(requests).toHaveLength(1);
-                expect(requests[0]?.rawBody).toBeString();
-                return requests[0]!.rawBody;
-            };
-            assertIsolated(harness);
-            await harness.restart();
-            assertIsolated(harness);
-            const expected = await capture(control.session);
-            if (harness instanceof PiTestHarness) await harness.newSession();
-            const rebuilt = await seed(true);
-            await harness.restart();
-            assertIsolated(harness);
-            const before = snapshot(harness, rebuilt.session);
-            const from = harness.mock.requests().length;
-            if (harness instanceof PiTestHarness) {
-                await harness.invokeExtensionCommand("ctx-recomp");
-                await harness.invokeExtensionCommand("ctx-recomp");
-            } else {
-                const rpc = new MagicContextRpcClient(
-                    join(harness.dataDir, "cortexkit", "magic-context"),
-                    harness.workdir,
-                );
-                expect((await rpc.call("recomp", { sessionId: rebuilt.session })).ok).toBe(true);
-            }
-            const outcome = await harness.waitFor(
-                () => {
-                    return readFileSync(hostLog(harness), "utf8")
-                        .split("\n")
-                        .find(
-                            (line) =>
-                                line.includes(rebuilt.session) && line.includes("recomp finished"),
+            // OpenCode 1 freezes its "Today's date" system line per session at the
+            // session's first request, so the control and the rebuilt session
+            // compare only when both were seeded on one day. Each run seeds two new
+            // sessions, so a repeat is a clean run.
+            let seeded = 0;
+            const { expected, rebuilt, probed } = await repeatIfDayChanged(async () => {
+                if (seeded++ > 0 && harness instanceof PiTestHarness) await harness.newSession();
+                const control = await seed(false);
+                const capture = async (session: string) => {
+                    const from = harness.mock.requests().length;
+                    await harness.sendPrompt(session, probe);
+                    const requests = harness.mock
+                        .requests()
+                        .slice(from)
+                        .filter(
+                            ({ body }) =>
+                                body.model !== historianModel && JSON.stringify(body).includes(probe),
                         );
-                },
-                { label: `recomp noise-tail ${kind}` },
-            );
-            console.log(outcome);
-            expect(harness.mock.requests().slice(from)).toEqual([]);
-            if (aligned) {
-                expect(outcome).toContain(
-                    "recomp finished (published=true): ## Magic Recomp — Complete",
+                    expect(requests).toHaveLength(1);
+                    expect(requests[0]?.rawBody).toBeString();
+                    return requests[0]!.rawBody;
+                };
+                assertIsolated(harness);
+                await harness.restart();
+                assertIsolated(harness);
+                const expected = await capture(control.session);
+                if (harness instanceof PiTestHarness) await harness.newSession();
+                const rebuilt = await seed(true);
+                await harness.restart();
+                assertIsolated(harness);
+                const before = snapshot(harness, rebuilt.session);
+                const from = harness.mock.requests().length;
+                if (harness instanceof PiTestHarness) {
+                    await harness.invokeExtensionCommand("ctx-recomp");
+                    await harness.invokeExtensionCommand("ctx-recomp");
+                } else {
+                    const rpc = new MagicContextRpcClient(
+                        join(harness.dataDir, "cortexkit", "magic-context"),
+                        harness.workdir,
+                    );
+                    expect((await rpc.call("recomp", { sessionId: rebuilt.session })).ok).toBe(true);
+                }
+                const outcome = await harness.waitFor(
+                    () => {
+                        return readFileSync(hostLog(harness), "utf8")
+                            .split("\n")
+                            .find(
+                                (line) =>
+                                    line.includes(rebuilt.session) && line.includes("recomp finished"),
+                            );
+                    },
+                    { label: `recomp noise-tail ${kind}` },
                 );
-                expect(outcome).toContain(
-                    `Kept 1 existing history block through message ${rebuilt.tail.endMessage}.`,
-                );
-            } else {
-                expect(outcome).toContain(
-                    "recomp finished (published=false): ## Magic Recomp — Failed",
-                );
-                expect(outcome).toContain(
-                    "The unfinished rebuild was discarded. Your current history is unchanged.",
-                );
-                expect(snapshot(harness, rebuilt.session)).toEqual(before);
-            }
-            expect(
-                harness
-                    .contextDb()
-                    .prepare("SELECT 1 FROM recomp_compartments WHERE session_id = ?")
-                    .all(rebuilt.session),
-            ).toEqual([]);
-            expect(await capture(rebuilt.session)).toBe(expected);
+                console.log(outcome);
+                expect(harness.mock.requests().slice(from)).toEqual([]);
+                if (aligned) {
+                    expect(outcome).toContain(
+                        "recomp finished (published=true): ## Magic Recomp — Complete",
+                    );
+                    expect(outcome).toContain(
+                        `Kept 1 existing history block through message ${rebuilt.tail.endMessage}.`,
+                    );
+                } else {
+                    expect(outcome).toContain(
+                        "recomp finished (published=false): ## Magic Recomp — Failed",
+                    );
+                    expect(outcome).toContain(
+                        "The unfinished rebuild was discarded. Your current history is unchanged.",
+                    );
+                    expect(snapshot(harness, rebuilt.session)).toEqual(before);
+                }
+                expect(
+                    harness
+                        .contextDb()
+                        .prepare("SELECT 1 FROM recomp_compartments WHERE session_id = ?")
+                        .all(rebuilt.session),
+                ).toEqual([]);
+                return { expected, rebuilt, probed: await capture(rebuilt.session) };
+            });
+            expect(probed).toBe(expected);
             if (aligned) {
                 await expectNoLegacyAfterCarry(harness, rebuilt.session);
                 expect(

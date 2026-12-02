@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { Database } from "../../../plugin/src/shared/sqlite";
 import { CHECKPOINT_NOTE } from "../../../plugin/src/v2/fold/summary";
+import { repeatIfDayChanged } from "../../src/day-change";
 import { MockProvider } from "../../src/mock-provider/server";
 import {
     inspectOpenFiles,
@@ -97,88 +98,94 @@ test("OpenCode 2 checkpoints store the note while every request stays byte-ident
         ).id;
         await host!.stopHost();
         cpSync(fixture.root, snapshot, { recursive: true });
-        const wire: Record<Branch, string[]> = { control: [], automatic: [], manual: [] };
-        for (const branch of ["control", "automatic", "manual"] as const) {
-            rmSync(fixture.root, { recursive: true, force: true });
-            cpSync(snapshot, fixture.root, { recursive: true });
-            // Only the automatic branch lets the idle policy nominate a checkpoint.
-            fixture.env.MC_OC2_HOST_FOLD_ROWS = branch === "automatic" ? "1" : "0";
-            mock.script(
-                TURNS.map((_, n) => ({
-                    openaiOutput: [
-                        {
-                            type: "message",
-                            id: `msg_checkpoint_note_turn_${n}`,
-                            role: "assistant",
-                            content: [
-                                {
-                                    type: "output_text",
-                                    text: "deterministic reply",
-                                    annotations: [],
-                                    logprobs: [],
-                                },
-                            ],
-                        },
-                    ],
-                    usage: { input_tokens: 100, output_tokens: 10 },
-                })),
-            );
-            client = await boot();
-            for (const [index, text] of TURNS.entries()) {
-                if (index === 2) {
-                    // Every branch idles past the cache lifetime, so all three
-                    // serve the next turn from the same clock state.
-                    const idleUntil = Date.now() + TTL_MS + 1500;
-                    if (branch === "manual") {
-                        await client.session.compact({ sessionID });
-                        await client.session.wait(
-                            { sessionID },
-                            { signal: AbortSignal.timeout(60000) },
-                        );
+        // OpenCode 2 adds a "Today's date is now" message to the first request
+        // of a new calendar day, so the branches compare only when all three ran
+        // on one day. Each branch starts from the snapshot, so a repeat is clean.
+        const wire = await repeatIfDayChanged(async () => {
+            const served: Record<Branch, string[]> = { control: [], automatic: [], manual: [] };
+            for (const branch of ["control", "automatic", "manual"] as const) {
+                rmSync(fixture.root, { recursive: true, force: true });
+                cpSync(snapshot, fixture.root, { recursive: true });
+                // Only the automatic branch lets the idle policy nominate a checkpoint.
+                fixture.env.MC_OC2_HOST_FOLD_ROWS = branch === "automatic" ? "1" : "0";
+                mock.script(
+                    TURNS.map((_, n) => ({
+                        openaiOutput: [
+                            {
+                                type: "message",
+                                id: `msg_checkpoint_note_turn_${n}`,
+                                role: "assistant",
+                                content: [
+                                    {
+                                        type: "output_text",
+                                        text: "deterministic reply",
+                                        annotations: [],
+                                        logprobs: [],
+                                    },
+                                ],
+                            },
+                        ],
+                        usage: { input_tokens: 100, output_tokens: 10 },
+                    })),
+                );
+                client = await boot();
+                for (const [index, text] of TURNS.entries()) {
+                    if (index === 2) {
+                        // Every branch idles past the cache lifetime, so all three
+                        // serve the next turn from the same clock state.
+                        const idleUntil = Date.now() + TTL_MS + 1500;
+                        if (branch === "manual") {
+                            await client.session.compact({ sessionID });
+                            await client.session.wait(
+                                { sessionID },
+                                { signal: AbortSignal.timeout(60000) },
+                            );
+                        }
+                        while (Date.now() < idleUntil) await Bun.sleep(100);
+                        if (branch === "automatic") {
+                            const deadline = Date.now() + 30000;
+                            while (
+                                !checkpoints(sessionID).some((row) => row.status === "completed") &&
+                                Date.now() < deadline
+                            )
+                                await Bun.sleep(100);
+                        }
                     }
-                    while (Date.now() < idleUntil) await Bun.sleep(100);
-                    if (branch === "automatic") {
-                        const deadline = Date.now() + 30000;
-                        while (
-                            !checkpoints(sessionID).some((row) => row.status === "completed") &&
-                            Date.now() < deadline
-                        )
-                            await Bun.sleep(100);
+                    if (index === 3) {
+                        await host!.stopHost();
+                        client = await boot();
                     }
+                    const offset = mock.requests().length;
+                    await client.session.prompt({ sessionID, text });
+                    await client.session.wait({ sessionID }, { signal: AbortSignal.timeout(60000) });
+                    const requests = mock.requests().slice(offset);
+                    expect(requests.length).toBe(1);
+                    served[branch].push(requests[0]!.rawBody!);
                 }
-                if (index === 3) {
-                    await host!.stopHost();
-                    client = await boot();
+                const stored = checkpoints(sessionID);
+                evidence[branch] = {
+                    checkpoints: stored.map((row) => ({
+                        status: row.status,
+                        reason: row.reason,
+                        summary: row.summary,
+                    })),
+                    requests: served[branch].map((body) => ({
+                        bytes: Buffer.byteLength(body),
+                        sha256: createHash("sha256").update(body).digest("hex"),
+                    })),
+                };
+                if (branch === "control") expect(stored).toEqual([]);
+                else {
+                    const completed = stored.filter((row) => row.status === "completed");
+                    expect(completed).toHaveLength(1);
+                    expect(completed[0]!.summary).toBe(CHECKPOINT_NOTE);
+                    if (branch === "manual") expect(completed[0]!.reason).toBe("manual");
                 }
-                const offset = mock.requests().length;
-                await client.session.prompt({ sessionID, text });
-                await client.session.wait({ sessionID }, { signal: AbortSignal.timeout(60000) });
-                const requests = mock.requests().slice(offset);
-                expect(requests.length).toBe(1);
-                wire[branch].push(requests[0]!.rawBody!);
+                for (const body of served[branch]) expect(body).not.toContain(CHECKPOINT_NOTE);
+                await host!.stopHost();
             }
-            const stored = checkpoints(sessionID);
-            evidence[branch] = {
-                checkpoints: stored.map((row) => ({
-                    status: row.status,
-                    reason: row.reason,
-                    summary: row.summary,
-                })),
-                requests: wire[branch].map((body) => ({
-                    bytes: Buffer.byteLength(body),
-                    sha256: createHash("sha256").update(body).digest("hex"),
-                })),
-            };
-            if (branch === "control") expect(stored).toEqual([]);
-            else {
-                const completed = stored.filter((row) => row.status === "completed");
-                expect(completed).toHaveLength(1);
-                expect(completed[0]!.summary).toBe(CHECKPOINT_NOTE);
-                if (branch === "manual") expect(completed[0]!.reason).toBe("manual");
-            }
-            for (const body of wire[branch]) expect(body).not.toContain(CHECKPOINT_NOTE);
-            await host!.stopHost();
-        }
+            return served;
+        });
         console.log(
             `CHECKPOINT_NOTE_EVIDENCE ${JSON.stringify({ version: process.env.MC_E2E_OPENCODE2_VERSION, root: fixture.root, evidence })}`,
         );

@@ -1,4 +1,5 @@
 import { openTestDb } from "../../src/test-db";
+import { repeatIfDayChanged } from "../../src/day-change";
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import {
@@ -365,10 +366,8 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
         // sends on a new calendar day. The two arms below are comparable only if
         // both ran on the same day, so a run that crosses midnight repeats them.
         // Each arm starts from the saved stores, so a repeat is a clean run.
-        let mainBodies: string[] = [];
-        for (let attempt = 0; ; attempt += 1) {
-            const day = new Date().toDateString();
-            mainBodies = [];
+        const mainBodies = await repeatIfDayChanged(async () => {
+            const bodies: string[] = [];
             for (const side of [false, true]) {
                 assertStoresClosed([dbPath, hostDb], f.root, `before-restore-${side}`);
                 for (const { path, bytes } of saved) {
@@ -455,20 +454,18 @@ test("OpenCode 2 generate serves managed bytes without writes and preserves repl
                             ),
                         );
                     expect(main).toHaveLength(1);
-                    mainBodies.push(JSON.stringify(main[0]!.body));
+                    bodies.push(JSON.stringify(main[0]!.body));
                     writeFileSync(
                         join(f.root, `counterfactual-${side}.json`),
-                        mainBodies.at(-1)!,
+                        bodies.at(-1)!,
                     );
                 } finally {
                     await arm.stop();
                     closeDatabase();
                 }
             }
-            if (new Date().toDateString() === day) break;
-            // Midnight can pass once during a test of this length, not twice.
-            expect(attempt).toBe(0);
-        }
+            return bodies;
+        });
         expect(mainBodies[1]).toBe(mainBodies[0]);
         console.info(
             "next main provider body byte-identical with and without generate",
