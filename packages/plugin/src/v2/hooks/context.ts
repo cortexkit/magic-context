@@ -198,6 +198,8 @@ import { createV2RustCompactionMarkerStrategy, trimToRecordedBoundary } from "..
 import { rememberHostMedia } from "../fold/host-media";
 import { HostFoldIdle, publishedHistoryCanRide } from "../fold/idle";
 import {
+    type InstructionsLeftOut,
+    isLeftOutInstruction,
     reclaimInstructionRows,
     retiredLiveInstructionIDs,
     type SupersessionRow,
@@ -713,8 +715,6 @@ interface V2ContextPass {
     refused: boolean;
     checkpointSequence?: number;
     checkpointCoveredThrough?: number;
-    /** The checkpoint whose required rebuild this pass carries, if any. */
-    instructionRebuildCheckpointID?: string;
     storageNoticeWake?: boolean;
     recoveredCheckpointID?: string;
     nativeReplayCheckpointID?: string;
@@ -2753,15 +2753,16 @@ async function setupContext(
         sessionID: string,
         reader: V2StoreReader,
         messages: V2Message[],
+        leftOut?: InstructionsLeftOut,
     ) => {
-        const retired = await nativeFoldReplay?.instructionRetirement(sessionID, reader);
-        if (!retired) return messages;
+        const recorded = await nativeFoldReplay?.instructionRetirement(sessionID, reader);
+        if (!recorded) return messages;
         if (db) {
             foldedInstructionIDs.set(
                 sessionID,
                 new Set(
                     [...retiredLiveInstructionIDs(db, sessionID)].filter((id) =>
-                        retired({
+                        recorded({
                             type: "system",
                             id,
                             seq: reader.sequenceForId(sessionID, id) ?? Infinity,
@@ -2770,6 +2771,10 @@ async function setupContext(
                 ),
             );
         }
+        // Every restore path ends here, so a row an old checkpoint record left
+        // out of a sent request stays out whichever path rebuilt this one.
+        const retired = (row: { type: string; id: string; seq: number }) =>
+            recorded(row) || isLeftOutInstruction(leftOut, row);
         return messages.filter((message) => {
             const id = nativeRowID(message);
             return (
@@ -2964,7 +2969,10 @@ async function setupContext(
         );
         if (coveredThrough === undefined) return merged;
         const present = new Set(merged.map(nativeRowID));
-        const retired = await nativeFoldReplay?.instructionRetirement(draft.sessionID, reader);
+        const retired = await nativeFoldReplay?.admittedInstructionRetirement(
+            draft.sessionID,
+            reader,
+        );
         return [
             ...coveredInstructionRows(
                 reader,
@@ -3357,6 +3365,7 @@ async function setupContext(
                         // it off nothing is restored after a host checkpoint, and
                         // Magic Context never resends its last successfully served
                         // request in that mode, so this path isn't reached.
+                        let served: "native" | "fallback" | undefined;
                         if (!compactionOff && localCut && incoming && replayDb) {
                             const admission = nativeFoldReplay
                                 ? await nativeFoldReplay.replayAdmission(
@@ -3366,6 +3375,7 @@ async function setupContext(
                                   )
                                 : "legacy";
                             if (admission === undefined) return undefined;
+                            served = admission === "native" ? "native" : "fallback";
                             if (admission === "native" && nativeFoldReplay) {
                                 const restored = await nativeFoldReplay.projectReplay({
                                     sessionID: draft.sessionID,
@@ -3402,6 +3412,14 @@ async function setupContext(
                             draft.sessionID,
                             reader,
                             messages,
+                            localCut && served
+                                ? await nativeFoldReplay?.leftOutForPass(
+                                      draft.sessionID,
+                                      localCut,
+                                      reader,
+                                      served,
+                                  )
+                                : undefined,
                         );
                         times = readTimes(reader, messages);
                     }
@@ -3639,33 +3657,6 @@ async function setupContext(
                         "boundary_repair",
                     );
                 }
-                if (!rustModeModuleClient && cut) {
-                    pass.checkpointCoveredThrough =
-                        await nativeFoldReplay?.coveredInstructionReclaimBoundary(
-                            draft.sessionID,
-                            cut,
-                            reader,
-                        );
-                    // The checkpoint replaced a record that could not say which
-                    // covered instruction rows the last request carried. Rebuild
-                    // with the proof a manual /compact gives, until a permitted
-                    // pass is served; a refused pass puts the request back.
-                    if (
-                        pass.checkpointCoveredThrough !== undefined &&
-                        (await nativeFoldReplay?.instructionRebuildDue(draft.sessionID, cut))
-                    ) {
-                        pass.instructionRebuildCheckpointID = cut.id;
-                        noteHostCheckpointCommit(draft.sessionID, {
-                            changed: true,
-                            previousCoverage: null,
-                        });
-                        requestPendingMaterialization(
-                            pendingMaterializationSessions,
-                            draft.sessionID,
-                            "host_compaction",
-                        );
-                    }
-                }
                 // Provider-native windows have already been selected by the host for
                 // this model. They need not carry the checkpoint id and must not be
                 // replaced with locally reconstructed history.
@@ -3789,8 +3780,19 @@ async function setupContext(
                         "host_history_change",
                     );
                 }
+                if (!rustModeModuleClient && cut)
+                    pass.checkpointCoveredThrough =
+                        await nativeFoldReplay?.coveredInstructionReclaimBoundary(
+                            draft.sessionID,
+                            cut,
+                            reader,
+                        );
+                // Which path rebuilt the rows before the checkpoint, for the
+                // instruction rows an old checkpoint record left out.
+                let served: "native" | "fallback" | undefined;
                 if (cut && incoming && nativeRestored) {
                     pass.restoredAfterSummaryId = nativeRestoredAfterSummaryId;
+                    served = "native";
                     draft.messages.splice(
                         0,
                         draft.messages.length,
@@ -3851,6 +3853,7 @@ async function setupContext(
                                 "v2 host fold: note checkpoint without a recorded head; serving restored history",
                             );
                     }
+                    served = "fallback";
                     draft.messages.splice(
                         0,
                         draft.messages.length,
@@ -3880,6 +3883,14 @@ async function setupContext(
                     draft.sessionID,
                     reader,
                     draft.messages,
+                    !rustModeModuleClient && cut && served
+                        ? await nativeFoldReplay?.leftOutForPass(
+                              draft.sessionID,
+                              cut,
+                              reader,
+                              served,
+                          )
+                        : undefined,
                 );
                 messageTimes = readTimes(reader, draft.messages);
             } finally {
@@ -4366,22 +4377,6 @@ async function setupContext(
                 ) {
                     await nativeFoldReplay?.commitLegacyUpgrade(draft.sessionID, true);
                     await nativeFoldReplay?.commitEditedAdmission(draft.sessionID);
-                    if (pass.instructionRebuildCheckpointID) {
-                        try {
-                            await nativeFoldReplay?.completeInstructionRebuild(
-                                draft.sessionID,
-                                pass.instructionRebuildCheckpointID,
-                            );
-                        } catch (error) {
-                            // The need stays recorded, so the next pass rebuilds
-                            // once more; that costs a rewrite but loses nothing.
-                            sessionLog(
-                                draft.sessionID,
-                                "v2 host fold: required rebuild not recorded as done",
-                                error,
-                            );
-                        }
-                    }
                     if (db && hostFoldIdle) {
                         const meta = getOrCreateSessionMeta(db, draft.sessionID);
                         // Timers do not survive reloads. Recover an expired window
@@ -4403,6 +4398,23 @@ async function setupContext(
                             );
                     }
                 }
+                // This request is sent as built. Recording what it left out
+                // because of an old checkpoint record never refuses it: until
+                // the value is recorded, the next pass works it out from the
+                // same record and leaves out the same rows.
+                if (!deletedSessions.has(draft.sessionID)) {
+                    let recorded = false;
+                    try {
+                        recorded = nativeFoldReplay?.commitPassLeftOut(draft.sessionID) ?? true;
+                    } catch {
+                        recorded = false;
+                    }
+                    if (!recorded)
+                        sessionLog(
+                            draft.sessionID,
+                            "v2 host fold: instruction rows an older checkpoint record left out were not recorded; the next pass leaves them out again",
+                        );
+                }
                 // Set last: the admission commits above can still throw, and a
                 // throw here refuses the turn, so no request reaches the provider.
                 returned = true;
@@ -4410,6 +4422,7 @@ async function setupContext(
                 admissionRebuildPasses.delete(draft.sessionID);
                 nativeFoldReplay?.cancelLegacyUpgrade(draft.sessionID);
                 nativeFoldReplay?.cancelEditedAdmission(draft.sessionID);
+                nativeFoldReplay?.cancelPassLeftOut(draft.sessionID);
                 checkpointInputEstimates.delete(draft.sessionID);
                 checkpointPassPermissions.delete(draft.sessionID);
                 foldedInstructionIDs.delete(draft.sessionID);

@@ -1,12 +1,33 @@
 import { expect, spyOn, test } from "bun:test";
-import { forgetNativeFoldProvenance } from "../fold/native-replay";
-import * as replayV3 from "../fold/native-replay-v3";
+import { clearSession } from "../../features/magic-context/storage-meta-session";
+import * as supersession from "../fold/instruction-supersession";
+import { instructionsLeftOut } from "../fold/instruction-supersession";
+import { bindNativeRowID } from "../fold/native-replay";
 import { foldDigest } from "../fold/owner";
+import {
+    admittedReplay,
+    type Fixture,
+    legacyCheckpoint,
+    legacyValidators,
+    oldRelease,
+    oldReleasePass,
+    type Pass,
+    permitted,
+    publishHistory,
+    realOldRelease,
+    recordedLeftOut,
+    replayRecordKeys,
+    rewriteAdmission,
+    servedChecks,
+    writeLegacyRecords,
+} from "./__tests__/legacy-record.fixture";
 import {
     installBusyAdmission,
     installTransientFailure,
+    instructionTexts,
     oc2ContextFixture,
 } from "./__tests__/oc2-context.fixture";
+import type { V2Message } from "./types";
 
 // A checkpoint record written by 0.49.95 or 0.49.96 does not carry the
 // covered-row coordinate. These tests rebuild such records by hand from a
@@ -26,8 +47,6 @@ const boundModel = {
     provider: "anthropic",
     limit: { context: 302_000 },
 };
-type Fixture = Awaited<ReturnType<typeof oc2ContextFixture>>;
-type Pass = Awaited<ReturnType<Fixture["pass"]>>;
 
 function addThinking(f: Fixture, tokens: number) {
     f.respond(1, tokens);
@@ -44,162 +63,42 @@ function addThinking(f: Fixture, tokens: number) {
         });
 }
 
-// Both old releases accepted only these replay keys.
-const legacyReplayKeys = [
-    "floor",
-    "controls",
-    "blocked",
-    "upgrade",
-    "withoutRecentContext",
-    "retiredInstructionThrough",
-    "retiredInstructionIDs",
-];
-const replayRecordKeys = (session: string) => [
-    `native-fold/v3/${encodeURIComponent(session)}`,
-    `native-fold-state/v3/${encodeURIComponent(session)}`,
-];
-const rebuildKey = (session: string) => `native-fold-rebuild/v3/${encodeURIComponent(session)}`;
-/** The admission whose first served pass must rebuild, if one is recorded. */
-async function pendingRebuild(f: Fixture): Promise<string | undefined> {
-    const value = (await f.hostStorage.get(rebuildKey(f.session))) as {
-        admissionID?: string;
-    } | null;
-    return value?.admissionID ?? undefined;
-}
-
-async function admittedReplay(f: Fixture): Promise<replayV3.ReplayStateV3> {
-    const record = (await f.hostStorage.get(replayRecordKeys(f.session)[0]!)) as {
-        payload: string;
-    };
-    return JSON.parse(record.payload).replay;
-}
-async function rewriteAdmission(f: Fixture, edit: (value: replayV3.AdmissionV3) => void) {
-    const key = replayRecordKeys(f.session)[0]!;
-    const record = (await f.hostStorage.get(key)) as { payload: string };
-    const value = JSON.parse(record.payload);
-    edit(value);
-    const payload = JSON.stringify(value);
-    await f.hostStorage.set(key, { payload, digest: foldDigest(payload) });
-}
-/** Rewrites both durable replay records as a 0.49.95 or 0.49.96 checkpoint left them. */
-async function writeLegacyRecords(f: Fixture) {
-    for (const key of replayRecordKeys(f.session)) {
-        const record = (await f.hostStorage.get(key)) as { payload: string } | undefined;
-        if (!record) continue;
-        const value = JSON.parse(record.payload);
-        delete value.replay.reclaimCoveredInstructionsThrough;
-        expect(Object.keys(value.replay).every((name) => legacyReplayKeys.includes(name))).toBe(
-            true,
-        );
-        const payload = JSON.stringify(value);
-        await f.hostStorage.set(key, { payload, digest: foldDigest(payload) });
-    }
-}
 /**
- * Serves summary-covered notices, then completes an automatic checkpoint as an
- * old release wrote it. `served` is a notice after the summary boundary, which
- * the old release kept sending after its checkpoint.
+ * The next checkpoint this code completes after an old record changes nothing
+ * on the requests without rebuild permission that follow it, also after a
+ * restart: none of `hidden` comes back. The rows leave the request on the next
+ * pass with permission for another reason (here an independent change of the
+ * host's system prompt), and requests after that are byte-identical again.
  */
-async function legacyCheckpoint(f: Fixture, notices: string[], served?: string) {
-    for (const notice of notices) f.instruction(notice);
-    f.user("Covered boundary", 1000);
-    f.compartment(f.rows.length - 1);
-    f.respond();
-    if (served) f.instruction(served);
-    f.user("Continue the review.", 1000);
-    const before = await f.pass();
-    for (const notice of notices) expect(before.bytes).toContain(notice);
-    await f.nativeFold(3, 0, "");
-    // This release writes the coordinate; removing it is what makes the record old.
-    expect((await admittedReplay(f)).reclaimCoveredInstructionsThrough).toBeNumber();
-    await writeLegacyRecords(f);
-    expect((await admittedReplay(f)).reclaimCoveredInstructionsThrough).toBeUndefined();
-    expect(await pendingRebuild(f)).toBeUndefined();
-    return before;
-}
-const permitted = (pass: Pass, allowed: boolean) =>
-    expect(pass.logs).toContainEqual(
-        expect.stringContaining(`rewrite permission: allowed=${allowed}`),
-    );
-const servedChecks = (pass: Pass) => pass.logs.filter((line) => line.includes("served check:"));
-/**
- * Validators that also apply the old releases' closed replay key list, on every
- * read path that checks a replay record; the current checks still apply to
- * everything else. Installed only when `install` is called.
- */
-function legacyValidators() {
-    const rejected: string[] = [];
-    const legacyReplay = (value: unknown) =>
-        !!value &&
-        typeof value === "object" &&
-        Object.keys(value).every((name) => legacyReplayKeys.includes(name));
-    const { validAdmissionV3, validCapturedReplayV3, validReplayState } = replayV3;
-    let spies: { mockRestore(): void }[] = [];
-    return {
-        rejected,
-        install() {
-            spies = [
-                spyOn(replayV3, "validReplayState").mockImplementation(
-                    ((value: unknown) =>
-                        legacyReplay(value) && validReplayState(value)) as typeof validReplayState,
-                ),
-                spyOn(replayV3, "validAdmissionV3").mockImplementation(((value: unknown) => {
-                    const replay = (value as { replay?: unknown } | undefined)?.replay;
-                    if (!legacyReplay(replay)) rejected.push("admission");
-                    return legacyReplay(replay) && validAdmissionV3(value);
-                }) as typeof validAdmissionV3),
-                spyOn(replayV3, "validCapturedReplayV3").mockImplementation(((value: unknown) => {
-                    const replay = (value as { replay?: unknown } | undefined)?.replay;
-                    if (!legacyReplay(replay)) rejected.push("captured");
-                    return legacyReplay(replay) && validCapturedReplayV3(value);
-                }) as typeof validCapturedReplayV3),
-            ];
-        },
-        restore() {
-            for (const spy of spies) spy.mockRestore();
-            spies = [];
-        },
-    };
-}
-/** Publishes a summary over one more turn, so the next checkpoint's floor moves. */
-function publishHistory(f: Fixture) {
-    f.respond();
-    f.user("Another reviewed turn.", 1000);
-    f.compartment(f.rows.length - 1);
-    f.respond();
-    f.user("Keep this live tail after the summary.", 1000);
-}
-/**
- * The next checkpoint this code completes after an old record: the pass after
- * it rebuilds with permission once, then requests stay byte-identical.
- */
-async function nextCheckpointRebuildsOnce(
+async function nextCheckpointKeepsRequest(
     f: Fixture,
     hidden: string[],
-    restartBeforeRebuild: boolean,
+    restartAfterCheckpoint: boolean,
     pass: () => Promise<Pass> = () => f.pass(),
 ) {
+    const before = await pass();
+    for (const notice of hidden) expect(before.bytes).not.toContain(notice);
     await f.nativeFold(3, 0, "");
-    expect(await pendingRebuild(f)).toBeString();
-    if (restartBeforeRebuild) await f.restart();
+    if (restartAfterCheckpoint) await f.restart();
+    const held = await pass();
+    permitted(held, false);
+    expect(held.bytes).toBe(before.bytes);
+    expect(servedChecks(held)).toEqual([]);
+    await f.restart();
+    const replay = await pass();
+    permitted(replay, false);
+    expect(replay.bytes).toBe(before.bytes);
+    expect(servedChecks(replay)).toEqual([]);
+
+    f.setSystem("An independent change of the host's system prompt.");
     const rebuild = await pass();
     permitted(rebuild, true);
-    expect(rebuild.logs).toContainEqual(
-        expect.stringContaining("host checkpoint head: changed=true"),
-    );
     for (const notice of hidden) expect(rebuild.bytes).not.toContain(notice);
-    expect(await pendingRebuild(f)).toBeUndefined();
-
     const steady = await pass();
     permitted(steady, false);
     expect(steady.bytes).toBe(rebuild.bytes);
     expect(servedChecks(steady)).toEqual([]);
-    await f.restart();
-    const replay = await pass();
-    permitted(replay, false);
-    expect(replay.bytes).toBe(rebuild.bytes);
-    expect(servedChecks(replay)).toEqual([]);
-    return rebuild;
+    return { before, held, rebuild };
 }
 
 test("an old-release checkpoint whose next request already dropped the notice stays byte-identical", async () => {
@@ -207,12 +106,16 @@ test("an old-release checkpoint whose next request already dropped the notice st
     try {
         const notice = "A covered unmarked notice before an old-release checkpoint.";
         await legacyCheckpoint(f, [notice]);
+        const floor = (await admittedReplay(f)).floor.after;
         await f.restart();
         // The old release served one request after its checkpoint. Without the
         // coordinate this pass reads the record the same way that release did,
         // so its request omits the covered notice as the old release's did.
         const settled = await f.pass();
         expect(settled.bytes).not.toContain(notice);
+        // The sent request is recorded: every system row through the old
+        // floor stays out, whatever later happens to the record.
+        expect(recordedLeftOut(f)).toEqual({ through: floor, ids: [] });
 
         await f.restart();
         const upgraded = await f.pass();
@@ -230,6 +133,7 @@ test("an old-release checkpoint with the notice still in flight drops it once on
     try {
         const notice = "A covered unmarked notice before an old-release checkpoint.";
         const before = await legacyCheckpoint(f, [notice]);
+        const floor = (await admittedReplay(f)).floor.after;
         await f.restart();
         // Known one-time limit of records written before the coordinate
         // existed: the old record cannot say which covered rows the last
@@ -247,8 +151,7 @@ test("an old-release checkpoint with the notice still in flight drops it once on
         });
         expect(upgradedBytes).not.toContain(notice);
         expect(upgradedBytes).not.toBe(before.bytes);
-        // Reading an old record arms nothing; only a checkpoint can.
-        expect(await pendingRebuild(f)).toBeUndefined();
+        expect(recordedLeftOut(f)).toEqual({ through: floor, ids: [] });
     } finally {
         await f.cleanup();
     }
@@ -259,8 +162,8 @@ for (const [i, settled] of [false, true].entries()) {
         for (const [k, restart] of [false, true].entries()) {
             const form = settled ? "settled" : "in flight";
             const history = newHistory ? "with" : "without";
-            const restarted = restart ? ", restarted before that pass" : "";
-            test(`old-release checkpoint ${form}, ${history} new history: the next checkpoint rebuilds once and nothing it hid returns${restarted}`, async () => {
+            const restarted = restart ? ", restarted after it" : "";
+            test(`old-release checkpoint ${form}, ${history} new history: the next checkpoint changes nothing without permission and nothing it hid returns${restarted}`, async () => {
                 const f = await oc2ContextFixture(11540 + 4 * i + 2 * j + k, options);
                 try {
                     const notice = "A covered unmarked notice before an old-release checkpoint.";
@@ -274,7 +177,7 @@ for (const [i, settled] of [false, true].entries()) {
                     }
                     if (newHistory) publishHistory(f);
                     await f.pass();
-                    await nextCheckpointRebuildsOnce(f, [notice], restart);
+                    await nextCheckpointKeepsRequest(f, [notice], restart);
                 } finally {
                     await f.cleanup();
                 }
@@ -316,13 +219,13 @@ test("none of 98 rows an old-release checkpoint hid returns after the next check
         await f.restart();
         const first = await f.pass();
         for (const notice of notices) expect(first.bytes).not.toContain(notice);
-        await nextCheckpointRebuildsOnce(f, notices, false);
+        await nextCheckpointKeepsRequest(f, notices, false);
     } finally {
         await f.cleanup();
     }
 }, 60000);
 
-test("a notice the old release kept sending stays through the rebuild after the next checkpoint", async () => {
+test("a notice the old release kept sending stays through the next checkpoint and its permitted rebuild", async () => {
     const f = await oc2ContextFixture(11551, options);
     try {
         const notice = "A covered unmarked notice before an old-release checkpoint.";
@@ -333,14 +236,15 @@ test("a notice the old release kept sending stays through the rebuild after the 
         const first = await f.pass();
         expect(first.bytes).not.toContain(notice);
         expect(first.bytes).toContain(served);
-        const rebuild = await nextCheckpointRebuildsOnce(f, [notice], false);
+        const { held, rebuild } = await nextCheckpointKeepsRequest(f, [notice], false);
+        expect(held.bytes).toContain(served);
         expect(rebuild.bytes).toContain(served);
     } finally {
         await f.cleanup();
     }
 }, 60000);
 
-test("the rebuild after an old-release checkpoint drops kept signed thinking with what changed in front of it", async () => {
+test("kept signed thinking stays through the next checkpoint after an old-release record", async () => {
     const f = await oc2ContextFixture(11552, boundModel);
     try {
         const notice = "A covered unmarked notice before an old-release checkpoint.";
@@ -348,16 +252,34 @@ test("the rebuild after an old-release checkpoint drops kept signed thinking wit
         await f.restart();
         await f.pass();
         const pass = addThinking(f, 211_000);
-        const held = await pass();
-        expect(held.bytes).toContain(thinking);
-        const rebuild = await nextCheckpointRebuildsOnce(f, [notice], false, pass);
-        expect(rebuild.bytes).not.toContain(thinking);
+        const before = await pass();
+        expect(before.bytes).toContain(thinking);
+        expect(before.bytes).not.toContain(notice);
+        // The host keeps the reply that carries the thinking after its checkpoint.
+        await f.nativeFold(3, 1, "");
+        for (const restart of [false, true]) {
+            if (restart) await f.restart();
+            const held = await pass();
+            permitted(held, false);
+            expect(held.bytes).toBe(before.bytes);
+            expect(servedChecks(held)).toEqual([]);
+        }
+        // A later permitted pass, after the turn, still leaves the notice out.
+        f.respond();
+        f.user("The next turn after the checkpoint.", 1000);
+        f.setSystem("An independent change of the host's system prompt.");
+        const rebuild = await pass();
+        permitted(rebuild, true);
+        expect(rebuild.bytes).not.toContain(notice);
+        const steady = await pass();
+        permitted(steady, false);
+        expect(steady.bytes).toBe(rebuild.bytes);
     } finally {
         await f.cleanup();
     }
 }, 60000);
 
-test("a busy store or a failing transform before the rebuild after the next checkpoint leaves it pending", async () => {
+test("a busy store or a failing transform after the next checkpoint over an old-release record brings nothing back", async () => {
     for (const [seed, failure] of ["busy", "transform"].entries()) {
         const f = await oc2ContextFixture(11553 + 10 * seed, options);
         const busy = installBusyAdmission();
@@ -367,20 +289,18 @@ test("a busy store or a failing transform before the rebuild after the next chec
             await legacyCheckpoint(f, [notice]);
             await f.restart();
             await f.pass();
+            const before = await f.pass();
             await f.nativeFold(3, 0, "");
             if (failure === "busy") busy.state.exhaustNext = true;
             else transient.state.failNext = true;
             const refused = await f.attempt();
             expect(refused.error).toBeDefined();
-            expect(await pendingRebuild(f)).toBeString();
 
-            const rebuild = await f.pass();
-            permitted(rebuild, true);
-            expect(rebuild.bytes).not.toContain(notice);
-            expect(await pendingRebuild(f)).toBeUndefined();
-            const steady = await f.pass();
-            permitted(steady, false);
-            expect(steady.bytes).toBe(rebuild.bytes);
+            const next = await f.pass();
+            permitted(next, false);
+            expect(next.bytes).toBe(before.bytes);
+            expect(next.bytes).not.toContain(notice);
+            expect(servedChecks(next)).toEqual([]);
         } finally {
             transient.restore();
             busy.restore();
@@ -389,14 +309,15 @@ test("a busy store or a failing transform before the rebuild after the next chec
     }
 }, 60000);
 
-test("an old record served through the managed-history fallback loses no uncovered row in the rebuild", async () => {
+test("an old record served through the managed-history fallback keeps what it sent through the next checkpoint until a permitted pass", async () => {
     const f = await oc2ContextFixture(11554, options);
     try {
         const notice = "A covered unmarked notice before an old-release checkpoint.";
         const served = "An unmarked notice after the summary boundary that no summary covers.";
         await legacyCheckpoint(f, [notice], served);
         // A record whose proof no longer matches the checkpoint is not
-        // replayed natively; the pass rebuilds its input from managed history.
+        // replayed natively; the pass rebuilds its input from managed history,
+        // which sends the summary-covered notice, as the old release did.
         await rewriteAdmission(f, (value) => {
             value.proof.summaryDigest = foldDigest("a different checkpoint summary");
         });
@@ -406,15 +327,211 @@ test("an old record served through the managed-history fallback loses no uncover
             expect.stringContaining("replay refused: invalid checkpoint floor or provenance"),
         );
         expect(fallback.bytes).toContain(served);
-        await f.pass();
-        const rebuild = await nextCheckpointRebuildsOnce(f, [], false);
+        expect(fallback.bytes).toContain(notice);
+        // Recorded: nothing below the floor was left out.
+        expect(recordedLeftOut(f)).toEqual({ through: -1, ids: [] });
+
+        const before = await f.pass();
+        expect(before.bytes).toBe(fallback.bytes);
+        await f.nativeFold(3, 0, "");
+        for (const restart of [false, true]) {
+            if (restart) await f.restart();
+            const held = await f.pass();
+            permitted(held, false);
+            expect(held.bytes).toBe(before.bytes);
+            expect(servedChecks(held)).toEqual([]);
+        }
+        f.setSystem("An independent change of the host's system prompt.");
+        const rebuild = await f.pass();
+        permitted(rebuild, true);
+        expect(rebuild.bytes).not.toContain(notice);
         expect(rebuild.bytes).toContain(served);
+        const steady = await f.pass();
+        permitted(steady, false);
+        expect(steady.bytes).toBe(rebuild.bytes);
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+/**
+ * The one state in which this release has to guess what the last request
+ * carried: nothing is recorded yet and the old record no longer names the
+ * latest completed checkpoint. The guess is that the old release served that
+ * record natively. It is wrong when the old release itself sent a request in
+ * that state, through managed history, which carries the covered notice: then
+ * the notice leaves on this release's first request without permission, once.
+ */
+for (const [seed, kept] of [false, true].entries()) {
+    // Only the old release's own code shows what its fallback sends after its
+    // failed checkpoint; this code standing in for it leaves the notice out.
+    test.skipIf(!realOldRelease)(
+        `after an old release's own request over its failed checkpoint, the covered notice leaves once${kept ? ", while kept signed thinking behind it stays" : ""}`,
+        async () => {
+            const f = await oc2ContextFixture(11568 + seed, kept ? boundModel : options);
+            const old = oldRelease(f);
+            try {
+                const notice = "A covered unmarked notice before an old-release checkpoint.";
+                await legacyCheckpoint(f, [notice]);
+                await f.restart();
+                await oldReleasePass(f);
+                await old.install();
+                let oldServed: Pass;
+                let pass = () => f.pass();
+                try {
+                    await f.restart();
+                    await f.nativeFold(3, 0, "", undefined, undefined, "failed");
+                    await writeLegacyRecords(f);
+                    if (kept) pass = addThinking(f, 211_000);
+                    oldServed = await pass();
+                } finally {
+                    await old.restore();
+                }
+                expect(oldServed.bytes).toContain(notice);
+                if (kept) expect(oldServed.bytes).toContain(thinking);
+
+                await f.restart();
+                const upgraded = await pass();
+                permitted(upgraded, false);
+                expect(upgraded.bytes).not.toContain(notice);
+                // Nothing on this pass permits dropping the signed thinking, so it
+                // stays behind bytes that changed in front of it, on this one request.
+                if (kept) expect(upgraded.bytes).toContain(thinking);
+                expect(recordedLeftOut(f)).toBeDefined();
+                const next = await pass();
+                permitted(next, false);
+                expect(next.bytes).toBe(upgraded.bytes);
+                expect(servedChecks(next)).toEqual([]);
+            } finally {
+                await old.restore();
+                await f.cleanup();
+            }
+        },
+        60000,
+    );
+}
+
+/**
+ * An old record lost before this release sent a request leaves nothing that
+ * says what it left out: the request is rebuilt from managed history, which
+ * carries the covered notice, as the old release's own fallback does.
+ */
+test("an old record lost before this release sent a request: the covered notice comes back once", async () => {
+    const f = await oc2ContextFixture(11571, options);
+    try {
+        const notice = "A covered unmarked notice before an old-release checkpoint.";
+        await legacyCheckpoint(f, [notice]);
+        await f.restart();
+        const oldServed = await oldReleasePass(f);
+        expect(oldServed.bytes).not.toContain(notice);
+        for (const key of replayRecordKeys(f.session)) await f.hostStorage.set(key, null);
+        await f.restart();
+        const upgraded = await f.pass();
+        permitted(upgraded, false);
+        expect(upgraded.bytes).toContain(notice);
+        expect(recordedLeftOut(f)).toBeUndefined();
+        const next = await f.pass();
+        expect(next.bytes).toBe(upgraded.bytes);
     } finally {
         await f.cleanup();
     }
 }, 60000);
 
-test("two checkpoints of this release in a row never force a rebuild", async () => {
+/**
+ * A summary published over an old record makes the first pass replace that
+ * record with one that carries the coordinate, which would put the hidden rows
+ * back; while what the old record left out cannot be recorded, the record is
+ * kept as it is.
+ */
+test("an old record is not refreshed while what it left out cannot be recorded", async () => {
+    const f = await oc2ContextFixture(11572, options);
+    try {
+        const notice = "A covered unmarked notice before an old-release checkpoint.";
+        await legacyCheckpoint(f, [notice]);
+        await f.restart();
+        publishHistory(f);
+        const spy = spyOn(supersession, "recordInstructionsLeftOut").mockReturnValue(false);
+        let first: Pass;
+        try {
+            first = await f.pass();
+        } finally {
+            spy.mockRestore();
+        }
+        expect(first.bytes).not.toContain(notice);
+        expect(recordedLeftOut(f)).toBeUndefined();
+        expect((await admittedReplay(f)).reclaimCoveredInstructionsThrough).toBeUndefined();
+        const next = await f.pass();
+        permitted(next, false);
+        expect(next.bytes).toBe(first.bytes);
+        expect(servedChecks(next)).toEqual([]);
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a refused first pass records nothing, and the next sent pass records what it left out", async () => {
+    const f = await oc2ContextFixture(11573, options);
+    const transient = installTransientFailure();
+    try {
+        const notice = "A covered unmarked notice before an old-release checkpoint.";
+        await legacyCheckpoint(f, [notice]);
+        const floor = (await admittedReplay(f)).floor.after;
+        await f.restart();
+        transient.state.failNext = true;
+        const refused = await f.attempt();
+        expect(refused.error).toBeDefined();
+        expect(recordedLeftOut(f)).toBeUndefined();
+        const sent = await f.pass();
+        expect(sent.bytes).not.toContain(notice);
+        expect(recordedLeftOut(f)).toEqual({ through: floor, ids: [] });
+    } finally {
+        transient.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a session of this release records nothing and reads no more host storage per pass than the release before", async () => {
+    const f = await oc2ContextFixture(11567, options);
+    try {
+        f.instruction("A covered notice in a session that never met an old record.");
+        f.user("Covered boundary", 1000);
+        f.compartment(f.rows.length - 1);
+        f.respond();
+        f.user("Continue the review.", 1000);
+        await f.pass();
+        await f.nativeFold(3, 0, "");
+        await f.pass();
+        const reads: string[] = [];
+        const get = f.hostStorage.get.bind(f.hostStorage);
+        const reading = spyOn(f.hostStorage, "get").mockImplementation((async (key: string) => {
+            reads.push(key.split("/").slice(0, 2).join("/"));
+            return get(key);
+        }) as typeof f.hostStorage.get);
+        const recording = spyOn(supersession, "recordInstructionsLeftOut");
+        try {
+            for (let n = 0; n < 10; n++) {
+                reads.length = 0;
+                f.respond();
+                f.user(`Ordinary turn ${n} after the checkpoint.`, 1000);
+                await f.pass();
+                const counts: Record<string, number> = {};
+                for (const key of reads) counts[key] = (counts[key] ?? 0) + 1;
+                // 0.49.95 reads exactly these on the same pass of the same
+                // session: the checkpoint record 7 times and the captured
+                // replay 4 times.
+                expect(counts).toEqual({ "native-fold/v3": 7, "native-fold-state/v3": 4 });
+            }
+            expect(recording).not.toHaveBeenCalled();
+        } finally {
+            reading.mockRestore();
+            recording.mockRestore();
+        }
+        expect(recordedLeftOut(f)).toBeUndefined();
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("two checkpoints of this release in a row record nothing and leave held requests alone", async () => {
     const f = await oc2ContextFixture(11555, options);
     try {
         const notice = "A covered unmarked notice the checkpoints keep on held requests.";
@@ -433,14 +550,10 @@ test("two checkpoints of this release in a row never force a rebuild", async () 
 
         f.respond();
         f.user("A turn between the two checkpoints.", 1000);
-        // A key that names another admission means nothing for this one, and
-        // the next checkpoint removes it.
-        await f.hostStorage.set(rebuildKey(f.session), { admissionID: "another-admission" });
         const between = await f.pass();
         permitted(between, false);
         expect(between.bytes).toContain(notice);
         await f.nativeFold(3, 0, "");
-        expect(await pendingRebuild(f)).toBeUndefined();
         const second = await admittedReplay(f);
         expect(second.retiredInstructionThrough).toBe(first.retiredInstructionThrough);
         expect(second.retiredInstructionIDs).toEqual(first.retiredInstructionIDs);
@@ -449,24 +562,31 @@ test("two checkpoints of this release in a row never force a rebuild", async () 
         permitted(heldAgain, false);
         expect(heldAgain.bytes).toBe(between.bytes);
         expect(servedChecks(heldAgain)).toEqual([]);
+        // A session that never met an old record records nothing.
+        expect(recordedLeftOut(f)).toBeUndefined();
     } finally {
         await f.cleanup();
     }
 }, 60000);
 
-test("the rebuild key is written before the record that replaces the old one", async () => {
+test("what an old record left out is recorded before a checkpoint replaces it", async () => {
     const f = await oc2ContextFixture(11557, options);
     try {
-        await legacyCheckpoint(f, ["A covered unmarked notice before an old-release checkpoint."]);
+        const notice = "A covered unmarked notice before an old-release checkpoint.";
+        await legacyCheckpoint(f, [notice]);
+        const floor = (await admittedReplay(f)).floor.after;
         await f.restart();
-        await f.pass();
-        const writes: string[] = [];
+        // The first thing after the update is a checkpoint: no request of this
+        // code has been sent, so nothing is recorded yet.
+        const oldServed = await oldReleasePass(f);
+        expect(recordedLeftOut(f)).toBeUndefined();
+        const atRecordWrite: unknown[] = [];
         const set = f.hostStorage.set.bind(f.hostStorage);
         const spy = spyOn(f.hostStorage, "set").mockImplementation((async (
             key: string,
             value: unknown,
         ) => {
-            writes.push(key);
+            if (key === replayRecordKeys(f.session)[0]) atRecordWrite.push(recordedLeftOut(f));
             return set(key, value as never);
         }) as typeof f.hostStorage.set);
         try {
@@ -474,60 +594,218 @@ test("the rebuild key is written before the record that replaces the old one", a
         } finally {
             spy.mockRestore();
         }
-        const [admission] = replayRecordKeys(f.session);
-        expect(writes).toContain(rebuildKey(f.session));
-        expect(writes.indexOf(rebuildKey(f.session))).toBeLessThan(writes.indexOf(admission!));
+        expect(atRecordWrite.length).toBeGreaterThan(0);
+        for (const value of atRecordWrite) expect(value).toEqual({ through: floor, ids: [] });
+        const next = await f.pass();
+        permitted(next, false);
+        expect(next.bytes).toBe(oldServed.bytes);
+        expect(next.bytes).not.toContain(notice);
+        expect(servedChecks(next)).toEqual([]);
     } finally {
         await f.cleanup();
     }
 }, 60000);
 
-test("deleting the session removes the rebuild key with its other native-fold keys", async () => {
+test("when what an old record left out cannot be recorded, the checkpoint keeps the old record", async () => {
+    const f = await oc2ContextFixture(11563, options);
+    try {
+        const notice = "A covered unmarked notice before an old-release checkpoint.";
+        await legacyCheckpoint(f, [notice]);
+        const old = await admittedReplay(f);
+        await f.restart();
+        const oldServed = await oldReleasePass(f);
+        const spy = spyOn(supersession, "recordInstructionsLeftOut").mockReturnValue(false);
+        try {
+            await f.nativeFold(3, 0, "");
+        } finally {
+            spy.mockRestore();
+        }
+        // The host completed its checkpoint; the old record still stands and
+        // names the one before it.
+        expect(await admittedReplay(f)).toEqual(old);
+        expect(recordedLeftOut(f)).toBeUndefined();
+        // Nothing recorded and a record that names an older checkpoint: the
+        // rows are taken as the old release's native path left them out.
+        const next = await f.pass();
+        permitted(next, false);
+        expect(next.bytes).not.toContain(notice);
+        expect(instructionTexts(next.draft.messages)).toEqual(
+            instructionTexts(oldServed.draft.messages),
+        );
+        // With no record of this checkpoint the history head is served from
+        // the host's checkpoint, which changes the head without permission;
+        // the release before this change does the same, with or without an
+        // old record.
+        expect(servedChecks(next).every((line) => line.includes("first_index=0"))).toBe(true);
+        expect(recordedLeftOut(f)).toEqual({ through: old.floor.after, ids: [] });
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a completed checkpoint whose record write fails after an old-release record brings nothing back", async () => {
+    const f = await oc2ContextFixture(11564, options);
+    try {
+        const notice = "A covered unmarked notice before an old-release checkpoint.";
+        await legacyCheckpoint(f, [notice]);
+        const old = await admittedReplay(f);
+        await f.restart();
+        await f.pass();
+        const before = await f.pass();
+        const set = f.hostStorage.set.bind(f.hostStorage);
+        let failed = 0;
+        const spy = spyOn(f.hostStorage, "set").mockImplementation((async (
+            key: string,
+            value: unknown,
+        ) => {
+            if (key === replayRecordKeys(f.session)[0] && failed === 0) {
+                failed++;
+                throw new Error("injected host storage failure");
+            }
+            return set(key, value as never);
+        }) as typeof f.hostStorage.set);
+        try {
+            await f.nativeFold(3, 0, "");
+        } finally {
+            spy.mockRestore();
+        }
+        expect(failed).toBe(1);
+        expect((await admittedReplay(f)).floor).toEqual(old.floor);
+        for (const restart of [false, true]) {
+            if (restart) await f.restart();
+            const next = await f.pass();
+            permitted(next, false);
+            expect(next.bytes).not.toContain(notice);
+            // Same instruction rows; the history head changes as it does on
+            // the release before this change whenever this record write fails.
+            expect(instructionTexts(next.draft.messages)).toEqual(
+                instructionTexts(before.draft.messages),
+            );
+        }
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a sent pass whose left-out rows cannot be recorded is sent, and the next pass leaves out the same rows", async () => {
+    const f = await oc2ContextFixture(11565, options);
+    try {
+        const notice = "A covered unmarked notice before an old-release checkpoint.";
+        await legacyCheckpoint(f, [notice]);
+        const floor = (await admittedReplay(f)).floor.after;
+        await f.restart();
+        const spy = spyOn(supersession, "recordInstructionsLeftOut").mockReturnValue(false);
+        let first: Pass;
+        try {
+            first = await f.pass();
+        } finally {
+            spy.mockRestore();
+        }
+        expect(first.bytes).not.toContain(notice);
+        expect(first.logs).toContainEqual(
+            expect.stringContaining(
+                "instruction rows an older checkpoint record left out were not recorded",
+            ),
+        );
+        expect(recordedLeftOut(f)).toBeUndefined();
+        const second = await f.pass();
+        permitted(second, false);
+        expect(second.bytes).toBe(first.bytes);
+        expect(recordedLeftOut(f)).toEqual({ through: floor, ids: [] });
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("no restore path brings back a row an old record left out", async () => {
+    const f = await oc2ContextFixture(11566, options);
+    try {
+        const notice = "A covered marked notice before an old-release checkpoint.";
+        await legacyCheckpoint(f, [notice]);
+        await f.restart();
+        const first = await f.pass();
+        const row = f.rows.find((candidate) => candidate.text === notice)!;
+        expect(row.seq).toBeLessThanOrEqual(recordedLeftOut(f)!.through);
+        // Whatever builds the request, a message that stands for that stored
+        // row reaches the final step that every restore path ends in.
+        const injected = await f.pass((draft) => {
+            const message: V2Message = { role: "system", content: [{ type: "text", text: notice }] };
+            bindNativeRowID(message, row.id, row.seq);
+            draft.messages.splice(1, 0, message);
+        });
+        expect(injected.bytes).not.toContain(notice);
+        expect(injected.bytes).toBe(first.bytes);
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("deleting the session removes what an old record left out with its other state", async () => {
     const f = await oc2ContextFixture(11558, options);
     try {
         await legacyCheckpoint(f, ["A covered unmarked notice before an old-release checkpoint."]);
         await f.restart();
         await f.pass();
-        await f.nativeFold(3, 0, "");
-        expect(await pendingRebuild(f)).toBeString();
-        await forgetNativeFoldProvenance(f.hostStorage, f.session);
-        expect(await pendingRebuild(f)).toBeUndefined();
-        expect(await f.hostStorage.get(replayRecordKeys(f.session)[0]!)).toBeNull();
+        expect(recordedLeftOut(f)).toBeDefined();
+        clearSession(f.db, f.session, false, true);
+        expect(recordedLeftOut(f)).toBeUndefined();
+        // Another session id (a fork, or this id after the host recreates it
+        // and its native-fold keys are gone) starts with nothing recorded.
+        expect(instructionsLeftOut(f.db, `${f.session}-fork`)).toBeUndefined();
     } finally {
         await f.cleanup();
     }
 }, 60000);
 
-test("an old-release validator ignores the rebuild key and forces nothing", async () => {
+test("a downgrade to an old release and back keeps what the old release left out", async () => {
     const f = await oc2ContextFixture(11559, options);
-    const spies = legacyValidators();
+    const old = oldRelease(f);
     try {
         const notice = "A covered unmarked notice before an old-release checkpoint.";
         await legacyCheckpoint(f, [notice]);
         await f.restart();
         const served = await f.pass();
+        const recorded = recordedLeftOut(f)!;
         await f.nativeFold(3, 0, "");
-        expect(await pendingRebuild(f)).toBeString();
-        spies.install();
+
+        await old.install();
         await f.restart();
         const downgraded = await f.attempt();
         expect(downgraded.error).toBeUndefined();
-        expect(spies.rejected).toContain("admission");
-        expect(downgraded.logs).toContainEqual(
-            expect.stringContaining("rewrite permission: allowed=false"),
-        );
-        expect(downgraded.logs.some((line) => line.includes("host checkpoint head:"))).toBe(false);
-        // Not caused by the key: an older release cannot admit a record that
-        // carries the coordinate, so it rebuilds this request from managed
-        // history, whose restore puts the summary-covered notice back once.
+        if (!realOldRelease) expect(old.rejected).toContain("admission");
+        permitted(downgraded as Pass, false);
+        // An older release cannot admit a record that carries the coordinate,
+        // so it rebuilds this request from managed history, whose restore puts
+        // the summary-covered notice back once.
         const bytes = JSON.stringify({
             system: downgraded.draft.system,
             messages: downgraded.draft.messages,
         });
         expect(bytes).not.toBe(served.bytes);
         expect(bytes).toContain(notice);
+        // The old release checkpoints over newly published history and
+        // serves the request after it.
+        old.relax();
+        publishHistory(f);
+        f.setSystem("The old release's host changed its system prompt.");
+        await f.pass();
+        await f.nativeFold(3, 0, "");
+        await writeLegacyRecords(f);
+        const oldServed = await f.pass();
+        const floor = (await admittedReplay(f)).floor.after;
+        expect(floor).toBeGreaterThan(recorded.through);
+        await old.restore();
+
+        await f.restart();
+        const upgraded = await f.pass();
+        permitted(upgraded, false);
+        expect(upgraded.bytes).toBe(oldServed.bytes);
+        expect(servedChecks(upgraded)).toEqual([]);
+        // The record is newer than what was recorded before the downgrade;
+        // this sent request leaves out what the newer record hides.
+        expect(recordedLeftOut(f)!.through).toBe(floor);
     } finally {
-        spies.restore();
+        await old.restore();
         await f.cleanup();
     }
 }, 60000);
@@ -569,24 +847,33 @@ test("an old-release validator rejects a coordinate record and serves the same r
 }, 60000);
 
 for (const [seed, outcome] of ["completed", "failed"].entries()) {
-    test(`a ${outcome} checkpoint before the rebuild passes the need on to the next completed one`, async () => {
+    test(`a ${outcome} checkpoint after an old-release record changes nothing on the requests up to the next completed one`, async () => {
         const f = await oc2ContextFixture(11560 + seed, options);
         try {
             const notice = "A covered unmarked notice before an old-release checkpoint.";
             await legacyCheckpoint(f, [notice]);
             await f.restart();
-            await f.pass();
+            const first = await f.pass();
+            expect(first.bytes).not.toContain(notice);
             await f.nativeFold(3, 0, "", undefined, undefined, outcome as "completed" | "failed");
-            expect(await pendingRebuild(f)).toBeString();
-            if (outcome === "failed") await f.pass();
-            await nextCheckpointRebuildsOnce(f, [notice], false);
+            // The request in between: a failed checkpoint leaves a record that
+            // names it, which no longer matches the latest completed one.
+            for (const restart of [false, true]) {
+                if (restart) await f.restart();
+                const between = await f.pass();
+                permitted(between, false);
+                expect(between.bytes).toBe(first.bytes);
+                expect(between.bytes).not.toContain(notice);
+                expect(servedChecks(between)).toEqual([]);
+            }
+            await nextCheckpointKeepsRequest(f, [notice], false);
         } finally {
             await f.cleanup();
         }
     }, 60000);
 }
 
-test("an old manual record that already retired what it hid forces no rebuild", async () => {
+test("an old manual record that already retired what it hid: the next checkpoint changes nothing", async () => {
     const f = await oc2ContextFixture(11562, options);
     try {
         const notice = "A covered unmarked notice an old manual checkpoint retired.";
@@ -606,7 +893,6 @@ test("an old manual record that already retired what it hid forces no rebuild", 
         const replay = await f.pass();
         expect(replay.bytes).not.toContain(notice);
         await f.nativeFold(3, 0, "");
-        expect(await pendingRebuild(f)).toBeUndefined();
         const next = await f.pass();
         permitted(next, false);
         expect(next.bytes).toBe(replay.bytes);
@@ -652,8 +938,9 @@ for (const [seed, state] of ["missing", "damaged", "failed second checkpoint"].e
             // reaches back to the session's first row keeps it where it was.
             expect(before.bytes).toContain(notice);
             await f.nativeFold(3, 0, "");
-            expect(await pendingRebuild(f)).toBeUndefined();
             expect((await admittedReplay(f)).reclaimCoveredInstructionsThrough).toBeNumber();
+            // None of these records is one without the coordinate.
+            expect(recordedLeftOut(f)).toBeUndefined();
             const next = await f.pass();
             permitted(next, false);
             expect(servedChecks(next)).toEqual([]);
