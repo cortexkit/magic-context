@@ -66,7 +66,7 @@ struct Mark {
     /// How many chats were deleted or had their delete parked. Those rows
     /// are never removed while the module runs, so the count only grows.
     closed: i64,
-    /// Whether a chat was being deleted: its rows were still there to read.
+    /// Whether a chat is being deleted.
     deleting: bool,
 }
 
@@ -96,13 +96,16 @@ pub(crate) fn mark_run(conn: &Connection, run_id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Why nightly run `run_id`'s result must be discarded, whole: a chat was
-/// being deleted when the run started, or one is being deleted now, or one
-/// was deleted since. In each case what the run showed a model may come
-/// from that chat. Any chat counts, not only the ones the run read: retires
-/// are rare, and a discarded run is planned again from where it left off.
-/// A parked delete does not count once parked: it would otherwise discard
-/// every run for good. Checked in the write gate's transaction.
+/// Why nightly run `run_id`'s result must be discarded, whole: a chat is
+/// being deleted now, or more chats are deleted or parked than when the run
+/// started. A chat that was being deleted when the run started still had
+/// rows the run could read; by the commit it is still being deleted, or
+/// deleted, or parked, and each of those is caught. In each case what the
+/// run showed a model may come from that chat. Any chat counts, not only
+/// the ones the run read: retires are rare, and a discarded run is planned
+/// again from where it left off. A parked delete counts once, when it is
+/// parked; it would otherwise discard every run for good. Checked in the
+/// write gate's transaction.
 pub(crate) fn chat_closed_since(
     conn: &Connection,
     run_id: i64,
@@ -116,7 +119,7 @@ pub(crate) fn chat_closed_since(
         return Ok(None);
     };
     let now = mark(conn)?;
-    Ok(if started.deleting || now.deleting {
+    Ok(if now.deleting {
         Some("a chat was being deleted by a retire of its agent while this run ran".into())
     } else if now.closed > started.closed {
         Some("a chat was deleted by a retire of its agent since this run started".into())

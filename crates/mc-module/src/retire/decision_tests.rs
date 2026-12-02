@@ -251,6 +251,14 @@ async fn a_record_naming_another_agent_leaves_the_chat_stored() {
         }
         let before = dump_without_retire(&host.conn.lock().unwrap());
         retire.check().await;
+        // The first read already finds the disagreement: no first sighting
+        // is taken for the chat.
+        if kept {
+            assert_eq!(
+                left_stored(&host, GONE).as_deref(),
+                Some(round::RECORD_DISAGREES)
+            );
+        }
         later(REPEAT_AFTER).await;
         retire.check().await;
         if kept {
