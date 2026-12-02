@@ -332,7 +332,7 @@ fn retire_left_stored(
         {
             let context = crate::retire::decide::unknown_tables(conn)?;
             let room = MOST_EVIDENCE.saturating_sub(details.len());
-            details.extend(unknown_parts(&context, &sessions_unknown, room));
+            details.extend(unknown_parts(&context, sessions_unknown, room));
         }
         // Chats left stored while a move's plan is unfinished: name the
         // plans, so a mover that died is found and resumed.

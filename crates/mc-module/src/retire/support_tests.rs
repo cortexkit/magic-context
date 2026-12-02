@@ -223,7 +223,7 @@ impl Host for Arc<TestHost> {
 /// still runs there
 /// (`index_option_tests::every_cut_of_a_small_chat_resumes_on_a_fresh_connection`).
 pub(crate) fn cut_sampled(cut: usize) -> bool {
-    !cfg!(windows) || cut <= 3 || cut % 7 == 0
+    !cfg!(windows) || cut <= 3 || cut.is_multiple_of(7)
 }
 
 /// Delete, as a decided retire would, every chat id recorded at Setup for
