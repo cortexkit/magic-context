@@ -87,6 +87,10 @@ fn an_older_version_installs_only_with_the_current_shape() {
     assert!(!readable_in(&shapes, current - 2));
     assert!(!readable_in(&shapes, current - 3), "below the floor");
     assert!(!readable_in(&shapes, current + 1), "newer than this build");
+    assert!(
+        !readable_in(&[(current, same), (current + 1, same)], current + 1),
+        "a newer version never installs, whatever its shape"
+    );
     assert!(readable_in(&[], current), "its own version always installs");
     assert!(!readable_in(&[(current - 1, same)], current - 1));
 }
