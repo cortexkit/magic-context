@@ -213,6 +213,7 @@ import { HostFoldIdle, publishedHistoryCanRide } from "../fold/idle";
 import {
     type InstructionsLeftOut,
     isLeftOutInstruction,
+    lowerRetiredInstructionThrough,
     reclaimInstructionRows,
     retiredLiveInstructionIDs,
     type SupersessionRow,
@@ -2231,6 +2232,49 @@ async function setupContext(
         }
     };
     const usageController = new AbortController();
+    // A committed revert deletes its target and every later row. Retired
+    // instruction rows are remembered up to a host `seq`; it must not reach
+    // past the last row the revert kept, or a row the host writes later at a
+    // reused `seq` (possible after a host store migration) would be left out.
+    // The last kept row was read when the revert was staged; without that, the
+    // commit event's own `seq` lies above every kept row and below every row
+    // written after it. With neither, the value is left as it is.
+    const lowerRetiredInstructionsOnRevert = (
+        database: NonNullable<typeof db>,
+        sessionID: string,
+        event: {
+            data?: { to?: string };
+            durable?: { aggregateID?: unknown; seq?: unknown };
+        },
+    ) => {
+        try {
+            let before = revertMessageCleanup.stagedPredecessor(sessionID, event.data?.to);
+            const commitSeq = event.durable?.seq;
+            if (
+                before === undefined &&
+                event.durable?.aggregateID === sessionID &&
+                typeof commitSeq === "number" &&
+                Number.isSafeInteger(commitSeq)
+            ) {
+                const reader = openStoreReader();
+                try {
+                    before = reader.highestSequenceBelow(sessionID, commitSeq);
+                } finally {
+                    reader.close();
+                }
+            }
+            if (before === undefined) {
+                sessionLog(
+                    sessionID,
+                    "committed revert: last kept row unknown; retired instruction rows left as they are",
+                );
+                return;
+            }
+            lowerRetiredInstructionThrough(database, sessionID, before);
+        } catch (error) {
+            sessionLog(sessionID, "committed revert: retired instruction rows not updated:", error);
+        }
+    };
     cleanup.abortUsage = () => {
         usageController.abort();
         httpRefusalCounts.dispose();
@@ -2253,6 +2297,7 @@ async function setupContext(
                             revert?: { messageID?: unknown };
                             to?: string;
                         };
+                        durable?: { aggregateID?: unknown; seq?: unknown };
                     };
                     try {
                         hiddenModelActivity.observe(event);
@@ -2329,6 +2374,7 @@ async function setupContext(
                                 const indexDb = db;
                                 withoutSqliteTransformPass(() => {
                                     scheduleClearAndReindex(indexDb, sessionID, pagedRead);
+                                    lowerRetiredInstructionsOnRevert(indexDb, sessionID, event);
                                     try {
                                         if (
                                             revertMessageCleanup.pruneOnCommit(
@@ -2833,7 +2879,9 @@ async function setupContext(
     // rule picked. Rust mode reads times only for temporal awareness.
     const temporalTimes = config.temporal_awareness === true;
     const anchorTimesOnly = !temporalTimes && !rustModeModuleClient;
-    const foldedInstructionIDs = new Map<string, Set<string>>();
+    // Per session: the retired instruction rows (id to host `seq`) that the
+    // completed checkpoint has taken over, for reclaimInstructionRows.
+    const foldedInstructionIDs = new Map<string, Map<string, number>>();
     const retireInstructionMessages = async (
         sessionID: string,
         reader: V2StoreReader,
@@ -2843,18 +2891,12 @@ async function setupContext(
         const recorded = await nativeFoldReplay?.instructionRetirement(sessionID, reader);
         if (!recorded) return messages;
         if (db) {
-            foldedInstructionIDs.set(
-                sessionID,
-                new Set(
-                    [...retiredLiveInstructionIDs(db, sessionID)].filter((id) =>
-                        recorded({
-                            type: "system",
-                            id,
-                            seq: reader.sequenceForId(sessionID, id) ?? Infinity,
-                        }),
-                    ),
-                ),
-            );
+            const folded = new Map<string, number>();
+            for (const id of retiredLiveInstructionIDs(db, sessionID)) {
+                const seq = reader.sequenceForId(sessionID, id) ?? Infinity;
+                if (recorded({ type: "system", id, seq })) folded.set(id, seq);
+            }
+            foldedInstructionIDs.set(sessionID, folded);
         }
         // Every restore path ends here, so a row an old checkpoint record left
         // out of a sent request stays out whichever path rebuilt this one.

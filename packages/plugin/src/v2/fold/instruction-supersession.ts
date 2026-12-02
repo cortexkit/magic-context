@@ -35,6 +35,71 @@ export function retiredLiveInstructionIDs(db: Database, sessionID: string): Set<
     return decode(readReplayEnvelope(db, sessionID)[namespace]);
 }
 
+// The ids of rows a completed host checkpoint has taken over leave the set
+// above, which keeps it small. Those rows can come back: a committed revert to
+// a message before the checkpoint deletes the checkpoint, and the host serves
+// the surviving rows again. The plugin left them out of every request since it
+// retired them, so it has to keep leaving them out. Instead of their ids it
+// keeps one host `seq`: every marked instruction update row (see
+// isMarkedInstructionUpdate) at or before it stays retired. The value only
+// grows, except when a committed revert removes the rows above a point; then
+// it is lowered to the last row the revert kept, so a row the host writes
+// later at a reused `seq` is never covered. The `seq` space belongs to one
+// session, so the value names its session; a value copied into another
+// session (a fork seeded from its parent's state) is never applied there.
+const throughNamespace = "instructionSupersessionThrough";
+
+type RetiredThrough = { kind: "absent" } | { kind: "foreign" } | { kind: "own"; through: number };
+
+function decodeThrough(value: unknown, sessionID: string): RetiredThrough {
+    if (value === undefined) return { kind: "absent" };
+    const { session, through } = (value ?? {}) as { session?: unknown; through?: unknown };
+    if (
+        typeof session !== "string" ||
+        session.length === 0 ||
+        typeof through !== "number" ||
+        !Number.isSafeInteger(through) ||
+        through < -1
+    )
+        throw new Error("Invalid instruction supersession replay state");
+    return session === sessionID ? { kind: "own", through } : { kind: "foreign" };
+}
+
+function readThrough(db: Database, sessionID: string): RetiredThrough {
+    return decodeThrough(readReplayEnvelope(db, sessionID)[throughNamespace], sessionID);
+}
+
+/** The `seq` through which this session's marked instruction update rows stay retired; -1 for none. */
+export function liveRetiredInstructionThrough(db: Database, sessionID: string): number {
+    const value = readThrough(db, sessionID);
+    return value.kind === "own" ? value.through : -1;
+}
+
+/** Whether `row` is a marked instruction update row at or before `through` (see liveRetiredInstructionThrough). */
+export function isRetiredThrough(row: SupersessionRow, through: number): boolean {
+    return row.seq <= through && isMarkedInstructionUpdate(row);
+}
+
+/**
+ * After a committed revert: no row after `before` (the `seq` of the last row
+ * the revert kept, null when it kept none) is covered any more. False when the
+ * session's replay document cannot be written.
+ */
+export function lowerRetiredInstructionThrough(
+    db: Database,
+    sessionID: string,
+    before: number | null,
+): boolean {
+    const limit = before ?? -1;
+    return updateReplayDocument(db, sessionID, (doc) => {
+        const current = decodeThrough(doc[throughNamespace], sessionID);
+        if (current.kind !== "own" || current.through <= limit) return false;
+        doc.version = 2;
+        doc[throughNamespace] = { session: sessionID, through: limit };
+        return true;
+    });
+}
+
 export function coveredInstructionSupersessionOn(db: Database, sessionID: string): boolean {
     return coveredOn(readReplayEnvelope(db, sessionID)[coveredNamespace]);
 }
@@ -168,13 +233,15 @@ function isMarkedInstructionUpdate(row: SupersessionRow): boolean {
  * session's switch is on. `permitted` is the transform's whole-prefix rewrite
  * permission (canEditWholePrefix): only such a pass selects new retirements
  * or turns the switch on; every other pass replays the persisted decisions.
+ * `folded` maps the ids of retired rows the session's completed checkpoint has
+ * taken over to their host `seq` (Infinity when the row is gone).
  */
 export function reclaimInstructionRows(
     db: Database,
     sessionID: string,
     messages: MessageLike[],
     permitted: boolean,
-    folded: ReadonlySet<string> = new Set(),
+    folded: ReadonlyMap<string, number> = new Map(),
     covered: readonly MessageLike[] = [],
     checkpointSequence?: number,
     checkpointCoveredThrough?: number,
@@ -187,7 +254,20 @@ export function reclaimInstructionRows(
     const coveredRows = coveredSupersessionEnabled ? instructionRows(covered) : [];
     const rows = [...coveredRows, ...instructionRows(messages)];
     const coveredMessages = new Set(coveredRows.map(({ message }) => message));
-    const retired = rows.length ? retiredLiveInstructionIDs(db, sessionID) : new Set<string>();
+    // A copy: the rows the stored `seq` covers are added to it below.
+    const retired = new Set(rows.length ? retiredLiveInstructionIDs(db, sessionID) : []);
+    let stored: RetiredThrough = { kind: "foreign" };
+    if (rows.length) stored = readThrough(db, sessionID);
+    else if (checkpointSequence !== undefined) {
+        try {
+            stored = readThrough(db, sessionID);
+        } catch {
+            // Nothing on this pass depends on the value; an unreadable
+            // document is left for a pass that serves instruction rows.
+        }
+    }
+    const through = stored.kind === "own" ? stored.through : -1;
+    for (const { row } of rows) if (isRetiredThrough(row, through)) retired.add(row.id);
     const coveredFollowed =
         rows.length > 0 &&
         (coveredRows.length > 0 || permitted) &&
@@ -220,6 +300,22 @@ export function reclaimInstructionRows(
     const omitted = new Set([...retired, ...newlyRetired]);
     const omits = (message: MessageLike, id: string) =>
         omitted.has(id) && (!coveredMessages.has(message) || coveredFollowed || switchCovered);
+    // The stored `seq` may only cover rows this pass leaves out of the
+    // request: a marked row it still serves keeps every value written below
+    // under that row's `seq`, so writing it never changes a later request.
+    let servedFrom = Number.POSITIVE_INFINITY;
+    for (const { message, row } of rows) {
+        if (isMarkedInstructionUpdate(row) && !omits(message, row.id))
+            servedFrom = Math.min(servedFrom, row.seq);
+    }
+    const coverable = (seq: number) => Math.min(seq, servedFrom - 1);
+    // Releases before this value pruned the ids a checkpoint took over without
+    // keeping it. Every marked row before a completed checkpoint was taken over
+    // by it, so a session without the value gets it from its checkpoint once.
+    const initialThrough =
+        stored.kind === "absent" && checkpointSequence !== undefined
+            ? Math.max(-1, coverable(checkpointSequence - 1))
+            : undefined;
     const edits: MessageLike[] = [];
     for (const { message, row } of rows) {
         if (!omits(message, row.id)) continue;
@@ -233,22 +329,48 @@ export function reclaimInstructionRows(
         // leaves the emptied row out of the request.
         message.parts = [];
     }
+    const decisions = newlyRetired.size > 0 || switchCovered;
     return {
         edits,
-        hasDecisions: newlyRetired.size > 0 || switchCovered,
+        hasDecisions: decisions || initialThrough !== undefined,
         record(doc) {
-            if (newlyRetired.size === 0 && !switchCovered) return false;
+            if (!decisions && initialThrough === undefined) return false;
             const current = decode(doc[namespace]);
-            if (
-                [...newlyRetired].every((id) => current.has(id)) &&
-                (!switchCovered || coveredOn(doc[coveredNamespace]))
-            )
-                return false;
-            for (const id of folded) current.delete(id);
-            for (const id of newlyRetired) current.add(id);
+            const storedNow = decodeThrough(doc[throughNamespace], sessionID);
+            let nextThrough =
+                storedNow.kind === "own"
+                    ? storedNow.through
+                    : storedNow.kind === "absent"
+                      ? initialThrough
+                      : undefined;
+            const idsDue =
+                decisions &&
+                !(
+                    [...newlyRetired].every((id) => current.has(id)) &&
+                    (!switchCovered || coveredOn(doc[coveredNamespace]))
+                );
+            if (idsDue) {
+                // The ids the checkpoint took over leave the set; the stored
+                // `seq` keeps them retired should the checkpoint be reverted.
+                let dropped = -1;
+                for (const [id, seq] of folded) {
+                    if (current.delete(id) && Number.isFinite(seq))
+                        dropped = Math.max(dropped, seq);
+                }
+                for (const id of newlyRetired) current.add(id);
+                if (coverable(dropped) >= 0)
+                    nextThrough = Math.max(nextThrough ?? -1, coverable(dropped));
+            }
+            const throughDue =
+                nextThrough !== undefined &&
+                (storedNow.kind !== "own" || nextThrough > storedNow.through);
+            if (!idsDue && !throughDue) return false;
             doc.version = 2;
-            doc[namespace] = [...current];
-            if (switchCovered) doc[coveredNamespace] = { on: true };
+            if (idsDue) {
+                doc[namespace] = [...current];
+                if (switchCovered) doc[coveredNamespace] = { on: true };
+            }
+            if (throughDue) doc[throughNamespace] = { session: sessionID, through: nextThrough };
             return true;
         },
         markRetired() {

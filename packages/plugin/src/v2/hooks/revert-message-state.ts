@@ -25,9 +25,13 @@ import type { V2RevertSuffix, V2StoreReader } from "../store-reader";
 const MAX_STAGED_REVERTS = 32;
 const MAX_STAGED_SUFFIX_ROWS = 10_000;
 
-type StagedRevert =
+// `before` is the `seq` of the last row before the cutoff, read at stage while
+// the cutoff still exists: null when the cutoff is the first row, undefined
+// when it could not be read.
+type StagedRevert = { before?: number | null } & (
     | { cutoff: string; host: string; suffix: V2RevertSuffix }
-    | { cutoff: string; unavailable: string };
+    | { cutoff: string; unavailable: string }
+);
 
 interface CommittedRevert {
     sessionID: string;
@@ -48,12 +52,16 @@ export class V2RevertMessageCleanup {
             const reader = this.openStoreReader();
             try {
                 const suffix = reader.revertSuffix(sessionID, cutoff, MAX_STAGED_SUFFIX_ROWS);
+                const before = suffix
+                    ? suffix.predecessor.seq
+                    : reader.sequenceBefore(sessionID, cutoff);
                 this.staged.set(
                     sessionID,
                     suffix
-                        ? { cutoff, host: reader.hostIdentity(), suffix }
+                        ? { cutoff, host: reader.hostIdentity(), suffix, before }
                         : {
                               cutoff,
+                              before,
                               unavailable:
                                   "stage did not prove a bounded suffix and retained predecessor",
                           },
@@ -64,6 +72,16 @@ export class V2RevertMessageCleanup {
         } catch {
             this.staged.set(sessionID, { cutoff, unavailable: "host store read failed at stage" });
         }
+    }
+
+    /**
+     * The `seq` of the last row before the staged cutoff, when the stage for
+     * `to` was seen: null when the cutoff was the session's first row,
+     * undefined when no stage for `to` was seen or it could not be read.
+     */
+    stagedPredecessor(sessionID: string, to: unknown): number | null | undefined {
+        const staged = this.staged.peek(sessionID);
+        return staged && staged.cutoff === to ? staged.before : undefined;
     }
 
     discardStageProof(sessionID: string): void {

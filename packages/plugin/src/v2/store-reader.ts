@@ -1395,6 +1395,31 @@ export class V2StoreReader {
         return { predecessor, messageIDs: rows.slice(1).map(({ id }) => id) };
     }
 
+    /**
+     * The `seq` of the last row before `cutoff`: null when `cutoff` is the
+     * session's first row, undefined when the session has no such row.
+     */
+    sequenceBefore(sessionID: string, cutoff: string): number | null | undefined {
+        const row = this.prepare(
+            `WITH target AS (SELECT seq FROM session_message WHERE session_id = ? AND id = ?)
+             SELECT (SELECT seq FROM target) AS target,
+                    (SELECT MAX(seq) FROM session_message
+                      WHERE session_id = ? AND seq < (SELECT seq FROM target)) AS before`,
+        ).get(sessionID, cutoff, sessionID) as
+            | { target: number | null; before: number | null }
+            | undefined;
+        if (typeof row?.target !== "number") return undefined;
+        return typeof row.before === "number" ? row.before : null;
+    }
+
+    /** The highest row `seq` below `seq` in the session, or null when there is none. */
+    highestSequenceBelow(sessionID: string, seq: number): number | null {
+        const row = this.prepare(
+            "SELECT MAX(seq) AS seq FROM session_message WHERE session_id = ? AND seq < ?",
+        ).get(sessionID, seq) as { seq: number | null } | undefined;
+        return typeof row?.seq === "number" ? row.seq : null;
+    }
+
     /** Check the retained row and missing suffix in one SQLite read snapshot. */
     removedRevertMessages(sessionID: string, suffix: V2RevertSuffix): Set<string> | undefined {
         const { predecessor, messageIDs } = suffix;

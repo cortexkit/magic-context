@@ -1,0 +1,424 @@
+import { expect, test } from "bun:test";
+import {
+    readReplayEnvelope,
+    updateReplayDocument,
+} from "../../features/magic-context/storage-replay-document";
+import {
+    addCodeModeEntries,
+    renderCodeModeCatalog,
+    replaceCodeModeCatalog,
+} from "./__tests__/code-mode-catalog.fixture";
+import { type Oc2ContextFixture, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
+
+// A retired instruction update row stays out of every request for as long as
+// the row exists, including after a committed revert deletes the checkpoint
+// that had taken it over (OpenCode 2.0.22 and 2.1.0 then send every surviving
+// update row again).
+
+type Event = {
+    type: string;
+    data: Record<string, unknown>;
+    durable?: { aggregateID: string; seq: number };
+};
+
+function eventBus() {
+    const queue: Array<{ event: Event; handled: () => void }> = [];
+    let wake: (() => void) | undefined;
+    return {
+        emit: (event: Event) =>
+            new Promise<void>((handled) => {
+                queue.push({ event, handled });
+                wake?.();
+            }),
+        async *stream({ signal }: { signal: AbortSignal }) {
+            while (!signal.aborted) {
+                const next = queue.shift();
+                if (next) {
+                    yield next.event;
+                    next.handled();
+                    continue;
+                }
+                await new Promise<void>((resolve) => {
+                    wake = resolve;
+                    signal.addEventListener("abort", resolve, { once: true });
+                });
+                wake = undefined;
+            }
+        },
+    };
+}
+
+const code = { notice: "instructions", instructionSources: ["core/codemode"] };
+const oldCatalog = replaceCodeModeCatalog(["OLD_CATALOG"]);
+const newCatalog = replaceCodeModeCatalog(["NEW_CATALOG"]);
+const throughKey = "instructionSupersessionThrough";
+
+type Served = Awaited<ReturnType<Oc2ContextFixture["pass"]>>;
+
+const systemTexts = (served: Served) =>
+    served.draft.messages
+        .filter((message) => message.role === "system")
+        .flatMap((message) => message.content.map((part) => part.text ?? ""));
+
+const storedThrough = (f: Oc2ContextFixture) => readReplayEnvelope(f.db, f.session)[throughKey];
+
+/**
+ * The reporter's session: `OLD` is retired while live (the newer full
+ * catalog `NEW` restates it), a manual checkpoint takes `OLD` over, and the
+ * next pass that may rewrite the prompt retires `NEW` and prunes `OLD`'s id.
+ * `target` is a user row after both updates and before the checkpoint.
+ * With `targetFirst`, the target is a user row before both updates instead.
+ */
+async function checkpointedSession(seed: number, targetFirst = false) {
+    const bus = eventBus();
+    const f = await oc2ContextFixture(seed, {
+        area: "revert-retired-instructions",
+        instructions: false,
+        temporal: false,
+        cacheTtl: "never",
+        host: "2.1.0",
+        eventStream: bus.stream,
+    });
+    let current = renderCodeModeCatalog(["INITIAL_CATALOG"]);
+    const system = () => [
+        { type: "text" as const, text: "Base instructions." },
+        { type: "text" as const, text: current },
+    ];
+    const pass = () =>
+        f.pass((draft) => {
+            draft.model.limit = { context: 302000 };
+            draft.system = system();
+        });
+    // The host's draft once the checkpoint row is gone: every surviving row,
+    // instruction updates included, after a fresh baseline.
+    const passWithoutCheckpoint = () =>
+        f.pass((draft) => {
+            draft.model.limit = { context: 302000 };
+            draft.messages = f.rows.map((row) => ({
+                ...(row.type === "system" ? {} : { id: row.id }),
+                role: row.type,
+                content: [{ type: "text" as const, text: row.text }],
+                ...(row.type === "user" ? { metadata: {} } : {}),
+            }));
+            draft.system = system();
+        });
+    f.compartment(4);
+    await pass();
+    f.respond();
+    let target: string | undefined;
+    if (targetFirst) {
+        f.user("A turn to revert.", 1000);
+        target = f.rows.at(-1)!.id;
+        f.respond();
+    }
+    f.instruction(oldCatalog, code);
+    const oldID = f.rows.at(-1)!.id;
+    f.user("A turn using the first catalog.", 1000);
+    await pass();
+    f.respond(1, 260000); // near the window: the next pass may rewrite the prompt
+    f.instruction(newCatalog, code);
+    const newID = f.rows.at(-1)!.id;
+    f.user("Keep reviewing.", 1000);
+    expect(systemTexts(await pass())).toEqual([newCatalog]);
+    f.respond();
+    if (!targetFirst) {
+        f.user("A turn to revert.", 1000);
+        target = f.rows.at(-1)!.id;
+        f.respond();
+    }
+    await pass();
+    const checkpointID = await f.nativeFold(3, 0, "", "manual");
+    const checkpointMessage = structuredClone(f.checkpoint!);
+    current = renderCodeModeCatalog(["NEW_CATALOG"]);
+    f.user("Continue after the checkpoint.", 1000);
+    const afterCheckpoint = await pass(); // retires NEW and prunes OLD's id
+    const seqs = new Map(f.rows.map((row) => [row.id, row.seq]));
+    // Rows a revert deletes keep the seq they had.
+    const seqOf = (id: string) => seqs.get(id) ?? f.rows.find((row) => row.id === id)!.seq;
+    const checkpointSeq = (
+        f.raw.prepare("SELECT seq FROM session_message WHERE id = ?").get(checkpointID) as {
+            seq: number;
+        }
+    ).seq;
+    /** Stage and commit a revert to `to`, as the host does. */
+    const revert = async (
+        to: string,
+        options: { stage?: boolean; durable?: boolean; deleteCheckpoint?: string | false } = {},
+    ) => {
+        const { stage = true, durable = false, deleteCheckpoint = checkpointID } = options;
+        // The host's event counter is above every row it ever wrote.
+        const commitSeq =
+            Math.max(
+                checkpointSeq,
+                ...f.rows.map((row) => row.seq),
+                ...(
+                    f.raw
+                        .prepare("SELECT seq FROM session_message WHERE session_id = ?")
+                        .all(f.session) as Array<{ seq: number }>
+                ).map((row) => row.seq),
+            ) + 1;
+        if (stage)
+            await bus.emit({
+                type: "session.revert.staged",
+                data: { sessionID: f.session, revert: { messageID: to } },
+            });
+        f.revertBefore(to);
+        if (deleteCheckpoint)
+            f.raw.prepare("DELETE FROM session_message WHERE id = ?").run(deleteCheckpoint);
+        await bus.emit({
+            type: "session.revert.committed",
+            data: { sessionID: f.session, to },
+            ...(durable ? { durable: { aggregateID: f.session, seq: commitSeq } } : {}),
+        });
+    };
+    return {
+        f,
+        bus,
+        pass,
+        passWithoutCheckpoint,
+        revert,
+        afterCheckpoint,
+        target: target!,
+        oldID,
+        newID,
+        seqOf,
+        checkpointSeq,
+        checkpointMessage,
+        system,
+        setCurrent: (text: string) => {
+            current = text;
+        },
+    };
+}
+
+/** Put the last stored row at `seq`, as a host store migration that reseeded the counter can. */
+function moveLastRow(f: Oc2ContextFixture, seq: number) {
+    const row = f.rows.at(-1)!;
+    row.seq = seq;
+    f.raw.prepare("UPDATE session_message SET seq = ? WHERE id = ?").run(seq, row.id);
+}
+
+test("a revert across a checkpoint on a pass without permission serves neither retired update and changes the request first at the revert target", async () => {
+    const s = await checkpointedSession(34101);
+    try {
+        // Nothing before the checkpoint is served any more, so the first pass
+        // after it covers every row before it.
+        expect(storedThrough(s.f)).toEqual({
+            session: s.f.session,
+            through: s.checkpointSeq - 1,
+        });
+        const targetIndex = s.afterCheckpoint.draft.messages.findIndex(
+            (message) => message.id === s.target,
+        );
+        expect(targetIndex).toBeGreaterThan(0);
+        await s.revert(s.target);
+        s.f.user("After the revert.", 1000);
+        const served = await s.passWithoutCheckpoint();
+        expect(served.logs.some((line) => line.includes("rewrite permission: allowed=false"))).toBe(
+            true,
+        );
+        expect(JSON.stringify(served.draft.system)).toContain("NEW_CATALOG");
+        expect(systemTexts(served)).not.toContain(oldCatalog);
+        expect(systemTexts(served)).not.toContain(newCatalog);
+        const before = s.afterCheckpoint.draft.messages.map((message) => JSON.stringify(message));
+        const after = served.draft.messages.map((message) => JSON.stringify(message));
+        const firstChange = after.findIndex((message, index) => message !== before[index]);
+        expect(firstChange).toBe(targetIndex);
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
+
+test("an instruction update written after a revert across a checkpoint is served", async () => {
+    const s = await checkpointedSession(34102);
+    try {
+        await s.revert(s.target);
+        s.f.user("After the revert.", 1000);
+        const later = replaceCodeModeCatalog(["LATER_CATALOG"]);
+        s.f.instruction(later, code);
+        expect(s.f.rows.at(-1)!.seq).toBeGreaterThan(s.checkpointSeq);
+        s.f.user("Continue with the later catalog.", 1000);
+        expect(systemTexts(await s.passWithoutCheckpoint())).toEqual([later]);
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
+
+test("ids a later checkpoint takes over raise the retired seq, and a revert across that checkpoint serves neither update", async () => {
+    const s = await checkpointedSession(34108);
+    try {
+        const old2 = replaceCodeModeCatalog(["OLD2_CATALOG"]);
+        const new2 = replaceCodeModeCatalog(["NEW2_CATALOG"]);
+        s.f.respond();
+        s.f.instruction(old2, code);
+        const old2ID = s.f.rows.at(-1)!.id;
+        s.f.user("A turn using the second old catalog.", 1000);
+        await s.pass();
+        s.f.respond(1, 260000); // near the window: the next pass may rewrite the prompt
+        s.f.instruction(new2, code);
+        s.f.user("Keep reviewing the second catalog.", 1000);
+        expect(systemTexts(await s.pass())).toEqual([new2]);
+        s.f.respond();
+        s.f.user("A second turn to revert.", 1000);
+        const target = s.f.rows.at(-1)!.id;
+        s.f.respond();
+        await s.pass();
+        const checkpointID = await s.f.nativeFold(3, 0, "", "manual");
+        s.setCurrent(renderCodeModeCatalog(["NEW2_CATALOG"]));
+        s.f.user("Continue after the second checkpoint.", 1000);
+        await s.pass(); // retires NEW2 and prunes OLD2's id
+        const old2Seq = s.f.rows.find((row) => row.id === old2ID)!.seq;
+        expect(storedThrough(s.f)).toEqual({ session: s.f.session, through: old2Seq });
+        await s.revert(target, { deleteCheckpoint: checkpointID });
+        s.f.user("After the revert.", 1000);
+        // The host's draft: the first checkpoint, then every row after it.
+        const served = await s.f.pass((draft) => {
+            draft.model.limit = { context: 302000 };
+            draft.messages = [
+                structuredClone(s.checkpointMessage),
+                ...s.f.rows
+                    .filter((row) => row.seq > s.checkpointSeq)
+                    .map((row) => ({
+                        ...(row.type === "system" ? {} : { id: row.id }),
+                        role: row.type,
+                        content: [{ type: "text" as const, text: row.text }],
+                        ...(row.type === "user" ? { metadata: {} } : {}),
+                    })),
+            ];
+            draft.system = s.system();
+        });
+        expect(served.logs.some((line) => line.includes("rewrite permission: allowed=false"))).toBe(
+            true,
+        );
+        expect(systemTexts(served)).not.toContain(old2);
+        expect(systemTexts(served)).not.toContain(new2);
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
+
+test("a revert that crosses no checkpoint keeps serving the update rows that were never retired", async () => {
+    const s = await checkpointedSession(34103);
+    try {
+        const deltas = [addCodeModeEntries(["First delta"]), addCodeModeEntries(["Second delta"])];
+        s.f.respond();
+        s.f.instruction(deltas[0]!, code);
+        s.f.user("A turn with the first delta.", 1000);
+        expect(systemTexts(await s.pass())).toEqual([deltas[0]!]);
+        s.f.respond();
+        s.f.instruction(deltas[1]!, code);
+        s.f.user("A turn to revert after both deltas.", 1000);
+        const target = s.f.rows.at(-1)!.id;
+        expect(systemTexts(await s.pass())).toEqual(deltas);
+        s.f.respond();
+        s.f.user("A turn the revert removes.", 1000);
+        await s.pass();
+        const through = storedThrough(s.f);
+        expect(through).toEqual({ session: s.f.session, through: s.checkpointSeq - 1 });
+        await s.revert(target, { deleteCheckpoint: false });
+        expect(storedThrough(s.f)).toEqual(through);
+        s.f.user("After the revert.", 1000);
+        const served = await s.pass();
+        expect(systemTexts(served)).toEqual(deltas);
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
+
+test("a committed revert lowers the retired seq to the last kept row, so an update at a reused seq is served", async () => {
+    // The target precedes both updates, so the stored seq lies past it.
+    const s = await checkpointedSession(34104, true);
+    try {
+        const targetSeq = s.seqOf(s.target);
+        expect(s.checkpointSeq - 1).toBeGreaterThan(targetSeq);
+        const lastKept = Math.max(
+            ...s.f.rows.filter((row) => row.seq < targetSeq).map((row) => row.seq),
+        );
+        await s.revert(s.target);
+        expect(storedThrough(s.f)).toEqual({ session: s.f.session, through: lastKept });
+        // A host store migration seeds the counter from the last kept row, so
+        // the next rows reuse the deleted rows' seqs.
+        s.f.user("After the revert.", 1000);
+        moveLastRow(s.f, targetSeq);
+        const reused = replaceCodeModeCatalog(["REUSED_CATALOG"]);
+        s.f.instruction(reused, code);
+        moveLastRow(s.f, targetSeq + 1);
+        expect(targetSeq + 1).toBeLessThanOrEqual(s.checkpointSeq - 1);
+        s.f.user("Continue with the reused catalog.", 1000);
+        moveLastRow(s.f, targetSeq + 2);
+        expect(systemTexts(await s.passWithoutCheckpoint())).toEqual([reused]);
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
+
+test("a commit whose stage was not seen takes the last kept row from the commit event's seq", async () => {
+    const s = await checkpointedSession(34105, true);
+    try {
+        const targetSeq = s.seqOf(s.target);
+        const lastKept = Math.max(
+            ...s.f.rows.filter((row) => row.seq < targetSeq).map((row) => row.seq),
+        );
+        await s.revert(s.target, { stage: false, durable: true });
+        expect(storedThrough(s.f)).toEqual({ session: s.f.session, through: lastKept });
+        s.f.user("After the revert.", 1000);
+        moveLastRow(s.f, targetSeq);
+        const reused = replaceCodeModeCatalog(["REUSED_CATALOG"]);
+        s.f.instruction(reused, code);
+        moveLastRow(s.f, targetSeq + 1);
+        expect(targetSeq + 1).toBeLessThanOrEqual(s.checkpointSeq - 1);
+        s.f.user("Continue with the reused catalog.", 1000);
+        moveLastRow(s.f, targetSeq + 2);
+        expect(systemTexts(await s.passWithoutCheckpoint())).toEqual([reused]);
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
+
+test("a session pruned without a retired seq gets one from its checkpoint without changing the request", async () => {
+    const s = await checkpointedSession(34106);
+    try {
+        const unchanged = await s.pass();
+        // The replay document as 0.49.98 to 0.49.100 left it: OLD's id
+        // pruned, and no retired seq.
+        updateReplayDocument(s.f.db, s.f.session, (doc) => {
+            delete doc[throughKey];
+            return true;
+        });
+        expect(storedThrough(s.f)).toBeUndefined();
+        const first = await s.pass();
+        expect(first.bytes).toBe(unchanged.bytes);
+        expect(storedThrough(s.f)).toEqual({
+            session: s.f.session,
+            through: s.checkpointSeq - 1,
+        });
+        await s.revert(s.target);
+        s.f.user("After the revert.", 1000);
+        const served = await s.passWithoutCheckpoint();
+        expect(systemTexts(served)).not.toContain(oldCatalog);
+        expect(systemTexts(served)).not.toContain(newCatalog);
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
+
+test("a retired seq written for another session is never applied", async () => {
+    const s = await checkpointedSession(34107);
+    try {
+        // A fork seeded from its parent copies the parent's replay document;
+        // the parent's seq space is not the fork's.
+        const foreign = { session: "ses-parent", through: 1_000_000 };
+        updateReplayDocument(s.f.db, s.f.session, (doc) => {
+            doc[throughKey] = foreign;
+            return true;
+        });
+        await s.revert(s.target);
+        s.f.user("After the revert.", 1000);
+        const served = await s.passWithoutCheckpoint();
+        // Only the id still stored (NEW) is left out; the copied value retires nothing.
+        expect(systemTexts(served)).toEqual([oldCatalog]);
+        expect(storedThrough(s.f)).toEqual(foreign);
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
