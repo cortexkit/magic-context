@@ -57,14 +57,15 @@ fn a_run_whose_chat_was_deleted_since_it_started_has_its_whole_result_discarded(
     db.with_connection(|conn| crate::retire::rows::begin_delete(conn, "ses_retired", "agent-1", 5))
         .unwrap();
     match engine.commit(&db, &gate(1), update) {
-        Gated::Refused(reason) => assert!(
-            reason.contains("ses_retired was deleted by a retire"),
-            "{reason}"
-        ),
+        Gated::Refused(reason) => assert!(reason.contains("being deleted by a retire"), "{reason}"),
         _ => panic!("the run's write was not discarded"),
     }
     assert_eq!(content(&db), "Prefers concise answers");
-    // A run that started after the retire writes.
+    // A run that started after the delete finished writes. (One that starts
+    // while the chat is still being deleted could read its rows, and is
+    // discarded too.)
+    db.with_connection(|conn| crate::retire::rows::finish_delete(conn, "ses_retired", 6))
+        .unwrap();
     db.with_connection(|conn| crate::retire::fence::mark_run(conn, 2))
         .unwrap();
     assert!(matches!(
