@@ -270,6 +270,12 @@ it("rewind plus unknown-usage rerun stores the same decisions as one priced pass
 		raw.push(assistantToolCall(`image-${index}`, "read", {}, 2 + index * 2), {
 			...toolResultMessage(`image-${index}`, "Image read", 3 + index * 2),
 			content: [
+				// Give both results enough text tokens to justify dropping them.
+				// Large image payloads alone should not trigger reclaim.
+				{
+					type: "text",
+					text: (index === 0 ? "first " : "second ").repeat(12_000),
+				},
 				{ type: "image", mimeType: "image/png", data: "A".repeat(220_000) },
 			],
 		} as never);
