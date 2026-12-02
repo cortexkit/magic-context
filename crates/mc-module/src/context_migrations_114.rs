@@ -272,6 +272,7 @@ pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
     for (name, on) in EXCERPT_FENCE {
         conn.execute_batch(&excerpt_fence_sql(name, on))?;
     }
+    crate::retire::fence::fence_may_stand(true);
     if absent {
         tracing::info!(
             "ck-mc: retire: the fence that keeps writes off chats being deleted is raised; until the next module start a bulk message index runs about ten times slower"
@@ -335,6 +336,10 @@ pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
         create_fence(&tx)?;
         Fence::Kept
     } else {
+        // Tests run many stores in one process, side by side: one store's
+        // start must not clear the flag another store's fence relies on.
+        #[cfg(not(test))]
+        crate::retire::fence::fence_may_stand(false);
         if missing_fence(&tx)?.len() < triggers().len() {
             tracing::info!(
                 "ck-mc: retire: no chat is being deleted; the fence is removed at start"

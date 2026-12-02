@@ -275,3 +275,51 @@ fn review4_dreamer_write_gate_discards_a_run_started_while_a_chat_was_still_dele
         "the write gate let through a run that read a chat being deleted"
     );
 }
+
+/// Probe 13: when nobody is retired, the message indexer makes no write
+/// to the retire's records.
+#[test]
+fn review4_message_indexer_makes_zero_retire_sql_writes_when_nobody_is_retired() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    let retire_updates = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&retire_updates);
+    let _ = conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+        if let rusqlite::hooks::AuthAction::Update {
+            table_name: "retire_chats",
+            ..
+        } = ctx.action
+        {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }
+        rusqlite::hooks::Authorization::Allow
+    }));
+
+    let entries: Vec<Entry> = (1..=3)
+        .map(|n| {
+            Entry::new(
+                n,
+                format!("m-{n}"),
+                MsgRole::User,
+                n,
+                vec![Part::new(
+                    format!("p-{n}"),
+                    PartBody::Text {
+                        text: format!("ordinary live chat message {n}").into(),
+                    },
+                )],
+            )
+        })
+        .collect();
+    crate::search::messages::index(&mut conn, HARNESS, "ses_ordinary", &entries).unwrap();
+    let _ = conn.authorizer(
+        None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+    );
+    assert_eq!(
+        retire_updates.load(Ordering::SeqCst),
+        0,
+        "the message indexer wrote to retire_chats while nobody is retired"
+    );
+}

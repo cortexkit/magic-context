@@ -9,23 +9,47 @@
 //! not to the chat.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use rusqlite::Connection;
 
+/// Whether this process may be running with the fence standing: set when a
+/// delete raises it or a start keeps it, cleared by a start that drops it.
+/// While it is clear the message indexer makes no retire statement at all,
+/// so indexing costs nothing extra when nobody is retired.
+static FENCE_MAY_STAND: AtomicBool = AtomicBool::new(false);
+
+/// Record whether the fence may stand in this process.
+pub(crate) fn fence_may_stand(standing: bool) {
+    FENCE_MAY_STAND.store(standing, Ordering::SeqCst);
+}
+
 /// Whether the message text of chat id `session` must not be indexed now:
-/// a retire is deleting the chat or deleted it while the fence still stands
-/// (until the next start drops it), since a job that started before the
-/// delete may write after it. A fenced write is counted on the chat's row,
-/// as the triggers count theirs.
+/// a retire is deleting the chat, deleted it or parked its delete while the
+/// fence still stands (until the next start drops it), since a job that
+/// started before the delete may write after it. A fenced write is counted
+/// on the chat's row, as the triggers count theirs.
 pub(crate) fn message_text_fenced(conn: &Connection, session: &str) -> rusqlite::Result<bool> {
+    if !FENCE_MAY_STAND.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    // Another store of this process (tests open many) may have the fence
+    // while this one does not.
+    let standing: bool = conn
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_schema
+                             WHERE type = 'trigger'
+                               AND name = 'retire_fence_message_fts_rowid_map')",
+        )?
+        .query_row([], |row| row.get(0))?;
+    if !standing {
+        return Ok(false);
+    }
     let fenced = conn
         .prepare_cached(
             "UPDATE retire_chats SET fenced_writes = fenced_writes + 1
-              WHERE session = ?1 AND state IN ('deleting', 'deleted')
-                AND EXISTS (SELECT 1 FROM sqlite_schema
-                             WHERE type = 'trigger'
-                               AND name = 'retire_fence_message_fts_rowid_map')",
+              WHERE session = ?1 AND state IN ('deleting', 'deleted', 'parked')",
         )?
         .execute([session])?;
     Ok(fenced > 0)
