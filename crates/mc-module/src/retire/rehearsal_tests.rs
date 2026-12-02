@@ -747,27 +747,29 @@ fn candidates(conn: &Connection, rowids: &[i64]) -> Vec<String> {
 
 /// Fragments looked for in raw bytes.
 struct Needles {
-    texts: Vec<String>,
+    texts: Vec<Vec<u8>>,
     regex: Option<regex::bytes::Regex>,
     index: std::collections::HashMap<Vec<u8>, usize>,
 }
 
 impl Needles {
     fn new(texts: Vec<String>) -> Self {
+        Self::of_bytes(texts.into_iter().map(String::into_bytes).collect())
+    }
+
+    /// Needles of any bytes, text or not: each byte is matched as itself.
+    fn of_bytes(texts: Vec<Vec<u8>>) -> Self {
         let regex = (!texts.is_empty()).then(|| {
-            regex::bytes::Regex::new(
-                &texts
-                    .iter()
-                    .map(|text| regex::escape(text))
-                    .collect::<Vec<_>>()
-                    .join("|"),
-            )
-            .unwrap()
+            let alternatives: Vec<String> = texts
+                .iter()
+                .map(|text| text.iter().map(|byte| format!("\\x{byte:02x}")).collect())
+                .collect();
+            regex::bytes::Regex::new(&format!("(?-u){}", alternatives.join("|"))).unwrap()
         });
         let index = texts
             .iter()
             .enumerate()
-            .map(|(n, text)| (text.as_bytes().to_vec(), n))
+            .map(|(n, text)| (text.clone(), n))
             .collect();
         Self {
             texts,
@@ -801,7 +803,7 @@ fn scan_file(path: &Path, needles: &Needles, into: &mut BTreeSet<usize>) {
     let overlap = needles
         .texts
         .iter()
-        .map(String::len)
+        .map(Vec::len)
         .max()
         .unwrap_or(0)
         .saturating_sub(1);
@@ -976,6 +978,172 @@ fn where_left(
     places
 }
 
+/// How many fragments of each stored column (class) are sampled, at most.
+const STORED_PER_CLASS: usize = 3;
+
+/// [`FRAGMENT`] bytes at a third, half and two thirds of a stored value,
+/// varied enough not to be filler: the value as the store keeps it, text
+/// or encoded.
+fn windows_of(value: &[u8]) -> Vec<Vec<u8>> {
+    if value.len() < FRAGMENT * 3 {
+        return Vec::new();
+    }
+    [value.len() / 3, value.len() / 2, value.len() * 2 / 3]
+        .into_iter()
+        .map(|at| value[at..at + FRAGMENT].to_vec())
+        .filter(|piece| piece.iter().collect::<BTreeSet<_>>().len() >= 12)
+        .collect()
+}
+
+/// The tables of a store, ordinary and shadow, with how the chosen chats'
+/// rows of each are told apart (`None` when it holds none of them), on a
+/// census connection whose `temp` tables name the chosen chats
+/// ([`mark_chosen`]).
+fn chosen_filters(conn: &Connection, store: &str) -> Vec<(String, Option<String>)> {
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM pragma_table_list
+              WHERE schema = 'main' AND type IN ('table', 'shadow')
+                AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    tables
+        .into_iter()
+        .map(|table| {
+            let filter = if store == "context" {
+                chosen_rows(&table)
+            } else {
+                chosen_state(conn, &table)
+            };
+            (table, filter)
+        })
+        .collect()
+}
+
+/// Fragments of the chosen chats' rows as the stores keep them, by class
+/// (`store.table.column`): up to [`STORED_PER_CLASS`] per class, from every
+/// text or blob column of the rows the delete removes, in both stores.
+/// Fragments any other row of either store also holds are left out, and so
+/// are fragments not found in the store's file. Kept in memory only.
+fn stored_samples(census: &[(&str, &Connection, &Path)]) -> Vec<(String, Vec<u8>)> {
+    let mut samples: Vec<(String, Vec<u8>)> = Vec::new();
+    for (store, conn, _) in census {
+        for (table, filter) in chosen_filters(conn, store) {
+            let Some(filter) = filter else { continue };
+            let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+            let names = columns(conn, &table);
+            let Ok(mut statement) = conn.prepare(&format!(
+                "SELECT * FROM main.{quoted} WHERE {filter} LIMIT 500"
+            )) else {
+                continue;
+            };
+            let mut rows = statement.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for (n, name) in names.iter().enumerate() {
+                    let class = format!("{store}.{table}.{name}");
+                    let have = samples.iter().filter(|(c, _)| *c == class).count();
+                    if have >= STORED_PER_CLASS {
+                        continue;
+                    }
+                    let value = match row.get_ref(n) {
+                        Ok(rusqlite::types::ValueRef::Text(bytes))
+                        | Ok(rusqlite::types::ValueRef::Blob(bytes)) => bytes,
+                        _ => continue,
+                    };
+                    for piece in windows_of(value).into_iter().take(STORED_PER_CLASS - have) {
+                        if !samples.iter().any(|(_, seen)| *seen == piece) {
+                            samples.push((class.clone(), piece));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if samples.is_empty() {
+        return samples;
+    }
+    // Left out: what any row the delete keeps also holds.
+    let all = Needles::of_bytes(samples.iter().map(|(_, piece)| piece.clone()).collect());
+    let mut elsewhere = BTreeSet::new();
+    for (store, conn, _) in census {
+        for (table, filter) in chosen_filters(conn, store) {
+            let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+            let names = columns(conn, &table);
+            let sql = match filter {
+                Some(filter) => format!("SELECT * FROM main.{quoted} WHERE ({filter}) IS NOT 1"),
+                None => format!("SELECT * FROM main.{quoted}"),
+            };
+            let Ok(mut statement) = conn.prepare(&sql) else {
+                continue;
+            };
+            let mut rows = statement.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for n in 0..names.len() {
+                    if let Ok(
+                        rusqlite::types::ValueRef::Text(bytes)
+                        | rusqlite::types::ValueRef::Blob(bytes),
+                    ) = row.get_ref(n)
+                    {
+                        all.found_in(bytes, &mut elsewhere);
+                    }
+                }
+            }
+        }
+    }
+    // Left out: what the store's file does not hold as one piece.
+    let mut in_files = BTreeSet::new();
+    for (_, _, path) in census {
+        in_files.extend(scan_store(path, &all));
+    }
+    samples
+        .into_iter()
+        .enumerate()
+        .filter(|(n, _)| !elsewhere.contains(n) && in_files.contains(n))
+        .map(|(_, sample)| sample)
+        .collect()
+}
+
+/// For each file of both stores (the database and its write-ahead log), how
+/// many of the stored samples of each class it still holds: lines of
+/// `file class: left of sampled`, only for classes with any left, and one
+/// total line per file. No bytes are printed.
+fn stored_left(stores: &[&Path], samples: &[(String, Vec<u8>)]) -> Vec<String> {
+    let needles = Needles::of_bytes(samples.iter().map(|(_, piece)| piece.clone()).collect());
+    let mut lines = Vec::new();
+    for path in stores {
+        for file in [path.to_path_buf(), sidecar_of(path, "-wal")] {
+            let name = file
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            let mut hits = BTreeSet::new();
+            scan_file(&file, &needles, &mut hits);
+            let mut classes: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+            for (n, (class, _)) in samples.iter().enumerate() {
+                let entry = classes.entry(class.as_str()).or_default();
+                entry.1 += 1;
+                if hits.contains(&n) {
+                    entry.0 += 1;
+                }
+            }
+            for (class, (left, sampled)) in &classes {
+                if *left > 0 {
+                    lines.push(format!("{name} {class}: {left} of {sampled} left"));
+                }
+            }
+            lines.push(format!(
+                "{name}: {} of {} stored-form fragments left",
+                hits.len(),
+                samples.len()
+            ));
+        }
+    }
+    lines
+}
+
 /// The needles any message of a chat other than the chosen ones holds
 /// (`chosen` are the chosen chats' full-text rowids): one pass over the
 /// message index.
@@ -1141,25 +1309,18 @@ fn columns(conn: &Connection, table: &str) -> Vec<String> {
         .unwrap()
 }
 
-fn triggers(conn: &Connection) -> BTreeMap<String, String> {
-    conn.prepare(
-        "SELECT name, tbl_name FROM main.sqlite_schema WHERE type = 'trigger' ORDER BY name",
-    )
-    .unwrap()
-    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-    .unwrap()
-    .collect::<rusqlite::Result<_>>()
-    .unwrap()
-}
-
 /// Every table the "store fully known" check does not know, with its
-/// columns, and every trigger neither a fresh store of this build nor the
-/// retire's fence creates, with its table's columns. `store` is `context`
-/// or `sessions`; `fresh` is a fresh store of this build.
-fn unknown_schema(conn: &Connection, store: &str, fresh: &Connection) -> Vec<String> {
+/// columns or the difference in them, and the triggers it does not know
+/// (by name and table, as the check compares them): `unknown triggers:
+/// none`, or their names with their tables. `store` is `context` or
+/// `sessions`.
+fn unknown_schema(conn: &Connection, store: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let known = crate::retire::decide::known_tables(store);
     for table in crate::retire::decide::unknown_tables_in(conn, store).unwrap() {
+        if crate::retire::decide::trigger_entry(&table).is_some() {
+            continue;
+        }
         let found = columns(conn, &table);
         match known.get(table.as_str()) {
             None => lines.push(format!(
@@ -1180,17 +1341,15 @@ fn unknown_schema(conn: &Connection, store: &str, fresh: &Connection) -> Vec<Str
             }
         }
     }
-    let ours: BTreeSet<String> = triggers(fresh)
-        .into_keys()
-        .chain(crate::context_migrations::retire_114::triggers())
-        .collect();
-    for (trigger, table) in triggers(conn) {
-        if !ours.contains(&trigger) {
-            lines.push(format!(
-                "{store} trigger {trigger} on {table}: not created by this build; the table's columns {:?}",
-                columns(conn, &table)
-            ));
-        }
+    let triggers = crate::retire::decide::unknown_triggers_in(conn, store).unwrap();
+    if triggers.is_empty() {
+        lines.push(format!("{store} unknown triggers: none"));
+    } else {
+        let named: Vec<String> = triggers
+            .iter()
+            .map(|(trigger, table)| format!("{trigger} on {table}"))
+            .collect();
+        lines.push(format!("{store} unknown triggers: {}", named.join(", ")));
     }
     lines
 }
@@ -1527,22 +1686,11 @@ async fn retire_rehearse_on_store_copies() {
     summary.push(format!("step 1 open and upgrade: {line}"));
     let mut conn = Connection::open(&context).unwrap();
     conn.busy_timeout(Duration::from_secs(30)).unwrap();
-    let fresh_dir = tempfile::Builder::new()
-        .prefix("fresh-")
-        .tempdir_in(&scratch)
-        .unwrap();
-    drop(
-        crate::context_db::ContextDb::create_for_tests(&fresh_dir.path().join("context.db"))
-            .unwrap(),
-    );
-    drop(Store::open(&fresh_dir.path().join("sessions.db")).unwrap());
-    let fresh_context = Connection::open(fresh_dir.path().join("context.db")).unwrap();
-    let fresh_sessions = Connection::open(fresh_dir.path().join("sessions.db")).unwrap();
     let sessions_read =
         Connection::open_with_flags(&sessions, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    let mut unknown = unknown_schema(&conn, "context", &fresh_context);
-    unknown.extend(unknown_schema(&sessions_read, "sessions", &fresh_sessions));
-    drop((fresh_context, fresh_sessions, sessions_read));
+    let mut unknown = unknown_schema(&conn, "context");
+    unknown.extend(unknown_schema(&sessions_read, "sessions"));
+    drop(sessions_read);
     for line in &unknown {
         say("1-unknown", started, line);
     }
@@ -1552,13 +1700,12 @@ async fn retire_rehearse_on_store_copies() {
         "1-unknown",
         started,
         format!(
-            "{} tables and triggers this build does not know (tables: context {unknown_context:?}, sessions {unknown_sessions:?})",
-            unknown.len()
+            "{} tables and triggers this build does not know (context {unknown_context:?}, sessions {unknown_sessions:?})",
+            unknown_context.len() + unknown_sessions.len()
         ),
     );
     summary.push(format!(
-        "step 1 not known to the 'store fully known' check: context tables {unknown_context:?}; sessions tables {unknown_sessions:?}; {} lines in all with triggers (see 1-unknown)",
-        unknown.len()
+        "step 1 not known to the 'store fully known' check (tables and triggers): context {unknown_context:?}; sessions {unknown_sessions:?} (see 1-unknown)"
     ));
 
     // 2. The chats, and what the decision would do with each.
@@ -1726,6 +1873,23 @@ async fn retire_rehearse_on_store_copies() {
         );
     }
     drop(candidates_of);
+    // Beside the message text: fragments of the chosen chats' rows in the
+    // form the stores keep them (app transcripts, state texts, and any
+    // encoded column), so the search below can see them too.
+    let stored = stored_samples(&[
+        ("context", &census_context, context.as_path()),
+        ("sessions", &census_sessions, sessions.as_path()),
+    ]);
+    let stored_classes: BTreeSet<&str> = stored.iter().map(|(class, _)| class.as_str()).collect();
+    say(
+        "3-before",
+        started,
+        format!(
+            "{} stored-form fragments of {FRAGMENT} bytes sampled in {} classes (those any kept row also holds, or not found in the files, are left out)",
+            stored.len(),
+            stored_classes.len()
+        ),
+    );
     let before_wall = step.elapsed();
     say(
         "3-before",
@@ -1973,6 +2137,7 @@ async fn retire_rehearse_on_store_copies() {
             .collect()
     };
     let after_delete = (found(&context), found(&sessions));
+    let stored_after_delete = stored_left(&[context.as_path(), sessions.as_path()], &stored);
     {
         let conn = host.conn.lock().unwrap();
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
@@ -1980,6 +2145,17 @@ async fn retire_rehearse_on_store_copies() {
     }
     checkpoint(&sessions);
     let after_checkpoint = (found(&context), found(&sessions));
+    let stored_after_checkpoint = stored_left(&[context.as_path(), sessions.as_path()], &stored);
+    for (when, lines) in [
+        ("after the delete", &stored_after_delete),
+        ("after a checkpoint", &stored_after_checkpoint),
+    ] {
+        for line in lines {
+            let line = format!("{when}: {line}");
+            say("3-stored", started, &line);
+            summary.push(format!("step 3 stored form {line}"));
+        }
+    }
     for chat in &chosen {
         let sampled = fragments.iter().filter(|(s, _)| *s == chat.session).count();
         let line = format!(
