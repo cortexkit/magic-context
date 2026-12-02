@@ -3,11 +3,13 @@ import {
     readReplayEnvelope,
     updateReplayDocument,
 } from "../../features/magic-context/storage-replay-document";
+import { liveRetiredInstructionThrough } from "../fold/instruction-supersession";
 import {
     addCodeModeEntries,
     renderCodeModeCatalog,
     replaceCodeModeCatalog,
 } from "./__tests__/code-mode-catalog.fixture";
+import { admittedRecord } from "./__tests__/legacy-record.fixture";
 import { type Oc2ContextFixture, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 
 // A retired instruction update row stays out of every request for as long as
@@ -422,5 +424,181 @@ test("a retired seq written for another session is never applied", async () => {
         expect(storedThrough(s.f)).toEqual(foreign);
     } finally {
         await s.f.cleanup();
+    }
+}, 60000);
+
+const storedValue = `json_extract(NEW.trailing_blank_decisions, '$.${throughKey}.through')`;
+const previousValue = `json_extract(OLD.trailing_blank_decisions, '$.${throughKey}.through')`;
+
+/**
+ * Make every replay-document write of this session that matches `when` lose
+ * its compare-and-swap (the update changes nothing), and count the attempts.
+ * Returns the counter and a function that stops the losses.
+ */
+function failWrites(f: Oc2ContextFixture, when: string) {
+    f.db.exec(`CREATE TEMP TABLE IF NOT EXISTS lost_writes(n INTEGER);
+        CREATE TEMP TRIGGER lose_write BEFORE UPDATE OF trailing_blank_decisions ON session_meta
+        WHEN NEW.session_id = '${f.session}' AND (${when})
+        BEGIN INSERT INTO lost_writes VALUES (1); SELECT RAISE(IGNORE); END`);
+    return {
+        attempts: () =>
+            (f.db.prepare("SELECT COUNT(*) AS n FROM lost_writes").get() as { n: number }).n,
+        stop: () => f.db.exec("DROP TRIGGER lose_write"),
+    };
+}
+
+test("a revert whose lowering cannot be saved still serves an update at a reused seq, and a later pass saves the lowering", async () => {
+    const s = await checkpointedSession(34109, true);
+    try {
+        const targetSeq = s.seqOf(s.target);
+        const lastKept = Math.max(
+            ...s.f.rows.filter((row) => row.seq < targetSeq).map((row) => row.seq),
+        );
+        const before = storedThrough(s.f);
+        const lost = failWrites(s.f, `${storedValue} < ${previousValue}`);
+        await s.revert(s.target);
+        expect(lost.attempts()).toBe(5);
+        expect(storedThrough(s.f)).toEqual(before);
+        // A host store migration reseeds the counter from the last kept row.
+        s.f.user("After the revert.", 1000);
+        moveLastRow(s.f, targetSeq);
+        const fresh = addCodeModeEntries(["FRESH_AFTER_LOST_WRITE"]);
+        s.f.instruction(fresh, code);
+        moveLastRow(s.f, targetSeq + 1);
+        s.f.user("Use the fresh entry.", 1000);
+        moveLastRow(s.f, targetSeq + 2);
+        // The write still fails at this pass's start; the value kept in
+        // memory applies anyway.
+        expect(systemTexts(await s.passWithoutCheckpoint())).toEqual([fresh]);
+        expect(storedThrough(s.f)).toEqual(before);
+        expect(liveRetiredInstructionThrough(s.f.db, s.f.session)).toBe(lastKept);
+        const failures = s.f
+            .sessionLogs()
+            .filter((line) => line.includes("kept lowered in memory until saved"));
+        expect(failures).toHaveLength(1);
+        lost.stop();
+        expect(systemTexts(await s.passWithoutCheckpoint())).toEqual([fresh]);
+        expect(storedThrough(s.f)).toEqual({ session: s.f.session, through: lastKept });
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
+
+test("a failed write of the value taken from the checkpoint never refuses a pass, and a later pass writes it once", async () => {
+    const s = await checkpointedSession(34110);
+    try {
+        const baseline = await s.pass();
+        updateReplayDocument(s.f.db, s.f.session, (doc) => {
+            delete doc[throughKey];
+            return true;
+        });
+        const lost = failWrites(s.f, `${previousValue} IS NULL AND ${storedValue} IS NOT NULL`);
+        // The host's own draft, unlike the passes above: this pass runs the
+        // whole transform, which tries to write the value.
+        const bytes = (served: Awaited<ReturnType<typeof s.f.attempt>>) =>
+            JSON.stringify({ system: served.draft.system, messages: served.draft.messages });
+        const first = await s.f.attempt();
+        expect(first.error).toBeUndefined();
+        expect(lost.attempts()).toBeGreaterThan(0);
+        const second = await s.f.attempt();
+        expect(second.error).toBeUndefined();
+        expect(bytes(second)).toBe(bytes(first));
+        expect(storedThrough(s.f)).toBeUndefined();
+        expect(
+            s.f
+                .sessionLogs()
+                .filter((line) => line.includes("value from the checkpoint not saved")),
+        ).toHaveLength(1);
+        lost.stop();
+        s.f.db.exec(`CREATE TEMP TABLE initial_writes(n INTEGER);
+            CREATE TEMP TRIGGER count_initial BEFORE UPDATE OF trailing_blank_decisions ON session_meta
+            WHEN NEW.session_id = '${s.f.session}' AND ${previousValue} IS NULL AND ${storedValue} IS NOT NULL
+            BEGIN INSERT INTO initial_writes VALUES (1); END`);
+        expect((await s.pass()).bytes).toBe(baseline.bytes);
+        expect(storedThrough(s.f)).toEqual({ session: s.f.session, through: s.checkpointSeq - 1 });
+        expect((await s.pass()).bytes).toBe(baseline.bytes);
+        expect(
+            (s.f.db.prepare("SELECT COUNT(*) AS n FROM initial_writes").get() as { n: number }).n,
+        ).toBe(1);
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
+
+test("rows only the retired seq covers are not listed again by id in a later checkpoint's record", async () => {
+    const f = await oc2ContextFixture(34111, {
+        area: "revert-retired-instructions",
+        instructions: false,
+        temporal: false,
+        cacheTtl: "never",
+        host: "2.1.0",
+    });
+    let current = renderCodeModeCatalog(["INITIAL_CATALOG"]);
+    const pass = () =>
+        f.pass((draft) => {
+            draft.model.limit = { context: 302000 };
+            draft.system = [
+                { type: "text", text: "Base instructions." },
+                { type: "text", text: current },
+            ];
+        });
+    const ids = async () => (await admittedRecord(f))?.replay.retiredInstructionIDs ?? [];
+    const stored = () => readReplayEnvelope(f.db, f.session).instructionSupersession as string[];
+    try {
+        f.compartment(4);
+        await pass();
+        f.respond();
+        // Entries added to the catalog: no later row restates them, so only a
+        // checkpoint retires them.
+        const entries: string[] = [];
+        for (let i = 0; i < 5; i++) {
+            f.instruction(addCodeModeEntries([`Entry ${i}`]), code);
+            entries.push(f.rows.at(-1)!.id);
+        }
+        f.user("Use the entries.", 1000);
+        await pass();
+        f.respond();
+        await pass();
+        await f.nativeFold(3, 0, "", "manual");
+        current = renderCodeModeCatalog(["AFTER_FIRST"]);
+        f.user("After the first checkpoint.", 1000);
+        await pass(); // the first checkpoint's pass retires the entries by id
+        expect(stored()).toEqual(expect.arrayContaining(entries));
+        f.instruction(addCodeModeEntries(["Later entry"]), code);
+        const later = f.rows.at(-1)!.id;
+        f.user("Use the later entry.", 1000);
+        await pass();
+        f.respond();
+        await pass();
+        await f.nativeFold(3, 0, "", "manual"); // lists the entries, still in the set
+        expect(await ids()).toEqual(expect.arrayContaining(entries));
+        current = renderCodeModeCatalog(["AFTER_SECOND"]);
+        f.user("After the second checkpoint.", 1000);
+        await pass(); // retires the later entry and prunes the entries' ids
+        expect(stored()).toEqual([later]);
+        expect(liveRetiredInstructionThrough(f.db, f.session)).toBeGreaterThanOrEqual(
+            Math.max(...entries.map((id) => f.rows.find((row) => row.id === id)!.seq)),
+        );
+        f.respond();
+        await pass();
+        await f.nativeFold(3, 0, "", "manual");
+        // The stored seq keeps the entries retired; the record lists only what
+        // the set holds.
+        const listed = await ids();
+        for (const id of entries) expect(listed).not.toContain(id);
+        expect(stored()).toEqual([later]);
+        current = renderCodeModeCatalog(["AFTER_THIRD"]);
+        f.user("After the third checkpoint.", 1000);
+        const served = await pass();
+        for (const id of entries) {
+            const text = f.rows.find((row) => row.id === id)!.text;
+            expect(
+                served.draft.messages.some((message) =>
+                    message.content.some((part) => part.text === text),
+                ),
+            ).toBe(false);
+        }
+    } finally {
+        await f.cleanup();
     }
 }, 60000);

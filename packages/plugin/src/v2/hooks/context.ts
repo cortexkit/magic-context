@@ -216,6 +216,7 @@ import {
     lowerRetiredInstructionThrough,
     reclaimInstructionRows,
     retiredLiveInstructionIDs,
+    retryRetiredInstructionLowering,
     type SupersessionRow,
 } from "../fold/instruction-supersession";
 import { stageManualBaseline } from "../fold/manual-baseline";
@@ -3758,6 +3759,9 @@ async function setupContext(
             let legacyInstructions:
                 | Awaited<ReturnType<NativeFoldReplay["leftOutForPass"]>>
                 | undefined;
+            // A committed revert's lowering that could not be saved is tried
+            // again before anything reads the stored value.
+            retryRetiredInstructionLowering(db, draft.sessionID);
             const reader = openStoreReader();
             let checkpoint: SessionContext["messages"][number] | undefined;
             let submitted: string | undefined;

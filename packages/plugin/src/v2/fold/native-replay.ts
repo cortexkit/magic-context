@@ -16,8 +16,6 @@ import { rememberHostMedia } from "./host-media";
 import {
     type InstructionsLeftOut,
     instructionsLeftOut,
-    isRetiredThrough,
-    liveRetiredInstructionThrough,
     mergeInstructionsLeftOut,
     raisesInstructionsLeftOut,
     recordInstructionsLeftOut,
@@ -575,7 +573,6 @@ export class NativeFoldReplay {
         const retiredInstructionIDs: string[] = [];
         const superseded = supersededInstructionIDs(instructions);
         const liveRetired = retiredLiveInstructionIDs(this.storage.db, sessionID);
-        const retiredThroughSeq = liveRetiredInstructionThrough(this.storage.db, sessionID);
         for (const instruction of [...instructions].reverse()) {
             const text = instruction.data.text ?? "";
             // Beyond summary coverage, retire only a same-identity replacement
@@ -583,7 +580,6 @@ export class NativeFoldReplay {
             if (
                 instruction.seq > floor.after &&
                 (liveRetired.has(instruction.id) ||
-                    isRetiredThrough(instruction, retiredThroughSeq) ||
                     superseded.has(instruction.id) ||
                     (text.length > 0 && summary.includes(text)))
             )
@@ -1998,12 +1994,8 @@ export class NativeFoldReplay {
                 };
             }
             const liveRetired = retiredLiveInstructionIDs(this.storage.db, draft.sessionID);
-            const retiredThroughSeq = liveRetiredInstructionThrough(
-                this.storage.db,
-                draft.sessionID,
-            );
             const absentRetired =
-                liveRetired.size === 0 && retiredThroughSeq < 0
+                liveRetired.size === 0
                     ? []
                     : reader
                           .instructionRowsThrough(
@@ -2012,8 +2004,7 @@ export class NativeFoldReplay {
                           )
                           .filter(
                               (row) =>
-                                  (liveRetired.has(row.id) ||
-                                      isRetiredThrough(row, retiredThroughSeq)) &&
+                                  liveRetired.has(row.id) &&
                                   !draft.messages.some(
                                       (message) =>
                                           nativeRowID(message) === row.id ||

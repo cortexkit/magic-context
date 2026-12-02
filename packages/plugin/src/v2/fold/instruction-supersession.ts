@@ -8,6 +8,7 @@ import {
     markRetiredInstructionRow,
 } from "../../hooks/magic-context/host-served-rows";
 import type { MessageLike } from "../../hooks/magic-context/tag-messages";
+import { sessionLog } from "../../shared/logger";
 import type { Database } from "../../shared/sqlite";
 import type { StoreRow } from "../store-reader";
 import { supersededInstructionIDs } from "./code-mode-catalog";
@@ -65,8 +66,35 @@ function decodeThrough(value: unknown, sessionID: string): RetiredThrough {
     return session === sessionID ? { kind: "own", through } : { kind: "foreign" };
 }
 
+// A committed revert whose lowering could not be saved (the replay document
+// write failed) keeps the lowered value here, per database and session, until
+// a later write succeeds. Every reader in this process applies it, so a row
+// the host writes later at a reused `seq` is served even while the stored
+// value is still too high. It does not survive a restart.
+const pendingLowerings = new WeakMap<Database, Map<string, { through: number }>>();
+
+function pendingLowering(db: Database, sessionID: string) {
+    return pendingLowerings.get(db)?.get(sessionID);
+}
+
+function setPendingLowering(db: Database, sessionID: string, through: number) {
+    let sessions = pendingLowerings.get(db);
+    if (!sessions) pendingLowerings.set(db, (sessions = new Map()));
+    sessions.set(sessionID, { through });
+}
+
+function clearPendingLowering(db: Database, sessionID: string, pending: { through: number }) {
+    const sessions = pendingLowerings.get(db);
+    // Only the entry that was saved; a newer revert may have replaced it.
+    if (sessions?.get(sessionID) === pending) sessions.delete(sessionID);
+}
+
 function readThrough(db: Database, sessionID: string): RetiredThrough {
-    return decodeThrough(readReplayEnvelope(db, sessionID)[throughNamespace], sessionID);
+    const stored = decodeThrough(readReplayEnvelope(db, sessionID)[throughNamespace], sessionID);
+    const pending = pendingLowering(db, sessionID);
+    return stored.kind === "own" && pending && pending.through < stored.through
+        ? { kind: "own", through: pending.through }
+        : stored;
 }
 
 /** The `seq` through which this session's marked instruction update rows stay retired; -1 for none. */
@@ -75,29 +103,56 @@ export function liveRetiredInstructionThrough(db: Database, sessionID: string): 
     return value.kind === "own" ? value.through : -1;
 }
 
-/** Whether `row` is a marked instruction update row at or before `through` (see liveRetiredInstructionThrough). */
-export function isRetiredThrough(row: SupersessionRow, through: number): boolean {
+function isRetiredThrough(row: SupersessionRow, through: number): boolean {
     return row.seq <= through && isMarkedInstructionUpdate(row);
 }
 
 /**
  * After a committed revert: no row after `before` (the `seq` of the last row
- * the revert kept, null when it kept none) is covered any more. False when the
- * session's replay document cannot be written.
+ * the revert kept, null when it kept none) is covered any more. When the
+ * replay document cannot be written, the lowered value is kept in this
+ * process and applied by every reader until retryRetiredInstructionLowering
+ * saves it; the failure is logged once. False when it is still unsaved.
  */
 export function lowerRetiredInstructionThrough(
     db: Database,
     sessionID: string,
     before: number | null,
 ): boolean {
-    const limit = before ?? -1;
-    return updateReplayDocument(db, sessionID, (doc) => {
-        const current = decodeThrough(doc[throughNamespace], sessionID);
-        if (current.kind !== "own" || current.through <= limit) return false;
-        doc.version = 2;
-        doc[throughNamespace] = { session: sessionID, through: limit };
+    const pending = pendingLowering(db, sessionID);
+    const limit = Math.min(before ?? -1, pending?.through ?? Number.POSITIVE_INFINITY);
+    let failure: unknown = "the replay document could not be written";
+    let saved = false;
+    try {
+        saved = updateReplayDocument(db, sessionID, (doc) => {
+            const current = decodeThrough(doc[throughNamespace], sessionID);
+            if (current.kind !== "own" || current.through <= limit) return false;
+            doc.version = 2;
+            doc[throughNamespace] = { session: sessionID, through: limit };
+            return true;
+        });
+    } catch (error) {
+        failure = error;
+    }
+    if (saved) {
+        if (pending) clearPendingLowering(db, sessionID, pending);
         return true;
-    });
+    }
+    if (pending?.through !== limit) {
+        setPendingLowering(db, sessionID, limit);
+        sessionLog(
+            sessionID,
+            "committed revert: retired instruction rows kept lowered in memory until saved:",
+            failure,
+        );
+    }
+    return false;
+}
+
+/** Try again to save a committed revert's lowering that could not be saved; never throws. */
+export function retryRetiredInstructionLowering(db: Database, sessionID: string): void {
+    const pending = pendingLowering(db, sessionID);
+    if (pending) lowerRetiredInstructionThrough(db, sessionID, pending.through);
 }
 
 export function coveredInstructionSupersessionOn(db: Database, sessionID: string): boolean {
@@ -331,53 +386,96 @@ export function reclaimInstructionRows(
         message.parts = [];
     }
     const decisions = newlyRetired.size > 0 || switchCovered;
+    // A lowering a committed revert could not save yet applies to any value
+    // written below, so this pass cannot write the old, higher value back.
+    const pending = pendingLowering(db, sessionID);
+    // The `seq` record() last wrote, so settle() raises only that value and
+    // never one a revert lowered in the meantime.
+    let wrote: number | undefined;
     return {
         edits,
-        hasDecisions: decisions || initialThrough !== undefined,
+        hasDecisions: decisions,
         record(doc) {
-            if (!decisions && initialThrough === undefined) return false;
+            if (!decisions) return false;
             const current = decode(doc[namespace]);
+            if (
+                [...newlyRetired].every((id) => current.has(id)) &&
+                (!switchCovered || coveredOn(doc[coveredNamespace]))
+            )
+                return false;
             const storedNow = decodeThrough(doc[throughNamespace], sessionID);
             let nextThrough =
                 storedNow.kind === "own"
-                    ? storedNow.through
-                    : storedNow.kind === "absent"
-                      ? initialThrough
-                      : undefined;
-            const idsDue =
-                decisions &&
-                !(
-                    [...newlyRetired].every((id) => current.has(id)) &&
-                    (!switchCovered || coveredOn(doc[coveredNamespace]))
-                );
-            if (idsDue) {
-                // The ids the checkpoint took over leave the set; the stored
-                // `seq` keeps them retired should the checkpoint be reverted.
-                let dropped = -1;
-                for (const [id, seq] of folded) {
-                    if (current.delete(id) && Number.isFinite(seq))
-                        dropped = Math.max(dropped, seq);
-                }
-                for (const id of newlyRetired) current.add(id);
-                if (coverable(dropped) >= 0)
-                    nextThrough = Math.max(nextThrough ?? -1, coverable(dropped));
+                    ? Math.min(storedNow.through, pending?.through ?? Number.POSITIVE_INFINITY)
+                    : undefined;
+            // The ids the checkpoint took over leave the set; the stored `seq`
+            // keeps them retired should the checkpoint be reverted.
+            let dropped = -1;
+            for (const [id, seq] of folded) {
+                if (current.delete(id) && Number.isFinite(seq)) dropped = Math.max(dropped, seq);
             }
-            const throughDue =
-                nextThrough !== undefined &&
-                (storedNow.kind !== "own" || nextThrough > storedNow.through);
-            if (!idsDue && !throughDue) return false;
+            for (const id of newlyRetired) current.add(id);
+            if (coverable(dropped) >= 0)
+                nextThrough = Math.max(nextThrough ?? -1, coverable(dropped));
             doc.version = 2;
-            if (idsDue) {
-                doc[namespace] = [...current];
-                if (switchCovered) doc[coveredNamespace] = { on: true };
+            doc[namespace] = [...current];
+            if (switchCovered) doc[coveredNamespace] = { on: true };
+            wrote = undefined;
+            if (
+                nextThrough !== undefined &&
+                (storedNow.kind !== "own" || nextThrough !== storedNow.through)
+            ) {
+                doc[throughNamespace] = { session: sessionID, through: nextThrough };
+                wrote = nextThrough;
             }
-            if (throughDue) doc[throughNamespace] = { session: sessionID, through: nextThrough };
             return true;
         },
         markRetired() {
+            // record()'s update is saved, and the value it wrote included
+            // the lowering that was still unsaved.
+            if (pending && wrote !== undefined) clearPendingLowering(db, sessionID, pending);
             for (const { message, row } of rows) {
                 if (omits(message, row.id)) markRetiredInstructionRow(message.info);
             }
         },
+        settle() {
+            // The value taken from the checkpoint changes no request, so its
+            // write is not one of the pass's decisions: a failure never
+            // refuses the pass, and a later pass tries again.
+            if (initialThrough === undefined) return;
+            const initial = initialThrough;
+            let failure: unknown = "the replay document could not be written";
+            try {
+                const saved = updateReplayDocument(db, sessionID, (doc) => {
+                    const now = decodeThrough(doc[throughNamespace], sessionID);
+                    const raisable =
+                        now.kind === "absent" ||
+                        (now.kind === "own" &&
+                            wrote !== undefined &&
+                            now.through === wrote &&
+                            wrote < initial);
+                    if (!raisable) return false;
+                    doc.version = 2;
+                    doc[throughNamespace] = { session: sessionID, through: initial };
+                    return true;
+                });
+                if (saved) return;
+            } catch (error) {
+                failure = error;
+            }
+            let logged = initialFailuresLogged.get(db);
+            if (!logged) initialFailuresLogged.set(db, (logged = new Set()));
+            if (logged.has(sessionID)) return;
+            logged.add(sessionID);
+            sessionLog(
+                sessionID,
+                "retired instruction rows: value from the checkpoint not saved; a later pass tries again:",
+                failure,
+            );
+        },
     };
 }
+
+// Sessions whose failed write of the value taken from the checkpoint was
+// already logged, so a store that keeps failing logs it once per session.
+const initialFailuresLogged = new WeakMap<Database, Set<string>>();

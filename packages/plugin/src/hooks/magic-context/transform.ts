@@ -4819,6 +4819,7 @@ export function createTransform(deps: TransformDeps) {
             }
         }
         reclaim?.markRetired();
+        reclaim?.settle?.();
         // The system date rides a bust, but on a prefix-bound model only one
         // that serves no signed thinking: every such block is bound to the
         // system prompt in front of it, whether the bust kept it (it edited

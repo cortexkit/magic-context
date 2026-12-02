@@ -35,6 +35,13 @@ export interface HostRowReclaim {
     record(doc: ReplayDocument): boolean;
     /** Mark the served rows as retired, once `record`'s update is saved. */
     markRetired(): void;
+    /**
+     * Save state that no request depends on. Called after the pass's last
+     * point where it can still be stopped before its request is sent. Best
+     * effort: it never throws and its failure never stops the request; a
+     * later pass tries again.
+     */
+    settle?(): void;
 }
 
 const HOST_UNSERVED_ROW = "hostUnservedRow";
