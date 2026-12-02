@@ -367,6 +367,9 @@ mod contract_update_tests;
 #[path = "media_limits_tests.rs"]
 mod media_limits_tests;
 
+#[path = "media_identity_probe.rs"]
+mod media_identity_probe;
+
 fn text(ordinal: u64, name: &str) -> Entry {
     let mut part = Part::new("p", PartBody::Text { text: name.into() });
     part.tag = Some(ordinal);

@@ -1,3 +1,4 @@
+use super::media_identity_probe::{fill_outputs, img, tool_result};
 use super::*;
 use cortexkit_role_compaction::media::{
     MediaCount, MediaKind, MediaLimit, MediaLimits, MediaLongEdge, MediaOver,
@@ -10,7 +11,7 @@ use cortexkit_role_compaction::wire;
 
 fn vector(name: &str) -> Vec<u8> {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/compaction-0.5.3")
+        .join("testdata/compaction-0.5.4")
         .join(name);
     std::fs::read(path).unwrap()
 }
@@ -523,6 +524,207 @@ async fn tool_result_waits_for_a_notice_to_read_output_then_keeps_text_and_the_o
     assert!(next.edits.iter().any(|edit| matches!(&edit.op,
         EditOp::Replace { mid, field, value, .. } if mid == "result" && field == "output"
             && value == "§2§ original output\n[file stripped]\n[file stripped]")));
+}
+
+#[test]
+fn media_batch_keeps_a_protected_tool_result() {
+    let entries = vec![
+        tool_result(1, "protected_probe", "result", vec![img(Some(10_000))]),
+        image(2),
+        answer(3),
+    ];
+    let (mut session, _, mut settings) = session_with(Some(two_item_limit()), entries.clone());
+    fill_outputs(&mut session, &entries);
+    settings.protected_tools.insert("protected_probe".into(), 1);
+
+    let view = reclaim_one_item(&mut session, &settings);
+    assert_eq!(stripped(&view), [("media-2", "[image stripped]")]);
+    assert!(!view.edits.iter().any(|edit| matches!(&edit.op,
+        EditOp::Replace { mid, .. } if mid == "tool-1")));
+}
+
+fn two_item_limit() -> MediaLimits {
+    MediaLimits::new().with_count(MediaCount::new(2, None))
+}
+
+fn reclaim_one_item(session: &mut Session, settings: &Settings) -> View {
+    let ask = media_ride(session, vec![MediaOver::new(MediaLimit::Count, None, None)]);
+    session
+        .ride(settings, &ask)
+        .expect("an eligible image can go")
+}
+
+#[test]
+fn media_batch_keeps_the_first_message_when_configured() {
+    let (mut session, _, settings) =
+        session_with(Some(two_item_limit()), vec![image(1), image(2), answer(3)]);
+    session.features.keep_first_message = true;
+
+    let view = reclaim_one_item(&mut session, &settings);
+    assert_eq!(stripped(&view), [("media-2", "[image stripped]")]);
+}
+
+#[test]
+fn media_batch_chooses_a_fallback_after_a_render_failure() {
+    let (mut session, _, settings) =
+        session_with(Some(two_item_limit()), vec![image(1), image(2), answer(3)]);
+    let (_, part) = session.index.find("media-1", "file").unwrap();
+    let prior = session.seal_unchecked(vec![EditOp::Replace {
+        mid: "media-1".into(),
+        part: "file".into(),
+        field: "text".into(),
+        value: serde_json::json!("[image stripped]"),
+        expect: part.digest.clone(),
+    }]);
+    session.accept(prior.clone());
+    session.take_render_failures(&[Event::ViewRefused {
+        version: prior.version,
+        refusal: ViewRefusal::RenderFailed {
+            mid: Some("media-1".into()),
+            part: Some("file".into()),
+            field: Some("text".into()),
+        },
+    }]);
+
+    // Filtering the failed replacement at seal time is too late: the
+    // planner must count the original and choose the next eligible image.
+    let view = reclaim_one_item(&mut session, &settings);
+    assert_eq!(stripped(&view), [("media-2", "[image stripped]")]);
+}
+
+#[test]
+fn media_batch_skips_a_part_already_covered_by_this_pass() {
+    let entries = vec![
+        tool_result(1, "probe", "original", vec![img(Some(10_000))]),
+        image(2),
+        answer(3),
+    ];
+    let (mut session, _, settings) = session_with(Some(two_item_limit()), entries.clone());
+    fill_outputs(&mut session, &entries);
+    let edited = lanes::Edited::default();
+    let (context, _, _) = Session::lane_context(
+        &session.index,
+        &edited,
+        &settings,
+        &session.conditions,
+        false,
+        None,
+    );
+    let already_covered = [("tool-1".into(), "p".into())];
+    let images = lanes::Images {
+        outputs: &session.image_outputs,
+        watermark: 0,
+        cutoff: None,
+        over_limit: false,
+        skip: &already_covered,
+    };
+    // Exercise the planner's admission check separately from its accounting:
+    // the earlier edit covers the part but leaves its attachment visible.
+    let earlier_edit = EditOp::Replace {
+        mid: "tool-1".into(),
+        part: "p".into(),
+        field: "output".into(),
+        value: serde_json::json!("§1§ shortened"),
+        expect: entries[0].parts[0].digest.clone(),
+    };
+    let plan = lanes::media::plan(
+        &context,
+        &images,
+        session.conditions.rules.media.as_ref(),
+        None,
+        std::iter::empty(),
+        [&earlier_edit],
+        |_, _| false,
+    );
+    assert_eq!(plan.parts, [("media-2".to_owned(), "file".to_owned())]);
+}
+
+#[test]
+fn media_batch_skips_a_ctx_keep_part() {
+    let (mut session, _, settings) =
+        session_with(Some(two_item_limit()), vec![image(1), image(2), answer(3)]);
+    session.pending_keep = Some([("media-1".into(), "file".into())].into());
+
+    let view = reclaim_one_item(&mut session, &settings);
+    assert_eq!(stripped(&view), [("media-2", "[image stripped]")]);
+}
+
+#[test]
+fn media_batch_skips_a_part_that_failed_view_validation() {
+    let (mut session, _, settings) =
+        session_with(Some(two_item_limit()), vec![image(1), image(2), answer(3)]);
+    session
+        .failed_parts
+        .insert(("media-1".into(), "file".into()));
+
+    let view = reclaim_one_item(&mut session, &settings);
+    assert_eq!(stripped(&view), [("media-2", "[image stripped]")]);
+}
+
+#[test]
+fn legacy_image_strip_in_an_empty_tool_output_has_no_leading_newline() {
+    let entries = vec![
+        text(1, "task"),
+        tool_result(2, "screenshot", "", vec![img(Some(10_000))]),
+        answer(3),
+        text(4, "drop-to-advance-watermark"),
+        tool_entry(5, "hash"),
+        tool_entry(6, "stat"),
+        tool_entry(7, "schema"),
+        text(8, "next"),
+    ];
+    let (mut session, _, settings) = session_with(None, entries.clone());
+    fill_outputs(&mut session, &entries);
+    session
+        .queued
+        .insert(("drop-to-advance-watermark".into(), "p".into()));
+    let rebuild = ride(&session, RideCause::SurfaceChange);
+    let view = session.ride(&settings, &rebuild).unwrap();
+    let output = view.edits.iter().find_map(|edit| match &edit.op {
+        EditOp::Replace {
+            mid, field, value, ..
+        } if mid == "tool-2" && field == "output" => value.as_str(),
+        _ => None,
+    });
+    assert_eq!(output, Some("§2§ [image stripped]"));
+}
+
+#[test]
+fn byte_ride_needs_a_measurement_when_all_images_are_unsized() {
+    let entries = (1..=6)
+        .map(|ordinal| file(ordinal, "image/png", None, None))
+        .chain([answer(7)])
+        .collect();
+    let (mut session, _, settings) = session_with(
+        Some(MediaLimits::new().with_request_bytes(20_000_000)),
+        entries,
+    );
+    let unmeasured = media_ride(
+        &session,
+        vec![MediaOver::new(MediaLimit::RequestBytes, None, None)],
+    );
+    assert!(session.ride(&settings, &unmeasured).is_none());
+
+    let measured = media_ride(
+        &session,
+        vec![MediaOver::new(
+            MediaLimit::RequestBytes,
+            None,
+            Some(25_000_000),
+        )],
+    );
+    let view = session.ride(&settings, &measured).unwrap();
+    assert_eq!(
+        stripped(&view),
+        [
+            ("media-1", "[image stripped]"),
+            ("media-2", "[image stripped]"),
+            ("media-3", "[image stripped]"),
+            ("media-4", "[image stripped]"),
+            ("media-5", "[image stripped]"),
+            ("media-6", "[image stripped]"),
+        ]
+    );
 }
 
 #[test]

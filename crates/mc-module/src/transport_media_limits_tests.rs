@@ -18,7 +18,7 @@ async fn media_limits_published_ride_is_served_on_the_compaction_route() {
         agent_id: None,
     };
     let mut setup: Value = serde_json::from_slice(include_bytes!(
-        "../testdata/compaction-0.5.3/setup-media-count-request.json"
+        "../testdata/compaction-0.5.4/setup-media-count-request.json"
     ))
     .unwrap();
     // The sample's runner does not know ck-mc's preset names.
@@ -30,13 +30,13 @@ async fn media_limits_published_ride_is_served_on_the_compaction_route() {
     let answer = handler
         .compaction(
             &route,
-            include_bytes!("../testdata/compaction-0.5.3/ride-media-over-limit-request.json"),
+            include_bytes!("../testdata/compaction-0.5.4/ride-media-over-limit-request.json"),
             None,
         )
         .await
         .unwrap();
     let expected: Value = serde_json::from_slice(include_bytes!(
-        "../testdata/compaction-0.5.3/ride-media-over-limit-answer.json"
+        "../testdata/compaction-0.5.4/ride-media-over-limit-answer.json"
     ))
     .unwrap();
     assert_eq!(answer, expected);
