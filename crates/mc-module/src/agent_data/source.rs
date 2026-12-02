@@ -122,10 +122,11 @@ pub(crate) async fn prepare<H: Host>(host: &H, cut: &str, refs: &Refs) -> Result
     let prepared: Vec<Prepared> = prepared.into_iter().map(|(one, _)| one).collect();
     Ok(Done {
         reply,
-        edit: Box::new(move |contents| {
+        edit: Box::new(move |contents, _| {
             if let Some(record) = contents.cuts.get_mut(&cut) {
                 record.prepared = prepared;
             }
+            Ok(())
         }),
         after: Vec::new(),
     })
@@ -173,11 +174,26 @@ async fn cut_each<H: Host>(
             }
         }
     }
+    // Refuse an inexact integer before freezing even the first ref. The
+    // writer checks it again after reservation in case the rows changed.
+    let check = sessions.clone();
+    blocking(db, move |conn| Ok(snapshot::check_exportable(conn, &check)))
+        .await?
+        .map_err(snapshot_refusal)?;
     let mut prepared = Vec::with_capacity(refs.len());
     for (r, session) in refs.iter().zip(&sessions) {
         prepared.push(prepare_one(host, db, cut, r, session).await?);
     }
     Ok(prepared)
+}
+
+fn snapshot_refusal(error: snapshot::ReadError) -> ErrorBody {
+    match error {
+        error @ snapshot::ReadError::InexactInteger { .. } => {
+            ErrorBody::new(RefusalCode::NotExportable, error.to_string())
+        }
+        snapshot::ReadError::Store(error) => unavailable(format!("context.db: {error}")),
+    }
 }
 
 /// Steps 1 to 5 for one ref. Returns where the cut ends for it, and the
@@ -194,6 +210,8 @@ async fn prepare_one<H: Host>(
     check_running(host, r, session, parked.as_ref())?;
     check_facts(db, r, session).await?;
     // 2. The freeze, durable before anything is reserved or read.
+    #[cfg(test)]
+    crash::point("prepare ready to freeze").await;
     freeze(host.journal(), cut, r, session)?;
     crash::point("prepare frozen").await;
     // A session with no worker at the check may have got one since, from a
@@ -213,7 +231,9 @@ async fn prepare_one<H: Host>(
     crash::point("prepare reserved").await;
     // 4. The rows and the schema version, read in one transaction.
     let owner = session.clone();
-    let encoded = blocking(db, move |conn| snapshot::read(conn, &owner)).await?;
+    let encoded = blocking(db, move |conn| Ok(snapshot::read_checked(conn, &owner)))
+        .await?
+        .map_err(snapshot_refusal)?;
     let version = encoded.header.schema_version;
     if version != i64::from(SCHEMA_VERSION) {
         // `prepare` may not answer incompatible_version; the move can go on
@@ -271,8 +291,7 @@ async fn prepare_one<H: Host>(
 
 /// `export {refs, cutId}`: admit each prepared snapshot to the door, from
 /// wherever the door's stream already ends, and record each session's
-/// baseline: its snapshot body's digest, which a later move back compares
-/// this machine's rows with.
+/// baseline: the snapshot's fingerprint with local project ids removed.
 pub(crate) async fn export<H: Host>(
     host: &H,
     cut: &str,
@@ -281,6 +300,7 @@ pub(crate) async fn export<H: Host>(
 ) -> Result<Done, ErrorBody> {
     let db = host.context_db().ok_or_else(no_store)?;
     let mut items = Vec::with_capacity(refs.len());
+    let mut baselines = Vec::with_capacity(refs.len());
     for r in refs.iter() {
         let one = record
             .prepared
@@ -307,21 +327,28 @@ pub(crate) async fn export<H: Host>(
                 file.display()
             )));
         }
+        let baseline = snapshot::export_baseline(&bytes).map_err(|why| {
+            unavailable(format!(
+                "the prepared snapshot at {} cannot make a comparison baseline ({why})",
+                file.display()
+            ))
+        })?;
         door::admit(host, &one.session_ref, one.start, &bytes)
             .await
             .map_err(|error| door_refusal(Op::Export, r, record.step, error))?;
         crash::point("export admitted").await;
         items.push(ExportedItem::new(&one.session_ref, one.end));
+        baselines.push((one.clone(), baseline));
     }
-    let prepared = record.prepared.clone();
     Ok(Done {
         reply: canonical(&ExportReply::new(items)),
-        edit: Box::new(move |contents| {
-            for one in prepared {
+        edit: Box::new(move |contents, _| {
+            for (one, baseline) in baselines {
                 contents
                     .session_mut(&one.runner, &one.harness, &one.session)
-                    .baseline = Some(one.body);
+                    .baseline = Some(baseline);
             }
+            Ok(())
         }),
         after: Vec::new(),
     })
@@ -384,13 +411,14 @@ pub(crate) fn release<H: Host>(
     };
     Ok(Done {
         reply: canonical(&ReleaseReply::new(true)),
-        edit: Box::new(move |contents| {
+        edit: Box::new(move |contents, _| {
             for session in &sessions {
                 let entry =
                     contents.session_mut(&session.runner, &session.harness, &session.session);
                 entry.moving = None;
                 entry.released = Some(tombstone.clone());
             }
+            Ok(())
         }),
         after,
     })
@@ -452,10 +480,11 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str) -> Result<Done, ErrorBod
     }
     let cut = cut.to_owned();
     Ok(Done {
-        edit: Box::new(move |contents| {
+        edit: Box::new(move |contents, _| {
             for session in &frozen {
                 lift(contents, session, &cut);
             }
+            Ok(())
         }),
         after,
         ..Done::reply(&EmptyReply::new())
@@ -845,7 +874,11 @@ pub(crate) async fn blocking<T: Send + 'static>(
     // so the install's commits can be stopped at too.
     #[cfg(test)]
     let plan = crash::current();
+    #[cfg(test)]
+    let store_work = crash::track_store_work(&db);
     tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _store_work = store_work;
         #[cfg(test)]
         let _plan = crash::enter(plan);
         let mut conn = connect(&db)?;

@@ -26,6 +26,7 @@
 pub mod busy;
 pub(crate) mod crash;
 pub mod door;
+pub mod formats;
 pub mod gate;
 pub mod install;
 pub mod journal;
@@ -36,6 +37,7 @@ pub mod resolve;
 pub mod service;
 pub mod snapshot;
 pub mod source;
+mod trial;
 
 #[cfg(test)]
 mod midstate_tests;

@@ -23,12 +23,16 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 
 use contract::describe::{sync_class, DescribeReply, Store};
 use contract::errors::{may_refuse, Detail, ErrorBody, InvalidStateDetail, RefusalCode};
 use contract::idempotency::{self, Repeat};
+use contract::refs::CutId;
 use contract::release::ReleaseTarget;
 use contract::request::Request;
 use contract::status::StatusReply;
@@ -115,6 +119,9 @@ pub trait Host: Send + Sync {
     /// Delete every row `sessions.db` holds for the session, in one
     /// transaction.
     fn clear_state(&self, session: &SessionRef) -> Result<(), String>;
+
+    /// An installed archive or move brought in rows a legacy key still owns.
+    fn wake_legacy_projects(&self) {}
     /// One call to Engram's session door, given at most `deadline`: the
     /// reply's `result`, or the door's refusal.
     fn door(
@@ -162,15 +169,18 @@ pub enum Probe {
 /// what to do once both are durable.
 pub(crate) struct Done {
     pub reply: Vec<u8>,
-    pub edit: Box<dyn FnOnce(&mut Contents) + Send>,
+    pub edit: JournalEdit,
     pub after: Vec<After>,
 }
+
+type JournalEdit =
+    Box<dyn FnOnce(&mut Contents, &dyn Fn(&SessionRef) -> bool) -> Result<(), ErrorBody> + Send>;
 
 impl Done {
     pub fn reply<T: Serialize>(reply: &T) -> Self {
         Self {
             reply: canonical(reply),
-            edit: Box::new(|_| {}),
+            edit: Box::new(|_, _| Ok(())),
             after: Vec::new(),
         }
     }
@@ -189,11 +199,13 @@ pub(crate) enum After {
     Remove(PathBuf),
     /// Say that a session a move installed here is served again.
     Activated(SessionRef, String),
+    LegacyProjectRows,
 }
 
 fn carry_out<H: Host>(host: &H, after: Vec<After>) {
     for step in after {
         match step {
+            After::LegacyProjectRows => host.wake_legacy_projects(),
             After::Resume(session) => host.resume(&session),
             After::Forget(session, cut) => {
                 tracing::info!(
@@ -231,6 +243,7 @@ pub struct Service {
     enabled: bool,
     archive_releases: bool,
     locks: CutLocks,
+    store_version_unreadable: AtomicBool,
 }
 
 impl Service {
@@ -243,6 +256,7 @@ impl Service {
             enabled,
             archive_releases,
             locks: CutLocks::default(),
+            store_version_unreadable: AtomicBool::new(false),
         }
     }
 
@@ -286,16 +300,22 @@ impl Service {
                 )
             });
         let answer = match &request {
-            Request::Describe(_) => describe(host, self.archive_releases).await,
+            Request::Describe(_) => {
+                describe(host, self.archive_releases, &self.store_version_unreadable).await
+            }
             Request::Busy(busy) => super::busy::busy(host, &busy.refs).await,
             Request::Status(status) => status_reply(host.journal(), status.cut_id.as_str()),
             Request::Diverged(diverged) => {
                 super::receiver::diverged(host, diverged.cut_id.as_str(), &diverged.refs).await
             }
             _ => self
-                .keyed_then(host.journal(), &request, refuse_first, |cut| {
-                    run(host, &request, cut)
-                })
+                .keyed_then(
+                    host.journal(),
+                    &request,
+                    refuse_first,
+                    |key| host.active(key),
+                    |cut| run(host, &request, cut),
+                )
                 .await
                 .map(|(reply, after)| {
                     carry_out(host, after);
@@ -317,7 +337,7 @@ impl Service {
         F: FnOnce(Option<Cut>) -> Fut,
         Fut: Future<Output = Result<Done, ErrorBody>>,
     {
-        self.keyed_then(journal, request, None, run)
+        self.keyed_then(journal, request, None, |_| false, run)
             .await
             .map(|(reply, _)| reply)
     }
@@ -337,6 +357,7 @@ impl Service {
         journal: &Journal,
         request: &Request,
         refuse_first: Option<ErrorBody>,
+        active: impl Fn(&SessionRef) -> bool,
         run: F,
     ) -> Result<(Vec<u8>, Vec<After>), ErrorBody>
     where
@@ -359,7 +380,9 @@ impl Service {
             .as_ref()
             .and_then(|cut| cut.receipts.get(op.method()))
         {
-            match idempotency::compare(&recorded_request(op, receipt)?, request) {
+            let recorded = recorded_request(op, receipt)?;
+            let recorded = with_restore_source(recorded, record.as_ref());
+            match idempotency::compare(&recorded, request) {
                 Repeat::Replay => return Ok((receipt.reply.clone().into_bytes(), Vec::new())),
                 Repeat::Reused => {
                     return Err(ErrorBody::new(
@@ -380,6 +403,7 @@ impl Service {
         }
         let current = record.as_ref().map_or(Step::None, |cut| cut.step);
         let next = step::advance(op, current).map_err(|refusal| step_refused(&cut_id, refusal))?;
+        check_source_cut(request, record.as_ref(), current)?;
         step::check_ref_set(
             op,
             current,
@@ -399,14 +423,14 @@ impl Service {
         // here has no set.
         let starts = matches!(op, Op::Prepare | Op::Import);
         journal
-            .change(move |contents| {
+            .try_change(move |contents| {
                 let cut = contents.cuts.entry(cut_id).or_default();
                 cut.step = next;
                 if starts {
                     cut.refs = Some(refs);
                 }
                 cut.receipts.insert(op.method().to_owned(), receipt);
-                edit(contents);
+                edit(contents, &active)
             })
             .map_err(|error| {
                 ErrorBody::new(
@@ -415,7 +439,7 @@ impl Service {
                         "The reply could not be recorded ({error}); send the same request again."
                     ),
                 )
-            })?;
+            })??;
         super::crash::point(&format!("{} recorded", op.method())).await;
         Ok((reply, after))
     }
@@ -451,7 +475,12 @@ impl Service {
                 );
                 continue;
             };
-            let params = serde_json::json!({"refs": refs, "cutId": cut});
+            let mut params = serde_json::json!({"refs": refs, "cutId": cut});
+            // A restore's driver repeats activate with the archive's cut, so
+            // the receipt recorded here must name it too.
+            if let Some(source) = contents.cuts.get(&cut).and_then(restore_source) {
+                params["sourceCutId"] = Value::String(source.as_str().to_owned());
+            }
             let request = match Request::decode(Op::Activate.method(), &params) {
                 Ok(request) => request,
                 Err(refusal) => {
@@ -468,9 +497,13 @@ impl Service {
                 "ck-mc: agent-data cut: finishing the install that the last run of ck-mc started"
             );
             match self
-                .keyed_then(host.journal(), &request, None, |record| {
-                    run(host, &request, record)
-                })
+                .keyed_then(
+                    host.journal(),
+                    &request,
+                    None,
+                    |key| host.active(key),
+                    |record| run(host, &request, record),
+                )
                 .await
             {
                 Ok((_, after)) => {
@@ -489,6 +522,34 @@ impl Service {
             }
         }
     }
+}
+
+fn check_source_cut(request: &Request, record: Option<&Cut>, step: Step) -> Result<(), ErrorBody> {
+    let supplied = match request {
+        Request::Activate(cut) | Request::Abort(cut) => cut.source_cut_id.as_ref(),
+        _ => return Ok(()),
+    };
+    if let Some(in_progress) = record
+        .and_then(|cut| cut.activate_request.as_ref())
+        .filter(|_| matches!(request, Request::Activate(_)))
+    {
+        let digest = snapshot::sha256_hex(receipt(request, b"").request.as_bytes());
+        if *in_progress != digest {
+            return Err(ErrorBody::new(
+                RefusalCode::IdReused,
+                "Activation already began for a different request for this cut.",
+            ));
+        }
+    }
+    // An abort can be the first message this participant gets, if another
+    // participant refused before the driver sent this one an import.
+    if step != Step::None && supplied != record.and_then(restore_source).as_ref() {
+        return Err(ErrorBody::with_typed_detail(
+            Detail::InvalidState(InvalidStateDetail::new(step)),
+            "sourceCutId must match the import of this cut; a plain move does not name one.",
+        ));
+    }
+    Ok(())
 }
 
 /// What a state-changing op does once the step machine allows it: the
@@ -511,7 +572,13 @@ async fn run<H: Host>(host: &H, request: &Request, cut: Option<Cut>) -> Result<D
             source::release(host, release.cut_id.as_str(), &cut, &release.target)
         }
         Request::Import(import) => {
-            receiver::import(host, import.cut_id.as_str(), &import.refs).await
+            receiver::import(
+                host,
+                import.cut_id.as_str(),
+                &import.refs,
+                import.source_cut_id.as_ref().map(CutId::as_str),
+            )
+            .await
         }
         Request::Activate(activate) => {
             let cut = cut.expect("the step machine lets activate run only after import");
@@ -598,8 +665,15 @@ fn allowed(op: Op, refusal: ErrorBody) -> ErrorBody {
 /// without its transcript. The catalog cannot rule out the owner stopping
 /// between this read and Entorhinal's call to it; the move's later steps
 /// then fail at that owner. When the catalog cannot be read, or does not
-/// answer in time, nothing is declared, for the same reason.
-async fn describe<H: Host>(host: &H, archive_releases: bool) -> Result<Vec<u8>, ErrorBody> {
+/// answer in time, nothing is declared, for the same reason. While a kind is
+/// declared, the reply also says which snapshot formats this build writes
+/// and reads ([`super::formats`]), so Entorhinal can refuse a restore of a
+/// file this build cannot install before anything is frozen.
+async fn describe<H: Host>(
+    host: &H,
+    archive_releases: bool,
+    unreadable: &AtomicBool,
+) -> Result<Vec<u8>, ErrorBody> {
     let providers = match tokio::time::timeout(
         CATALOG_BUDGET,
         host.ready_participants(contract::PROVIDES),
@@ -621,18 +695,49 @@ async fn describe<H: Host>(host: &H, archive_releases: bool) -> Result<Vec<u8>, 
             Vec::new()
         }
     };
-    let ref_kinds = super::resolve::REF_KINDS
+    let mut ref_kinds: Vec<String> = super::resolve::REF_KINDS
         .iter()
         .filter(|(_, owner)| providers.iter().any(|provider| provider == owner))
         .map(|(kind, _)| (*kind).to_owned())
         .collect();
+    if !ref_kinds.is_empty() {
+        let version = if let Some(db) = host.context_db() {
+            super::source::blocking(&db, |conn| {
+                crate::context_db::live_schema_version(conn).map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| error.message)
+        } else {
+            Err("context.db is not open".into())
+        };
+        let ready = match version {
+            Ok(version) => {
+                unreadable.store(false, Ordering::Relaxed);
+                version == i64::from(crate::context_db::SCHEMA_VERSION)
+            }
+            Err(reason) => {
+                if !unreadable.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(%reason, "ck-mc: agent-data describe declares no ref kinds because the context.db version could not be read");
+                }
+                false
+            }
+        };
+        if !ready {
+            ref_kinds.clear();
+        }
+    }
     let stores = STORES
         .iter()
         .map(|(name, class)| Store::new(*name, *class))
         .collect();
-    Ok(canonical(
-        &DescribeReply::new(ref_kinds, stores, false).with_archive(archive_releases),
-    ))
+    // Formats are declared per ref kind, so a reply that declares no kind
+    // sends none and stays as a build before formats answered.
+    let formats = (!ref_kinds.is_empty()).then(|| super::formats::formats(&ref_kinds));
+    let mut reply = DescribeReply::new(ref_kinds, stores, false).with_archive(archive_releases);
+    if let Some(formats) = formats {
+        reply = reply.with_formats(formats);
+    }
+    Ok(canonical(&reply))
 }
 
 /// The ids of the modules in `catalog` that claim `capability` and would
@@ -703,6 +808,13 @@ pub(crate) fn receipt(request: &Request, reply: &[u8]) -> Receipt {
     }
 }
 
+/// The request a receipt recorded, decoded again with this build's contract
+/// types.
+///
+/// A restore's receipts name `sourceCutId` inside this text, so the previous
+/// build still reads the journal. Its wire decoder rejects requests with
+/// that member, including abort, as `invalid_request` before checking for a
+/// receipt. The driver does not retry that refusal.
 fn recorded_request(op: Op, receipt: &Receipt) -> Result<Request, ErrorBody> {
     serde_json::from_str::<Value>(&receipt.request)
         .ok()
@@ -716,6 +828,33 @@ fn recorded_request(op: Op, receipt: &Receipt) -> Result<Request, ErrorBody> {
                 ),
             )
         })
+}
+
+/// The cut an archive file was sealed under, when this cut is a restore from
+/// that file: the `sourceCutId` of the cut's recorded `import`. The step and
+/// receipts stay keyed by the restore's own cut; this is only what later
+/// steps of the same restore name beside it.
+pub(crate) fn restore_source(record: &Cut) -> Option<CutId> {
+    let receipt = record.receipts.get(Op::Import.method())?;
+    match recorded_request(Op::Import, receipt).ok()? {
+        Request::Import(import) => import.source_cut_id,
+        _ => None,
+    }
+}
+
+/// An older build can finish an interrupted activation at startup and
+/// record it without `sourceCutId`. Recover its identity from the import
+/// receipt before comparing; a request without the member still differs.
+fn with_restore_source(recorded: Request, record: Option<&Cut>) -> Request {
+    let Some(source) = record.and_then(restore_source) else {
+        return recorded;
+    };
+    match recorded {
+        Request::Activate(first) if first.source_cut_id.is_none() => {
+            Request::Activate(first.with_source_cut_id(source))
+        }
+        recorded => recorded,
+    }
 }
 
 /// RFC 8785 canonical JSON: the same reply always has the same bytes.

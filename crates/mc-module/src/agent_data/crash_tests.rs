@@ -24,35 +24,6 @@ pub(super) async fn stopped_at<T>(plan: &Arc<Plan>, op: impl Future<Output = T>)
 }
 
 impl Machine {
-    /// The same machine after a crash, started as `main.rs` starts ck-mc,
-    /// with moves served or not (`agent_data`).
-    async fn reboot(self, agent_data: bool) -> Self {
-        let Self {
-            module,
-            shared,
-            db,
-            dir,
-        } = self;
-        drop(module);
-        let journal = Arc::new(Journal::load(journal_file::path(&db)));
-        source::sweep(&db, &journal);
-        let module = Module::with_journal(
-            Mover(Arc::clone(&shared)),
-            Settings::default(),
-            Some(ContextDb::open(&db).unwrap()),
-            Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
-            journal,
-            agent_data,
-        );
-        module.inner.agent_data.recover(&module).await;
-        Self {
-            module,
-            shared,
-            db,
-            dir,
-        }
-    }
-
     /// Prepare the sessions and seal the cut from `prepare`'s items, as
     /// Entorhinal does, without exporting it.
     async fn cut_out(&self, cut: &str, names: &[&str]) {
@@ -78,6 +49,62 @@ impl Machine {
     fn store(&self) -> &Store {
         self.module.inner.store.as_ref().unwrap()
     }
+}
+
+#[tokio::test]
+async fn reboot_waits_for_the_crashed_commit_connection_to_close() {
+    let a = Machine::new(&Arc::new(Shared::default()));
+    let plan = Plan::at("commit agent_data/reboot-test", 0, Mode::Crash);
+    let (release, blocked) = std::sync::mpsc::channel();
+    let result = stopped_at(
+        &plan,
+        source::blocking(&a.db, move |conn| {
+            let commit = crate::move_batches::transaction(conn, "agent_data/reboot-test", |tx| {
+                tx.execute(
+                    "INSERT INTO context_store_meta VALUES ('committed before crash','yes')",
+                    [],
+                )
+                .map_err(|error| error.to_string())?;
+                Ok(())
+            });
+            // The commit hook has signalled the crash but the worker still owns
+            // its connection. Force the restart to run at that point.
+            blocked.recv().unwrap();
+            commit?;
+            conn.execute(
+                "INSERT INTO context_store_meta VALUES ('written after crash','yes')",
+                [],
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(())
+        }),
+    )
+    .await;
+    assert!(result.is_none());
+    let reboot = a.reboot(true);
+    tokio::pin!(reboot);
+    let first_poll =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(reboot.as_mut().poll(cx))).await;
+    release.send(()).unwrap();
+    assert!(
+        first_poll.is_pending(),
+        "the reboot must wait for the blocking connection"
+    );
+    let a = reboot.await;
+    assert_eq!(
+        count(
+            &a.conn(),
+            "SELECT count(*) FROM context_store_meta WHERE key = 'committed before crash'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &a.conn(),
+            "SELECT count(*) FROM context_store_meta WHERE key = 'written after crash'"
+        ),
+        0
+    );
 }
 
 /// Facts reserved under the cut's key on this machine.
@@ -199,13 +226,13 @@ struct Case {
 }
 
 /// Crash `case`'s op after every durable write it makes, one write per
-/// run, each time on a pair set up afresh. After the restart the machine
+/// run, each time on its own copy of the pre-op fixture. After restart it
 /// keeps [`check_restart`]'s rules, and the same request then returns
 /// the reply a run that was never stopped returned and leaves the same
 /// journal, rows and files.
 async fn crash_at_every_write<F, Fut>(case: Case, setup: F)
 where
-    F: Fn() -> Fut,
+    F: FnOnce() -> Fut,
     Fut: Future<Output = (Machine, Machine)>,
 {
     let side = |pair: (Machine, Machine)| match case.side {
@@ -218,6 +245,9 @@ where
         Side::Receiver => &other,
     };
     let sources: Vec<_> = BOTH.iter().map(|s| source.fingerprint(s)).collect();
+    drop(other);
+    let image = machine.into_image().await;
+    let machine = image.machine();
     let plan = Plan::record();
     let expected = stopped_at(&plan, machine.call(case.method, case.params.clone()))
         .await
@@ -225,12 +255,11 @@ where
     let points = plan.passed();
     assert!(!points.is_empty(), "{} passes no write", case.method);
     let reference = State::of(&machine, case.cut, &BOTH);
-    drop((machine, other));
+    drop(machine);
 
-    let mut crashed = 0;
     for (index, point) in points.iter().enumerate() {
         let occurrence = points[..index].iter().filter(|seen| *seen == point).count();
-        let (machine, _other) = side(setup().await);
+        let machine = image.machine();
         let served: Vec<_> = BOTH
             .iter()
             .zip(&sources)
@@ -247,15 +276,12 @@ where
             .collect();
         let plan = Plan::at(point, occurrence, Mode::Crash);
         let at = format!("{} at {point} #{occurrence}", case.method);
-        if let Some(reply) = stopped_at(&plan, machine.call(case.method, case.params.clone())).await
-        {
-            // The install groups its batches by how long each write takes,
-            // so this run may have committed them in fewer transactions.
-            assert!(point.starts_with("commit "), "{at} was never reached");
-            assert_eq!(reply, expected, "{at}");
-            continue;
-        }
-        crashed += 1;
+        assert!(
+            stopped_at(&plan, machine.call(case.method, case.params.clone()))
+                .await
+                .is_none(),
+            "{at} was never reached"
+        );
         let machine = machine.reboot(true).await;
         check_restart(&machine, case.cut, &served, &at);
         let repeated = machine.call(case.method, case.params.clone()).await;
@@ -272,9 +298,8 @@ where
             "{at}: a second repeat"
         );
     }
-    assert!(crashed > 0, "{}: no crash landed", case.method);
     eprintln!(
-        "{}: crashed after {crashed} of the {} writes one run makes: {points:?}",
+        "{}: crashed at every one of its {} write points: {points:?}",
         case.method,
         points.len()
     );
@@ -538,7 +563,10 @@ async fn an_activate_stopped_between_its_two_refs_finishes_both_before_it_succee
         assert_eq!(facts(&b.conn(), "pub-s2"), [waiting(0), applied(1)]);
         for (session, body) in BOTH.iter().zip(&staged) {
             assert_eq!(b.gate(session), Ok(()), "{stop:?}");
-            assert_eq!(b.entry(session).unwrap().baseline.as_ref(), Some(body));
+            assert_eq!(
+                b.entry(session).unwrap().baseline,
+                Some(a.marked_fingerprint(session))
+            );
             assert_eq!(&a.fingerprint(session).digest, body);
         }
         assert_ne!(b.fingerprint("s1").digest, staged[0], "the turn changed s1");

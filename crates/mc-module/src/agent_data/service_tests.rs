@@ -84,6 +84,15 @@ impl Stand {
         }
     }
 
+    fn with_store() -> (tempfile::TempDir, Self) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("context.db");
+        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+        let mut host = Self::new(Journal::in_memory());
+        host.db = Some(path);
+        (directory, host)
+    }
+
     /// Entorhinal resolves `reference` of `kind` to this session.
     fn bind(
         &self,
@@ -555,7 +564,7 @@ async fn the_published_describe_busy_and_status_vectors_decode_and_match() {
 #[tokio::test]
 async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_ready_verified_participant(
 ) {
-    let host = Stand::new(Journal::in_memory());
+    let (_directory, host) = Stand::with_store();
     let service = Service::new(true);
     let describe = || call(&service, &host, contract::ops::DESCRIBE, json!({}));
     let stores = json!([
@@ -564,9 +573,21 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
         {"name": "project-memory", "sync_class": "shared_merged"},
         {"name": "indexes", "sync_class": "machine_local"},
     ]);
+    let written = format!(
+        "mc-agent-data-session/1+context.db/{}",
+        crate::context_db::SCHEMA_VERSION
+    );
     assert_eq!(
-        service.handle(&host, ENTORHINAL, &body(contract::ops::DESCRIBE, json!({}))).await.unwrap(),
-        br#"{"archive":true,"external":false,"ref_kinds":["broca-session"],"stores":[{"name":"session-history","sync_class":"agent"},{"name":"session-state","sync_class":"machine_local"},{"name":"project-memory","sync_class":"shared_merged"},{"name":"indexes","sync_class":"machine_local"}]}"#,
+        String::from_utf8(
+            service
+                .handle(&host, ENTORHINAL, &body(contract::ops::DESCRIBE, json!({})))
+                .await
+                .unwrap()
+        )
+        .unwrap(),
+        format!(
+            r#"{{"archive":true,"external":false,"formats":{{"reads":["{written}"],"writes":{{"broca-session":"{written}"}}}},"ref_kinds":["broca-session"],"stores":[{{"name":"session-history","sync_class":"agent"}},{{"name":"session-state","sync_class":"machine_local"}},{{"name":"project-memory","sync_class":"shared_merged"}},{{"name":"indexes","sync_class":"machine_local"}}]}}"#
+        ),
     );
     // Computed on every call: the catalog is read again, and what it lists
     // now is what is declared.
@@ -627,6 +648,22 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
         assert_eq!(reply["ref_kinds"], kinds, "{case}");
         assert_eq!(reply["stores"], stores);
         assert_eq!(reply["external"], false);
+        // Formats are declared per kind: a reply with no kind is the reply
+        // of a build before formats.
+        let declared = kinds.as_array().unwrap();
+        if declared.is_empty() {
+            assert_eq!(reply.get("formats"), None, "{case}");
+        } else {
+            let writes = declared
+                .iter()
+                .map(|kind| (kind.as_str().unwrap().to_owned(), json!(written)))
+                .collect::<serde_json::Map<_, _>>();
+            assert_eq!(
+                reply["formats"],
+                json!({"writes": writes, "reads": [written]}),
+                "{case}"
+            );
+        }
     }
     assert_eq!(host.catalog_reads.load(Ordering::SeqCst), 8);
 }
@@ -644,6 +681,53 @@ async fn describe_advertises_archive_only_when_release_accepts_it() {
             enabled.then_some(&Value::Bool(true))
         );
     }
+}
+
+#[tokio::test]
+async fn describe_omits_formats_when_a_ready_runner_has_no_local_store() {
+    let host = Stand::new(Journal::in_memory());
+    let reply = call(
+        &Service::new(true),
+        &host,
+        contract::ops::DESCRIBE,
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["ref_kinds"], json!([]));
+    assert!(reply.get("formats").is_none());
+}
+
+#[tokio::test]
+async fn describe_warns_once_per_unreadable_store_episode_with_a_reason() {
+    let (_directory, host) = Stand::with_store();
+    let path = host.db.as_ref().unwrap();
+    let offline = path.with_extension("offline");
+    let service = Service::new(true);
+    let query = || call(&service, &host, contract::ops::DESCRIBE, json!({}));
+    let capture = crate::test_log::capture();
+    for _ in 0..2 {
+        std::fs::rename(path, &offline).unwrap();
+        for _ in 0..2 {
+            let reply = query().await.unwrap();
+            assert_eq!(reply["ref_kinds"], json!([]));
+            assert!(reply.get("formats").is_none());
+        }
+        std::fs::rename(&offline, path).unwrap();
+        assert!(query().await.unwrap().get("formats").is_some());
+    }
+    let lines = capture.text();
+    let warnings: Vec<_> = lines
+        .lines()
+        .filter(|line| line.contains("the context.db version could not be read"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{lines}");
+    assert!(
+        warnings
+            .iter()
+            .all(|line| line.contains("WARN") && line.contains("reason=")),
+        "{lines}"
+    );
 }
 
 #[tokio::test]

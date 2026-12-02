@@ -23,15 +23,67 @@ pub(crate) async fn point(name: &str) {
 }
 
 #[cfg(test)]
-pub(crate) use testing::{after_commit, current, enter, Mode, Plan, PLAN};
+pub(crate) use testing::{
+    after_commit, current, drain_store_work, enter, track_store_work, Mode, Plan, PLAN,
+};
 
 #[cfg(test)]
 mod testing {
     use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, LazyLock, Mutex};
 
     use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct StoreTasks {
+        running: usize,
+        drained: Arc<Notify>,
+    }
+
+    static STORE_WORK: LazyLock<Mutex<HashMap<PathBuf, StoreTasks>>> =
+        LazyLock::new(Mutex::default);
+
+    struct StoreWork(PathBuf);
+
+    impl Drop for StoreWork {
+        fn drop(&mut self) {
+            let mut work = STORE_WORK.lock().unwrap();
+            let tasks = work.get_mut(&self.0).expect("tracked store work");
+            tasks.running -= 1;
+            if tasks.running == 0 {
+                work.remove(&self.0).unwrap().drained.notify_waiters();
+            }
+        }
+    }
+
+    /// Dropping an operation's future does not cancel its blocking thread.
+    /// Register before spawning, and keep the guard until after SQLite closes.
+    pub(crate) fn track_store_work(db: &Path) -> impl Drop + Send + 'static {
+        let db = db.to_owned();
+        STORE_WORK
+            .lock()
+            .unwrap()
+            .entry(db.clone())
+            .or_default()
+            .running += 1;
+        StoreWork(db)
+    }
+
+    /// Once the old module can dispatch no more work, wait for the test
+    /// process to close the connections a real process exit would close.
+    pub(crate) async fn drain_store_work(db: &Path) {
+        let drained = STORE_WORK
+            .lock()
+            .unwrap()
+            .get(db)
+            .map(|tasks| Arc::clone(&tasks.drained).notified_owned());
+        if let Some(drained) = drained {
+            drained.await;
+        }
+    }
 
     tokio::task_local! {
         /// The plan of the op a test runs, for the task that runs it.
@@ -146,14 +198,21 @@ mod testing {
 
     /// Make `plan` the plan of this thread until the guard is dropped.
     pub(crate) fn enter(plan: Option<Arc<Plan>>) -> impl Drop {
-        struct Left;
+        use crate::move_in::tests::writer::{fixed_clock, Clock, Guard};
+
+        struct Left {
+            _clock: Option<Guard>,
+        }
         impl Drop for Left {
             fn drop(&mut self) {
                 ON_THREAD.with_borrow_mut(|plan| *plan = None);
             }
         }
+        // A replay targets a numbered commit from an earlier run. Keep
+        // the writer's grouping identical, regardless of scheduler pauses.
+        let clock = plan.as_ref().map(|_| fixed_clock(Clock::Continue, 1));
         ON_THREAD.with_borrow_mut(|current| *current = plan);
-        Left
+        Left { _clock: clock }
     }
 
     /// Called after each commit of the offline mover's write loop, which

@@ -60,6 +60,10 @@ impl Related {
                 .twins
                 .as_ref()
                 .is_none_or(|twins| twins.values().all(Vec::is_empty))
+            && spec
+                .newer
+                .as_ref()
+                .is_none_or(|newer| newer.values().all(Vec::is_empty))
         {
             return Ok(Self::default());
         }
@@ -83,6 +87,12 @@ impl Related {
                             .iter()
                             .flat_map(|twins| twins.values().flatten())
                             .map(|id| (*id, "twin")),
+                    )
+                    .chain(
+                        spec.newer
+                            .iter()
+                            .flat_map(|newer| newer.values().flatten())
+                            .map(|id| (*id, "newer")),
                     )
                 {
                     let std::collections::btree_map::Entry::Vacant(entry) = entries.entry(id)
@@ -125,9 +135,40 @@ impl Related {
                     }
                     entry.insert(memory);
                 }
-                Ok(Self(entries))
+                let related = Self(entries);
+                related.validate_newer_dates(conn, spec)?;
+                Ok(related)
             },
         )
+    }
+
+    fn validate_newer_dates(&self, conn: &Connection, spec: &Spec) -> Result<(), String> {
+        let Some(newer) = &spec.newer else {
+            return Ok(());
+        };
+        let mut created_at = conn
+            .prepare("SELECT created_at FROM memories WHERE id = ?1 AND level = 'project' AND owner_id = ?2")
+            .map_err(|e| format!("reading judged memory creation times: {e}"))?;
+        for (parent, ids) in newer.iter().filter(|(_, ids)| !ids.is_empty()) {
+            let created = created_at
+                .query_row(params![parent, spec.project], |row| row.get::<_, i64>(0))
+                .optional()
+                .map_err(|e| format!("reading creation time for memory {parent}: {e}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "newer: the frozen store contains no memory {parent} of project {:?}",
+                        spec.project
+                    )
+                })?;
+            for id in ids {
+                if self.0[id].created <= created {
+                    return Err(format!(
+                        "newer: memory {id} must be newer than memory {parent}"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn render(
@@ -174,9 +215,10 @@ impl Related {
         text.push('\n');
     }
 
-    fn render_related(
+    fn render_dated_list(
         &self,
         text: &mut String,
+        heading: &str,
         parent: i64,
         ids: &[i64],
         set: &BTreeSet<i64>,
@@ -185,7 +227,7 @@ impl Related {
         if ids.is_empty() {
             return;
         }
-        writeln!(text, "Related memories:").expect("a string is writable");
+        writeln!(text, "{heading}").expect("a string is writable");
         for id in ids {
             let in_set = set.contains(id);
             // A pointer to a set memory's own entry would hide the text this
@@ -329,7 +371,24 @@ pub(super) fn memories(
                     related.render_twins(&mut text, ids, &set);
                 }
                 if let Some(ids) = spec.related.get(&id) {
-                    related.render_related(&mut text, id, ids, &set, &mut first_shown);
+                    related.render_dated_list(
+                        &mut text,
+                        "Related memories:",
+                        id,
+                        ids,
+                        &set,
+                        &mut first_shown,
+                    );
+                }
+                if let Some(ids) = spec.newer.as_ref().and_then(|newer| newer.get(&id)) {
+                    related.render_dated_list(
+                        &mut text,
+                        "Newer memories on the same subject:",
+                        id,
+                        ids,
+                        &set,
+                        &mut first_shown,
+                    );
                 }
             }
         }

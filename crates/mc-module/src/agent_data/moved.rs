@@ -19,8 +19,8 @@
 /// The SQL that names the session's committed publications whose facts
 /// still wait for a second turn, on parameters `?1` (session id) and `?2`
 /// (harness). One predicate serves the snapshot read, the fingerprint, the
-/// receiver's local rows, the collision check and the install's deletes, so
-/// a move back finds the publications its first move still holds reserved.
+/// receiver's local rows. Install ownership includes completed publications
+/// as well: otherwise an older cut can collide with its own closed copy.
 ///
 /// A publication is the session's when its first turn was published under
 /// the session's harness, as the summarizer finds a session's publications.
@@ -53,6 +53,15 @@ pub fn uncommitted_publications() -> &'static str {
                    WHERE s.publication_id = p.publication_id AND s.stage = 'turn_one'
                      AND s.session_id = p.source_session_id AND s.harness = ?2)"
 }
+
+/// All publications owned by the session, even those it has already filed
+/// or whose first turn never committed. The first turn establishes the
+/// harness; a second turn may have filed facts for more than one session.
+pub(crate) const OWNED_PUBLICATIONS: &str = "SELECT p.publication_id FROM memory_publications p
+     WHERE p.source_session_id = ?1
+       AND EXISTS (SELECT 1 FROM memory_stage_attempts s
+                   WHERE s.publication_id = p.publication_id AND s.stage = 'turn_one'
+                     AND s.session_id = p.source_session_id AND s.harness = ?2)";
 
 /// Whether the fact row under `alias` waits for a second turn (see
 /// [`publications`]).
@@ -563,7 +572,26 @@ pub enum Install {
     DeletedWithCompartments,
     /// The install deletes rows keyed directly by the moved session and harness.
     DeletedForSession,
+    /// Delete local state that would otherwise serve the discarded transcript.
+    DeletedOnOtherLineage(SessionKey, &'static str),
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionKey {
+    Id,
+    HarnessAndId,
+}
+
+impl SessionKey {
+    pub(super) fn predicate(self) -> &'static str {
+        match self {
+            Self::Id => "session_id = ?1",
+            Self::HarnessAndId => "session_id = ?1 AND harness = ?2",
+        }
+    }
+}
+
+use SessionKey::{HarnessAndId, Id};
 
 const HOST_STATE: &str =
     "a standalone plugin host's per-session transform state; a runner session keeps its own state in sessions.db, which the move does not carry";
@@ -573,7 +601,7 @@ const TELEMETRY: &str = "this machine's run records and telemetry";
 const PROJECT: &str = "project data, not session data; it reaches the user's other computers through the hub on its own";
 const SECOND_TURN: &str =
     "second-turn records; the move carries only the facts still waiting for a second turn";
-const NO_MOVED_ROWS: &str = "it names no row the move carries";
+pub(super) const NO_MOVED_ROWS: &str = "it names no row the move carries";
 const RESCORE: &str = "rescore job state; a rescore on the receiver starts from its own summaries";
 
 /// The tables a move leaves behind. Each holds a column named for a
@@ -599,12 +627,12 @@ pub const NOT_MOVED: &[NotMoved] = &[
     NotMoved {
         name: "compartment_state_lease",
         reason: "a lease held by a summarizer on this machine",
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "the discarded chat's lease cannot hold the restored chat"),
     },
     NotMoved {
         name: "compression_depth",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "depth refers to the discarded ordinals"),
     },
     NotMoved {
         name: "docs_proposals",
@@ -629,12 +657,12 @@ pub const NOT_MOVED: &[NotMoved] = &[
     NotMoved {
         name: "embedding_measurement_corpus",
         reason: SEARCH_INDEX,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched("a machine-local embedding measurement, not a search source"),
     },
     NotMoved {
         name: "historian_runs",
         reason: TELEMETRY,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched(TELEMETRY),
     },
     NotMoved {
         name: "history_stretches",
@@ -644,49 +672,47 @@ pub const NOT_MOVED: &[NotMoved] = &[
     NotMoved {
         name: "host_runner_entries",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "entries describe the discarded transcript"),
     },
     NotMoved {
         name: "host_runner_ids",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "old ids identify messages in the discarded transcript"),
     },
     NotMoved {
         name: "host_runner_state",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "runner state contains a cursor into the discarded transcript"),
     },
     NotMoved {
         name: "host_runner_views",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "old views are not views of the restored transcript"),
     },
     NotMoved {
         name: "lkg_served_markers",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "served markers refer to discarded captures"),
     },
     NotMoved {
         name: "lkg_slot_chunks",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "chunks store an old served prefix"),
     },
     NotMoved {
         name: "lkg_slots",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "an old served prefix cannot be replayed"),
     },
     NotMoved {
         name: "m0_mutation_log",
         reason: HOST_STATE,
-        install: Install::Untouched(
-            "only a standalone plugin host reads it, for its own m[0]; a runner session is not served by one",
-        ),
+        install: Install::DeletedOnOtherLineage(Id, "old mutations address the discarded history head"),
     },
     NotMoved {
         name: "memories",
         reason: PROJECT,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched("the session is provenance; project memory is not rolled back"),
     },
     NotMoved {
         name: "memory_activity_ledger",
@@ -698,27 +724,27 @@ pub const NOT_MOVED: &[NotMoved] = &[
     NotMoved {
         name: "memory_agent_fragments",
         reason: "the session's memory corrections as served in its head, rebuilt from project memory on the receiver",
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "fragments describe the discarded served head"),
     },
     NotMoved {
         name: "memory_applied_rows",
         reason: "the project memory the session's head was served, rebuilt on the receiver",
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "rows describe the discarded served head"),
     },
     NotMoved {
         name: "memory_applied_snapshots",
         reason: "the project memory the session's head was served, rebuilt on the receiver",
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "snapshot describes the discarded served head"),
     },
     NotMoved {
         name: "memory_check_attempts",
         reason: SECOND_TURN,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "checks are for the discarded filing attempts"),
     },
     NotMoved {
         name: "memory_classification_items",
         reason: PROJECT,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched("the session is provenance of a project memory classification"),
     },
     NotMoved {
         name: "memory_decision_receipts",
@@ -730,72 +756,72 @@ pub const NOT_MOVED: &[NotMoved] = &[
     NotMoved {
         name: "memory_tool_proposals",
         reason: PROJECT,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched("the session is provenance of a project memory proposal"),
     },
     NotMoved {
         name: "message_fts_rowid_map",
         reason: SEARCH_INDEX,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "row ids address discarded index entries"),
     },
     NotMoved {
         name: "message_history_fts",
         reason: SEARCH_INDEX,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "search must not serve discarded message text"),
     },
     NotMoved {
         name: "message_history_index",
         reason: SEARCH_INDEX,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "an old watermark skips the restored transcript during indexing"),
     },
     NotMoved {
         name: "message_history_orphan_sweep",
         reason: SEARCH_INDEX,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched("the session id is a sweep cursor, not the owner of the row"),
     },
     NotMoved {
         name: "message_history_source",
         reason: SEARCH_INDEX,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "source hashes describe discarded messages"),
     },
     NotMoved {
         name: "message_time_backfill_state",
         reason: SEARCH_INDEX,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched("the session id is a backfill cursor, not the owner of the row"),
     },
     NotMoved {
         name: "migration_pending",
         reason: "this machine's journal of an offline move between plugin hosts",
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched("the offline tool needs its journal to recover an interrupted migration"),
     },
     NotMoved {
         name: "pending_ops",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "queued operations refer to discarded tags"),
     },
     NotMoved {
         name: "pending_session_cleanup",
         reason: "this machine's queue of deleted sessions to clean",
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "a deletion request from the discarded chat cannot delete its replacement"),
     },
     NotMoved {
         name: "plugin_messages",
         reason: "messages between a plugin host and its terminal interface on this machine",
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "queued IPC concerns the discarded chat"),
     },
     NotMoved {
         name: "primer_candidates",
         reason: PROJECT,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched("the session is provenance of a project primer candidate"),
     },
     NotMoved {
         name: "recomp_compartments",
         reason: "a standalone plugin host's staging for rebuilding summaries, which ck-mc never runs",
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "staged summaries describe the discarded transcript"),
     },
     NotMoved {
         name: "recomp_facts",
         reason: "a standalone plugin host's staging for rebuilding summaries, which ck-mc never runs",
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "staged facts describe the discarded transcript"),
     },
     NotMoved {
         name: "rescore_items",
@@ -807,66 +833,66 @@ pub const NOT_MOVED: &[NotMoved] = &[
     NotMoved {
         name: "session_meta",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "old host state describes the discarded transcript"),
     },
     NotMoved {
         name: "session_meta_chunks",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "chunks store an old history head"),
     },
     NotMoved {
         name: "session_meta_collection_revisions",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "collection revisions refer to discarded chunks"),
     },
     NotMoved {
         name: "session_render_cache",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "the rendered head is not the restored head"),
     },
     NotMoved {
         name: "session_replay_decisions",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "decisions name messages of the discarded transcript"),
     },
     NotMoved {
         name: "source_contents",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "originals belong to discarded tags"),
     },
     NotMoved {
         name: "subagent_invocations",
         reason: TELEMETRY,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched(TELEMETRY),
     },
     NotMoved {
         name: "synapse_batch_ledger",
         reason: SEARCH_INDEX,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched("external batch receipts prevent processing the same capture twice"),
     },
     NotMoved {
         name: "tags",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(HarnessAndId, "tags resolve to discarded messages"),
     },
     NotMoved {
         name: "temporal_decisions",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "decisions refer to discarded messages"),
     },
     NotMoved {
         name: "tool_owner_backfill_state",
         reason: HOST_STATE,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::DeletedOnOtherLineage(Id, "progress describes the discarded tool tags"),
     },
     NotMoved {
         name: "transform_decisions",
         reason: TELEMETRY,
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched(TELEMETRY),
     },
     NotMoved {
         name: "memory_observations",
         reason: "observations about the person for the global review, which are not session data",
-        install: Install::Untouched(NO_MOVED_ROWS),
+        install: Install::Untouched("the session is provenance of an observation, not its owner"),
     },
 ];

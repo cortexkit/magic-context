@@ -257,7 +257,22 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
     let serde_json::Value::Object(routing) = routing else {
         unreachable!("routing declarations serialize as an object")
     };
+    // The name `ck setup`, `ck doctor`, `ck health` and the apps show for
+    // this module. A rejected name leaves the field out rather than
+    // stopping the module, the way a rejected build stamp leaves provenance
+    // out below; the setter itself cannot then fail (None always sets).
+    let display_name = match subc_protocol::manifest::validate_display_name(
+        crate::MODULE_DISPLAY_NAME,
+    ) {
+        Ok(()) => Some(crate::MODULE_DISPLAY_NAME.to_owned()),
+        Err(error) => {
+            tracing::warn!(%error, "ck-mc: module display name rejected, sending no display name");
+            None
+        }
+    };
     ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
+        .display_name(display_name)
+        .expect("the display name was validated just above")
         // ck-mc serves through the SDK, which registers over the private
         // channel a daemon hands it at spawn and binds its outbound
         // connections with claims minted on that registration.
@@ -4518,6 +4533,27 @@ mod manifest_tests {
         for agent_data in [false, true] {
             let manifest = super::manifest_for("magic-context", agent_data);
             assert_eq!(manifest.registration_channel, Some(true));
+        }
+    }
+
+    /// `ck setup`, `ck doctor`, `ck health` and the apps show this name,
+    /// falling back to the module id only when it is absent.
+    #[test]
+    fn the_manifest_carries_the_module_display_name_with_or_without_agent_data() {
+        assert_eq!(crate::MODULE_DISPLAY_NAME, "Context and Memory Manager");
+        for agent_data in [false, true] {
+            let manifest = super::manifest_for("magic-context", agent_data);
+            assert_eq!(
+                manifest.display_name.as_deref(),
+                Some(crate::MODULE_DISPLAY_NAME),
+                "agent_data={agent_data}"
+            );
+            let wire = serde_json::to_value(&manifest).unwrap();
+            assert_eq!(
+                wire["display_name"].as_str(),
+                Some(crate::MODULE_DISPLAY_NAME),
+                "agent_data={agent_data}"
+            );
         }
     }
 }

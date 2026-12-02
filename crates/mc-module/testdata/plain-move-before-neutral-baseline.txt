@@ -1,0 +1,67 @@
+R2MOVE UNSTABLE a.table compartment_history_versions 1:b0aec6177381c29c
+R2MOVE UNSTABLE a.table replica_state 1:88da9f46cf90e834
+R2MOVE UNSTABLE a.table schema_migrations 113:a2e3532a531c824a
+R2MOVE UNSTABLE b.table compartment_history_versions 1:9b0d959d792530e0
+R2MOVE UNSTABLE b.table replica_state 1:e73f72b7ee58bea9
+R2MOVE UNSTABLE b.table schema_migrations 113:4307089ce50428bc
+R2MOVE stable a.closed.facts.decided [(0, "applied", None), (1, "applied", None)]
+R2MOVE stable a.closed.facts.s1 [(0, "in_flight", Some("agent-data:0123456789abcdef0123456789abcdef")), (1, "applied", None)]
+R2MOVE stable a.commit_orders [("pub-s1-decided", 2), ("pub-s1", 3), ("pub-s1-wait2", 4)]
+R2MOVE stable a.facts.decided [(0, "applied", None), (1, "applied", None)]
+R2MOVE stable a.facts.s1 [(0, "retryable", None), (1, "applied", None)]
+R2MOVE stable a.facts.wait2 [(0, "retryable", None)]
+R2MOVE stable a.gate Ok(())
+R2MOVE stable a.journal 96d73344c5a791396489bc86f7b7f4488149b0a9d1b425fab3173de13df42148
+R2MOVE stable a.table compartments 2:fca2df1c1b3fe258
+R2MOVE stable a.table git_commits_fts_config 1:066613613a17a30f
+R2MOVE stable a.table git_commits_fts_data 2:c31041e5a07e1833
+R2MOVE stable a.table memories_fts_config 1:066613613a17a30f
+R2MOVE stable a.table memories_fts_data 2:c31041e5a07e1833
+R2MOVE stable a.table memory_pending_facts 5:2b73e57d5f8424d4
+R2MOVE stable a.table memory_publications 3:b291c6e1f952b815
+R2MOVE stable a.table memory_stage_attempts 3:efe217da674cf442
+R2MOVE stable a.table message_fts_rowid_map_backfill_state 1:9c617ff1b32a655e
+R2MOVE stable a.table message_history_fts_config 1:066613613a17a30f
+R2MOVE stable a.table message_history_fts_data 2:c31041e5a07e1833
+R2MOVE stable a.table message_time_backfill_state 1:b1909b58917ac949
+R2MOVE stable a.table mirror_resnapshot_state 1:fe044a197636d283
+R2MOVE stable a.table notes 1:b6a9a8991b4d4b99
+R2MOVE stable a.table primers_fts_config 1:066613613a17a30f
+R2MOVE stable a.table primers_fts_data 2:c31041e5a07e1833
+R2MOVE stable a.table rescore_activation 1:115341b88cb8d920
+R2MOVE stable a.table schema_migrations_meta 3:986281bfaad1d8fb
+R2MOVE stable a.table session_projects 1:c2bc0657d57353c9
+R2MOVE stable a.table single_store_state 1:42517c4d030e9dd1
+R2MOVE stable a.table sqlite_sequence 5:53a202eba3ea1625
+R2MOVE stable a.table sqlite_stat1 22:a8760988331408f9
+R2MOVE stable b.journal 6194a2a4ad3956049cc8ddc0300b564f2db13eecb92f0f31ad6b57b5bd69c3c6
+R2MOVE stable b.table compartments 2:b7fab3f94133f338
+R2MOVE stable b.table git_commits_fts_config 1:066613613a17a30f
+R2MOVE stable b.table git_commits_fts_data 2:c31041e5a07e1833
+R2MOVE stable b.table memories_fts_config 1:066613613a17a30f
+R2MOVE stable b.table memories_fts_data 2:c31041e5a07e1833
+R2MOVE stable b.table memory_pending_facts 3:cb21de0fd6c844cc
+R2MOVE stable b.table memory_publications 2:0c9858198fd124e2
+R2MOVE stable b.table memory_stage_attempts 2:d8ef87e7f115803c
+R2MOVE stable b.table message_fts_rowid_map_backfill_state 1:9c617ff1b32a655e
+R2MOVE stable b.table message_history_fts_config 1:066613613a17a30f
+R2MOVE stable b.table message_history_fts_data 2:c31041e5a07e1833
+R2MOVE stable b.table message_time_backfill_state 1:b1909b58917ac949
+R2MOVE stable b.table mirror_resnapshot_state 1:fe044a197636d283
+R2MOVE stable b.table notes 1:bfda7c929bb439a3
+R2MOVE stable b.table primers_fts_config 1:066613613a17a30f
+R2MOVE stable b.table primers_fts_data 2:c31041e5a07e1833
+R2MOVE stable b.table rescore_activation 1:115341b88cb8d920
+R2MOVE stable b.table schema_migrations_meta 3:16cff1248b21d0d2
+R2MOVE stable b.table session_projects 1:c2bc0657d57353c9
+R2MOVE stable b.table single_store_state 1:42517c4d030e9dd1
+R2MOVE stable b.table sqlite_sequence 5:07ab2970f6e8c27e
+R2MOVE stable b.table sqlite_stat1 22:a8760988331408f9
+R2MOVE stable back.activate {}
+R2MOVE stable back.diverged ["at_cut"]
+R2MOVE stable back.import {"items":[{"digest":"4e9a4298094daf61c76a0ebc6be88ea6ddd17cf1bad8121682faea76508e8ba4","endOffset":7200,"sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f"}]}
+R2MOVE stable back.prepare {"external":[],"items":[{"digest":"4e9a4298094daf61c76a0ebc6be88ea6ddd17cf1bad8121682faea76508e8ba4","endOffset":7200,"format":"mc-agent-data-session/1+context.db/113","frozen":true,"ref":"s1","ref_kind":"pi-session","sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f","stream":"reserved:magic-context"}]}
+R2MOVE stable out.activate {}
+R2MOVE stable out.diverged ["at_cut"]
+R2MOVE stable out.import {"items":[{"digest":"b27ae02aa83e940d9c57ba0fb629d863e5f6f9c8264e1a3fd06e6f1b8c77528d","endOffset":3600,"sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f"}]}
+R2MOVE stable out.prepare {"external":[],"items":[{"digest":"b27ae02aa83e940d9c57ba0fb629d863e5f6f9c8264e1a3fd06e6f1b8c77528d","endOffset":3600,"format":"mc-agent-data-session/1+context.db/113","frozen":true,"ref":"s1","ref_kind":"pi-session","sessionRef":"ea0ae29bb13b0fe0b53482b22a6fd57f","stream":"reserved:magic-context"}]}
