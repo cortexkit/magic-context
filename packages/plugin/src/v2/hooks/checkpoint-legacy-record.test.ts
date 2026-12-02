@@ -509,6 +509,9 @@ test("an old record is not refreshed while what it left out cannot be recorded",
         await legacyCheckpoint(f, [notice]);
         await f.restart();
         publishHistory(f);
+        // The first updated pass may rewrite the prefix, so it serves the new
+        // summary and capture would refresh the record over the higher floor.
+        f.setSystem("An independent change of the host's system prompt.");
         const spy = spyOn(supersession, "recordInstructionsLeftOut").mockReturnValue(false);
         let first: Pass;
         try {
@@ -516,6 +519,7 @@ test("an old record is not refreshed while what it left out cannot be recorded",
         } finally {
             spy.mockRestore();
         }
+        permitted(first, true);
         expect(first.bytes).not.toContain(notice);
         expect(recordedLeftOut(f)).toBeUndefined();
         expect((await admittedReplay(f)).reclaimCoveredInstructionsThrough).toBeUndefined();
@@ -637,9 +641,13 @@ test("what an old record left out is recorded before a checkpoint replaces it", 
         const floor = (await admittedReplay(f)).floor.after;
         await f.restart();
         // The first thing after the update is a checkpoint: no request of this
-        // code has been sent, so nothing is recorded yet.
+        // code has been sent, so nothing is recorded yet. Without a saved
+        // request the old release's rule decides: its record names the latest
+        // completed checkpoint and its proof holds, so it was served natively.
         const oldServed = await oldReleasePass(f);
         expect(recordedLeftOut(f)).toBeUndefined();
+        clearPersistedLkgSlot(f.db, f.session);
+        await f.restart();
         const atRecordWrite: unknown[] = [];
         const set = f.hostStorage.set.bind(f.hostStorage);
         const spy = spyOn(f.hostStorage, "set").mockImplementation((async (
