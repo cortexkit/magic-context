@@ -108,7 +108,10 @@ async fn write<C: RunnerClient + Router>(
     let mut over_window = false;
     let mut fits_a_route = false;
     let mut reason = "no_route";
-    while Instant::now() < deadline && (next.is_some() || selections_left > 0) {
+    while Instant::now() < deadline
+        && (next.is_some() || selections_left > 0)
+        && !crate::stop_session::stopping()
+    {
         let select = reselect.exclusions(routing::summary_select(
             &job.owner.runner,
             child_harness,

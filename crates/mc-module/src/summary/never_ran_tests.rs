@@ -21,11 +21,21 @@ pub(crate) struct Client {
     results: Mutex<VecDeque<RunResult>>,
     pub(crate) sends: Mutex<Vec<(Child, SendRequest)>>,
     pub(crate) reads: Mutex<Vec<String>>,
+    pub(crate) read_started: tokio::sync::Notify,
+    pub(crate) cancels: Mutex<Vec<String>>,
     reports: Mutex<Vec<Outcome>>,
     pub(crate) report_bodies: Mutex<Vec<Value>>,
 }
 
 impl Client {
+    pub(crate) fn with_entries(
+        mut self,
+        entries: Vec<cortexkit_role_compaction::read::Entry>,
+    ) -> Self {
+        self.base = self.base.with_entries(entries);
+        self
+    }
+
     pub(crate) fn new(replies: Vec<SendReply>, results: Vec<RunResult>) -> Self {
         assert!(!replies.is_empty());
         Self {
@@ -37,6 +47,8 @@ impl Client {
             results: Mutex::new(results.into()),
             sends: Mutex::new(Vec::new()),
             reads: Mutex::new(Vec::new()),
+            read_started: tokio::sync::Notify::new(),
+            cancels: Mutex::new(Vec::new()),
             reports: Mutex::new(Vec::new()),
             report_bodies: Mutex::new(Vec::new()),
         }
@@ -98,7 +110,8 @@ impl RunnerClient for Client {
             replies.pop_front().unwrap()
         })
     }
-    async fn cancel_child_run(&self, _: &Child, _: &str) -> Result<bool, ClientError> {
+    async fn cancel_child_run(&self, _: &Child, id: &str) -> Result<bool, ClientError> {
+        self.cancels.lock().unwrap().push(id.into());
         Ok(self.confirms_cancel)
     }
     async fn report_child_usage(&self, request: ReportRequest) {
@@ -110,6 +123,7 @@ impl RunnerClient for Client {
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
         self.reads.lock().unwrap().push(request.run_id.clone());
+        self.read_started.notify_one();
         let result = {
             let mut results = self.results.lock().unwrap();
             if self.confirms_cancel && results.len() == 1 {

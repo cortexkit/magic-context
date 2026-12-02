@@ -38,6 +38,7 @@ struct Trace {
     offered: Mutex<Vec<(SessionRef, View)>>,
     sends: Mutex<Vec<(SessionRef, Turn, SendRequest)>>,
     next_decision: AtomicUsize,
+    route_tries: AtomicUsize,
     hold: Mutex<Option<Turn>>,
     release: Semaphore,
     invalid: AtomicBool,
@@ -55,6 +56,7 @@ impl MockRunner {
             offered: Mutex::default(),
             sends: Mutex::default(),
             next_decision: AtomicUsize::new(0),
+            route_tries: AtomicUsize::new(0),
             hold: Mutex::new(hold),
             release: Semaphore::new(0),
             invalid: AtomicBool::new(false),
@@ -263,6 +265,7 @@ impl Router for MockRunner {
         &self,
         request: SelectRequest,
     ) -> Result<SelectAnswer, crate::routing::RouteError> {
+        self.0.route_tries.fetch_add(1, Ordering::SeqCst);
         if request
             .exclude
             .as_ref()
@@ -645,6 +648,106 @@ async fn restart_abandons_both_accepted_turns_without_recording_an_attempt() {
         f.runner.wait_for(2 * sent).await;
         spin_until(|| rows(&module, &owner)[0].has_text()).await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_stretch_writer_and_its_rewrite_follow_deadline_bookkeeping() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    for turn in [Turn::Stretch, Turn::Shorten] {
+        for stop in [false, true] {
+            let f = Fixture::new(Some(turn));
+            let owner = key("runner", "stretches");
+            let module = f.module();
+            seed_history(module.inner.db.as_ref().unwrap(), &owner, 1);
+            setup(&module, &owner);
+            let sent = if turn == Turn::Stretch { 1 } else { 2 };
+            f.runner.wait_for(sent).await;
+            if stop {
+                let reply = module
+                    .stop_session(
+                        SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+                        "stop-stretch".into(),
+                    )
+                    .await;
+                assert_eq!(reply.items.len(), 1);
+                assert_eq!(reply.items[0].kind, "super_summary");
+                assert_eq!(
+                    reply.items[0].id.as_deref(),
+                    Some(if turn == Turn::Stretch {
+                        "Stretch"
+                    } else {
+                        "Shorten"
+                    })
+                );
+                assert_eq!(reply.items[0].outcome, "stopped");
+            } else {
+                tokio::time::advance(crate::summary::run::RUN_TIMEOUT).await;
+            }
+            spin_until(|| {
+                let row = &rows(&module, &owner)[0];
+                row.has_text() || row.next_attempt_at.is_some()
+            })
+            .await;
+            let row = rows(&module, &owner).remove(0);
+            assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                f.runner.0.route_tries.load(Ordering::SeqCst),
+                1,
+                "no new model is selected in this write after cancellation"
+            );
+            assert_eq!(f.runner.sends().len(), sent);
+            if turn == Turn::Stretch {
+                assert!(!row.has_text());
+                assert_eq!(row.attempts, 1);
+                assert!(row.next_attempt_at.unwrap() > module.inner.stretch_clock.now());
+            } else {
+                assert_eq!(
+                    row.forms[0], None,
+                    "keep only the in-limit forms from the first result"
+                );
+                assert!(row.forms[1..].iter().all(Option::is_some));
+                assert_eq!((row.attempts, row.next_attempt_at), (0, None));
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_module_tracks_the_live_ordinary_summary_only_for_its_chat() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    let f = Fixture::new(Some(Turn::Ordinary));
+    let module = f.module();
+    let owner = key("runner", "summarizes");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 0);
+    set_entries(&f.runner, 60, 30);
+    setup(&module, &owner);
+    notice(&module, &owner, 2, 80_000);
+    f.runner.wait_for(1).await;
+    assert_eq!(f.runner.sends(), [Turn::Ordinary]);
+    assert!(module
+        .stop_session(
+            SessionKey::new("runner", &owner.harness, "different"),
+            "same".into()
+        )
+        .await
+        .items
+        .is_empty());
+    let answer = module
+        .stop_session(
+            SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+            "same".into(),
+        )
+        .await;
+    assert_eq!(answer.items.len(), 1);
+    assert_eq!(answer.items[0].kind, "summary");
+    assert_eq!(answer.items[0].id.as_deref(), Some("Ordinary"));
+    assert_eq!(answer.items[0].outcome, "stopped");
+    module.idle_foreground(&owner).await.unwrap();
+    assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 1);
+    assert_eq!(f.runner.sends(), [Turn::Ordinary]);
+    assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test(start_paused = true)]

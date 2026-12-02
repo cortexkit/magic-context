@@ -657,6 +657,7 @@ fn role_describe_advertises_compacting_preflight() {
             "compaction-media-limits/v1",
             subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY,
             subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY,
+            cortexkit_role_tool_provider::STOP_SESSION_V1,
         ])
     );
 }

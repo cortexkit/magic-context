@@ -139,6 +139,7 @@ pub mod runner_capabilities;
 pub mod search;
 pub mod session;
 mod spoken;
+mod stop_session;
 pub mod store;
 mod store_text;
 pub mod summary;

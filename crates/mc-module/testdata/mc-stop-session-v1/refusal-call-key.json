@@ -1,0 +1,1 @@
+{"code":"invalid_request","detail":{"field":"call_key"},"message":"stop_session is not a held call"}

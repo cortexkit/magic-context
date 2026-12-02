@@ -412,11 +412,12 @@ pub fn role_describe_bytes() -> Result<Vec<u8>, CatalogError> {
         cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES.to_owned(),
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
         subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
+        cortexkit_role_tool_provider::STOP_SESSION_V1.to_owned(),
     ];
     jcs_bytes(&json!({
         "majors": [{
             "version": PROVIDES,
-            "ops": [ops::ROLE_DESCRIBE, ops::TOOL_CATALOG],
+            "ops": [ops::ROLE_DESCRIBE, ops::TOOL_CATALOG, ops::TOOL_STOP_SESSION],
             "stability": "alpha",
         }],
         "implementation_version": crate::version_line(),

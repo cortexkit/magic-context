@@ -88,6 +88,80 @@ async fn a_failed_summary_restores_the_lift_for_the_same_range() {
     assert_same_range(&first, &retry);
 }
 
+#[tokio::test(start_paused = true)]
+async fn stop_session_summary_leaves_the_deadline_allowance_and_next_eligible_pass() {
+    use crate::stop_session::{Kind, Sessions};
+    use crate::summary::run::never_ran_tests::{active, Client as ChildRunner};
+    use cortexkit_role_llm_runner::run::{states, RunResult};
+    use std::sync::Arc;
+
+    for stop in [false, true] {
+        let (mut session, client, settings) = turn();
+        session.floor_lifted_for = Some("previous-prompt".into());
+        let request = start_lift(&mut session, &settings);
+        let spent = session.drain.spent;
+        let mut runner =
+            ChildRunner::new(vec![active()], vec![RunResult::new("run", states::ACTIVE)])
+                .with_entries(session.index.entries().to_vec());
+        runner.confirms_cancel = true;
+        let runner = Arc::new(runner);
+        let sessions = Arc::new(Sessions::default());
+        let mut work = tokio::spawn({
+            let (runner, sessions, request) = (runner.clone(), sessions.clone(), request.clone());
+            async move {
+                sessions
+                    .track(
+                        &request.session,
+                        Kind::Summary,
+                        None,
+                        run::run(runner.as_ref(), None, &request),
+                    )
+                    .await
+            }
+        });
+        if stop {
+            tokio::select! {
+                () = runner.read_started.notified() => {},
+                result = &mut work => panic!("the summary returned {result:?} without running a model"),
+            }
+            assert_eq!(
+                sessions
+                    .stop(request.session.clone(), "stop-summary".into())
+                    .await
+                    .items[0]
+                    .outcome,
+                "stopped"
+            );
+        }
+        let result = work.await.unwrap();
+        assert!(
+            matches!(&result, Err(run::SummaryError::Failed(_))),
+            "{result:?}"
+        );
+        assert_eq!(*runner.cancels.lock().unwrap(), ["run"]);
+        assert_eq!(
+            runner.sends.lock().unwrap().len(),
+            1,
+            "no fallback model run follows the deadline or stop"
+        );
+        session
+            .summary_finished(&client, &settings, result, now_ms())
+            .await;
+        assert_eq!(session.app.failures, 1);
+        assert_eq!(session.drain.failure_at, session.clock());
+        assert_eq!(session.drain.spent, spent);
+        assert_eq!(session.floor_lifted_for.as_deref(), Some("previous-prompt"));
+        assert_eq!(session.floor_pending_for, Some((1, "m1".into())));
+
+        expire_drain_window(&mut session);
+        let retry = session
+            .decide_notice(&settings)
+            .summary
+            .expect("the next eligible pass can summarize");
+        assert_same_range(&request, &retry);
+    }
+}
+
 const NOT_READY: &str = "routing_not_ready";
 const NOT_READY_MESSAGE: &str = "waiting for the daemon's settings view; retry shortly";
 

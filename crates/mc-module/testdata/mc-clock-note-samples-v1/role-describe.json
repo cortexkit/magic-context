@@ -3,14 +3,16 @@
     "compacting-preflight/v1",
     "compaction-media-limits/v1",
     "bind-no-project/v1",
-    "scope-workdir/v1"
+    "scope-workdir/v1",
+    "stop-session/v1"
   ],
   "implementation_version": "ck-mc (normalized)",
   "majors": [
     {
       "ops": [
         "role.describe",
-        "tool.catalog"
+        "tool.catalog",
+        "tool.stop_session"
       ],
       "stability": "alpha",
       "version": "tool-provider/v1"

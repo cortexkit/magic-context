@@ -746,6 +746,7 @@ async fn run_inner<C: RunnerClient + Router>(
                     error @ (SummaryError::Failed(_)
                     | SummaryError::RetryableSend { .. }
                     | SummaryError::PaidThenWait { .. }
+                    | SummaryError::StoppedBeforeSend
                     | SummaryError::RunFailed(_)),
                 ) => {
                     let suffix = format!(" (child {})", child.session.session);

@@ -49,7 +49,7 @@ const TEMPERATURE: f64 = 0.1;
 /// before it began.
 pub(super) const MAX_OUTPUT_TOKENS: u64 = 65_536;
 /// How long a run may take before it counts as failed.
-pub(super) const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const CLEANUP_GRACE: Duration = Duration::from_secs(5);
 const TIMED_OUT: &str = "the run did not finish in time";
 /// What a child session's id adds to its parent's: each summarizer attempt
@@ -333,7 +333,7 @@ async fn run_inner<C: RunnerClient + Router>(
     let mut next = None;
     let mut selections_left = 1 + MAX_FALLBACKS;
     while next.is_some() || selections_left > 0 {
-        if tokio::time::Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline || crate::stop_session::stopping() {
             break;
         }
         let select = reselect.exclusions(routing::summary_select(
@@ -488,6 +488,8 @@ pub enum SummaryError {
     /// Delivery may have happened: reattach to the same send ID instead of
     /// starting another request.
     Uncertain(String),
+    /// A session stop reached the stage before it issued this send.
+    StoppedBeforeSend,
     /// A retry met a wait after a previous request already used the route.
     PaidThenWait { error: String, wait: AccountWait },
     /// Any other failure, as text.
@@ -514,6 +516,7 @@ impl std::fmt::Display for SummaryError {
             | Self::PaidThenWait { error, .. }
             | Self::RetryableSend { error, .. } => f.write_str(error),
             Self::RunFailed(error) => error.fmt(f),
+            Self::StoppedBeforeSend => f.write_str("the session stopped before the send"),
         }
     }
 }
@@ -651,6 +654,7 @@ impl From<SummaryError> for Failure {
             }
             SummaryError::RunFailed(error) => Self::Failed(error.to_string()),
             SummaryError::Uncertain(error) => Self::Uncertain(error),
+            SummaryError::StoppedBeforeSend => Self::NotSent(error.to_string()),
             SummaryError::PaidThenWait { error, wait } => Self::PaidThenWait { error, wait },
         }
     }
@@ -1611,6 +1615,8 @@ async fn send_and_wait_inner<C: RunnerClient>(
     let mut reattachments = 0;
     let mut pending = false;
     let mut submission = None;
+    let reading =
+        crate::stop_session::Reading::start().map_err(|()| SummaryError::StoppedBeforeSend)?;
     let (reply, follows_run) = loop {
         if tokio::time::Instant::now() >= how.deadline {
             if pending {
@@ -1727,7 +1733,13 @@ async fn send_and_wait_inner<C: RunnerClient>(
             {
                 return Err(never_ran(send_states::NOT_DELIVERED, how.send).into());
             }
-            tokio::time::sleep(delay).await;
+            tokio::select! {
+                biased;
+                _ = crate::stop_session::Reading::requested(reading.as_ref()) => {
+                    return Err(never_ran(send_states::NOT_DELIVERED, how.send).into());
+                }
+                () = tokio::time::sleep(delay) => {}
+            }
             request.send_id = format!("{send_id}:not-delivered:1");
             // The retired send already admitted the child, which keeps its
             // storage policy and fetch plan. A new send in that conversation
@@ -1763,12 +1775,18 @@ async fn send_and_wait_inner<C: RunnerClient>(
         }
         return Err(format!("the runner did not start a run: {}", reply.state).into());
     };
+    if let Some(reading) = &reading {
+        reading.named(&run_id);
+    }
     let result = wait_for(
         client,
         child,
         &run_id,
-        how.deadline,
-        how.send,
+        RunWait {
+            deadline: how.deadline,
+            send: how.send,
+            reading: reading.as_ref(),
+        },
         usage,
         reported.as_deref_mut(),
     )
@@ -1841,7 +1859,7 @@ async fn send_and_wait_inner<C: RunnerClient>(
                 observed.never_delivered = true;
             }
             if AccountWait::of_person(&result, how.send, now_ms()).is_some() {
-                cancel_waiting(client, child, &run_id).await;
+                cancel_waiting(client, child, &run_id, None).await;
             }
             return Err(SummaryError::AccountWait(wait).into());
         }
@@ -2221,22 +2239,31 @@ fn still_running(state: &str) -> bool {
     )
 }
 
-/// Wait for a run's result until `deadline`, the run's overall limit. The
-/// wait for each answer is bounded by it too. Between reads it sleeps the
-/// poll interval, or less when the runner's run-end event wakes it
-/// ([`crate::run_ends`]). A runner may resume a paused run by itself, so we
-/// keep polling it unless the pause names an account limit. In that case
-/// cancel now so the work can try another route. Status supplies the earliest
-/// retry time and who the wait is on when the result omits them.
+struct RunWait<'a> {
+    deadline: tokio::time::Instant,
+    send: SendKind,
+    reading: Option<&'a crate::stop_session::Reading>,
+}
+
+/// Wait for a run's result until its deadline or when a session stop wakes
+/// the reader. Between reads it sleeps the poll interval, or less when the
+/// runner's run-end event wakes it ([`crate::run_ends`]). A runner may resume
+/// a paused run by itself, so keep polling unless the pause names an account
+/// limit. In that case cancel now so the work can try another route.
 async fn wait_for<C: RunnerClient>(
     client: &C,
     child: &Child,
     run_id: &str,
-    deadline: tokio::time::Instant,
-    send: SendKind,
+    RunWait {
+        deadline,
+        send,
+        reading,
+    }: RunWait<'_>,
     usage: &mut Option<StepUsage>,
     mut observed: Option<&mut ObservedSend>,
 ) -> Result<RunResult, SummaryError> {
+    use crate::stop_session::{Outcome, Reading};
+
     // Registered before the first read: an event that comes after that read
     // wakes the next pause, and one that came before it means the read
     // already sees the run's end.
@@ -2244,45 +2271,33 @@ async fn wait_for<C: RunnerClient>(
     let mut last: Option<RunResult> = None;
     let mut reported = None;
     loop {
-        let answer = tokio::time::timeout_at(
-            deadline,
-            client.child_result(child, RunResultRequest::new(run_id)),
-        )
-        .await;
+        let answer = tokio::select! {
+            biased;
+            answer = tokio::time::timeout_at(deadline, client.child_result(child, RunResultRequest::new(run_id))) => answer,
+            _ = Reading::requested(reading) => break,
+        };
         let result = match answer {
             Ok(Ok(result)) => result,
             // A lost read does not end a named run. Retry the same run on
             // the next poll rather than abandoning it for another child.
             Ok(Err(_)) if tokio::time::Instant::now() < deadline => {
-                crate::run_ends::pause(watch.as_ref(), deadline).await;
+                tokio::select! {
+                    _ = Reading::requested(reading) => break,
+                    () = crate::run_ends::pause(watch.as_ref(), deadline) => {},
+                }
                 continue;
             }
             Ok(Err(_)) | Err(_) => break,
         };
-        if let (Some(observed), Some(current)) = (observed.as_deref_mut(), &result.usage) {
-            observed.usage = Some(current.clone());
-        }
-        if let Some(current) = result.usage.as_ref().filter(|usage| {
-            usage.steps > 0
-                || [
-                    usage.input_tokens,
-                    usage.cached_input_tokens,
-                    usage.cache_write_tokens,
-                    usage.output_tokens,
-                    usage.reasoning_tokens,
-                ]
-                .into_iter()
-                .flatten()
-                .any(|tokens| tokens > 0)
-        }) {
-            // Each read reports usage for the whole child run, not a delta.
-            reported = Some(step_usage(current));
-        }
+        remember_usage(&result, observed.as_deref_mut(), &mut reported);
         let runner_wait = result
             .awaits
             .as_ref()
             .is_some_and(|wait| wait.party == AwaitParty::Runner);
         if !still_running(&result.state) && !runner_wait {
+            if let Some(reading) = reading {
+                reading.completed(Outcome::Finished);
+            }
             if let Some(observed) = observed.as_deref_mut() {
                 observed.finished = true;
                 observed.terminal_usage = result.usage.is_some();
@@ -2299,17 +2314,49 @@ async fn wait_for<C: RunnerClient>(
         if account_paused || tokio::time::Instant::now() >= deadline {
             break;
         }
-        crate::run_ends::pause(watch.as_ref(), deadline).await;
+        tokio::select! {
+            _ = Reading::requested(reading) => break,
+            () = crate::run_ends::pause(watch.as_ref(), deadline) => {},
+        }
+    }
+    let result = stop_waiting(client, child, run_id, last, send, reading).await;
+    if let Ok(result) = &result {
+        remember_usage(result, observed.as_deref_mut(), &mut reported);
+        if let Some(observed) = observed {
+            observed.finished = !still_running(&result.state);
+            observed.terminal_usage = observed.finished && result.usage.is_some();
+        }
     }
     if let Some(reported) = reported {
         *usage = Some(add_usage(usage.take(), &reported));
     }
-    let result = stop_waiting(client, child, run_id, last, send).await;
-    if let (Some(observed), Ok(result)) = (observed, &result) {
-        observed.finished = !still_running(&result.state);
-        observed.terminal_usage = observed.finished && result.usage.is_some();
-    }
     result
+}
+
+fn remember_usage(
+    result: &RunResult,
+    observed: Option<&mut ObservedSend>,
+    reported: &mut Option<StepUsage>,
+) {
+    let Some(usage) = &result.usage else { return };
+    if let Some(observed) = observed {
+        observed.usage = Some(usage.clone());
+    }
+    if usage.steps > 0
+        || [
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.cache_write_tokens,
+            usage.output_tokens,
+            usage.reasoning_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|tokens| tokens > 0)
+    {
+        // Each read reports usage for the whole child run, not a delta.
+        *reported = Some(step_usage(usage));
+    }
 }
 
 /// Read status before cancelling: cancellation may clear the wait. Older
@@ -2320,17 +2367,31 @@ async fn stop_waiting<C: RunnerClient>(
     run_id: &str,
     last: Option<RunResult>,
     send: SendKind,
+    reading: Option<&crate::stop_session::Reading>,
 ) -> Result<RunResult, SummaryError> {
+    use crate::stop_session::{Outcome, Reading};
+
     if let Some(result) = last.as_ref().filter(|result| !still_running(&result.state)) {
+        if let Some(reading) = reading {
+            reading.completed(Outcome::Finished);
+        }
         return Ok(result.clone());
     }
-    let status = tokio::time::timeout(
-        CLEANUP_GRACE,
-        client.child_status(child, RunStatusRequest::new().with_run_id(run_id)),
-    )
-    .await
+    let status = client.child_status(child, RunStatusRequest::new().with_run_id(run_id));
+    tokio::pin!(status);
+    let status = tokio::select! {
+        biased;
+        _ = Reading::requested(reading) => {
+            // Status can prove the run has already ended. A stalled status
+            // read must still leave time for the actual cancellation.
+            let deadline = reading.and_then(Reading::deadline).expect("stop was requested");
+            tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + Duration::from_secs(1)), &mut status).await
+        }
+        result = tokio::time::timeout(CLEANUP_GRACE, &mut status) => result,
+    }
     .ok()
     .and_then(Result::ok);
+    let stop_deadline = reading.and_then(Reading::deadline);
     let resume = status
         .as_ref()
         .and_then(|status| status.resume_not_before_ms);
@@ -2339,6 +2400,16 @@ async fn stop_waiting<C: RunnerClient>(
         || still_running(&run.state),
         |status| still_running(&status.state) || status.state == "unknown",
     );
+    if let Some(deadline) = stop_deadline.filter(|_| !cancel) {
+        return finished_before_cancel(
+            client,
+            child,
+            run_id,
+            reading.expect("stop was requested"),
+            deadline,
+        )
+        .await;
+    }
     if let Some(status) = status {
         // Without a caller- or person-owned wait, keep the run result's
         // existing error and reason instead of adopting status diagnostics.
@@ -2378,7 +2449,21 @@ async fn stop_waiting<C: RunnerClient>(
                 })
                 .map(|next| AccountWait::retry_at(next, send, now))
         });
-    let cancelled = (cancel || person.is_some()) && cancel_waiting(client, child, run_id).await;
+    let outcome = if cancel || person.is_some() {
+        cancel_waiting(client, child, run_id, stop_deadline).await
+    } else {
+        Outcome::Finished
+    };
+    if let Some(reading) = reading {
+        if let Some(deadline) = reading.deadline() {
+            if outcome == Outcome::Finished {
+                return finished_before_cancel(client, child, run_id, reading, deadline).await;
+            }
+            reading.stop_work();
+        }
+        reading.completed(outcome);
+    }
+    let cancelled = outcome == Outcome::Stopped;
     Err(match wait {
         Some(wait) => SummaryError::AccountWait(wait),
         None if cancel && !cancelled => SummaryError::Uncertain(TIMED_OUT.into()),
@@ -2386,30 +2471,64 @@ async fn stop_waiting<C: RunnerClient>(
     })
 }
 
+async fn finished_before_cancel<C: RunnerClient>(
+    client: &C,
+    child: &Child,
+    run_id: &str,
+    reading: &crate::stop_session::Reading,
+    deadline: tokio::time::Instant,
+) -> Result<RunResult, SummaryError> {
+    // The reply need not wait for local bookkeeping of the terminal result.
+    reading.completed(crate::stop_session::Outcome::Finished);
+    match tokio::time::timeout_at(
+        deadline,
+        client.child_result(child, RunResultRequest::new(run_id)),
+    )
+    .await
+    {
+        Ok(Ok(result)) => Ok(result),
+        _ => Err(SummaryError::Uncertain(TIMED_OUT.into())),
+    }
+}
+
 /// Cancel a run whose caller has stopped waiting, when the runner
 /// serves `run.cancel`. Best effort: a cancel that fails is logged and
 /// changes nothing else.
-async fn cancel_waiting<C: RunnerClient>(client: &C, child: &Child, run_id: &str) -> bool {
+async fn cancel_waiting<C: RunnerClient>(
+    client: &C,
+    child: &Child,
+    run_id: &str,
+    stop_deadline: Option<tokio::time::Instant>,
+) -> crate::stop_session::Outcome {
+    use crate::client::ChildCancel;
+    use crate::stop_session::Outcome;
+
+    let deadline = stop_deadline.unwrap_or_else(|| tokio::time::Instant::now() + CLEANUP_GRACE);
     let Ok(cancelled) =
-        tokio::time::timeout(CLEANUP_GRACE, client.cancel_child_run(child, run_id)).await
+        tokio::time::timeout_at(deadline, client.cancel_child_run_outcome(child, run_id)).await
     else {
-        return false;
+        return Outcome::Unconfirmed;
     };
-    match &cancelled {
-        Ok(true) => tracing::info!(
+    match (stop_deadline, &cancelled) {
+        (None, Ok(ChildCancel::Accepted)) => tracing::info!(
             %run_id,
             session = %child.session.session,
             "ck-mc: a child run no longer has a reader; cancelled it"
         ),
-        Ok(false) => {}
-        Err(error) => tracing::warn!(
+        (None, Err(error)) => tracing::warn!(
             %run_id,
             session = %child.session.session,
             %error,
             "ck-mc: a summarizer run was waiting without a reader; cancelling it failed"
         ),
+        _ => {}
     }
-    matches!(cancelled, Ok(true))
+    match cancelled {
+        Ok(ChildCancel::Accepted) => Outcome::Stopped,
+        Ok(ChildCancel::NotActive) => Outcome::Finished,
+        Err(error) if error.outcome_unknown => Outcome::Unconfirmed,
+        _ => Outcome::Refused,
+    }
 }
 
 #[cfg(test)]

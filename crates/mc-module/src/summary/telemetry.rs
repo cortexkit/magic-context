@@ -437,6 +437,7 @@ pub(crate) fn summary_error_class(error: &SummaryError) -> &'static str {
         SummaryError::AccountWait(_) => "account_wait",
         SummaryError::NeverRan(_) => "never_ran",
         SummaryError::Uncertain(_) => "unconfirmed",
+        SummaryError::StoppedBeforeSend => "stopped_before_send",
         SummaryError::RunFailed(_) | SummaryError::RetryableSend { .. } => "provider_error",
         SummaryError::Failed(message) | SummaryError::PaidThenWait { error: message, .. } => {
             if message.starts_with("prompt_over_window:") {

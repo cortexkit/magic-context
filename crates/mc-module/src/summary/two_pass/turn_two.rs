@@ -33,7 +33,7 @@
 //! request showed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use cortexkit_role_compaction::read::{SessionRef, StepUsage};
@@ -52,6 +52,7 @@ use super::text::{
 };
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
+use crate::stop_session::{self, Kind, Sessions};
 use crate::summary::account_wait::{AccountWait, SendKind};
 use crate::summary::prompts::WorkspaceRule;
 use crate::summary::run::{self, Continuation, Model, SummaryError};
@@ -72,6 +73,33 @@ const TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const CHECK_CHILD: &str = "mc-check";
 /// The neighbours a fact is shown at most (`TURN_TWO_NEIGHBOUR_LIMIT`).
 const NEIGHBOUR_LIMIT: usize = 3;
+
+tokio::task_local! {
+    static SESSION_STOPS: Arc<Sessions>;
+}
+
+async fn track_stage<T, E: From<String>>(
+    db: &ContextDb,
+    carrier: &Carrier,
+    stage: &str,
+    work: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let Ok(sessions) = SESSION_STOPS.try_with(Arc::clone) else {
+        return work.await;
+    };
+    let facts = reserved_facts(db, stage)?
+        .into_iter()
+        .map(|fact| fact.id)
+        .collect();
+    sessions
+        .track(
+            &carrier.owner_key(),
+            Kind::MemoryStep,
+            Some((stage.to_owned(), facts)),
+            work,
+        )
+        .await
+}
 /// One second turn to run.
 #[derive(Clone)]
 pub struct Job {
@@ -138,9 +166,17 @@ impl Working {
             .lock()
             .expect("working stages")
             .insert(held.clone());
-        // Built only for a successful claim: dropping a `Working` releases
-        // its stage, which here would release the other holder's.
-        claimed.then(|| Self(held))
+        // Check the rest after claiming, so no retiring reader can mark the
+        // stage between the check and the claim. Dropping this guard removes
+        // only its own claim.
+        let working = claimed.then(|| Self(held))?;
+        if SESSION_STOPS
+            .try_with(|sessions| sessions.stage_resting(stage))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+        Some(working)
     }
 }
 
@@ -174,6 +210,14 @@ struct Carrier {
 }
 
 impl Carrier {
+    fn owner_key(&self) -> SessionRef {
+        SessionRef::new(
+            self.runner.clone(),
+            self.harness.clone(),
+            self.owner.clone(),
+        )
+    }
+
     fn of(job: &Job) -> Self {
         Self {
             runner: job.owner.runner.clone(),
@@ -276,11 +320,7 @@ impl Carrier {
     /// session's summary.
     fn purpose(&self) -> crate::attribution::Purpose {
         crate::attribution::Purpose::summary(
-            &SessionRef::new(
-                self.runner.clone(),
-                self.harness.clone(),
-                self.owner.clone(),
-            ),
+            &self.owner_key(),
             self.alfonso.as_deref(),
             self.project.as_deref(),
         )
@@ -452,13 +492,18 @@ fn select_facts(
             .collect::<Vec<_>>(),
     )
     .to_string();
+    let resting = json!(SESSION_STOPS
+        .try_with(|sessions| sessions.resting_facts())
+        .unwrap_or_default())
+    .to_string();
     let mut facts: Vec<FactRow> = conn
         .prepare_cached(&format!(
             "SELECT {FACT_COLUMNS} FROM memory_pending_facts f
              WHERE f.project_path = ?1 AND f.publication_id = ?2 AND f.state = 'retryable'
-               AND f.category IN (SELECT value FROM json_each(?3)) ORDER BY f.id"
+               AND f.category IN (SELECT value FROM json_each(?3))
+               AND f.id NOT IN (SELECT value FROM json_each(?4)) ORDER BY f.id"
         ))?
-        .query_map(params![project, publication, tags], fact_row)?
+        .query_map(params![project, publication, tags, resting], fact_row)?
         .collect::<Result<_, _>>()?;
     let backlog: Vec<FactRow> = conn
         .prepare_cached(&format!(
@@ -467,10 +512,17 @@ fn select_facts(
              WHERE f.project_path = ?1 AND f.publication_id != ?2 AND f.state = 'retryable'
                AND p.commit_order IS NOT NULL
                AND f.category IN (SELECT value FROM json_each(?4))
+               AND f.id NOT IN (SELECT value FROM json_each(?5))
              ORDER BY p.commit_order, f.id LIMIT ?3"
         ))?
         .query_map(
-            params![project, publication, RETRY_BACKLOG_PER_RUN as i64, tags],
+            params![
+                project,
+                publication,
+                RETRY_BACKLOG_PER_RUN as i64,
+                tags,
+                resting
+            ],
             fact_row,
         )?
         .collect::<Result<_, _>>()?;
@@ -1067,6 +1119,7 @@ struct Resolver<'a, C> {
 
 /// Why resolving a stage stopped before every fact was resolved.
 enum Stopped {
+    Session,
     /// A check's outcome could not be known: the stage keeps the rest of its
     /// facts reserved for recovery.
     Unknown,
@@ -1200,6 +1253,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
         let facts = reserved_facts(self.db, stage)?;
         let mut wait = None;
         for fact in &facts {
+            if stop_session::stopping() {
+                return Ok(Err(Stopped::Session));
+            }
             let attempts = sent.get(&fact.id).copied().unwrap_or(fact.attempts);
             let reservation = self.reservation(fact, stage, attempts);
             match self
@@ -1220,7 +1276,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                     wait = Some(refusal);
                     break;
                 }
-                Err(Stopped::Unknown) => return Ok(Err(Stopped::Unknown)),
+                Err(stopped @ (Stopped::Unknown | Stopped::Session)) => return Ok(Err(stopped)),
             }
         }
         self.db
@@ -1778,6 +1834,9 @@ impl<C: RunnerClient> Resolver<'_, C> {
         let reply: Value = match stored {
             Some(Some(json)) => serde_json::from_str(&json).unwrap_or(Value::Null),
             _ => {
+                if stop_session::stopping() {
+                    return Ok(Err(Stopped::Session));
+                }
                 if stored.is_none() {
                     let operand_ids = gates::expected_ids(check);
                     self.db
@@ -1832,6 +1891,7 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         reply
                     }
                     Err(SummaryError::Uncertain(_)) => return Ok(Err(Stopped::Unknown)),
+                    Err(SummaryError::StoppedBeforeSend) => return Ok(Err(Stopped::Session)),
                     // Nothing reached a model. The ledger row only guards
                     // against sending the check twice, so it goes; the stage
                     // that asked for the check is revoked by the caller, and
@@ -1948,7 +2008,15 @@ fn reserve(
         ],
     )?;
     let mut available = Vec::new();
+    // Prompt assembly awaits outside this transaction. Recheck before
+    // taking a reservation in case the old stage was stopped meanwhile.
+    let resting = SESSION_STOPS
+        .try_with(|sessions| sessions.resting_facts())
+        .unwrap_or_default();
     for fact in facts {
+        if resting.contains(&fact.id) {
+            continue;
+        }
         let reserved = tx.execute(
             "UPDATE memory_pending_facts SET state = 'in_flight', reserved_stage_key = ?1 WHERE id = ?2 AND state = 'retryable'",
             params![stage, fact.id],
@@ -2202,6 +2270,27 @@ async fn recover_one<C: RunnerClient>(
         return Ok(None);
     };
     carrier.attribute_for(job);
+    track_stage(
+        db,
+        &carrier,
+        stage,
+        reattach(client, db, job, stage, &row, carrier.clone(), give_up),
+    )
+    .await
+}
+
+async fn reattach<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+    stage: &str,
+    row: &StageRow,
+    carrier: Carrier,
+    give_up: impl Fn(&str, &str) -> Result<(), String>,
+) -> Result<Option<AccountWait>, Unrecovered> {
+    if stop_session::stopping() {
+        return Ok(None);
+    }
     if row.reply.is_none() {
         let prompt = row.request["prompt"].as_str().unwrap_or("").to_owned();
         let system = run::two_pass_system(
@@ -2242,6 +2331,7 @@ async fn recover_one<C: RunnerClient>(
                 }
                 return Ok(None);
             }
+            Err(SummaryError::StoppedBeforeSend) => return Ok(None),
             Err(_) => {
                 give_up("transport_failed", "transport_failed")?;
                 return Ok(None);
@@ -2259,6 +2349,7 @@ async fn recover_one<C: RunnerClient>(
     };
     match resolver.stage(stage).await? {
         Ok(()) => {}
+        Err(Stopped::Session) => {}
         Err(Stopped::AccountWait(wait)) => {
             revoke_for_account(db, stage)?;
             return Ok(Some(wait));
@@ -2302,6 +2393,15 @@ pub async fn run<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Outc
         Ok(outcome) => outcome,
         Err(error) => Outcome::Failed(error),
     }
+}
+
+pub(crate) async fn run_tracked<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+    sessions: Arc<Sessions>,
+) -> Outcome {
+    SESSION_STOPS.scope(sessions, run(client, db, job)).await
 }
 
 /// The workspace rule a send carries, and the workspace it names.
@@ -2541,14 +2641,50 @@ async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<
     let Some(reserved) = reserved else {
         return Ok(Outcome::NothingToSend);
     };
-    let _working = Working::claim(db, &reserved.stage);
-    db.with_connection(|conn| {
+    send_reserved(client, db, job, &reserved, carrier).await
+}
+
+async fn send_reserved<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+    reserved: &Reserved,
+    carrier: Carrier,
+) -> Result<Outcome, String> {
+    // Recovery can see the reserved row as soon as its transaction commits.
+    // Only the job that claimed it may expose or cancel its model run.
+    let Some(_working) = Working::claim(db, &reserved.stage) else {
+        return Ok(Outcome::InFlight);
+    };
+    track_stage(
+        db,
+        &carrier,
+        &reserved.stage,
+        send_claimed(client, db, job, reserved, carrier.clone()),
+    )
+    .await
+}
+
+async fn send_claimed<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+    reserved: &Reserved,
+    carrier: Carrier,
+) -> Result<Outcome, String> {
+    if stop_session::stopping() {
+        return Ok(Outcome::InFlight);
+    }
+    let started = db.with_connection(|conn| {
         conn.execute(
-            "UPDATE memory_stage_attempts SET state = 'sending' WHERE stage_key = ?1",
+            "UPDATE memory_stage_attempts SET state = 'sending' WHERE stage_key = ?1 AND state = 'reserved'",
             params![reserved.stage],
         )
     })
     .map_err(|error| error.to_string())?;
+    if started == 0 {
+        return Ok(Outcome::InFlight);
+    }
     let system = run::two_pass_system(
         &job.continuation.prompts.system,
         carrier.language.as_deref(),
@@ -2569,7 +2705,9 @@ async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<
         .await
     {
         Ok(reply) => reply,
-        Err(SummaryError::Uncertain(_)) => return Ok(Outcome::InFlight),
+        Err(SummaryError::Uncertain(_) | SummaryError::StoppedBeforeSend) => {
+            return Ok(Outcome::InFlight)
+        }
         Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)) => {
             revoke_for_account(db, &reserved.stage)?;
             return Ok(Outcome::after_wait(wait));

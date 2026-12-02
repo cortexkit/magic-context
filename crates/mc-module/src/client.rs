@@ -113,6 +113,13 @@ impl std::fmt::Display for ClientError {
     }
 }
 
+/// What the child runner answered to an immediate `run.cancel`.
+pub enum ChildCancel {
+    Accepted,
+    NotActive,
+    Refused,
+}
+
 /// Each call concerns one session: the transport sends it on a route bound to
 /// that session, so the request itself never names it.
 pub trait RunnerClient: Send + Sync + 'static {
@@ -280,6 +287,24 @@ pub trait RunnerClient: Send + Sync + 'static {
         _run_id: &str,
     ) -> impl Future<Output = Result<bool, ClientError>> + Send {
         async { Ok(false) }
+    }
+
+    /// Keep a terminal `not_active` distinct from a refusal when a caller
+    /// must tell whether the run ended before the cancel reached it.
+    fn cancel_child_run_outcome(
+        &self,
+        child: &Child,
+        run_id: &str,
+    ) -> impl Future<Output = Result<ChildCancel, ClientError>> + Send {
+        async {
+            self.cancel_child_run(child, run_id).await.map(|accepted| {
+                if accepted {
+                    ChildCancel::Accepted
+                } else {
+                    ChildCancel::Refused
+                }
+            })
+        }
     }
     /// Withdraw a queued child submission that has not started. A runner
     /// without `retract` cannot confirm withdrawal.
