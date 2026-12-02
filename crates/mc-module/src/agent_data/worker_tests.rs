@@ -399,6 +399,62 @@ async fn every_surface_refuses_a_held_session_at_admission_and_serves_others() {
     assert!(!refused.message.contains("mac-b"), "{}", refused.message);
 }
 
+#[tokio::test]
+async fn stop_session_held_moved_and_archived_chats_have_nothing_to_stop() {
+    use cortexkit_role_agent_data::release::ArchiveId;
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    for state in [
+        MovingState::Frozen,
+        MovingState::Staged,
+        MovingState::Activating,
+    ] {
+        let f = Fixture::new();
+        let session = SessionKey::new(&f.key.runner, &f.key.harness, &f.key.session);
+        assert_eq!(f.setup(), Ok(SetupAnswer::Ready));
+        f.module.idle(&f.key).await.unwrap();
+        f.hold(state);
+        let reply = f.module.stop_session(session, "stop-held".into()).await;
+        assert!(reply.items.is_empty() && reply.more.is_none(), "{state:?}");
+        assert_eq!(
+            moving(f.module.tool(&f.route, "ctx_note", json!({})).await),
+            SESSION_MOVING
+        );
+        f.let_go();
+        f.module.resume(&f.key);
+        assert_eq!(f.setup(), Ok(SetupAnswer::Ready));
+        f.module.idle(&f.key).await.unwrap();
+        assert!(f.saved());
+    }
+
+    for archive in [None, Some(ArchiveId::new(BOX).unwrap())] {
+        let f = Fixture::new();
+        assert_eq!(f.setup(), Ok(SetupAnswer::Ready));
+        f.module.idle(&f.key).await.unwrap();
+        let key = &f.key;
+        f.journal
+            .change(|contents| {
+                let entry = contents.session_mut(&key.runner, &key.harness, &key.session);
+                entry.released = Some(Released {
+                    cut: "cut-1".into(),
+                    holder: if archive.is_some() { "" } else { "mac-b" }.into(),
+                    holder_box: archive.is_none().then(|| BOX.into()),
+                    archive,
+                });
+            })
+            .unwrap();
+        let reply = f
+            .module
+            .stop_session(
+                SessionKey::new(&key.runner, &key.harness, &key.session),
+                "stop-released".into(),
+            )
+            .await;
+        assert!(reply.items.is_empty() && reply.more.is_none());
+        assert!(matches!(f.setup(), Err(ModuleError::Gated(gated)) if gated.code == SESSION_MOVED));
+    }
+}
+
 /// `busy`'s `historian_running` counts a run for its session until the
 /// worker has handled the run's result. A result the worker holds because
 /// a move holds the session keeps counting, so a move never starts while a

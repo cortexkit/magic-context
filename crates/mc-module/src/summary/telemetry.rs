@@ -560,3 +560,24 @@ impl Finished {
         tx.commit()
     }
 }
+
+/// Keep all invocation fields except the row's own id and its clocks.
+#[cfg(test)]
+pub(crate) fn first_invocation(
+    db: &crate::context_db::ContextDb,
+    owner: &SessionRef,
+) -> serde_json::Value {
+    let query =
+        "SELECT json_object('session_id', session_id, 'harness', harness, 'subagent', subagent,
+           'task', task, 'provider_id', provider_id, 'model_id', model_id, 'status', status,
+           'input_tokens', input_tokens, 'output_tokens', output_tokens,
+           'cache_read_tokens', cache_read_tokens, 'cache_write_tokens', cache_write_tokens,
+           'error', error, 'parent_invocation_id', parent_invocation_id)
+         FROM subagent_invocations WHERE session_id = ?1 AND harness = ?2 ORDER BY id LIMIT 1";
+    let row: String = db
+        .with_connection(|conn| {
+            conn.query_row(query, [&owner.session, &owner.harness], |row| row.get(0))
+        })
+        .unwrap();
+    serde_json::from_str(&row).unwrap()
+}

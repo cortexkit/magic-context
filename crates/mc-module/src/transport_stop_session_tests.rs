@@ -596,6 +596,39 @@ fn error_body(error: Refusal) -> subc_protocol::ErrorBody {
 }
 
 #[tokio::test]
+async fn stop_session_bound_route_answers_before_the_move_gate() {
+    use crate::agent_data::journal::{Moving, MovingState, Released};
+    use cortexkit_role_agent_data::release::ArchiveId;
+
+    let handler = handler();
+    let owner = chat();
+    bind(&handler, 1, &owner, Some(TOOL_ROLE)).await;
+    let journal = handler.module.journal();
+    for (archived, gate) in [(false, "session_moving"), (true, "session_moved")] {
+        journal
+            .change(|contents| {
+                let entry = contents.session_mut(&owner.runner, &owner.harness, &owner.session);
+                let cut = "0123456789abcdef0123456789abcdef";
+                entry.moving = (!archived).then(|| Moving {
+                    cut: cut.into(),
+                    state: MovingState::Frozen,
+                });
+                entry.released = archived.then(|| Released {
+                    cut: cut.into(),
+                    holder: String::new(),
+                    holder_box: None,
+                    archive: Some(ArchiveId::new(cut).unwrap()),
+                });
+            })
+            .unwrap();
+        assert_eq!(journal.gate().check(&owner).unwrap_err().code, gate);
+        let reply = stop(&handler, 1, gate).await;
+        assert!(reply.items.is_empty() && reply.more.is_none(), "{gate}");
+        assert_eq!(journal.gate().check(&owner).unwrap_err().code, gate);
+    }
+}
+
+#[tokio::test]
 async fn stop_session_pinned_contract_vectors_reach_the_real_handler() {
     use cortexkit_role_tool_provider::{
         errors,

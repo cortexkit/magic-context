@@ -8,13 +8,26 @@ use crate::summary::run::never_ran_tests::{active, Client as Base};
 use cortexkit_role_compaction::read::{ReadPage, ReadRequest, SessionRef};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
 use cortexkit_role_llm_runner::run::{
-    states, RunError, RunResult, RunResultRequest, RunStatus, RunStatusRequest,
+    states, FinalMessage, RunError, RunResult, RunResultRequest, RunStatus, RunStatusRequest,
 };
 use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_llm_runner::usage::RunUsage;
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+#[path = "summary_stop_fallback_tests.rs"]
+mod fallback_tests;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Followup {
+    Active,
+    RefusesCancel,
+    ErrorsOnCancel,
+    Queued,
+    Completes,
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Script {
@@ -29,6 +42,7 @@ enum Script {
     CancelUnanswered,
     /// The run stays active; the cancel is accepted.
     CancelAccepted,
+    FirstError(&'static str, Followup),
 }
 
 struct Probe {
@@ -37,11 +51,17 @@ struct Probe {
     sends: AtomicUsize,
     reads: AtomicUsize,
     first_read: tokio::sync::Notify,
+    second_work: tokio::sync::Notify,
+    hold_second_send: bool,
+    second_send_release: tokio::sync::Notify,
+    first_usage: bool,
+    second_prompt: Mutex<Option<String>>,
     status_seen: AtomicBool,
     hold_report: AtomicBool,
     report_started: tokio::sync::Notify,
     report_release: tokio::sync::Notify,
     log: Mutex<Vec<String>>,
+    reports: Mutex<Vec<Value>>,
 }
 
 impl Probe {
@@ -52,11 +72,17 @@ impl Probe {
             sends: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
             first_read: tokio::sync::Notify::new(),
+            second_work: tokio::sync::Notify::new(),
+            hold_second_send: false,
+            second_send_release: tokio::sync::Notify::new(),
+            first_usage: false,
+            second_prompt: Mutex::default(),
             status_seen: AtomicBool::new(false),
             hold_report: AtomicBool::new(false),
             report_started: tokio::sync::Notify::new(),
             report_release: tokio::sync::Notify::new(),
             log: Mutex::new(Vec::new()),
+            reports: Mutex::default(),
         }
     }
     fn note(&self, line: String) {
@@ -75,6 +101,13 @@ impl Probe {
 }
 
 impl RunnerClient for Probe {
+    async fn child_temperature(&self, _: &Child) -> bool {
+        if self.hold_second_send && self.sends.load(Ordering::SeqCst) == 1 {
+            self.second_work.notify_one();
+            self.second_send_release.notified().await;
+        }
+        false
+    }
     async fn child_cache_policy(&self, _: &Child) -> bool {
         true
     }
@@ -110,6 +143,15 @@ impl RunnerClient for Probe {
     async fn send_child(&self, _: &Child, request: SendRequest) -> Result<SendReply, ClientError> {
         let n = self.sends.fetch_add(1, Ordering::SeqCst) + 1;
         self.note(format!("send {} -> run-{n}", request.send_id));
+        if n >= 2 && matches!(self.script, Script::FirstError(_, Followup::Queued)) {
+            self.second_work.notify_one();
+            let mut reply = SendReply::new("pending");
+            reply.submission_id = Some("queued-2".into());
+            return Ok(reply);
+        }
+        if n == 2 && matches!(self.script, Script::FirstError(_, Followup::Completes)) {
+            *self.second_prompt.lock().unwrap() = request.prompt;
+        }
         Ok(SendReply::new(states::ACTIVE).with_run_id(format!("run-{n}")))
     }
     async fn child_result(
@@ -122,6 +164,36 @@ impl RunnerClient for Probe {
             self.first_read.notify_one();
         }
         Ok(match self.script {
+            Script::FirstError(class, _) if request.run_id == "run-1" => {
+                let mut result = RunResult::new(request.run_id, states::ERROR).with_error(
+                    RunError::new(class, "the first run failed on its own", "provider_error"),
+                );
+                if self.first_usage {
+                    let mut usage = RunUsage::new();
+                    usage.input_tokens = Some(100);
+                    usage.output_tokens = Some(10);
+                    usage.cached_input_tokens = Some(20);
+                    usage.cache_write_tokens = Some(5);
+                    result.usage = Some(usage);
+                }
+                result
+            }
+            Script::FirstError(_, Followup::Completes) if request.run_id == "run-2" => {
+                let mut result = RunResult::new(request.run_id, states::COMPLETED);
+                let prompt = self.second_prompt.lock().unwrap();
+                result.final_message = Some(FinalMessage {
+                    ordinal: 1,
+                    mid: "answer".into(),
+                    text: mc_mock_runner::child::turn_one_reply(&mc_mock_runner::child::summarize(
+                        prompt.as_deref().unwrap(),
+                    )),
+                });
+                result
+            }
+            Script::FirstError(..) if request.run_id == "run-2" => {
+                self.second_work.notify_one();
+                RunResult::new(request.run_id, states::ACTIVE)
+            }
             Script::FailEveryRun => Self::failed(request.run_id),
             Script::FailSeenByStatus if self.status_seen.load(Ordering::SeqCst) => {
                 Self::failed(request.run_id)
@@ -150,10 +222,20 @@ impl RunnerClient for Probe {
     ) -> Result<ChildCancel, ClientError> {
         self.note(format!("cancel {run_id}"));
         Ok(match self.script {
-            Script::CancelRefused => ChildCancel::Refused,
+            Script::CancelRefused | Script::FirstError(_, Followup::RefusesCancel) => {
+                ChildCancel::Refused
+            }
+            Script::FirstError(_, Followup::ErrorsOnCancel) => {
+                return Err(ClientError::new("run.cancel failed"));
+            }
             Script::CancelUnanswered => std::future::pending().await,
             _ => ChildCancel::Accepted,
         })
+    }
+
+    async fn retract_child_send(&self, _: &Child, submission: &str) -> Result<bool, ClientError> {
+        self.note(format!("retract {submission}"));
+        Ok(true)
     }
 }
 
@@ -174,6 +256,7 @@ impl Router for Probe {
             "report {} {}",
             body["decision_id"], body["outcome"]
         ));
+        self.reports.lock().unwrap().push(body);
         if self.hold_report.swap(false, Ordering::SeqCst) {
             self.report_started.notify_one();
             self.report_release.notified().await;

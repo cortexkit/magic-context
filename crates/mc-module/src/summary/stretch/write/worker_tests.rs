@@ -35,6 +35,8 @@ enum StretchRead {
     Normal,
     Failed,
     FailedAfterStatus,
+    FailedFirstRoute,
+    AccountRefused,
 }
 
 #[derive(Clone)]
@@ -49,6 +51,8 @@ struct Trace {
     hold_selection: AtomicBool,
     selection_started: Notify,
     selection_release: Semaphore,
+    report_started: Notify,
+    report_release: Semaphore,
     hold: Mutex<Option<Turn>>,
     release: Semaphore,
     invalid: AtomicBool,
@@ -72,6 +76,8 @@ impl MockRunner {
             hold_selection: AtomicBool::new(false),
             selection_started: Notify::new(),
             selection_release: Semaphore::new(0),
+            report_started: Notify::new(),
+            report_release: Semaphore::new(0),
             hold: Mutex::new(hold),
             release: Semaphore::new(0),
             invalid: AtomicBool::new(false),
@@ -181,17 +187,32 @@ impl RunnerClient for MockRunner {
         } else {
             Turn::Ordinary
         };
+        let fallback = turn == Turn::Stretch
+            && *self.0.stretch_read.lock().unwrap() == StretchRead::FailedFirstRoute
+            && request.route_decision_id.as_deref() == Some("decision-1");
         self.0
             .sends
             .lock()
             .unwrap()
             .push((child.session.clone(), turn, request));
+        if turn == Turn::Stretch
+            && *self.0.stretch_read.lock().unwrap() == StretchRead::AccountRefused
+        {
+            return Err(ClientError::refused(
+                cortexkit_role_llm_runner::errors::ACCOUNT_LIMIT_EXHAUSTED,
+                "the selected account is at its limit",
+            ));
+        }
         if turn == Turn::Stretch && self.0.host_refused.load(Ordering::SeqCst) {
             return Ok(SendReply::new("not_delivered")
                 .with_reason(cortexkit_role_llm_runner::send::REASON_HOST_REFUSED));
         }
         let mut receipt = SendReply::new("active");
-        receipt.run_id = Some(format!("{turn:?}"));
+        receipt.run_id = Some(if fallback {
+            "StretchFallback".into()
+        } else {
+            format!("{turn:?}")
+        });
         Ok(receipt)
     }
 
@@ -201,14 +222,14 @@ impl RunnerClient for MockRunner {
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
         let turn = match request.run_id.as_str() {
-            "Stretch" => Turn::Stretch,
+            "Stretch" | "StretchFallback" => Turn::Stretch,
             "Shorten" => Turn::Shorten,
             "Ordinary" => Turn::Ordinary,
             _ => unreachable!(),
         };
         if turn == Turn::Stretch {
             let script = *self.0.stretch_read.lock().unwrap();
-            if script != StretchRead::Normal {
+            if script != StretchRead::Normal && request.run_id != "StretchFallback" {
                 if script == StretchRead::FailedAfterStatus
                     && !self.0.stretch_status_read.load(Ordering::SeqCst)
                 {
@@ -313,18 +334,18 @@ impl Router for MockRunner {
             self.0.selection_started.notify_one();
             self.0.selection_release.acquire().await.unwrap().forget();
         }
-        if request
+        let fallback = request
             .exclude
             .as_ref()
-            .is_some_and(|exclude| !exclude.is_empty())
-        {
+            .is_some_and(|exclude| !exclude.is_empty());
+        if fallback && *self.0.stretch_read.lock().unwrap() != StretchRead::FailedFirstRoute {
             return Err(crate::routing::RouteError {
                 code: "no_route".into(),
                 message: "no fallback".into(),
                 detail: None,
             });
         }
-        let route = RouteRef::new("test", "model");
+        let route = RouteRef::new("test", if fallback { "fallback" } else { "model" });
         let runner = RunnerRef::new(&request.runners.unwrap()[0], route.clone());
         let id = self.0.next_decision.fetch_add(1, Ordering::SeqCst);
         Ok(SelectAnswer::new(
@@ -337,7 +358,14 @@ impl Router for MockRunner {
             "mock",
         ))
     }
-    async fn report(&self, _: ReportRequest) {}
+    async fn report(&self, _: ReportRequest) {
+        let holds_report = *self.0.stretch_read.lock().unwrap() == StretchRead::AccountRefused
+            && self.0.route_tries.load(Ordering::SeqCst) == 1;
+        if holds_report {
+            self.0.report_started.notify_one();
+            self.0.report_release.acquire().await.unwrap().forget();
+        }
+    }
 }
 
 async fn spin_until(mut condition: impl FnMut() -> bool) {
@@ -894,6 +922,111 @@ async fn stop_session_stretch_failure_read_from_runner_keeps_its_label_and_log()
 }
 
 #[tokio::test(start_paused = true)]
+async fn stop_session_stretch_live_fallback_preserves_the_failed_first_route() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    let mut traces = Vec::new();
+    for stop in [false, true] {
+        let capture = crate::test_log::capture();
+        let f = Fixture::new(Some(Turn::Stretch));
+        *f.runner.0.stretch_read.lock().unwrap() = StretchRead::FailedFirstRoute;
+        let module = f.module();
+        let owner = key("runner", "stretch-fallback");
+        let db = module.inner.db.as_ref().unwrap();
+        seed_history(db, &owner, 1);
+        setup(&module, &owner);
+        f.runner.wait_for(2).await;
+
+        if stop {
+            let reply = module
+                .stop_session(
+                    SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+                    "stop-live-fallback".into(),
+                )
+                .await;
+            assert_eq!(reply.items.len(), 1);
+            assert_eq!(reply.items[0].kind, "super_summary");
+            assert_eq!(reply.items[0].id.as_deref(), Some("StretchFallback"));
+            assert_eq!(reply.items[0].outcome, "stopped");
+        } else {
+            f.runner.0.release.add_permits(1);
+        }
+
+        spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+        assert_eq!(
+            stretch_outcome(db, &owner),
+            Some((if stop { "stopped" } else { "success" }.into(), None)),
+        );
+        let row = rows(&module, &owner).remove(0);
+        assert_eq!(row.attempts, i64::from(stop));
+        assert_eq!(row.has_text(), !stop);
+        assert_eq!(
+            row.next_attempt_at
+                .map(|at| at - module.inner.stretch_clock.now()),
+            stop.then_some(300_000)
+        );
+        assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), usize::from(stop));
+        assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 2);
+        assert_eq!(f.runner.sends(), [Turn::Stretch, Turn::Stretch]);
+
+        let first = crate::summary::telemetry::first_invocation(db, &owner);
+        assert_eq!(first["task"], "stretch");
+        assert_eq!(first["provider_id"], "test");
+        assert_eq!(first["model_id"], "model");
+        assert_eq!(first["status"], "failed");
+        assert_eq!(first["error"], "permanent");
+        let log = capture.text();
+        let failure_lines: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("ck-mc: stretch model did not produce usable text"))
+            .collect();
+        assert_eq!(failure_lines.len(), 1, "{log}");
+        let line = failure_lines[0];
+        assert!(
+            line.contains("model=\"test/model\"") && line.contains("cause=\"send_failed\""),
+            "{line}"
+        );
+        traces.push((first, line.to_owned()));
+    }
+    assert_eq!(traces[0], traces[1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_g13_stretch_does_not_reselect_after_account_refusal() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    let f = Fixture::new(None);
+    *f.runner.0.stretch_read.lock().unwrap() = StretchRead::AccountRefused;
+    let module = f.module();
+    let owner = key("runner", "stretch-refused");
+    let db = module.inner.db.as_ref().unwrap();
+    seed_history(db, &owner, 1);
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    tokio::time::timeout(Duration::from_secs(1), f.runner.0.report_started.notified())
+        .await
+        .expect("the first route reported its refusal");
+    let reply = module
+        .stop_session(
+            SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+            "stop-refused".into(),
+        )
+        .await;
+    assert_eq!(reply.items.len(), 1);
+    assert_eq!(reply.items[0].kind, "super_summary");
+    assert!(reply.items[0].id.is_none());
+    assert_eq!(reply.items[0].outcome, "stopped");
+    f.runner.0.report_release.add_permits(1);
+    spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+    assert_eq!(f.runner.sends(), [Turn::Stretch]);
+    assert_eq!(
+        f.runner.0.route_tries.load(Ordering::SeqCst),
+        1,
+        "the stopped write must not acquire another routing decision"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn stop_session_module_tracks_the_live_ordinary_summary_only_for_its_chat() {
     use cortexkit_role_tool_provider::stop_session::SessionKey;
 
@@ -1116,6 +1249,19 @@ async fn an_owner_refused_by_the_stored_key_checks_on_release_without_publicatio
 
 #[tokio::test]
 async fn a_move_parks_without_waiting_for_the_stretch_and_drops_its_result() {
+    frozen_stretch(false).await;
+}
+
+#[tokio::test]
+async fn stop_session_frozen_chat_does_not_change_its_abandoned_stretch() {
+    for stop in [false, true] {
+        frozen_stretch(stop).await;
+    }
+}
+
+async fn frozen_stretch(stop: bool) {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
     let f = Fixture::new(Some(Turn::Stretch));
     let module = f.module();
     let owner = SessionRef::new("thalamus-harness", "pi", "moving");
@@ -1140,15 +1286,44 @@ async fn a_move_parks_without_waiting_for_the_stretch_and_drops_its_result() {
         .expect("the stretch does not make the move busy");
     let result: Value = serde_json::from_slice(&result).unwrap();
     assert_eq!(result["items"][0]["ref"], "moving");
-    assert!(module.inner.journal.gate().check(&owner).is_err());
-    f.runner.0.release.add_permits(1);
+    let gate = || module.inner.journal.gate().check(&owner).unwrap_err().code;
+    assert_eq!(gate(), "session_moving");
+    if stop {
+        let reply = module
+            .stop_session(
+                SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+                "stop-frozen".into(),
+            )
+            .await;
+        assert!(reply.items.is_empty() && reply.more.is_none());
+        assert_eq!(gate(), "session_moving");
+    } else {
+        f.runner.0.release.add_permits(1);
+    }
     spin_until(|| !module.inner.stretch_queue.holds(&owner)).await;
     module.barrier(&owner).unwrap().await.unwrap();
     assert_eq!(f.runner.sends(), [Turn::Stretch]);
     assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 0);
     let saved = rows(&module, &owner);
     assert_eq!(saved.len(), 2);
-    assert!(saved.iter().all(|row| !row.has_text() && row.attempts == 0));
+    assert!(saved
+        .iter()
+        .all(|row| !row.has_text() && row.attempts == 0 && row.next_attempt_at.is_none()));
+    assert_eq!(module.historian_idle().await, Some(Ok(())));
+    assert_eq!(
+        stretch_outcome(db, &owner),
+        Some(("failed".into(), Some("stretch_abandoned".into())))
+    );
+    let invocations: i64 = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM subagent_invocations WHERE session_id = ?1",
+                [&owner.session],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(invocations, 0);
 }
 
 fn is_quiet(module: &Module<MockRunner>, owner: &SessionRef) -> bool {
