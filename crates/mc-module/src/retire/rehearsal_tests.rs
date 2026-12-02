@@ -831,6 +831,149 @@ fn scan_store(path: &Path, needles: &Needles) -> BTreeSet<usize> {
     found
 }
 
+/// Where each of the needles `wanted` is in the store at `path` (after a
+/// checkpoint, so the database file holds every page): in a live row, as
+/// `table.column` and whose row it is (the deleted chat `chat`'s, another
+/// chat's, or no chat's), or else only in a page no live row uses: a page
+/// no table uses (a free page), or dead space inside a page a table uses,
+/// with that table. Page owners come from SQLite's `dbstat` table; page
+/// bytes are read from the file. Names and counts only, never text.
+fn where_left(
+    path: &Path,
+    needles: &Needles,
+    wanted: &BTreeSet<usize>,
+    chat: &str,
+) -> BTreeMap<usize, BTreeSet<String>> {
+    let mut places: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+    if wanted.is_empty() {
+        return places;
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    // Live rows: every ordinary and shadow table, value by value.
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM pragma_table_list
+              WHERE schema = 'main' AND type IN ('table', 'shadow')
+                AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    for table in tables {
+        let names: Vec<String> = conn
+            .prepare("SELECT name FROM pragma_table_info(?1)")
+            .unwrap()
+            .query_map([&table], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let owner = ["session_id", "source_session_id", "session"]
+            .iter()
+            .find_map(|column| names.iter().position(|name| name == column))
+            .or_else(|| {
+                // A full-text index's content table names its columns c0,
+                // c1, ... in the order of the index's own columns.
+                let index = table.strip_suffix("_content")?;
+                let at: i64 = conn
+                    .query_row(
+                        "SELECT cid FROM pragma_table_info(?1) WHERE name = 'session_id'",
+                        [index],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .unwrap()?;
+                names.iter().position(|name| *name == format!("c{at}"))
+            });
+        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+        let mut statement = conn
+            .prepare(&format!("SELECT * FROM main.{quoted}"))
+            .unwrap();
+        let mut rows = statement.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for (n, name) in names.iter().enumerate() {
+                let mut hits = BTreeSet::new();
+                match row.get_ref(n).unwrap() {
+                    rusqlite::types::ValueRef::Text(bytes)
+                    | rusqlite::types::ValueRef::Blob(bytes) => needles.found_in(bytes, &mut hits),
+                    _ => continue,
+                }
+                for hit in hits.intersection(wanted) {
+                    let whose = match owner.map(|at| row.get_ref(at).unwrap()) {
+                        Some(rusqlite::types::ValueRef::Text(id)) if id == chat.as_bytes() => {
+                            "the deleted chat's row"
+                        }
+                        Some(rusqlite::types::ValueRef::Text(id))
+                            if !id.iter().all(u8::is_ascii_whitespace) =>
+                        {
+                            "another chat's row"
+                        }
+                        _ => "a row of no chat",
+                    };
+                    places
+                        .entry(*hit)
+                        .or_default()
+                        .insert(format!("live row: {table}.{name} ({whose})"));
+                }
+            }
+        }
+    }
+    // Pages, for what no live row holds.
+    let unplaced: BTreeSet<usize> = wanted
+        .iter()
+        .filter(|n| !places.contains_key(*n))
+        .copied()
+        .collect();
+    if unplaced.is_empty() {
+        return places;
+    }
+    let page_size: usize = conn
+        .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))
+        .unwrap() as usize;
+    let owners: Result<BTreeMap<i64, (String, String)>, String> = conn
+        .prepare("SELECT pageno, name, pagetype FROM dbstat('main')")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+                .collect()
+        })
+        .map_err(|error| error.to_string());
+    let bytes = std::fs::read(path).unwrap();
+    for (index, page) in bytes.chunks(page_size).enumerate() {
+        let mut hits = BTreeSet::new();
+        needles.found_in(page, &mut hits);
+        for hit in hits.intersection(&unplaced) {
+            let pageno = index as i64 + 1;
+            let place = match &owners {
+                Ok(owners) => match owners.get(&pageno) {
+                    Some((name, kind)) => {
+                        format!("dead space inside a live {kind} page of {name}")
+                    }
+                    None => "a free page (no table uses it)".to_owned(),
+                },
+                Err(error) => format!("page {pageno}, owner unknown (dbstat: {error})"),
+            };
+            places.entry(*hit).or_default().insert(place);
+        }
+    }
+    for hit in &unplaced {
+        if !places.contains_key(hit) {
+            let mut in_sidecars = BTreeSet::new();
+            for file in files_of(path).iter().skip(1) {
+                scan_file(file, needles, &mut in_sidecars);
+            }
+            let place = if in_sidecars.contains(hit) {
+                "a sidecar file (-wal or -journal)"
+            } else {
+                "across a page boundary of the database file (not on one page)"
+            };
+            places.entry(*hit).or_default().insert(place.to_owned());
+        }
+    }
+    places
+}
+
 /// The needles any message of a chat other than the chosen ones holds
 /// (`chosen` are the chosen chats' full-text rowids): one pass over the
 /// message index.
@@ -1030,7 +1173,7 @@ fn unknown_schema(conn: &Connection, store: &str, fresh: &Connection) -> Vec<Str
                     .filter(|column| !found.contains(&(**column).to_owned()))
                     .collect();
                 lines.push(format!(
-                    "{store}.{table}: known table with other columns; columns {found:?}; not expected {extra:?}; expected and absent {missing:?}"
+                    "{store}.{table}: known table with other columns; in the store only {extra:?}; in the inventory only {missing:?}"
                 ));
             }
         }
@@ -1849,6 +1992,40 @@ async fn retire_rehearse_on_store_copies() {
         say("3-text", started, &line);
         summary.push(format!("step 3 {line}"));
     }
+    // Where each fragment still in a file after the checkpoint is: in a live
+    // row, or only in space no live row uses. Fragment numbers are their
+    // order among the chat's samples; no text is printed.
+    for (name, path) in [("context.db", &context), ("sessions.db", &sessions)] {
+        let hits = scan_store(path, &needles);
+        for chat in &chosen {
+            let mine: Vec<usize> = fragments
+                .iter()
+                .enumerate()
+                .filter(|(_, (s, _))| *s == chat.session)
+                .map(|(n, _)| n)
+                .collect();
+            let left: BTreeSet<usize> = mine.iter().copied().filter(|n| hits.contains(n)).collect();
+            if left.is_empty() {
+                continue;
+            }
+            let places = where_left(path, &needles, &left, &chat.session);
+            for (n, where_found) in places {
+                let number = mine.iter().position(|m| *m == n).unwrap_or(n) + 1;
+                let line = format!(
+                    "chat {}: fragment {number} in {name}: {}",
+                    chat.session,
+                    where_found.into_iter().collect::<Vec<_>>().join("; ")
+                );
+                say("3-text", started, &line);
+                summary.push(format!("step 3 {line}"));
+            }
+        }
+    }
+    say(
+        "3-index-cost",
+        started,
+        "indexing and deleting a probe chat to time the index; lock-hold lines printed from here on are the probe's delete, not a retired chat's",
+    );
     drop(needles);
     drop(fragments);
     let after_wall = step.elapsed();

@@ -13,10 +13,14 @@ mod delete_tests;
 mod engram_tests;
 #[path = "evidence_tests.rs"]
 mod evidence_tests;
+#[path = "extra_columns_tests.rs"]
+mod extra_columns_tests;
 #[path = "fence_cost_tests.rs"]
 mod fence_cost_tests;
 #[path = "fence_tests.rs"]
 mod fence_tests;
+#[path = "file_text_tests.rs"]
+mod file_text_tests;
 #[path = "fixture_tests.rs"]
 pub(crate) mod fixture_tests;
 #[path = "holders_tests.rs"]
@@ -29,6 +33,8 @@ mod interruption_tests;
 mod legacy_tables_tests;
 #[path = "listing_tests.rs"]
 mod listing_tests;
+#[path = "lock_bound_tests.rs"]
+mod lock_bound_tests;
 #[path = "marker_tests.rs"]
 mod marker_tests;
 #[path = "member_tests.rs"]
