@@ -33,7 +33,10 @@ import {
     setHomeProjectPermission,
 } from "../../features/magic-context/memory/project-identity";
 import { scheduleClearAndReindex } from "../../features/magic-context/message-index-async";
-import { isPrefixBoundThinkingModel } from "../../features/magic-context/overflow-detection";
+import {
+    isMeasuredRefusalStatusVeto,
+    isPrefixBoundThinkingModel,
+} from "../../features/magic-context/overflow-detection";
 import {
     type RequestToolsFingerprint,
     v2RequestToolsFingerprint,
@@ -88,7 +91,10 @@ import {
     resolveExecuteThresholdDetail,
     resolveModelKey,
 } from "../../hooks/magic-context/event-resolvers";
-import { estimateFinalWireInputTokens } from "../../hooks/magic-context/final-wire-token-estimate";
+import {
+    estimateFinalWireInputTokens,
+    estimateFrozenRequestInputTokens,
+} from "../../hooks/magic-context/final-wire-token-estimate";
 import {
     type HistoryBoundaryRepair,
     repairMissingHistoryBoundary,
@@ -118,6 +124,13 @@ import { lkgReplayLimit, measureLkgReplay } from "../../hooks/magic-context/lkg-
 import { dropSlot, getSlot } from "../../hooks/magic-context/lkg-slot";
 import { createModuleToolBackends } from "../../hooks/magic-context/module-tool-backends";
 import { resolveOpenCodeProtectedTailBoundary } from "../../hooks/magic-context/protected-tail-boundary";
+import {
+    isProviderSizeRefusal,
+    ProviderRefusalCounts,
+    type ProviderRefusalPass,
+    snapshotRefusalHistory,
+    withProviderRefusalPass,
+} from "../../hooks/magic-context/provider-refusal-count";
 import { setBoundedRawMessageProvider } from "../../hooks/magic-context/read-session-chunk";
 import {
     estimateTokens,
@@ -272,6 +285,7 @@ import { readForkHistoryGap } from "./fork-history-status";
 import { generateReplayAnchor, V2GenerateReplay } from "./generate";
 import { HiddenChildHook, hiddenToolCallRefusal, registerHiddenChildAgents } from "./hidden-child";
 import { hiddenTerminalError } from "./hidden-terminal-error";
+import { readOpenCode2RefusalMessage, V2HttpRefusalCounts } from "./http-refusal-count";
 import { type V2LkgCheckpointHead, type V2LkgHostInput, V2LkgSystemReplay } from "./lkg-system";
 import {
     catalogProvidersPayload,
@@ -532,7 +546,14 @@ function restoreNativeCheckpointInput(
     return [...messages.slice(0, at), ...hidden, ...messages.slice(at + 1)];
 }
 
-function estimateCheckpointRequest(draft: SessionContext) {
+function latestDraftAssistantID(messages: readonly V2Message[]): string | undefined {
+    for (let index = messages.length - 1; index >= 0; index--) {
+        const message = messages[index];
+        if (message?.role === "assistant" && message.id) return message.id;
+    }
+}
+
+function checkpointRequestSizingInput(draft: SessionContext) {
     let toolDefinitionTokens = 0;
     for (const tool of Object.values(draft.tools)) {
         const schema = JSON.stringify(tool.input);
@@ -549,7 +570,7 @@ function estimateCheckpointRequest(draft: SessionContext) {
             HEAD_IDS.some((id) => message.id === id) ? { ...message, id: undefined } : message,
         ),
     };
-    return estimateFinalWireInputTokens({
+    return {
         messages: adaptPayload(estimateDraft).messages,
         toolDefinitionTokens,
         systemPromptTokens: estimateTokens(JSON.stringify(draft.system)),
@@ -557,7 +578,11 @@ function estimateCheckpointRequest(draft: SessionContext) {
         modelID: draft.model.id,
         agentName: draft.agent,
         sessionId: draft.sessionID,
-    });
+    };
+}
+
+function estimateCheckpointRequest(draft: SessionContext) {
+    return estimateFinalWireInputTokens(checkpointRequestSizingInput(draft));
 }
 
 /**
@@ -1421,11 +1446,17 @@ async function setupContext(
             : undefined;
     const hiddenChildHook = new HiddenChildHook();
     const usage: TransformDeps["contextUsageMap"] = new Map();
+    const refusalCounts = new ProviderRefusalCounts();
+    const httpRefusalCounts = new V2HttpRefusalCounts(refusalCounts);
     const overflowRecovery = new V2OverflowRecovery({
         database: () => db ?? null,
         compactionOff,
         isHidden: (sessionID) => hiddenChildHook.owns(sessionID),
         onOverflow: (sessionID) => notifyV2ProviderOverflow(sessionID, openStoreReader),
+        onProviderRefused: (sessionID, modelKey, assistantMessageID) => {
+            const pass = refusalCounts.latestForTerminalFailure(sessionID, assistantMessageID);
+            if (pass) refusalCounts.refusal(sessionID, modelKey, pass);
+        },
         onInputTokens: (sessionID, inputTokens, limit) =>
             usage.set(sessionID, {
                 usage: { inputTokens, percentage: limit > 0 ? (inputTokens / limit) * 100 : 100 },
@@ -1436,6 +1467,8 @@ async function setupContext(
     await context.session.hook("http.request", async (draft) => {
         await hiddenChildHook.cacheRequest(draft);
         if (draft.kind !== "primary" || hiddenChildHook.owns(draft.sessionID)) return;
+        if (!compactionOff && draft.model)
+            httpRefusalCounts.capture({ ...draft, model: draft.model });
         const selectedModel = liveModels.get(draft.sessionID);
         // The failing assistant may not be stored until after HTTP dispatch. Do not
         // bind this request to the previous reply returned by latestAssistant().
@@ -1459,11 +1492,23 @@ async function setupContext(
     if (tools) cleanup.tools = () => tools.dispose();
     const generateReplay = new V2GenerateReplay();
     await context.session.hook("http.response", async (draft) => {
-        if (!db || draft.kind !== "primary" || draft.response.ok) return;
+        if (!db || draft.kind !== "primary") return;
+        if (draft.response.ok) {
+            httpRefusalCounts.accept(draft.sessionID);
+            return;
+        }
+        if (draft.request && isMeasuredRefusalStatusVeto(draft.response.status))
+            httpRefusalCounts.releaseNonSizeAttempt(draft.request);
+        const error = await draft.response.clone().text();
+        const associated =
+            !compactionOff &&
+            draft.request !== undefined &&
+            (await httpRefusalCounts.observe({ ...draft, request: draft.request }, error));
         overflowRecovery.observe({
             ...draft,
-            error: await draft.response.clone().text(),
+            error,
             status: draft.response.status,
+            skipMeasured: associated,
         });
     });
     await registerHiddenChildAgents(context.agent);
@@ -2186,7 +2231,10 @@ async function setupContext(
         }
     };
     const usageController = new AbortController();
-    cleanup.abortUsage = () => usageController.abort();
+    cleanup.abortUsage = () => {
+        usageController.abort();
+        httpRefusalCounts.dispose();
+    };
     const usageDone = (async () => {
         let retry = 0;
         while (!usageController.signal.aborted) {
@@ -2218,6 +2266,19 @@ async function setupContext(
                         if (!event.data?.sessionID) continue;
                         const sessionID = event.data.sessionID;
                         observeSyntheticAdmissionEvent(context, event);
+                        if (
+                            event.type?.startsWith("session.revert.") ||
+                            event.type === "session.message.removed" ||
+                            event.type === "session.message.deleted" ||
+                            event.type === "session.deleted"
+                        )
+                            httpRefusalCounts.accept(sessionID);
+                        if (
+                            (event.type === "session.step.failed" ||
+                                event.type === "session.error") &&
+                            !isProviderSizeRefusal(event.data.error ?? hiddenTerminalError(event))
+                        )
+                            httpRefusalCounts.release(sessionID, true);
                         overflowRecovery.observeTerminal(event, (id, messageID) => {
                             const reader = openStoreReader();
                             try {
@@ -2231,6 +2292,24 @@ async function setupContext(
                                 reader.close();
                             }
                         });
+                        // A transport without the HTTP hooks (the WebSocket that carries
+                        // OpenAI main turns) reports a request's outcome only here. A
+                        // finished step accepted its request; a step of an assistant row
+                        // that was already present when the pass prepared is an older
+                        // step and must not release the current pass.
+                        if (event.type === "session.step.ended") {
+                            const pass = refusalCounts.latestForTerminalFailure(
+                                sessionID,
+                                event.data.assistantMessageID,
+                            );
+                            if (pass) refusalCounts.discardPreparation(sessionID, pass);
+                        }
+                        if (
+                            event.type === "session.execution.succeeded" ||
+                            event.type === "session.execution.failed" ||
+                            event.type === "session.execution.interrupted"
+                        )
+                            httpRefusalCounts.endRun(sessionID);
                         if (event.type === "session.revert.staged" && db) {
                             revertMessageCleanup.captureStageProof(
                                 sessionID,
@@ -2548,6 +2627,10 @@ async function setupContext(
             const manual =
                 running?.data.reason === "manual" &&
                 !(attempt?.status === "pending" && attempt.owner_token);
+            // The host can ask for a checkpoint while retrying without starting
+            // compaction. Only a running manual compaction clears the count here;
+            // the next transform checks whether an automatic checkpoint cut history.
+            if (manual) httpRefusalCounts.accept(draft.sessionID);
             // In Rust mode the module composes m[0] and the host renders none, so the
             // checkpoint has to be the module's own baseline. Composing a TypeScript one
             // here would give the session two different histories: the one the host
@@ -3156,6 +3239,7 @@ async function setupContext(
         draft: SessionContext,
         pass: V2ContextPass,
         previousRecovery: RecoveredInstructions | undefined,
+        refusalPass?: ProviderRefusalPass,
     ): Promise<"managed" | "skipped"> => {
         // Learn the host's message and attachment classes, so attachments on rows restored
         // after a host checkpoint can be rebuilt in the host's own shape.
@@ -3939,6 +4023,15 @@ async function setupContext(
                     nativeFoldReplay.invalidate(draft.sessionID, true);
                 }
             }
+            // A host checkpoint can replace the whole transport draft while we
+            // still restore and send the same history. Compare the restored
+            // input, so that a checkpoint carrier alone does not lose evidence.
+            // The snapshot is taken before adaptPayload, whose result replaces
+            // these messages with our tagged rendering.
+            if (refusalPass)
+                refusalPass.observeHistory(
+                    snapshotRefusalHistory(draft.messages, readOpenCode2RefusalMessage),
+                );
             const mapped = adaptPayload(
                 draft,
                 syntheticIDs,
@@ -4369,13 +4462,27 @@ async function setupContext(
             // side question, so it prepares no replay, and it must not replace
             // the replay saved for the person's own session.
             const hiddenChild = hiddenChildHook.owns(draft.sessionID);
+            if (!compactionOff && !hiddenChild && !rustModeModuleClient)
+                httpRefusalCounts.release(draft.sessionID);
+            const refusalPass =
+                compactionOff || hiddenChild || rustModeModuleClient
+                    ? undefined
+                    : refusalCounts.begin(
+                          draft.sessionID,
+                          undefined,
+                          latestDraftAssistantID(draft.messages),
+                      );
             const anchor =
                 compactionOff || hiddenChild ? undefined : generateReplayAnchor(draft.messages);
             beginServedRequest(draft.sessionID);
             let returned = false;
             let outcome: Awaited<ReturnType<typeof runManagedContext>>;
             try {
-                outcome = await runManagedContext(draft, pass, previousRecovery);
+                outcome = refusalPass
+                    ? await withProviderRefusalPass(draft.sessionID, refusalPass, () =>
+                          runManagedContext(draft, pass, previousRecovery, refusalPass),
+                      )
+                    : await runManagedContext(draft, pass, previousRecovery);
                 // Restoring a host checkpoint can replace a user-shaped tail with the last reply.
                 if (
                     !pass.refused &&
@@ -4492,6 +4599,17 @@ async function setupContext(
                 !deletedSessions.has(draft.sessionID)
             )
                 generateReplay.capture(draft, anchor);
+            if (
+                refusalPass &&
+                !pass.refused &&
+                outcome === "managed" &&
+                draft.system.some((part) => part.text)
+            ) {
+                const saved = { ...draft };
+                refusalPass.freeze(`${saved.model.providerID}/${saved.model.id}`, () =>
+                    estimateFrozenRequestInputTokens(checkpointRequestSizingInput(saved)),
+                );
+            }
         }),
     );
     await context.session.hook("generate", async (draft) => {

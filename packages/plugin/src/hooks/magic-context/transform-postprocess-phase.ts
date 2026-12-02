@@ -1900,6 +1900,7 @@ interface RunPostTransformPhaseArgs {
      * emergency drop then skips (the 95% block stays the backstop).
      */
     emergencyCeilingTokens?: number;
+    refusedInputTokens?: number;
     pendingCompartmentInjection: PreparedCompartmentInjection | null;
     /** Save host-order IDs before tag replay or tool pruning can remove the message that marks the prefix-trimming boundary. */
     prefixTrimSourceOrder?: PrefixTrimSourceOrder;
@@ -2406,7 +2407,7 @@ export async function runPostTransformPhase(
     // so it only runs when heuristics run (see shouldRunHeuristics) AND usage is
     // ≥ the force-materialize threshold. A reading that only a local count put
     // in the force band confirms it only at 95% (see `forceRideWaitsOnLocalCount`).
-    const bands = pressureBands({
+    const readingBands = pressureBands({
         percentage: args.contextUsage.percentage,
         fromEstimate: args.contextUsageFromEstimate === true,
         forceMaterializationPercentage: args.forceMaterializationPercentage,
@@ -2414,6 +2415,17 @@ export async function runPostTransformPhase(
         fullFeatureMode: args.fullFeatureMode,
         schedulerDecision: args.schedulerDecision,
     });
+    const measuredSizeRefusal = !compactionOff && args.refusedInputTokens !== undefined;
+    // The failed send authorizes reclaim, not an independent history fold.
+    const bands =
+        measuredSizeRefusal && !readingBands.forceBandConfirmed
+            ? {
+                  ...readingBands,
+                  emergencyDropEligible: true,
+                  forceBandConfirmed: true,
+                  executePressureEligible: true,
+              }
+            : readingBands;
     const {
         forceMaterialization,
         emergencyDropEligible,
@@ -2991,12 +3003,14 @@ export async function runPostTransformPhase(
             foldBustsServedPrefixThisPass ||
             firstRenderBust ||
             hostCheckpointRide,
-        force: forceRide({
-            bands,
-            percentage: args.contextUsage.percentage,
-            fromEstimate: args.contextUsageFromEstimate === true,
-            emergencySample: () => getEmergencyInputSample(args.db, args.sessionId),
-        }),
+        force:
+            measuredSizeRefusal ||
+            forceRide({
+                bands,
+                percentage: args.contextUsage.percentage,
+                fromEstimate: args.contextUsageFromEstimate === true,
+                emergencySample: () => getEmergencyInputSample(args.db, args.sessionId),
+            }),
         explicitFlush:
             isExplicitFlush &&
             hasExplicitRefreshRequest(args.pendingMaterializationSessions, args.sessionId),
@@ -3723,6 +3737,9 @@ export async function runPostTransformPhase(
                                   passAlreadyPriced: emergencyRewriteAlreadyPriced,
                                   servedBeforePass: servedBeforeRemovals,
                                   sinceReading: tagsNewerThanReading,
+                                  ...(args.refusedInputTokens === undefined
+                                      ? {}
+                                      : { refusedInputTokens: args.refusedInputTokens }),
                               }
                             : undefined,
                     routine: routineCleanupApplied,

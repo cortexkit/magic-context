@@ -254,6 +254,11 @@ import {
 } from "@magic-context/core/hooks/magic-context/protected-tail-boundary";
 import { noteServedRecoveryForOverflowHint } from "@magic-context/core/hooks/magic-context/provider-overflow-notice";
 import {
+	ProviderRefusalCounts,
+	pushRefusalFields,
+	snapshotRefusalHistory,
+} from "@magic-context/core/hooks/magic-context/provider-refusal-count";
+import {
 	readRawSessionMessages,
 	setRawMessageProvider,
 } from "@magic-context/core/hooks/magic-context/read-session-chunk";
@@ -307,6 +312,7 @@ import {
 	withTransformTimingSummary,
 } from "@magic-context/core/hooks/magic-context/transform-stage-logger";
 import { getUnpublishedAutoSearchNoHint } from "@magic-context/core/shared/auto-search-lifecycle";
+import { BoundedSessionMap } from "@magic-context/core/shared/bounded-session-map";
 import { escalationBands } from "@magic-context/core/shared/escalation-bands";
 import { getHarness } from "@magic-context/core/shared/harness";
 import { piModelRefToCanonical } from "@magic-context/core/shared/harness-provider-map";
@@ -1452,6 +1458,70 @@ function resolvePiContextModelKey(ctx: ExtensionContext): string | undefined {
 	}
 	if (typeof model.id !== "string" || model.id.length === 0) return undefined;
 	return `${model.provider}/${model.id}`;
+}
+
+const refusalOwners = new BoundedSessionMap<ProviderRefusalCounts>(1000);
+
+/**
+ * One Pi or Oh My Pi message as the host hands it to the context event, before
+ * the pass rewrites anything. Strings, tool-call arguments and image data are
+ * held by reference; nothing here is serialized unless a refusal arms.
+ */
+function readPiRefusalMessage(message: unknown, values: unknown[]): void {
+	if (message === null || typeof message !== "object") {
+		values.push(message);
+		return;
+	}
+	const record = message as Record<string, unknown>;
+	values.push(record.role);
+	if (record.role === "toolResult")
+		values.push(record.toolCallId, record.toolName, record.isError);
+	else if (record.role !== "user" && record.role !== "assistant")
+		// Host-specific kinds (shell runs, summaries, extension messages) keep their own fields.
+		pushRefusalFields(record, values, "content");
+	const content = record.content;
+	if (!Array.isArray(content)) {
+		values.push(content);
+		return;
+	}
+	for (const part of content) {
+		if (part === null || typeof part !== "object") {
+			values.push(part);
+			continue;
+		}
+		const block = part as Record<string, unknown>;
+		switch (block.type) {
+			case "text":
+				values.push("text", block.text);
+				break;
+			case "thinking":
+				values.push(
+					"thinking",
+					block.thinking,
+					block.thinkingSignature,
+					block.redacted,
+				);
+				break;
+			case "toolCall":
+				values.push("toolCall", block.id, block.name, block.arguments);
+				break;
+			case "image":
+				values.push("image", block.mimeType, block.data);
+				break;
+			default:
+				pushRefusalFields(block, values);
+		}
+	}
+}
+
+function countFrozenPiRequest(
+	json: string,
+	envelope: NonNullable<ReturnType<typeof readPiLkgFitEnvelope>>,
+): () => number | undefined {
+	return () =>
+		estimatePiOverflowRecoveryInputTokens(JSON.parse(json), envelope, {
+			fitEnvelope: false,
+		});
 }
 
 function readPiSessionMessageById(
@@ -4709,7 +4779,8 @@ function loadPiHistorianStateSnapshot(
 export function registerPiContextHandler(
 	pi: ExtensionAPI,
 	baseOptions: PiContextHandlerOptions,
-): void {
+): ProviderRefusalCounts {
+	const refusalCounts = new ProviderRefusalCounts();
 	const tagger = createTagger();
 	const lkgCoordinator = createPiLkgCoordinator(
 		baseOptions.db,
@@ -4759,6 +4830,7 @@ export function registerPiContextHandler(
 		if (event.oldLeafId === event.newLeafId) return;
 		const sessionId = resolveSessionId(ctx);
 		if (!sessionId) return;
+		refusalCounts.forget(sessionId);
 		// Pi and Oh My Pi emit session_tree after committing the new leaf. Read
 		// that branch in the background instead of data captured by the previous turn.
 		let entries: readonly unknown[] = [];
@@ -4813,6 +4885,17 @@ export function registerPiContextHandler(
 		sessionLog(sessionId, message);
 	});
 
+	pi.on("session_compact", (_event, ctx) => {
+		const sessionId = resolveSessionId(ctx);
+		if (sessionId) refusalCounts.forget(sessionId);
+	});
+
+	// Oh My Pi can end the run before the failed reply reaches message_end.
+	pi.on("agent_end", (_event, ctx) => {
+		const sessionId = ctx?.sessionManager ? resolveSessionId(ctx) : undefined;
+		if (sessionId) refusalCounts.endRun(sessionId);
+	});
+
 	const runHandler: Parameters<typeof registerPiGuardedContext>[1] = async (
 		event,
 		ctx,
@@ -4826,6 +4909,12 @@ export function registerPiContextHandler(
 		const passSessionId = ctx.sessionManager
 			? resolveSessionId(ctx)
 			: undefined;
+		if (passSessionId && budget.sideTurn)
+			refusalCounts.markOutcomeAmbiguous(passSessionId);
+		const refusalPass =
+			passSessionId && !budget.sideTurn && !baseOptions.compactionOff
+				? refusalCounts.begin(passSessionId, Date.now())
+				: undefined;
 		const generation = Symbol();
 		if (passSessionId && !budget.sideTurn)
 			contextPassGeneration.set(passSessionId, generation);
@@ -5007,6 +5096,11 @@ export function registerPiContextHandler(
 			budget.stage = "branch projection";
 			const tEntryBranch = performance.now();
 			const branchEntries = readPiBranchEntriesForContext(ctx, sessionId);
+			if (refusalPass && sessionId === passSessionId)
+				// Snapshot the host's messages before this pass rewrites the request.
+				refusalPass.observeHistory(
+					snapshotRefusalHistory(event.messages, readPiRefusalMessage),
+				);
 			assertCurrentPass();
 			if (!budget.sideTurn)
 				repairPiHistoryBoundary(options.db, sessionId, ctx, branchEntries);
@@ -5453,6 +5547,10 @@ export function registerPiContextHandler(
 			}
 			const previousModelKey = liveModelBySession.get(sessionId);
 			const currentModelKey = resolvePiContextModelKey(ctx);
+			const refusedInputTokens =
+				options.compactionOff || sessionId !== passSessionId
+					? undefined
+					: refusalPass?.take(currentModelKey);
 			if (options.cacheTtlConfig !== undefined)
 				sessionMetaForUsage.cacheTtl = resolveSessionCacheTtl(
 					options.db,
@@ -6233,6 +6331,7 @@ export function registerPiContextHandler(
 			const pipelineArgs: RunPipelineArgs = {
 				ctxReduceCallable,
 				servedCtxReduceCallable,
+				...(refusedInputTokens === undefined ? {} : { refusedInputTokens }),
 				providerOverflowRecovery:
 					emergencyRecoveryArmed &&
 					historianStateForPass.emergencyRecoveryOrigin === "provider_overflow",
@@ -6315,6 +6414,7 @@ export function registerPiContextHandler(
 						),
 						usagePercentage,
 						executeThresholdPercentage: effectiveExecuteThresholdPercentage,
+						refusedInputTokens,
 						// The same inputs the pipeline's emergency gate reads below
 						// (`forceMaterialization` and `contextUsage`). Compaction-off
 						// runs its own pipeline with no force band.
@@ -7704,6 +7804,7 @@ export function registerPiContextHandler(
 					deferPiDeliveredSystemRefresh(sessionId, ownsHistory),
 				);
 			let serializedOutput: PiLkgSerializedOutput | undefined;
+			let refusalEnvelope: ReturnType<typeof readPiLkgFitEnvelope>;
 			let numbersCommitted = false;
 			budget.stage = "LKG/served publication";
 			// The outcome/ownership guard admits the request before reserving tag numbers.
@@ -7726,13 +7827,28 @@ export function registerPiContextHandler(
 			) {
 				let hostEnvelopeSignature: string | undefined;
 				try {
-					hostEnvelopeSignature = readPiLkgFitEnvelope(
+					const envelopeModel = resolvePiContextModelKey(ctx);
+					const calibration = sessionDecisionCalibration(
+						baseOptions.db,
+						sessionId,
+					);
+					const envelope = readPiLkgFitEnvelope(
 						ctx,
 						pi,
-						resolvePiContextModelKey(ctx),
-						sessionDecisionCalibration(baseOptions.db, sessionId),
+						envelopeModel,
+						calibration,
 						toolWireSchema,
-					)?.envelopeSignature;
+					);
+					hostEnvelopeSignature = envelope?.envelopeSignature;
+					if (
+						refusalPass &&
+						envelopeModel === currentModelKey &&
+						envelope?.refusalToolDefinitionTokens !== undefined
+					)
+						refusalEnvelope = {
+							...envelope,
+							toolDefinitionTokens: envelope.refusalToolDefinitionTokens,
+						};
 				} catch {
 					/* Missing optional attribution must not prevent capturing the good prefix. */
 				}
@@ -7942,6 +8058,21 @@ export function registerPiContextHandler(
 				sessionId,
 				result.keptRealArgumentBytes ?? 0,
 			);
+			if (
+				refusalPass &&
+				sessionId === passSessionId &&
+				currentModelKey &&
+				serializedOutput &&
+				refusalEnvelope
+			) {
+				// Reuse the saved request and envelope so a normal pass never
+				// tokenizes old history for a failure that may not happen.
+				refusalPass.freeze(
+					currentModelKey,
+					countFrozenPiRequest(serializedOutput.json, refusalEnvelope),
+				);
+				refusalOwners.set(sessionId, refusalCounts);
+			}
 			return { messages: outputMessages } as {
 				messages: typeof event.messages;
 			};
@@ -8322,6 +8453,7 @@ export function registerPiContextHandler(
 	log(
 		"[magic-context][pi] registered context handler (tagging + drops + nudges)",
 	);
+	return refusalCounts;
 }
 
 /**
@@ -9433,6 +9565,7 @@ function maybeFireHistorian(args: {
 }
 interface RunPipelineArgs {
 	providerOverflowRecovery?: boolean;
+	refusedInputTokens?: number;
 	dropBranchEntries?: readonly unknown[];
 	evaluateHistorianBeforeReclaim?: (
 		result: Pick<
@@ -10072,6 +10205,7 @@ function resolvePiSignedThinkingHold(args: {
 	executeThresholdPercentage: number;
 	/** `piForceBandPressure` for the reading the pipeline will read. */
 	forceBandPressure: boolean;
+	refusedInputTokens?: number | undefined;
 }): boolean {
 	if (!args.prefixBound) return false;
 	let proseRatio: number | undefined;
@@ -10080,6 +10214,7 @@ function resolvePiSignedThinkingHold(args: {
 		usagePercentage: args.usagePercentage,
 		executeThresholdPercentage: args.executeThresholdPercentage,
 		forceBandPressure: args.forceBandPressure,
+		refusedInputTokens: args.refusedInputTokens,
 		estimateTextTokens: (text) => {
 			proseRatio ??= sessionDecisionCalibration(
 				args.db,
@@ -10446,11 +10581,14 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 				};
 			})()
 		: undefined;
-	const emergencyDropEligible = piForceBandPressure({
-		forceMaterialization: args.forceMaterialization,
-		percentage: args.contextUsage.percentage,
-		forceMaterializationPercentage,
-	});
+	const measuredSizeRefusal = args.refusedInputTokens !== undefined;
+	const emergencyDropEligible =
+		measuredSizeRefusal ||
+		piForceBandPressure({
+			forceMaterialization: args.forceMaterialization,
+			percentage: args.contextUsage.percentage,
+			forceMaterializationPercentage,
+		});
 	// Build the fold state once and reuse it for both the preflight and the wire
 	// injection. Omitting a render-affecting field from only one of those calls can
 	// manufacture a HARD signal that the real injection immediately disproves.
@@ -10954,9 +11092,10 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			firstRenderBust ||
 			isCacheBustingPass,
 		force:
-			(args.forceMaterialization === true || emergencyDropEligible) &&
-			(args.contextUsage.percentage >= 95 ||
-				getEmergencyInputSample(args.db, args.sessionId) === 0),
+			measuredSizeRefusal ||
+			((args.forceMaterialization === true || emergencyDropEligible) &&
+				(args.contextUsage.percentage >= 95 ||
+					getEmergencyInputSample(args.db, args.sessionId) === 0)),
 		explicitFlush:
 			!protectedSignedPrefix &&
 			(args.userFlushOrigin === true ||
@@ -11017,6 +11156,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 			requestToolListChanged ||
 			rideSignals.explicitFlush ||
 			args.forceMaterialization === true ||
+			measuredSizeRefusal ||
 			hasPendingMaterializeSignal ||
 			deferredMaterializeEligible ||
 			// A fold persisted earlier in this pass changed the served prefix, so
@@ -11753,7 +11893,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	const emergencyPlannerMayRun =
 		shouldRunHeuristics &&
 		args.heuristics !== undefined &&
-		args.forceMaterialization === true &&
+		(args.forceMaterialization === true || measuredSizeRefusal) &&
 		args.emergencyCeilingTokens !== undefined &&
 		args.emergencyCeilingTokens > 0;
 	// Tags the previous reading never measured (the newest step's output and
@@ -12242,7 +12382,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 						// ceiling is known. For Pi, forceMaterialization already includes
 						// the derived force-band and emergency conditions.
 						emergency:
-							args.forceMaterialization === true &&
+							(args.forceMaterialization === true || measuredSizeRefusal) &&
 							args.emergencyCeilingTokens !== undefined &&
 							args.emergencyCeilingTokens > 0
 								? {
@@ -12256,6 +12396,9 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 											: undefined,
 										servedBeforePass: emergencyServedBeforeDrain,
 										sinceReading: tagsNewerThanReading,
+										...(args.refusedInputTokens === undefined
+											? {}
+											: { refusedInputTokens: args.refusedInputTokens }),
 									}
 								: undefined,
 						caveman: args.isSubagent ? undefined : args.heuristics?.caveman,
@@ -14098,6 +14241,8 @@ function clearPiCompactionOffInMemoryState(sessionId: string): void {
 // orphan-row cost for sessions that are genuinely abandoned and never resumed.
 // Do not add DB clearSession here.
 export function clearContextHandlerSession(sessionId: string): void {
+	refusalOwners.get(sessionId)?.forget(sessionId);
+	refusalOwners.delete(sessionId);
 	noteServedRecoveryForOverflowHint(sessionId);
 	// Pi left the session (shutdown, switch, or the tracked-session cap).
 	dropServedRecord(sessionId, "session_cleared");

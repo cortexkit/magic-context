@@ -58,6 +58,7 @@ import {
 	type EmergencyDropTag,
 	measureEmergencyTag,
 	planEmergencyDrop,
+	tagsInEmergencyDropOrder,
 } from "@magic-context/core/hooks/magic-context/emergency-drop";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { stripSystemInjection } from "@magic-context/core/hooks/magic-context/system-injection-stripper";
@@ -129,6 +130,7 @@ export interface PiHeuristicCleanupConfig {
 	 */
 	emergency?: {
 		currentTotalInputTokens: number;
+		refusedInputTokens?: number;
 		ceilingTokens: number;
 		usagePercentage?: number;
 		/** Another mutation already rewrites the cached prefix on this pass. */
@@ -617,14 +619,15 @@ export function applyPiHeuristicCleanup(
 			hasPriorDrop: priorInputSample > 0,
 			passAlreadyPriced: emergency.passAlreadyPriced === true,
 			protectedToolTags: protectedTools,
+			...(emergency.refusedInputTokens === undefined
+				? {}
+				: { refusedInputTokens: emergency.refusedInputTokens }),
 		});
 		logStep("planEmergencyDrop", tPlan);
 		if (plan.shouldDrop) {
 			const tPersist = performance.now();
-			const toDrop = new Set(plan.tagNumbers);
 			const newestEmergencyTags = recentTags;
-			for (const tag of tags) {
-				if (!toDrop.has(tag.tagNumber)) continue;
+			for (const tag of tagsInEmergencyDropOrder(tags, plan)) {
 				if (tag.status !== "active" || tag.type !== "tool") continue;
 				const target = targets.get(tag.tagNumber);
 				const recent =

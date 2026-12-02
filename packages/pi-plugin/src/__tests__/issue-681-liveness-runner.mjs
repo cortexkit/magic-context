@@ -15,6 +15,7 @@ const callbacks = new Map();
 const weakEvents = [];
 const weakBudgets = [];
 const weakSnapshots = [];
+const weakFrozenRequests = [];
 const retainedGuards = [];
 const omp = mode === "omp" || mode === "side";
 let sessionReads = 0;
@@ -91,7 +92,7 @@ vm.runInContext(
 	"registerPiGuardedContext = globalThis.registerOverride;",
 	sandbox,
 );
-sandbox.register(pi, { db: {} });
+const counts = sandbox.register(pi, { db: {} });
 const context = callbacks.get("context");
 assert.equal(typeof context, "function");
 const ctx = {
@@ -137,6 +138,15 @@ async function request() {
 	if (mode === "omp") callbacks.get("agent_start")({}, ctx);
 	const result = await context(event, ctx);
 	assert.equal(result.messages.length, 0);
+	if (mode === "frozen-requests") {
+		// The context stub reaches begin() but cannot save a last-known-good
+		// request. Attach a lazy measurement to exercise how it is released.
+		const payload = { json: event.messages[0].content[0].text };
+		weakFrozenRequests.push(new WeakRef(payload));
+		counts
+			.latest("synthetic-session")
+			.freeze("test/model", () => payload.json.length);
+	}
 	let budget = weakBudgets.at(-1).deref();
 	assert.equal(budget.completed, true);
 	budget.assertOwner();
@@ -165,12 +175,16 @@ async function checkpoint(requests) {
 			retained_historical_events: alive(weakEvents.slice(0, -1)),
 			retained_budgets: alive(weakBudgets),
 			retained_snapshots: alive(weakSnapshots),
+			retained_historical_frozen_requests: alive(
+				weakFrozenRequests.slice(0, -1),
+			),
 		};
 		if (
 			counts.retained_events <= (mode === "retained-guards" ? 0 : 1) &&
 			counts.retained_historical_events === 0 &&
 			(mode === "retained-guards" || counts.retained_budgets <= 1) &&
-			counts.retained_snapshots === 0
+			counts.retained_snapshots === 0 &&
+			counts.retained_historical_frozen_requests === 0
 		)
 			break;
 	}
@@ -183,11 +197,12 @@ for (let n = 1; n <= 96; n++) {
 	checkpoints.push(await checkpoint(n));
 }
 sandbox.clearReceipt("synthetic-session");
+counts.forget("synthetic-session");
 retainedGuards.length = 0;
 let retainedAfterCleanup;
 for (let attempt = 0; attempt < 10; attempt++) {
 	await collect();
-	retainedAfterCleanup = alive(weakEvents);
+	retainedAfterCleanup = alive(weakEvents) + alive(weakFrozenRequests);
 	if (retainedAfterCleanup === 0) break;
 }
 console.log(

@@ -92,6 +92,7 @@ import {
 	clearNoteNudgeTriggerAndCooldown,
 	onNoteTrigger,
 } from "@magic-context/core/hooks/magic-context/note-nudger";
+import { isProviderSizeRefusal } from "@magic-context/core/hooks/magic-context/provider-refusal-count";
 import { preloadTokenizer } from "@magic-context/core/hooks/magic-context/read-session-formatting";
 import { normalizeTodoStateJson } from "@magic-context/core/hooks/magic-context/todo-view";
 import {
@@ -2184,7 +2185,10 @@ async function startPiMagicContextRuntime(
 	// Register the per-LLM-call transform pipeline. Tags eligible message
 	// parts via the shared Tagger and applies queued drops from
 	// `pending_ops` so /ctx-flush and ctx_reduce work against Pi sessions.
-	registerPiContextHandler(pi, bootProjectDeps.contextOptions);
+	const refusalCounts = registerPiContextHandler(
+		pi,
+		bootProjectDeps.contextOptions,
+	);
 	// Pi's model registry reaches the extension only with the first session
 	// context, so the chain the historian will actually use is logged by
 	// reportPiModelChains at session start. Logging the configured model here
@@ -3019,9 +3023,13 @@ async function startPiMagicContextRuntime(
 	// undefined, and short-circuits on the first truthy `cancel`; listener order
 	// therefore cannot undo this veto. In compaction-off mode the same hook must
 	// return nothing because native Pi compaction is the selected context manager.
-	pi.on("session_before_compact", async (event, ctx) =>
-		handlePiSessionBeforeCompact({ db, compactionOff, ctx, event }),
-	);
+	pi.on("session_before_compact", async (event, ctx) => {
+		if ((event as { reason?: unknown }).reason === "manual") {
+			const sessionId = resolveSessionId(ctx);
+			if (sessionId) refusalCounts.forget(sessionId);
+		}
+		return handlePiSessionBeforeCompact({ db, compactionOff, ctx, event });
+	});
 
 	// Strip injected `§N§` tag prefix from assistant text BEFORE Pi
 	// persists the message to disk and renders it to the UI. Mirrors
@@ -3216,8 +3224,27 @@ async function startPiMagicContextRuntime(
 			// Load the host's overflow check only for a failed reply, the one
 			// case that consults it.
 			const failed = event.message as
-				| { role?: unknown; errorMessage?: unknown }
+				| {
+						role?: unknown;
+						errorMessage?: unknown;
+						stopReason?: unknown;
+						provider?: unknown;
+						model?: unknown;
+						timestamp?: unknown;
+				  }
 				| undefined;
+			const refusedPass =
+				typeof failed?.timestamp === "number"
+					? refusalCounts.latest(sessionId, failed.timestamp)
+					: undefined;
+			if (
+				refusedPass &&
+				failed?.role === "assistant" &&
+				typeof failed.stopReason === "string" &&
+				failed.stopReason !== "error" &&
+				failed.stopReason !== "aborted"
+			)
+				refusalCounts.forget(sessionId);
 			const hostOverflowCheck =
 				!compactionOff &&
 				failed?.role === "assistant" &&
@@ -3248,6 +3275,21 @@ async function startPiMagicContextRuntime(
 					? (text) => sendPiIgnoredNotification(ctx, text)
 					: undefined,
 			});
+			if (
+				refusedPass &&
+				!compactionOff &&
+				failed?.role === "assistant" &&
+				failed.stopReason === "error" &&
+				typeof failed.provider === "string" &&
+				typeof failed.model === "string" &&
+				isProviderSizeRefusal(failed.errorMessage)
+			) {
+				refusalCounts.refusal(
+					sessionId,
+					`${failed.provider}/${failed.model}`,
+					refusedPass,
+				);
+			}
 			if (recovery.kind === "overflow") {
 				log(
 					`[magic-context][${sessionId}] overflow detected: source=${recovery.source} reportedLimit=${

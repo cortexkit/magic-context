@@ -401,6 +401,44 @@ export async function oc2ContextFixture(
                 logs: logs.mock.calls.slice(before).map((args) => args.map(String).join(" ")),
             };
         },
+        async httpReply(draft: SessionContext, status: number, error = "") {
+            const request = new Request("https://provider.invalid/v1/messages", {
+                method: "POST",
+                body: JSON.stringify({
+                    messages: draft.messages,
+                    system: draft.system,
+                    tools: Object.values(draft.tools),
+                }),
+            });
+            const input = {
+                sessionID: draft.sessionID,
+                kind: "primary",
+                model: draft.model,
+                request,
+            };
+            await hooks.get("http.request")?.(input as unknown as SessionContext);
+            await request.text();
+            await hooks.get("http.response")?.({
+                ...input,
+                response: new Response(error, { status }),
+            } as unknown as SessionContext);
+        },
+        /** The host sends the request, then the user aborts it before any response. */
+        async httpAbort(draft: SessionContext) {
+            const controller = new AbortController();
+            const request = new Request("https://provider.invalid/v1/messages", {
+                method: "POST",
+                body: JSON.stringify({ messages: draft.messages, system: draft.system }),
+                signal: controller.signal,
+            });
+            await hooks.get("http.request")?.({
+                sessionID: draft.sessionID,
+                kind: "primary",
+                model: draft.model,
+                request,
+            } as unknown as SessionContext);
+            controller.abort();
+        },
         async generate(question: string, editInput?: (draft: SessionContext) => void) {
             const draft = inputDraft();
             editInput?.(draft);

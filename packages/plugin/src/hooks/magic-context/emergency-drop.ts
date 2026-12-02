@@ -112,6 +112,7 @@ export interface EmergencyDropPlan {
     shouldDrop: boolean;
     /** Tool tag numbers to drop, in eviction order (T3→T2→T1, oldest-first). */
     tagNumbers: number[];
+    recoveryOnlyTagNumbers?: readonly number[];
     /** Reclaim target in tokens (for logging). */
     reclaimTokens: number;
     /** Human-readable reason (no-op explanation or drop summary), for logs. */
@@ -144,7 +145,7 @@ export function estimateEmergencyDropReclaimTokens(tag: EmergencyDropTag): numbe
  *   would actually reclaim bytes (caller pre-filters on `canDrop()` so no
  *   phantom tag is counted as reclaimed).
  */
-export function planEmergencyDrop(input: {
+type EmergencyDropInput = {
     /** Evictable candidates: active tool tags with a working drop target. */
     tags: readonly EmergencyDropTag[];
     protectedTools?: Readonly<Record<string, number>>;
@@ -190,7 +191,67 @@ export function planEmergencyDrop(input: {
      * achievable reclaim does not apply.
      */
     passAlreadyPriced?: boolean;
-}): EmergencyDropPlan {
+};
+
+export function planEmergencyDrop(
+    input: EmergencyDropInput & { refusedInputTokens?: number },
+): EmergencyDropPlan {
+    const usual = planFromReading(input);
+    const { refusedInputTokens } = input;
+    if (
+        refusedInputTokens === undefined ||
+        !Number.isFinite(refusedInputTokens) ||
+        refusedInputTokens <= 0
+    )
+        return usual;
+
+    // The failed request includes the newer results that the usage sample may
+    // never have measured. A refusal also proves the recent-results protection
+    // must yield; a previous drop in this episode must not block recovery.
+    const recovery = planFromReading({
+        ...input,
+        currentTotalInputTokens: refusedInputTokens,
+        usagePercentage: Math.max(95, input.usagePercentage ?? 0),
+        floorTags: input.floorTags.map((tag) =>
+            tag.sinceReading ? { ...tag, sinceReading: false } : tag,
+        ),
+    });
+    const alreadySelected = new Set(usual.tagNumbers);
+    const extra = recovery.tagNumbers.filter((tag) => !alreadySelected.has(tag));
+    if (extra.length === 0)
+        return usual.shouldDrop
+            ? usual
+            : { ...usual, reason: `provider size refusal: ${recovery.reason}` };
+
+    // A guessed count may justify dropping more after rejection, never replacing
+    // a drop the provider reading already justified.
+    return {
+        shouldDrop: true,
+        tagNumbers: [...usual.tagNumbers, ...extra],
+        recoveryOnlyTagNumbers: extra,
+        reclaimTokens: Math.max(usual.reclaimTokens, recovery.reclaimTokens),
+        reason: `provider size refusal: ${extra.length} additional tags; ${recovery.reason}`,
+    };
+}
+
+export function* tagsInEmergencyDropOrder<T extends { tagNumber: number }>(
+    tags: readonly T[],
+    plan: EmergencyDropPlan,
+): Iterable<T> {
+    const selected = new Set(plan.tagNumbers);
+    // The last tool result must stay to keep the request user-terminated,
+    // along with its call and arguments. Applying extra drops first could
+    // make a usual drop keep arguments the release would have removed.
+    const extra = plan.recoveryOnlyTagNumbers && new Set(plan.recoveryOnlyTagNumbers);
+    for (const tag of tags) {
+        if (selected.has(tag.tagNumber) && !extra?.has(tag.tagNumber)) yield tag;
+    }
+    if (extra) {
+        for (const tag of tags) if (extra.has(tag.tagNumber)) yield tag;
+    }
+}
+
+function planFromReading(input: EmergencyDropInput): EmergencyDropPlan {
     const {
         tags,
         floorTags,

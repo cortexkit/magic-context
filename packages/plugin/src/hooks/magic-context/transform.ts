@@ -221,6 +221,7 @@ import {
     resolveOpenCodeProtectedTailBoundary,
 } from "./protected-tail-boundary";
 import { noteServedRecoveryForOverflowHint } from "./provider-overflow-notice";
+import { takeProviderRefusedInputTokens } from "./provider-refusal-count";
 import { noteTransformPassForExactOrdinalReads } from "./raw-exact-ordinal-read";
 import { prepareRawSessionOrdinals, readRawSessionMessages } from "./read-session-chunk";
 import { findLastAssistantModelFromOpenCodeDb } from "./read-session-db";
@@ -1951,6 +1952,10 @@ export function createTransform(deps: TransformDeps) {
         // the live map. Reusing this value keeps cold/hot output identical and keeps
         // postprocess from making a divergent provider decision later in the pass.
         const resolvedProviderID = modelForBudget?.providerID;
+        const refusedInputTokens = takeProviderRefusedInputTokens(
+            sessionId,
+            modelForBudget ? `${modelForBudget.providerID}/${modelForBudget.modelID}` : undefined,
+        );
         activeThinkingTurn ||= hasActiveAnthropicThinkingTurn(
             messages,
             resolvedProviderID,
@@ -2148,6 +2153,7 @@ export function createTransform(deps: TransformDeps) {
                   messages,
                   usagePercentage: contextUsageEarly.percentage,
                   executeThresholdPercentage: effectiveExecuteThresholdPercentage,
+                  refusedInputTokens,
                   forceBandPressure: forceBandConfirmed({
                       percentage: contextUsageEarly.percentage,
                       fromEstimate: hostOverWindow,
@@ -3905,6 +3911,7 @@ export function createTransform(deps: TransformDeps) {
                 ? readingEndsHold({
                       usagePercentage: contextUsage.percentage,
                       capPercentage: signedThinkingHold.capPercentage,
+                      refusedInputTokens,
                       forceBandPressure: forceBandConfirmed({
                           percentage: contextUsage.percentage,
                           fromEstimate: contextUsageFromEstimate,
@@ -4062,6 +4069,7 @@ export function createTransform(deps: TransformDeps) {
             protectedCutoff,
             protectedCount: protectionWindow.status.protectedCount,
             emergencyCeilingTokens,
+            ...(refusedInputTokens === undefined ? {} : { refusedInputTokens }),
             pendingCompartmentInjection,
             prefixTrimSourceOrder,
             coveredHostInstructions,

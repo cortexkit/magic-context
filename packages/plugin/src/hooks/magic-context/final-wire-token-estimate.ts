@@ -17,6 +17,7 @@ import {
 } from "./image-token-estimate";
 import {
     createTokenCountMemo,
+    estimateTokens,
     hasTokenizerForFit,
     tokenCountUsesByteBound,
 } from "./read-session-formatting";
@@ -242,10 +243,25 @@ function visitWireContent(
 
 /** Count the token-bearing fields in the message representation sent to OpenCode. */
 export function estimateMessageTokens(message: MessageLike, bounded = false): MessageTokenEstimate {
+    return countWireMessageTokens(message, (value) => serializedTokens(value, bounded));
+}
+
+/** Refusal counts are used once; don't retain the message text as a cache key. */
+export function estimateRefusedMessageTokens(message: MessageLike): MessageTokenEstimate {
+    return countWireMessageTokens(message, (value) => {
+        const text = serializedText(value);
+        return text ? estimateTokens(text) : 0;
+    });
+}
+
+function countWireMessageTokens(
+    message: MessageLike,
+    count: (value: unknown) => number,
+): MessageTokenEstimate {
     const total: MessageTokenEstimate = { conversation: 0, toolCall: 0 };
     visitWireContent(message, {
         text: (bucket, value) => {
-            total[bucket] += serializedTokens(value, bounded);
+            total[bucket] += count(value);
         },
         image: (bucket, tokens) => {
             total[bucket] += tokens;
@@ -644,6 +660,25 @@ export function estimateOutgoingWireForRefusal(
         }
     }
     return estimateFinalWireInputTokens({ ...input, boundedTokenization: true });
+}
+
+/** Count a draft with an observed envelope without running the live fit checks. */
+export function estimateFrozenRequestInputTokens(
+    input: FinalWireTokenEstimateInput,
+): number | undefined {
+    if (
+        input.toolDefinitionTokens === undefined ||
+        !(input.systemPromptTokens > 0) ||
+        !input.messages.every(hasCountableParts)
+    )
+        return undefined;
+    const raw = { system: input.systemPromptTokens, prose: 0, tools: input.toolDefinitionTokens };
+    for (const message of input.messages) {
+        const tokens = estimateRefusedMessageTokens(message);
+        raw.prose += tokens.conversation;
+        raw.tools += tokens.toolCall;
+    }
+    return providerMass(raw, resolveDecisionCalibration(input.providerID, input.modelID));
 }
 
 export function estimateFinalWireInputTokens(

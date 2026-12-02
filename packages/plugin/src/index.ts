@@ -74,6 +74,7 @@ import { startHostStallProfilerSwitch } from "./plugin/host-stall-profiler";
 import { isDisposedInstanceDirectory } from "./plugin/instance-disposal";
 import { createMessagesTransformHandler } from "./plugin/messages-transform";
 import { disableNativeAutoCompaction } from "./plugin/native-compaction-guard";
+import { OpenCode1RefusalCounts } from "./plugin/provider-refusal-v1";
 import { sendOpenCodeRefusal } from "./plugin/refusal-notice";
 import { isDebugRpcEnabled, registerRpcHandlers } from "./plugin/rpc-handlers";
 import { bindStaleBuildNotice } from "./plugin/stale-build-notice";
@@ -872,6 +873,9 @@ const server: Plugin = async (ctx) => {
         }),
     );
 
+    const refusalCounts = isCompactionEnabled(pluginConfig)
+        ? new OpenCode1RefusalCounts()
+        : undefined;
     return {
         tool: tools,
         event: createEventHandler({
@@ -879,8 +883,12 @@ const server: Plugin = async (ctx) => {
                 event: async (input) => {
                     if (input.event.type === "session.deleted") {
                         const properties = input.event.properties as { info?: { id?: string } };
-                        if (properties.info?.id) dreamerCap.delete(properties.info.id);
+                        if (properties.info?.id) {
+                            dreamerCap.delete(properties.info.id);
+                            refusalCounts?.removeSession(properties.info.id);
+                        }
                     }
+                    refusalCounts?.observeEvent(input.event.type, input.event.properties);
                     await magicContextRuntime.magicContext?.event?.(input);
                 },
             },
@@ -954,6 +962,7 @@ const server: Plugin = async (ctx) => {
             compactionOff: !isCompactionEnabled(pluginConfig),
             internalChildSessions: liveSessionState.internalChildSessions,
             tryReopenStorage,
+            providerRefusalCounts: refusalCounts,
             // This instance's own Rust adapter (null in TypeScript mode), so a replay
             // this wrapper serves is admitted and frozen by the adapter that runs it.
             rustReplayParticipant: () =>
@@ -970,6 +979,18 @@ const server: Plugin = async (ctx) => {
                 input,
                 output,
             );
+            if (input.sessionID && refusalCounts) {
+                try {
+                    refusalCounts.captureSessionEnvelope(
+                        input.sessionID,
+                        input.model.providerID,
+                        input.model.id,
+                        output.system,
+                    );
+                } catch {
+                    // Measurement only; the system prompt is already prepared.
+                }
+            }
         },
         "command.execute.before": async (input, output) => {
             await magicContextRuntime.magicContext?.["command.execute.before"]?.(input, output);
@@ -1001,6 +1022,13 @@ const server: Plugin = async (ctx) => {
                           sessionID: input.sessionID,
                       }
                     : null;
+            if (lastChatContext)
+                refusalCounts?.recordChatRoute(
+                    input.sessionID,
+                    lastChatContext.providerID,
+                    lastChatContext.modelID,
+                    lastChatContext.agentName,
+                );
             shapeV1HiddenMessage(input.sessionID, output.message);
             await magicContextRuntime.magicContext?.["chat.message"]?.(input, output);
         },
