@@ -24,6 +24,11 @@ pub(super) struct Spec {
     /// Pairs written together, named by the experiment rather than inferred
     /// by the lab. Presence also selects the combined related-memory layout.
     pub twins: Option<BTreeMap<i64, Vec<i64>>>,
+    /// Memories on the same subject, keyed by judged memory id. Requires
+    /// `twins` (which may be empty). Each list has at most eight project or
+    /// workspace memories created later than its key, distinct from that
+    /// memory's `twins` and `related` entries.
+    pub newer: Option<BTreeMap<i64, Vec<i64>>>,
     pub history_sessions: Option<Vec<String>>,
     pub persona_dir: PathBuf,
     pub context_files: Vec<ContextFile>,
@@ -172,6 +177,7 @@ impl Spec {
                 }
             }
         }
+        spec.validate_newer(&judged)?;
         if spec.context_files.len() > 64 {
             return Err("context_files may contain at most 64 files".into());
         }
@@ -245,6 +251,37 @@ impl Spec {
             return Err("out_dir must not be root or inside a checkout".into());
         }
         Ok(spec)
+    }
+
+    fn validate_newer(&self, judged: &BTreeSet<i64>) -> Result<(), String> {
+        let Some(newer) = &self.newer else {
+            return Ok(());
+        };
+        let twins = self.twins.as_ref().ok_or("newer requires twins")?;
+        for (id, newer) in newer {
+            if !judged.contains(id) {
+                return Err(format!("newer: memory {id} is not in memory_ids"));
+            }
+            if newer.len() > 8 {
+                return Err(format!(
+                    "newer: memory {id} lists {} newer memories (at most 8)",
+                    newer.len()
+                ));
+            }
+            if newer.contains(id) {
+                return Err(format!("newer: memory {id} cannot list itself"));
+            }
+            for (list, ids) in [("twins", twins.get(id)), ("related", self.related.get(id))] {
+                if let Some(duplicate) =
+                    ids.and_then(|ids| newer.iter().find(|other| ids.contains(other)))
+                {
+                    return Err(format!(
+                        "memory {id} lists memory {duplicate} in both {list} and newer"
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn context(&self) -> Result<String, String> {
