@@ -1435,11 +1435,13 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     pub(crate) fn retire(
         &self,
     ) -> Option<
-        Arc<crate::retire::Retire<crate::retire::listing::NotRead, crate::retire::ModuleHost>>,
+        Arc<crate::retire::Retire<crate::retire::wire::Entorhinal<C>, crate::retire::ModuleHost>>,
     > {
         let host = self.retire_host()?;
         Some(crate::retire::Retire::new(
-            crate::retire::listing::NotRead,
+            crate::retire::wire::Entorhinal {
+                client: Arc::clone(&self.inner.client),
+            },
             host,
         ))
     }

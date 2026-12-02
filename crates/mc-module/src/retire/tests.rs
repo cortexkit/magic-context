@@ -47,6 +47,8 @@ mod setup_tests;
 pub(crate) mod support_tests;
 #[path = "tables_tests.rs"]
 mod tables_tests;
+#[path = "wire_tests.rs"]
+mod wire_tests;
 
 thread_local! {
     static SETUP_QUEUED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

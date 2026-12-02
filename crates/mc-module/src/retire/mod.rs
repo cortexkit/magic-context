@@ -23,6 +23,7 @@ pub(crate) mod round;
 pub(crate) mod rows;
 pub(crate) mod scrub;
 pub(crate) mod tables;
+pub(crate) mod wire;
 
 #[cfg(test)]
 pub(crate) mod tests;

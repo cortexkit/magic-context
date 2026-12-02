@@ -47,7 +47,6 @@ pub(crate) enum Listing {
     /// Every page was read to its end in one pass. `caught_up` holds only
     /// when every page said Entorhinal has applied the fleet's log up to
     /// the head it last saw.
-    #[cfg_attr(not(test), allow(dead_code))]
     Complete {
         chats: Vec<RetiredChat>,
         caught_up: bool,
@@ -61,19 +60,8 @@ pub(crate) trait RetiredChats: Send + Sync + 'static {
     fn read(&self) -> impl Future<Output = Listing> + Send;
 }
 
-/// A source that reads nothing: every read is unknown, so nothing is
-/// deleted. The module uses it until it reads Entorhinal's list.
-pub(crate) struct NotRead;
-
-impl RetiredChats for NotRead {
-    async fn read(&self) -> Listing {
-        Listing::Unknown("this build does not read Entorhinal's list of retired agents' chats".into())
-    }
-}
-
 /// One page of the list.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct Page {
     pub chats: Vec<RetiredChat>,
     pub next_cursor: Option<String>,
@@ -88,7 +76,6 @@ pub(crate) struct Page {
 /// How many pages one read follows at most: 500,000 chats. A list longer
 /// than that, or a cursor that never ends, makes the read unknown instead
 /// of looping.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MAX_PAGES: usize = 1_000;
 
 /// Read the list to its end through `fetch` (the page after a cursor,
@@ -98,7 +85,6 @@ pub(crate) const MAX_PAGES: usize = 1_000;
 /// pages of one read. That is safe here because nothing is deleted on one
 /// read: a delete needs two complete reads, a minute apart, that both list
 /// the chat.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn read_pages<F, Fut>(mut fetch: F) -> Listing
 where
     F: FnMut(Option<String>) -> Fut,
