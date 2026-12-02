@@ -14,7 +14,9 @@ use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::{params, Connection};
 
 use super::fixture_tests::{dump, seed_row, seed_session, session_tables, store};
-use super::support_tests::{complete, keep_state, nothing_listed, opened, unopened, Listed, TestHost};
+use super::support_tests::{
+    complete, keep_state, nothing_listed, opened, unopened, Listed, TestHost,
+};
 use crate::agent_data::gate::Retired;
 use crate::agent_data::journal::{Import, Imports};
 use crate::context_migrations::retire_114::{settle, Fence};
@@ -225,7 +227,10 @@ async fn r6_import_appearing_between_the_look_and_the_decision() {
 #[test]
 fn group_matches_an_import_by_its_ref_kind_and_its_ref() {
     let other_kind = || Imports::Read(vec![pi_import("broca-session", "ref-shared", "broca")]);
-    let grouped = round::group(vec![unopened(RETIRED, "pi-session", "ref-shared")], other_kind);
+    let grouped = round::group(
+        vec![unopened(RETIRED, "pi-session", "ref-shared")],
+        other_kind,
+    );
     assert!(grouped.chats.is_empty(), "{:?}", grouped.chats.keys());
     assert_eq!(
         grouped
@@ -236,7 +241,10 @@ fn group_matches_an_import_by_its_ref_kind_and_its_ref() {
 
     // The same entry with the import's own kind finds its chat id.
     let same_kind = || Imports::Read(vec![pi_import("pi-session", "ref-shared", "broca")]);
-    let grouped = round::group(vec![unopened(RETIRED, "pi-session", "ref-shared")], same_kind);
+    let grouped = round::group(
+        vec![unopened(RETIRED, "pi-session", "ref-shared")],
+        same_kind,
+    );
     assert_eq!(grouped.chats.keys().collect::<Vec<_>>(), vec![S]);
     assert!(grouped.refs.is_empty());
 }
@@ -249,7 +257,10 @@ async fn an_import_of_another_ref_kind_leaves_its_chat_untouched() {
     let (_dir, host) = host_broca();
     *host.imports.lock().unwrap() =
         Imports::Read(vec![pi_import("broca-session", "ref-shared", "broca")]);
-    let listings = vec![complete(vec![unopened(RETIRED, "pi-session", "ref-shared")], true)];
+    let listings = vec![complete(
+        vec![unopened(RETIRED, "pi-session", "ref-shared")],
+        true,
+    )];
     let before = dump(&host.conn.lock().unwrap());
     two_reads(&host, listings).await;
     let after = dump(&host.conn.lock().unwrap());
@@ -380,7 +391,9 @@ async fn r6_crash_after_the_decision_transaction() {
     let late = "SELECT count(*) FROM tags WHERE session_id = ?1 AND tag_number = 4242";
     assert_eq!(count(&conn, late, "ses_b"), 0);
     let host = Arc::new(TestHost::new(conn, dir.path()));
-    Retire::new(nothing_listed(), Arc::clone(&host)).check().await;
+    Retire::new(nothing_listed(), Arc::clone(&host))
+        .check()
+        .await;
     assert_eq!(outcome(&host, "ses_a"), "deleted");
     assert_eq!(outcome(&host, "ses_b"), "deleted");
     let conn = host.conn.lock().unwrap();
@@ -401,7 +414,11 @@ async fn r6_park_then_restart() {
     let conn = store(dir.path());
     assert!(seed_session(&conn, S, "pi", 2).is_empty());
     assert!(seed_session(&conn, "ses_other_deleting", "pi", 1).is_empty());
-    let summaries = count(&conn, "SELECT count(*) FROM compartments WHERE session_id = ?1", S);
+    let summaries = count(
+        &conn,
+        "SELECT count(*) FROM compartments WHERE session_id = ?1",
+        S,
+    );
     assert!(summaries > 0);
     conn.execute_batch(
         "CREATE TRIGGER refuse_summary_delete BEFORE DELETE ON compartments
@@ -442,7 +459,10 @@ async fn r6_park_then_restart() {
             if !present.contains(table.name) {
                 continue;
             }
-            let sql = format!("SELECT count(*) FROM \"{}\" WHERE session_id = ?1", table.name);
+            let sql = format!(
+                "SELECT count(*) FROM \"{}\" WHERE session_id = ?1",
+                table.name
+            );
             assert_eq!(count(&conn, &sql, S), 0, "{}", table.name);
         }
         let fts = "SELECT count(*) FROM message_history_fts WHERE session_id = ?1";
@@ -472,7 +492,9 @@ async fn r6_park_then_restart() {
         );
         assert!(!record.unwrap());
     }
-    Retire::new(nothing_listed(), Arc::clone(&host)).check().await;
+    Retire::new(nothing_listed(), Arc::clone(&host))
+        .check()
+        .await;
     assert_eq!(outcome(&host, S), "parked");
 }
 
@@ -503,7 +525,10 @@ async fn stated_limit_harnessless_rows_of_another_chat_go_with_the_listed_one() 
             if !present {
                 continue;
             }
-            let sql = format!("SELECT count(*) FROM \"{}\" WHERE session_id = ?1", table.name);
+            let sql = format!(
+                "SELECT count(*) FROM \"{}\" WHERE session_id = ?1",
+                table.name
+            );
             let before = count(&conn, &sql, S);
             if seed_row(&conn, table.name, S, "x", 700).is_ok() && count(&conn, &sql, S) > before {
                 seeded.push(table.name);
