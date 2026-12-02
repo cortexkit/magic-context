@@ -1,16 +1,15 @@
 /**
  * Live verification of an OpenAI-compatible embeddings endpoint.
  *
- * Used by `doctor` (Node) and shared in spirit with the dashboard Rust
- * `test_embedding_endpoint` command — both POST `{model, input}` to
- * `${endpoint}/embeddings` and classify the response. Keeping the two
- * implementations parallel is intentional: doctor runs in the plugin's Node
- * runtime where `fetch` + `AbortSignal.timeout` are available, while the
- * dashboard uses Rust `reqwest` for reasons of its own async stack.
+ * Used by the Node CLI's `doctor` to check a small batch. The dashboard's
+ * `test_embedding_endpoint` command uses a separate Rust probe.
  */
+
+import { INVALID_EMBEDDING_INDEX_MESSAGE, responseSlots } from "./embedding-response-slots";
 
 export type EmbeddingProbeOutcome =
     | { kind: "ok"; status: number; dimensions: number | null }
+    | { kind: "invalid_envelope"; status: number; message: string }
     | { kind: "dimensions_mismatch"; status: number; requested: number; returned: number }
     | { kind: "auth_failed"; status: number; preview: string }
     | { kind: "endpoint_unsupported"; status: number; preview: string }
@@ -53,9 +52,10 @@ const MAX_PREVIEW_CHARS = 240;
 /**
  * Probe an embeddings endpoint and classify the outcome.
  *
- * - 2xx with at least one `data[].embedding` array → `ok` with dimension count
- * - 2xx whose width differs from a requested `dimensions` → `dimensions_mismatch`
- * - 2xx without `data[].embedding` → `endpoint_unsupported` (e.g. routers
+ * - 2xx with two placeable embeddings → `ok` with dimension count
+ * - 2xx with invalid indexes or the wrong number of items → `invalid_envelope`
+ * - 2xx with a vector differing from a requested `dimensions` → `dimensions_mismatch`
+ * - 2xx without usable `data[].embedding` arrays → `endpoint_unsupported` (e.g. routers
  *   that accept the URL but don't implement the embeddings spec)
  * - 401 / 403 → `auth_failed`
  * - 404 / 405 → `endpoint_unsupported` (route not available at this URL)
@@ -85,8 +85,8 @@ export async function probeEmbeddingEndpoint(
         headers.authorization = `Bearer ${apiKey}`;
     }
 
-    // Use a short fixed probe string. Providers bill by tokens, so minimal
-    // input keeps the check cheap even on metered accounts.
+    // Two short inputs exercise batch ordering while keeping token costs low.
+    const input = ["magic-context probe", "magic-context batch probe"];
     const inputType = options.inputType?.trim();
     const truncateMode = options.truncate?.trim();
     const requestedDimensions =
@@ -97,7 +97,7 @@ export async function probeEmbeddingEndpoint(
             : undefined;
     const body = JSON.stringify({
         model: options.model,
-        input: "magic-context probe",
+        input,
         ...(inputType ? { input_type: inputType } : {}),
         ...(truncateMode ? { truncate: truncateMode } : {}),
         ...(requestedDimensions ? { dimensions: requestedDimensions } : {}),
@@ -139,23 +139,46 @@ export async function probeEmbeddingEndpoint(
             return { kind: "endpoint_unsupported", status, preview: "" };
         }
 
-        const dimensions = extractDimensions(parsed);
-        if (dimensions === null) {
+        const data =
+            parsed && typeof parsed === "object" ? (parsed as { data?: unknown }).data : undefined;
+        if (!Array.isArray(data)) {
             return {
                 kind: "endpoint_unsupported",
                 status,
-                preview: await readPreview(parsed),
+                preview: readPreview(parsed),
             };
         }
-        if (requestedDimensions !== undefined && dimensions !== requestedDimensions) {
+        if (!responseSlots(data, input.length)) {
             return {
-                kind: "dimensions_mismatch",
+                kind: "invalid_envelope",
                 status,
-                requested: requestedDimensions,
-                returned: dimensions,
+                message: INVALID_EMBEDDING_INDEX_MESSAGE,
             };
         }
-        return { kind: "ok", status, dimensions };
+        if (data.length !== input.length) {
+            return {
+                kind: "invalid_envelope",
+                status,
+                message: `expected ${input.length} embedding results but response data[] contained ${data.length}`,
+            };
+        }
+
+        const widths = data.map(extractDimensions);
+        if (!widths.every((width) => width !== null)) {
+            return { kind: "endpoint_unsupported", status, preview: readPreview(parsed) };
+        }
+        if (requestedDimensions !== undefined) {
+            const returned = widths.find((width) => width !== requestedDimensions);
+            if (returned !== undefined) {
+                return {
+                    kind: "dimensions_mismatch",
+                    status,
+                    requested: requestedDimensions,
+                    returned,
+                };
+            }
+        }
+        return { kind: "ok", status, dimensions: widths[0] ?? null };
     }
 
     const preview = await previewErrorBody(response);
@@ -169,13 +192,9 @@ export async function probeEmbeddingEndpoint(
     return { kind: "http_error", status, preview };
 }
 
-function extractDimensions(body: unknown): number | null {
-    if (!body || typeof body !== "object") return null;
-    const data = (body as { data?: unknown }).data;
-    if (!Array.isArray(data) || data.length === 0) return null;
-    const first = data[0];
-    if (!first || typeof first !== "object") return null;
-    const embedding = (first as { embedding?: unknown }).embedding;
+function extractDimensions(item: unknown): number | null {
+    if (!item || typeof item !== "object") return null;
+    const embedding = (item as { embedding?: unknown }).embedding;
     if (!Array.isArray(embedding) || embedding.length === 0) return null;
     // Defensive: ensure at least the first entry is a finite number. A valid
     // embedding is a dense float array, so if the first entry is anything
@@ -194,7 +213,7 @@ async function previewErrorBody(response: Response): Promise<string> {
     }
 }
 
-async function readPreview(parsed: unknown): Promise<string> {
+function readPreview(parsed: unknown): string {
     try {
         return truncate(JSON.stringify(parsed));
     } catch {

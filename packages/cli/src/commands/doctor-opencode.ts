@@ -1086,6 +1086,9 @@ async function checkEmbeddingConfig(
                 `Embedding endpoint OK (${outcome.status}, ${outcome.dimensions ?? "?"}-dim vectors)`,
             );
             return { issues: localIssues };
+        case "invalid_envelope":
+            log.error(outcome.message);
+            return { issues: localIssues + 1 };
         case "dimensions_mismatch":
             log.error(
                 `Embedding endpoint ignored dimensions=${outcome.requested} and returned ${outcome.returned}-dim vectors (${outcome.status})`,

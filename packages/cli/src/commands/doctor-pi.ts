@@ -440,6 +440,8 @@ function classifyEmbeddingOutcome(outcome: EmbeddingProbeOutcome): CheckResult {
                 status: "pass",
                 message: `Embedding endpoint OK (${outcome.status}, ${outcome.dimensions ?? "?"}-dim vectors)`,
             };
+        case "invalid_envelope":
+            return { status: "fail", message: outcome.message };
         case "dimensions_mismatch":
             return {
                 status: "fail",

@@ -12,6 +12,7 @@ import { getEmbeddingProviderIdentity } from "./embedding-identity";
 import { embeddingModelsMatch, resolveEmbeddingTextPrefixes } from "./embedding-model-match";
 import type { EmbeddingProvider, EmbeddingPurpose } from "./embedding-provider";
 import { EmbeddingQueryTimeoutError } from "./embedding-query-deadline";
+import { INVALID_EMBEDDING_INDEX_MESSAGE, responseSlots } from "./embedding-response-slots";
 import { blockedEmbeddingEndpointReason } from "./embedding-ssrf";
 
 interface OpenAICompatibleEmbeddingProviderOptions {
@@ -45,36 +46,6 @@ interface EmbeddingResponseBody {
      *  they ACTUALLY ran, which can differ from the request when the requested
      *  model isn't loaded and the server substitutes a loaded one. */
     model?: string;
-}
-
-/**
- * Map each response item to the input it embeds. The OpenAI contract tags
- * every item with `index`, and a proxy may return items out of order, so the
- * tag wins over array position; storing a vector against the wrong text would
- * silently corrupt the index. Items without any `index` keep array order.
- * Returns null when the tags are partial, duplicated or out of range.
- */
-function responseSlots(items: readonly { index?: unknown }[], inputCount: number): number[] | null {
-    if (items.every((item) => item?.index === undefined)) {
-        return items.map((_, position) => position);
-    }
-    const slots: number[] = [];
-    const seen = new Set<number>();
-    for (const item of items) {
-        const index = item?.index;
-        if (
-            typeof index !== "number" ||
-            !Number.isInteger(index) ||
-            index < 0 ||
-            index >= inputCount ||
-            seen.has(index)
-        ) {
-            return null;
-        }
-        seen.add(index);
-        slots.push(index);
-    }
-    return slots;
 }
 
 function capEmbeddingInput(
@@ -646,7 +617,7 @@ export class OpenAICompatibleEmbeddingProvider implements EmbeddingProvider {
             if (!slots) {
                 const failure = this.failure(
                     "invalid_envelope",
-                    "response data[].index values were missing, duplicated or out of range",
+                    INVALID_EMBEDDING_INDEX_MESSAGE,
                     false,
                 );
                 log(
