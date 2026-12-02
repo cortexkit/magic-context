@@ -47,6 +47,26 @@ pub(crate) enum WriteOutcome {
     FailedAttempt,
     /// No first send was confirmed delivered or showed model usage.
     NotAnAttempt,
+    /// Pace the next write as after a deadline, without recording a failure.
+    Stopped {
+        attempted: bool,
+    },
+}
+
+impl WriteOutcome {
+    pub(super) fn charge_attempt(&self) -> bool {
+        matches!(
+            self,
+            Self::FailedAttempt | Self::Stopped { attempted: true }
+        )
+    }
+
+    pub(crate) fn undelivered(&self) -> bool {
+        matches!(
+            self,
+            Self::NotAnAttempt | Self::Stopped { attempted: false }
+        )
+    }
 }
 
 pub(crate) struct FinishedWrite {
@@ -180,14 +200,22 @@ async fn write<C: RunnerClient + Router>(
         let (raw, child) = match initial {
             Ok(reply) => reply,
             Err(failure) => {
+                let stopped = crate::stop_session::was_stopped();
                 settle_route(
                     client,
                     &answer.decision_id,
                     deadline,
-                    failure.routing_outcome(!usage.is_empty()),
+                    if stopped {
+                        Outcome::Cancelled
+                    } else {
+                        failure.routing_outcome(!usage.is_empty())
+                    },
                     &usage,
                 )
                 .await;
+                if crate::stop_session::stopping() {
+                    break;
+                }
                 // Preserve a previous model failure if a subsequent decision
                 // did not reach a model at all.
                 let class = failure_class(&failure);
@@ -259,6 +287,8 @@ async fn write<C: RunnerClient + Router>(
             };
         let reported = if forms.is_ok() {
             Outcome::Completed
+        } else if crate::stop_session::was_stopped() {
+            Outcome::Cancelled
         } else {
             Outcome::Failed
         };
@@ -282,6 +312,9 @@ async fn write<C: RunnerClient + Router>(
                 });
             }
             Err(class) => {
+                if crate::stop_session::stopping() {
+                    break;
+                }
                 if let Some(record) = telemetry {
                     record.stretch_reply_failed(&route, class, over);
                 }
@@ -292,6 +325,12 @@ async fn write<C: RunnerClient + Router>(
         }
     }
     let attempted = accepted_send || (over_window && !fits_a_route);
+    if crate::stop_session::was_stopped() {
+        if let Some(record) = telemetry {
+            record.stretch_stopped();
+        }
+        return WriteOutcome::Stopped { attempted };
+    }
     if let Some(record) = telemetry {
         record.stretch_ended(attempted, reason);
     }

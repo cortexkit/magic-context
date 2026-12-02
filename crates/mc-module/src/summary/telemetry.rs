@@ -220,14 +220,24 @@ impl Record {
             let Some(started_at) = observed.sent_at else {
                 return;
             };
-            if spent || (observed.finished && !observed.never_delivered) {
+            let stopped = error == Some("stopped");
+            // A confirmed run with a stop still has an invocation even if
+            // we stopped waiting before the runner reported usage or its end.
+            if spent
+                || (observed.finished && !observed.never_delivered)
+                || (stopped && observed.run_id.is_some())
+            {
                 run.requests.push(Invocation {
                     pass,
                     provider: model.provider.clone(),
                     model: model.model.clone(),
                     started_at,
                     ended_at: now_ms().max(started_at),
-                    error: error.map(|error| observed.error_class.unwrap_or(error)),
+                    error: if stopped {
+                        error
+                    } else {
+                        error.map(|error| observed.error_class.unwrap_or(error))
+                    },
                     usage: observed.usage,
                 });
             } else if observed.never_delivered {
@@ -287,6 +297,13 @@ impl Record {
         });
     }
 
+    pub(crate) fn stretch_stopped(&self) {
+        self.update(|run| {
+            run.status = "stopped";
+            run.reason = None;
+        });
+    }
+
     /// A stretch may wait for SQLite after its model work is done. Its run
     /// record keeps the model's timing, not the time spent retrying the save.
     pub(crate) fn seal_stretch_timing(&self) {
@@ -304,6 +321,7 @@ impl Record {
         self.update(|run| {
             (run.status, run.reason) = match error {
                 None => ("noop", None),
+                Some(SummaryError::SessionStopped(_)) => ("stopped", None),
                 Some(SummaryError::AccountWait(_) | SummaryError::NeverRan(_))
                     if run.requests.is_empty() =>
                 {
@@ -437,7 +455,7 @@ pub(crate) fn summary_error_class(error: &SummaryError) -> &'static str {
         SummaryError::AccountWait(_) => "account_wait",
         SummaryError::NeverRan(_) => "never_ran",
         SummaryError::Uncertain(_) => "unconfirmed",
-        SummaryError::StoppedBeforeSend => "stopped_before_send",
+        SummaryError::StoppedBeforeSend | SummaryError::SessionStopped(_) => "stopped",
         SummaryError::RunFailed(_) | SummaryError::RetryableSend { .. } => "provider_error",
         SummaryError::Failed(message) | SummaryError::PaidThenWait { error: message, .. } => {
             if message.starts_with("prompt_over_window:") {
@@ -467,6 +485,9 @@ impl Finished {
         for request in &self.requests {
             let usage = request.usage.as_ref();
             let count = |value: Option<u64>| integer(value.unwrap_or_default());
+            // The dashboard draws an error icon for any nonempty error
+            // column, even on an aborted invocation.
+            let display_error = request.error.filter(|error| *error != "stopped");
             tx.execute(
                 "INSERT INTO subagent_invocations (session_id, harness, subagent, task, provider_id, model_id,
                     started_at, ended_at, status, input_tokens, output_tokens, cache_read_tokens,
@@ -474,10 +495,10 @@ impl Finished {
                  VALUES (?1, ?2, 'historian', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 params![self.owner.session, self.owner.harness, request.pass.task(), request.provider,
                     request.model, request.started_at, request.ended_at,
-                    if request.error.is_none() { "completed" } else { "failed" },
+                     match request.error { None => "completed", Some("stopped") => "aborted", Some(_) => "failed" },
                     count(usage.and_then(|u| u.input_tokens)), count(usage.and_then(|u| u.output_tokens)),
                     count(usage.and_then(|u| u.cached_input_tokens)), count(usage.and_then(|u| u.cache_write_tokens)),
-                    request.error, (!request.pass.starts_child()).then_some(turn_one).flatten()],
+                     display_error, (!request.pass.starts_child()).then_some(turn_one).flatten()],
             )?;
             if request.pass.starts_child() {
                 turn_one = Some(tx.last_insert_rowid());

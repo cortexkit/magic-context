@@ -68,14 +68,24 @@ enum ReplyMode {
     Refuse,
     Silent,
     SlowStatus,
+    Queued,
+    LostReplay,
+    UnknownSend,
+    Late,
+    Preparing,
 }
 
 struct Runner {
     id: String,
     answer: ReplyMode,
     read: Notify,
+    sent: Notify,
+    send_release: Notify,
+    result_release: Notify,
+    sends: AtomicUsize,
     reads: AtomicUsize,
     cancels: Mutex<Vec<(SessionRef, String)>>,
+    withdrawals: Mutex<Vec<String>>,
 }
 
 impl Runner {
@@ -84,13 +94,25 @@ impl Runner {
             id: id.into(),
             answer,
             read: Notify::new(),
+            sent: Notify::new(),
+            send_release: Notify::new(),
+            result_release: Notify::new(),
+            sends: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
             cancels: Mutex::default(),
+            withdrawals: Mutex::default(),
         })
     }
 }
 
 impl RunnerClient for Runner {
+    async fn child_temperature(&self, _: &Child) -> bool {
+        if matches!(self.answer, ReplyMode::Preparing) {
+            self.sent.notify_one();
+            self.send_release.notified().await;
+        }
+        false
+    }
     async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
         unreachable!()
     }
@@ -109,12 +131,36 @@ impl RunnerClient for Runner {
     }
 
     async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
+        let prior = self.sends.fetch_add(1, Ordering::SeqCst);
+        self.sent.notify_one();
+        match self.answer {
+            ReplyMode::Late => self.send_release.notified().await,
+            ReplyMode::UnknownSend => return Err(ClientError::unanswered("unknown send")),
+            ReplyMode::LostReplay if prior > 0 => {
+                return Err(ClientError::unanswered("lost replay"))
+            }
+            ReplyMode::Queued | ReplyMode::LostReplay => {
+                let mut reply = SendReply::new("pending");
+                reply.submission_id = Some("queued-1".into());
+                return Ok(reply);
+            }
+            _ => {}
+        }
         Ok(SendReply::new(states::ACTIVE).with_run_id(&self.id))
+    }
+
+    async fn retract_child_send(&self, _: &Child, id: &str) -> Result<bool, ClientError> {
+        self.withdrawals.lock().unwrap().push(id.into());
+        Ok(true)
     }
 
     async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
         let prior = self.reads.fetch_add(1, Ordering::SeqCst);
         self.read.notify_one();
+        if matches!(self.answer, ReplyMode::Late) {
+            self.result_release.notified().await;
+            return Ok(RunResult::new(&self.id, states::COMPLETED));
+        }
         if prior > 0 && matches!(self.answer, ReplyMode::Finished | ReplyMode::NotActive) {
             return Ok(RunResult::new(&self.id, states::COMPLETED));
         }
@@ -144,7 +190,9 @@ impl RunnerClient for Runner {
             .unwrap()
             .push((child.session.clone(), id.into()));
         match self.answer {
-            ReplyMode::Cancel | ReplyMode::SlowStatus => Ok(ChildCancel::Accepted),
+            ReplyMode::Cancel | ReplyMode::SlowStatus | ReplyMode::Late => {
+                Ok(ChildCancel::Accepted)
+            }
             ReplyMode::Finished => panic!("a finished run must not receive a cancel"),
             ReplyMode::NotActive => Ok(ChildCancel::NotActive),
             ReplyMode::Refuse => Err(ClientError::refused(
@@ -152,6 +200,10 @@ impl RunnerClient for Runner {
                 "private runner diagnostic",
             )),
             ReplyMode::Silent => std::future::pending().await,
+            ReplyMode::Queued
+            | ReplyMode::LostReplay
+            | ReplyMode::UnknownSend
+            | ReplyMode::Preparing => panic!("the send did not name a run"),
         }
     }
 }
@@ -163,9 +215,20 @@ async fn start(
     send: SendKind,
     runner: Arc<Runner>,
 ) -> JoinHandle<()> {
+    let task = launch(sessions, owner, kind, send, runner.clone());
+    runner.read.notified().await;
+    task
+}
+
+fn launch(
+    sessions: &Arc<Sessions>,
+    owner: SessionRef,
+    kind: Option<Kind>,
+    send: SendKind,
+    runner: Arc<Runner>,
+) -> JoinHandle<()> {
     let sessions = sessions.clone();
-    let waiter = runner.clone();
-    let task = tokio::spawn(async move {
+    tokio::spawn(async move {
         let model =
             cortexkit_role_compaction::setup::ModelRef::new("private-provider", "private-model");
         let child = Child {
@@ -201,15 +264,20 @@ async fn start(
         } else {
             work.await
         };
-        if matches!(runner.answer, ReplyMode::Finished | ReplyMode::NotActive) {
-            assert!(
+        use crate::summary::run::SummaryError;
+        match runner.answer {
+            ReplyMode::Finished | ReplyMode::NotActive | ReplyMode::Late => assert!(
                 result.is_ok(),
                 "a completed run keeps its normal reader result"
-            );
+            ),
+            ReplyMode::Queued | ReplyMode::LostReplay => {
+                assert!(matches!(result, Err(SummaryError::NeverRan(_))))
+            }
+            ReplyMode::UnknownSend => assert!(matches!(result, Err(SummaryError::Uncertain(_)))),
+            ReplyMode::Preparing => assert!(matches!(result, Err(SummaryError::StoppedBeforeSend))),
+            _ => {}
         }
-    });
-    waiter.read.notified().await;
-    task
+    })
 }
 
 const KINDS: [(Kind, SendKind, &str, &str); 3] = [
@@ -372,6 +440,23 @@ async fn stop_session_repeats_keep_first_reply_and_do_not_stop_later_runs() {
             .is_empty());
     }
     let evicted = Runner::new("after-eviction", ReplyMode::Cancel);
+    let run = start(
+        handler.module.stop_sessions(),
+        chat(),
+        Some(Kind::Summary),
+        SendKind::TurnOne,
+        evicted.clone(),
+    )
+    .await;
+    assert_eq!(
+        stop(&handler, 1, "same").await,
+        a,
+        "the ninth ID does not evict the first"
+    );
+    assert!(evicted.cancels.lock().unwrap().is_empty());
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    tokio::time::advance(Duration::from_secs(600)).await;
     let run = start(
         handler.module.stop_sessions(),
         chat(),
@@ -719,26 +804,15 @@ async fn stop_session_omits_display_items_but_stops_every_selected_stage() {
 async fn stop_session_does_not_cancel_a_send_whose_run_id_arrives_after_the_budget() {
     let handler = handler();
     bind(&handler, 1, &chat(), Some(TOOL_ROLE)).await;
-    let (active, started) = tokio::sync::oneshot::channel();
-    let (resume, id_arrived) = tokio::sync::oneshot::channel();
-    let run = tokio::spawn({
-        let sessions = handler.module.stop_sessions().clone();
-        async move {
-            sessions
-                .track(&chat(), Kind::Summary, None, async {
-                    let reading = crate::stop_session::Reading::start().unwrap().unwrap();
-                    active.send(()).unwrap();
-                    id_arrived.await.unwrap();
-                    reading.named("late-ID");
-                    assert!(
-                        reading.deadline().is_none(),
-                        "do not cancel after the request has answered"
-                    );
-                })
-                .await;
-        }
-    });
-    started.await.unwrap();
+    let runner = Runner::new("late-ID", ReplyMode::Late);
+    let run = launch(
+        handler.module.stop_sessions(),
+        chat(),
+        Some(Kind::Summary),
+        SendKind::TurnOne,
+        runner.clone(),
+    );
+    runner.sent.notified().await;
     let start = tokio::time::Instant::now();
     let reply = stop(&handler, 1, "stop-pending").await;
     assert_eq!(start.elapsed(), Duration::from_secs(5));
@@ -746,9 +820,132 @@ async fn stop_session_does_not_cancel_a_send_whose_run_id_arrives_after_the_budg
         serde_json::to_value(&reply).unwrap(),
         serde_json::from_slice::<Value>(sample!("reply-pending.json")).unwrap()
     );
-    resume.send(()).unwrap();
+    runner.send_release.notify_one();
+    runner.read.notified().await;
+    tokio::task::yield_now().await;
+    assert!(runner.cancels.lock().unwrap().is_empty());
+    runner.result_release.notify_one();
     run.await.unwrap();
+    assert!(runner.cancels.lock().unwrap().is_empty());
     assert_eq!(stop(&handler, 1, "stop-pending").await, reply);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_withdraws_queued_work_and_ends_resend_waits() {
+    for (mode, expected_sends, confirmed) in [
+        (ReplyMode::Queued, 1, true),
+        (ReplyMode::LostReplay, 2, true),
+        (ReplyMode::UnknownSend, 1, false),
+    ] {
+        let handler = handler();
+        bind(&handler, 1, &chat(), Some(TOOL_ROLE)).await;
+        let runner = Runner::new("never-named", mode);
+        let run = launch(
+            handler.module.stop_sessions(),
+            chat(),
+            Some(Kind::Summary),
+            SendKind::TurnOne,
+            runner.clone(),
+        );
+        while runner.sends.load(Ordering::SeqCst) < expected_sends {
+            runner.sent.notified().await;
+        }
+        let requested = tokio::time::Instant::now();
+        let reply = stop(&handler, 1, "stop-queued").await;
+        assert_eq!(
+            requested.elapsed(),
+            Duration::ZERO,
+            "do not wait for another resend"
+        );
+        let expected = if confirmed {
+            sample!("reply-summary-without-id.json").as_slice()
+        } else {
+            sample!("reply-pending.json").as_slice()
+        };
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            serde_json::from_slice::<Value>(expected).unwrap()
+        );
+        run.await.unwrap();
+        let withdrawals = runner.withdrawals.lock().unwrap();
+        if confirmed {
+            assert_eq!(*withdrawals, ["queued-1"]);
+        } else {
+            assert!(withdrawals.is_empty());
+        }
+        assert_eq!(runner.sends.load(Ordering::SeqCst), expected_sends);
+        assert!(runner.cancels.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_lists_tracked_summary_before_its_first_send() {
+    let handler = handler();
+    bind(&handler, 1, &chat(), Some(TOOL_ROLE)).await;
+    let runner = Runner::new("not-yet-sent", ReplyMode::Preparing);
+    let run = launch(
+        handler.module.stop_sessions(),
+        chat(),
+        Some(Kind::Summary),
+        SendKind::TurnOne,
+        runner.clone(),
+    );
+    runner.sent.notified().await;
+    let reply = stop(&handler, 1, "stop-preparation").await;
+    assert_eq!(
+        serde_json::to_value(reply).unwrap(),
+        serde_json::from_slice::<Value>(sample!("reply-summary-without-id.json")).unwrap()
+    );
+    runner.send_release.notify_one();
+    run.await.unwrap();
+    assert_eq!(runner.sends.load(Ordering::SeqCst), 0);
+    assert!(runner.cancels.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_warns_once_per_unconfirmed_run_and_keeps_diagnostics_private() {
+    let capture = crate::test_log::capture();
+    let handler = handler();
+    bind(&handler, 1, &chat(), Some(TOOL_ROLE)).await;
+    let mut tasks = Vec::new();
+    for (id, mode) in [
+        ("refused-id", ReplyMode::Refuse),
+        ("silent-id", ReplyMode::Silent),
+        ("ok-id", ReplyMode::Cancel),
+    ] {
+        tasks.push(
+            start(
+                handler.module.stop_sessions(),
+                chat(),
+                Some(Kind::Summary),
+                SendKind::TurnOne,
+                Runner::new(id, mode),
+            )
+            .await,
+        );
+    }
+    let first = stop(&handler, 1, "stop-logging").await;
+    assert_eq!(stop(&handler, 1, "stop-logging").await, first);
+    for task in tasks {
+        task.await.unwrap();
+    }
+    let log = capture.text();
+    let warnings: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("session stop could not confirm cancellation"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{log}");
+    for (warning, id) in warnings.iter().zip(["refused-id", "silent-id"]) {
+        assert!(
+            warning.contains("WARN")
+                && warning.contains("stop-logging")
+                && warning.contains(id)
+                && warning.contains("could_not_stop"),
+            "{warning}"
+        );
+    }
+    assert!(!log.contains("private runner diagnostic"));
+    assert!(!log.contains("private chat text"));
 }
 
 #[tokio::test]
@@ -856,6 +1053,10 @@ fn stop_session_sample_bodies_match_sha256sums() {
         ("reply-pending.json", sample!("reply-pending.json")),
         ("reply-refused.json", sample!("reply-refused.json")),
         ("reply-stopped.json", sample!("reply-stopped.json")),
+        (
+            "reply-summary-without-id.json",
+            sample!("reply-summary-without-id.json"),
+        ),
         ("reply-unconfirmed.json", sample!("reply-unconfirmed.json")),
         ("request-call-key.json", sample!("request-call-key.json")),
         (

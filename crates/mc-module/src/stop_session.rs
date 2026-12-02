@@ -13,7 +13,8 @@ use tokio::time::{timeout_at, Instant};
 
 const BUDGET: Duration = Duration::from_secs(5);
 const STAGE_REST: Duration = Duration::from_secs(5 * 60);
-const REMEMBERED: usize = 8;
+const REPLY_WINDOW: Duration = Duration::from_secs(10 * 60);
+const REMEMBERED: usize = 256;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -54,6 +55,16 @@ pub(crate) enum Outcome {
     Unconfirmed,
 }
 
+impl Outcome {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stopped => outcomes::STOPPED,
+            Self::Finished => outcomes::ALREADY_FINISHED,
+            Self::Refused | Self::Unconfirmed => outcomes::COULD_NOT_STOP,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Sessions(Mutex<State>);
 
@@ -64,16 +75,32 @@ struct State {
     next: u64,
     active: BTreeMap<u64, Entry>,
     resting: HashMap<String, Rest>,
-    replies: HashMap<SessionRef, VecDeque<(String, Answer)>>,
+    replies: HashMap<SessionRef, VecDeque<CachedAnswer>>,
+    reaping_replies: bool,
+    memory_jobs: HashMap<u64, JobState>,
+}
+
+struct CachedAnswer {
+    request_id: String,
+    ticket: u64,
+    answer: Answer,
+    expires: Option<Instant>,
+}
+
+struct JobState {
+    owner: SessionRef,
+    stopped_owners: HashSet<SessionRef>,
 }
 
 struct Entry {
     owner: SessionRef,
     kind: Kind,
     stage: Option<(String, Vec<i64>)>,
+    memory_job: Option<u64>,
     run: Option<Arc<Run>>,
-    stop: bool,
-    between_runs: watch::Sender<Option<Outcome>>,
+    stop: Option<Instant>,
+    /// Unlike `stop`, this says the stop actually interrupted the work.
+    stopped_work: bool,
 }
 
 struct Rest {
@@ -84,6 +111,22 @@ struct Rest {
 impl State {
     fn expire_rests(&mut self, now: Instant) {
         self.resting.retain(|_, rest| now < rest.until);
+    }
+
+    fn expire_replies(&mut self, now: Instant) -> Option<Instant> {
+        let mut next = None;
+        self.replies.retain(|_, replies| {
+            replies.retain(|reply| match reply.expires {
+                Some(at) if now >= at => false,
+                Some(at) => {
+                    next = Some(next.map_or(at, |next: Instant| next.min(at)));
+                    true
+                }
+                None => true,
+            });
+            !replies.is_empty()
+        });
+        next
     }
 }
 
@@ -98,11 +141,41 @@ struct Work {
 
 impl Drop for Work {
     fn drop(&mut self) {
-        if let Some(entry) = self.sessions.0.lock().unwrap().active.remove(&self.id) {
-            if entry.between_runs.borrow().is_none() {
-                entry.between_runs.send_replace(Some(Outcome::Finished));
-            }
-        }
+        self.sessions.0.lock().unwrap().active.remove(&self.id);
+    }
+}
+
+/// A turn-two invocation can recover work for several owners. Its own
+/// owner is suppressible before it actually starts preparing a fresh step,
+/// but the dormant job is not a stop item.
+pub(crate) struct MemoryJob {
+    sessions: Arc<Sessions>,
+    id: u64,
+}
+
+impl Drop for MemoryJob {
+    fn drop(&mut self) {
+        self.sessions.0.lock().unwrap().memory_jobs.remove(&self.id);
+    }
+}
+
+impl MemoryJob {
+    pub(crate) fn suppresses(&self, owner: &SessionRef) -> bool {
+        self.sessions.0.lock().unwrap().memory_jobs[&self.id]
+            .stopped_owners
+            .contains(owner)
+    }
+
+    pub(crate) async fn track<T>(
+        &self,
+        owner: &SessionRef,
+        stage: Option<(String, Vec<i64>)>,
+        work: impl Future<Output = T>,
+    ) -> Option<T> {
+        let registration = self
+            .sessions
+            .register(owner, Kind::MemoryStep, stage, Some(self.id))?;
+        Some(WORK.scope(registration, work).await)
     }
 }
 
@@ -114,31 +187,58 @@ impl Sessions {
         stage: Option<(String, Vec<i64>)>,
         work: impl Future<Output = T>,
     ) -> T {
-        let id = {
-            let mut state = self.0.lock().unwrap();
-            let id = state.next;
-            state.next += 1;
-            state.active.insert(
-                id,
-                Entry {
-                    owner: owner.clone(),
-                    kind,
-                    stage,
-                    run: None,
-                    stop: false,
-                    between_runs: watch::channel(None).0,
-                },
-            );
-            id
-        };
-        WORK.scope(
-            Work {
-                sessions: self.clone(),
-                id,
+        let registration = self
+            .register(owner, kind, stage, None)
+            .expect("standalone work registers");
+        WORK.scope(registration, work).await
+    }
+
+    fn register(
+        self: &Arc<Self>,
+        owner: &SessionRef,
+        kind: Kind,
+        stage: Option<(String, Vec<i64>)>,
+        memory_job: Option<u64>,
+    ) -> Option<Work> {
+        let mut state = self.0.lock().unwrap();
+        if memory_job.is_some_and(|job| state.memory_jobs[&job].stopped_owners.contains(owner)) {
+            return None;
+        }
+        let id = state.next;
+        state.next += 1;
+        state.active.insert(
+            id,
+            Entry {
+                owner: owner.clone(),
+                kind,
+                stage,
+                memory_job,
+                run: None,
+                stop: None,
+                stopped_work: false,
             },
-            work,
-        )
-        .await
+        );
+        Some(Work {
+            sessions: self.clone(),
+            id,
+        })
+    }
+
+    pub(crate) fn memory_job(self: &Arc<Self>, owner: &SessionRef) -> MemoryJob {
+        let mut state = self.0.lock().unwrap();
+        let id = state.next;
+        state.next += 1;
+        state.memory_jobs.insert(
+            id,
+            JobState {
+                owner: owner.clone(),
+                stopped_owners: HashSet::new(),
+            },
+        );
+        MemoryJob {
+            sessions: self.clone(),
+            id,
+        }
     }
 
     pub(crate) fn stage_resting(&self, stage: &str) -> bool {
@@ -158,7 +258,7 @@ impl Sessions {
     }
 
     pub(crate) async fn stop(
-        &self,
+        self: &Arc<Self>,
         owner: SessionRef,
         request_id: String,
     ) -> Arc<StopSessionReply> {
@@ -172,26 +272,42 @@ impl Sessions {
         reply
     }
 
-    fn admit(&self, owner: SessionRef, request_id: String) -> Answer {
+    fn admit(self: &Arc<Self>, owner: SessionRef, request_id: String) -> Answer {
         let mut state = self.0.lock().unwrap();
+        let now = Instant::now();
+        state.expire_replies(now);
+        let ticket = state.next;
+        state.next += 1;
         let replies = state.replies.entry(owner.clone()).or_default();
-        if let Some((_, answer)) = replies.iter().find(|(id, _)| id == &request_id) {
-            return answer.clone();
+        if let Some(reply) = replies.iter().find(|reply| reply.request_id == request_id) {
+            return reply.answer.clone();
         }
         let (publish, answer) = watch::channel(None);
-        replies.push_back((request_id.clone(), answer.clone()));
+        replies.push_back(CachedAnswer {
+            request_id: request_id.clone(),
+            ticket,
+            answer: answer.clone(),
+            expires: None,
+        });
         if replies.len() > REMEMBERED {
             replies.pop_front();
+            tracing::warn!(runner = %owner.runner, harness = %owner.harness, session = %owner.session,
+                "ck-mc: session stop reply history reached its safety limit");
         }
 
         // Register each stop under the same lock that publishes run IDs. No
         // later run can join this snapshot, even while the reply is pending.
-        let now = Instant::now();
         let deadline = now + BUDGET;
         state.expire_rests(now);
         let State {
-            active, resting, ..
+            active,
+            resting,
+            memory_jobs,
+            ..
         } = &mut *state;
+        for job in memory_jobs.values_mut().filter(|job| job.owner == owner) {
+            job.stopped_owners.insert(owner.clone());
+        }
         let mut targets = Vec::new();
         for entry in active.values_mut().filter(|entry| entry.owner == owner) {
             if let Some((stage, facts)) = &entry.stage {
@@ -207,7 +323,10 @@ impl Sessions {
                         facts: facts.clone(),
                     },
                 );
-                entry.stop = true;
+            }
+            entry.stop.get_or_insert(now);
+            if let Some(job) = entry.memory_job.and_then(|id| memory_jobs.get_mut(&id)) {
+                job.stopped_owners.insert(owner.clone());
             }
             if let Some(run) = &entry.run {
                 run.deadline.send_if_modified(|previous| {
@@ -218,26 +337,46 @@ impl Sessions {
                         false
                     }
                 });
-                targets.push((entry.kind, Some(run.clone()), run.outcome.subscribe()));
-            } else if entry.stage.is_some() {
-                targets.push((entry.kind, None, entry.between_runs.subscribe()));
+                targets.push((entry.kind, Some(run.clone())));
+            } else {
+                entry.stopped_work = true;
+                targets.push((entry.kind, None));
             }
         }
         drop(state);
         // The first answer remains replayable even if that route closes
         // while the parallel model readers are still collecting their ACKs.
+        let sessions = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut counts = [0; 3];
             let mut results = Vec::with_capacity(targets.len());
-            for (kind, run, mut answer) in targets {
-                let outcome = timeout_at(deadline, answer.wait_for(Option::is_some))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .and_then(|value| *value)
-                    .unwrap_or(Outcome::Unconfirmed);
+            for (kind, run) in targets {
+                let (id, outcome) = if let Some(run) = run {
+                    let mut answer = run.outcome.subscribe();
+                    let outcome = timeout_at(deadline, answer.wait_for(Option::is_some))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|value| *value)
+                        .unwrap_or(Outcome::Unconfirmed);
+                    let id = run.id.lock().unwrap().clone();
+                    if matches!(outcome, Outcome::Refused | Outcome::Unconfirmed) {
+                        let cancellation = if outcome == Outcome::Refused {
+                            "refused"
+                        } else {
+                            "unconfirmed"
+                        };
+                        let submission = run.submission.lock().unwrap().clone();
+                        tracing::warn!(%request_id, runner = %owner.runner, harness = %owner.harness,
+                            session = %owner.session, run_id = id.as_deref(), submission_id = submission.as_deref(),
+                            outcome = outcome.name(), cancellation,
+                            "ck-mc: session stop could not confirm cancellation");
+                    }
+                    (id, outcome)
+                } else {
+                    (None, Outcome::Stopped)
+                };
                 counts[kind as usize] += 1;
-                let id = run.and_then(|run| run.id.lock().unwrap().clone());
                 results.push(kind.item(id, outcome));
             }
             tracing::info!(%request_id, summary = counts[0], memory_step = counts[1],
@@ -251,14 +390,53 @@ impl Sessions {
             } else {
                 reply.with_more(more as u64)
             };
+            if let Some(sessions) = sessions.upgrade() {
+                sessions.keep_reply(&owner, ticket);
+            }
             publish.send_replace(Some(Arc::new(reply)));
         });
         answer
+    }
+
+    fn keep_reply(self: &Arc<Self>, owner: &SessionRef, ticket: u64) {
+        let mut state = self.0.lock().unwrap();
+        let Some(reply) = state
+            .replies
+            .get_mut(owner)
+            .and_then(|replies| replies.iter_mut().find(|reply| reply.ticket == ticket))
+        else {
+            return;
+        };
+        let expires = Instant::now() + REPLY_WINDOW;
+        reply.expires = Some(expires);
+        // Every newly completed reply expires no earlier than the existing
+        // ones. One timer can sleep until the next expiry without wakeups.
+        if state.reaping_replies {
+            return;
+        }
+        state.reaping_replies = true;
+        let sessions = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut next = expires;
+            loop {
+                tokio::time::sleep_until(next).await;
+                let Some(sessions) = sessions.upgrade() else {
+                    break;
+                };
+                let mut state = sessions.0.lock().unwrap();
+                let Some(at) = state.expire_replies(Instant::now()) else {
+                    state.reaping_replies = false;
+                    break;
+                };
+                next = at;
+            }
+        });
     }
 }
 
 struct Run {
     id: Mutex<Option<String>>,
+    submission: Mutex<Option<String>>,
     deadline: watch::Sender<Option<Instant>>,
     outcome: watch::Sender<Option<Outcome>>,
 }
@@ -277,12 +455,13 @@ impl Reading {
         WORK.try_with(|work| {
             let mut state = work.sessions.0.lock().unwrap();
             let entry = state.active.get_mut(&work.id).expect("tracked worker");
-            if entry.stop {
-                entry.between_runs.send_replace(Some(Outcome::Stopped));
+            if entry.stop.is_some() {
+                entry.stopped_work = true;
                 return Err(());
             }
             let run = Arc::new(Run {
                 id: Mutex::new(None),
+                submission: Mutex::new(None),
                 deadline: watch::channel(None).0,
                 outcome: watch::channel(None).0,
             });
@@ -308,6 +487,10 @@ impl Reading {
             self.run.deadline.send_replace(None);
         }
         *self.run.id.lock().unwrap() = Some(id.to_owned());
+    }
+
+    pub(crate) fn queued(&self, submission: &str) {
+        *self.run.submission.lock().unwrap() = Some(submission.to_owned());
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
@@ -336,7 +519,7 @@ impl Reading {
             .active
             .get_mut(&self.work_id)
         {
-            entry.stop = true;
+            entry.stopped_work = true;
         }
     }
 
@@ -370,12 +553,67 @@ impl Drop for Reading {
 
 pub(crate) fn stopping() -> bool {
     WORK.try_with(|work| {
-        let state = work.sessions.0.lock().unwrap();
-        let entry = state.active.get(&work.id).expect("tracked worker");
-        if entry.stop && entry.stage.is_some() && entry.between_runs.borrow().is_none() {
-            entry.between_runs.send_replace(Some(Outcome::Stopped));
-        }
-        entry.stop
+        let mut state = work.sessions.0.lock().unwrap();
+        let entry = state.active.get_mut(&work.id).expect("tracked worker");
+        entry.stopped_work |= entry.stop.is_some();
+        entry.stop.is_some()
     })
     .unwrap_or(false)
+}
+
+pub(crate) fn was_stopped() -> bool {
+    WORK.try_with(|work| work.sessions.0.lock().unwrap().active[&work.id].stopped_work)
+        .unwrap_or(false)
+}
+
+/// Fresh preparation starts before there is a stage key. Once the store
+/// reserves its facts, keep the same stop item and cover those facts if the
+/// preparation was stopped while the reservation was being made.
+pub(crate) fn prepared_stage(stage: String, facts: Vec<i64>) {
+    let _ = WORK.try_with(|work| {
+        let mut state = work.sessions.0.lock().unwrap();
+        let entry = state.active.get_mut(&work.id).expect("tracked worker");
+        let stopped_at = entry.stop;
+        entry.stage = Some((stage.clone(), facts.clone()));
+        if let Some(at) = stopped_at {
+            state.resting.entry(stage).or_insert(Rest {
+                until: at + STAGE_REST,
+                facts,
+            });
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_session_reaps_a_thousand_idle_chat_keys_without_another_request() {
+        let sessions = Arc::new(Sessions::default());
+        for id in 0..1000 {
+            let owner = SessionRef::new("runner", "app", id.to_string());
+            sessions.stop(owner, "request".into()).await;
+        }
+        assert_eq!(sessions.0.lock().unwrap().replies.len(), 1000);
+        tokio::time::advance(Duration::from_secs(599)).await;
+        assert_eq!(sessions.0.lock().unwrap().replies.len(), 1000);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(sessions.0.lock().unwrap().replies.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_session_safety_cap_evicts_only_the_oldest_request() {
+        let sessions = Arc::new(Sessions::default());
+        let owner = SessionRef::new("runner", "app", "chat");
+        for id in 0..=256 {
+            sessions.stop(owner.clone(), id.to_string()).await;
+        }
+        let state = sessions.0.lock().unwrap();
+        let replies = &state.replies[&owner];
+        assert_eq!(replies.len(), 256);
+        assert_eq!(replies.front().unwrap().request_id, "1");
+        assert_eq!(replies.back().unwrap().request_id, "256");
+    }
 }

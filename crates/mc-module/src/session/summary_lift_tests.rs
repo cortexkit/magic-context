@@ -134,10 +134,12 @@ async fn stop_session_summary_leaves_the_deadline_allowance_and_next_eligible_pa
             );
         }
         let result = work.await.unwrap();
-        assert!(
-            matches!(&result, Err(run::SummaryError::Failed(_))),
-            "{result:?}"
-        );
+        match (&result, stop) {
+            (Err(run::SummaryError::SessionStopped(error)), true)
+                if matches!(error.as_ref(), run::SummaryError::Failed(_)) => {}
+            (Err(run::SummaryError::Failed(_)), false) => {}
+            _ => panic!("unexpected summary result: {result:?}"),
+        }
         assert_eq!(*runner.cancels.lock().unwrap(), ["run"]);
         assert_eq!(
             runner.sends.lock().unwrap().len(),
@@ -147,7 +149,10 @@ async fn stop_session_summary_leaves_the_deadline_allowance_and_next_eligible_pa
         session
             .summary_finished(&client, &settings, result, now_ms())
             .await;
-        assert_eq!(session.app.failures, 1);
+        assert_eq!(session.app.failures, u64::from(!stop));
+        assert_eq!(session.app.failures_since_success, u64::from(!stop));
+        assert_eq!(session.app.last_error_at_ms.is_some(), !stop);
+        assert_eq!(session.app.last_error.is_some(), !stop);
         assert_eq!(session.drain.failure_at, session.clock());
         assert_eq!(session.drain.spent, spent);
         assert_eq!(session.floor_lifted_for.as_deref(), Some("previous-prompt"));

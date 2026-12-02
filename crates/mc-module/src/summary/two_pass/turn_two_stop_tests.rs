@@ -81,9 +81,165 @@ fn other_publication(db: &ContextDb, job: &Job) -> Job {
     other.continuation.child.session.session = "other-summary".into();
     db.with_connection(|conn| conn.execute(
         "INSERT INTO memory_publications(publication_id, project_path, source_session_id, commit_order, committed_at)
-         VALUES (?1, 'project', 'other', 2, 0)", [&other.continuation.publication_id],
+         SELECT ?1, 'project', 'other', MAX(commit_order) + 1, 0 FROM memory_publications", [&other.continuation.publication_id],
     )).unwrap();
     other
+}
+
+fn candidate(db: &ContextDb, job: &Job, content: &str) -> i64 {
+    db.with_connection(|conn| {
+        conn.execute("INSERT INTO memory_pending_facts(project_path, publication_id, fact_index, category, content) VALUES ('project', ?1, 0, 'CONSTRAINTS', ?2)", params![job.continuation.publication_id, content])?;
+        Ok::<i64, rusqlite::Error>(conn.last_insert_rowid())
+    }).unwrap()
+}
+
+async fn reserve_for_recovery(db: &ContextDb, job: &Job, order: i64) -> String {
+    let facts = turn_facts(db, job).unwrap();
+    let reserved = prepare(db, job, &Carrier::of(job), &facts, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_stage_attempts SET started_at = ?1 WHERE stage_key = ?2",
+            params![order, reserved.stage],
+        )
+    })
+    .unwrap();
+    reserved.stage
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_suppresses_b_fresh_send_while_b_recovers_a_without_touching_a() {
+    let (_dir, db, a) = store_with_candidates();
+    let db = Arc::new(db);
+    let staged = reserve_for_recovery(&db, &a, 1).await;
+    let b = other_publication(&db, &a);
+    let b_fact = candidate(
+        &db,
+        &b,
+        "The other chat's candidate waits for its own turn.",
+    );
+    let mut runner = Client::new(
+        vec![active()],
+        vec![new_reply(&[1, 2]), new_reply(&[b_fact])],
+    );
+    runner.hold_result = true;
+    let (runner, sessions) = (Arc::new(runner), Arc::new(Sessions::default()));
+    let mut work = tokio::spawn({
+        let (db, runner, sessions, b) = (db.clone(), runner.clone(), sessions.clone(), b.clone());
+        async move { run_tracked(runner.as_ref(), &db, &b, sessions).await }
+    });
+    tokio::select! {
+        () = runner.read_started.notified() => {},
+        result = &mut work => panic!("expected reattachment, got {result:?}"),
+    }
+    assert_eq!(runner.sends.lock().unwrap()[0].1.send_id, staged);
+    assert!(sessions
+        .stop(b.owner.clone(), "stop-b".into())
+        .await
+        .items
+        .is_empty());
+    runner.result_release.notify_one();
+    tokio::select! {
+        outcome = &mut work => assert_eq!(outcome.unwrap(), Outcome::NothingToSend),
+        () = runner.read_started.notified() => panic!("the stopped job started another send"),
+    }
+    assert_eq!(runner.sends.lock().unwrap().len(), 1);
+    assert!(runner.cancels.lock().unwrap().is_empty());
+    assert_eq!(
+        ledger(&db).0,
+        [
+            ("applied".into(), 0, None),
+            ("applied".into(), 0, None),
+            ("retryable".into(), 0, None)
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_lists_b_when_its_fresh_memory_step_is_preparing() {
+    let (_dir, db, mut b) = store_with_candidates();
+    b.authority = Some(super::super::workspace_tests::authority(Some(
+        "stop-session-preparation-fixture",
+    )));
+    let mut runner = Client::new(vec![active()], vec![new_reply(&[1, 2])]);
+    runner.hold_workspace = true;
+    let (db, runner, sessions) = (
+        Arc::new(db),
+        Arc::new(runner),
+        Arc::new(Sessions::default()),
+    );
+    let mut work = tokio::spawn({
+        let (db, runner, sessions, b) = (db.clone(), runner.clone(), sessions.clone(), b.clone());
+        async move { run_tracked(runner.as_ref(), &db, &b, sessions).await }
+    });
+    tokio::select! {
+        () = runner.workspace_started.notified() => {},
+        result = &mut work => panic!("expected preparation, got {result:?}"),
+    }
+    let reply = sessions
+        .stop(b.owner.clone(), "stop-preparation".into())
+        .await;
+    assert_eq!(reply.items.len(), 1);
+    assert_eq!(reply.items[0].kind, "memory_step");
+    assert_eq!(reply.items[0].outcome, "stopped");
+    assert!(reply.items[0].id.is_none());
+    runner.workspace_release.notify_one();
+    assert_eq!(work.await.unwrap(), Outcome::Stopped);
+    assert!(runner.sends.lock().unwrap().is_empty());
+    assert_eq!(ledger(&db), (untouched(), vec![]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_stops_later_a_stages_in_b_job_but_b_can_still_send() {
+    let (_dir, db, a) = store_with_candidates();
+    let db = Arc::new(db);
+    let first = reserve_for_recovery(&db, &a, 1).await;
+    let mut later_a = other_publication(&db, &a);
+    later_a.owner = a.owner.clone();
+    let next_a = candidate(&db, &later_a, "Later fact for the same owner.");
+    let second = reserve_for_recovery(&db, &later_a, 2).await;
+    let b = other_publication(&db, &later_a);
+    let b_fact = candidate(&db, &b, "The other chat still files this fact.");
+    let (runner, sessions) = (
+        cancellable(vec![active_run(), new_reply(&[b_fact])]),
+        Arc::new(Sessions::default()),
+    );
+    let mut work = tokio::spawn({
+        let (db, runner, sessions) = (db.clone(), runner.clone(), sessions.clone());
+        async move { run_tracked(runner.as_ref(), &db, &b, sessions).await }
+    });
+    waiting_for(&runner, 1, &mut work).await;
+    assert_eq!(runner.sends.lock().unwrap()[0].1.send_id, first);
+    let reply = sessions.stop(a.owner.clone(), "stop-a".into()).await;
+    assert_eq!(reply.items.len(), 1);
+    assert_eq!(reply.items[0].outcome, "stopped");
+    assert_eq!(work.await.unwrap(), Outcome::Resolved);
+    let sends = runner.sends.lock().unwrap();
+    assert_eq!(sends.len(), 2);
+    assert_ne!(sends[1].1.send_id, second);
+    assert_eq!(sends[1].0.session.session, "other-summary");
+    assert_eq!(
+        ledger(&db).0[(next_a - 1) as usize],
+        ("in_flight".into(), 0, Some(second))
+    );
+    assert_eq!(
+        ledger(&db).0[(b_fact - 1) as usize],
+        ("applied".into(), 0, None)
+    );
+    assert_eq!(fact_reason(&db, 1).as_deref(), Some("stopped"));
+}
+
+fn fact_reason(db: &ContextDb, id: i64) -> Option<String> {
+    db.with_connection(|conn| {
+        conn.query_row(
+            "SELECT reason FROM memory_pending_facts WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+    })
+    .unwrap()
 }
 
 #[tokio::test(start_paused = true)]
@@ -291,6 +447,24 @@ async fn stop_session_reservation_rechecks_facts_selected_before_the_rest() {
     let (_dir, db, job) = store_with_candidates();
     let selected = turn_facts(&db, &job).unwrap();
     assert_eq!(selected.len(), 2);
+    let prompt_facts = selected
+        .iter()
+        .map(|fact| {
+            (
+                fact.id,
+                PromptFact {
+                    fact_id: fact.id,
+                    category: fact.category.clone(),
+                    content: fact.content.clone(),
+                    source_session_id: job.owner.session.clone(),
+                    anchor_known: fact.anchor_known,
+                    backlog: false,
+                    blocks: vec![],
+                    neighbours: vec![],
+                },
+            )
+        })
+        .collect();
     let sessions = Arc::new(Sessions::default());
     rest_facts(
         &sessions,
@@ -308,7 +482,7 @@ async fn stop_session_reservation_rechecks_facts_selected_before_the_rest() {
                         &job,
                         &Carrier::of(&job),
                         &selected,
-                        &BTreeMap::new(),
+                        &prompt_facts,
                         false,
                         None,
                     )
@@ -318,6 +492,63 @@ async fn stop_session_reservation_rechecks_facts_selected_before_the_rest() {
             assert_eq!(ledger(&db), (untouched(), vec![]));
         })
         .await;
+}
+
+#[tokio::test]
+async fn stop_session_fresh_send_while_recovery_holds_the_new_stage() {
+    let (_dir, db, job) = store_with_candidates();
+    let stage = json!([job.project, job.continuation.publication_id, 1, STAGE]).to_string();
+    let claimant = Working::claim(&db, &stage).unwrap();
+    let runner = Client::new(vec![active()], vec![new_reply(&[1, 2])]);
+    assert_eq!(send(&runner, &db, &job).await.unwrap(), Outcome::InFlight);
+    assert!(runner.sends.lock().unwrap().is_empty());
+    assert_eq!(
+        ledger(&db),
+        (
+            vec![("in_flight".into(), 0, Some(stage)); 2],
+            vec!["reserved".into()]
+        )
+    );
+    drop(claimant);
+    assert_eq!(recover(&runner, &db, &job).await.unwrap(), None);
+    assert_recovery_applied_once(&db);
+}
+
+#[tokio::test]
+async fn stop_session_stage_claim_releases_on_future_drop_or_panic() {
+    for panic_worker in [false, true] {
+        let (_dir, db, job) = store_with_candidates();
+        let db = Arc::new(db);
+        let facts = turn_facts(&db, &job).unwrap();
+        let reserved = prepare(&db, &job, &Carrier::of(&job), &facts, None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let (claimed, waiting) = tokio::sync::oneshot::channel();
+        let (unwind, release) = tokio::sync::oneshot::channel();
+        let worker = tokio::spawn({
+            let db = db.clone();
+            let stage = reserved.stage.clone();
+            async move {
+                let _claim = Working::claim(&db, &stage).unwrap();
+                claimed.send(()).unwrap();
+                release.await.unwrap();
+                panic!("claimant panicked");
+            }
+        });
+        waiting.await.unwrap();
+        assert!(Working::claim(&db, &reserved.stage).is_none());
+        if panic_worker {
+            unwind.send(()).unwrap();
+        } else {
+            worker.abort();
+        }
+        assert_eq!(worker.await.unwrap_err().is_panic(), panic_worker);
+        let runner = Client::new(vec![active()], vec![new_reply(&[1, 2])]);
+        assert_eq!(recover(&runner, &db, &job).await.unwrap(), None);
+        assert_eq!(runner.sends.lock().unwrap().len(), 1);
+        assert_recovery_applied_once(&db);
+    }
 }
 
 #[tokio::test]
@@ -449,6 +680,7 @@ async fn stop_session_fact_check_retries_like_deadline_without_reapplying_the_fi
     );
     assert_eq!(*deadline.cancels.lock().unwrap(), ["run"]);
     assert_check_charged_at_deadline(&base);
+    assert_eq!(fact_reason(&base, 2).as_deref(), Some("check_transport"));
 
     let (_dir, db, original) = check_fixture();
     let db = Arc::new(db);
@@ -479,6 +711,7 @@ async fn stop_session_fact_check_retries_like_deadline_without_reapplying_the_fi
         "no next check in the stopped stage"
     );
     assert_check_charged_at_deadline(&db);
+    assert_eq!(fact_reason(&db, 2).as_deref(), Some("stopped"));
 
     let baseline_next = passing_checks();
     assert_eq!(
@@ -503,6 +736,53 @@ async fn stop_session_fact_check_retries_like_deadline_without_reapplying_the_fi
         run_tracked(&next, &db, &original, sessions).await,
         Outcome::NothingToSend
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_stopped_memory_send_uses_the_same_last_attempt_limit() {
+    let (_dir, db, job) = store_with_candidates();
+    let db = Arc::new(db);
+    db.with_connection(|conn| {
+        conn.execute(
+            "UPDATE memory_pending_facts SET fact_attempts = ?1",
+            [MAX_STAGE2_ATTEMPTS - 1],
+        )
+    })
+    .unwrap();
+    let (runner, sessions) = (
+        cancellable(vec![active_run()]),
+        Arc::new(Sessions::default()),
+    );
+    let mut work = tokio::spawn({
+        let (db, runner, sessions, job) =
+            (db.clone(), runner.clone(), sessions.clone(), job.clone());
+        async move { run_tracked(runner.as_ref(), &db, &job, sessions).await }
+    });
+    waiting_for(&runner, 1, &mut work).await;
+    assert_eq!(
+        sessions
+            .stop(job.owner.clone(), "stop-final-attempt".into())
+            .await
+            .items[0]
+            .outcome,
+        "stopped"
+    );
+    assert_eq!(work.await.unwrap(), Outcome::Stopped);
+    assert_eq!(
+        ledger(&db),
+        (
+            vec![("decided_pending".into(), MAX_STAGE2_ATTEMPTS, None); 2],
+            vec!["transport_failed".into()]
+        )
+    );
+    for id in [1, 2] {
+        assert_eq!(fact_reason(&db, id).as_deref(), Some("stopped"));
+    }
+    assert_eq!(
+        run(runner.as_ref(), &db, &job).await,
+        Outcome::NothingToSend
+    );
+    assert_eq!(runner.sends.lock().unwrap().len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

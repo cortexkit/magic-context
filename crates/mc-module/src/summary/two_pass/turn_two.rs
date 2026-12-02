@@ -52,7 +52,7 @@ use super::text::{
 };
 use crate::client::{Child, RunnerClient};
 use crate::context_db::ContextDb;
-use crate::stop_session::{self, Kind, Sessions};
+use crate::stop_session::{self, Kind, MemoryJob, Sessions};
 use crate::summary::account_wait::{AccountWait, SendKind};
 use crate::summary::prompts::WorkspaceRule;
 use crate::summary::run::{self, Continuation, Model, SummaryError};
@@ -76,6 +76,7 @@ const NEIGHBOUR_LIMIT: usize = 3;
 
 tokio::task_local! {
     static SESSION_STOPS: Arc<Sessions>;
+    static STOP_JOB: Arc<MemoryJob>;
 }
 
 async fn track_stage<T, E: From<String>>(
@@ -83,22 +84,24 @@ async fn track_stage<T, E: From<String>>(
     carrier: &Carrier,
     stage: &str,
     work: impl std::future::Future<Output = Result<T, E>>,
-) -> Result<T, E> {
+) -> Result<Option<T>, E> {
     let Ok(sessions) = SESSION_STOPS.try_with(Arc::clone) else {
-        return work.await;
+        return work.await.map(Some);
     };
     let facts = reserved_facts(db, stage)?
         .into_iter()
         .map(|fact| fact.id)
         .collect();
-    sessions
-        .track(
-            &carrier.owner_key(),
-            Kind::MemoryStep,
-            Some((stage.to_owned(), facts)),
-            work,
-        )
-        .await
+    let owner = carrier.owner_key();
+    let stage = Some((stage.to_owned(), facts));
+    if let Ok(job) = STOP_JOB.try_with(Arc::clone) {
+        job.track(&owner, stage, work).await.transpose()
+    } else {
+        sessions
+            .track(&owner, Kind::MemoryStep, stage, work)
+            .await
+            .map(Some)
+    }
 }
 /// One second turn to run.
 #[derive(Clone)]
@@ -124,6 +127,7 @@ pub struct Job {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Skipped(&'static str),
+    Stopped,
     NothingToSend,
     Resolved,
     /// A send or check outcome is unknown: its facts stay reserved for
@@ -383,6 +387,7 @@ impl Carrier {
             let error = match &result {
                 Ok(reply) if reply.length_capped => Some("output_limit"),
                 Ok(_) => None,
+                Err(_) if stop_session::was_stopped() => Some("stopped"),
                 Err(error) => Some(summary_error_class(error)),
             };
             let pass = if how.send == SendKind::FactCheck {
@@ -1908,7 +1913,10 @@ impl<C: RunnerClient> Resolver<'_, C> {
                         return Ok(Err(Stopped::AccountWait(wait)));
                     }
                     Err(error) => {
-                        tracing::warn!(%error, "ck-mc: turn two: check failed to send");
+                        let stopped = stop_session::was_stopped();
+                        if !stopped {
+                            tracing::warn!(%error, "ck-mc: turn two: check failed to send");
+                        }
                         self.db
                             .with_connection(|conn| {
                                 conn.execute(
@@ -1917,7 +1925,15 @@ impl<C: RunnerClient> Resolver<'_, C> {
                                 )
                             })
                             .map_err(|error| error.to_string())?;
-                        return Ok(Ok(Err(("check_transport".into(), true))));
+                        return Ok(Ok(Err((
+                            if stopped {
+                                "stopped"
+                            } else {
+                                "check_transport"
+                            }
+                            .into(),
+                            true,
+                        ))));
                     }
                 }
             }
@@ -1957,6 +1973,7 @@ fn person_wrote(block: &EvidenceBlock) -> bool {
 /// What a send reserved.
 pub(in crate::summary) struct Reserved {
     pub(in crate::summary) stage: String,
+    facts: Vec<i64>,
     pub(in crate::summary) prompt: String,
     scoring_only: bool,
 }
@@ -2100,8 +2117,9 @@ fn reserve(
     tx.commit()?;
     Ok(Some(Reserved {
         stage,
-        prompt: fitted.prompt,
         scoring_only: selected.is_empty(),
+        facts: selected.into_iter().collect(),
+        prompt: fitted.prompt,
     }))
 }
 
@@ -2236,6 +2254,15 @@ async fn recover_one<C: RunnerClient>(
         .with_connection(|conn| stage_row(conn, stage))
         .map_err(|error| Unrecovered::Unverified(error.to_string()))?
         .ok_or_else(|| Unrecovered::Unverified("the stage is gone".into()))?;
+    if let Some(runner) = row.carrier.strip_prefix("ck-mc:") {
+        let owner = SessionRef::new(runner, &row.harness, &row.session);
+        if STOP_JOB
+            .try_with(|job| job.suppresses(&owner))
+            .unwrap_or(false)
+        {
+            return Ok(None);
+        }
+    }
     if !row.request.is_object() {
         return Err(Unrecovered::Unverified(
             "the stage's request is not a JSON object".into(),
@@ -2255,7 +2282,7 @@ async fn recover_one<C: RunnerClient>(
     let give_up = |reason: &str, state: &str| {
         db.with_connection(|conn| charge_stage(conn, stage, reason, state))
             .map(|given_up| {
-                if given_up {
+                if given_up && !stop_session::was_stopped() {
                     tracing::warn!(%stage, %reason, "ck-mc: turn two: gave up a stage");
                 }
             })
@@ -2277,6 +2304,7 @@ async fn recover_one<C: RunnerClient>(
         reattach(client, db, job, stage, &row, carrier.clone(), give_up),
     )
     .await
+    .map(Option::flatten)
 }
 
 async fn reattach<C: RunnerClient>(
@@ -2319,21 +2347,40 @@ async fn reattach<C: RunnerClient>(
                 .map_err(|error| error.to_string())?,
             Err(SummaryError::AccountWait(wait) | SummaryError::NeverRan(wait)) => {
                 revoke_for_account(db, stage)?;
+                if stop_session::was_stopped() && carrier.owner_key() != job.owner {
+                    return Ok(None);
+                }
                 return Ok(Some(wait));
             }
             Err(SummaryError::Uncertain(error)) => {
-                tracing::warn!(%stage, %error, "ck-mc: turn two: reattaching a stage failed");
+                if !stop_session::was_stopped() {
+                    tracing::warn!(%stage, %error, "ck-mc: turn two: reattaching a stage failed");
+                }
                 let visits = db
                     .with_connection(|conn| count_visit(conn, stage))
                     .map_err(|error| error.to_string())?;
                 if visits >= UNKNOWN_MAX_VISITS {
-                    give_up("outcome_unknown", "expired")?;
+                    give_up(
+                        if stop_session::was_stopped() {
+                            "stopped"
+                        } else {
+                            "outcome_unknown"
+                        },
+                        "expired",
+                    )?;
                 }
                 return Ok(None);
             }
             Err(SummaryError::StoppedBeforeSend) => return Ok(None),
             Err(_) => {
-                give_up("transport_failed", "transport_failed")?;
+                give_up(
+                    if stop_session::was_stopped() {
+                        "stopped"
+                    } else {
+                        "transport_failed"
+                    },
+                    "transport_failed",
+                )?;
                 return Ok(None);
             }
         }
@@ -2347,11 +2394,15 @@ async fn reattach<C: RunnerClient>(
         authority: job.authority.clone(),
         line: crate::memory_line::of_folder_async(job.project_root.clone()).await,
     };
+    let another_owner = resolver.carrier.owner_key() != job.owner;
     match resolver.stage(stage).await? {
         Ok(()) => {}
         Err(Stopped::Session) => {}
         Err(Stopped::AccountWait(wait)) => {
             revoke_for_account(db, stage)?;
+            if stop_session::was_stopped() && another_owner {
+                return Ok(None);
+            }
             return Ok(Some(wait));
         }
         Err(Stopped::Unknown) => {
@@ -2359,7 +2410,14 @@ async fn reattach<C: RunnerClient>(
                 .with_connection(|conn| count_visit(conn, stage))
                 .map_err(|error| error.to_string())?;
             if visits >= UNKNOWN_MAX_VISITS {
-                give_up("check_outcome_unknown", "expired")?;
+                give_up(
+                    if stop_session::was_stopped() {
+                        "stopped"
+                    } else {
+                        "check_outcome_unknown"
+                    },
+                    "expired",
+                )?;
             }
         }
     }
@@ -2401,7 +2459,10 @@ pub(crate) async fn run_tracked<C: RunnerClient>(
     job: &Job,
     sessions: Arc<Sessions>,
 ) -> Outcome {
-    SESSION_STOPS.scope(sessions, run(client, db, job)).await
+    let marker = Arc::new(sessions.memory_job(&job.owner));
+    SESSION_STOPS
+        .scope(sessions, STOP_JOB.scope(marker, run(client, db, job)))
+        .await
 }
 
 /// The workspace rule a send carries, and the workspace it names.
@@ -2575,6 +2636,9 @@ async fn prepare(
     let mut prompt_facts = BTreeMap::new();
     let mut lexical_only = false;
     for fact in facts {
+        if stop_session::stopping() {
+            return Ok(None);
+        }
         let vector = match &job.embedding {
             Some(provider) => provider.embed_query(&fact.content).await,
             None => None,
@@ -2625,11 +2689,28 @@ async fn prepare(
             },
         );
     }
+    if stop_session::stopping() {
+        return Ok(None);
+    }
     db.with_connection(|conn| reserve(conn, job, carrier, facts, &prompt_facts, lexical_only, rule))
         .map_err(|error| error.to_string())
 }
 
 async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<Outcome, String> {
+    if let Ok(registration) = STOP_JOB.try_with(Arc::clone) {
+        return registration
+            .track(&job.owner, None, send_preparing(client, db, job))
+            .await
+            .unwrap_or(Ok(Outcome::NothingToSend));
+    }
+    send_preparing(client, db, job).await
+}
+
+async fn send_preparing<C: RunnerClient>(
+    client: &C,
+    db: &ContextDb,
+    job: &Job,
+) -> Result<Outcome, String> {
     let carrier = Carrier::of(job);
     let facts = turn_facts(db, job)?;
     let rule = if facts.is_empty() {
@@ -2637,9 +2718,16 @@ async fn send<C: RunnerClient>(client: &C, db: &ContextDb, job: &Job) -> Result<
     } else {
         workspace_rule(client, job).await
     };
+    if stop_session::stopping() {
+        return Ok(Outcome::Stopped);
+    }
     let reserved = prepare(db, job, &carrier, &facts, rule.as_ref(), None).await?;
     let Some(reserved) = reserved else {
-        return Ok(Outcome::NothingToSend);
+        return Ok(if stop_session::was_stopped() {
+            Outcome::Stopped
+        } else {
+            Outcome::NothingToSend
+        });
     };
     send_reserved(client, db, job, &reserved, carrier).await
 }
@@ -2656,13 +2744,8 @@ async fn send_reserved<C: RunnerClient>(
     let Some(_working) = Working::claim(db, &reserved.stage) else {
         return Ok(Outcome::InFlight);
     };
-    track_stage(
-        db,
-        &carrier,
-        &reserved.stage,
-        send_claimed(client, db, job, reserved, carrier.clone()),
-    )
-    .await
+    stop_session::prepared_stage(reserved.stage.clone(), reserved.facts.clone());
+    send_claimed(client, db, job, reserved, carrier).await
 }
 
 async fn send_claimed<C: RunnerClient>(
@@ -2714,16 +2797,24 @@ async fn send_claimed<C: RunnerClient>(
         }
         Err(error) => {
             let error = error.to_string();
+            let stopped = stop_session::was_stopped();
             // A known failure spends an attempt; facts with attempts left retry later.
             db.with_connection(|conn| {
                 charge_stage(
                     conn,
                     &reserved.stage,
-                    "stage2_transport",
+                    if stopped {
+                        "stopped"
+                    } else {
+                        "stage2_transport"
+                    },
                     "transport_failed",
                 )
             })
             .map_err(|error| error.to_string())?;
+            if stopped {
+                return Ok(Outcome::Stopped);
+            }
             return Ok(Outcome::Failed(format!(
                 "the second turn failed to send: {error}"
             )));

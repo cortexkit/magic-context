@@ -13,6 +13,7 @@ body only supplies an idempotency key. The samples have no daemon frame headers.
 | `request.json` | `reply-refused.json` | The runner refuses cancellation |
 | `request.json` | `reply-unconfirmed.json` | No confirmation within five seconds |
 | `request.json` | `reply-pending.json` | A send has not named its run within the budget |
+| `request.json` | `reply-summary-without-id.json` | A summary stops during preparation or the runner withdraws its queued send; no run ID was assigned |
 | `request.json` | `reply-between-runs.json` | A memory stage stops between model runs, so there is no run ID |
 | `request.json` | `reply-omitted.json` | One more stage stopped than the reply could list |
 | `request.json` | `refusal-route.json` | The route has no session bind |

@@ -22,6 +22,11 @@ pub(crate) struct Client {
     pub(crate) sends: Mutex<Vec<(Child, SendRequest)>>,
     pub(crate) reads: Mutex<Vec<String>>,
     pub(crate) read_started: tokio::sync::Notify,
+    pub(crate) hold_result: bool,
+    pub(crate) result_release: tokio::sync::Notify,
+    pub(crate) hold_workspace: bool,
+    pub(crate) workspace_started: tokio::sync::Notify,
+    pub(crate) workspace_release: tokio::sync::Notify,
     pub(crate) cancels: Mutex<Vec<String>>,
     reports: Mutex<Vec<Outcome>>,
     pub(crate) report_bodies: Mutex<Vec<Value>>,
@@ -48,6 +53,11 @@ impl Client {
             sends: Mutex::new(Vec::new()),
             reads: Mutex::new(Vec::new()),
             read_started: tokio::sync::Notify::new(),
+            hold_result: false,
+            result_release: tokio::sync::Notify::new(),
+            hold_workspace: false,
+            workspace_started: tokio::sync::Notify::new(),
+            workspace_release: tokio::sync::Notify::new(),
             cancels: Mutex::new(Vec::new()),
             reports: Mutex::new(Vec::new()),
             report_bodies: Mutex::new(Vec::new()),
@@ -56,6 +66,18 @@ impl Client {
 }
 
 impl RunnerClient for Client {
+    async fn entorhinal_call(
+        &self,
+        _: &SessionRef,
+        _: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
+        if self.hold_workspace {
+            self.workspace_started.notify_one();
+            self.workspace_release.notified().await;
+            return Some(Ok(br#"{"result":{"projects":[],"workspaces":[]}}"#.to_vec()));
+        }
+        None
+    }
     async fn child_cache_policy(&self, _: &Child) -> bool {
         true
     }
@@ -124,6 +146,9 @@ impl RunnerClient for Client {
     ) -> Result<RunResult, ClientError> {
         self.reads.lock().unwrap().push(request.run_id.clone());
         self.read_started.notify_one();
+        if self.hold_result {
+            self.result_release.notified().await;
+        }
         let result = {
             let mut results = self.results.lock().unwrap();
             if self.confirms_cancel && results.len() == 1 {

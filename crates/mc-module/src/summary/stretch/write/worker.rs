@@ -402,7 +402,7 @@ impl Worker {
                 // Release the session key and the module's write permit
                 // before asking for the next check.
                 drop((lease, permit));
-                if matches!(outcome, child::WriteOutcome::NotAnAttempt) {
+                if outcome.undelivered() {
                     self.undelivered = self.undelivered.saturating_add(1);
                 } else {
                     self.undelivered = 0;

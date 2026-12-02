@@ -262,6 +262,9 @@ pub(crate) async fn run_tracked<C: RunnerClient + Router>(
     telemetry: Option<super::telemetry::Record>,
 ) -> Result<Option<Summarized>, SummaryError> {
     let mut result = run_inner(client, db, job, telemetry.as_ref()).await;
+    if crate::stop_session::was_stopped() {
+        result = result.map_err(|error| SummaryError::SessionStopped(Box::new(error)));
+    }
     if let Some(telemetry) = telemetry {
         match &mut result {
             Ok(Some(summary)) => {
@@ -425,7 +428,11 @@ async fn run_inner<C: RunnerClient + Router>(
             .as_ref()
             .err()
             .map_or(Outcome::Completed, |failure| {
-                failure.routing_outcome(!usage.is_empty())
+                if crate::stop_session::was_stopped() {
+                    Outcome::Cancelled
+                } else {
+                    failure.routing_outcome(!usage.is_empty())
+                }
             });
         settle_route(client, &answer.decision_id, deadline, reported, &usage).await;
         let (wait, failed_on_route) = match outcome {
@@ -450,10 +457,16 @@ async fn run_inner<C: RunnerClient + Router>(
             }
         };
         let rerouting = wait.refusal.is_some();
-        match reselect
-            .after_refusal(client, select, &answer, wait, deadline)
-            .await
-        {
+        // A stop cannot ask for another route, but it still leaves the
+        // retry/usage bookkeeping from the decisions already taken.
+        let selection = if crate::stop_session::stopping() {
+            Err(wait)
+        } else {
+            reselect
+                .after_refusal(client, select, &answer, wait, deadline)
+                .await
+        };
+        match selection {
             Ok(answer) => {
                 next = Some(answer);
                 paid_failure = failed_on_route.or(paid_failure);
@@ -490,6 +503,9 @@ pub enum SummaryError {
     Uncertain(String),
     /// A session stop reached the stage before it issued this send.
     StoppedBeforeSend,
+    /// Keep the reader's deadline bookkeeping, but do not report a failure
+    /// for the ordinary summary the person stopped.
+    SessionStopped(Box<SummaryError>),
     /// A retry met a wait after a previous request already used the route.
     PaidThenWait { error: String, wait: AccountWait },
     /// Any other failure, as text.
@@ -517,6 +533,7 @@ impl std::fmt::Display for SummaryError {
             | Self::RetryableSend { error, .. } => f.write_str(error),
             Self::RunFailed(error) => error.fmt(f),
             Self::StoppedBeforeSend => f.write_str("the session stopped before the send"),
+            Self::SessionStopped(_) => f.write_str("the session stopped the summary"),
         }
     }
 }
@@ -655,6 +672,7 @@ impl From<SummaryError> for Failure {
             SummaryError::RunFailed(error) => Self::Failed(error.to_string()),
             SummaryError::Uncertain(error) => Self::Uncertain(error),
             SummaryError::StoppedBeforeSend => Self::NotSent(error.to_string()),
+            SummaryError::SessionStopped(error) => Self::from(*error),
             SummaryError::PaidThenWait { error, wait } => Self::PaidThenWait { error, wait },
         }
     }
@@ -1085,7 +1103,7 @@ pub(super) async fn attempt_first_turn<C: RunnerClient>(
         None => Failure::AccountWait(wait),
     };
     loop {
-        if tokio::time::Instant::now() >= how.deadline {
+        if tokio::time::Instant::now() >= how.deadline || crate::stop_session::stopping() {
             return Err(Failure::Failed(
                 paid_failure.unwrap_or_else(|| TIMED_OUT.into()),
             ));
@@ -1370,6 +1388,9 @@ pub(super) enum CallError {
 
 impl CallError {
     pub(super) fn telemetry_class(&self) -> &'static str {
+        if crate::stop_session::was_stopped() {
+            return "stopped";
+        }
         match self {
             Self::Summary(error) => super::telemetry::summary_error_class(error),
             Self::HostRefused(_) => "host_refused",
@@ -1618,9 +1639,19 @@ async fn send_and_wait_inner<C: RunnerClient>(
     let reading =
         crate::stop_session::Reading::start().map_err(|()| SummaryError::StoppedBeforeSend)?;
     let (reply, follows_run) = loop {
-        if tokio::time::Instant::now() >= how.deadline {
+        let stopping = reading
+            .as_ref()
+            .is_some_and(|read| read.deadline().is_some());
+        if tokio::time::Instant::now() >= how.deadline || (pending && stopping) {
             if pending {
-                let error = queued_timeout(client, child, submission.as_deref(), how.send).await;
+                let error = queued_timeout(
+                    client,
+                    child,
+                    submission.as_deref(),
+                    how.send,
+                    reading.as_ref(),
+                )
+                .await;
                 observe_withdrawal(reported.as_deref_mut(), &error);
                 return Err(error.into());
             }
@@ -1629,63 +1660,75 @@ async fn send_and_wait_inner<C: RunnerClient>(
         if let Some(observed) = reported.as_deref_mut() {
             observed.sent_at.get_or_insert_with(now_ms);
         }
-        let reply =
-            match tokio::time::timeout_at(how.deadline, client.send_child(child, request.clone()))
-                .await
+        let sent = tokio::select! {
+            biased;
+            sent = tokio::time::timeout_at(how.deadline, client.send_child(child, request.clone())) => sent,
+            _ = crate::stop_session::Reading::requested(reading.as_ref()), if pending => continue,
+        };
+        let reply = match sent {
+            Ok(Ok(reply)) => reply,
+            // A tiered experiment must report the refusal, not reselect a
+            // route or repeat a send the runner has explicitly rejected.
+            Ok(Err(error))
+                if service_tier.is_some() && error.code.is_some() && !error.outcome_unknown =>
             {
-                Ok(Ok(reply)) => reply,
-                // A tiered experiment must report the refusal, not reselect a
-                // route or repeat a send the runner has explicitly rejected.
-                Ok(Err(error))
-                    if service_tier.is_some() && error.code.is_some() && !error.outcome_unknown =>
-                {
-                    let observed = reported.as_deref_mut().expect("observed lab send");
-                    observed.never_delivered = !observed.accepted;
-                    let mut refusal = json!({"code": error.code});
-                    for field in ["field", "reason"] {
-                        if let Some(value) = error
-                            .detail
-                            .as_ref()
-                            .and_then(|detail| detail[field].as_str())
-                        {
-                            refusal[field] = json!(value);
-                        }
+                let observed = reported.as_deref_mut().expect("observed lab send");
+                observed.never_delivered = !observed.accepted;
+                let mut refusal = json!({"code": error.code});
+                for field in ["field", "reason"] {
+                    if let Some(value) = error
+                        .detail
+                        .as_ref()
+                        .and_then(|detail| detail[field].as_str())
+                    {
+                        refusal[field] = json!(value);
                     }
-                    observed.lab.as_mut().expect("lab send").refusal = Some(refusal);
-                    return Err(SummaryError::Failed(send_error(&error)).into());
                 }
-                Ok(Err(_)) if submission.is_some() => {
-                    crate::run_ends::pause(watch.as_ref(), how.deadline).await;
+                observed.lab.as_mut().expect("lab send").refusal = Some(refusal);
+                return Err(SummaryError::Failed(send_error(&error)).into());
+            }
+            Ok(Err(_)) if submission.is_some() => {
+                before_resend(
+                    reading.as_ref(),
+                    crate::run_ends::pause(watch.as_ref(), how.deadline),
+                )
+                .await;
+                continue;
+            }
+            Ok(Err(error)) if error.outcome_unknown || pending => {
+                // Only replay the identical send. Another route or child
+                // cannot tell whether the runner already accepted these words.
+                let delay = backoff(reattachments);
+                if how.send == SendKind::TurnOne
+                    && reattachments < MAX_RETRIES
+                    && tokio::time::Instant::now() + delay < how.deadline
+                {
+                    reattachments += 1;
+                    pending = true;
+                    before_resend(reading.as_ref(), tokio::time::sleep(delay)).await;
                     continue;
                 }
-                Ok(Err(error)) if error.outcome_unknown || pending => {
-                    // Only replay the identical send. Another route or child
-                    // cannot tell whether the runner already accepted these words.
-                    let delay = backoff(reattachments);
-                    if how.send == SendKind::TurnOne
-                        && reattachments < MAX_RETRIES
-                        && tokio::time::Instant::now() + delay < how.deadline
-                    {
-                        reattachments += 1;
-                        pending = true;
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                    return Err(SummaryError::Uncertain(send_error(&error)).into());
+                return Err(SummaryError::Uncertain(send_error(&error)).into());
+            }
+            Ok(Err(error)) => {
+                if let Some(observed) = reported.as_deref_mut() {
+                    observed.never_delivered = true;
                 }
-                Ok(Err(error)) => {
-                    if let Some(observed) = reported.as_deref_mut() {
-                        observed.never_delivered = true;
-                    }
-                    return Err(send_refused(&error, how.send).into());
-                }
-                Err(_) => {
-                    let error =
-                        queued_timeout(client, child, submission.as_deref(), how.send).await;
-                    observe_withdrawal(reported.as_deref_mut(), &error);
-                    return Err(error.into());
-                }
-            };
+                return Err(send_refused(&error, how.send).into());
+            }
+            Err(_) => {
+                let error = queued_timeout(
+                    client,
+                    child,
+                    submission.as_deref(),
+                    how.send,
+                    reading.as_ref(),
+                )
+                .await;
+                observe_withdrawal(reported.as_deref_mut(), &error);
+                return Err(error.into());
+            }
+        };
         let accepts_submission = matches!(
             reply.state.as_str(),
             states::ACTIVE | send_states::PENDING | send_states::FINISHED
@@ -1736,6 +1779,10 @@ async fn send_and_wait_inner<C: RunnerClient>(
             tokio::select! {
                 biased;
                 _ = crate::stop_session::Reading::requested(reading.as_ref()) => {
+                    if let Some(reading) = &reading {
+                        reading.stop_work();
+                        reading.completed(crate::stop_session::Outcome::Stopped);
+                    }
                     return Err(never_ran(send_states::NOT_DELIVERED, how.send).into());
                 }
                 () = tokio::time::sleep(delay) => {}
@@ -1760,7 +1807,14 @@ async fn send_and_wait_inner<C: RunnerClient>(
             if reply.submission_id.is_some() {
                 submission = reply.submission_id;
             }
-            crate::run_ends::pause(watch.as_ref(), how.deadline).await;
+            if let (Some(reading), Some(id)) = (&reading, &submission) {
+                reading.queued(id);
+            }
+            before_resend(
+                reading.as_ref(),
+                crate::run_ends::pause(watch.as_ref(), how.deadline),
+            )
+            .await;
         } else {
             break (reply, follows_run);
         }
@@ -1936,6 +1990,16 @@ async fn send_and_wait_inner<C: RunnerClient>(
     })
 }
 
+async fn before_resend(
+    reading: Option<&crate::stop_session::Reading>,
+    pause: impl std::future::Future<Output = ()>,
+) {
+    tokio::select! {
+        _ = crate::stop_session::Reading::requested(reading) => {},
+        () = pause => {},
+    }
+}
+
 fn observe_withdrawal(observed: Option<&mut ObservedSend>, error: &SummaryError) {
     if let Some(observed) = observed {
         observed.never_delivered = matches!(
@@ -1950,19 +2014,39 @@ async fn queued_timeout<C: RunnerClient>(
     child: &Child,
     submission: Option<&str>,
     send: SendKind,
+    reading: Option<&crate::stop_session::Reading>,
 ) -> SummaryError {
+    use crate::stop_session::{Outcome, Reading};
+
+    let stop = reading.and_then(Reading::deadline);
+    let mut outcome = Outcome::Unconfirmed;
     if let Some(submission) = submission {
-        if matches!(
-            tokio::time::timeout(CLEANUP_GRACE, client.retract_child_send(child, submission)).await,
-            Ok(Ok(true))
-        ) {
+        let deadline = stop.unwrap_or_else(|| tokio::time::Instant::now() + CLEANUP_GRACE);
+        let withdrawn =
+            tokio::time::timeout_at(deadline, client.retract_child_send(child, submission)).await;
+        if matches!(withdrawn, Ok(Ok(true))) {
+            if let Some(reading) = reading.filter(|_| stop.is_some()) {
+                reading.stop_work();
+                reading.completed(Outcome::Stopped);
+            }
             return never_ran(send_states::NOT_DELIVERED, send);
         }
-        tracing::warn!(
+        outcome = match withdrawn {
+            Ok(Ok(false)) => Outcome::Refused,
+            Ok(Err(ref error)) if !error.outcome_unknown => Outcome::Refused,
+            _ => Outcome::Unconfirmed,
+        };
+        if stop.is_none() {
+            tracing::warn!(
             %submission,
             session = %child.session.session,
             "ck-mc: queued summarizer submission timed out without confirmed withdrawal"
-        );
+            );
+        }
+    }
+    if let Some(reading) = reading.filter(|_| stop.is_some()) {
+        reading.stop_work();
+        reading.completed(outcome);
     }
     SummaryError::Uncertain(TIMED_OUT.into())
 }
@@ -2478,7 +2562,9 @@ async fn finished_before_cancel<C: RunnerClient>(
     reading: &crate::stop_session::Reading,
     deadline: tokio::time::Instant,
 ) -> Result<RunResult, SummaryError> {
-    // The reply need not wait for local bookkeeping of the terminal result.
+    // A person stopping work does not discard a result that already finished.
+    // A normal deadline still takes its own timeout path without this read.
+    // The stop reply need not wait for local bookkeeping of the result.
     reading.completed(crate::stop_session::Outcome::Finished);
     match tokio::time::timeout_at(
         deadline,
@@ -2487,7 +2573,10 @@ async fn finished_before_cancel<C: RunnerClient>(
     .await
     {
         Ok(Ok(result)) => Ok(result),
-        _ => Err(SummaryError::Uncertain(TIMED_OUT.into())),
+        _ => {
+            reading.stop_work();
+            Err(SummaryError::Uncertain(TIMED_OUT.into()))
+        }
     }
 }
 

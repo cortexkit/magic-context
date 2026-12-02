@@ -140,7 +140,7 @@ pub(crate) fn save(
         };
         let attempts = stored.attempts.saturating_add(1);
         let exhausted = (saved == Saved::Rewrite
-            && matches!(outcome, WriteOutcome::FailedAttempt)
+            && outcome.charge_attempt()
             && attempts >= REWRITE_ATTEMPT_LIMIT)
             .then_some((sent.stretch_index, attempts));
         let changed = match outcome {
@@ -163,12 +163,12 @@ pub(crate) fn save(
                     ":model": model, ":now": now,
                 },
             )?,
-            WriteOutcome::FailedAttempt if exhausted.is_some() => tx.execute(
+            _ if exhausted.is_some() => tx.execute(
                 "UPDATE history_stretches SET attempts = 0, next_attempt_at = NULL WHERE rowid = ?1",
                 [rowid],
             )?,
             outcome => {
-                let failed = matches!(outcome, WriteOutcome::FailedAttempt);
+                let failed = outcome.charge_attempt();
                 // Use the stored attempt count, not the count at send time: an
                 // identical re-cut may accept the result on a freshly cut row.
                 tx.execute(
@@ -191,7 +191,9 @@ pub(crate) fn save(
             Ok((saved, exhausted))
         }
     })?;
-    if let Some((stretch_index, attempts)) = exhausted {
+    if let Some((stretch_index, attempts)) =
+        exhausted.filter(|_| !matches!(outcome, WriteOutcome::Stopped { .. }))
+    {
         tracing::warn!(
             session = %session,
             harness = %harness,

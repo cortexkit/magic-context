@@ -19,7 +19,7 @@ use cortexkit_role_routing::{
     select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest},
 };
 use std::path::PathBuf;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 const VALID: &str = "=== P1 ===\nEarlier changes and follow-up.\n=== P2 ===\nEarlier work and follow-up.\n=== P3 ===\nEarlier work.\n=== P4 ===\nWork.";
 
@@ -39,6 +39,9 @@ struct Trace {
     sends: Mutex<Vec<(SessionRef, Turn, SendRequest)>>,
     next_decision: AtomicUsize,
     route_tries: AtomicUsize,
+    hold_selection: AtomicBool,
+    selection_started: Notify,
+    selection_release: Semaphore,
     hold: Mutex<Option<Turn>>,
     release: Semaphore,
     invalid: AtomicBool,
@@ -57,6 +60,9 @@ impl MockRunner {
             sends: Mutex::default(),
             next_decision: AtomicUsize::new(0),
             route_tries: AtomicUsize::new(0),
+            hold_selection: AtomicBool::new(false),
+            selection_started: Notify::new(),
+            selection_release: Semaphore::new(0),
             hold: Mutex::new(hold),
             release: Semaphore::new(0),
             invalid: AtomicBool::new(false),
@@ -266,6 +272,10 @@ impl Router for MockRunner {
         request: SelectRequest,
     ) -> Result<SelectAnswer, crate::routing::RouteError> {
         self.0.route_tries.fetch_add(1, Ordering::SeqCst);
+        if self.0.hold_selection.load(Ordering::SeqCst) {
+            self.0.selection_started.notify_one();
+            self.0.selection_release.acquire().await.unwrap().forget();
+        }
         if request
             .exclude
             .as_ref()
@@ -709,6 +719,28 @@ async fn stop_session_stretch_writer_and_its_rewrite_follow_deadline_bookkeeping
                 assert!(row.forms[1..].iter().all(Option::is_some));
                 assert_eq!((row.attempts, row.next_attempt_at), (0, None));
             }
+            if stop {
+                use rusqlite::OptionalExtension;
+                let db = module.inner.db.as_ref().unwrap();
+                let report = || {
+                    db.with_connection(|conn| {
+                    conn.query_row("SELECT status, failure_reason FROM historian_runs WHERE session_id = ?1 AND run_kind = 'stretch'", [&owner.session], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))).optional()
+                }).unwrap()
+                };
+                spin_until(|| report().is_some()).await;
+                let expected = if turn == Turn::Stretch {
+                    "stopped"
+                } else {
+                    "success"
+                };
+                assert_eq!(report(), Some((expected.into(), None)));
+                db.with_connection(|conn| {
+                    let aborted: i64 = conn.query_row("SELECT COUNT(*) FROM subagent_invocations WHERE session_id = ?1 AND status = 'aborted' AND error IS NULL", [&owner.session], |row| row.get(0))?;
+                    let failures: i64 = conn.query_row("SELECT COUNT(*) FROM subagent_invocations WHERE session_id = ?1 AND status IN ('failed', 'timed_out')", [&owner.session], |row| row.get(0))?;
+                    assert_eq!((aborted, failures), (1, 0));
+                    Ok::<(), rusqlite::Error>(())
+                }).unwrap();
+            }
         }
     }
 }
@@ -748,6 +780,60 @@ async fn stop_session_module_tracks_the_live_ordinary_summary_only_for_its_chat(
     assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 1);
     assert_eq!(f.runner.sends(), [Turn::Ordinary]);
     assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 1);
+    module
+        .inner
+        .search
+        .as_ref()
+        .unwrap()
+        .historian_idle()
+        .await
+        .unwrap()
+        .unwrap();
+    let db = module.inner.db.as_ref().unwrap();
+    let (run_status, reason, child_status, child_error): (String, Option<String>, String, Option<String>) = db.with_connection(|conn| conn.query_row(
+        "SELECT r.status, r.failure_reason, i.status, i.error FROM historian_runs r JOIN subagent_invocations i ON i.id = r.subagent_invocation_id WHERE r.session_id = ?1",
+        [&owner.session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )).unwrap();
+    assert_eq!(
+        (
+            run_status.as_str(),
+            reason,
+            child_status.as_str(),
+            child_error.as_deref()
+        ),
+        ("stopped", None, "aborted", None)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_module_lists_summary_while_route_selection_is_waiting() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    let f = Fixture::new(None);
+    f.runner.0.hold_selection.store(true, Ordering::SeqCst);
+    let module = f.module();
+    let owner = key("runner", "selecting");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 0);
+    set_entries(&f.runner, 60, 30);
+    setup(&module, &owner);
+    notice(&module, &owner, 2, 80_000);
+    f.runner.0.selection_started.notified().await;
+    let reply = module
+        .stop_session(
+            SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+            "stop-selection".into(),
+        )
+        .await;
+    assert_eq!(reply.items.len(), 1);
+    assert_eq!(reply.items[0].kind, "summary");
+    assert_eq!(reply.items[0].outcome, "stopped");
+    assert!(reply.items[0].id.is_none());
+    f.runner.0.hold_selection.store(false, Ordering::SeqCst);
+    f.runner.0.selection_release.add_permits(1);
+    module.idle_foreground(&owner).await.unwrap();
+    assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 1);
+    assert!(f.runner.sends().is_empty());
+    assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(start_paused = true)]
