@@ -7,7 +7,7 @@
 // own API accepts the marker, and on its Claude models that sign their
 // thinking over every byte before it, changing an old call's arguments
 // invalidates the signatures that follow and costs one rejected request.
-// For recorded removals, retain the provider-name match used by older requests.
+// A recorded removal is matched by provider name alone, as before.
 // A new flush uses the separate provider-and-API check below.
 // The answer depends only on the pass's model: a model change, which may
 // rebuild the cached prefix, is the only pass where it changes. A router

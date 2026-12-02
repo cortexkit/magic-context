@@ -4,9 +4,10 @@ export const INVALID_EMBEDDING_INDEX_MESSAGE =
 /**
  * Map each embedding to its input, even when the endpoint reorders its reply.
  * When no item has an `index`, use array order. Otherwise, a missing or
- * undefined `index` means 0: proto3 JSON omits zero-valued fields, as Google's
- * OpenAI-compatible endpoint does. Null is not a missing index. Return null
- * if any index is not an integer, is out of range, or is used more than once.
+ * undefined `index` means 0: Google's OpenAI-compatible endpoint encodes its
+ * replies as proto3 JSON, which leaves out fields whose value is zero. Null is
+ * not a missing index. Return null if any index is not an integer, is out of
+ * range, or is used more than once.
  */
 export function responseSlots(
     items: readonly { index?: unknown }[],

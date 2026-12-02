@@ -706,7 +706,7 @@ export default (pi) => {
 	const acceptedOnRouter = (row: Awaited<ReturnType<typeof send>>) =>
 		accepted(row, 15) &&
 		(row.contextEvent as { model?: string } | null)?.model === "router/auto";
-	/** Log lines of the plugin's HARD fold conversion, which ends the marker on its own. */
+	/** Log lines of the plugin's conversion on a full prompt rebuild (a model change causes one), which ends the marker on its own. */
 	const foldConversions = () => {
 		const found = Bun.spawnSync(["grep", "-rh", "HARD fold converted", root]);
 		return found.stdout.toString().trim().split("\n").filter(Boolean).length;
