@@ -4,7 +4,12 @@ set -euo pipefail
 logs=target/windows-rust-logs
 source "$(dirname -- "${BASH_SOURCE[0]}")/rust-windows-record.sh"
 mode=${1:?expected default or live feature set}
+lane=${2:?expected non-lib or scenarios lane}
 windows_features "$mode"
+case "$lane" in
+    non-lib|scenarios) ;;
+    *) printf 'Expected non-lib or scenarios lane, got %s.\n' "$lane" >&2; exit 2 ;;
+esac
 
 test_module_binary() {
     local label=$1 limit=$2
@@ -15,7 +20,7 @@ test_module_binary() {
 
 record toolchain toolchain
 if (( status != 0 )); then exit "$status"; fi
-if [[ $mode == default ]]; then
+if [[ $mode == default && $lane == non-lib ]]; then
     record fixture-eol bounded 2m git ls-files --eol -- \
         crates/mc-module/testdata/mc-app-read-samples-v5/SHA256SUMS \
         crates/mc-module/testdata/role-lease-v1.5/ \
@@ -23,24 +28,32 @@ if [[ $mode == default ]]; then
 fi
 
 start_windows_home "$MC_WINDOWS_TARGET"
-record "module-$mode-build" bounded 18m cargo build --locked -p mc-module "${features[@]}" --lib --bins --examples
-# Cargo's unqualified --no-run would also link the libtest executable. The
-# archive jobs are the only jobs that build it.
-record "module-$mode-test-compile" bounded 20m cargo test --locked -p mc-module \
-    "${features[@]}" --no-run --bin ck-mc --test '*'
+if [[ $lane == scenarios ]]; then
+    record "module-$mode-test-compile" bounded 20m cargo test --locked -p mc-module \
+        "${features[@]}" --no-run --test scenarios
+    # The 40-round head-session scenario alone took 335s on x64.
+    test_module_binary integration-scenarios 10m --test scenarios
+    finish_windows_home "$status"
+fi
 
-# Keep collecting each executable's result if an earlier test times out.
-test_module_binary bin 3m --bin ck-mc
+record "module-$mode-build" bounded 18m cargo build --locked -p mc-module "${features[@]}" --lib --bins --examples
+integration_targets=() integration_args=()
 for test_file in crates/mc-module/tests/*.rs; do
     test_name=${test_file##*/}
     test_name=${test_name%.rs}
-    limit=5m
-    if [[ $test_name == scenarios ]]; then
-        # The long-head test alone took 335s on Windows x64. Allow for the
-        # other scenarios running alongside it and for slower ARM64 runners.
-        limit=10m
-    fi
-    test_module_binary "integration-$test_name" "$limit" --test "$test_name"
+    if [[ $test_name == scenarios ]]; then continue; fi
+    integration_targets+=("$test_name")
+    integration_args+=(--test "$test_name")
+done
+# Cargo's unqualified --no-run would also link the libtest executable. The
+# archive jobs are the only jobs that build it.
+record "module-$mode-test-compile" bounded 20m cargo test --locked -p mc-module \
+    "${features[@]}" --no-run --bin ck-mc "${integration_args[@]}"
+
+# Keep collecting each executable's result if an earlier test times out.
+test_module_binary bin 3m --bin ck-mc
+for test_name in "${integration_targets[@]}"; do
+    test_module_binary "integration-$test_name" 5m --test "$test_name"
 done
 test_module_binary doc 5m --doc
 
