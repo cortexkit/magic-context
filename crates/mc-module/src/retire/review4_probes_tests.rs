@@ -187,3 +187,52 @@ async fn review4_historic_kept_table_with_extra_text_column_leaves_chat_stored()
         "retire ended in state={state:?} while skipping chat text in an unreviewed column (leaked={leaked})"
     );
 }
+
+/// Probe 8: `recalls` without rowids still has its deleted text overwritten
+/// (secure_delete), so the recalled text is not left in freed pages.
+#[test]
+fn review4_historic_recalls_without_rowid_still_overwrites_deleted_text_with_secure_delete() {
+    const SECRET: &str = "zqwithoutrowidsecretzq";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let mut conn = store(dir.path());
+    conn.execute_batch(
+        "CREATE TABLE recalls(
+             tag_id INTEGER NOT NULL,
+             session_id TEXT NOT NULL,
+             original_content TEXT,
+             created_at INTEGER,
+             PRIMARY KEY(session_id, tag_id)
+         ) WITHOUT ROWID;",
+    )
+    .unwrap();
+    conn.pragma_update(None, "secure_delete", 1).unwrap();
+    for n in 0..40 {
+        conn.execute(
+            "INSERT INTO recalls VALUES (?1, ?2, ?3, 1)",
+            params![n, GONE, format!("{SECRET} {n} {}", "x".repeat(200))],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO recalls VALUES (1, 'ses_other', 'other chat kept', 1)",
+        [],
+    )
+    .unwrap();
+    conn.pragma_update(None, "secure_delete", 0).unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+
+    crate::retire::delete::delete_session(&mut conn, super::fixture_tests::everything(HARNESS, GONE))
+        .unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(conn);
+
+    let raw = std::fs::read(&path).unwrap();
+    let still_in_file = raw.windows(SECRET.len()).any(|w| w == SECRET.as_bytes());
+    assert!(
+        !still_in_file,
+        "recalls without rowids bypassed secure_delete and left recalled chat text in context.db pages"
+    );
+}

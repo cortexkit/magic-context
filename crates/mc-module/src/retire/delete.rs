@@ -107,33 +107,27 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
             // before the publications go; neither depends on the other.
             clear_excerpts(conn, session, &mut removed)?;
         }
-        if step.keyed {
-            if !matches!(step.scope, Scope::Harness(_) | Scope::Session) {
-                return Err(format!(
-                    "{} has no rowids and is not keyed by the session",
-                    step.table
-                ));
-            }
-            apply_keyed(conn, &step, session, &mut removed)?;
-            continue;
-        }
-        let rows = discover(conn, &step, target)?;
-        if PLAIN_TEXT_TABLES.contains(&step.table.as_str()) && !rows.is_empty() {
+        if PLAIN_TEXT_TABLES.contains(&step.table.as_str()) {
             // These tables hold the chat's text in ordinary columns: with
             // SQLite's secure_delete on, a deleted row's bytes are overwritten
-            // rather than left in freed pages. Restored to what it was right
-            // after.
+            // rather than left in freed pages, whether the table has rowids
+            // or not. Restored to what it was right after.
             let before: i64 = conn
                 .pragma_query_value(None, "secure_delete", |row| row.get(0))
                 .map_err(|e| e.to_string())?;
             conn.pragma_update(None, "secure_delete", 1)
                 .map_err(|e| e.to_string())?;
-            let applied = apply(conn, &step, &rows, target, &mut removed);
+            let applied = apply_step(conn, &step, target, &mut removed);
             conn.pragma_update(None, "secure_delete", before)
                 .map_err(|e| e.to_string())?;
             applied?;
             continue;
         }
+        if step.keyed {
+            apply_keyed_step(conn, &step, session, &mut removed)?;
+            continue;
+        }
+        let rows = discover(conn, &step, target)?;
         if step.scope == Scope::MessageText && !rows.is_empty() {
             // FTS5 otherwise keeps a deleted row's words in the index's
             // segment data until it next merges them; with `secure-delete`
@@ -249,16 +243,48 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
     Ok(removed)
 }
 
+/// Delete a step's rows, by key when the table has no rowids.
+fn apply_step(
+    conn: &mut Connection,
+    step: &Step,
+    target: Target,
+    removed: &mut Removed,
+) -> Result<(), String> {
+    if step.keyed {
+        return apply_keyed_step(conn, step, target.session, removed);
+    }
+    let rows = discover(conn, step, target)?;
+    apply(conn, step, &rows, target, removed)
+}
+
+/// Delete a table's rows with no rowids, by key, when the table is keyed by
+/// the chat id.
+fn apply_keyed_step(
+    conn: &mut Connection,
+    step: &Step,
+    session: &str,
+    removed: &mut Removed,
+) -> Result<(), String> {
+    if !matches!(step.scope, Scope::Harness(_) | Scope::Session) {
+        return Err(format!(
+            "{} has no rowids and is not keyed by the session",
+            step.table
+        ));
+    }
+    apply_keyed(conn, step, session, removed)
+}
+
 /// The deletion steps: [`DELETED`], as far as the schema has each table.
 /// Nothing else is deleted; a table the list does not know stops the
 /// retire before it starts ([`super::decide`]).
 fn steps(conn: &Connection) -> Result<Vec<Step>, String> {
     let mut steps = Vec::new();
     for table in DELETED {
+        // SQLite's own record of whether the table has rowids, not a
+        // search of its SQL text, which a comment could fool.
         let found: Option<bool> = conn
             .query_row(
-                "SELECT upper(sql) LIKE '%WITHOUT ROWID%' FROM sqlite_master
-                  WHERE type = 'table' AND name = ?1",
+                "SELECT wr FROM pragma_table_list(?1) WHERE schema = 'main' AND type IN ('table', 'virtual')",
                 [table.name],
                 |row| row.get(0),
             )
