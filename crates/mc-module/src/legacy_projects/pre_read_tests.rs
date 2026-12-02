@@ -79,7 +79,7 @@ fn first_write_reads(seeded: &Path, old: &str, limit: usize, reading: bool) -> u
     std::fs::copy(seeded, &path).unwrap();
     let stamp = join(old);
     let db = ContextDb::open(&path).unwrap();
-    let mut movement = joins::Move::new(&db, &stamp).unwrap();
+    let mut movement = joins::Move::new(&db, std::slice::from_ref(&stamp)).unwrap();
     drop(db);
     let mut conn = Connection::open(&path).unwrap();
     conn.execute_batch("PRAGMA synchronous=NORMAL;").unwrap();

@@ -20,12 +20,23 @@ pub(super) struct OldProjects {
 impl OldProjects {
     pub(super) fn from_joins(joins: impl IntoIterator<Item = FinishedJoin>) -> Self {
         let joins: Vec<FinishedJoin> = joins.into_iter().collect();
-        let ids: BTreeSet<_> = joins
-            .iter()
-            .flat_map(|join| &join.id_changes)
-            .filter(|pair| pair.kind == Kind::Project)
-            .map(|pair| pair.old_id.clone())
-            .collect();
+        // The old ids are the ones the joins, composed in order, place
+        // elsewhere: an id a later join brings back is not old. A history
+        // with a malformed entry is never applied, so sharing waits anyway;
+        // until then every id any entry gave up counts as old.
+        let ids: BTreeSet<_> = match super::join_ids::changes(&joins) {
+            Ok(changes) => changes
+                .into_iter()
+                .filter(|pair| pair.kind == Kind::Project)
+                .map(|pair| pair.old_id)
+                .collect(),
+            Err(_) => joins
+                .iter()
+                .flat_map(|join| &join.id_changes)
+                .filter(|pair| pair.kind == Kind::Project)
+                .map(|pair| pair.old_id.clone())
+                .collect(),
+        };
         let json = serde_json::to_string(&ids).expect("ids serialize");
         Self { ids, json, joins }
     }

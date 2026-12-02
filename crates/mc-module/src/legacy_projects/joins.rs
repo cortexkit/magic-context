@@ -2,7 +2,7 @@
 //! its new id directly, and `Move` applies those pairs with the same batched
 //! writes the folder-key move in this module uses.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ use rusqlite::{params, Connection};
 use super::{pace, pool, pre_read, ContextDb, BETWEEN_BATCHES};
 use crate::app_read::Change;
 use crate::replica::join_history::{self, FinishedJoin, JoinHistoryReader};
+use crate::replica::join_ids;
 use crate::replica::join_outbox;
 use crate::replica::join_status::{IdChange, Kind};
 
@@ -38,39 +39,10 @@ pub(crate) fn recorded(conn: &Connection) -> rusqlite::Result<Vec<FinishedJoin>>
     .collect()
 }
 
+/// Every old id after `joins`, with where its rows belong now: the joins
+/// composed in sequence order ([`crate::replica::join_ids`]).
 fn plan<'a>(joins: impl IntoIterator<Item = &'a FinishedJoin>) -> rusqlite::Result<Vec<IdChange>> {
-    let mut links = BTreeMap::new();
-    for pair in joins.into_iter().flat_map(|join| &join.id_changes) {
-        if pair.old_id.is_empty()
-            || pair.new_id.is_empty()
-            || pair.old_id == pair.new_id
-            || links
-                .insert((pair.kind, pair.old_id.as_str()), pair.new_id.as_str())
-                .is_some_and(|earlier| earlier != pair.new_id)
-        {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-    }
-    links
-        .iter()
-        .map(|(&(kind, from), &next)| {
-            // A later fleet can rename an earlier destination. Rearriving rows
-            // should skip the intermediate id, regardless of iteration order.
-            let mut to = next;
-            let mut seen = BTreeSet::from([from]);
-            while let Some(&next) = links.get(&(kind, to)) {
-                if !seen.insert(to) {
-                    return Err(rusqlite::Error::InvalidQuery);
-                }
-                to = next;
-            }
-            Ok(IdChange {
-                kind,
-                old_id: from.into(),
-                new_id: to.into(),
-            })
-        })
-        .collect()
+    join_ids::changes(joins).map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
 pub(crate) fn is_project_alias(conn: &Connection, from: &str, to: &str) -> rusqlite::Result<bool> {
@@ -90,7 +62,8 @@ pub(super) enum Step {
 }
 
 pub(super) struct Move<'a> {
-    join: &'a FinishedJoin,
+    /// The joins this move applies, each marked applied when it settles.
+    joins: &'a [FinishedJoin],
     pairs: Vec<(IdChange, pool::Progress)>,
     cleanup_at: usize,
     settling: bool,
@@ -102,17 +75,22 @@ pub(super) struct Move<'a> {
 }
 
 impl<'a> Move<'a> {
-    pub(super) fn new(db: &ContextDb, join: &'a FinishedJoin) -> rusqlite::Result<Self> {
+    /// A move of the rows the history known now places elsewhere: the
+    /// recorded joins and `joins` composed together, so joins that arrive
+    /// together never move a row there and back.
+    pub(super) fn new(db: &ContextDb, joins: &'a [FinishedJoin]) -> rusqlite::Result<Self> {
         let old = db.with_connection(|conn| recorded(conn))?;
-        let pairs = if join.id_changes.is_empty() && !old.iter().any(|entry| entry.same_stamp(join))
-        {
+        let arrivals_only = joins.iter().all(|join| {
+            join.id_changes.is_empty() && !old.iter().any(|entry| entry.same_stamp(join))
+        });
+        let pairs = if arrivals_only {
             // A first arrival at an empty fleet has only a stamp to record.
             Vec::new()
         } else {
-            plan(old.iter().chain([join]))?
+            plan(old.iter().chain(joins))?
         };
         Ok(Self {
-            join,
+            joins,
             pairs: pairs
                 .into_iter()
                 .map(|pair| (pair, pool::Progress::default()))
@@ -226,17 +204,26 @@ impl<'a> Move<'a> {
         // under an old id: `replica::publish::claim` and the stream reset in
         // `replica::start_over` both skip rows whose owner is in
         // `join_outbox::OldProjects`.
-        if applied(conn, self.join)? {
+        let mut unmarked = Vec::new();
+        for join in self.joins {
+            if !applied(conn, join)? {
+                unmarked.push(join);
+            }
+        }
+        if unmarked.is_empty() {
             return Ok(Step::Settled {
                 newly_applied: false,
             });
         }
         before_marker();
         let (newly_applied, time) = pace::join_write(conn, |tx| {
-            let written = tx.execute(
-                "INSERT INTO context_store_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
-                params![key(self.join), serde_json::to_string(self.join).expect("a join serializes")],
-            )?;
+            let mut written = 0;
+            for join in &unmarked {
+                written += tx.execute(
+                    "INSERT INTO context_store_meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+                    params![key(join), serde_json::to_string(join).expect("a join serializes")],
+                )?;
+            }
             Ok((
                 written != 0,
                 pace::Work::new(vec!["context_store_meta".into()], 0, written as u64),
@@ -315,6 +302,12 @@ pub(crate) fn apply(db: &ContextDb, join: &FinishedJoin) -> rusqlite::Result<Tim
     apply_with(db, join, || {})
 }
 
+/// Apply `joins` together: their old ids composed with the recorded ones,
+/// and each marked applied when nothing is left to move.
+pub(crate) fn apply_joins(db: &ContextDb, joins: &[FinishedJoin]) -> rusqlite::Result<Timing> {
+    apply_reading(db, joins, || {}, true)
+}
+
 #[derive(Default)]
 pub(super) struct Notices(BTreeMap<String, Instant>);
 
@@ -349,19 +342,19 @@ pub(crate) fn apply_with(
     join: &FinishedJoin,
     before_marker: impl FnOnce(),
 ) -> rusqlite::Result<Timing> {
-    apply_reading(db, join, before_marker, true)
+    apply_reading(db, std::slice::from_ref(join), before_marker, true)
 }
 
-/// The join applied with each write's pages read before it or, for a test
+/// The joins applied with each write's pages read before it or, for a test
 /// comparing the two, without.
 fn apply_reading(
     db: &ContextDb,
-    join: &FinishedJoin,
+    joins: &[FinishedJoin],
     before_marker: impl FnOnce(),
     reading: bool,
 ) -> rusqlite::Result<Timing> {
     let started = Instant::now();
-    let mut movement = Move::new(db, join)?;
+    let mut movement = Move::new(db, joins)?;
     movement.reading = reading;
     let mut before_marker = Some(before_marker);
     let mut notices = Notices::default();
@@ -406,7 +399,7 @@ pub(crate) fn apply_without_pre_read(
     db: &ContextDb,
     join: &FinishedJoin,
 ) -> rusqlite::Result<Timing> {
-    apply_reading(db, join, || {}, false)
+    apply_reading(db, std::slice::from_ref(join), || {}, false)
 }
 
 #[cfg(test)]
@@ -433,7 +426,7 @@ pub(crate) fn apply_one_batch(
     join: &FinishedJoin,
     limit: usize,
 ) -> rusqlite::Result<bool> {
-    let mut movement = Move::new(db, join)?;
+    let mut movement = Move::new(db, std::slice::from_ref(join))?;
     db.with_connection(|conn| movement.step(conn, limit))
         .map(|step| matches!(step, Step::Moved { .. }))
 }
@@ -450,7 +443,7 @@ pub(crate) async fn round(reader: &dyn JoinHistoryReader, db: &Arc<ContextDb>) -
     }
     let db = Arc::clone(db);
     let result = tokio::task::spawn_blocking(move || {
-        let mut missing = checked
+        let missing: Vec<FinishedJoin> = checked
             .history
             .iter()
             .filter(|join| {
@@ -459,16 +452,17 @@ pub(crate) async fn round(reader: &dyn JoinHistoryReader, db: &Arc<ContextDb>) -
                     .iter()
                     .any(|applied| applied.same_stamp(join))
             })
-            .peekable();
-        if missing.peek().is_none() {
+            .cloned()
+            .collect();
+        if missing.is_empty() {
             // Check old aliases for writes from sessions that predate the join.
             if let Some(latest) = checked.history.last() {
-                apply_round_entry(&db, latest)?;
+                apply_round_entry(&db, std::slice::from_ref(latest))?;
             }
         } else {
-            for join in missing {
-                apply_round_entry(&db, join)?;
-            }
+            // Together, so that an id a later join brings back is not moved
+            // away by an earlier one first.
+            apply_round_entry(&db, &missing)?;
         }
         Ok::<(), rusqlite::Error>(())
     })
@@ -485,8 +479,8 @@ pub(crate) async fn round(reader: &dyn JoinHistoryReader, db: &Arc<ContextDb>) -
     }
 }
 
-fn apply_round_entry(db: &ContextDb, join: &FinishedJoin) -> rusqlite::Result<()> {
-    let timing = apply(db, join)?;
+fn apply_round_entry(db: &ContextDb, joins: &[FinishedJoin]) -> rusqlite::Result<()> {
+    let timing = apply_joins(db, joins)?;
     tracing::debug!(
         elapsed_ms = timing.total.as_millis(),
         longest_write_lock_ms = timing.longest_write_lock.as_millis(),
