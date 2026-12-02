@@ -11,10 +11,11 @@ export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
 record verify-archive verify_windows_lib_archive
 if (( status != 0 )); then exit "$status"; fi
 start_windows_home "$MC_WINDOWS_TARGET"
+extract_to=$(windows_lib_extract_path)
 
 extract_executable() {
     bounded 3m cargo nextest list --archive-file "$archive/archive.tar.zst" \
-        --workspace-remap "$workspace" --extract-to target/windows-rust-extracted \
+        --workspace-remap "$workspace" --extract-to "$extract_to" \
         --run-ignored all --message-format json > "$logs/probe-inventory.json"
 }
 record extract-archive extract_executable

@@ -17,6 +17,14 @@ windows_lib_identity() {
     printf '%s\n' "${GITHUB_SHA:?missing checkout commit}" "$MC_WINDOWS_TARGET" "$mode" "$workspace"
 }
 
+windows_lib_extract_path() {
+    # Nextest canonicalizes --extract-to before unpacking. Fresh consumers
+    # have no build to create that directory or give it a native path.
+    local destination=target/windows-rust-extracted
+    mkdir -p -- "$destination" || return
+    cygpath -am "$destination"
+}
+
 verify_windows_lib_archive() {
     if [[ ! -s $archive/archive.tar.zst || ! -s $archive/archive.sha256 ||
           ! -s $archive/identity.txt || ! -s $archive/rustc.txt ]]; then
