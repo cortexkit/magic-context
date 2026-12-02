@@ -57,8 +57,11 @@ pub(crate) fn is_project_alias(conn: &Connection, from: &str, to: &str) -> rusql
 
 pub(crate) fn project_aliases(
     conn: &Connection,
-) -> rusqlite::Result<std::collections::HashMap<String, String>> {
-    Ok(plan(&recorded(conn)?)?
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let pairs = recorded(conn)
+        .and_then(|history| plan(&history))
+        .map_err(|_| "this computer's record of fleet joins cannot be read".to_owned())?;
+    Ok(pairs
         .into_iter()
         .filter(|pair| pair.kind == Kind::Project)
         .map(|pair| (pair.old_id, pair.new_id))

@@ -46,7 +46,15 @@ fn r2_trial_cost_large_chat() {
     tx.commit().unwrap();
     let session =
         cortexkit_role_compaction::read::SessionRef::new("thalamus-harness", "pi", "chat");
+    let t = Instant::now();
+    super::super::snapshot::check_exportable(&mut live, std::slice::from_ref(&session)).unwrap();
+    eprintln!("R2TRIAL source_preflight_ms={}", t.elapsed().as_millis());
+    let t = Instant::now();
     let outgoing = crate::agent_data::snapshot::read(&mut live, &session).unwrap();
+    eprintln!(
+        "R2TRIAL source_snapshot_read_encode_ms={}",
+        t.elapsed().as_millis()
+    );
     eprintln!("R2TRIAL snapshot_bytes={}", outgoing.bytes.len());
     let staged_file = dir.path().join("staged.snapshot");
     std::fs::write(&staged_file, &outgoing.bytes).unwrap();

@@ -40,6 +40,8 @@ mod samples;
 mod archive_review;
 #[path = "r2_baseline.rs"]
 mod baseline_tests;
+#[path = "exact_integer_tests.rs"]
+mod exact_integer_tests;
 #[path = "restore_tests.rs"]
 mod restore;
 
@@ -63,6 +65,7 @@ struct Shared {
     door: Mutex<Door>,
     ready_participants: Mutex<Vec<String>>,
     transcript: Mutex<Vec<cortexkit_role_compaction::read::Entry>>,
+    registry: Mutex<Option<Value>>,
 }
 
 /// One machine's runner, Entorhinal and door, as a move meets them.
@@ -126,6 +129,15 @@ impl RunnerClient for Mover {
         body: Vec<u8>,
     ) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
         let request: Value = serde_json::from_slice(&body).unwrap();
+        if request["method"] == "enumerate" {
+            return self
+                .0
+                .registry
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|registry| Ok(serde_json::to_vec(registry).unwrap()));
+        }
         let reference = request["params"]["ref"].as_str().unwrap();
         let found = self.0.bindings.lock().unwrap().get(reference).cloned();
         Some(match found {

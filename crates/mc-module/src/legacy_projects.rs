@@ -44,6 +44,8 @@ mod pace;
 mod pool;
 mod pre_read;
 mod store;
+#[cfg(test)]
+pub(crate) use key::tests::{golden_repository, GOLDEN_ROOT_COMMIT};
 pub(crate) use store::{keys_with_rows, PROJECT_COLUMNS};
 
 pub(crate) fn is_legacy_key(project: &str) -> bool {
@@ -481,6 +483,13 @@ impl Wake {
             .is_ok()
     }
 
+    #[cfg(test)]
+    pub(crate) async fn join_woke(&self, within: Duration) -> bool {
+        tokio::time::timeout(within, self.join_notify.notified())
+            .await
+            .is_ok()
+    }
+
     /// A Setup stamped `project` on its route.
     pub(crate) fn saw(&self, project: &str) {
         if project.starts_with("pj-")
@@ -520,7 +529,14 @@ pub(crate) async fn run<C: RunnerClient>(client: &C, db: Arc<ContextDb>, wake: A
     let mut mover = Mover::default();
     let mut retry = RETRY_FIRST;
     loop {
-        let pause = match round(client, &db, &mut mover).await {
+        let result = round(client, &db, &mut mover).await;
+        if matches!(&result, Round::Settled(report) if report.pools.values().any(|outcome| matches!(outcome, pool::Outcome::Done(_))))
+        {
+            // A legacy key may have moved to an id that a recorded fleet
+            // join renamed. Check that join now, after the writes commit.
+            wake.join_notify.notify_one();
+        }
+        let pause = match result {
             Round::Finished => break,
             Round::Settled(report) if !report.left => break,
             Round::Retry => backoff(&mut retry),
@@ -544,7 +560,7 @@ pub(crate) async fn run<C: RunnerClient>(client: &C, db: Arc<ContextDb>, wake: A
         }
     }
     tracing::info!(
-        "ck-mc: no legacy project rows are left; no more legacy project rounds this run"
+        "ck-mc: no legacy project rows are left; the mover waits for an install to bring more"
     );
 }
 

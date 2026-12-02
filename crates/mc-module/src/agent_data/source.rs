@@ -174,11 +174,26 @@ async fn cut_each<H: Host>(
             }
         }
     }
+    // Refuse an inexact integer before freezing even the first ref. The
+    // writer checks it again after reservation in case the rows changed.
+    let check = sessions.clone();
+    blocking(db, move |conn| Ok(snapshot::check_exportable(conn, &check)))
+        .await?
+        .map_err(snapshot_refusal)?;
     let mut prepared = Vec::with_capacity(refs.len());
     for (r, session) in refs.iter().zip(&sessions) {
         prepared.push(prepare_one(host, db, cut, r, session).await?);
     }
     Ok(prepared)
+}
+
+fn snapshot_refusal(error: snapshot::ReadError) -> ErrorBody {
+    match error {
+        error @ snapshot::ReadError::InexactInteger { .. } => {
+            ErrorBody::new(RefusalCode::NotExportable, error.to_string())
+        }
+        snapshot::ReadError::Store(error) => unavailable(format!("context.db: {error}")),
+    }
 }
 
 /// Steps 1 to 5 for one ref. Returns where the cut ends for it, and the
@@ -216,7 +231,9 @@ async fn prepare_one<H: Host>(
     crash::point("prepare reserved").await;
     // 4. The rows and the schema version, read in one transaction.
     let owner = session.clone();
-    let encoded = blocking(db, move |conn| snapshot::read(conn, &owner)).await?;
+    let encoded = blocking(db, move |conn| Ok(snapshot::read_checked(conn, &owner)))
+        .await?
+        .map_err(snapshot_refusal)?;
     let version = encoded.header.schema_version;
     if version != i64::from(SCHEMA_VERSION) {
         // `prepare` may not answer incompatible_version; the move can go on

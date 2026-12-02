@@ -9,6 +9,8 @@ use super::*;
 
 #[path = "r2_interleavings.rs"]
 mod interleavings;
+#[path = "r3_review.rs"]
+mod r3_review;
 use crate::agent_data::crash::{self, Mode, Plan};
 use crate::agent_data::formats::{self, TestShapes};
 use crate::context_db::SCHEMA_VERSION;

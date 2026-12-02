@@ -209,7 +209,7 @@ pub(super) fn steps(
 }
 
 fn project_aliases(conn: &Connection) -> Result<HashMap<String, String>, String> {
-    crate::legacy_projects::joins::project_aliases(conn).map_err(|error| error.to_string())
+    crate::legacy_projects::joins::project_aliases(conn)
 }
 
 fn plan_steps(
@@ -427,6 +427,8 @@ fn insert(
                 let value = &row[column.name];
                 args.push(
                     match (column.name, value.as_str().and_then(|key| aliases.get(key))) {
+                        // Only project_path is carried today. Use the same
+                        // project column list as the mover for later tables.
                         (column, Some(canonical))
                             if crate::legacy_projects::PROJECT_COLUMNS.contains(&column) =>
                         {

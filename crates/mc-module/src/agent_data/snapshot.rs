@@ -148,7 +148,7 @@ impl BaselineForm {
         {
             let mut row = row.clone();
             for column in PROJECT_COLUMNS {
-                if let Some(value) = row.get_mut(*column).filter(|value| value.is_string()) {
+                if let Some(value) = row.get_mut(*column) {
                     *value = Value::String(PROJECT_SLOT.to_owned());
                 }
             }
@@ -215,12 +215,64 @@ pub struct Encoded {
     pub header: Header,
 }
 
+const MAX_EXACT_INTEGER: i64 = 9_007_199_254_740_991;
+
+#[derive(Debug)]
+pub(super) enum ReadError {
+    InexactInteger {
+        table: &'static str,
+        column: &'static str,
+    },
+    Store(String),
+}
+
+impl From<String> for ReadError {
+    fn from(error: String) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl std::fmt::Display for ReadError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InexactInteger { table, column } => {
+                write!(
+                    out,
+                    "{table}.{column} holds an integer that cannot be carried exactly"
+                )
+            }
+            Self::Store(error) => out.write_str(error),
+        }
+    }
+}
+
+/// A preflight for all refs, in one read transaction. Use the same row
+/// reader as the writer, but do not build a body or reserve any facts.
+pub(super) fn check_exportable(
+    conn: &mut Connection,
+    sessions: &[SessionRef],
+) -> Result<(), ReadError> {
+    let tx = conn.transaction().map_err(|error| error.to_string())?;
+    for session in sessions {
+        visit_rows(&tx, &session.harness, &session.session, |_, _| {})?;
+    }
+    tx.finish().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 /// Read the session's moved rows and the store's schema version in one read
 /// transaction, and encode them.
 pub fn read(conn: &mut Connection, session: &SessionRef) -> Result<Encoded, String> {
+    read_checked(conn, session).map_err(|error| error.to_string())
+}
+
+pub(super) fn read_checked(
+    conn: &mut Connection,
+    session: &SessionRef,
+) -> Result<Encoded, ReadError> {
     let tx = conn.transaction().map_err(|error| error.to_string())?;
     let version = crate::context_db::live_schema_version(&tx).map_err(|error| error.to_string())?;
-    let rows = read_rows(&tx, &session.harness, &session.session)?;
+    let rows = checked_rows(&tx, &session.harness, &session.session)?;
     tx.finish().map_err(|error| error.to_string())?;
     Ok(encode(session, version, &rows))
 }
@@ -282,7 +334,8 @@ pub(crate) fn fingerprint_for(
     visit_rows(conn, harness, session, |index, row| {
         rows += 1;
         form.hash_row(&mut digest, MOVED[index].name, &row);
-    })?;
+    })
+    .map_err(|error| error.to_string())?;
     Ok(Fingerprint {
         digest: form.finish(digest),
         rows,
@@ -416,7 +469,7 @@ fn colliding(
     let aliases = if attempts.is_empty() {
         Default::default()
     } else {
-        crate::legacy_projects::joins::project_aliases(conn).map_err(|error| error.to_string())?
+        crate::legacy_projects::joins::project_aliases(conn)?
     };
     for row in attempts {
         if let Some(key) = row.get("stage_key").and_then(Value::as_str) {
@@ -557,6 +610,10 @@ pub(crate) fn natural_key(table: &Table, row: &Map<String, Value>) -> Value {
 /// it, and a row whose required reference has no target is left out and
 /// counted as a dangling reference.
 pub fn read_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows, String> {
+    checked_rows(conn, harness, session).map_err(|error| error.to_string())
+}
+
+fn checked_rows(conn: &Connection, harness: &str, session: &str) -> Result<Rows, ReadError> {
     let mut rows = Rows {
         tables: vec![Vec::new(); MOVED.len()],
         dropped: BTreeMap::new(),
@@ -591,7 +648,7 @@ fn visit_rows(
     harness: &str,
     session: &str,
     mut carry: impl FnMut(usize, Map<String, Value>),
-) -> Result<u64, String> {
+) -> Result<u64, ReadError> {
     let mut dangling = 0;
     // Per referenced table: this machine's id of each carried row, and the
     // natural key the body names that row by.
@@ -635,12 +692,7 @@ fn visit_rows(
                     Mark::Value => {
                         row.insert(
                             column.name.to_owned(),
-                            plain(value).map_err(|kind| {
-                                format!(
-                                    "{}.{} holds a {kind} value, which a move cannot carry",
-                                    table.name, column.name
-                                )
-                            })?,
+                            carried_value(table.name, column.name, value)?,
                         );
                     }
                     Mark::Reference {
@@ -666,7 +718,10 @@ fn visit_rows(
                         }
                     }
                     Mark::Reassigned(Reassigned::CommitOrder) => {
-                        row.insert(column.name.to_owned(), (rank + 1).into());
+                        row.insert(
+                            column.name.to_owned(),
+                            carried_value(table.name, column.name, &SqlValue::Integer(rank + 1))?,
+                        );
                     }
                     Mark::Reassigned(Reassigned::FactState) => {
                         state = Some((column.name, value.clone()));
@@ -682,7 +737,7 @@ fn visit_rows(
             }
             if let Some((name, value)) = state {
                 let SqlValue::Text(stored) = value else {
-                    return Err(format!("{}.{name} is not text", table.name));
+                    return Err(format!("{}.{name} is not text", table.name).into());
                 };
                 let logical = if moved::is_waiting(&stored, reservation.as_deref()) {
                     "retryable".to_owned()
@@ -704,6 +759,20 @@ fn visit_rows(
         }
     }
     Ok(dangling)
+}
+
+fn carried_value(
+    table: &'static str,
+    column: &'static str,
+    value: &SqlValue,
+) -> Result<Value, ReadError> {
+    if matches!(value, SqlValue::Integer(n) if !(-MAX_EXACT_INTEGER..=MAX_EXACT_INTEGER).contains(n))
+    {
+        return Err(ReadError::InexactInteger { table, column });
+    }
+    plain(value).map_err(|kind| {
+        format!("{table}.{column} holds a {kind} value, which a move cannot carry").into()
+    })
 }
 
 /// A stored value as the body carries it: text, an integer or null.
@@ -811,6 +880,7 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         }
         current = index;
         let table = &MOVED[index];
+        check_wire_integers(table, &row)?;
         if self::line(&name, &row) != line {
             return Err(format!("a {name} row is not canonical JSON"));
         }
@@ -839,6 +909,29 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
         }
     }
     Ok(Snapshot { header, rows })
+}
+
+/// Check the number from the file before reserializing to check canonical
+/// spelling. A natural key can contain several numeric parts.
+fn check_wire_integers(table: &Table, row: &Map<String, Value>) -> Result<(), String> {
+    fn outside(value: &Value) -> bool {
+        match value {
+            Value::Number(number) => number.as_f64().is_some_and(|number| {
+                !(-(MAX_EXACT_INTEGER as f64)..=MAX_EXACT_INTEGER as f64).contains(&number)
+            }),
+            Value::Array(values) => values.iter().any(outside),
+            _ => false,
+        }
+    }
+    for column in table.carried() {
+        if row.get(column.name).is_some_and(outside) {
+            return Err(format!(
+                "the file holds a number in {}.{} that cannot have been carried exactly",
+                table.name, column.name
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Where the last snapshot starts in `stream`, a run of whole snapshots one
