@@ -38,8 +38,10 @@ def rows(jobs, parts):
                     result = "job missing"
                 elif test.get("conclusion") in (None, "skipped"):
                     result = f"tests not run ({job.get('conclusion') or 'incomplete'})"
+                elif test["conclusion"] != "success":
+                    result = test["conclusion"]
                 else:
-                    result = job.get("conclusion") or test["conclusion"]
+                    result = job.get("conclusion") or "incomplete"
                 yield target, mode, part, test, job, result
 
 
@@ -69,10 +71,14 @@ def main():
         "| --- | --- | ---: | ---: | --- |",
     ]
     failures = []
+    passed = total = 0
     for target, mode, part, test, job, result in rows(jobs, parts):
+        total += 1
+        passed += result == "success"
         summary.append(f"| {target} | {mode} | {part}/{parts} | {seconds(test)} | {result} |")
         if test.get("conclusion") in {"failure", "cancelled", "timed_out"}:
             failures.extend(failure_rows(target, mode, part, job))
+    summary.extend(["", f"{passed} of {total} parts passed."])
     summary.extend(["", "### Failed, timed-out, and interrupted tests"])
     if failures:
         summary.extend(["", "| Target | Features | Part | Test | Seconds | Result |",
@@ -84,7 +90,8 @@ def main():
     print(output, end="")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as file:
         file.write(output)
+    return 0 if total > 0 and passed == total else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -17,13 +17,14 @@ if [[ ! -s $archive/lib-$part-names.txt || ! -s $archive/cargo-ignored.txt ]]; t
     exit 1
 fi
 start_windows_home "$MC_WINDOWS_TARGET"
+extract_to=$(windows_lib_extract_path)
 
 # Verbose mode logs each START as well as completions so the log identifies
 # in-flight tests even if the outer deadline interrupts the entire part.
 # Leave time for the bounded command to report its timeout before Actions
 # stops the measurement step.
 record lib-run bounded 34m cargo nextest run --archive-file "$archive/archive.tar.zst" \
-    --workspace-remap "$workspace" --extract-to target/windows-rust-extracted \
+    --workspace-remap "$workspace" --extract-to "$extract_to" \
     --profile ci-windows --no-fail-fast --verbose --color never --show-progress none \
     --partition "hash:$part/$parts"
 finish_windows_home "$status"

@@ -2,8 +2,11 @@
 """Exercise the archive proof without needing a Windows test executable."""
 
 import json
+import os
 from pathlib import Path
 import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -80,6 +83,70 @@ class MeasurementTests(unittest.TestCase):
         job["steps"][0]["conclusion"] = "failure"
         producer = {"steps": [{"name": "Publish lib archive", "conclusion": "success"}]}
         self.assertEqual(next(rows({f"Rust ({key} archive)": producer, f"Rust ({key} part 1)": job}, 1))[-1], "failure")
+
+    def test_summary_exits_red_when_no_parts_ran(self):
+        script = Path(__file__).with_name("rust-windows-lib-summary.py")
+        with tempfile.TemporaryDirectory() as scratch:
+            summary = Path(scratch) / "summary.md"
+            result = subprocess.run([sys.executable, str(script), "1"], input='[{"jobs":[]}]',
+                                    env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary)}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("0 of 4 parts passed", summary.read_text(encoding="utf-8"))
+
+
+class FreshCheckoutTests(unittest.TestCase):
+    def test_both_consumers_prepare_the_extract_directory_on_a_fresh_checkout(self):
+        root = Path(__file__).resolve().parents[2]
+        for lane, args in [("part", ["default", "1"]), ("probes", [])]:
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as scratch:
+                scratch = Path(scratch)
+                checkout = scratch / "checkout"
+                archive = checkout / "ci-windows-rust-lib"
+                archive.mkdir(parents=True)
+                bin_dir = scratch / "bin"
+                bin_dir.mkdir()
+                (checkout / "crates/mc-module").mkdir(parents=True)
+                (checkout / "scripts").symlink_to(root / "scripts", target_is_directory=True)
+
+                def stub(name, text):
+                    path = bin_dir / name
+                    path.write_text("#!/usr/bin/env bash\nset -euo pipefail\n" + text)
+                    path.chmod(0o755)
+
+                stub("cygpath", 'realpath -m "$2"\n')
+                stub("pwsh.exe", "exit 0\n")
+                target = "x86_64-pc-windows-msvc"
+                stub("rustc", f"printf 'host: {target}\\n'\n")
+                stub("mc-module.exe", 'test "$PWD" = "$GITHUB_WORKSPACE/crates/mc-module"\nprintf "running 1 test\\n"\n')
+                stub("cargo", '''subcommand=$2
+while (( $# > 0 )); do
+    case "$1" in
+        --workspace-remap) test "$2" = "$GITHUB_WORKSPACE"; shift ;;
+        --extract-to)
+            if [[ ! -d $2 ]]; then printf 'extract destination missing: %s\\n' "$2" >&2; exit 1; fi
+            shift ;;
+    esac
+    shift
+done
+if [[ $subcommand == list ]]; then
+    printf '{"rust-suites":{"mc-module":{"binary-path":"%s"}}}\\n' "$(command -v mc-module.exe)"
+fi
+''')
+                (archive / "archive.tar.zst").write_bytes(b"mock archive")
+                digest = subprocess.check_output(["sha256sum", "archive.tar.zst"], cwd=archive)
+                (archive / "archive.sha256").write_bytes(digest)
+                (archive / "identity.txt").write_text(f"commit\n{target}\ndefault\n{checkout}\n")
+                (archive / "rustc.txt").write_text(f"host: {target}\n")
+                (archive / "lib-1-names.txt").write_text("mock_test\n")
+                (archive / "cargo-ignored.txt").write_text("0 tests, 0 benchmarks\n")
+                self.assertFalse((checkout / "target").exists())
+                env = {**os.environ, "GITHUB_WORKSPACE": str(checkout), "GITHUB_SHA": "commit",
+                       "RUNNER_TEMP": str(scratch), "USERPROFILE": str(scratch), "MC_WINDOWS_TARGET": target,
+                       "MC_WINDOWS_LIB_PARTS": "6", "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+                result = subprocess.run(["bash", f"scripts/ci/rust-windows-lib-{lane}.sh", *args], cwd=checkout,
+                                        env=env, capture_output=True, text=True)
+                log = checkout / "target/windows-rust-logs" / ("lib-run.log" if lane == "part" else "extract-archive.log")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr + log.read_text())
 
 
 if __name__ == "__main__":
