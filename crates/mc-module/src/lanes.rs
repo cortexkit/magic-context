@@ -24,6 +24,8 @@ use crate::neutral::{
 use crate::spoken::is_person_facing_tool;
 use crate::tokens;
 
+pub(crate) mod media;
+
 /// A part, by message id and part id.
 pub type PartKey = (String, String);
 
@@ -594,20 +596,23 @@ pub fn protected_tool_parts(index: &Index, counts: &BTreeMap<String, u64>) -> BT
             let PartBody::Tool(tool) = &part.body else {
                 continue;
             };
-            if is_person_facing_tool(&tool.name) {
+            if protects_tool(&tool.name, &mut left) {
                 protected.insert((entry.mid.clone(), part.id.clone()));
-                continue;
-            }
-            let name = normalize_tool_name(&tool.name);
-            if let Some(count) = left.get_mut(&name) {
-                if *count > 0 {
-                    *count -= 1;
-                    protected.insert((entry.mid.clone(), part.id.clone()));
-                }
             }
         }
     }
     protected
+}
+
+fn protects_tool(name: &str, left: &mut BTreeMap<String, u64>) -> bool {
+    if is_person_facing_tool(name) {
+        return true;
+    }
+    if let Some(count) = left.get_mut(&normalize_tool_name(name)).filter(|n| **n > 0) {
+        *count -= 1;
+        return true;
+    }
+    false
 }
 
 /// Tool names compare without case and without an `mcp_` prefix.
@@ -1326,7 +1331,7 @@ pub const IMAGE_STRIPPED: &str = "[image stripped]";
 /// (`isProcessedImagePart`): inline, with a data URL longer than 200
 /// characters.
 pub fn is_inline_image(media: &FileMedia) -> bool {
-    let data_url_prefix = format!("data:{};base64,", media.mime).len() as u64;
+    let data_url_prefix = ("data:;base64,".len() + media.mime.len()) as u64;
     media.mime.starts_with("image/")
         && media.transport == Transport::Inline
         && media
@@ -1345,18 +1350,32 @@ fn image_attachments(tool: &ToolPart) -> usize {
 /// changed yet: the answered-images lane rewrites their output, so it needs
 /// their output text, which the index does not hold.
 pub fn image_results(index: &Index, edited: &Edited) -> Vec<PartKey> {
+    attachment_results(index, edited, false)
+}
+
+pub(crate) fn attachment_results(index: &Index, edited: &Edited, documents: bool) -> Vec<PartKey> {
     index
         .entries()
         .iter()
         .flat_map(|entry| crate::neutral::carried_parts(entry).map(move |part| (entry, part)))
         .filter(|(entry, part)| match &part.body {
             PartBody::Tool(tool) => {
-                tool.status == ToolStatus::Completed
+                (tool.status == ToolStatus::Completed || (documents && is_finished(&tool.status)))
                     && !tool.provider_executed
                     && !is_person_facing_tool(&tool.name)
                     && part.seal == Seal::None
-                    && image_attachments(tool) > 0
-                    && !edited.touches(&entry.mid, &part.id)
+                    && (!documents || media::can_replace_output(tool))
+                    && (image_attachments(tool) > 0
+                        || (documents
+                            && tool.attachments().iter().any(|attachment| {
+                                matches!(&attachment.item, AttachmentItem::File(file)
+                                if media::is_inline_document(file))
+                            })))
+                    && (if documents {
+                        !edited.covers(&entry.mid, &part.id)
+                    } else {
+                        !edited.touches(&entry.mid, &part.id)
+                    })
             }
             _ => false,
         })
@@ -1435,16 +1454,9 @@ pub fn answered_images(context: &Context, images: &Images) -> (Vec<EditOp>, Vec<
             {
                 continue;
             }
-            let replace = |field: &str, value: Value| EditOp::Replace {
-                mid: entry.mid.clone(),
-                part: part.id.clone(),
-                field: field.into(),
-                value,
-                expect: part.digest.clone(),
-            };
             match &part.body {
                 PartBody::File(media) if entry.role == Role::User && is_inline_image(media) => {
-                    ops.push(replace("text", json!(IMAGE_STRIPPED)));
+                    ops.push(media::strip_file(entry, part, IMAGE_STRIPPED));
                     changed.push(key);
                 }
                 PartBody::Tool(tool)
@@ -1465,16 +1477,16 @@ pub fn answered_images(context: &Context, images: &Images) -> (Vec<EditOp>, Vec<
                         .filter(|attachment| !matches!(&attachment.item, AttachmentItem::File(media) if is_inline_image(media)))
                         .map(|attachment| attachment.id.as_str())
                         .collect();
-                    let lines: Vec<&str> = std::iter::once(output.as_str())
-                        .chain(std::iter::repeat_n(IMAGE_STRIPPED, removed))
-                        .filter(|line| !line.is_empty())
-                        .collect();
-                    // A replaced output is final, so it carries its prefix.
-                    ops.push(replace(
-                        "output",
-                        json!(format!("§{tag}§ {}", lines.join("\n"))),
+                    ops.extend(media::strip_attachments(
+                        entry,
+                        part,
+                        media::Output::Original {
+                            tag,
+                            text: output.as_str(),
+                        },
+                        kept,
+                        std::iter::repeat_n(IMAGE_STRIPPED, removed),
                     ));
-                    ops.push(replace("attachments", json!(kept)));
                     changed.push(key);
                 }
                 _ => {}

@@ -654,6 +654,7 @@ fn role_describe_advertises_compacting_preflight() {
         answer["capabilities"],
         json!([
             "compacting-preflight/v1",
+            "compaction-media-limits/v1",
             subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY,
             subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY,
         ])

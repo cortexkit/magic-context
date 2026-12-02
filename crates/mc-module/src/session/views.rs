@@ -1,12 +1,19 @@
 //! Rides, and building and sealing the views a pass produces.
 
 use super::*;
+use cortexkit_role_compaction::media::MediaOver;
 use cortexkit_role_compaction::part::Seal;
 use cortexkit_role_compaction::rules::SignedParts;
 
 enum Sealed {
     Done(Option<View>),
     RetryWithoutCut,
+}
+
+#[derive(Clone, Copy)]
+enum BuildCause<'a> {
+    Ordinary,
+    Ride(Option<&'a [MediaOver]>),
 }
 
 /// The size an over-limit ride's emergency drop works from.
@@ -26,11 +33,10 @@ pub(super) enum RefusalBasis {
 }
 
 impl Session {
-    /// A ride: the runner is about to send a request whose bytes before the
-    /// conversation change anyway, or that would not fit, or whose cache the
-    /// provider forgot. The first two land everything held now; the last
-    /// lands only what the pass would land on a notice, as does a soft window
-    /// budget signal (see [`pass::RideCauseKind`]).
+    /// A changed prefix or a request that does not fit lets the pass rebuild.
+    /// A media-limit ride lets answered media in the protected tail go, but
+    /// does not count as a context-window overflow. Cache-state and soft
+    /// window-budget signals land only what a notice would.
     pub fn ride(&mut self, settings: &Settings, ride: &RideRequest) -> Option<View> {
         // No view is built on summaries a resume could not read again.
         if !self.summaries_ready() {
@@ -76,6 +82,10 @@ impl Session {
             ride.request_tokens
                 .map_or_else(|| self.estimate_refused_request(), RefusalBasis::Total)
         });
+        let media_ride = ride.has(RideCause::MediaOverLimit).then(|| match standing {
+            Standing::Current => ride.media_over.as_deref().unwrap_or_default(),
+            Standing::Older { .. } => &[],
+        });
         // Only a cause that changes the request's bytes before the
         // conversation folds the head for free. A forgotten cache (expiry, a
         // chain reset, a tier or account switch, an unknown cause) adds
@@ -87,7 +97,7 @@ impl Session {
             .causes
             .iter()
             .any(|cause| pass::ride_cause_kind(cause) == pass::RideCauseKind::PrefixChanges);
-        let permitted = if over_limit.is_some() || prefix_changes {
+        let permitted = if over_limit.is_some() || media_ride.is_some() || prefix_changes {
             // A settings change `m[0]` depends on folds in the same rewrite,
             // as on a notice.
             if prefix_changes || self.head_shape_changed(settings) {
@@ -111,7 +121,14 @@ impl Session {
         // ride that answers nothing it stays waiting for that notice.
         let kept = self.ready_keep(false).cloned();
         let view = self
-            .build_for(settings, over_limit, prefix_changes, kept.as_ref(), false)
+            .build_as(
+                settings,
+                over_limit,
+                prefix_changes,
+                kept.as_ref(),
+                false,
+                BuildCause::Ride(media_ride),
+            )
             .0?;
         // The size limit holds for a view in a ride's answer as for a pushed
         // one (compaction contract V5); an oversized one is answered as nothing.
@@ -396,6 +413,25 @@ impl Session {
         keep: Option<&BTreeSet<lanes::PartKey>>,
         flush: bool,
     ) -> (Option<View>, u64) {
+        self.build_as(
+            settings,
+            over_limit,
+            prefix_changes,
+            keep,
+            flush,
+            BuildCause::Ordinary,
+        )
+    }
+
+    fn build_as(
+        &mut self,
+        settings: &Settings,
+        over_limit: Option<RefusalBasis>,
+        prefix_changes: bool,
+        keep: Option<&BTreeSet<lanes::PartKey>>,
+        flush: bool,
+        cause: BuildCause<'_>,
+    ) -> (Option<View>, u64) {
         // The recovery is saved before handover. Until the runner holds it,
         // another build must not spend the same immediate attempt again.
         if self.recovery_in_flight() {
@@ -457,7 +493,8 @@ impl Session {
         .into();
         let (mut history, cut) = self.history_ops(settings, flush);
         let latched = self.emergency_latched;
-        let (sealed, freed) = self.build_lanes(settings, over_limit, prefix_changes, &history, cut);
+        let (sealed, freed) =
+            self.build_lanes(settings, over_limit, prefix_changes, &history, cut, cause);
         match sealed {
             Sealed::Done(view) => (view, freed),
             Sealed::RetryWithoutCut => {
@@ -474,7 +511,7 @@ impl Session {
                     history.push(previous.op.clone());
                 }
                 let (sealed, freed) =
-                    self.build_lanes(settings, over_limit, prefix_changes, &history, None);
+                    self.build_lanes(settings, over_limit, prefix_changes, &history, None, cause);
                 let Sealed::Done(view) = sealed else {
                     unreachable!("the retry proposes no new cut")
                 };
@@ -490,7 +527,12 @@ impl Session {
         prefix_changes: bool,
         history: &[EditOp],
         cut: Option<u64>,
+        cause: BuildCause<'_>,
     ) -> (Sealed, u64) {
+        let media_ride = match cause {
+            BuildCause::Ordinary => None,
+            BuildCause::Ride(over) => over,
+        };
         let keep = self.next_keep.as_ref().or(self.pending_keep.as_ref());
         let flush = self.next_flush;
         let lanes_timing = crate::notice_cost_timing::span("build.lanes");
@@ -677,7 +719,46 @@ impl Session {
             over_limit: over_limit.is_some(),
             skip: &image_skip,
         };
-        let (image_ops, image_parts) = lanes::answered_images(&context, &images);
+        let mut media = if lanes::media::can_plan(self.conditions.rules.media.as_ref(), media_ride)
+        {
+            let served = self.rendered_view(self.latest.as_ref());
+            lanes::media::plan(
+                &context,
+                &images,
+                self.conditions.rules.media.as_ref(),
+                media_ride,
+                served
+                    .iter()
+                    .flat_map(|view| &view.edits)
+                    .map(|edit| &edit.op),
+                ops.iter()
+                    .filter(|op| !self.render_failed.excludes(op))
+                    .chain(history),
+                |entry, part| {
+                    self.render_failed
+                        .excludes_replacement(&entry.mid, &part.id)
+                },
+            )
+        } else {
+            lanes::media::Plan::default()
+        };
+        if media_ride.is_some() && over_limit.is_none() && !prefix_changes && media.ops.is_empty() {
+            return (Sealed::Done(None), 0);
+        }
+        let (image_ops, image_parts) = if media.parts.is_empty() {
+            lanes::answered_images(&context, &images)
+        } else {
+            let skip: Vec<_> = image_skip.iter().chain(&media.parts).cloned().collect();
+            lanes::answered_images(
+                &context,
+                &lanes::Images {
+                    skip: &skip,
+                    ..images
+                },
+            )
+        };
+        ops.append(&mut media.ops);
+        covered.extend(media.parts.iter().cloned());
         let caveman_skip: Vec<lanes::PartKey> = covered
             .iter()
             .filter(|key| !stripped_only.contains(key))
@@ -798,6 +879,13 @@ impl Session {
             prefix_changes,
         };
         let sealed = self.seal_candidate(ops, &covered, true, false, riders);
+        if let Sealed::Done(Some(_)) = &sealed {
+            media.log(
+                &self.key.session,
+                matches!(cause, BuildCause::Ride(_)),
+                |key| self.next_covered.contains(key),
+            );
+        }
         let ride_freed = if matches!(sealed, Sealed::Done(Some(_))) {
             ride_parts
                 .iter()

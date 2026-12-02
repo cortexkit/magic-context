@@ -217,6 +217,7 @@ pub fn manifest_for(module_id: &str, agent_data: bool) -> ModuleManifest {
         // The soft window-budget flag and ride cause are diagnostic only:
         // neither grants rebuild permission nor starts a summary.
         cortexkit_role_compaction::COMPACTION_LIMITS_PROVIDES.to_owned(),
+        cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES.to_owned(),
         cortexkit_role_compaction::COMPACTION_RENDER_FAILED_PROVIDES.to_owned(),
         // The runner serves history whose part numbers it can't establish
         // (entries marked `numbers_unknown`, parts without `tag`) only to
@@ -3429,6 +3430,10 @@ mod project_catalog_tests;
 mod tool_conformance_tests;
 
 #[cfg(test)]
+#[path = "transport_media_limits_tests.rs"]
+mod media_limits_tests;
+
+#[cfg(test)]
 #[path = "agent_data/transport_tests.rs"]
 mod agent_data_transport_tests;
 
@@ -4470,6 +4475,7 @@ mod manifest_tests {
             "compaction-signed-floor/v1",
             "compaction-notes-tokens/v1",
             "compaction-limits/v1",
+            "compaction-media-limits/v1",
             "compaction-statement-seq/v1",
             "tool-provider/v1",
             "step-transform-provider/v2",

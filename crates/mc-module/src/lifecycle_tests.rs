@@ -364,6 +364,9 @@ impl RunnerClient for Client {
 #[path = "contract_update_tests.rs"]
 mod contract_update_tests;
 
+#[path = "media_limits_tests.rs"]
+mod media_limits_tests;
+
 fn text(ordinal: u64, name: &str) -> Entry {
     let mut part = Part::new("p", PartBody::Text { text: name.into() });
     part.tag = Some(ordinal);

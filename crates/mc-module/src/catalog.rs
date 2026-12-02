@@ -409,6 +409,7 @@ pub fn catalog_answer_bytes(
 pub fn role_describe_bytes() -> Result<Vec<u8>, CatalogError> {
     let capabilities = vec![
         "compacting-preflight/v1".to_string(),
+        cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES.to_owned(),
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.to_string(),
         subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
     ];

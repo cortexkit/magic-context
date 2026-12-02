@@ -321,6 +321,9 @@ pub enum RideCauseKind {
     /// The request would not fit (`over_limit`). It must shrink, so every
     /// lane lands and the emergency drop runs whatever the usage.
     OverLimit,
+    /// The request breaks a media limit. The rebuild can reclaim old media
+    /// without treating the request as being out of context tokens.
+    MediaOverLimit,
     /// The request needs a new prefix anyway (`model_change`, `surface_change`,
     /// `effort_change`). The model, system prompt, tool definitions or the
     /// effort setting change, and the provider writes the whole request again.
@@ -346,6 +349,7 @@ pub enum RideCauseKind {
 pub fn ride_cause_kind(cause: &RideCause) -> RideCauseKind {
     match cause {
         RideCause::OverLimit => RideCauseKind::OverLimit,
+        RideCause::MediaOverLimit => RideCauseKind::MediaOverLimit,
         RideCause::ModelChange | RideCause::SurfaceChange | RideCause::EffortChange => {
             RideCauseKind::PrefixChanges
         }

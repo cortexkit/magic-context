@@ -285,8 +285,8 @@ impl Session {
         });
     }
 
-    /// Read in full the tool results with images whose output the
-    /// answered-images lane may need and ck-mc has not read yet, then build.
+    /// Read in full the tool results with attachments a media lane may strip
+    /// and whose original output ck-mc has not read yet, then build.
     /// Only a pass on a notice reads, since it may wait on the runner; a ride
     /// must answer before the runner's request, so it builds with what it
     /// has, and a result whose text is missing waits for a later rebuild.
@@ -301,7 +301,12 @@ impl Session {
             return (None, 0);
         }
         let edited = self.edited(None);
-        let wanted: Vec<lanes::PartKey> = lanes::image_results(&self.index, &edited)
+        let results = if lanes::media::has_limits(self.conditions.rules.media.as_ref()) {
+            lanes::attachment_results(&self.index, &edited, true)
+        } else {
+            lanes::image_results(&self.index, &edited)
+        };
+        let wanted: Vec<lanes::PartKey> = results
             .into_iter()
             .filter(|key| !self.image_outputs.contains_key(key))
             .collect();
