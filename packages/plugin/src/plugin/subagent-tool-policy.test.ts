@@ -47,11 +47,16 @@ const call = (sessionID: string, agent = "build") => ({
 });
 
 test("OC1 child permission configuration preserves existing primary-only tools", () => {
-    expect(primaryOnlyToolIds(["edit", "ctx_memory"])).toEqual(["edit", "ctx_memory", "ctx_note"]);
+    expect(primaryOnlyToolIds(["edit", "ctx_memory"])).toEqual([
+        "edit",
+        "ctx_memory",
+        "ctx_note",
+        "ctx_memory_curate",
+    ]);
 });
 
-test("persisted reduced mode refuses both tools independent of agent identity", () => {
-    for (const id of ["ctx_memory", "ctx_note"]) {
+test("persisted reduced mode refuses primary-only tools independent of agent identity", () => {
+    for (const id of ["ctx_memory", "ctx_note", "ctx_memory_curate"]) {
         expect(subagentToolRefusal(db, id, "child")).toContain(
             `${id} is unavailable in subagent sessions`,
         );

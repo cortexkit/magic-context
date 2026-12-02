@@ -52,6 +52,7 @@ export const DREAMER_DOCS_ALLOWED_TOOLS = [
 export const DREAMER_REVIEWER_AGENT = "dreamer-reviewer";
 
 /** Curate receives its category snapshot from the host and edits memories via
- *  ctx_memory. It does not read code; the verify task checks memory accuracy.
+ *  ctx_memory_curate. Plain ctx_memory is still accepted for older callers.
+ *  It does not read code; the verify task checks memory accuracy.
  *  Keep the `dreamer` id because memory-tool authorization matches that id. */
-export const DREAMER_CURATE_ALLOWED_TOOLS = ["ctx_memory"] as const;
+export const DREAMER_CURATE_ALLOWED_TOOLS = ["ctx_memory", "ctx_memory_curate"] as const;

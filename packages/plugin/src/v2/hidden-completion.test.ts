@@ -2703,7 +2703,7 @@ describe("OpenCode 2 hidden child completion", () => {
             const tools: Record<string, string[]> = {
                 [HIDDEN_HISTORIAN_AGENT]: ["read"],
                 [HIDDEN_DREAMER_AGENT]: ["read"],
-                [HIDDEN_CURATE_AGENT]: ["ctx_memory"],
+                [HIDDEN_CURATE_AGENT]: ["ctx_memory", "ctx_memory_curate"],
                 "dreamer-memory-mapper": [
                     "read",
                     "grep",

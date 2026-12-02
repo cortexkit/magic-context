@@ -43,6 +43,22 @@
             "hosts": ["opencode"]
         },
         {
+            "path": "tests/dreamer-curate-successor-oc1.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "OpenCode 1 advertises a successor argument only to the hidden Curate child, which archives into the named survivor; PID lsof verifies private stores.",
+            "contract_refs": ["DREAMER-TIMEOUTS"],
+            "hosts": ["opencode"]
+        },
+        {
+            "path": "tests/opencode2/dreamer-curate-successor.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "OpenCode 2 advertises a successor argument only to the hidden Curate child, which archives into the named survivor; PID lsof verifies private stores.",
+            "contract_refs": ["OC2-S2"],
+            "hosts": ["opencode2"]
+        },
+        {
             "path": "tests/opencode2/issue-889-model-switch.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },

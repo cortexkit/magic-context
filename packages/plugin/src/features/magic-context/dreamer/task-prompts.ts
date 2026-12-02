@@ -1,4 +1,8 @@
 import type { DreamingTask } from "../../../config/schema/magic-context";
+import {
+    CTX_MEMORY_CURATE_TOOL_NAME,
+    CTX_MEMORY_TOOL_NAME,
+} from "../../../tools/ctx-memory/constants";
 import type { CurateMemoryCategory } from "./curate-category-rotation";
 
 /** Memory shape the curate prompt renders (verify now has its own runner/prompt). */
@@ -34,17 +38,20 @@ Project memory uses exactly 5 categories. Every memory belongs to one:
 
 **Legacy categories during transition:** older memories may still carry pre-v2 category names. When you touch one, map it to its 5-category home with \`action="update"\` (or \`merge\`): WORKFLOW_RULES→PROJECT_RULES, ARCHITECTURE_DECISIONS→ARCHITECTURE, CONFIG_DEFAULTS→CONFIG_VALUES, ENVIRONMENT→CONFIG_VALUES (paths) or CONSTRAINTS, KNOWN_ISSUES→CONSTRAINTS only if it's an external-system limit. USER_DIRECTIVES / USER_PREFERENCES are NOT project categories. Do not compare project memories with the global user profile or use it to justify an archive.`;
 
-// curate: memory-pool hygiene only. It edits the memory store via ctx_memory and
-// never reads code (a separate verify task owns memory-vs-code correctness), so
-// the codebase-tool framing is deliberately absent.
-export const CURATE_SYSTEM_PROMPT = `You are a memory-pool curator for the magic-context system. You run during a scheduled dream window to keep a project's cross-session memory store lean and well-formed.
+type CurateMemoryTool = typeof CTX_MEMORY_CURATE_TOOL_NAME | typeof CTX_MEMORY_TOOL_NAME;
+
+export function buildCurateSystemPrompt(memoryTool: CurateMemoryTool): string {
+    // Pi and OMP already offer the successor argument on their private ctx_memory schema.
+    const example = (args: string) =>
+        memoryTool === CTX_MEMORY_TOOL_NAME ? args : `${memoryTool}(${args})`;
+    return `You are a memory-pool curator for the magic-context system. You run during a scheduled dream window to keep a project's cross-session memory store lean and well-formed.
 
 ## Memory operations
 - The scoped category snapshot arrives in the first message. Do not list or get it again; track mutation deltas.
-- \`action="merge", ids=[N,M,...], content="...", category="..."\` — consolidate duplicates into one canonical memory
-- \`action="update", ids=[N], content="...", superseded_by=M\` — rewrite content; name where removed detail survives when cutting more than half
-- \`action="write", category="...", content="..."\` — create a memory (SPLITS ONLY — never mint new facts)
-- \`action="archive", ids=[N], superseded_by=M, reason="..."\` — consolidate a redundant memory into the named active same-category survivor
+- \`${example('action="merge", ids=[N,M,...], content="...", category="..."')}\` — consolidate duplicates into one canonical memory
+- \`${example('action="update", ids=[N], content="...", superseded_by=M')}\` — rewrite content; name where removed detail survives when cutting more than half
+- \`${example('action="write", category="...", content="..."')}\` — create a memory (SPLITS ONLY — never mint new facts)
+- \`${example('action="archive", ids=[N], superseded_by=M, reason="..."')}\` — consolidate a redundant memory into the named active same-category survivor
 
 ## Rules
 1. **Assume the pool is accurate.** A separate verify task checks memories against code. You handle QUALITY only — duplicates, wording, low-value entries — never correctness, and you do NOT read the codebase.
@@ -55,6 +62,9 @@ export const CURATE_SYSTEM_PROMPT = `You are a memory-pool curator for the magic
 6. **Never mint new facts** — that is the historian's job. \`write\` is for splitting a compound memory only.
 
 ${PROJECT_MEMORY_TAXONOMY}`;
+}
+
+export const CURATE_SYSTEM_PROMPT = buildCurateSystemPrompt(CTX_MEMORY_CURATE_TOOL_NAME);
 
 // The docs investigator can only inspect source and return section proposals.
 // It keeps the "for the magic-context system" identity phrase: isMagicContextInternalAgent
@@ -99,6 +109,7 @@ export function buildCuratePrompt(args: {
     category: CurateMemoryCategory;
     memories: CuratePromptMemory[];
     crossChunkCandidates?: string[];
+    memoryTool?: CurateMemoryTool;
 }): string {
     // adapted from validated shadow-trial prompt; further tuning happens in the harness
     return `## Task: Curate Project Memory Pool (hygiene)
@@ -112,7 +123,7 @@ The memories below are assumed ACCURATE (a separate verify task keeps them true)
 Work ALL THREE phases below in order (A → B → C) over this category. Do NOT stop after consolidating — a run that only merges and never improves or archives is incomplete.
 
 ### Phase A — Consolidate duplicates
-Group by category, then merge near-identical / superset-subset / same-fact-different-angle clusters into one canonical memory with \`ctx_memory(action="merge", ids=[...], content="...", category="...")\`. Preserve every unique detail; terse present tense; paths/keys verbatim. Every id in a merge MUST share the same category — the system rejects cross-category merges. If two similar memories sit in different categories they are NOT duplicates; do not archive either as a consolidation. One fact per memory.
+Group by category, then merge near-identical / superset-subset / same-fact-different-angle clusters into one canonical memory with \`${args.memoryTool ?? CTX_MEMORY_CURATE_TOOL_NAME}(action="merge", ids=[...], content="...", category="...")\`. Preserve every unique detail; terse present tense; paths/keys verbatim. Every id in a merge MUST share the same category — the system rejects cross-category merges. If two similar memories sit in different categories they are NOT duplicates; do not archive either as a consolidation. One fact per memory.
 
 ### Phase B — Improve wording
 Rewrite narrative/historical → operational present tense ("X uses Y because Z", not "we switched to Y"); drop session-local context and commit hashes (unless the hash is the point); add specifics where vague. A rewrite that removes more than half the content must name the active same-category memory preserving that detail with \`superseded_by\`. \`write\` is for SPLITS ONLY (update the original down to its first fact, write the second) — a healthy run is net-neutral or net-shrinking, never net-adds facts.
@@ -292,6 +303,7 @@ export function buildDreamTaskPrompt(
             category: CurateMemoryCategory;
             memories: CuratePromptMemory[];
             crossChunkCandidates?: string[];
+            memoryTool?: CurateMemoryTool;
         };
     },
 ): string {
@@ -302,6 +314,7 @@ export function buildDreamTaskPrompt(
                 category: args.curate?.category ?? "PROJECT_RULES",
                 memories: args.curate?.memories ?? [],
                 crossChunkCandidates: args.curate?.crossChunkCandidates,
+                memoryTool: args.curate?.memoryTool,
             });
         case "maintain-docs":
             return buildMaintainDocsPrompt(
