@@ -789,7 +789,7 @@ version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6edea095d4f96f050da989d6f8d5b339cd67433edb070e010084ef4e2a52e51"
 dependencies = [
- "cortexkit-role-llm-runner 0.10.11",
+ "cortexkit-role-llm-runner 0.10.12",
  "serde",
  "serde_jcs",
  "serde_json",
@@ -822,9 +822,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-llm-runner"
-version = "0.10.11"
+version = "0.10.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97f118e411ea95e181e590beadf84dca6b587810ba60d2f7cc012a3751c9aa61"
+checksum = "0b01d9ccdbb9a7b47a549540e851cf99f24c49cd66152995cdc6375671301012"
 dependencies = [
  "cortexkit-rich-ui-syntax",
  "cortexkit-role-tool-provider",
@@ -1778,7 +1778,7 @@ version = "0.1.0"
 dependencies = [
  "cortexkit-compaction-view",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.11",
+ "cortexkit-role-llm-runner 0.10.12",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",
  "cortexkit-role-tool-provider",
@@ -1816,7 +1816,7 @@ dependencies = [
  "cortexkit-project-identity",
  "cortexkit-role-agent-data",
  "cortexkit-role-compaction",
- "cortexkit-role-llm-runner 0.10.11",
+ "cortexkit-role-llm-runner 0.10.12",
  "cortexkit-role-routing",
  "cortexkit-role-step-transform-provider",
  "cortexkit-role-tool-provider",

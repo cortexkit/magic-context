@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::summary::account_wait::{MAX_WAIT_MS, MIN_WAIT_MS};
+use cortexkit_role_llm_runner::errors::MediaLimit;
 use cortexkit_role_llm_runner::run::RunReason;
-use cortexkit_role_llm_runner::wire::read_reply;
+use cortexkit_role_llm_runner::wire::{read_reply, reply_body};
 use serde::de::DeserializeOwned;
 
 const CAPTURE_PAUSE_MS: i64 = 1_795_635_654_113;
@@ -16,6 +17,52 @@ fn reply<T: DeserializeOwned>(name: &str) -> T {
         env!("CARGO_MANIFEST_DIR"),
     );
     read_reply(&std::fs::read(&path).expect(&path)).expect(&path)
+}
+
+#[test]
+fn run_status_wire_round_trips_account_selection_detail() {
+    let response = serde_json::json!({"result": {
+        "state": "error",
+        "error": {
+            "class": "transient",
+            "message": "No account can admit the run yet.",
+            "provider_code": "account_selection_refused",
+            "detail": {"routing_detail": {"reason": "concurrency_full", "reset_at_ms": 1_795_635_687_456_u64}}
+        }
+    }});
+    let status: RunStatus = read_reply(&serde_json::to_vec(&response).unwrap()).unwrap();
+    let error = status.error.as_ref().unwrap();
+    assert_eq!(error.provider_code, "account_selection_refused");
+    assert_eq!(error.media_limit_detail(), None);
+    let round_trip: Value = serde_json::from_slice(&reply_body(&status).unwrap()).unwrap();
+    assert_eq!(round_trip, response);
+}
+
+#[test]
+fn run_status_wire_exposes_the_typed_media_limit() {
+    for (wire, limit) in [
+        ("count", MediaLimit::Count),
+        ("long_edge_above", MediaLimit::LongEdgeAbove),
+        ("request_bytes", MediaLimit::RequestBytes),
+    ] {
+        let response = serde_json::json!({"result": {
+            "state": "error",
+            "error": {
+                "class": "permanent",
+                "message": "The request exceeds a media limit.",
+                "provider_code": "media_limit_exceeded",
+                "detail": {"limit": wire}
+            }
+        }});
+        let status: RunStatus = read_reply(&serde_json::to_vec(&response).unwrap()).unwrap();
+        let mut error = status.error.unwrap();
+        assert_eq!(
+            error.media_limit_detail().map(|detail| detail.limit),
+            Some(limit)
+        );
+        error.provider_code = "account_selection_refused".into();
+        assert_eq!(error.media_limit_detail(), None);
+    }
 }
 
 fn without_alternate_route(mut client: Runner) -> Runner {
