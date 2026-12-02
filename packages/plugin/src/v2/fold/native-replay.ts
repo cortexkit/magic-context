@@ -1,8 +1,8 @@
 import { getLastCompartmentEndMessageId } from "../../features/magic-context/compartment-storage";
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { readSessionMeta } from "../../features/magic-context/storage-meta-session";
-import { getSlot } from "../../hooks/magic-context/lkg-slot";
 import { loadPersistedLkgSlot } from "../../hooks/magic-context/lkg-persist";
+import { getSlot } from "../../hooks/magic-context/lkg-slot";
 import { HEAD_IDS } from "../hooks/payload";
 import type { SessionContext, V2Context, V2Message } from "../hooks/types";
 import {
@@ -459,9 +459,13 @@ export class NativeFoldReplay {
         }
         if (!slot) return undefined;
         const first = slot.inputIdSeq.findIndex((id) => !id.startsWith("\0"));
-        if (first < 0 || !slot.inputIdSeq.slice(0, first).every((id) => id.startsWith("\0mc-system:")))
+        if (
+            first < 0 ||
+            !slot.inputIdSeq.slice(0, first).every((id) => id.startsWith("\0mc-system:"))
+        )
             return undefined;
-        const seq = reader.sequenceForId(sessionID, slot.inputIdSeq[first]!);
+        const firstID = slot.inputIdSeq[first];
+        const seq = firstID === undefined ? undefined : reader.sequenceForId(sessionID, firstID);
         const floor = record.replay.floor.after;
         if (seq === undefined || seq <= floor) return undefined;
         const retired = instructionRetirement(record.replay);
@@ -1379,7 +1383,7 @@ export class NativeFoldReplay {
             };
             const payload = encodeAdmissionV3(value);
             this.passRecords.delete(sessionID);
-        await admissions.set(this.admissionKey(sessionID), {
+            await admissions.set(this.admissionKey(sessionID), {
                 payload,
                 digest: foldDigest(payload),
             });

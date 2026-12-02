@@ -45,7 +45,10 @@ async function oldReleaseHook(f: Fixture): Promise<Register> {
             dreamTimer: "plugin/dream-timer.ts",
         };
         const entries = await Promise.all(
-            Object.entries(names).map(async ([name, path]) => [name, await import(join(src, path))]),
+            Object.entries(names).map(async ([name, path]) => [
+                name,
+                await import(join(src, path)),
+            ]),
         );
         return Object.fromEntries(entries);
     })();
@@ -54,18 +57,23 @@ async function oldReleaseHook(f: Fixture): Promise<Register> {
         (old[module]![name] as (...values: unknown[]) => unknown)(...args);
     call("harness", "setHarness", "opencode2");
     call("dbPath", "resetOpenCodeDbPathStateForTesting");
-    const config = (old.schema!.MagicContextConfigSchema as { parse(value: unknown): unknown }).parse(
-        f.configInput,
-    );
+    const config = (
+        old.schema!.MagicContextConfigSchema as { parse(value: unknown): unknown }
+    ).parse(f.configInput);
     const spies = [
-        spyOn(old.config as { loadPluginConfigDetailed(): unknown }, "loadPluginConfigDetailed").mockReturnValue({
+        spyOn(
+            old.config as { loadPluginConfigDetailed(): unknown },
+            "loadPluginConfigDetailed",
+        ).mockReturnValue({
             config,
         }),
         // The old release's log lines land with this release's, so a test
         // reads both the same way.
-        spyOn(old.logger as { sessionLog(...args: unknown[]): void }, "sessionLog").mockImplementation(
-            (...args: unknown[]) =>
-                (headLogger.sessionLog as (...values: unknown[]) => void)(...args),
+        spyOn(
+            old.logger as { sessionLog(...args: unknown[]): void },
+            "sessionLog",
+        ).mockImplementation((...args: unknown[]) =>
+            (headLogger.sessionLog as (...values: unknown[]) => void)(...args),
         ),
     ];
     f.onCleanup(async () => {
@@ -81,9 +89,7 @@ async function oldReleaseHook(f: Fixture): Promise<Register> {
         // A restart into the old release is a new process of it.
         call("lkg", "resetLkgSlotsForTest");
         call("ctxReduce", "resetCtxReduceRegisteredGloballyForTest");
-        return (await call("context", "registerContext", context)) as Awaited<
-            ReturnType<Register>
-        >;
+        return (await call("context", "registerContext", context)) as Awaited<ReturnType<Register>>;
     };
     preparedFixtures.set(f, register);
     return register;

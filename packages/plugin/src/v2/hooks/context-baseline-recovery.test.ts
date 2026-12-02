@@ -115,7 +115,9 @@ async function coveredRowsWaitForPermission(
     );
     expect(permitted.draft.tools).toEqual(first.draft.tools);
     const steady = await f.pass();
-    expect(steady.logs).toContainEqual(expect.stringContaining("rewrite permission: allowed=false"));
+    expect(steady.logs).toContainEqual(
+        expect.stringContaining("rewrite permission: allowed=false"),
+    );
     expect(steady.bytes).toBe(permitted.bytes);
     return permitted;
 }
@@ -285,7 +287,7 @@ for (const [origin, offset] of [
                     if (reason === "deleted control and changed hidden history") {
                         // The host changed the history in front of its
                         // checkpoint, so the prefix is rebuilt anyway and the
-                        // covered rows leave on the re-admission, as before.
+                        // covered rows leave on the re-admission itself.
                         expect(next.bytes).toBe(
                             withoutCoveredInstructions(f, first.draft, anchor.seq),
                         );
