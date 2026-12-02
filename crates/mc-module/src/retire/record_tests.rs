@@ -48,8 +48,10 @@ fn no_code_path_updates_or_deletes_the_record_of_who_started_a_chat() {
         r"(?is)\b(UPDATE(\s+OR\s+\w+)?|DELETE\s+FROM|REPLACE\s+INTO|INSERT\s+OR\s+REPLACE\s+INTO|(BEFORE|AFTER|INSTEAD\s+OF)\s+(INSERT|DELETE|UPDATE(\s+OF\s+[\w\s,]+)?)\s+ON|ALTER\s+TABLE|DROP\s+TABLE(\s+IF\s+EXISTS)?)\s+session_agent\b",
     )
     .unwrap();
-    let inserts = regex::Regex::new(r"(?is)\bINSERT(\s+OR\s+(\w+))?\s+INTO\s+session_agent\b").unwrap();
-    let upsert = regex::Regex::new(r"(?is)session_agent[^;]*ON\s+CONFLICT[^;]*DO\s+UPDATE").unwrap();
+    let inserts =
+        regex::Regex::new(r"(?is)\bINSERT(\s+OR\s+(\w+))?\s+INTO\s+session_agent\b").unwrap();
+    let upsert =
+        regex::Regex::new(r"(?is)session_agent[^;]*ON\s+CONFLICT[^;]*DO\s+UPDATE").unwrap();
     let mut found = Vec::new();
     let mut added = 0;
     for file in files {

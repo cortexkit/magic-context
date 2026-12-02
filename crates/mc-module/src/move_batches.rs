@@ -78,7 +78,10 @@ pub(crate) fn message_rows(
                 ORDER BY m.fts_rowid LIMIT {DISCOVERY_ROWS}"
                 ))?
                 .query_map(params![session, cursor], |row| {
-                    Ok((row.get(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default()))
+                    Ok((
+                        row.get(0)?,
+                        row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    ))
                 })?
                 .collect::<Result<_, _>>()?;
             if rows.is_empty() {

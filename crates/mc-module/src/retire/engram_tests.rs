@@ -172,7 +172,8 @@ async fn a_chat_left_stored_is_never_discarded() {
         .unwrap();
     }
     // A table this build does not know leaves the chat stored.
-    conn.execute_batch("CREATE TABLE mystery (session_id TEXT)").unwrap();
+    conn.execute_batch("CREATE TABLE mystery (session_id TEXT)")
+        .unwrap();
     let before = super::fixture_tests::dump_without_retire(&conn);
     let host = Arc::new(TestHost::new(conn, dir.path()));
     let retire = Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host));

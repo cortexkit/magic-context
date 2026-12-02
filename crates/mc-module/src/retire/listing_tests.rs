@@ -41,7 +41,11 @@ async fn two_pages_read_to_the_end_are_one_complete_list() {
     };
     assert!(caught_up);
     assert_eq!(chats.len(), 2);
-    assert_eq!(asked, [None, Some("c1".to_owned())], "the cursor goes back unchanged");
+    assert_eq!(
+        asked,
+        [None, Some("c1".to_owned())],
+        "the cursor goes back unchanged"
+    );
 }
 
 #[tokio::test]
@@ -51,7 +55,13 @@ async fn a_read_is_caught_up_only_when_every_page_says_so() {
         Ok(page("s2", None, false)),
     ])
     .await;
-    assert!(matches!(listing, Listing::Complete { caught_up: false, .. }));
+    assert!(matches!(
+        listing,
+        Listing::Complete {
+            caught_up: false,
+            ..
+        }
+    ));
 }
 
 #[tokio::test]
@@ -78,7 +88,10 @@ async fn a_cursor_that_does_not_move_on_makes_the_read_unknown() {
         Ok(page("s3", Some("c1"), true)),
     ])
     .await;
-    assert!(matches!(listing, Listing::Unknown(_)), "a cursor seen before: {listing:?}");
+    assert!(
+        matches!(listing, Listing::Unknown(_)),
+        "a cursor seen before: {listing:?}"
+    );
 }
 
 #[tokio::test]

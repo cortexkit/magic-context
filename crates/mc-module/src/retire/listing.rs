@@ -15,8 +15,10 @@ use super::rows::Role;
 /// One chat Entorhinal lists for a retired agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RetiredChat {
-    /// The agent retired (with reason `deleted`) at the end of the chat's
-    /// chain of merges.
+    /// The retired agent (`gone` with reason `deleted`) the chat counts
+    /// for: the agent it was started under, or the agent that one was merged
+    /// into, possibly through several merges, which was then retired.
+    /// Entorhinal follows the merges; the module does not.
     pub retired_agent_id: String,
     /// The agent the chat was started under.
     pub agent_id: String,
@@ -73,9 +75,10 @@ pub(crate) struct Page {
     pub incarnation: String,
 }
 
-/// How many pages one read follows at most: 500,000 chats. A list longer
-/// than that, or a cursor that never ends, makes the read unknown instead
-/// of looping.
+/// How many pages one read follows at most: 1,000 pages, which at the 500
+/// chats a page the module asks for ([`super::wire::PAGE_LIMIT`]) is
+/// 500,000 chats. A list longer than that, or a cursor that never ends,
+/// makes the read unknown instead of looping.
 pub(crate) const MAX_PAGES: usize = 1_000;
 
 /// Read the list to its end through `fetch` (the page after a cursor,

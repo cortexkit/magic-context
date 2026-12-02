@@ -90,7 +90,9 @@ pub(crate) fn unknown_tables_in(conn: &Connection, store: &str) -> rusqlite::Res
             .query_map([&table], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         if found.len() != expected.len()
-            || !found.iter().all(|column| expected.contains(column.as_str()))
+            || !found
+                .iter()
+                .all(|column| expected.contains(column.as_str()))
         {
             unknown.push(table);
         }

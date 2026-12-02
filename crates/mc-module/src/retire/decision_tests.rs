@@ -9,9 +9,7 @@ use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::Connection;
 
 use super::fixture_tests::{dump_without_retire, seed_session, store, GONE, HARNESS, OTHER};
-use super::support_tests::{
-    complete, held_by, keep_state, opened, unopened, Listed, TestHost,
-};
+use super::support_tests::{complete, held_by, keep_state, opened, unopened, Listed, TestHost};
 use crate::agent_data::journal::{Import, Imports};
 use crate::retire::listing::Listing;
 use crate::retire::rows::{self, Role, Row};
@@ -182,13 +180,23 @@ async fn a_read_that_is_not_caught_up_counts_for_nothing() {
     ]);
     let (retire, host) = fixture(dir.path(), listed);
     retire.check().await;
-    assert_eq!(left_stored(&host, GONE).as_deref(), Some(round::NOT_CAUGHT_UP));
+    assert_eq!(
+        left_stored(&host, GONE).as_deref(),
+        Some(round::NOT_CAUGHT_UP)
+    );
     later(REPEAT_AFTER).await;
     retire.check().await;
-    assert_eq!(state(&host, GONE), None, "a sighting is no longer left stored");
+    assert_eq!(
+        state(&host, GONE),
+        None,
+        "a sighting is no longer left stored"
+    );
     later(REPEAT_AFTER).await;
     retire.check().await;
-    assert_eq!(left_stored(&host, GONE).as_deref(), Some(round::NOT_CAUGHT_UP));
+    assert_eq!(
+        left_stored(&host, GONE).as_deref(),
+        Some(round::NOT_CAUGHT_UP)
+    );
     later(REPEAT_AFTER).await;
     retire.check().await;
     assert_eq!(summaries(&host, GONE), 2);
@@ -202,14 +210,20 @@ async fn a_read_that_is_not_caught_up_counts_for_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_chat_another_agent_also_holds_is_left_stored_whole() {
     let dir = tempfile::tempdir().unwrap();
-    let listed = Listed::with([complete(vec![held_by(gone(), "agent-live", "opencode")], true)]);
+    let listed = Listed::with([complete(
+        vec![held_by(gone(), "agent-live", "opencode")],
+        true,
+    )]);
     let (retire, host) = fixture(dir.path(), listed);
     let before = dump_without_retire(&host.conn.lock().unwrap());
     for _ in 0..3 {
         retire.check().await;
         later(REPEAT_AFTER).await;
     }
-    assert_eq!(left_stored(&host, GONE).as_deref(), Some(round::HELD_BY_ANOTHER));
+    assert_eq!(
+        left_stored(&host, GONE).as_deref(),
+        Some(round::HELD_BY_ANOTHER)
+    );
     assert_eq!(dump_without_retire(&host.conn.lock().unwrap()), before);
     assert!(host
         .store
@@ -240,7 +254,10 @@ async fn a_record_naming_another_agent_leaves_the_chat_stored() {
         later(REPEAT_AFTER).await;
         retire.check().await;
         if kept {
-            assert_eq!(left_stored(&host, GONE).as_deref(), Some(round::RECORD_DISAGREES));
+            assert_eq!(
+                left_stored(&host, GONE).as_deref(),
+                Some(round::RECORD_DISAGREES)
+            );
             assert_eq!(dump_without_retire(&host.conn.lock().unwrap()), before);
         } else {
             assert!(deleted(&host, GONE), "{recorded:?}");
@@ -257,7 +274,10 @@ async fn a_record_written_just_before_the_delete_leaves_the_chat_stored() {
     record(&host.conn.lock().unwrap(), GONE, "agent-live");
     let named = std::collections::BTreeSet::from([RETIRED.to_owned()]);
     let done = retire.delete_chat(RETIRED, GONE, &named).await.unwrap();
-    assert_eq!(done, crate::retire::Done::LeftStored(round::RECORD_DISAGREES));
+    assert_eq!(
+        done,
+        crate::retire::Done::LeftStored(round::RECORD_DISAGREES)
+    );
     assert_eq!(summaries(&host, GONE), 2);
 }
 
@@ -318,7 +338,10 @@ async fn an_unknown_read_forgets_every_sighting() {
     retire.check().await;
     later(REPEAT_AFTER / 2).await;
     retire.check().await;
-    assert_eq!(left_stored(&host, GONE).as_deref(), Some(round::LIST_UNKNOWN));
+    assert_eq!(
+        left_stored(&host, GONE).as_deref(),
+        Some(round::LIST_UNKNOWN)
+    );
     later(REPEAT_AFTER / 2).await;
     retire.check().await;
     assert_eq!(summaries(&host, GONE), 2, "the first read no longer counts");

@@ -16,7 +16,8 @@ use crate::retire::rows::Role;
 use crate::retire::wire::{decode_page, page_of, request};
 use crate::retire::{round, Retire, REPEAT_AFTER};
 
-const SAMPLES: &[u8] = include_bytes!("../../testdata/agent-retired-chats-v1/agent-retired-chats.json");
+const SAMPLES: &[u8] =
+    include_bytes!("../../testdata/agent-retired-chats-v1/agent-retired-chats.json");
 const SUMS: &str = include_str!("../../testdata/agent-retired-chats-v1/SHA256SUMS");
 /// The checksum Entorhinal published with the samples.
 const PINNED: &str = "464e624c2484706cc4172afe98c6f5a10bb895665adce6210163c4d20ddf03d8";
@@ -66,7 +67,11 @@ fn each_sample_reply_decodes_as_recorded() {
     let direct = decode_page(&reply_bytes(1)).unwrap();
     assert_eq!(direct.chats.len(), 2);
     assert_eq!(
-        direct.chats.iter().map(|chat| chat.role).collect::<Vec<_>>(),
+        direct
+            .chats
+            .iter()
+            .map(|chat| chat.role)
+            .collect::<Vec<_>>(),
         [None, Some(Role::Delegated)]
     );
     assert!(direct
@@ -142,7 +147,10 @@ async fn two_sample_pages_read_through_the_loop_are_one_complete_list() {
     };
     assert!(caught_up);
     assert_eq!(
-        chats.iter().filter_map(|chat| chat.session.clone()).collect::<Vec<_>>(),
+        chats
+            .iter()
+            .filter_map(|chat| chat.session.clone())
+            .collect::<Vec<_>>(),
         ["alfonso:bg_page0", "alfonso:bg_page1", "alfonso:bg_page2"]
     );
 }
@@ -157,7 +165,11 @@ async fn decided(
     let conn = store(dir.path());
     let mut sessions = Vec::new();
     for record in records() {
-        for chat in record["reply"]["result"]["chats"].as_array().into_iter().flatten() {
+        for chat in record["reply"]["result"]["chats"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             if let Some(session) = chat["session"].as_str() {
                 if !sessions.contains(&session.to_owned()) {
                     assert!(seed_session(&conn, session, "broca", 1).is_empty());
@@ -210,10 +222,15 @@ async fn each_sample_case_through_the_decision() {
     let none = || Imports::Read(Vec::new());
     // 1. Nothing retired: nothing touched.
     let (_dir, host, sessions) = decided(Served::record(0), none()).await;
-    assert!(sessions.iter().all(|session| outcome(&host, session) == "untouched"));
+    assert!(sessions
+        .iter()
+        .all(|session| outcome(&host, session) == "untouched"));
     // 2. Retired directly, a head chat and a delegated one: both deleted.
     let (_dir, host, _) = decided(Served::record(1), none()).await;
-    assert_eq!(outcome(&host, "alfonso:head:agent_00000000000007a1"), "deleted");
+    assert_eq!(
+        outcome(&host, "alfonso:head:agent_00000000000007a1"),
+        "deleted"
+    );
     assert_eq!(outcome(&host, "alfonso:bg_0123456789abcdef"), "deleted");
     assert_eq!(outcome(&host, "alfonso:bg_page0"), "untouched");
     // 3. Carried in by a move and never opened: found by an activated
@@ -239,9 +256,15 @@ async fn each_sample_case_through_the_decision() {
     assert!(ref_found(&host).is_empty());
     // 4 and 5. Reached through one merge, or a chain of two: deleted.
     let (_dir, host, _) = decided(Served::record(3), none()).await;
-    assert_eq!(outcome(&host, "alfonso:head:agent_00000000000007b1"), "deleted");
+    assert_eq!(
+        outcome(&host, "alfonso:head:agent_00000000000007b1"),
+        "deleted"
+    );
     let (_dir, host, _) = decided(Served::record(4), none()).await;
-    assert_eq!(outcome(&host, "alfonso:head:agent_00000000000007b2"), "deleted");
+    assert_eq!(
+        outcome(&host, "alfonso:head:agent_00000000000007b2"),
+        "deleted"
+    );
     // 6. Another agent holds the chat id: left stored whole.
     let (_dir, host, _) = decided(Served::record(5), none()).await;
     assert_eq!(
@@ -262,7 +285,9 @@ async fn each_sample_case_through_the_decision() {
     // 9. Refused: the list is unknown, nothing touched.
     for refused in [9, 10] {
         let (_dir, host, sessions) = decided(Served::record(refused), none()).await;
-        assert!(sessions.iter().all(|session| outcome(&host, session) == "untouched"));
+        assert!(sessions
+            .iter()
+            .all(|session| outcome(&host, session) == "untouched"));
     }
 }
 
@@ -276,28 +301,81 @@ fn mutated(n: usize, change: impl FnOnce(&mut Value)) -> Vec<u8> {
 #[test]
 fn every_strictness_rule_makes_the_page_unreadable() {
     let cases: Vec<(&str, Vec<u8>)> = vec![
-        ("a member beside the result", mutated(1, |r| r["extra"] = json!(1))),
-        ("an unknown member of the result", mutated(1, |r| r["result"]["generation"] = json!(3))),
-        ("an unknown member of a chat", mutated(1, |r| r["result"]["chats"][0]["scope"] = json!("x"))),
-        ("an unknown member of also_held_by", mutated(5, |r| r["result"]["chats"][0]["also_held_by"][0]["since"] = json!(1))),
-        ("harness set for a chat never opened here", mutated(2, |r| r["result"]["chats"][0]["harness"] = json!("broca"))),
-        ("session set for a chat never opened here", mutated(2, |r| r["result"]["chats"][0]["session"] = json!("s"))),
-        ("also_held_by set for a chat never opened here", mutated(2, |r| r["result"]["chats"][0]["also_held_by"] = json!([{"agent_id": "a", "harness": "pi"}]))),
-        ("session null for a chat opened here", mutated(1, |r| r["result"]["chats"][0]["session"] = Value::Null)),
-        ("harness null for a chat opened here", mutated(1, |r| r["result"]["chats"][0]["harness"] = Value::Null)),
-        ("opened_here null", mutated(1, |r| r["result"]["chats"][0]["opened_here"] = Value::Null)),
-        ("a role of head", mutated(1, |r| r["result"]["chats"][0]["role"] = json!("head"))),
-        ("a role of null", mutated(1, |r| r["result"]["chats"][0]["role"] = Value::Null)),
-        ("a cursor that is a number", mutated(7, |r| r["result"]["next_cursor"] = json!(2))),
-        ("caught_up null", mutated(1, |r| r["result"]["caught_up"] = Value::Null)),
-        ("an empty agent id", mutated(1, |r| r["result"]["chats"][0]["agent_id"] = json!(""))),
+        (
+            "a member beside the result",
+            mutated(1, |r| r["extra"] = json!(1)),
+        ),
+        (
+            "an unknown member of the result",
+            mutated(1, |r| r["result"]["generation"] = json!(3)),
+        ),
+        (
+            "an unknown member of a chat",
+            mutated(1, |r| r["result"]["chats"][0]["scope"] = json!("x")),
+        ),
+        (
+            "an unknown member of also_held_by",
+            mutated(5, |r| {
+                r["result"]["chats"][0]["also_held_by"][0]["since"] = json!(1)
+            }),
+        ),
+        (
+            "harness set for a chat never opened here",
+            mutated(2, |r| r["result"]["chats"][0]["harness"] = json!("broca")),
+        ),
+        (
+            "session set for a chat never opened here",
+            mutated(2, |r| r["result"]["chats"][0]["session"] = json!("s")),
+        ),
+        (
+            "also_held_by set for a chat never opened here",
+            mutated(2, |r| {
+                r["result"]["chats"][0]["also_held_by"] =
+                    json!([{"agent_id": "a", "harness": "pi"}])
+            }),
+        ),
+        (
+            "session null for a chat opened here",
+            mutated(1, |r| r["result"]["chats"][0]["session"] = Value::Null),
+        ),
+        (
+            "harness null for a chat opened here",
+            mutated(1, |r| r["result"]["chats"][0]["harness"] = Value::Null),
+        ),
+        (
+            "opened_here null",
+            mutated(1, |r| r["result"]["chats"][0]["opened_here"] = Value::Null),
+        ),
+        (
+            "a role of head",
+            mutated(1, |r| r["result"]["chats"][0]["role"] = json!("head")),
+        ),
+        (
+            "a role of null",
+            mutated(1, |r| r["result"]["chats"][0]["role"] = Value::Null),
+        ),
+        (
+            "a cursor that is a number",
+            mutated(7, |r| r["result"]["next_cursor"] = json!(2)),
+        ),
+        (
+            "caught_up null",
+            mutated(1, |r| r["result"]["caught_up"] = Value::Null),
+        ),
+        (
+            "an empty agent id",
+            mutated(1, |r| r["result"]["chats"][0]["agent_id"] = json!("")),
+        ),
         ("not JSON", b"{".to_vec()),
     ];
     let mut cases = cases;
     for member in ["chats", "next_cursor", "caught_up", "incarnation"] {
-        cases.push((member, mutated(1, |r| {
-            r["result"].as_object_mut().unwrap().remove(member);
-        })));
+        cases.push((
+            member,
+            mutated(1, |r| {
+                r["result"].as_object_mut().unwrap().remove(member);
+            }),
+        ));
     }
     for member in [
         "retired_agent_id",
@@ -309,9 +387,15 @@ fn every_strictness_rule_makes_the_page_unreadable() {
         "ref",
         "also_held_by",
     ] {
-        cases.push((member, mutated(1, |r| {
-            r["result"]["chats"][0].as_object_mut().unwrap().remove(member);
-        })));
+        cases.push((
+            member,
+            mutated(1, |r| {
+                r["result"]["chats"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(member);
+            }),
+        ));
     }
     for (rule, bytes) in cases {
         assert!(decode_page(&bytes).is_err(), "{rule}: decoded");

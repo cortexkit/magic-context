@@ -245,16 +245,28 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
         // the chat's facts, with the text around them.
         let (history, journal, memories) = super::scrub::evidence_rows(conn, &material)
             .map_err(|error| format!("finding quoted evidence: {error}"))?;
-        let quoted = batched(conn, "retire/history_evidence", &history, &mut removed, |tx, rowid| {
-            super::scrub::scrub_history(tx, rowid)
-                .map(|n| n as u64)
-                .map_err(|e| e.to_string())
-        })?;
-        let journaled = batched(conn, "retire/journal_evidence", &journal, &mut removed, |tx, rowid| {
-            super::scrub::scrub_journal(tx, rowid)
-                .map(|n| n as u64)
-                .map_err(|e| e.to_string())
-        })?;
+        let quoted = batched(
+            conn,
+            "retire/history_evidence",
+            &history,
+            &mut removed,
+            |tx, rowid| {
+                super::scrub::scrub_history(tx, rowid)
+                    .map(|n| n as u64)
+                    .map_err(|e| e.to_string())
+            },
+        )?;
+        let journaled = batched(
+            conn,
+            "retire/journal_evidence",
+            &journal,
+            &mut removed,
+            |tx, rowid| {
+                super::scrub::scrub_journal(tx, rowid)
+                    .map(|n| n as u64)
+                    .map_err(|e| e.to_string())
+            },
+        )?;
         removed.quotes += quoted + journaled;
         // Recorded before the saved ids are forgotten, so a delete a
         // restart cuts off after this point still reports it.

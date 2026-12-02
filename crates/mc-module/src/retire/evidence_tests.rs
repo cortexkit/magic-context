@@ -81,7 +81,13 @@ async fn a_deleted_chats_quotes_go_and_another_chats_stay() {
     assert!(seed_session(&conn, GONE, HARNESS, 1).is_empty());
     assert!(seed_session(&conn, OTHER, HARNESS, 1).is_empty());
     revised(&conn, "dec-gone", fact_of(&conn, GONE), "zqgonequotezq", 1);
-    revised(&conn, "dec-other", fact_of(&conn, OTHER), "zqotherquotezq", 2);
+    revised(
+        &conn,
+        "dec-other",
+        fact_of(&conn, OTHER),
+        "zqotherquotezq",
+        2,
+    );
     rows::insert(
         &conn,
         &Row {
@@ -166,7 +172,10 @@ async fn a_retire_leaves_the_nightly_reflections_notes_about_the_person() {
     delete_recorded(&retire, AGENT).await;
     let conn = host.conn.lock().unwrap();
     assert_eq!(
-        rows::decided(&conn, GONE).unwrap().map(|(state, _)| state).as_deref(),
+        rows::decided(&conn, GONE)
+            .unwrap()
+            .map(|(state, _)| state)
+            .as_deref(),
         Some("deleted")
     );
     assert_eq!(notes(&conn), before);
@@ -183,8 +192,10 @@ fn no_writer_creates_clause_evidence_except_by_copying_it() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     crate::embedded_text_tests::rust_sources(&root, &mut files);
-    let insert = regex::Regex::new(r"(?is)INSERT\s+(OR\s+\w+\s+)?INTO\s+memory_clause_evidence\b").unwrap();
-    let from_clause_rows = regex::Regex::new(r"(?is)\b(FROM|JOIN)\s+memory_clause_evidence\b").unwrap();
+    let insert =
+        regex::Regex::new(r"(?is)INSERT\s+(OR\s+\w+\s+)?INTO\s+memory_clause_evidence\b").unwrap();
+    let from_clause_rows =
+        regex::Regex::new(r"(?is)\b(FROM|JOIN)\s+memory_clause_evidence\b").unwrap();
     let mut found = Vec::new();
     let mut copies = 0;
     for file in files {
@@ -205,7 +216,10 @@ fn no_writer_creates_clause_evidence_except_by_copying_it() {
             if copied {
                 copies += 1;
             } else {
-                found.push(format!("{name}: {}", statement.split_whitespace().collect::<Vec<_>>().join(" ")));
+                found.push(format!(
+                    "{name}: {}",
+                    statement.split_whitespace().collect::<Vec<_>>().join(" ")
+                ));
             }
         }
     }

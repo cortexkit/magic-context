@@ -324,7 +324,8 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             let (owned, failure) = (session.clone(), error.clone());
             let now = now_ms();
             let parked = on_writer(&self.host, move |conn| {
-                let starts = rows::failed_at_start(conn, &owned, &failure).map_err(|e| e.to_string())?;
+                let starts =
+                    rows::failed_at_start(conn, &owned, &failure).map_err(|e| e.to_string())?;
                 if starts >= rows::PARK_AFTER {
                     return rows::park(conn, &owned, now).map_err(|e| e.to_string());
                 }

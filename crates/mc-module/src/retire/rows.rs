@@ -270,7 +270,11 @@ pub(crate) type FoundRefs = std::collections::BTreeMap<(String, String), &'stati
 
 /// Make `retire_refs` hold exactly `found`, stamped `now_ms` where a ref is
 /// new or its finding changed. Writes only when something changes.
-pub(crate) fn replace_refs(conn: &Connection, found: &FoundRefs, now_ms: i64) -> rusqlite::Result<()> {
+pub(crate) fn replace_refs(
+    conn: &Connection,
+    found: &FoundRefs,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
     let stored: FoundRefs = conn
         .prepare("SELECT ref_kind, ref, found FROM retire_refs")?
         .query_map([], |row| {
@@ -321,7 +325,11 @@ pub(crate) const PARK_AFTER: i64 = 3;
 /// Finishing the delete of chat id `session` failed with `error` at a
 /// module start: count the start, starting over at one when the error
 /// differs from the last. Returns the count.
-pub(crate) fn failed_at_start(conn: &Connection, session: &str, error: &str) -> rusqlite::Result<i64> {
+pub(crate) fn failed_at_start(
+    conn: &Connection,
+    session: &str,
+    error: &str,
+) -> rusqlite::Result<i64> {
     conn.execute(
         "UPDATE retire_chats
             SET failed_starts = CASE WHEN last_error IS ?2 THEN failed_starts + 1 ELSE 1 END,
@@ -350,7 +358,9 @@ pub(crate) fn park(conn: &Connection, session: &str, now_ms: i64) -> rusqlite::R
 }
 
 /// Mark chat id `session` deleted, the last step of deleting its data, and
-/// return how many writes the fence dropped while it was being deleted and
+/// return how many late writes to the chat the store's triggers dropped
+/// while it was being deleted (`fenced_writes`, see
+/// [`crate::context_migrations::retire_114`]) and
 /// how many clause evidence rows of the memories its quotes were removed
 /// from the delete found and left. The row stays, ids only, and closes the
 /// chat id on this computer.

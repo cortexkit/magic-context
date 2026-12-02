@@ -238,8 +238,11 @@ fn review4_historic_recalls_without_rowid_still_overwrites_deleted_text_with_sec
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
         .unwrap();
 
-    crate::retire::delete::delete_session(&mut conn, super::fixture_tests::everything(HARNESS, GONE))
-        .unwrap();
+    crate::retire::delete::delete_session(
+        &mut conn,
+        super::fixture_tests::everything(HARNESS, GONE),
+    )
+    .unwrap();
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
         .unwrap();
     drop(conn);
@@ -279,8 +282,11 @@ fn review4_dreamer_write_gate_discards_a_run_started_while_a_chat_was_still_dele
     );
 
     // 3. The chat's delete runs to its end (`deleted`).
-    crate::retire::delete::delete_session(&mut conn, super::fixture_tests::everything(HARNESS, GONE))
-        .unwrap();
+    crate::retire::delete::delete_session(
+        &mut conn,
+        super::fixture_tests::everything(HARNESS, GONE),
+    )
+    .unwrap();
     rows::finish_delete(&conn, GONE, now + 10).unwrap();
 
     // 4. Run 77 reaches the write gate: refused.
@@ -329,9 +335,8 @@ fn review4_message_indexer_makes_zero_retire_sql_writes_when_nobody_is_retired()
         })
         .collect();
     crate::search::messages::index(&mut conn, HARNESS, "ses_ordinary", &entries).unwrap();
-    let _ = conn.authorizer(
-        None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
-    );
+    let _ = conn
+        .authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>);
     assert_eq!(
         retire_updates.load(Ordering::SeqCst),
         0,
@@ -470,10 +475,7 @@ fn listed_store(
     let host = Arc::new(TestHost::new(conn, dir));
     keep_state(&host.store, &SessionRef::new(RUNNER, HARNESS, GONE));
     (
-        Retire::new(
-            super::support_tests::Listed::with(reads),
-            Arc::clone(&host),
-        ),
+        Retire::new(super::support_tests::Listed::with(reads), Arc::clone(&host)),
         host,
     )
 }
@@ -501,7 +503,10 @@ async fn review4_single_stale_merged_answer_does_not_delete_a_live_agents_chat()
     let (retire, host) = listed_store(
         dir.path(),
         vec![
-            complete(vec![opened("agent-retired", "agent-live", HARNESS, GONE)], true),
+            complete(
+                vec![opened("agent-retired", "agent-live", HARNESS, GONE)],
+                true,
+            ),
             complete(Vec::new(), true),
         ],
     );
@@ -514,7 +519,11 @@ async fn review4_single_stale_merged_answer_does_not_delete_a_live_agents_chat()
     assert_eq!(rows::decided(&conn, GONE).unwrap(), None);
     assert_eq!(
         rows::stamps(&conn, GONE).unwrap(),
-        [(RUNNER.to_owned(), HARNESS.to_owned(), "agent-live".to_owned())]
+        [(
+            RUNNER.to_owned(),
+            HARNESS.to_owned(),
+            "agent-live".to_owned()
+        )]
     );
 }
 
@@ -571,7 +580,10 @@ async fn review4_contradictory_agent_list_with_live_and_merged_fates_deletes_not
         tokio::time::advance(crate::retire::REPEAT_AFTER).await;
     }
     assert_eq!(summaries(&host), 2);
-    assert_eq!(rows::decided(&host.conn.lock().unwrap(), GONE).unwrap(), None);
+    assert_eq!(
+        rows::decided(&host.conn.lock().unwrap(), GONE).unwrap(),
+        None
+    );
 }
 
 /// Probe 4: two agents holding one chat id under two harnesses lost the
@@ -592,11 +604,8 @@ async fn review4_shared_chat_id_across_harnesses_preserves_other_agents_recalls_
     {
         let conn = host.conn.lock().unwrap();
         super::fixture_tests::add_legacy_tables(&conn);
-        conn.execute(
-            "DELETE FROM session_agent WHERE session = ?1",
-            [GONE],
-        )
-        .unwrap();
+        conn.execute("DELETE FROM session_agent WHERE session = ?1", [GONE])
+            .unwrap();
         conn.execute(
             "INSERT INTO recalls (tag_id, session_id, original_content, created_at) VALUES (1, ?1, 'live recall', 1)",
             [GONE],
@@ -721,16 +730,27 @@ async fn review4_completed_delete_leaves_no_verbatim_chat_evidence_in_memory_his
         project: PROJECT.into(),
         attempts: 1,
     };
-    commit_revision(&mut conn, &decision, &plan, fact_id, Some(&reservation), None, None).unwrap();
+    commit_revision(
+        &mut conn,
+        &decision,
+        &plan,
+        fact_id,
+        Some(&reservation),
+        None,
+        None,
+    )
+    .unwrap();
 
     let host = Arc::new(TestHost::new(conn, dir.path()));
     let retire = Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host));
     super::support_tests::delete_recorded(&retire, AGENT).await;
 
-
     let conn = host.conn.lock().unwrap();
     assert_eq!(
-        rows::decided(&conn, GONE).unwrap().map(|(s, _)| s).as_deref(),
+        rows::decided(&conn, GONE)
+            .unwrap()
+            .map(|(s, _)| s)
+            .as_deref(),
         Some("deleted")
     );
     let in_history: i64 = conn
@@ -754,7 +774,11 @@ async fn review4_completed_delete_leaves_no_verbatim_chat_evidence_in_memory_his
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!((in_history, in_journal), (0, 0), "a quote of the deleted chat stayed in the history of a kept memory");
+    assert_eq!(
+        (in_history, in_journal),
+        (0, 0),
+        "a quote of the deleted chat stayed in the history of a kept memory"
+    );
     // No writer creates a clause evidence row from a decision or from chat
     // text, so a real store holds none; this one was seeded by hand. The
     // delete leaves it, and reports it on the chat's record.
@@ -769,8 +793,9 @@ async fn review4_completed_delete_leaves_no_verbatim_chat_evidence_in_memory_his
     assert_eq!(reported, in_clause);
     // The memory and its revisions stay.
     let revision: i64 = conn
-        .query_row("SELECT revision FROM memories WHERE id = 501", [], |row| row.get(0))
+        .query_row("SELECT revision FROM memories WHERE id = 501", [], |row| {
+            row.get(0)
+        })
         .unwrap();
     assert_eq!(revision, 2);
 }
-

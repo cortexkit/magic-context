@@ -36,7 +36,9 @@ fn state(conn: &Connection) -> (String, i64) {
 
 /// A start of the module: a new retire's first round.
 async fn start(host: &Arc<TestHost>) {
-    Retire::new(nothing_listed(), Arc::clone(host)).check().await;
+    Retire::new(nothing_listed(), Arc::clone(host))
+        .check()
+        .await;
 }
 
 #[tokio::test]
@@ -57,7 +59,10 @@ async fn a_delete_failing_the_same_way_at_three_starts_in_a_row_is_parked() {
     let conn = host.conn.lock().unwrap();
     assert_eq!(state(&conn), ("parked".into(), 3));
     assert!(rows::closed_chat(&conn, GONE).unwrap());
-    assert_eq!(rows::closed(&conn).unwrap(), [(GONE.into(), "parked".into())]);
+    assert_eq!(
+        rows::closed(&conn).unwrap(),
+        [(GONE.into(), "parked".into())]
+    );
 }
 
 #[tokio::test]
@@ -95,7 +100,10 @@ async fn a_parked_delete_leaves_the_nightly_tasks_and_the_fence_alone() {
         crate::context_migrations::retire_114::Fence::Dropped
     );
     crate::retire::fence::mark_run(&conn, 9_001).unwrap();
-    assert_eq!(crate::retire::fence::chat_closed_since(&conn, 9_001).unwrap(), None);
+    assert_eq!(
+        crate::retire::fence::chat_closed_since(&conn, 9_001).unwrap(),
+        None
+    );
 }
 
 /// Old stores hold message index rows with no chat id or no message id
@@ -118,8 +126,11 @@ fn index_rows_without_a_chat_or_message_id_do_not_stop_a_delete() {
         params![GONE],
     )
     .unwrap();
-    crate::retire::delete::delete_session(&mut conn, super::fixture_tests::everything(HARNESS, GONE))
-        .unwrap();
+    crate::retire::delete::delete_session(
+        &mut conn,
+        super::fixture_tests::everything(HARNESS, GONE),
+    )
+    .unwrap();
     let left: Vec<(Option<String>, String)> = conn
         .prepare("SELECT session_id, content FROM message_history_fts ORDER BY rowid")
         .unwrap()
@@ -128,7 +139,8 @@ fn index_rows_without_a_chat_or_message_id_do_not_stop_a_delete() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert!(
-        left.iter().all(|(session, _)| session.as_deref() != Some(GONE)),
+        left.iter()
+            .all(|(session, _)| session.as_deref() != Some(GONE)),
         "{left:?}"
     );
     assert!(left.contains(&(None, "no chat".into())), "{left:?}");

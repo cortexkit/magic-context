@@ -518,8 +518,7 @@ pub(crate) fn scrub_journal(conn: &Connection, rowid: i64) -> rusqlite::Result<u
     };
     let scrubbed = |text: Option<String>| -> Option<String> {
         let mut value: serde_json::Value = serde_json::from_str(text.as_deref()?).ok()?;
-        strip_quotes(value.get_mut("evidence")?)
-            .then(|| crate::memory_writes::history_json(&value))
+        strip_quotes(value.get_mut("evidence")?).then(|| crate::memory_writes::history_json(&value))
     };
     let (before, after) = (scrubbed(before), scrubbed(after));
     if before.is_none() && after.is_none() {

@@ -49,7 +49,12 @@ fn import(reference: &str, session: &str) -> Import {
 #[test]
 fn an_activated_import_names_its_ref_and_session() {
     let journal = Journal::in_memory();
-    with_cut(&journal, "cut-1", Step::Activated, vec![prepared("ref-1", "ses_1")]);
+    with_cut(
+        &journal,
+        "cut-1",
+        Step::Activated,
+        vec![prepared("ref-1", "ses_1")],
+    );
     assert_eq!(
         journal.activated_imports(),
         Imports::Read(vec![import("ref-1", "ses_1")])
@@ -60,7 +65,12 @@ fn an_activated_import_names_its_ref_and_session() {
 #[test]
 fn an_aborted_import_is_not_listed() {
     let journal = Journal::in_memory();
-    with_cut(&journal, "cut-1", Step::Aborted, vec![prepared("ref-1", "ses_1")]);
+    with_cut(
+        &journal,
+        "cut-1",
+        Step::Aborted,
+        vec![prepared("ref-1", "ses_1")],
+    );
     assert_eq!(journal.activated_imports(), Imports::Read(Vec::new()));
 }
 
@@ -68,7 +78,12 @@ fn an_aborted_import_is_not_listed() {
 #[test]
 fn a_staged_import_that_was_never_activated_is_not_listed() {
     let journal = Journal::in_memory();
-    with_cut(&journal, "cut-1", Step::Imported, vec![prepared("ref-1", "ses_1")]);
+    with_cut(
+        &journal,
+        "cut-1",
+        Step::Imported,
+        vec![prepared("ref-1", "ses_1")],
+    );
     assert_eq!(journal.activated_imports(), Imports::Read(Vec::new()));
 }
 
@@ -77,8 +92,18 @@ fn a_staged_import_that_was_never_activated_is_not_listed() {
 #[test]
 fn a_ref_imported_twice_is_listed_for_each_activated_import() {
     let journal = Journal::in_memory();
-    with_cut(&journal, "cut-1", Step::Activated, vec![prepared("ref-1", "ses_1")]);
-    with_cut(&journal, "cut-2", Step::Activated, vec![prepared("ref-1", "ses_1")]);
+    with_cut(
+        &journal,
+        "cut-1",
+        Step::Activated,
+        vec![prepared("ref-1", "ses_1")],
+    );
+    with_cut(
+        &journal,
+        "cut-2",
+        Step::Activated,
+        vec![prepared("ref-1", "ses_1")],
+    );
     assert_eq!(
         journal.activated_imports(),
         Imports::Read(vec![import("ref-1", "ses_1"), import("ref-1", "ses_1")])
@@ -90,9 +115,7 @@ fn a_ref_imported_twice_is_listed_for_each_activated_import() {
 #[test]
 fn a_read_while_a_change_is_written_is_busy() {
     let journal = Journal::in_memory();
-    let seen = journal
-        .change(|_| journal.activated_imports())
-        .unwrap();
+    let seen = journal.change(|_| journal.activated_imports()).unwrap();
     assert_eq!(seen, Imports::Busy);
 }
 
@@ -103,5 +126,8 @@ fn an_unreadable_journal_is_reported() {
     let path = dir.path().join("journal.json");
     std::fs::write(&path, b"{not json").unwrap();
     let journal = Journal::load(path);
-    assert!(matches!(journal.activated_imports(), Imports::Unreadable(_)));
+    assert!(matches!(
+        journal.activated_imports(),
+        Imports::Unreadable(_)
+    ));
 }

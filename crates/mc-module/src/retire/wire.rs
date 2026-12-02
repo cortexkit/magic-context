@@ -112,7 +112,10 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<Page, String> {
         .get("result")
         .and_then(Value::as_object)
         .ok_or("the answer has no result")?;
-    if REPLY_MEMBERS.iter().any(|member| !result.contains_key(*member)) {
+    if REPLY_MEMBERS
+        .iter()
+        .any(|member| !result.contains_key(*member))
+    {
         return Err("the reply lacks a member".into());
     }
     for chat in result
@@ -121,7 +124,10 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<Page, String> {
         .ok_or("the reply's chats are not a list")?
     {
         let chat = chat.as_object().ok_or("a chat is not an object")?;
-        if CHAT_MEMBERS.iter().any(|member| !chat.contains_key(*member)) {
+        if CHAT_MEMBERS
+            .iter()
+            .any(|member| !chat.contains_key(*member))
+        {
             return Err("a chat lacks a member".into());
         }
         if let Some(role) = chat.get("role") {
@@ -204,8 +210,8 @@ impl<C: RunnerClient + Send + Sync + 'static> RetiredChats for Entorhinal<C> {
     async fn read(&self) -> Listing {
         read_pages(|cursor| async move {
             // The read concerns no session of its own, so it is made under
-            // the module's own move participant, as the agent-data lookups
-            // are.
+            // the module's own identity for Entorhinal reads
+            // (`lookup_identity`), as the agent-data lookups are.
             let identity = crate::agent_data::resolve::lookup_identity();
             let body = request(cursor.as_deref(), Some(PAGE_LIMIT));
             let answer = tokio::time::timeout(BUDGET, self.client.entorhinal_call(&identity, body))

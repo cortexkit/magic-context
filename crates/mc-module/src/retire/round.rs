@@ -64,7 +64,10 @@ pub(crate) fn judge(
         return Some(HELD_BY_ANOTHER);
     }
     let named = named(entries);
-    if records.iter().any(|(_, _, started)| !named.contains(started)) {
+    if records
+        .iter()
+        .any(|(_, _, started)| !named.contains(started))
+    {
         return Some(RECORD_DISAGREES);
     }
     None
@@ -162,7 +165,9 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                 left_stored: rows::left_stored(conn).map_err(|e| e.to_string())?,
             };
             for session in sessions {
-                if let Some((state, _)) = rows::decided(conn, &session).map_err(|e| e.to_string())? {
+                if let Some((state, _)) =
+                    rows::decided(conn, &session).map_err(|e| e.to_string())?
+                {
                     stored.decided.insert(session.clone(), state);
                 }
                 let records = rows::stamps(conn, &session).map_err(|e| e.to_string())?;
