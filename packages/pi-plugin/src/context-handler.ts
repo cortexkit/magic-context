@@ -850,6 +850,13 @@ export const __test = {
 			}
 		};
 	},
+	setHistorianStartYieldForTests(fn: () => Promise<void>): () => void {
+		const previous = historianStartYieldForTests;
+		historianStartYieldForTests = fn;
+		return () => {
+			historianStartYieldForTests = previous;
+		};
+	},
 	setInjectM0M1PiForTests(fn: typeof injectM0M1Pi): () => void {
 		injectM0M1PiForRun = fn;
 		return () => {
@@ -6558,13 +6565,8 @@ export function registerPiContextHandler(
 					try {
 						budget.assert();
 						maybeFireHistorian({
-							startGuard: () => {
-								// A completed pass has already admitted the background run;
-								// a following context pass must not cancel that admission.
-								if (!budget.completed) budget.assertOwner();
-								if (budget.abandoned || budget.remainingWork() === 0)
-									throw new PiContextDeadlineError(budget.diagnostic());
-							},
+							startGuard: budget.assert,
+							startBefore: budget.startedAt + PI_CONTEXT_BUDGET.workMs,
 							pi,
 							ctx,
 							sessionId,
@@ -7560,6 +7562,7 @@ export function registerPiContextHandler(
 										db: options.db,
 										historian,
 										startGuard: budget.assert,
+										startBefore: budget.startedAt + PI_CONTEXT_BUDGET.workMs,
 										isFirstContextPassForSession: false,
 										activeTags: result.activeTags,
 										eligiblePendingDropTagIds: result.eligiblePendingDropTagIds,
@@ -8480,10 +8483,14 @@ const inFlightHistorian = new Map<string, Promise<unknown>>();
  * wait for it runs out can name the run in its refusal.
  */
 const inFlightHistorianProgress = new Map<string, HistorianRunProgress>();
-const historianAbortControllers = new Map<string, AbortController>();
+const historianRunControls = new Map<
+	string,
+	{ controller: AbortController; pendingStart: boolean }
+>();
+let historianStartYieldForTests: (() => Promise<void>) | undefined;
 
 export function abortInFlightHistorians(sessionId: string): void {
-	historianAbortControllers.get(sessionId)?.abort();
+	historianRunControls.get(sessionId)?.controller.abort();
 }
 
 /**
@@ -8772,6 +8779,7 @@ export function sendPiIgnoredNotification(
 
 function spawnPiHistorianRun(args: {
 	startGuard?: () => void;
+	startBefore?: number;
 	pi: ExtensionAPI;
 	ctx: ExtensionContext;
 	sessionId: string;
@@ -8792,6 +8800,8 @@ function spawnPiHistorianRun(args: {
 	reportDrainSkip?: HistorianDrainSkipReporter;
 }): void {
 	const {
+		startGuard,
+		startBefore,
 		pi,
 		ctx,
 		sessionId,
@@ -8803,22 +8813,28 @@ function spawnPiHistorianRun(args: {
 		refreshBoundarySnapshot,
 		currentContextLimit,
 		fallbackModelId,
+		providerRecovery,
+		recoveryTriggerReason,
+		reportDrainSkip,
 	} = args;
-	args.startGuard?.();
+	startGuard?.();
 	const holderId = crypto.randomUUID();
 	const controller = new AbortController();
-	historianAbortControllers.set(sessionId, controller);
+	const runControl = { controller, pendingStart: true };
+	historianRunControls.set(sessionId, runControl);
 	const progress: HistorianRunProgress = { startedAt: Date.now() };
 	const runPromise = inPiHistorianRootContext(sessionId, () =>
 		(async () => {
 			// Yield before starting detached work. A headless context pass may
 			// await this run instead of returning first.
-			await new Promise<void>((resolve) => setTimeout(resolve, 0));
+			await (historianStartYieldForTests?.() ??
+				new Promise<void>((resolve) => setTimeout(resolve, 0)));
 			if (controller.signal.aborted) return;
-			// Do not start a historian after the pass's 21s optional cutoff.
-			// Background publication keeps its own lease and budget. Native lock
-			// waits borrow a turn's allowance only while that turn awaits this run.
-			args.startGuard?.();
+			// Registration admitted this background work. A refusal aborts the
+			// foreground turn, not the summary it is waiting for. Keep the start
+			// cutoff, but no longer consult that turn's signal or ownership.
+			if (startBefore !== undefined && performance.now() >= startBefore) return;
+			runControl.pendingStart = false;
 			const lease = acquireCompartmentLease(db, sessionId, holderId);
 			if (!lease) {
 				sessionLog(
@@ -8874,8 +8890,8 @@ function spawnPiHistorianRun(args: {
 						return isSaneLimit(window) ? window : undefined;
 					},
 					boundarySnapshot: runBoundary,
-					providerRecovery: args.providerRecovery,
-					reportDrainSkip: args.reportDrainSkip,
+					providerRecovery,
+					reportDrainSkip,
 					refreshBoundarySnapshot,
 					currentContextLimit,
 					historianTimeoutMs: historian.timeoutMs,
@@ -8886,7 +8902,7 @@ function spawnPiHistorianRun(args: {
 					thinkingLevel: historian.thinkingLevel,
 					memoryEnabled: historian.memoryEnabled,
 					memoryInjectionBudgetTokens: historian.memoryInjectionBudgetTokens,
-					recoveryTriggerReason: args.recoveryTriggerReason,
+					recoveryTriggerReason,
 					allowHomeProject: historian.allowHomeProject,
 					autoPromote: historian.autoPromote,
 					userMemoriesEnabled: historian.userMemoriesEnabled,
@@ -8966,8 +8982,8 @@ function spawnPiHistorianRun(args: {
 					inFlightHistorian.delete(sessionId);
 					if (inFlightHistorianProgress.get(sessionId) === progress)
 						inFlightHistorianProgress.delete(sessionId);
-					if (historianAbortControllers.get(sessionId) === controller)
-						historianAbortControllers.delete(sessionId);
+					if (historianRunControls.get(sessionId) === runControl)
+						historianRunControls.delete(sessionId);
 					unregister();
 					if (isContextHandlerSessionActive(sessionId)) {
 						historian.onStatusChange?.(ctx, sessionId);
@@ -9030,6 +9046,7 @@ function resolvePiReadBranchEntries(
  */
 function maybeFireHistorian(args: {
 	startGuard?: () => void;
+	startBefore?: number;
 	pi: ExtensionAPI;
 	ctx: ExtensionContext;
 	sessionId: string;
@@ -9370,6 +9387,7 @@ function maybeFireHistorian(args: {
 			triggered = true;
 			spawnPiHistorianRun({
 				startGuard: args.startGuard,
+				startBefore: args.startBefore,
 				pi: args.pi,
 				ctx,
 				sessionId,
@@ -9409,6 +9427,7 @@ function maybeFireHistorian(args: {
 				};
 				spawnPiHistorianRun({
 					startGuard: args.startGuard,
+					startBefore: args.startBefore,
 					pi: args.pi,
 					ctx,
 					sessionId,
@@ -9541,6 +9560,7 @@ function maybeFireHistorian(args: {
 		// finally block to release its compartment-state lease.
 		spawnPiHistorianRun({
 			startGuard: args.startGuard,
+			startBefore: args.startBefore,
 			pi: args.pi,
 			ctx,
 			sessionId,
@@ -14242,6 +14262,8 @@ function clearPiCompactionOffInMemoryState(sessionId: string): void {
 // orphan-row cost for sessions that are genuinely abandoned and never resumed.
 // Do not add DB clearSession here.
 export function clearContextHandlerSession(sessionId: string): void {
+	const historian = historianRunControls.get(sessionId);
+	if (historian?.pendingStart) historian.controller.abort();
 	refusalOwners.get(sessionId)?.forget(sessionId);
 	refusalOwners.delete(sessionId);
 	noteServedRecoveryForOverflowHint(sessionId);
