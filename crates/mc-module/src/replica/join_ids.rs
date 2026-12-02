@@ -144,7 +144,7 @@ mod tests {
         let back = join(2, &[(Project, "B", "A"), (Agent, "hX", "h1")]);
         let onward = join(3, &[(Project, "A", "C")]);
         assert_eq!(
-            pairs(&[there.clone()]),
+            pairs(std::slice::from_ref(&there)),
             owned(&[(Project, "A", "B"), (Agent, "h1", "hX")])
         );
         // Given in either order, the sequence decides.

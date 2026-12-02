@@ -18,10 +18,6 @@ fn unreadable() -> Replies {
     (Some(JoinStatus::Inactive), None)
 }
 
-fn readable() -> Replies {
-    (Some(JoinStatus::Inactive), Some(vec![]))
-}
-
 fn recorded_since(computer: &Computer) -> Option<i64> {
     computer
         .db
@@ -78,6 +74,10 @@ async fn fleet_join_unreadable_history_is_recorded_only_for_the_doctor() {
 mod health {
     use super::*;
     use crate::replica::sharing::State;
+
+    fn readable() -> Replies {
+        (Some(JoinStatus::Inactive), Some(vec![]))
+    }
 
     fn metrics(computer: &Computer, gate: super::super::hub_gate::HubGate) -> serde_json::Value {
         let replica = super::super::health::Health::new(Arc::new(gate));

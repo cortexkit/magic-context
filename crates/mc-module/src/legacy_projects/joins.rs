@@ -298,6 +298,10 @@ impl std::fmt::Debug for Timing {
     }
 }
 
+/// One join applied on its own, as tests and the store-copy rehearsal do;
+/// the module's round applies every join it has not recorded together
+/// ([`apply_joins`]).
+#[cfg(test)]
 pub(crate) fn apply(db: &ContextDb, join: &FinishedJoin) -> rusqlite::Result<Timing> {
     apply_with(db, join, || {})
 }
@@ -337,6 +341,7 @@ impl Notices {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn apply_with(
     db: &ContextDb,
     join: &FinishedJoin,

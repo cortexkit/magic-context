@@ -230,11 +230,7 @@ fn text(value: &str) -> Value {
 /// Read every column of every row, so that a large value's overflow pages
 /// are read too.
 fn read_all(statement: &mut Statement<'_>, params: &[Value]) -> rusqlite::Result<Vec<Row>> {
-    let names: Vec<String> = statement
-        .column_names()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
     let rows = statement
         .query_map(params_from_iter(params.iter()), |row| {
             names
@@ -867,7 +863,11 @@ impl<'c, 's> Batch<'c, 's> {
         )? {
             self.touch("git_commit_fts_rowid_map", &entry, Write::Delete)?;
             let search = entry.get("fts_rowid").clone();
-            self.rows_of("git_commits_fts_content", "id = ?1", &[search.clone()])?;
+            self.rows_of(
+                "git_commits_fts_content",
+                "id = ?1",
+                std::slice::from_ref(&search),
+            )?;
             self.rows_of("git_commits_fts_docsize", "id = ?1", &[search])?;
         }
         if moved.is_some() {

@@ -140,7 +140,7 @@ async fn fleet_join_after_a_return_holds_late_rows_under_b_and_sends_late_rows_u
     drain(&a, &gate).await;
     let a_subject = wire::subject("memory", Some("project"), OLD).unwrap();
     let subjects = || -> Vec<String> { hub.messages().into_iter().map(|m| m.subject).collect() };
-    assert_eq!(subjects(), [a_subject.clone()]);
+    assert_eq!(subjects(), std::slice::from_ref(&a_subject));
     assert_eq!(owns(&a, NEW), 1);
 
     assert!(joins::round(reader.as_ref(), &a.db).await);
