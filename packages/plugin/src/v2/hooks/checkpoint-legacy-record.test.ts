@@ -16,11 +16,11 @@ import {
     permitted,
     publishHistory,
     realOldRelease,
-    settle,
     recordedLeftOut,
     replayRecordKeys,
     rewriteAdmission,
     servedChecks,
+    settle,
     writeLegacyRecords,
 } from "./__tests__/legacy-record.fixture";
 import {
@@ -427,44 +427,44 @@ for (const [seed, [saved, kept]] of [
     test.skipIf(!realOldRelease)(
         `an old release's failed checkpoint after a natively served request: ${saved ? "its saved request keeps the notice out" : `without a saved request the notice comes back once${kept ? " in front of kept signed thinking" : ""}`}`,
         async () => {
-        const f = await oc2ContextFixture(11574 + seed, kept ? boundModel : options);
-        const old = oldRelease(f);
-        try {
-            const notice = "A covered unmarked notice before an old-release checkpoint.";
-            await legacyCheckpoint(f, [notice]);
-            const floor = (await admittedReplay(f)).floor.after;
-            await f.restart();
-            const pass = kept ? addThinking(f, 211_000) : () => f.pass();
-            const oldServed = await oldReleasePass(f, pass);
-            expect(oldServed.bytes).not.toContain(notice);
-            if (kept) expect(oldServed.bytes).toContain(thinking);
-            await old.install();
+            const f = await oc2ContextFixture(11574 + seed, kept ? boundModel : options);
+            const old = oldRelease(f);
             try {
+                const notice = "A covered unmarked notice before an old-release checkpoint.";
+                await legacyCheckpoint(f, [notice]);
+                const floor = (await admittedReplay(f)).floor.after;
                 await f.restart();
-                await f.nativeFold(3, 0, "", undefined, undefined, "failed");
-                await writeLegacyRecords(f);
+                const pass = kept ? addThinking(f, 211_000) : () => f.pass();
+                const oldServed = await oldReleasePass(f, pass);
+                expect(oldServed.bytes).not.toContain(notice);
+                if (kept) expect(oldServed.bytes).toContain(thinking);
+                await old.install();
+                try {
+                    await f.restart();
+                    await f.nativeFold(3, 0, "", undefined, undefined, "failed");
+                    await writeLegacyRecords(f);
+                } finally {
+                    await old.restore();
+                }
+                if (!saved) clearPersistedLkgSlot(f.db, f.session);
+                await f.restart();
+                const upgraded = await pass();
+                permitted(upgraded, false);
+                if (kept) expect(upgraded.bytes).toContain(thinking);
+                if (saved) {
+                    expect(upgraded.bytes).toBe(oldServed.bytes);
+                    expect(recordedLeftOut(f)).toEqual({ through: floor, ids: [] });
+                } else {
+                    expect(upgraded.bytes).toContain(notice);
+                    expect(recordedLeftOut(f)).toEqual({ through: -1, ids: [] });
+                }
+                const next = await pass();
+                permitted(next, false);
+                expect(next.bytes).toBe(upgraded.bytes);
             } finally {
                 await old.restore();
+                await f.cleanup();
             }
-            if (!saved) clearPersistedLkgSlot(f.db, f.session);
-            await f.restart();
-            const upgraded = await pass();
-            permitted(upgraded, false);
-            if (kept) expect(upgraded.bytes).toContain(thinking);
-            if (saved) {
-                expect(upgraded.bytes).toBe(oldServed.bytes);
-                expect(recordedLeftOut(f)).toEqual({ through: floor, ids: [] });
-            } else {
-                expect(upgraded.bytes).toContain(notice);
-                expect(recordedLeftOut(f)).toEqual({ through: -1, ids: [] });
-            }
-            const next = await pass();
-            permitted(next, false);
-            expect(next.bytes).toBe(upgraded.bytes);
-        } finally {
-            await old.restore();
-            await f.cleanup();
-        }
         },
         60000,
     );
@@ -797,7 +797,10 @@ test("no restore path brings back a row an old record left out", async () => {
         // Whatever builds the request, a message that stands for that stored
         // row reaches the final step that every restore path ends in.
         const injected = await f.pass((draft) => {
-            const message: V2Message = { role: "system", content: [{ type: "text", text: notice }] };
+            const message: V2Message = {
+                role: "system",
+                content: [{ type: "text", text: notice }],
+            };
             bindNativeRowID(message, row.id, row.seq);
             draft.messages.splice(1, 0, message);
         });

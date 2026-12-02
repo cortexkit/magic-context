@@ -3,8 +3,8 @@ import * as supersession from "../fold/instruction-supersession";
 import { foldDigest } from "../fold/owner";
 import {
     admittedRecord,
-    failNextWrite,
     type Fixture,
+    failNextWrite,
     legacyCheckpoint,
     oldRelease,
     oldReleasePass,
