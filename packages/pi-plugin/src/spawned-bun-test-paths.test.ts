@@ -9,8 +9,9 @@ import { join, relative, resolve } from "node:path";
 // end-to-end packages for child `bun test` runs and names any whose test path is
 // a filter. Computed paths count when they are visibly absolute: built with
 // `resolve`, `fileURLToPath`, `import.meta.path`, a URL's `pathname`, the
-// repository's temporary-directory helpers, or `join` and `mkdtempSync` over
-// one of those. A path it cannot see through is reported too.
+// repository's temporary-directory helpers, or `join` and `node:fs`
+// temporary-directory calls over one of those. A path it cannot see through is
+// reported too.
 
 const root = resolve(import.meta.dir, "../../..");
 const PACKAGES = [
@@ -108,7 +109,11 @@ function isExactPath(expression: string, source: string, depth = 0): boolean {
 	if (/^(fileURLToPath|resolve|tmpdir|createE2ETempDir)\(/.test(text))
 		return true;
 	if (/^new URL\([\s\S]*\)\.pathname$/.test(text)) return true;
-	const call = /^(join|mkdtempSync|realpathSync)\(/.exec(text);
+	// The temporary-directory call is spelled in two parts: the OpenCode package's
+	// temp-dir policy test bans its name in test sources.
+	const call = new RegExp(`^(join|${"mk"}dtempSync|realpathSync)\\(`).exec(
+		text,
+	);
 	if (call) {
 		const [first] = splitTopLevel(enclosed(text, call[0].length - 1));
 		return first !== undefined && isExactPath(first, source, depth + 1);

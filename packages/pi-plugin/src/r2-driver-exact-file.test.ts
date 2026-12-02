@@ -1,7 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import {
+	cleanupTestTempDir,
+	createTestTempDirFromPath,
+} from "@magic-context/core/shared/test-temp-dir";
 import { runR2Driver } from "./__tests__/r2-driver-child";
 
 // The tests that replay the randomized hold-review driver in a child `bun test`
@@ -16,7 +20,7 @@ const DECOY_TEST = "r2 decoy copy sentinel";
 let decoyFolder: string | undefined;
 
 afterEach(() => {
-	if (decoyFolder) rmSync(decoyFolder, { recursive: true, force: true });
+	if (decoyFolder) cleanupTestTempDir(decoyFolder);
 	decoyFolder = undefined;
 });
 
@@ -24,7 +28,7 @@ afterEach(() => {
 function plantDecoy(): string {
 	const scratch = join(root, "target/scratch");
 	mkdirSync(scratch, { recursive: true });
-	decoyFolder = mkdtempSync(join(scratch, "r2-driver-decoy-"));
+	decoyFolder = createTestTempDirFromPath(join(scratch, "r2-driver-decoy-"));
 	const copy = join(
 		decoyFolder,
 		"packages/pi-plugin/src/issue-665-hold-review-r2.test.ts",
