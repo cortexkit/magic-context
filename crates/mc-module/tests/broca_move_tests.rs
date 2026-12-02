@@ -539,13 +539,68 @@ fn runner_refusals_leave_both_full_database_dumps_unchanged() {
     fixture.conn.execute("UPDATE compartments SET start_message=1,end_message=1,start_message_id=?1,end_message_id=?1 WHERE sequence=1",params![system]).unwrap();
     fixture.refuses_unchanged("summary_covers_no_runner_entry: summary 1");
 
-    let mut fixture = Fixture::new("opencode2");
+    let fixture = Fixture::new("opencode2");
     fixture.run().unwrap();
     fixture.refuses_unchanged("session_already_moved:");
-    fixture.request.source_harness = Some("broca".into());
-    fixture.request.source_session = Some(TARGET.into());
-    fixture.request.session.session = "third-session".into();
+}
+
+fn second_same_id_move(fixture: &Fixture, session: &str) -> MoveRequest {
+    let rows = fixture
+        .request
+        .messages
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter_map(|row| {
+            let entry = row.entry?;
+            Some(json!({"mid": row.mid, "entry": entry, "source_entry": entry}))
+        })
+        .collect::<Vec<_>>();
+    serde_json::from_value(json!({
+        "session":{"runner":"broca", "harness":"opencode2", "session":session},
+        "source_harness":"broca", "source_session":TARGET, "source_runner_entries":true,
+        "preset":"head", "model":fixture.request.model, "rules":fixture.request.rules,
+        "context_window":100_000, "output_reserve":1000,
+        "newest":fixture.request.newest, "now":11, "messages":rows,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn runner_same_id_move_accepts_a_finished_incoming_chat_but_not_its_old_key() {
+    let mut fixture = Fixture::new("opencode2");
+    fixture.run().unwrap();
+    let source = fixture.store.load(&fixture.source_key).unwrap();
+    fixture.request = second_same_id_move(&fixture, SOURCE);
     fixture.refuses_unchanged("session_already_moved:");
+    fixture.request.session.session = "fresh-return-session".into();
+    let first = fixture.scalar::<i64>("SELECT start_message FROM compartments WHERE sequence=1")
+        as usize
+        - 1;
+    let correct = std::mem::replace(
+        &mut fixture.request.messages.as_mut().unwrap()[first].mid,
+        "wrong-first-id".into(),
+    );
+    fixture.refuses_unchanged("ordinal_mismatch:");
+    fixture.request.messages.as_mut().unwrap()[first].mid = correct;
+    fixture.run().unwrap();
+    assert_eq!(fixture.store.load(&fixture.source_key).unwrap(), source);
+    assert_eq!(
+        fixture.scalar::<i64>(
+            "SELECT count(*) FROM compartments WHERE session_id='fresh-return-session'"
+        ),
+        2
+    );
+}
+
+#[test]
+fn runner_second_move_refuses_an_unfinished_incoming_chat() {
+    let mut fixture = Fixture::new("opencode2");
+    let state = Connection::open(fixture.dir.path().join("sessions.db")).unwrap();
+    state.execute_batch("CREATE TRIGGER fail_destination BEFORE INSERT ON sessions WHEN NEW.harness='broca' BEGIN SELECT RAISE(FAIL,'destination unavailable'); END;").unwrap();
+    assert!(fixture.run().unwrap_err().starts_with("state_save_failed:"));
+    fixture.request = second_same_id_move(&fixture, "fresh-return-session");
+    fixture.refuses_unchanged("incoming_move_unfinished:");
 }
 
 #[test]

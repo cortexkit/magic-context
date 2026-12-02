@@ -47,6 +47,19 @@ impl HistoryStretch {
     }
 }
 
+pub(crate) fn stale_suffix<'a>(
+    stretches: &'a [HistoryStretch],
+    summaries: &[StoredCompartment],
+) -> &'a [HistoryStretch] {
+    let first = stretches
+        .iter()
+        .position(|stretch| !stretch.matches_input(summaries));
+    &stretches[first.unwrap_or(stretches.len())..]
+}
+
+pub(crate) const DELETE_STRETCH_SUFFIX: &str =
+    "DELETE FROM history_stretches WHERE session_id = ?1 AND harness = ?2 AND stretch_index >= ?3";
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Anchor {
     pub stretch_index: i64,
@@ -187,9 +200,7 @@ impl ContextDb {
                 last.last_sequence,
             )?;
             tx.commit()?;
-            let mismatch = stretches
-                .iter()
-                .find(|stretch| !stretch.matches_input(&summaries));
+            let mismatch = stale_suffix(&stretches, &summaries).first();
             match mismatch {
                 Some(stretch) => self.discard_stale_history_stretches(harness, session, stretch),
                 None => Ok(false),
@@ -212,18 +223,31 @@ impl ContextDb {
                 "SELECT EXISTS(SELECT 1 FROM history_stretches
                   WHERE session_id = ?1 AND harness = ?2 AND stretch_index = ?3
                     AND first_sequence = ?4 AND last_sequence = ?5 AND input_fingerprint = ?6)",
-                params![session, harness, stretch.stretch_index, stretch.first_sequence,
-                    stretch.last_sequence, stretch.input_fingerprint], |row| row.get::<_, bool>(0),
+                params![
+                    session,
+                    harness,
+                    stretch.stretch_index,
+                    stretch.first_sequence,
+                    stretch.last_sequence,
+                    stretch.input_fingerprint
+                ],
+                |row| row.get::<_, bool>(0),
             )?;
             if !same {
                 return Ok(false);
             }
-            let members = summaries(&tx, harness, session, stretch.first_sequence, stretch.last_sequence)?;
+            let members = summaries(
+                &tx,
+                harness,
+                session,
+                stretch.first_sequence,
+                stretch.last_sequence,
+            )?;
             if fingerprint(&writer_input(&members)) == stretch.input_fingerprint {
                 return Ok(false);
             }
             tx.execute(
-                "DELETE FROM history_stretches WHERE session_id = ?1 AND harness = ?2 AND stretch_index >= ?3",
+                DELETE_STRETCH_SUFFIX,
                 params![session, harness, stretch.stretch_index],
             )?;
             tx.commit()?;
@@ -264,7 +288,7 @@ fn last_anchor(
     .optional()
 }
 
-fn stretches(
+pub(crate) fn stretches(
     conn: &Connection,
     harness: &str,
     session: &str,
@@ -309,7 +333,7 @@ fn summary_range(conn: &Connection) -> rusqlite::Result<rusqlite::CachedStatemen
     ))
 }
 
-fn summaries(
+pub(crate) fn summaries(
     conn: &Connection,
     harness: &str,
     session: &str,

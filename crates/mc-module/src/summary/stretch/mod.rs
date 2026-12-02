@@ -16,7 +16,7 @@ pub(crate) use {
     cut::cut_history_stretches,
     input::{fingerprint, writer_input},
     run::history_run,
-    store::HistoryStretch,
+    store::{stale_suffix, stretches, summaries, HistoryStretch, DELETE_STRETCH_SUFFIX},
 };
 
 pub mod lab;

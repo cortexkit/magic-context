@@ -1,0 +1,165 @@
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use mc_module::{context_db, store};
+use rusqlite::Connection;
+use serde_json::Value;
+
+const LIST: &str = include_str!("../testdata/harness-change-move/refuse.json");
+
+fn fixture() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    context_db::ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    store::Store::open(&dir.path().join("sessions.db")).unwrap();
+    Connection::open(dir.path().join("context.db")).unwrap().execute_batch(
+        "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,created_at)
+         VALUES ('oc-synthetic','opencode2',1,1,6,'oc-1','oc-6','Summary','Content',1);",
+    ).unwrap();
+    dir
+}
+
+fn refuse(dir: &Path, list: &str) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ck-mc"));
+    let mut child = command
+        .env("HOME", dir)
+        .env("XDG_DATA_HOME", dir)
+        .env("MAGIC_CONTEXT_DB", dir.join("context.db"))
+        .env("MAGIC_CONTEXT_SESSIONS_STORE", dir.join("sessions.db"))
+        .arg("move-in")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(list.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    String::from_utf8(output.stderr).unwrap()
+}
+
+fn images(dir: &Path) -> Vec<Option<Vec<u8>>> {
+    [
+        "context.db",
+        "sessions.db",
+        "context.db-wal",
+        "sessions.db-wal",
+        "context.db-shm",
+        "sessions.db-shm",
+    ]
+    .into_iter()
+    .map(|name| match std::fs::read(dir.join(name)) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("{name}: {error}"),
+    })
+    .collect()
+}
+
+fn unchanged(dir: &Path, before: &[Option<Vec<u8>>]) {
+    for (i, (actual, old)) in images(dir).iter().zip(before).enumerate() {
+        assert!(actual == old, "move-in refusal changed store artifact {i}");
+    }
+}
+
+#[test]
+fn translated_move_command_refuses_old_and_new_schemas_without_startup_writes() {
+    for newer in [false, true] {
+        let dir = fixture();
+        let required = store::SCHEMA_VERSION;
+        let found = if newer { required + 1 } else { required - 1 };
+        Connection::open(dir.path().join("sessions.db"))
+            .unwrap()
+            .pragma_update(None, "user_version", found)
+            .unwrap();
+        let before = images(dir.path());
+        let refused = refuse(dir.path(), LIST);
+        assert!(
+            refused.contains("sessions.db") && refused.contains(&format!("schema version {found}")),
+            "{refused}"
+        );
+        assert!(refused.contains(&required.to_string()), "{refused}");
+        let code = if newer {
+            "store_too_new:"
+        } else {
+            "move_store_version_mismatch:"
+        };
+        assert!(refused.contains(code), "{refused}");
+        assert_eq!(
+            refused.contains("start the module once on this build"),
+            !newer,
+            "{refused}"
+        );
+        unchanged(dir.path(), &before);
+
+        let dir = fixture();
+        let required = context_db::SCHEMA_VERSION;
+        let found = if newer { required + 1 } else { required - 1 };
+        let conn = Connection::open(dir.path().join("context.db")).unwrap();
+        conn.execute(
+            "UPDATE schema_migrations SET version=?1 WHERE version=?2",
+            [found, required],
+        )
+        .unwrap_or_else(|_| {
+            conn.execute("DELETE FROM schema_migrations WHERE version=?1", [required])
+                .unwrap()
+        });
+        drop(conn);
+        let before = images(dir.path());
+        let refused = refuse(dir.path(), LIST);
+        assert!(
+            refused.contains("context.db") && refused.contains(&format!("schema version {found}")),
+            "{refused}"
+        );
+        assert!(refused.contains(&required.to_string()), "{refused}");
+        assert_eq!(
+            refused.contains("start the module once on this build"),
+            !newer,
+            "{refused}"
+        );
+        unchanged(dir.path(), &before);
+    }
+}
+
+#[test]
+fn translated_move_command_refusals_do_not_touch_store_files() {
+    let dir = fixture();
+    let before = images(dir.path());
+    assert!(refuse(dir.path(), LIST).contains("ordinal_mismatch:"));
+    unchanged(dir.path(), &before);
+}
+
+#[test]
+fn translated_move_command_respects_the_agent_data_hold_without_startup_writes() {
+    let dir = fixture();
+    let journal = dir.path().join("agent-data");
+    std::fs::create_dir(&journal).unwrap();
+    std::fs::write(journal.join("journal.json"), "not a readable journal").unwrap();
+    let before = images(dir.path());
+    let refused = refuse(dir.path(), LIST);
+    assert!(refused.contains("session_moving:"), "{refused}");
+    unchanged(dir.path(), &before);
+}
+
+#[test]
+fn same_id_move_command_keeps_its_startup_writes_even_when_refused() {
+    let dir = fixture();
+    let before = images(dir.path());
+    let mut list: Value = serde_json::from_str(LIST).unwrap();
+    for row in list["messages"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("source_mid");
+    }
+    assert!(refuse(dir.path(), &list.to_string()).contains("ordinal_mismatch:"));
+    let after = images(dir.path());
+    assert!(after[0] == before[0], "context.db changed");
+    assert!(
+        after[1] != before[1],
+        "sessions.db did not write its version at startup"
+    );
+}

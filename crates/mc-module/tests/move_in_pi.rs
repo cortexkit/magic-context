@@ -26,6 +26,7 @@ impl Fixture {
         let conn = Connection::open(dir.join("context.db")).unwrap();
         let row = |mid: &str, entry: u64, role: &str| HostMessage {
             source_entry: None,
+            source_mid: None,
             mid: mid.into(),
             entry: Some(entry),
             finished_summary: false,

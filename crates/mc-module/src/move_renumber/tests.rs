@@ -10,6 +10,7 @@ const HARNESS: &str = "opencode";
 fn transcript() -> Vec<HostMessage> {
     let row = |mid: &str, entry: Option<u64>, finished_summary: bool| HostMessage {
         source_entry: None,
+        source_mid: None,
         mid: mid.into(),
         entry,
         finished_summary,
@@ -304,6 +305,7 @@ fn a_retried_move_does_not_shift_the_numbers_twice() {
         0,
         HostMessage {
             source_entry: None,
+            source_mid: None,
             mid: "u0".into(),
             entry: None,
             finished_summary: false,
@@ -375,6 +377,7 @@ fn rows_the_runner_left_out_after_the_newest_entry_map_to_it() {
     for mid in ["dead8", "dead9"] {
         rows.push(HostMessage {
             source_entry: None,
+            source_mid: None,
             mid: mid.into(),
             entry: None,
             finished_summary: false,
@@ -405,6 +408,7 @@ fn a_transcript_without_compactions_changes_no_number() {
         HostMessage {
             mid: "u1".into(),
             source_entry: None,
+            source_mid: None,
             entry: Some(1),
             finished_summary: false,
             added: false,
@@ -413,6 +417,7 @@ fn a_transcript_without_compactions_changes_no_number() {
         HostMessage {
             mid: "a2".into(),
             source_entry: None,
+            source_mid: None,
             entry: Some(2),
             finished_summary: false,
             added: false,
@@ -438,6 +443,7 @@ fn a_transcript_without_compactions_changes_no_number() {
 fn converted() -> Vec<HostMessage> {
     let row = |mid: &str, entry: Option<u64>, finished_summary: bool, added: bool| HostMessage {
         source_entry: None,
+        source_mid: None,
         mid: mid.into(),
         entry,
         finished_summary,
@@ -498,6 +504,7 @@ fn a_store_converted_to_opencode_2_maps_by_id_and_rows_added_after_a_message_cou
 fn a_finished_summary_the_runner_kept_as_an_entry_counts_with_the_message_before_it() {
     let row = |mid: &str, entry: u64, finished_summary: bool| HostMessage {
         source_entry: None,
+        source_mid: None,
         mid: mid.into(),
         entry: Some(entry),
         finished_summary,
@@ -545,6 +552,7 @@ fn pi_branch() -> Vec<HostMessage> {
     let row =
         |mid: &str, entry: Option<u64>, kind: &str, role: Option<&str>, call: bool| HostMessage {
             source_entry: None,
+            source_mid: None,
             mid: mid.into(),
             entry,
             finished_summary: false,

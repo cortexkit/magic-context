@@ -99,6 +99,45 @@ pub struct MoveRequest {
     pub before_newest: Option<String>,
 }
 
+impl MoveRequest {
+    /// Translated moves must preflight the existing stores without upgrading them.
+    pub fn translates_ids(&self) -> bool {
+        self.source_runner_entries
+            && self
+                .messages
+                .as_deref()
+                .is_some_and(|rows| rows.iter().any(|row| row.source_mid.is_some()))
+    }
+}
+
+/// Report independent coordinate obstacles without staging any move writes.
+pub fn inspect_runner_list(
+    db: &ContextDb,
+    request: &MoveRequest,
+) -> Result<crate::move_renumber::RunnerMoveObstacles, String> {
+    if !request.source_runner_entries {
+        return Err("invalid_request: runner inspection requires source_runner_entries".into());
+    }
+    let target = &request.session;
+    let source = (
+        request.source_harness.as_deref().unwrap_or(&target.harness),
+        request.source_session.as_deref().unwrap_or(&target.session),
+    );
+    let messages = request
+        .messages
+        .as_deref()
+        .ok_or("invalid_messages: runner moves require messages with source_entry")?;
+    let numbering = crate::move_renumber::Numbering::runner(messages, &request.newest)?;
+    db.with_connection(|conn| {
+        crate::move_renumber::inspect_runner_list(
+            conn,
+            source,
+            (&target.harness, &target.session),
+            &numbering,
+        )
+    })
+}
+
 /// What the runner's move tool installs. `ck-mc move-in` prints it as JSON.
 #[derive(Debug, serde::Serialize)]
 pub struct Moved {

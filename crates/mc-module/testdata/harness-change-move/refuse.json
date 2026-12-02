@@ -1,0 +1,24 @@
+{
+  "session": {"runner":"thalamus-harness","harness":"claude-code","session":"cc-synthetic"},
+  "source_harness":"opencode2",
+  "source_session":"oc-synthetic",
+  "source_runner_entries":true,
+  "preset":"head",
+  "model":{"provider":"test","model":"model"},
+  "context_window":100000,
+  "output_reserve":1000,
+  "rules":{"signed_parts":"none","history_edit_cost":"suffix"},
+  "now":10,
+  "tag_floor":42,
+  "newest":{"ordinal":6,"mid":"cc-d.2","digest":"synthetic"},
+  "messages":[
+    {"source_mid":"oc-wrong","source_entry":1,"mid":"cc-a","entry":1},
+    {"source_mid":"oc-2","source_entry":2,"mid":"cc-b","entry":2},
+    {"source_entry":null,"mid":"cc-b-result","entry":3,"added":true},
+    {"source_mid":"oc-3","source_entry":3,"mid":"cc-c","entry":4},
+    {"source_mid":"oc-4","source_entry":4,"mid":"cc-d","entry":5},
+    {"source_mid":"oc-5","source_entry":5,"mid":"oc-5","entry":null},
+    {"source_entry":null,"mid":"oc-marker","entry":null},
+    {"source_mid":"oc-6","source_entry":6,"mid":"cc-d.2","entry":6}
+  ]
+}

@@ -68,6 +68,7 @@ impl Fixture {
                 rows.iter()
                     .map(|&(mid, entry)| HostMessage {
                         source_entry: None,
+                        source_mid: None,
                         mid: mid.into(),
                         entry,
                         finished_summary: false,

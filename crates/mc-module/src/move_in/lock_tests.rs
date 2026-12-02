@@ -13,6 +13,12 @@ mod timing_writer;
 #[path = "writer_tests.rs"]
 pub(crate) mod writer;
 
+#[path = "translated_tests.rs"]
+mod translated_tests;
+
+#[path = "compat_tests.rs"]
+mod compat_tests;
+
 pub(crate) type CheckpointSample = (Duration, i64, i64, i64, i64);
 
 thread_local! {
@@ -471,6 +477,7 @@ fn pi_resume_keeps_original_alignment_after_summaries_commit() {
         .enumerate()
         .map(|(i, (mid, role))| HostMessage {
             source_entry: None,
+            source_mid: None,
             mid: mid.into(),
             entry: Some(i as u64 + 1),
             finished_summary: false,

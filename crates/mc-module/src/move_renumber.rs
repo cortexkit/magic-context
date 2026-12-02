@@ -81,6 +81,9 @@ use sha2::{Digest, Sha256};
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 pub struct HostMessage {
     pub mid: String,
+    /// The stored source id when it differs from the destination id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mid: Option<String>,
     /// The runner's entry number for the row, or none for a marker row.
     pub entry: Option<u64>,
     /// The source runner's ordinal. An explicit null means that runner did
@@ -183,6 +186,7 @@ pub fn opencode1_to_2(
                     mid: row.id.clone(),
                     entry: entry_of(row),
                     source_entry: None,
+                    source_mid: None,
                     finished_summary: false,
                     added: true,
                     pi: None,
@@ -198,6 +202,7 @@ pub fn opencode1_to_2(
                 mid: row.mid.clone(),
                 entry: entries.get(row.mid.as_str()).copied().flatten(),
                 source_entry: None,
+                source_mid: None,
                 finished_summary: row.finished_summary,
                 added: false,
                 pi: None,
@@ -277,21 +282,31 @@ pub struct Numbering {
     alignment_warnings: Vec<String>,
     /// Runner ordinals need not equal the row's position in the move list.
     source_ordinals: Option<HashMap<i64, usize>>,
+    /// The newest destination ordinal for a list with an explicit source id.
+    translated_newest: Option<u64>,
 }
 
 impl Numbering {
-    /// Map a runner's ordinals through stable message ids. Added rows belong
+    /// Map a runner's ordinals through the message list. Added rows belong
     /// to the source row immediately before them, including its summary cut.
     pub fn runner(messages: &[HostMessage], newest: &Cursor) -> Result<Self, String> {
         let mut by_plugin: Vec<Numbered> = Vec::new();
         let mut source_ordinals = HashMap::new();
         let mut by_mid = HashMap::new();
+        let translates_ids = messages.iter().any(|message| message.source_mid.is_some());
+        let mut destination_ids = HashMap::new();
         let mut last_entry = 0;
         let mut last_source = 0;
         let mut owner: Option<usize> = None;
         for message in messages {
             let before = last_entry;
-            check_row(&mut by_mid, &mut last_entry, message)?;
+            if translates_ids {
+                if message.entry.is_some() {
+                    check_row(&mut destination_ids, &mut last_entry, message)?;
+                }
+            } else {
+                check_row(&mut by_mid, &mut last_entry, message)?;
+            }
             if message.entry.is_some() && last_entry != before + 1 {
                 return Err(format!(
                     "invalid_messages: missing target entry {}",
@@ -301,6 +316,13 @@ impl Numbering {
             let source = message.source_entry.ok_or_else(|| {
                 format!("invalid_messages: {} is missing source_entry", message.mid)
             })?;
+            let source_mid = message.source_mid.as_deref().unwrap_or(&message.mid);
+            if source.is_none() && message.source_mid.is_some() {
+                return Err(format!(
+                    "invalid_messages: {} has source_mid but no source entry",
+                    message.mid
+                ));
+            }
             if message.added {
                 if source.is_some() || message.entry.is_none() || owner.is_none() {
                     return Err(format!("invalid_messages: added row {} must follow a source entry and have only a target entry", message.mid));
@@ -313,10 +335,19 @@ impl Numbering {
                             .into(),
                     );
                 }
+                if translates_ids
+                    && by_mid
+                        .insert(source_mid.to_owned(), message.entry)
+                        .is_some()
+                {
+                    return Err(format!(
+                        "invalid_messages: source message {source_mid} is listed twice"
+                    ));
+                }
                 last_source = source;
                 source_ordinals.insert(source as i64, by_plugin.len());
                 owner = Some(by_plugin.len());
-                by_plugin.push(Numbered::new(&message.mid, message.entry));
+                by_plugin.push(Numbered::new(source_mid, message.entry));
             } else {
                 owner = None;
             }
@@ -340,6 +371,7 @@ impl Numbering {
             ),
             alignment_warnings: Vec::new(),
             source_ordinals: Some(source_ordinals),
+            translated_newest: translates_ids.then_some(newest.ordinal),
         })
     }
 
@@ -399,6 +431,7 @@ impl Numbering {
             checksum: checksum(messages),
             alignment_warnings: Vec::new(),
             source_ordinals: None,
+            translated_newest: None,
         })
     }
 
@@ -500,6 +533,7 @@ impl Numbering {
             checksum: checksum(messages),
             alignment_warnings: Vec::new(),
             source_ordinals: None,
+            translated_newest: None,
         })
     }
 
@@ -724,6 +758,27 @@ impl Numbering {
             .find_map(|(mid, &number)| (number == Some(entry)).then_some((entry, mid.as_str())))
     }
 
+    pub(crate) fn translates_ids(&self) -> bool {
+        self.translated_newest.is_some()
+    }
+
+    pub(crate) fn runner_cut(&self, ordinal: i64) -> Option<(u64, &str)> {
+        // A same-id move deliberately keeps its old cut, even through the
+        // newest entry. For a translated move the coverage check guarantees
+        // the predecessor is summarized; still never let the cut hide newest.
+        let Some(newest) = self.translated_newest else {
+            return self.cut(ordinal);
+        };
+        let entry = (self.position(ordinal) as u64).min(newest.saturating_sub(1));
+        self.runner_mids
+            .get(&entry)
+            .map(|mid| (entry, mid.as_str()))
+    }
+
+    fn destination_mid(&self, entry: i64) -> Option<&str> {
+        self.runner_mids.get(&(entry as u64)).map(String::as_str)
+    }
+
     /// Whether every plugin number already is the runner's.
     fn is_identity(&self) -> bool {
         self.source_ordinals.is_none()
@@ -814,10 +869,15 @@ impl Numbering {
     /// Keep host ids for represented messages (including Pi's virtual user
     /// messages), but replace an entry-less endpoint with a covered runner id.
     fn endpoint<'a>(&'a self, ordinal: i64, entry: i64, stored: &'a str) -> Option<&'a str> {
+        if self.translates_ids() {
+            return self.destination_mid(entry);
+        }
+        // The same-id path deliberately still writes the owner's id at
+        // its added results entry's ordinal.
         if self.at(ordinal)?.entry.is_some() {
             return Some(stored);
         }
-        self.runner_mids.get(&(entry as u64)).map(String::as_str)
+        self.destination_mid(entry)
     }
 }
 
@@ -914,9 +974,21 @@ pub(crate) fn check_plan_endpoints(
             .and_then(|mut stmt| stmt.query_map(params![session, harness, target_session, target_harness], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?.collect())
             .map_err(|e| e.to_string())?
     };
+    let destinations = numbering.translates_ids().then(|| {
+        numbering
+            .runner_mids
+            .values()
+            .map(String::as_str)
+            .collect::<HashSet<_>>()
+    });
     for (sequence, start, end) in endpoints {
         for mid in [start, end] {
-            if numbering.entry_of(&mid).flatten().is_none() {
+            let present = if let Some(destinations) = &destinations {
+                destinations.contains(mid.as_str())
+            } else {
+                numbering.entry_of(&mid).flatten().is_some()
+            };
+            if !present {
                 return Err(format!("renumber_plan_has_left_out_endpoint: summary {sequence} of {session} names {mid}, which has no runner entry; the saved plan cannot be resumed"));
             }
         }
@@ -978,6 +1050,7 @@ pub(crate) fn plan_renumber(
             session,
             numbering,
             destination,
+            obstacles: None,
         }
         .all()
         .map_err(|error| error.0)?;
@@ -986,6 +1059,60 @@ pub(crate) fn plan_renumber(
     record["checksum"] = numbering.checksum.clone().into();
     record["alignment_warnings"] = serde_json::json!(numbering.alignment_warnings);
     Ok(record)
+}
+
+/// A read-only inventory of runner translation obstacles. Rehearsal keeps
+/// checking independent rows after a refusal; move-in returns the first one.
+#[derive(serde::Serialize)]
+pub struct RunnerMoveObstacles {
+    pub counts: std::collections::BTreeMap<String, u64>,
+    pub details: Vec<String>,
+}
+
+pub(crate) fn inspect_runner_list(
+    conn: &Connection,
+    source: (&str, &str),
+    target: (&str, &str),
+    numbering: &Numbering,
+) -> Result<RunnerMoveObstacles, String> {
+    let plan = crate::move_batches::Plan::default();
+    let stats = std::cell::RefCell::new(serde_json::json!({"summary_endpoints": []}));
+    let obstacles = std::cell::RefCell::new(RunnerMoveObstacles {
+        counts: [
+            "primer_message_unmapped",
+            "primer_candidate_collision",
+            "summary_covers_no_runner_entry",
+            "history_stretch_unmapped",
+            "summaries_do_not_reach_newest",
+        ]
+        .into_iter()
+        .map(|name| (name.into(), 0))
+        .collect(),
+        details: Vec::new(),
+    });
+    let inspection = Rewrite {
+        conn,
+        plan: &plan,
+        stats: &stats,
+        harness: source.0,
+        session: source.1,
+        numbering,
+        destination: Some(target),
+        obstacles: Some(&obstacles),
+    };
+    let inspect = || -> Step {
+        inspection.summaries()?;
+        if inspection.renumbers_runner() {
+            inspection.stretches()?;
+        }
+        if numbering.translates_ids() {
+            inspection.primer_candidates()?;
+            inspection.provenance(Provenance::Primers)?;
+        }
+        Ok(())
+    };
+    inspect().map_err(|error| error.0)?;
+    Ok(obstacles.into_inner())
 }
 
 struct Failure(String);
@@ -1006,11 +1133,15 @@ struct Rewrite<'a> {
     session: &'a str,
     numbering: &'a Numbering,
     destination: Option<(&'a str, &'a str)>,
+    obstacles: Option<&'a std::cell::RefCell<RunnerMoveObstacles>>,
 }
 
 impl Rewrite<'_> {
     fn all(&self) -> Step {
         self.summaries()?;
+        if self.renumbers_runner() {
+            self.stretches()?;
+        }
         self.ranges(
             "compartment_chunk_embeddings",
             "start_ordinal",
@@ -1029,17 +1160,43 @@ impl Rewrite<'_> {
             "source_end_ordinal",
             "session_id = ?1 AND source_start_ordinal IS NOT NULL AND source_end_ordinal IS NOT NULL",
         )?;
-        self.ranges(
-            "primer_candidates",
-            "source_compartment_start",
-            "source_compartment_end",
-            "session_id = ?1 AND harness = ?2 AND source_compartment_start IS NOT NULL AND source_compartment_end IS NOT NULL",
-        )?;
+        if self.numbering.translates_ids() {
+            self.primer_candidates()?;
+        } else {
+            self.ranges(
+                "primer_candidates",
+                "source_compartment_start",
+                "source_compartment_end",
+                "session_id = ?1 AND harness = ?2 AND source_compartment_start IS NOT NULL AND source_compartment_end IS NOT NULL",
+            )?;
+        }
         self.provenance(Provenance::UserMemories)?;
         self.provenance(Provenance::Primers)?;
         self.compression_depth()?;
         self.positions()?;
         self.search_index()
+    }
+
+    fn renumbers_runner(&self) -> bool {
+        self.numbering
+            .source_ordinals
+            .as_ref()
+            .is_some_and(|sources| {
+                sources.iter().any(|(&ordinal, &index)| {
+                    let row = &self.numbering.by_plugin[index];
+                    row.first != Some(ordinal as u64) || row.through != Some(ordinal as u64)
+                })
+            })
+    }
+
+    fn obstacle(&self, code: &str, count: u64, error: Failure) -> Step {
+        let Some(report) = self.obstacles else {
+            return Err(error);
+        };
+        let mut report = report.borrow_mut();
+        *report.counts.entry(code.into()).or_default() += count;
+        report.details.push(error.0);
+        Ok(())
     }
 
     fn unmapped(&self, what: &str, start: i64, end: i64) -> Failure {
@@ -1070,11 +1227,17 @@ impl Rewrite<'_> {
                 ))
             })?
             .collect::<Result<_, _>>()?;
+        let mut coverage = Vec::new();
         for (id, sequence, start, end, start_id, end_id) in rows {
             if self.numbering.source_ordinals.is_some()
                 && (self.numbering.at(start).is_none() || self.numbering.at(end).is_none())
             {
-                return Err(self.unmapped(&format!("summary {sequence}"), start, end));
+                self.obstacle(
+                    "ordinal_unmapped",
+                    1,
+                    self.unmapped(&format!("summary {sequence}"), start, end),
+                )?;
+                continue;
             }
             for (ordinal, stored) in [(start, &start_id), (end, &end_id)] {
                 let actual = self.numbering.mid(ordinal);
@@ -1084,32 +1247,45 @@ impl Rewrite<'_> {
                     continue;
                 }
                 if !stored.is_empty() && actual != Some(stored.as_str()) {
-                    return Err(Failure(format!(
+                    self.obstacle("ordinal_mismatch", 1, Failure(format!(
                         "ordinal_mismatch: summary {sequence} of {} stores message {stored} at {ordinal}, but the transcript has {} there",
                         self.session,
                         actual.unwrap_or("no message")
-                    )));
+                    )))?;
                 }
             }
-            let (first, last) = self.numbering.range(start, end).ok_or_else(|| {
+            let Some((first, last)) = self.numbering.range(start, end) else {
                 if start > 0
                     && end >= start
                     && end - start < self.numbering.by_plugin.len() as i64
                     && (start..=end).all(|o| self.numbering.at(o).is_some())
                 {
-                    Failure(format!(
+                    self.obstacle("summary_covers_no_runner_entry", 1, Failure(format!(
                         "summary_covers_no_runner_entry: summary {sequence} of {} covers only rows the runner left out ({start}..{end})",
                         self.session
-                    ))
+                    )))?;
                 } else {
-                    self.unmapped(&format!("summary {sequence}"), start, end)
+                    self.obstacle(
+                        "ordinal_unmapped",
+                        1,
+                        self.unmapped(&format!("summary {sequence}"), start, end),
+                    )?;
                 }
-            })?;
+                continue;
+            };
             let first_id = self.numbering.endpoint(start, first, &start_id);
             let last_id = self.numbering.endpoint(end, last, &end_id);
             let (Some(first_id), Some(last_id)) = (first_id, last_id) else {
-                return Err(self.unmapped(&format!("summary {sequence} endpoints"), start, end));
+                self.obstacle(
+                    "ordinal_unmapped",
+                    1,
+                    self.unmapped(&format!("summary {sequence} endpoints"), start, end),
+                )?;
+                continue;
             };
+            if self.numbering.translates_ids() {
+                coverage.push((first as u64, last as u64));
+            }
             self.stats.borrow_mut()["summary_endpoints"]
                 .as_array_mut()
                 .expect("summary endpoints are an array")
@@ -1118,6 +1294,101 @@ impl Rewrite<'_> {
                 "UPDATE compartments SET start_message = ?1, end_message = ?2, start_message_id = ?3, end_message_id = ?4 WHERE id = ?5",
                 params![first, last, first_id, last_id, id],
             )?;
+        }
+        if let Some(newest) = self.numbering.translated_newest {
+            // The converted transcript only loads its newest entry. Every
+            // earlier entry must already be represented by a summary.
+            coverage.sort_unstable();
+            let mut next = 1;
+            let mut first_uncovered = None;
+            let mut uncovered = 0;
+            for (first, last) in coverage.into_iter().chain([(newest, newest)]) {
+                let first = first.min(newest);
+                if first > next {
+                    first_uncovered.get_or_insert(next);
+                    uncovered += first - next;
+                }
+                next = next.max(last + 1);
+            }
+            if let Some(first) = first_uncovered {
+                self.obstacle("summaries_do_not_reach_newest", uncovered, Failure(format!("summaries_do_not_reach_newest: destination entry {first} is not summarized")))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stretches(&self) -> Step {
+        use crate::summary::stretch::{
+            fingerprint, stale_suffix, stretches, summaries, writer_input, DELETE_STRETCH_SUFFIX,
+        };
+
+        let rows = stretches(self.conn, self.harness, self.session)?;
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+            return Ok(());
+        };
+        let members = summaries(
+            self.conn,
+            self.harness,
+            self.session,
+            first.first_sequence,
+            last.last_sequence,
+        )?;
+        let stale = stale_suffix(&rows, &members);
+        if let Some(first) = stale.first() {
+            // Use the writer's suffix guard, but stage its deletion so that
+            // it commits with the move's cursor and can be retried safely.
+            self.plan.phase("renumber/history_stretches/discard");
+            self.plan.execute(
+                DELETE_STRETCH_SUFFIX,
+                params![self.session, self.harness, first.stretch_index],
+            )?;
+            let mut stats = self.stats.borrow_mut();
+            stats["removed_stale_stretches"] = stale.len().into();
+            stats["first_stale_stretch"] = first.stretch_index.into();
+        }
+        self.plan.phase("renumber/history_stretches");
+        'stretch: for stretch in &rows[..rows.len() - stale.len()] {
+            let (id, old_first, old_last) = (
+                stretch.stretch_index,
+                stretch.first_message,
+                stretch.last_message,
+            );
+            let Some((first, last)) = self.numbering.range(old_first, old_last) else {
+                self.obstacle(
+                    "history_stretch_unmapped",
+                    1,
+                    self.unmapped(&format!("history stretch {id}"), old_first, old_last),
+                )?;
+                continue;
+            };
+            let from = members.partition_point(|member| member.sequence < stretch.first_sequence);
+            let through =
+                members.partition_point(|member| member.sequence <= stretch.last_sequence);
+            let mut mapped_members = members[from..through].to_vec();
+            let mut changed = (first, last) != (old_first, old_last);
+            // The fingerprint hashes the formatted summaries, including
+            // their ordinal headings, not the writer's generated text or
+            // the transcript's message ids.
+            for member in &mut mapped_members {
+                let old = (member.start_message, member.end_message);
+                let Some(mapped) = self.numbering.range(old.0, old.1) else {
+                    self.obstacle(
+                        "history_stretch_unmapped",
+                        1,
+                        self.unmapped(&format!("history stretch {id} member"), old.0, old.1),
+                    )?;
+                    continue 'stretch;
+                };
+                changed |= old != mapped;
+                (member.start_message, member.end_message) = mapped;
+            }
+            if changed {
+                self.plan.execute(
+                    "UPDATE history_stretches SET first_message=?1,last_message=?2,input_fingerprint=?3
+                        WHERE session_id=?4 AND harness=?5 AND stretch_index=?6",
+                    params![first, last, fingerprint(&writer_input(&mapped_members)), self.session, self.harness, id],
+                )?;
+            }
         }
         Ok(())
     }
@@ -1161,6 +1432,94 @@ impl Rewrite<'_> {
         Ok(())
     }
 
+    fn primer_candidates(&self) -> Step {
+        let Some((harness, session)) = self.destination else {
+            return Ok(());
+        };
+        self.plan.phase("renumber/primer_candidates");
+        let mut stmt = self.conn.prepare(
+            "SELECT id, project_path, source_compartment_start, source_compartment_end,
+                    source_start_message_id, source_end_message_id
+               FROM primer_candidates WHERE session_id=?1 AND harness=?2",
+        )?;
+        let rows = stmt.query_map(params![self.session, self.harness], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                (row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?),
+                (row.get::<_, String>(4)?, row.get::<_, String>(5)?),
+            ))
+        })?;
+        let mut citations = HashMap::new();
+        'candidate: for row in rows {
+            let (id, project, (start, end), (start_id, end_id)) = row?;
+            let what = format!("primer_candidates row {id}");
+            let range = match (start, end) {
+                (Some(start), Some(end)) => {
+                    let Some(range) = self.numbering.range(start, end) else {
+                        self.obstacle(
+                            "primer_message_unmapped",
+                            1,
+                            Failure(format!("primer_message_unmapped: {what} covers messages {start}..{end}, which cannot be mapped to destination entries")),
+                        )?;
+                        continue 'candidate;
+                    };
+                    Some(range)
+                }
+                _ => None,
+            };
+            let first_id = self.citation_mid(&what, &start_id, range.map(|(first, _)| first));
+            let last_id = self.citation_mid(&what, &end_id, range.map(|(_, last)| last));
+            let (first_id, last_id) = match (first_id, last_id) {
+                (Ok(first), Ok(last)) => (first, last),
+                (Err(err), _) | (_, Err(err)) => {
+                    self.obstacle("primer_message_unmapped", 1, err)?;
+                    continue 'candidate;
+                }
+            };
+            let old = (start, end);
+            let new = (
+                range.map(|(first, _)| first).or(start),
+                range.map(|(_, last)| last).or(end),
+            );
+            let key = (project, first_id.to_owned(), last_id.to_owned());
+            match citations.entry(key) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((id, old, new));
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    let (other, other_old, other_new) = slot.get();
+                    self.obstacle("primer_candidate_collision", 1, Failure(format!(
+                        "primer_candidate_collision: candidate {other} range {other_old:?} -> {other_new:?} and candidate {id} range {old:?} -> {new:?} both name destination ids {first_id}..{last_id}"
+                    )))?;
+                    continue 'candidate;
+                }
+            }
+            self.plan.execute(
+                "UPDATE primer_candidates SET session_id=?1, harness=?2, source_compartment_start=?3,
+                        source_compartment_end=?4, source_start_message_id=?5, source_end_message_id=?6 WHERE id=?7",
+                params![session, harness, new.0, new.1, first_id, last_id, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn citation_mid<'a>(
+        &'a self,
+        what: &str,
+        source: &'a str,
+        entry: Option<i64>,
+    ) -> Result<&'a str, Failure> {
+        if source.is_empty() {
+            return Ok(source);
+        }
+        // A numbered citation follows the mapped range, including an added
+        // results entry at its end. Older id-only citations use the id map.
+        entry.or_else(|| self.numbering.entry_of(source).flatten().map(|n| n as i64))
+            .and_then(|entry| self.numbering.destination_mid(entry))
+            .ok_or_else(|| Failure(format!("primer_message_unmapped: {what} names {source}, which has no destination entry")))
+    }
+
     /// The source ranges inside `table`'s `source_candidate_provenance`
     /// lists that belong to this session (and harness, where recorded).
     fn provenance(&self, kind: Provenance) -> Step {
@@ -1182,7 +1541,7 @@ impl Rewrite<'_> {
                 continue;
             };
             let mut changed = false;
-            for source in list.as_array_mut().into_iter().flatten() {
+            'citation: for source in list.as_array_mut().into_iter().flatten() {
                 let ours = source["session_id"].as_str() == Some(self.session)
                     && (!has_harness
                         || source
@@ -1192,17 +1551,40 @@ impl Rewrite<'_> {
                 if !ours {
                     continue;
                 }
+                let mut range = None;
                 if let (Some(from), Some(to)) = (
                     source["source_compartment_start"].as_i64(),
                     source["source_compartment_end"].as_i64(),
                 ) {
-                    let (first, last) = self
-                        .numbering
-                        .range(from, to)
-                        .ok_or_else(|| self.unmapped(&format!("{table} row {id}"), from, to))?;
+                    let Some((first, last)) = self.numbering.range(from, to) else {
+                        let error = self.unmapped(&format!("{table} row {id}"), from, to);
+                        if self.numbering.translates_ids() && matches!(kind, Provenance::Primers) {
+                            self.obstacle("primer_message_unmapped", 1, error)?;
+                            continue 'citation;
+                        }
+                        return Err(error);
+                    };
                     source["source_compartment_start"] = first.into();
                     source["source_compartment_end"] = last.into();
+                    range = Some((first, last));
                     changed = true;
+                }
+                if self.numbering.translates_ids() && matches!(kind, Provenance::Primers) {
+                    for (field, entry) in [
+                        ("source_start_message_id", range.map(|(first, _)| first)),
+                        ("source_end_message_id", range.map(|(_, last)| last)),
+                    ] {
+                        if let Some(mid) = source[field].as_str() {
+                            match self.citation_mid(&format!("{table} row {id}"), mid, entry) {
+                                Ok(mid) => source[field] = mid.into(),
+                                Err(error) => {
+                                    self.obstacle("primer_message_unmapped", 1, error)?;
+                                    continue 'citation;
+                                }
+                            }
+                            changed = true;
+                        }
+                    }
                 }
                 if let Some((harness, session)) = self.destination {
                     source["session_id"] = session.into();
@@ -1260,6 +1642,7 @@ impl Rewrite<'_> {
     /// Positions in the session: note anchors and the search indexer's
     /// progress.
     fn positions(&self) -> Step {
+        // anchor_block_id is a legacy part handle the module does not read.
         self.plan.phase("renumber/notes");
         let notes: Vec<(i64, i64)> = self
             .conn
@@ -1350,17 +1733,37 @@ impl Rewrite<'_> {
             .filter(|mid| self.numbering.entry_of(mid).flatten().is_some())
             .count()
             .into();
+        // Move the owner and id together so a new id can equal some other
+        // row's old id without colliding with the source primary key.
+        let translated = self.destination.filter(|_| self.numbering.translates_ids());
         for mid in sources {
             match self.numbering.entry_of(&mid).flatten() {
+                Some(entry) if translated.is_some() => {
+                    let (harness, session) = translated.unwrap();
+                    self.plan.execute(
+                        "UPDATE message_history_source SET session_id=?1, harness=?2, message_id=?3, message_ordinal=?4
+                         WHERE session_id=?5 AND harness=?6 AND message_id=?7",
+                        params![session, harness, self.numbering.destination_mid(entry as i64), entry as i64, self.session, self.harness, mid],
+                    )?
+                }
                 Some(entry) => self.plan.execute(
                     "UPDATE message_history_source SET message_ordinal = ?1
                      WHERE session_id = ?2 AND message_id = ?3",
                     params![entry as i64, self.session, mid],
                 )?,
-                None => self.plan.execute(
-                    "DELETE FROM message_history_source WHERE session_id = ?1 AND message_id = ?2",
-                    params![self.session, mid],
-                )?,
+                None => {
+                    if translated.is_some() {
+                        self.plan.execute(
+                            "DELETE FROM message_history_source WHERE session_id=?1 AND harness=?2 AND message_id=?3",
+                            params![self.session, self.harness, mid],
+                        )?
+                    } else {
+                        self.plan.execute(
+                            "DELETE FROM message_history_source WHERE session_id = ?1 AND message_id = ?2",
+                            params![self.session, mid],
+                        )?
+                    }
+                }
             };
         }
         self.plan.phase("renumber/message_history_fts");
@@ -1387,6 +1790,10 @@ impl Rewrite<'_> {
             }
             let entry = self.numbering.entry_of(&mid).flatten();
             match entry.filter(|entry| newest.get(entry) == Some(&rowid)) {
+                Some(entry) if translated.is_some() => self.plan.execute(
+                    "UPDATE message_history_fts SET session_id=?1, message_ordinal=?2, message_id=?3 WHERE rowid=?4",
+                    params![translated.unwrap().1, entry as i64, self.numbering.destination_mid(entry as i64), rowid],
+                )?,
                 Some(entry) => self.plan.execute(
                     // The validated UNINDEXED content-column path avoids
                     // reindexing unchanged tokens on every small commit.
@@ -1478,8 +1885,17 @@ impl Rewrite<'_> {
                 (Some(entry), Ok(mut record)) if record.get("ordinal").is_some() => {
                     record["ordinal"] = (entry as i64).into();
                     if let Some((_, session)) = self.destination {
-                        let target_key =
-                            format!("message_index_skip:{}", serde_json::json!([session, mid]));
+                        let dest_mid = if self.numbering.translates_ids() {
+                            self.numbering
+                                .destination_mid(entry as i64)
+                                .expect("entry is in the destination list")
+                        } else {
+                            mid
+                        };
+                        let target_key = format!(
+                            "message_index_skip:{}",
+                            serde_json::json!([session, dest_mid])
+                        );
                         self.plan.execute(
                             "DELETE FROM schema_migrations_meta WHERE key=?1",
                             params![key],
@@ -1494,6 +1910,24 @@ impl Rewrite<'_> {
                             params![record.to_string(), key],
                         )?;
                     }
+                }
+                (Some(entry), _) if translated.is_some() => {
+                    let dest_mid = self
+                        .numbering
+                        .destination_mid(entry as i64)
+                        .expect("entry is in the destination list");
+                    let target_key = format!(
+                        "message_index_skip:{}",
+                        serde_json::json!([translated.unwrap().1, dest_mid])
+                    );
+                    self.plan.execute(
+                        "DELETE FROM schema_migrations_meta WHERE key=?1",
+                        params![key],
+                    )?;
+                    self.plan.execute(
+                        "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
+                        params![target_key, value],
+                    )?;
                 }
                 (Some(_), _) => {}
                 (None, _) => {

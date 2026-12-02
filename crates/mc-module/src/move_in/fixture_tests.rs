@@ -9,6 +9,7 @@ pub(super) fn messages(n: usize) -> Vec<HostMessage> {
         HostMessage {
             mid: "opener".into(),
             source_entry: None,
+            source_mid: None,
             entry: None,
             finished_summary: false,
             added: false,
@@ -17,6 +18,7 @@ pub(super) fn messages(n: usize) -> Vec<HostMessage> {
         HostMessage {
             mid: "summary".into(),
             source_entry: None,
+            source_mid: None,
             entry: None,
             finished_summary: true,
             added: false,
@@ -25,6 +27,7 @@ pub(super) fn messages(n: usize) -> Vec<HostMessage> {
     ];
     messages.extend((1..=n).map(|i| HostMessage {
         source_entry: None,
+        source_mid: None,
         mid: format!("m{i}"),
         entry: Some(i as u64),
         finished_summary: false,

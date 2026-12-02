@@ -62,6 +62,15 @@ impl<'a> Run<'a> {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_due_stretches_for_test(due: &'a [HistoryStretch], budget: f64) -> Self {
+        Self {
+            due,
+            budget,
+            printed_once: false,
+        }
+    }
+
     pub(crate) fn checked(mut self, summaries: &[StoredCompartment]) -> Self {
         let matching = self
             .due
