@@ -117,6 +117,10 @@ pub(crate) struct TestHost {
     pub discarded: Mutex<Vec<String>>,
     /// What the move journal's activated imports answer.
     pub imports: Mutex<Imports>,
+    /// Run once, after the first read of a chat's `sessions.db` holders has
+    /// been answered: a test adds a holder or a plan write here, between a
+    /// round's look for holders and its decision.
+    pub after_holders: Mutex<Option<Box<dyn FnOnce(&TestHost) + Send>>>,
 }
 
 /// Rows a test writes as an in-flight job of a chat being stopped would.
@@ -134,6 +138,7 @@ impl TestHost {
             discard_answers: Mutex::default(),
             discarded: Mutex::default(),
             imports: Mutex::new(Imports::Read(Vec::new())),
+            after_holders: Mutex::default(),
         }
     }
 }
@@ -175,7 +180,12 @@ impl Host for Arc<TestHost> {
     }
 
     fn holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
-        self.store.session_holders(session)
+        let holders = self.store.session_holders(session);
+        let hook = self.after_holders.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook(self);
+        }
+        holders
     }
 
     fn unknown_session_tables(&self) -> Result<Vec<String>, String> {

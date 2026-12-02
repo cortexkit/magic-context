@@ -1313,7 +1313,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 "retired agents' chat data is looked for again",
             )),
             crate::retire::AGENTS_MARKER,
-            move || retire.bump(),
+            move || retire.marker_changed(),
         ))
     }
 

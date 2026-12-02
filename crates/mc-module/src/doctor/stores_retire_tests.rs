@@ -20,8 +20,14 @@ fn the_left_stored_finding_names_the_unknown_tables_of_both_stores() {
     .unwrap();
     let mut findings = Vec::new();
     super::retire_left_stored(&conn, &["Future_Notes".to_owned()], &mut findings).unwrap();
-    assert_eq!(findings.len(), 1);
-    let text = format!("{:?}", findings[0]);
+    // The store's unknown tables are a finding of their own, and the chats
+    // left stored for them name them too.
+    assert_eq!(findings.len(), 2);
+    let store = format!("{:?}", findings[0]);
+    assert!(store.contains("retire.store_not_known"), "{store}");
+    assert!(store.contains("context.summary_quotes"), "{store}");
+    assert!(store.contains("sessions.future_notes"), "{store}");
+    let text = format!("{:?}", findings[1]);
     assert!(text.contains("context.summary_quotes"), "{text}");
     assert!(text.contains("sessions.future_notes"), "{text}");
     assert!(text.contains("unknown_table_1_code"), "{text}");

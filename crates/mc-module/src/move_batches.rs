@@ -188,9 +188,59 @@ struct Batch {
 pub(crate) struct Plan {
     phase: RefCell<String>,
     batches: RefCell<Vec<Batch>>,
+    /// The chat ids the plan moves rows out of or into.
+    guarded: RefCell<Vec<String>>,
+}
+
+/// The field of a plan's progress record naming the chat ids it re-keys
+/// ([`Plan::guard`]).
+const GUARD: &str = "retire_guard";
+
+/// Refuse to go on when a retire has closed one of the plan's chat ids, and
+/// tell a retire that a plan is at work: a plan re-keys rows of a chat id
+/// (out of it or into it), and a retire deletes everything under an id. If
+/// both ran at once, rows could leave a chat being deleted and escape the
+/// delete, or arrive in a closed id. Checked in the same transaction as each
+/// write of the plan, so SQLite orders it against the retire's decision
+/// transaction, which refuses while an unfinished plan names the id
+/// ([`crate::retire::rows::unfinished_plans`]).
+fn guard_check(tx: &Connection, guarded: &[String]) -> Result<(), String> {
+    for session in guarded {
+        if crate::retire::rows::closed_chat(tx, session).map_err(|e| e.to_string())? {
+            return Err(format!(
+                "session_retired: {session} was closed by a retire of its agent; nothing was moved"
+            ));
+        }
+    }
+    crate::retire::rows::bump_plan_epoch(tx).map_err(|e| e.to_string())
+}
+
+/// The chat ids a staged plan's record names.
+fn guarded_of(record: &Value) -> Vec<String> {
+    record[GUARD]
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl Plan {
+    /// Name the chat ids this plan moves rows out of or into: the source and
+    /// the destination. The plan is refused while a retire has closed one
+    /// of them ([`guard_check`]).
+    pub(crate) fn guard(&self, sessions: &[&str]) {
+        let mut guarded = self.guarded.borrow_mut();
+        for session in sessions {
+            if !session.trim().is_empty() && !guarded.iter().any(|known| known == session) {
+                guarded.push((*session).to_owned());
+            }
+        }
+    }
+
     pub(crate) fn phase(&self, phase: &str) {
         *self.phase.borrow_mut() = phase.into();
     }
@@ -240,14 +290,20 @@ impl Plan {
         mut record: Value,
     ) -> Result<(), String> {
         let batches = self.batches.into_inner();
+        let guarded = self.guarded.into_inner();
         let total = batches.len();
+        record[GUARD] = guarded.clone().into();
         record["state"] = "staging".into();
         record["batches"] = batches.len().into();
         record["next"] = 0.into();
         // An incomplete staging pass has changed no session rows and can be
         // rebuilt. Publish 'applying' only after every batch is durable.
         let mut writer = checkpoints::Writer::new(conn)?;
-        writer.transaction("stage/start", |tx| save(tx, key, &record))?;
+        writer.transaction("stage/start", |tx| {
+            guard_check(tx, &guarded)?;
+            crate::retire::rows::name_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+            save(tx, key, &record)
+        })?;
         let mut source = batches.into_iter().enumerate();
         let mut pending = std::collections::VecDeque::new();
         let mut staged = 0;
@@ -336,6 +392,7 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
     // A retry may follow a global schema migration. Saved absolute ordinals
     // are still valid, but their physical FTS update path must be revalidated.
     let ordinal_update = fts::ordinal_update(conn).map_err(|e| e.to_string())?;
+    let guarded = guarded_of(&progress);
     let mut writer = checkpoints::Writer::new(conn)?;
     let mut pending = std::collections::VecDeque::<(usize, Batch)>::new();
     let mut loaded = next;
@@ -355,6 +412,7 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
             if record(tx, key)?.as_ref() != Some(&expected) {
                 return Err("move_in_progress: another mover advanced the session; retry".into());
             }
+            guard_check(tx, &guarded)?;
             let started = std::time::Instant::now();
             let mut count = 0;
             while count < limit
@@ -392,7 +450,11 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
         next += completed;
     }
     progress["state"] = "done".into();
-    writer.transaction("finish", |tx| save(tx, key, &progress))?;
+    writer.transaction("finish", |tx| {
+        crate::retire::rows::unname_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+        crate::retire::rows::bump_plan_epoch(tx).map_err(|e| e.to_string())?;
+        save(tx, key, &progress)
+    })?;
     writer.finish()?;
     Ok(true)
 }

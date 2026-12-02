@@ -41,27 +41,47 @@ pub struct ServingLock {
 /// `context_db`, beside the store's real file: a symbolic link to the store,
 /// or to a folder on its path, names the same lock as the real path does,
 /// so two processes that reach one store by different paths take one lock.
-/// The file itself is resolved when it exists, otherwise its folder.
+/// The file itself is resolved when it exists, otherwise its folder. A
+/// symbolic link whose target does not exist yet (a new store reached
+/// through a link) is followed to its target first: the store will be
+/// created there, and a process starting on the target's own path must
+/// find the same lock.
 pub fn path(context_db: &Path) -> Result<PathBuf, String> {
-    let real = match context_db.canonicalize() {
-        Ok(real) => real,
-        Err(_) => {
-            let name = context_db
-                .file_name()
-                .ok_or_else(|| format!("serving_lock: {} names no file", context_db.display()))?;
-            let folder = match context_db.parent() {
-                Some(folder) if !folder.as_os_str().is_empty() => folder,
-                _ => Path::new("."),
-            };
-            folder
-                .canonicalize()
-                .map_err(|error| format!("serving_lock: {}: {error}", folder.display()))?
-                .join(name)
-        }
-    };
+    let real = real_path(context_db, 0)?;
     let mut name = real.into_os_string();
     name.push(".serving.lock");
     Ok(PathBuf::from(name))
+}
+
+/// How many symbolic links [`real_path`] follows before giving up.
+const MAX_LINKS: usize = 40;
+
+/// The real path of `path`, which need not exist: when it does not, a
+/// symbolic link at it is followed to its target, and otherwise its folder
+/// is resolved and its name kept.
+fn real_path(path: &Path, links: usize) -> Result<PathBuf, String> {
+    if let Ok(real) = path.canonicalize() {
+        return Ok(real);
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("serving_lock: {} names no file", path.display()))?;
+    let folder = match path.parent() {
+        Some(folder) if !folder.as_os_str().is_empty() => folder,
+        _ => Path::new("."),
+    };
+    let folder = folder
+        .canonicalize()
+        .map_err(|error| format!("serving_lock: {}: {error}", folder.display()))?;
+    let at = folder.join(name);
+    match std::fs::read_link(&at) {
+        Ok(target) if links < MAX_LINKS => real_path(&folder.join(target), links + 1),
+        Ok(_) => Err(format!(
+            "serving_lock: {}: too many symbolic links",
+            path.display()
+        )),
+        Err(_) => Ok(at),
+    }
 }
 
 /// Take the serving lock for `context_db`, waiting up to `bound` while
@@ -124,6 +144,26 @@ pub async fn acquire(context_db: &Path, bound: Duration) -> Result<ServingLock, 
         tokio::time::sleep(RETRY).await;
         // Reopen, in case the file was replaced while waiting.
         file = open(&path)?;
+    }
+}
+
+/// Take the serving lock for `context_db` now, or fail naming its holder:
+/// for an offline command that changes the store's schema and must not run
+/// under a ck-mc that serves it, which would go on using tables it removed.
+pub fn try_acquire(context_db: &Path) -> Result<ServingLock, String> {
+    let path = path(context_db)?;
+    let mut file = open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(ServingLock { _file: file }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
+            "serving_lock_held: {} is held by {}; stop the ck-mc that serves these stores first",
+            path.display(),
+            holder(&mut file)
+                .map_or_else(|| "another process".to_owned(), |pid| format!("pid {pid}"))
+        )),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(format!("serving_lock: {}: {error}", path.display()))
+        }
     }
 }
 

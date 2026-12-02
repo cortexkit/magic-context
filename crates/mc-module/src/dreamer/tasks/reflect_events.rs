@@ -230,14 +230,16 @@ pub(crate) fn read_events(
     since: i64,
 ) -> rusqlite::Result<Vec<Event>> {
     let tags: Vec<&str> = kinds.iter().map(|kind| kind.tag.as_str()).collect();
-    conn.prepare(
+    // An event of a chat a retire closed is never shown to the model.
+    conn.prepare(&format!(
         "SELECT e.id, e.kind, e.fields_json, e.created_at
            FROM compartment_events e
            JOIN session_projects p ON p.session_id = e.session_id AND p.harness = e.harness
           WHERE p.project_path = ?1 AND e.kind IN (SELECT value FROM json_each(?2))
-            AND e.created_at >= ?3
+            AND e.created_at >= ?3 AND NOT {}
           ORDER BY e.id DESC",
-    )?
+        crate::retire::rows::closed_sql("e.session_id")
+    ))?
     .query_map(
         params![
             project,

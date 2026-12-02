@@ -467,7 +467,10 @@ fn select_facts(
              WHERE f.project_path = ?1 AND f.publication_id != ?2 AND f.state = 'retryable'
                AND p.commit_order IS NOT NULL
                AND f.category IN (SELECT value FROM json_each(?4))
-             ORDER BY p.commit_order, f.id LIMIT ?3"
+               AND NOT {closed}
+             ORDER BY p.commit_order, f.id LIMIT ?3",
+            // A fact of a chat a retire closed is never sent to the model.
+            closed = crate::retire::rows::closed_sql("p.source_session_id")
         ))?
         .query_map(
             params![project, publication, RETRY_BACKLOG_PER_RUN as i64, tags],

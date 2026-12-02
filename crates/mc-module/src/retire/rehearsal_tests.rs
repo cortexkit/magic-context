@@ -9,8 +9,14 @@
 //!   `target/scratch/`. Any other place, a symbolic or hard link to a
 //!   database or one of its sidecar files, and anything inside
 //!   `~/.local/share/cortexkit` or `~/.config/cortexkit` is refused.
-//! - `MC_RETIRE_CHATS='<harness>:<session id>,…'`: the chats to treat as a
-//!   retired agent's; or `MC_RETIRE_PICK=<n>` to let the rehearsal pick `n`.
+//! - `MC_RETIRE_CHATS='<entry>,…'`: the stand-in list's entries, each one
+//!   of `<harness>:<session id>` (opened here), `unopened:<ref kind>:<ref>`
+//!   (moved here and never opened; its chat is found through the move
+//!   journal copy's activated imports), or
+//!   `held:<other agent>/<other harness>:<harness>:<session id>` (opened,
+//!   with another agent holding the id under another harness); or
+//!   `MC_RETIRE_PICK=<n>` to let the rehearsal pick `n` chats, each listed
+//!   opened under the harness it was found under.
 //!
 //! No daemon, Entorhinal or Engram is reached. Entorhinal's list is a
 //! stand-in that names the chosen chats the way its samples do (complete,
@@ -182,6 +188,58 @@ pub(super) fn parse_chats(text: &str) -> Result<Vec<(String, String)>, String> {
         return Err("MC_RETIRE_CHATS names no chat".into());
     }
     Ok(chats)
+}
+
+/// One entry of the stand-in list, as `MC_RETIRE_CHATS` writes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Spec {
+    Opened {
+        harness: String,
+        session: String,
+        /// Another agent holding the id, and its harness.
+        held_by: Option<(String, String)>,
+    },
+    Unopened {
+        ref_kind: String,
+        reference: String,
+    },
+}
+
+/// `MC_RETIRE_CHATS` as entries: see the module comment.
+pub(super) fn parse_entries(text: &str) -> Result<Vec<Spec>, String> {
+    let mut specs = Vec::new();
+    for one in text.split(',').map(str::trim).filter(|one| !one.is_empty()) {
+        let wrong = || format!("`{one}` is not an entry; see the rehearsal's module comment");
+        if let Some(rest) = one.strip_prefix("unopened:") {
+            let (ref_kind, reference) = rest.split_once(':').ok_or_else(wrong)?;
+            if ref_kind.trim().is_empty() || reference.trim().is_empty() {
+                return Err(wrong());
+            }
+            specs.push(Spec::Unopened {
+                ref_kind: ref_kind.into(),
+                reference: reference.into(),
+            });
+            continue;
+        }
+        let (held_by, rest) = match one.strip_prefix("held:") {
+            Some(rest) => {
+                let (other, rest) = rest.split_once(':').ok_or_else(wrong)?;
+                let (agent, harness) = other.split_once('/').ok_or_else(wrong)?;
+                (Some((agent.to_owned(), harness.to_owned())), rest)
+            }
+            None => (None, one),
+        };
+        let (harness, session) = parse_chats(rest)?.pop().ok_or_else(wrong)?;
+        specs.push(Spec::Opened {
+            harness,
+            session,
+            held_by,
+        });
+    }
+    if specs.is_empty() {
+        return Err("MC_RETIRE_CHATS names no chat".into());
+    }
+    Ok(specs)
 }
 
 fn table_exists(conn: &Connection, table: &str) -> bool {
@@ -1022,21 +1080,59 @@ struct Chosen {
     why: String,
     /// The retired agent the stand-in list names for it.
     agent: String,
+    /// The stand-in list's entries for its chat id.
+    entries: Vec<RetiredChat>,
 }
 
-/// The rehearsal's stand-in for Entorhinal's entry of a chosen chat: as the
-/// samples give one, opened here, nobody else holding it.
-fn entry(chat: &Chosen) -> RetiredChat {
-    RetiredChat {
-        retired_agent_id: chat.agent.clone(),
-        agent_id: chat.agent.clone(),
+/// The rehearsal's stand-in for one of Entorhinal's entries, shaped as the
+/// samples give them, naming `agent` as both the agent the chat was started
+/// under and the retired one.
+fn entry(spec: &Spec, agent: &str) -> RetiredChat {
+    let mut entry = RetiredChat {
+        retired_agent_id: agent.into(),
+        agent_id: agent.into(),
         opened_here: true,
-        harness: Some(chat.harness.clone()),
-        session: Some(chat.session.clone()),
+        harness: None,
+        session: None,
         ref_kind: "rehearsal".into(),
-        reference: format!("rehearsal-{}", chat.session),
+        reference: String::new(),
         role: None,
         also_held_by: Vec::new(),
+    };
+    match spec {
+        Spec::Opened {
+            harness,
+            session,
+            held_by,
+        } => {
+            entry.harness = Some(harness.clone());
+            entry.session = Some(session.clone());
+            entry.reference = format!("rehearsal-{harness}-{session}");
+            if let Some((agent, harness)) = held_by {
+                entry.also_held_by.push(crate::retire::listing::HeldBy {
+                    agent_id: agent.clone(),
+                    harness: harness.clone(),
+                });
+            }
+        }
+        Spec::Unopened {
+            ref_kind,
+            reference,
+        } => {
+            entry.opened_here = false;
+            entry.ref_kind = ref_kind.clone();
+            entry.reference = reference.clone();
+        }
+    }
+    entry
+}
+
+/// The activated imports of the move journal copy, if there is one.
+fn imports_of(journal: Option<&Journal>) -> Vec<crate::agent_data::journal::Import> {
+    match journal.map(Journal::activated_imports) {
+        Some(Imports::Read(imports)) => imports,
+        Some(other) => panic!("the move journal copy can't be read: {other:?}"),
+        None => Vec::new(),
     }
 }
 
@@ -1049,13 +1145,46 @@ fn choose(
     journal_path: &Path,
     named: Option<String>,
     pick: Option<usize>,
-) -> Vec<(String, String, String)> {
+) -> Vec<(String, String, String, Vec<Spec>)> {
     if let Some(named) = named {
-        let chats = parse_chats(&named).unwrap_or_else(|error| panic!("{error}"));
-        check_chosen(conn, store, &chats).unwrap_or_else(|error| panic!("{error}"));
+        let specs = parse_entries(&named).unwrap_or_else(|error| panic!("{error}"));
+        let imports = imports_of(journal);
+        // Each chat id with the entries that name it.
+        let mut chats: Vec<(String, String, Vec<Spec>)> = Vec::new();
+        for spec in specs {
+            let found: Vec<(String, String)> = match &spec {
+                Spec::Opened {
+                    harness, session, ..
+                } => vec![(harness.clone(), session.clone())],
+                Spec::Unopened {
+                    ref_kind,
+                    reference,
+                } => imports
+                    .iter()
+                    .filter(|one| one.ref_kind == *ref_kind && one.reference == *reference)
+                    .map(|one| (one.harness.clone(), one.session.clone()))
+                    .collect(),
+            };
+            if found.is_empty() {
+                panic!("refusing: {spec:?} names no activated import in the move journal copy");
+            }
+            for (harness, session) in found {
+                match chats.iter_mut().find(|(_, known, _)| *known == session) {
+                    Some((_, _, specs)) => specs.push(spec.clone()),
+                    None => chats.push((harness, session, vec![spec.clone()])),
+                }
+            }
+        }
+        let pairs: Vec<(String, String)> = chats
+            .iter()
+            .map(|(harness, session, _)| (harness.clone(), session.clone()))
+            .collect();
+        check_chosen(conn, store, &pairs).unwrap_or_else(|error| panic!("{error}"));
         return chats
             .into_iter()
-            .map(|(harness, session)| (harness, session, "named in MC_RETIRE_CHATS".into()))
+            .map(|(harness, session, specs)| {
+                (harness, session, "named in MC_RETIRE_CHATS".into(), specs)
+            })
             .collect();
     }
     let wanted = pick.expect("MC_RETIRE_PICK");
@@ -1103,7 +1232,15 @@ fn choose(
     }
     picked
         .into_iter()
-        .map(|(session, why)| (harness_of(conn, store, &session), session, why))
+        .map(|(session, why)| {
+            let harness = harness_of(conn, store, &session);
+            let spec = Spec::Opened {
+                harness: harness.clone(),
+                session: session.clone(),
+                held_by: None,
+            };
+            (harness, session, why, vec![spec])
+        })
         .collect()
 }
 
@@ -1286,17 +1423,19 @@ async fn retire_rehearse_on_store_copies() {
     let journal = journal_copy(&context, &scratch, &home);
     let chosen: Vec<Chosen> = choose(&conn, &store, journal.as_ref(), &journal_path, named, pick)
         .into_iter()
-        .map(|(harness, session, why)| {
+        .map(|(harness, session, why, specs)| {
             let records = rows::stamps(&conn, &session).unwrap();
             let agent = records.first().map_or_else(
                 || "rehearsal-retired-agent".to_owned(),
                 |(_, _, agent)| agent.clone(),
             );
+            let entries = specs.iter().map(|spec| entry(spec, &agent)).collect();
             Chosen {
                 harness,
                 session,
                 why,
                 agent,
+                entries,
             }
         })
         .collect();
@@ -1317,12 +1456,43 @@ async fn retire_rehearse_on_store_copies() {
         let bytes = message_bytes(&conn, &ids);
         let records = rows::stamps(&conn, &chat.session).unwrap();
         let state = rows::decided(&conn, &chat.session).unwrap();
-        let entries = [entry(chat)];
+        let entries = &chat.entries;
+        // Every holder of the chat id here, and whether the list covers it
+        // (as the round checks it, with plain reads).
+        let imports = imports_of(host.journal.as_ref());
+        let holders = crate::retire::holders::Holders {
+            context: crate::retire::holders::harness_tables(&conn)
+                .unwrap()
+                .iter()
+                .flat_map(|table| {
+                    crate::retire::holders::table_harnesses(&conn, table, &chat.session).unwrap()
+                })
+                .collect(),
+            sessions: store.session_holders(&chat.session).unwrap(),
+            imports: imports
+                .into_iter()
+                .filter(|one| one.session == chat.session)
+                .collect(),
+        };
+        let missing = crate::retire::holders::uncovered(&chat.session, &holders, entries);
+        let line = format!(
+            "chat {}: holders: context.db harnesses {:?}; sessions.db {:?}; activated imports {:?}; not covered by the list: {missing:?}",
+            chat.session,
+            holders.context,
+            holders.sessions,
+            holders
+                .imports
+                .iter()
+                .map(|one| format!("{}:{} under {}", one.ref_kind, one.reference, one.harness))
+                .collect::<Vec<_>>()
+        );
+        say("2-holders", started, &line);
+        summary.push(format!("step 2 {line}"));
         let decision = match state.as_ref().map(|(state, _)| state.as_str()) {
             Some(state @ ("deleting" | "deleted" | "parked")) => {
                 format!("already {state}: a cut-off delete is finished, a finished one is left")
             }
-            _ => match crate::retire::round::judge(true, &entries, &records) {
+            _ => match crate::retire::round::judge(true, entries, &records) {
                 Some(reason) => format!("left stored: {reason} (records {} name other agents)", records.len()),
                 None if !unknown_context.is_empty() || !unknown_sessions.is_empty() => format!(
                     "left stored: {} (tables this build does not fully know: context {unknown_context:?}, sessions {unknown_sessions:?})",
@@ -1331,8 +1501,12 @@ async fn retire_rehearse_on_store_copies() {
                 None if host.frozen(&chat.session) => {
                     "later: a move holds it; it is tried at a later round".into()
                 }
+                None if !missing.is_empty() => format!(
+                    "left stored: {} (a holder here the list does not cover)",
+                    crate::retire::deciding::HOLDER_NOT_LISTED
+                ),
                 None => format!(
-                    "delete: listed twice a minute apart, caught up, held by no other agent, {} record(s) of who started it name the listed agent, both stores fully known",
+                    "delete: listed twice a minute apart, caught up, held by no other agent, every holder here covered, {} record(s) of who started it name the listed agent, both stores fully known",
                     records.len()
                 ),
             },
@@ -1423,7 +1597,10 @@ async fn retire_rehearse_on_store_copies() {
     meter(&mut conn, &meter_state);
     *host.conn.lock().unwrap() = conn;
     let log = crate::test_log::capture();
-    let entries: Vec<RetiredChat> = chosen.iter().map(entry).collect();
+    let entries: Vec<RetiredChat> = chosen
+        .iter()
+        .flat_map(|chat| chat.entries.clone())
+        .collect();
     let listed = Listed::with([Listing::Complete {
         chats: entries,
         caught_up: true,
@@ -1850,6 +2027,34 @@ fn the_rehearsal_refuses_a_chosen_chat_not_in_the_store() {
     );
     for wrong in ["ses_1", ":ses_1", "pi:", "", " , "] {
         assert!(parse_chats(wrong).is_err(), "{wrong}");
+    }
+    // The stand-in list's entries: opened, unopened by its ref, and opened
+    // with another agent holding the id.
+    assert_eq!(
+        parse_entries("pi:ses_1,unopened:pi-session:r-7,held:agent-b/opencode:pi:ses_2").unwrap(),
+        [
+            Spec::Opened {
+                harness: "pi".into(),
+                session: "ses_1".into(),
+                held_by: None
+            },
+            Spec::Unopened {
+                ref_kind: "pi-session".into(),
+                reference: "r-7".into()
+            },
+            Spec::Opened {
+                harness: "pi".into(),
+                session: "ses_2".into(),
+                held_by: Some(("agent-b".into(), "opencode".into()))
+            },
+        ]
+    );
+    for wrong in [
+        "unopened:r-7",
+        "held:agent-b:pi:ses_2",
+        "held:agent-b/opencode",
+    ] {
+        assert!(parse_entries(wrong).is_err(), "{wrong}");
     }
 }
 

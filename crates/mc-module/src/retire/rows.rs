@@ -5,6 +5,22 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 
+/// The states in which a chat id is closed on this computer: a retire is
+/// deleting it, deleted it, or parked its delete. This is the one place the
+/// list is written: every query that must leave closed chats out builds its
+/// condition with [`closed_sql`] or [`CLOSED_STATES`], and a test fails on any
+/// other query that spells the states itself. A parked chat counts as closed
+/// because part of its data may still be stored, and none of it may reach a
+/// model or a kept memory again.
+pub(crate) const CLOSED_STATES: &str = "('deleting', 'deleted', 'parked')";
+
+/// An SQL condition that holds when the chat id in `column` is closed.
+pub(crate) fn closed_sql(column: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM retire_chats retire_closed WHERE retire_closed.session = {column} AND retire_closed.state IN {CLOSED_STATES})"
+    )
+}
+
 use cortexkit_role_compaction::read::SessionRef;
 
 /// A chat's role for its agent. A record only: no code decides anything by
@@ -53,10 +69,13 @@ pub(crate) fn insert(conn: &Connection, row: &Row, now_ms: i64) -> rusqlite::Res
     {
         return Ok(false);
     }
-    conn.prepare_cached(
+    // A chat id a retire closed is never recorded: its Setup is refused in
+    // the Gate, and the store's closed state covers a write already queued.
+    conn.prepare_cached(&format!(
         "INSERT OR IGNORE INTO session_agent (runner, harness, session, agent_id, role, first_seen_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-    )?
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6 WHERE NOT {}",
+        closed_sql("?3")
+    ))?
     .execute(params![
         row.session.runner,
         row.session.harness,
@@ -108,10 +127,9 @@ pub(crate) fn deleting(conn: &Connection) -> rusqlite::Result<Vec<(String, Strin
 /// its delete parked, with its state. Read at start, before anything is
 /// served.
 pub(crate) fn closed(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
-    conn.prepare(
-        "SELECT session, state FROM retire_chats WHERE state IN ('deleting', 'deleted', 'parked')
-          ORDER BY session",
-    )?
+    conn.prepare(&format!(
+        "SELECT session, state FROM retire_chats WHERE state IN {CLOSED_STATES} ORDER BY session"
+    ))?
     .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
     .collect()
 }
@@ -318,27 +336,25 @@ pub(crate) fn replace_refs(
     tx.commit()
 }
 
-/// After how many module starts in a row that failed to finish a chat's
-/// delete with the same error the delete is parked.
+/// After how many failed attempts to finish a chat's delete it is parked.
 pub(crate) const PARK_AFTER: i64 = 3;
 
-/// Finishing the delete of chat id `session` failed with `error` at a
-/// module start: count the start, starting over at one when the error
-/// differs from the last. Returns the count.
-pub(crate) fn failed_at_start(
+/// An attempt to finish the delete of chat id `session` failed with
+/// `error`: count it, whatever the error says and whether the module just
+/// started or has run for days, so a delete that keeps failing always ends.
+/// The error is kept for `ck doctor` and the log only. Returns the count.
+pub(crate) fn failed_attempt(
     conn: &Connection,
     session: &str,
     error: &str,
 ) -> rusqlite::Result<i64> {
     conn.execute(
-        "UPDATE retire_chats
-            SET failed_starts = CASE WHEN last_error IS ?2 THEN failed_starts + 1 ELSE 1 END,
-                last_error = ?2
+        "UPDATE retire_chats SET attempts = attempts + 1, last_error = ?2
           WHERE session = ?1 AND state = 'deleting'",
         params![session, error],
     )?;
     conn.query_row(
-        "SELECT failed_starts FROM retire_chats WHERE session = ?1",
+        "SELECT attempts FROM retire_chats WHERE session = ?1",
         [session],
         |row| row.get(0),
     )
@@ -347,14 +363,23 @@ pub(crate) fn failed_at_start(
 }
 
 /// Park the delete of chat id `session`: it is no longer tried, its chat id
-/// stays closed, and `ck doctor` reports it. Returns whether it was parked.
-pub(crate) fn park(conn: &Connection, session: &str, now_ms: i64) -> rusqlite::Result<bool> {
-    conn.execute(
+/// stays closed, and `ck doctor` reports it. In the same transaction the
+/// fence comes down when no other chat is being deleted: it exists to keep
+/// writes off a chat while its rows go, and a parked chat stays closed
+/// through the Gate and [`closed_sql`], so the fence would only slow every other
+/// chat's writes until the next start. Returns whether it was parked.
+pub(crate) fn park(conn: &mut Connection, session: &str, now_ms: i64) -> rusqlite::Result<bool> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let parked = tx.execute(
         "UPDATE retire_chats SET state = 'parked', state_at = ?2
           WHERE session = ?1 AND state = 'deleting'",
         params![session, now_ms],
-    )
-    .map(|changed| changed == 1)
+    )? == 1;
+    if parked {
+        crate::context_migrations::retire_114::drop_fence_unless_deleting(&tx)?;
+    }
+    tx.commit()?;
+    Ok(parked)
 }
 
 /// Mark chat id `session` deleted, the last step of deleting its data, and
@@ -396,12 +421,9 @@ pub(crate) fn closed_chat(conn: &Connection, session: &str) -> rusqlite::Result<
     if !present {
         return Ok(false);
     }
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM retire_chats WHERE session = ?1
-            AND state IN ('deleting', 'deleted', 'parked'))",
-        [session],
-        |row| row.get(0),
-    )
+    conn.query_row(&format!("SELECT {}", closed_sql("?1")), [session], |row| {
+        row.get(0)
+    })
 }
 
 /// The `schema_migrations_meta` key that records the last unknown read of
@@ -465,4 +487,108 @@ pub(crate) fn forget_unknown_member(conn: &Connection) -> rusqlite::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// The key counting every write of a re-keying plan ([`crate::move_batches`]).
+const PLAN_EPOCH_KEY: &str = "retire_plan_epoch";
+
+/// Count one write of a re-keying plan, in the plan's own transaction. A
+/// retire reads the count before it looks for a chat's holders and again in
+/// its decision transaction: if it moved, a plan may have moved rows of the
+/// chat in between, unseen by the look, and the chat waits for a later
+/// round.
+pub(crate) fn bump_plan_epoch(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, '1')
+         ON CONFLICT (key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+        [PLAN_EPOCH_KEY],
+    )?;
+    Ok(())
+}
+
+/// How many writes re-keying plans have made (see [`bump_plan_epoch`]).
+pub(crate) fn plan_epoch(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM schema_migrations_meta WHERE key = ?1), 0)",
+        [PLAN_EPOCH_KEY],
+        |row| row.get(0),
+    )
+}
+
+fn plan_key(session: &str) -> String {
+    format!("retire_plan:{session}")
+}
+
+fn named_plans(conn: &Connection, session: &str) -> rusqlite::Result<Vec<String>> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_migrations_meta WHERE key = ?1",
+            [plan_key(session)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value
+        .and_then(|value| serde_json::from_str(&value).ok())
+        .unwrap_or_default())
+}
+
+fn store_plans(conn: &Connection, session: &str, plans: &[String]) -> rusqlite::Result<()> {
+    if plans.is_empty() {
+        conn.execute(
+            "DELETE FROM schema_migrations_meta WHERE key = ?1",
+            [plan_key(session)],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            params![
+                plan_key(session),
+                serde_json::to_string(plans).expect("keys are JSON")
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Record, in the transaction that stages a re-keying plan, that the plan
+/// under `plan` is unfinished for each of `sessions`: one indexed key per
+/// chat id, so a retire's decision transaction finds it without reading
+/// the plans.
+pub(crate) fn name_plan(
+    conn: &Connection,
+    sessions: &[String],
+    plan: &str,
+) -> rusqlite::Result<()> {
+    for session in sessions {
+        let mut plans = named_plans(conn, session)?;
+        if !plans.iter().any(|known| known == plan) {
+            plans.push(plan.to_owned());
+            store_plans(conn, session, &plans)?;
+        }
+    }
+    Ok(())
+}
+
+/// The plan under `plan` finished: it no longer names `sessions`.
+pub(crate) fn unname_plan(
+    conn: &Connection,
+    sessions: &[String],
+    plan: &str,
+) -> rusqlite::Result<()> {
+    for session in sessions {
+        let plans: Vec<String> = named_plans(conn, session)?
+            .into_iter()
+            .filter(|known| known != plan)
+            .collect();
+        store_plans(conn, session, &plans)?;
+    }
+    Ok(())
+}
+
+/// The unfinished re-keying plans that name chat id `session`, by their
+/// progress key. A plan whose mover died stays named until a mover resumes
+/// it to its end; `ck doctor` names it with the chats it keeps stored.
+pub(crate) fn unfinished_plans(conn: &Connection, session: &str) -> rusqlite::Result<Vec<String>> {
+    named_plans(conn, session)
 }

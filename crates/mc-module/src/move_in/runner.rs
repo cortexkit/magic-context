@@ -41,6 +41,7 @@ pub(super) fn move_in(
             return Err("target_exists: destination already has runner state".into());
         }
         let plan = Plan::default();
+        plan.guard(&[session_id, &target.session]);
         // Validate every coordinate and destination before staging the first
         // batch, so named refusals leave both databases unchanged.
         let mut record = crate::move_renumber::plan_renumber(conn, source, session_id, &numbering, &plan, Some((&target.harness, &target.session)))?;

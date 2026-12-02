@@ -27,7 +27,7 @@ fn stuck(dir: &std::path::Path) -> Arc<TestHost> {
 
 fn state(conn: &Connection) -> (String, i64) {
     conn.query_row(
-        "SELECT state, failed_starts FROM retire_chats WHERE session = ?1",
+        "SELECT state, attempts FROM retire_chats WHERE session = ?1",
         [GONE],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )
@@ -41,19 +41,33 @@ async fn start(host: &Arc<TestHost>) {
         .await;
 }
 
-#[tokio::test]
-async fn a_delete_failing_the_same_way_at_three_starts_in_a_row_is_parked() {
+/// Every attempt counts, in a running module as at a start, and the third
+/// parks the delete. The fence comes down at that moment, not at the next
+/// start, and the chat stays closed.
+#[tokio::test(start_paused = true)]
+async fn a_delete_that_fails_three_times_in_total_is_parked_and_its_fence_comes_down() {
     let dir = tempfile::tempdir().unwrap();
     let host = stuck(dir.path());
     start(&host).await;
     assert_eq!(state(&host.conn.lock().unwrap()), ("deleting".into(), 1));
-    // Rounds after the first of a start do not count.
     let retire = Retire::new(nothing_listed(), Arc::clone(&host));
-    retire.check().await;
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
     retire.check().await;
     assert_eq!(state(&host.conn.lock().unwrap()), ("deleting".into(), 2));
-    start(&host).await;
-    assert_eq!(state(&host.conn.lock().unwrap()), ("parked".into(), 3));
+    tokio::time::advance(std::time::Duration::from_secs(601)).await;
+    retire.check().await;
+    {
+        let conn = host.conn.lock().unwrap();
+        assert_eq!(state(&conn), ("parked".into(), 3));
+        assert_eq!(
+            crate::context_migrations::retire_114::missing_fence(&conn)
+                .unwrap()
+                .len(),
+            crate::context_migrations::retire_114::triggers().len(),
+            "the fence is down once the delete is parked"
+        );
+    }
+    assert!(host.gate.retired(GONE).is_some());
     // A parked delete is not tried again, and its chat id stays closed.
     start(&host).await;
     let conn = host.conn.lock().unwrap();
@@ -65,8 +79,10 @@ async fn a_delete_failing_the_same_way_at_three_starts_in_a_row_is_parked() {
     );
 }
 
+/// A failure counts whatever its error says: an error that changes from
+/// one attempt to the next (a pid, a path) must not keep a delete going.
 #[tokio::test]
-async fn a_start_that_fails_another_way_counts_from_one_again() {
+async fn a_failure_with_another_error_still_counts() {
     let dir = tempfile::tempdir().unwrap();
     let host = stuck(dir.path());
     start(&host).await;
@@ -81,11 +97,35 @@ async fn a_start_that_fails_another_way_counts_from_one_again() {
         )
         .unwrap();
     start(&host).await;
-    assert_eq!(state(&host.conn.lock().unwrap()), ("deleting".into(), 1));
+    assert_eq!(state(&host.conn.lock().unwrap()), ("parked".into(), 3));
 }
 
-/// Once parked, a delete no longer holds the fence up at the next start
-/// and no longer makes nightly runs be discarded.
+/// In a running module a failed delete is tried again a minute after the
+/// first failure and ten after the second, not at every round.
+#[tokio::test(start_paused = true)]
+async fn in_process_retries_wait_a_minute_then_ten() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = stuck(dir.path());
+    let retire = Retire::new(nothing_listed(), Arc::clone(&host));
+    retire.check().await;
+    retire.check().await;
+    assert_eq!(state(&host.conn.lock().unwrap()).1, 1);
+    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+    retire.check().await;
+    assert_eq!(state(&host.conn.lock().unwrap()).1, 1);
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    retire.check().await;
+    assert_eq!(state(&host.conn.lock().unwrap()).1, 2);
+    tokio::time::advance(std::time::Duration::from_secs(540)).await;
+    retire.check().await;
+    assert_eq!(state(&host.conn.lock().unwrap()), ("deleting".into(), 2));
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    retire.check().await;
+    assert_eq!(state(&host.conn.lock().unwrap()), ("parked".into(), 3));
+}
+
+/// Once parked, a delete no longer holds the fence up and no longer makes
+/// nightly runs be discarded.
 #[tokio::test]
 async fn a_parked_delete_leaves_the_nightly_tasks_and_the_fence_alone() {
     let dir = tempfile::tempdir().unwrap();

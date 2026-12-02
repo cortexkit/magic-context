@@ -137,6 +137,8 @@ pub fn rollback_context_114(path: &Path) -> Result<i64, String> {
 /// [`rollback_context_114`]; `give_up_deleted` accepts losing the record of
 /// chats a retire deleted.
 pub fn rollback_context_114_with(path: &Path, give_up_deleted: bool) -> Result<i64, String> {
+    // A serving ck-mc would go on using the tables this drops.
+    let _serving = crate::serving_lock::try_acquire(path)?;
     let mut conn = open_rollback_store(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)

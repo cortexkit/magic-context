@@ -24,6 +24,12 @@ thread_local! {
     static CHECKPOINTS: RefCell<Vec<CheckpointSample>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Make the next commit of `phase` on this thread end as a process exit
+/// would, right after it is durable.
+pub(crate) fn exit_after_phase(phase: &'static str) {
+    CRASH_PHASE.with_borrow_mut(|wanted| *wanted = Some(phase));
+}
+
 pub(crate) fn checkpoint_target(default: i64) -> i64 {
     CHECKPOINT_TARGET.with_borrow(|target| target.unwrap_or(default))
 }

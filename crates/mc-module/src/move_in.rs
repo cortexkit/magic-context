@@ -428,6 +428,7 @@ fn rekey(conn: &mut Connection, session: &str, from: &str, to: &str) -> Result<(
         return Ok(());
     }
     let plan = crate::move_batches::Plan::default();
+    plan.guard(&[session]);
     for table in crate::move_batches::session_tables(conn)? {
         let rows = crate::move_batches::harness_rows(conn, &table, session)?;
         let old = rows.iter().any(|(_, h)| h == from);

@@ -15,8 +15,10 @@
 //! when it names another agent.
 
 pub(crate) mod decide;
+pub(crate) mod deciding;
 pub(crate) mod delete;
 pub(crate) mod fence;
+pub(crate) mod holders;
 pub(crate) mod listing;
 pub(crate) mod rescore;
 pub(crate) mod round;
@@ -165,9 +167,8 @@ pub(crate) struct Retire<L, H> {
     full: AtomicBool,
     /// An Engram discard got an answer this build does not know since start.
     discard_warned: AtomicBool,
-    /// The first read that met every condition for a chat id: when it was
-    /// made, and the retired agent it named.
-    sightings: Mutex<HashMap<String, (tokio::time::Instant, String)>>,
+    /// The first read that met every condition for a chat id.
+    sightings: Mutex<HashMap<String, Sighting>>,
     /// When the next round a sighting waits for is due, if one is set.
     timer: Mutex<Option<tokio::time::Instant>>,
     /// The list was found unknown since start (logged once).
@@ -175,11 +176,54 @@ pub(crate) struct Retire<L, H> {
     /// The list was found to have a member this build does not know since
     /// start (logged once, apart from the other reasons).
     member_warned: AtomicBool,
-    /// The next round is the first since the module started: a delete it
-    /// fails to finish counts toward parking it.
-    starting: AtomicBool,
+    /// A store was found to hold tables this build does not fully know
+    /// since start (logged once).
+    store_warned: AtomicBool,
+    /// The first round since start has begun reading the list.
+    first_read: AtomicBool,
+    /// `context.db`'s schema version when its tables were last found fully
+    /// known: the check reads every table's columns, so it is made again
+    /// only when the schema changed.
+    known_schema: Mutex<Option<i64>>,
+    /// The marker watch has reported the marker at least once.
+    marker_seen: AtomicBool,
+    /// How many reads in a row were unknown or not caught up: the next read
+    /// waits longer each time, up to [`LIST_RETRY`]'s last step.
+    list_retries: Mutex<usize>,
+    /// When the delete of a chat whose last attempt failed may be tried
+    /// again in this process ([`ATTEMPT_RETRY`]).
+    next_attempt: Mutex<HashMap<String, tokio::time::Instant>>,
     repeat_after: Duration,
 }
+
+/// The first read that met every condition for a chat id.
+#[derive(Clone, Debug)]
+pub(crate) struct Sighting {
+    /// When that read ended: the second read must start at least
+    /// [`REPEAT_AFTER`] later, so the two are a minute apart however long
+    /// either took.
+    pub ended: tokio::time::Instant,
+    /// The retired agent it named.
+    pub agent: String,
+    /// Its entries for the chat id: every holder found here must be covered
+    /// by these and by the second read's ([`holders`]).
+    pub entries: Vec<listing::RetiredChat>,
+}
+
+/// How long after a read that was unknown or not caught up the list is read
+/// again, step by step: Entorhinal right after a restart is not caught up
+/// for a while, and nothing else may wake the module when it is.
+pub(crate) const LIST_RETRY: &[Duration] = &[
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+    Duration::from_secs(600),
+];
+
+/// How long after a failed attempt to finish a delete the next is made in
+/// the same process: a minute after the first, ten after the second. The
+/// third failure parks it ([`rows::PARK_AFTER`]).
+pub(crate) const ATTEMPT_RETRY: [Duration; 2] = [Duration::from_secs(60), Duration::from_secs(600)];
 
 /// How long the second read that lets a chat be deleted comes after the
 /// first, at least.
@@ -212,7 +256,12 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             timer: Mutex::default(),
             list_warned: AtomicBool::new(false),
             member_warned: AtomicBool::new(false),
-            starting: AtomicBool::new(true),
+            store_warned: AtomicBool::new(false),
+            first_read: AtomicBool::new(false),
+            known_schema: Mutex::default(),
+            marker_seen: AtomicBool::new(false),
+            list_retries: Mutex::default(),
+            next_attempt: Mutex::default(),
             repeat_after,
         })
     }
@@ -269,6 +318,18 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         self.wake.notify_one();
     }
 
+    /// The marker watch reported the agent-identity marker. Its first report
+    /// after start is the marker as it stands, not a change: when it comes
+    /// before the start round has begun reading the list, that round
+    /// already sees what it describes, so it causes no second round.
+    pub(crate) fn marker_changed(&self) {
+        let first = !self.marker_seen.swap(true, Ordering::SeqCst);
+        if first && !self.first_read.load(Ordering::SeqCst) {
+            return;
+        }
+        self.bump();
+    }
+
     /// A round at start, then a round after each change of the marker, for
     /// as long as the module runs.
     pub(crate) async fn run(self: Arc<Self>) {
@@ -286,15 +347,68 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         }
     }
 
-    /// One round: finish the deletes a restart or an error cut off, ask
-    /// Engram for the discards still due, then read Entorhinal's list and
-    /// act on it ([`round`]).
+    /// One round: name a store this build does not fully know before
+    /// anything is written, finish the deletes a restart or an error cut
+    /// off, ask Engram for the discards still due, then read Entorhinal's
+    /// list and act on it ([`round`]).
     pub(crate) async fn check(self: &Arc<Self>) {
-        let at_start = self.starting.swap(false, Ordering::SeqCst);
-        self.resume_counting(at_start).await;
-        self.discard_pending().await;
+        let known = self.store_known().await;
+        if known {
+            self.resume_spaced(true).await;
+            self.discard_pending().await;
+        }
+        self.first_read.store(true, Ordering::SeqCst);
+        let started = tokio::time::Instant::now();
         let listing = self.source.read().await;
-        self.decide(listing).await;
+        let ended = tokio::time::Instant::now();
+        self.decide(listing, known, started, ended).await;
+    }
+
+    /// Whether both stores are ones this build fully knows. When one is not,
+    /// its tables are named in the log once per start, before the round
+    /// writes anything: a store of an unexpected shape (an earlier build's,
+    /// for one) may lack a table the round writes to.
+    async fn store_known(&self) -> bool {
+        let sessions = self.host.unknown_session_tables();
+        let known_at = *self.known_schema.lock().expect("retire known schema");
+        let context = on_writer(&self.host, move |conn| {
+            let version: i64 = conn
+                .pragma_query_value(None, "schema_version", |row| row.get(0))
+                .map_err(|e| e.to_string())?;
+            if known_at == Some(version) {
+                return Ok((version, Vec::new()));
+            }
+            Ok((
+                version,
+                decide::unknown_tables(conn).map_err(|e| e.to_string())?,
+            ))
+        })
+        .await
+        .map(|(version, unknown)| {
+            if unknown.is_empty() {
+                *self.known_schema.lock().expect("retire known schema") = Some(version);
+            }
+            unknown
+        });
+        let unknown: Vec<String> = match (context, sessions) {
+            (Ok(context), Ok(sessions)) => context
+                .into_iter()
+                .map(|table| format!("context.{table}"))
+                .chain(
+                    sessions
+                        .into_iter()
+                        .map(|table| format!("sessions.{table}")),
+                )
+                .collect(),
+            (Err(error), _) | (_, Err(error)) => vec![format!("(could not be read: {error})")],
+        };
+        if unknown.is_empty() {
+            return true;
+        }
+        if !self.store_warned.swap(true, Ordering::SeqCst) {
+            tracing::warn!(unknown_tables = %unknown.join(","), "ck-mc: retire: a store holds tables this build does not fully know; no chat is deleted until the module is updated");
+        }
+        false
     }
 
     /// Finish every delete a restart or an error cut off. A chat in
@@ -302,15 +416,12 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
     /// finished without asking again.
     #[cfg(test)]
     pub(crate) async fn resume(self: &Arc<Self>) {
-        self.resume_counting(false).await;
+        self.resume_spaced(false).await;
     }
 
-    /// [`Self::resume`]; `at_start` says this is the first round since the
-    /// module started. A delete that fails the same way at
-    /// [`rows::PARK_AFTER`] starts in a row would fail at every start: it is
-    /// parked instead, so it stops holding the fence up and stops making
-    /// every nightly run be thrown away, and `ck doctor` reports it.
-    async fn resume_counting(self: &Arc<Self>, at_start: bool) {
+    /// [`Self::resume`]; with `spaced`, a chat whose last attempt in this
+    /// process failed waits for its retry time ([`ATTEMPT_RETRY`]).
+    async fn resume_spaced(self: &Arc<Self>, spaced: bool) {
         let deleting = match on_writer(&self.host, |conn| {
             rows::deleting(conn).map_err(|e| e.to_string())
         })
@@ -322,42 +433,86 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
                 return;
             }
         };
+        let now = tokio::time::Instant::now();
         for (session, agent) in deleting {
-            let Err(error) = self.finish(&agent, &session).await else {
-                continue;
-            };
-            if !at_start {
-                tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: finishing a chat's delete failed; it is tried again at the next check");
+            let due = self
+                .next_attempt
+                .lock()
+                .expect("retire attempts")
+                .get(&session)
+                .copied();
+            if let Some(due) = due.filter(|due| spaced && *due > now) {
+                self.wake_at(due);
                 continue;
             }
-            let (owned, failure) = (session.clone(), error.clone());
-            let now = now_ms();
-            let parked = on_writer(&self.host, move |conn| {
-                let starts =
-                    rows::failed_at_start(conn, &owned, &failure).map_err(|e| e.to_string())?;
-                if starts >= rows::PARK_AFTER {
-                    return rows::park(conn, &owned, now).map_err(|e| e.to_string());
-                }
-                Ok(false)
-            })
-            .await;
-            if parked == Ok(true) {
-                tracing::error!(agent = %agent, session = %session, %error, "ck-mc: retire: a chat's delete failed the same way at three starts in a row; it is parked and no longer tried, and the chat stays closed");
-            } else {
-                tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: finishing a chat's delete failed; it is tried again at the next check");
-            }
+            let _ = self.finish_counting(&agent, &session).await;
         }
     }
 
-    /// Delete chat id `session` of retired agent `agent`, which a round
-    /// found listed twice with every condition met: hold it, drain its
-    /// running work, then, in one store transaction, check once more that
-    /// both stores are ones this build fully knows and that every record of
-    /// who started the chat names an agent of `named` (the agents
-    /// Entorhinal's entries for it name), mark it `deleting`, and delete it
-    /// whole. The check is made again under the hold because a Setup may
-    /// have written a record since the round read them. A chat a move holds
-    /// is left for a later round; a failed check leaves it stored, untouched.
+    /// [`Self::finish`], counting a failure. Every failed attempt counts,
+    /// whatever its error and whenever it happens, so a delete that keeps
+    /// failing always ends: after [`rows::PARK_AFTER`] it is parked, which
+    /// stops it holding the fence up and making every nightly run be thrown
+    /// away; `ck doctor` reports it. Until then the next attempt in this
+    /// process waits [`ATTEMPT_RETRY`].
+    pub(crate) async fn finish_counting(
+        self: &Arc<Self>,
+        agent: &str,
+        session: &str,
+    ) -> Result<(), String> {
+        let Err(error) = self.finish(agent, session).await else {
+            self.next_attempt
+                .lock()
+                .expect("retire attempts")
+                .remove(session);
+            return Ok(());
+        };
+        let (owned, failure) = (session.to_owned(), error.clone());
+        let now = now_ms();
+        let counted = on_writer(&self.host, move |conn| {
+            let attempts =
+                rows::failed_attempt(conn, &owned, &failure).map_err(|e| e.to_string())?;
+            if attempts >= rows::PARK_AFTER {
+                return rows::park(conn, &owned, now)
+                    .map(|parked| (attempts, parked))
+                    .map_err(|e| e.to_string());
+            }
+            Ok((attempts, false))
+        })
+        .await;
+        match counted {
+            Ok((_, true)) => {
+                self.host.hold(session, Retired::Deleted);
+                self.next_attempt
+                    .lock()
+                    .expect("retire attempts")
+                    .remove(session);
+                tracing::error!(agent = %agent, session = %session, %error, "ck-mc: retire: a chat's delete failed three times; it is parked and no longer tried, and the chat stays closed");
+            }
+            Ok((attempts, false)) => {
+                let wait = ATTEMPT_RETRY[usize::from(attempts > 1)];
+                let due = tokio::time::Instant::now() + wait;
+                self.next_attempt
+                    .lock()
+                    .expect("retire attempts")
+                    .insert(session.to_owned(), due);
+                self.wake_at(due);
+                tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: finishing a chat's delete failed; it is tried again later");
+            }
+            Err(count_error) => {
+                tracing::warn!(agent = %agent, session = %session, %error, %count_error, "ck-mc: retire: finishing a chat's delete failed and the failure could not be counted; it is tried again at the next check");
+            }
+        }
+        Err(error)
+    }
+
+    /// Delete chat id `session` of retired agent `agent` alone, as a round
+    /// deletes the chats it decided ([`deciding`]), without the round's look
+    /// for other holders: hold it, drain its running work, then decide it in
+    /// one store transaction ([`deciding::mark`]) and delete it whole. Tests
+    /// of the delete itself use it; a round always goes through
+    /// [`Self::delete_round`].
+    #[cfg(test)]
     pub(crate) async fn delete_chat(
         self: &Arc<Self>,
         agent: &str,
@@ -373,16 +528,13 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         };
         if let Some((state, _)) = decided {
             if state == "deleting" {
-                self.finish(agent, session).await?;
+                self.finish_counting(agent, session).await?;
                 return Ok(Done::Deleted);
             }
-            if state == "deleted" {
+            if state == "deleted" || state == "parked" {
                 return Ok(Done::Deleted);
             }
         }
-        // 1. Hold the chat id: from here no Setup, notice or move starts for
-        // it under any runner or harness. A move's prepare working on it
-        // keeps it; it is tried again at a later round.
         if !self.host.hold_deciding(session) {
             return Ok(Done::Later);
         }
@@ -391,81 +543,32 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             tracing::info!(agent = %agent, session = %session, "ck-mc: retire: a move holds a retired agent's chat; it is dealt with at a later check");
             return Ok(Done::Later);
         }
-        // 2. Drain the work already admitted for it.
         self.host.stop(session).await;
-        let holders = match self.host.holders(session) {
-            Ok(holders) => holders,
+        let prepared = (|| {
+            Ok::<_, String>((
+                self.host.holders(session)?,
+                self.host.unknown_session_tables()?,
+            ))
+        })();
+        let (holders, sessions_unknown) = match prepared {
+            Ok(prepared) => prepared,
             Err(error) => {
                 self.host.release(session);
                 return Err(error);
             }
         };
-        // A table of sessions.db this build does not know may hold the chat's
-        // state, which its delete would leave behind.
-        let sessions_unknown = match self.host.unknown_session_tables() {
-            Ok(unknown) => unknown,
-            Err(error) => {
-                self.host.release(session);
-                return Err(error);
-            }
+        let chat = deciding::ToMark {
+            session: session.to_owned(),
+            agent: agent.to_owned(),
+            named: named.clone(),
+            holders,
         };
-        // 3. Mark it `deleting` in one transaction, unless a store is not
-        // one this build fully knows or a record names another agent.
-        let decision = {
-            let (session, agent) = (session.to_owned(), agent.to_owned());
-            let named = named.clone();
-            let now = now_ms();
-            on_writer(&self.host, move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-                    .map_err(|e| e.to_string())?;
-                let unknown: Vec<String> = decide::unknown_tables(&tx)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .map(|table| format!("context.{table}"))
-                    .chain(
-                        sessions_unknown
-                            .iter()
-                            .map(|table| format!("sessions.{table}")),
-                    )
-                    .collect();
-                let records = rows::stamps(&tx, &session).map_err(|e| e.to_string())?;
-                let disagrees = records
-                    .iter()
-                    .any(|(_, _, started)| !named.contains(started));
-                let done = if !unknown.is_empty() {
-                    rows::leave_stored(&tx, &session, &agent, decide::STORE_NOT_KNOWN, now)
-                        .map_err(|e| e.to_string())?;
-                    Done::LeftStored(decide::STORE_NOT_KNOWN)
-                } else if disagrees {
-                    rows::leave_stored(&tx, &session, &agent, round::RECORD_DISAGREES, now)
-                        .map_err(|e| e.to_string())?;
-                    Done::LeftStored(round::RECORD_DISAGREES)
-                } else {
-                    rows::begin_delete(&tx, &session, &agent, now).map_err(|e| e.to_string())?;
-                    // Engram is asked to discard this module's stream in
-                    // every session the chat was held in, once it is deleted
-                    // ([`Retire::discard_pending`]).
-                    let refs: std::collections::BTreeSet<String> = holders
-                        .iter()
-                        .map(|(runner, harness)| engram_ref(runner, harness, &session))
-                        .chain(
-                            records
-                                .iter()
-                                .map(|(runner, harness, _)| engram_ref(runner, harness, &session)),
-                        )
-                        .collect();
-                    let refs: Vec<String> = refs.into_iter().collect();
-                    rows::record_discards(&tx, &session, &refs).map_err(|e| e.to_string())?;
-                    Done::Deleted
-                };
-                tx.commit().map_err(|e| e.to_string())?;
-                Ok((done, unknown))
-            })
-            .await
-        };
-        let (done, unknown) = match decision {
-            Ok(decided) => decided,
+        let marked = on_writer(&self.host, move |conn| {
+            deciding::mark(conn, vec![chat], &sessions_unknown, None, now_ms())
+        })
+        .await;
+        let done = match marked {
+            Ok(mut marked) => marked.pop().map_or(Done::Later, |(_, done)| done),
             Err(error) => {
                 self.host.release(session);
                 return Err(error);
@@ -474,11 +577,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         match done {
             Done::Deleted => {
                 self.host.hold(session, Retired::Deleting);
-                self.finish(agent, session).await?;
-            }
-            Done::LeftStored(reason) if !unknown.is_empty() => {
-                self.host.release(session);
-                tracing::info!(agent = %agent, session = %session, reason = %reason, unknown_tables = %unknown.join(","), "ck-mc: retire: a retired agent's chat was left stored, whole: a store holds tables this build does not fully know");
+                self.finish_counting(agent, session).await?;
             }
             Done::LeftStored(reason) => {
                 self.host.release(session);

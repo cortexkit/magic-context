@@ -1,6 +1,8 @@
 //! Tests of the retire: the delete, the record a Setup writes, and what
 //! the retire touches around them.
 
+#[path = "closed_tests.rs"]
+mod closed_tests;
 #[path = "decision_tests.rs"]
 mod decision_tests;
 #[path = "delete_tests.rs"]
@@ -15,6 +17,8 @@ mod fence_cost_tests;
 mod fence_tests;
 #[path = "fixture_tests.rs"]
 pub(crate) mod fixture_tests;
+#[path = "holders_tests.rs"]
+mod holders_tests;
 #[path = "inflight_tests.rs"]
 mod inflight_tests;
 #[path = "interruption_tests.rs"]
@@ -27,6 +31,8 @@ mod listing_tests;
 mod marker_tests;
 #[path = "member_tests.rs"]
 mod member_tests;
+#[path = "mover_guard_tests.rs"]
+mod mover_guard_tests;
 #[path = "parking_tests.rs"]
 mod parking_tests;
 #[path = "record_tests.rs"]
@@ -37,6 +43,8 @@ mod replica_tests;
 mod rescore_tests;
 #[path = "review4_probes_tests.rs"]
 mod review4_probes_tests;
+#[path = "review5_probes_tests.rs"]
+mod review5_probes_tests;
 #[path = "schema_guard_tests.rs"]
 mod schema_guard_tests;
 #[path = "scrub_tests.rs"]

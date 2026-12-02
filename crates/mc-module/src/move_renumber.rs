@@ -956,6 +956,10 @@ pub(crate) fn renumber_for_move(
         }
     }
     let plan = crate::move_batches::Plan::default();
+    plan.guard(&[session]);
+    if let Some((_, to)) = destination {
+        plan.guard(&[to]);
+    }
     let record = plan_renumber(conn, harness, session, numbering, &plan, None)?;
     plan.stage(conn, &key, record)
 }

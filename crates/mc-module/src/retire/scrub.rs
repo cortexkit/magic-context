@@ -353,13 +353,18 @@ fn scrubbed_reply(reply: Option<String>) -> Option<String> {
 /// check was open, clear its copies of that chat's text as a closed check's
 /// are cleared ([`scrub_check`]).
 pub(crate) fn check_closed(conn: &Connection, check_key: &str) -> rusqlite::Result<bool> {
+    // Any closed chat counts, parked ones too: a parked delete may already
+    // have removed the fact while its chat's text is still quoted here.
     let rowid: Option<i64> = conn
         .query_row(
-            "SELECT c.rowid FROM memory_check_attempts c
-              WHERE c.check_key = ?1 AND c.state <> 'in_flight' AND json_valid(c.decision_key)
-                AND NOT EXISTS (SELECT 1 FROM memory_pending_facts f
-                                 WHERE f.id = json_extract(c.decision_key, '$[1]'))
-                AND EXISTS (SELECT 1 FROM retire_chats r WHERE r.state IN ('deleting', 'deleted'))",
+            &format!(
+                "SELECT c.rowid FROM memory_check_attempts c
+                  WHERE c.check_key = ?1 AND c.state <> 'in_flight' AND json_valid(c.decision_key)
+                    AND NOT EXISTS (SELECT 1 FROM memory_pending_facts f
+                                     WHERE f.id = json_extract(c.decision_key, '$[1]'))
+                    AND EXISTS (SELECT 1 FROM retire_chats r WHERE r.state IN {})",
+                super::rows::CLOSED_STATES
+            ),
             [check_key],
             |row| row.get(0),
         )
@@ -428,9 +433,19 @@ pub(crate) fn after_close(conn: &Connection, stage: &str) -> rusqlite::Result<bo
 /// facts: a memory revision keeps the words it quoted from the chat as
 /// evidence there. The row names no chat; its decision key's receipt names
 /// the fact, and the fact the chat. Both writers of these rows record that
-/// receipt with its fact id. Returns the rowids of `memory_history` and of
-/// `memory_journal`, and the memories the history rows are of. Read without
-/// the write lock.
+/// receipt with its fact id.
+///
+/// A restore of an earlier revision (by the dashboard or the 0.49 plugin)
+/// copies that revision's evidence, quotes included, into a wrapper of its
+/// own (`{"restoredDecisionKey": K, "originalEvidence": …}`) under a new
+/// decision key whose receipt names no fact; a restore of a restore nests
+/// the wrapper, and the module's own undo records the key it undid. So the
+/// keys are followed from the chat's decisions through every row that
+/// names one of them as restored, until no new key turns up. One read of
+/// each table for its restore rows; nothing is indexed by the restored key.
+///
+/// Returns the rowids of `memory_history` and of `memory_journal`, and the
+/// memories the history rows are of. Read without the write lock.
 pub(crate) fn evidence_rows(
     conn: &Connection,
     material: &Material,
@@ -439,14 +454,62 @@ pub(crate) fn evidence_rows(
         return Ok((Vec::new(), Vec::new(), BTreeSet::new()));
     }
     let facts = serde_json::to_string(&material.facts).expect("ids are JSON");
-    let keys = "SELECT decision_key FROM memory_decision_receipts
-                 WHERE fact_id IN (SELECT value FROM json_each(?1))";
+    let mut keys: BTreeSet<String> = conn
+        .prepare(
+            "SELECT decision_key FROM memory_decision_receipts
+              WHERE fact_id IN (SELECT value FROM json_each(?1)) AND decision_key IS NOT NULL",
+        )?
+        .query_map([&facts], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    // Every restore row: its own decision key and the keys it restored.
+    let mut restores: Vec<(String, BTreeSet<String>)> = Vec::new();
+    for sql in [
+        "SELECT decision_key, evidence_json FROM memory_history
+          WHERE decision_key IS NOT NULL AND evidence_json LIKE '%restoredDecisionKey%'",
+        "SELECT decision_key, before_json FROM memory_journal
+          WHERE decision_key IS NOT NULL AND before_json LIKE '%restoredDecisionKey%'",
+        "SELECT decision_key, after_json FROM memory_journal
+          WHERE decision_key IS NOT NULL AND after_json LIKE '%restoredDecisionKey%'",
+        "SELECT decision_key, receipt_json FROM memory_journal
+          WHERE decision_key IS NOT NULL AND receipt_json LIKE '%restoredDecisionKey%'",
+    ] {
+        let mut statement = conn.prepare(sql)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let text: Option<String> = row.get(1)?;
+            let Some(value) = text.and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            else {
+                continue;
+            };
+            let mut restored = BTreeSet::new();
+            restored_keys(&value, &mut restored);
+            if !restored.is_empty() {
+                restores.push((key, restored));
+            }
+        }
+    }
+    loop {
+        let more: Vec<String> = restores
+            .iter()
+            .filter(|(key, restored)| {
+                !keys.contains(key) && restored.iter().any(|one| keys.contains(one))
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        keys.extend(more);
+    }
+    let keys = serde_json::to_string(&keys).expect("keys are JSON");
     let mut history = Vec::new();
     let mut memories = BTreeSet::new();
-    let mut statement = conn.prepare(&format!(
-        "SELECT rowid, memory_id FROM memory_history WHERE decision_key IN ({keys}) ORDER BY rowid"
-    ))?;
-    let mut rows = statement.query([&facts])?;
+    let mut statement = conn.prepare(
+        "SELECT rowid, memory_id FROM memory_history
+          WHERE decision_key IN (SELECT value FROM json_each(?1)) ORDER BY rowid",
+    )?;
+    let mut rows = statement.query([&keys])?;
     while let Some(row) = rows.next()? {
         history.push(row.get(0)?);
         if let Some(memory) = row.get::<_, Option<i64>>(1)? {
@@ -454,30 +517,59 @@ pub(crate) fn evidence_rows(
         }
     }
     let journal = conn
-        .prepare(&format!(
-            "SELECT rowid FROM memory_journal WHERE decision_key IN ({keys}) ORDER BY rowid"
-        ))?
-        .query_map([&facts], |row| row.get(0))?
+        .prepare(
+            "SELECT rowid FROM memory_journal
+              WHERE decision_key IN (SELECT value FROM json_each(?1)) ORDER BY rowid",
+        )?
+        .query_map([&keys], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok((history, journal, memories))
 }
 
-/// Remove, from each piece of evidence in `value` (an array of spans), the
-/// quoted words (`text`) and the message text around them (`window`). The
-/// span's place in the chat (ordinals and offsets) stays. Returns whether
-/// anything was removed.
-fn strip_quotes(value: &mut serde_json::Value) -> bool {
-    let Some(spans) = value.as_array_mut() else {
-        return false;
-    };
-    let mut changed = false;
-    for span in spans {
-        if let Some(span) = span.as_object_mut() {
-            changed |= span.remove("text").is_some();
-            changed |= span.remove("window").is_some();
+/// Every `restoredDecisionKey` anywhere in `value`.
+fn restored_keys(value: &Value, into: &mut BTreeSet<String>) {
+    match value {
+        Value::Object(object) => {
+            for (name, member) in object {
+                if name == "restoredDecisionKey" {
+                    if let Some(key) = member.as_str() {
+                        into.insert(key.to_owned());
+                    }
+                }
+                restored_keys(member, into);
+            }
         }
+        Value::Array(items) => {
+            for item in items {
+                restored_keys(item, into);
+            }
+        }
+        _ => {}
     }
-    changed
+}
+
+/// Remove, from each piece of evidence in `value`, the quoted words (`text`)
+/// and the message text around them (`window`). Evidence is an array of
+/// spans, or a restore's wrapper whose `originalEvidence` is evidence in
+/// turn (nested once per restore). The span's place in the chat (ordinals
+/// and offsets) stays. Returns whether anything was removed.
+fn strip_quotes(value: &mut Value) -> bool {
+    match value {
+        Value::Array(spans) => {
+            let mut changed = false;
+            for span in spans {
+                if let Some(span) = span.as_object_mut() {
+                    changed |= span.remove("text").is_some();
+                    changed |= span.remove("window").is_some();
+                }
+            }
+            changed
+        }
+        Value::Object(wrapper) => wrapper
+            .get_mut("originalEvidence")
+            .is_some_and(strip_quotes),
+        _ => false,
+    }
 }
 
 /// Remove the chat's quotes from one history row's evidence; the memory

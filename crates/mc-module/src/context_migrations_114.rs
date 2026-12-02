@@ -14,7 +14,9 @@
 //! started before a delete can still try to write after it finished. A test
 //! fails when a table a retire deletes from is missing from [`FENCED`].
 
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction};
+
+use crate::retire::rows::CLOSED_STATES;
 
 /// How a fenced table's rows name their chat. The fence is keyed by the
 /// chat id alone, across every runner and harness, as a retire is.
@@ -146,7 +148,7 @@ pub(crate) fn fence_sql(table: &str, keyed: Keyed, filter: &str) -> String {
     let chat = chat(keyed);
     let deleting = format!(
         "EXISTS (SELECT 1 FROM retire_chats r WHERE r.session = {chat}
-                  AND r.state IN ('deleting', 'deleted', 'parked'))"
+                  AND r.state IN {CLOSED_STATES})"
     );
     let filter = if filter.is_empty() {
         String::new()
@@ -158,7 +160,7 @@ pub(crate) fn fence_sql(table: &str, keyed: Keyed, filter: &str) -> String {
     } else {
         format!(
             "UPDATE retire_chats SET fenced_writes = fenced_writes + 1
-              WHERE session = {chat} AND state IN ('deleting', 'deleted', 'parked');"
+              WHERE session = {chat} AND state IN {CLOSED_STATES};"
         )
     };
     format!(
@@ -187,10 +189,10 @@ fn excerpt_fence_sql(name: &str, on: &str) -> String {
     format!(
         "CREATE TRIGGER IF NOT EXISTS {name} {on}
          WHEN NEW.excerpt IS NOT NULL AND EXISTS (SELECT 1 FROM retire_chats r
-              WHERE r.session = NEW.source_session_id AND r.state IN ('deleting', 'deleted', 'parked'))
+              WHERE r.session = NEW.source_session_id AND r.state IN {CLOSED_STATES})
          BEGIN
              UPDATE retire_chats SET fenced_writes = fenced_writes + 1
-              WHERE session = NEW.source_session_id AND state IN ('deleting', 'deleted', 'parked');
+              WHERE session = NEW.source_session_id AND state IN {CLOSED_STATES};
              UPDATE memory_classification_items SET excerpt = NULL WHERE rowid = NEW.rowid;
          END;"
     )
@@ -232,7 +234,8 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
              reason TEXT CHECK (
                  (state = 'left_stored' AND reason IS NOT NULL AND reason IN
                      ('not_caught_up', 'held_by_another', 'record_disagrees',
-                      'store_not_known', 'list_unknown'))
+                      'store_not_known', 'list_unknown', 'holder_not_listed',
+                      'move_unfinished'))
                  OR (state <> 'left_stored' AND reason IS NULL)),
              state_at INTEGER NOT NULL,
              -- Rows the fence dropped while the chat was being deleted.
@@ -242,9 +245,10 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
              -- to discard once the chat is deleted; a JSON array, null when
              -- none is left.
              discards TEXT,
-             -- How many module starts in a row finishing the delete failed
-             -- with the same error, and that error.
-             failed_starts INTEGER NOT NULL DEFAULT 0,
+             -- How many attempts to finish the delete failed, in total, in a
+             -- running module and across starts, and the last error (kept for
+             -- ck doctor; never compared).
+             attempts INTEGER NOT NULL DEFAULT 0,
              last_error TEXT,
              -- Clause evidence rows of the memories whose quotes of the chat
              -- the delete removed. No writer creates such rows from chat text,
@@ -276,6 +280,11 @@ pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
     for (name, on) in EXCERPT_FENCE {
         conn.execute_batch(&excerpt_fence_sql(name, on))?;
     }
+    for (table, keyed, _) in FENCED {
+        if let Some(sql) = rekey_fence_sql(conn, table, *keyed)? {
+            conn.execute_batch(&sql)?;
+        }
+    }
     crate::retire::fence::fence_may_stand(true);
     if absent {
         tracing::info!(
@@ -283,6 +292,81 @@ pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
         );
     }
     Ok(())
+}
+
+/// The name of the trigger that keeps rows of `table` from being re-keyed
+/// to or from a closed chat id.
+pub(crate) fn rekey_trigger(table: &str) -> String {
+    format!("retire_fence_rekey_{table}")
+}
+
+/// A backstop behind the movers' own check ([`crate::move_batches`]): while
+/// the fence stands, a statement that moves a row of `table` out of a closed
+/// chat id or into one (a change of its chat id or harness) is aborted, so
+/// the writer's transaction rolls back and nothing is left half re-keyed.
+/// A row moved out of a chat being deleted would escape its delete; one
+/// moved into a closed id would be dropped or deleted with it. Only
+/// statements that set those columns pay for it. `None` for a table keyed
+/// through publications, whose rows carry no chat id.
+fn rekey_fence_sql(
+    conn: &Connection,
+    table: &str,
+    keyed: Keyed,
+) -> rusqlite::Result<Option<String>> {
+    let column = match keyed {
+        Keyed::Session => "session_id",
+        Keyed::SourceSession => "source_session_id",
+        Keyed::Publication | Keyed::FactLink => return Ok(None),
+    };
+    let harness: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = 'harness')",
+        [table],
+        |row| row.get(0),
+    )?;
+    let (columns, changed) = if harness {
+        (
+            format!("{column}, harness"),
+            format!("(NEW.{column} IS NOT OLD.{column} OR NEW.harness IS NOT OLD.harness)"),
+        )
+    } else {
+        (
+            column.to_owned(),
+            format!("NEW.{column} IS NOT OLD.{column}"),
+        )
+    };
+    Ok(Some(format!(
+        "CREATE TRIGGER IF NOT EXISTS {trigger} BEFORE UPDATE OF {columns} ON {table}
+         WHEN {changed} AND ({old} OR {new})
+         BEGIN SELECT RAISE(ABORT, 'session_retired: a retire closed this chat id; nothing was re-keyed'); END;",
+        trigger = rekey_trigger(table),
+        old = crate::retire::rows::closed_sql(&format!("OLD.{column}")),
+        new = crate::retire::rows::closed_sql(&format!("NEW.{column}")),
+    )))
+}
+
+/// Drop every trigger of the fence that exists, unless a chat is still
+/// being deleted, in the caller's transaction. Returns whether it dropped
+/// them. A parked delete calls this: see [`crate::retire::rows::park`].
+pub(crate) fn drop_fence_unless_deleting(conn: &Connection) -> rusqlite::Result<bool> {
+    let deleting: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM retire_chats WHERE state = 'deleting')",
+        [],
+        |row| row.get(0),
+    )?;
+    if deleting {
+        return Ok(false);
+    }
+    for name in triggers() {
+        conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{name}\""))?;
+    }
+    // Tests run many stores in one process side by side: one store's park
+    // must not clear the flag another store's fence relies on.
+    #[cfg(not(test))]
+    crate::retire::fence::fence_may_stand(false);
+    tracing::info!(
+        "ck-mc: retire: a delete was parked and none is left unfinished; the fence is removed"
+    );
+    Ok(true)
 }
 
 /// Drop every trigger of the fence that exists.
@@ -367,6 +451,22 @@ pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
         for name in standing {
             tx.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{name}\""))?;
         }
+        // A delete cut off between its last message-index batch and turning
+        // the index's secure-delete option off again leaves it on, which only
+        // slows later deletes from the index. No delete is unfinished now.
+        let secure: Option<i64> = tx
+            .query_row(
+                "SELECT CAST(v AS INTEGER) FROM message_history_fts_config WHERE k = 'secure-delete'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if secure.is_some_and(|on| on != 0) {
+            tx.execute(
+                "INSERT INTO message_history_fts(message_history_fts, rank) VALUES ('secure-delete', 0)",
+                [],
+            )?;
+        }
         Fence::Dropped
     };
     tx.commit()?;
@@ -379,6 +479,12 @@ pub(crate) fn triggers() -> Vec<String> {
         .iter()
         .map(|(table, ..)| fence_trigger(table))
         .chain(EXCERPT_FENCE.iter().map(|(name, _)| (*name).to_owned()))
+        .chain(
+            FENCED
+                .iter()
+                .filter(|(_, keyed, _)| matches!(keyed, Keyed::Session | Keyed::SourceSession))
+                .map(|(table, ..)| rekey_trigger(table)),
+        )
         .collect()
 }
 
@@ -395,6 +501,12 @@ pub(crate) fn triggers_with_tables() -> Vec<(String, String)> {
             EXCERPT_FENCE
                 .iter()
                 .map(|(name, _)| ((*name).to_owned(), "memory_classification_items".to_owned())),
+        )
+        .chain(
+            FENCED
+                .iter()
+                .filter(|(_, keyed, _)| matches!(keyed, Keyed::Session | Keyed::SourceSession))
+                .map(|(table, ..)| (rekey_trigger(table), (*table).to_owned())),
         )
         .collect();
     all.sort();

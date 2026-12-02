@@ -287,6 +287,7 @@ fn retire_left_stored(
     sessions_unknown: &[String],
     findings: &mut Vec<Finding>,
 ) -> rusqlite::Result<()> {
+    retire_store_not_known(conn, sessions_unknown, findings)?;
     let present: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')",
         [],
@@ -344,6 +345,30 @@ fn retire_left_stored(
                 ));
             }
         }
+        // Chats left stored while a move's plan is unfinished: name the
+        // plans, so a mover that died is found and resumed.
+        if reasons
+            .iter()
+            .any(|(reason, _)| reason == crate::retire::deciding::MOVE_UNFINISHED)
+        {
+            let sessions: Vec<String> = conn
+                .prepare(
+                    "SELECT session FROM retire_chats
+                      WHERE state = 'left_stored' AND reason = ?1 ORDER BY session",
+                )?
+                .query_map([crate::retire::deciding::MOVE_UNFINISHED], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut plans = std::collections::BTreeSet::new();
+            for session in sessions {
+                plans.extend(crate::retire::rows::unfinished_plans(conn, &session)?);
+            }
+            for (n, plan) in plans.iter().take(20).enumerate() {
+                details.push(code(
+                    &format!("unfinished_plan_{}_code", n + 1),
+                    &table_code(plan),
+                ));
+            }
+        }
         findings.push(finding(
             "retire.left_stored",
             Severity::Info,
@@ -351,6 +376,44 @@ fn retire_left_stored(
             details,
         ));
     }
+    Ok(())
+}
+
+/// The tables of either store this build does not fully know, by the same
+/// check a retire makes before its first write in a round. While there is
+/// one, retire deletes nothing: such a table may hold a chat's rows the
+/// delete would leave behind, and a store of an earlier build's shape may
+/// lack a table retire writes to.
+fn retire_store_not_known(
+    conn: &Connection,
+    sessions_unknown: &[String],
+    findings: &mut Vec<Finding>,
+) -> rusqlite::Result<()> {
+    let tables: Vec<String> = crate::retire::decide::unknown_tables(conn)?
+        .into_iter()
+        .map(|table| format!("context.{table}"))
+        .chain(
+            sessions_unknown
+                .iter()
+                .map(|table| format!("sessions.{table}")),
+        )
+        .collect();
+    if tables.is_empty() {
+        return Ok(());
+    }
+    let mut details = vec![count("count", tables.len() as u64)];
+    for (n, table) in tables.iter().enumerate() {
+        details.push(code(
+            &format!("unknown_table_{}_code", n + 1),
+            &table_code(table),
+        ));
+    }
+    findings.push(finding(
+        "retire.store_not_known",
+        Severity::Warning,
+        "A store holds tables this build does not fully know, so retire deletes no chat of a retired Alfonso until the module is updated.",
+        details,
+    ));
     Ok(())
 }
 

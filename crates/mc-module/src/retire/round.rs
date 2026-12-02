@@ -31,11 +31,13 @@
 //! tie: such a chat is matched only once Entorhinal lists it as opened here.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::OptionalExtension;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::listing::{Listing, RetiredChat, RetiredChats};
-use super::{on_writer, rows, Done, Host, Retire};
+use super::{on_writer, rows, Host, Retire};
 use crate::agent_data::journal::Imports;
 
 /// Why a chat Entorhinal lists was left stored. `ck doctor` counts each.
@@ -143,16 +145,28 @@ struct Stored {
 }
 
 impl<L: RetiredChats, H: Host> Retire<L, H> {
-    /// Act on one read of the list.
-    pub(crate) async fn decide(self: &Arc<Self>, listing: Listing) {
-        let at = tokio::time::Instant::now();
+    /// Act on one read of the list, which started at `started` and ended
+    /// at `ended`. `known` says both stores are ones this build fully knows.
+    pub(crate) async fn decide(
+        self: &Arc<Self>,
+        listing: Listing,
+        known: bool,
+        started: tokio::time::Instant,
+        ended: tokio::time::Instant,
+    ) {
         let (chats, caught_up) = match listing {
             Listing::Complete { chats, caught_up } => (chats, caught_up),
             Listing::Unknown(why) => {
                 self.unknown(&why).await;
+                self.retry_list();
                 return;
             }
         };
+        if caught_up {
+            *self.list_retries.lock().expect("retire list retries") = 0;
+        } else {
+            self.retry_list();
+        }
         let grouped = group(chats, || self.host.imports());
         let sessions: Vec<String> = grouped.chats.keys().cloned().collect();
         let refs = grouped.refs.clone();
@@ -184,10 +198,8 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                 return;
             }
         };
-        // Whether both stores are ones this build fully knows, asked once per
-        // round and only for a chat that met every other condition.
-        let mut known: Option<bool> = None;
         let mut waiting = grouped.waiting;
+        let mut due = Vec::new();
         for (session, entries) in &grouped.chats {
             let state = stored.decided.get(session).map(String::as_str);
             if matches!(state, Some("deleting" | "deleted" | "parked")) {
@@ -198,18 +210,8 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             let agent = entries[0].retired_agent_id.clone();
             let records = stored.records.get(session).map_or(&[][..], Vec::as_slice);
             let mut reason = judge(caught_up, entries, records);
-            if reason.is_none() {
-                let fully_known = match known {
-                    Some(known) => known,
-                    None => {
-                        let found = self.stores_known().await;
-                        known = Some(found);
-                        found
-                    }
-                };
-                if !fully_known {
-                    reason = Some(super::decide::STORE_NOT_KNOWN);
-                }
+            if reason.is_none() && !known {
+                reason = Some(super::decide::STORE_NOT_KNOWN);
             }
             if let Some(reason) = reason {
                 self.forget_sighting(session);
@@ -223,31 +225,57 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                 .get(session)
                 .cloned();
             match first {
-                Some((first, _)) if at.duration_since(first) >= self.repeat_after => {
-                    let named = named(entries);
-                    match self.delete_chat(&agent, session, &named).await {
-                        Ok(Done::Later) => waiting = true,
-                        Ok(_) => self.forget_sighting(session),
-                        Err(error) => {
-                            self.forget_sighting(session);
-                            tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: a retired agent's chat could not be dealt with; it is tried again at the next check");
-                        }
-                    }
+                // The second read must have started a minute after the
+                // first ended, however long either took.
+                Some(first) if started.duration_since(first.ended) >= self.repeat_after => {
+                    due.push(super::deciding::Due {
+                        session: session.clone(),
+                        agent: agent.clone(),
+                        first: first.entries,
+                        second: entries.clone(),
+                    });
                 }
                 Some(_) => {}
                 None => {
-                    self.sightings
-                        .lock()
-                        .expect("retire sightings")
-                        .insert(session.clone(), (at, agent.clone()));
+                    self.sightings.lock().expect("retire sightings").insert(
+                        session.clone(),
+                        super::Sighting {
+                            ended,
+                            agent: agent.clone(),
+                            entries: entries.clone(),
+                        },
+                    );
+                    // A record of a condition this read found to hold is
+                    // forgotten. Those the decision itself finds (a holder
+                    // not covered, a move unfinished) stay until a decision
+                    // finds otherwise, so ck doctor keeps seeing them.
                     let owned = session.clone();
                     let _ = on_writer(&self.host, move |conn| {
+                        let kept = [
+                            super::deciding::HOLDER_NOT_LISTED,
+                            super::deciding::MOVE_UNFINISHED,
+                        ];
+                        let reason: Option<String> = conn
+                            .query_row(
+                                "SELECT reason FROM retire_chats WHERE session = ?1 AND state = 'left_stored'",
+                                [&owned],
+                                |row| row.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| e.to_string())?
+                            .flatten();
+                        if reason.is_some_and(|reason| kept.contains(&reason.as_str())) {
+                            return Ok(0);
+                        }
                         rows::forget_left_stored(conn, &owned).map_err(|e| e.to_string())
                     })
                     .await;
                     tracing::info!(agent = %agent, session = %session, "ck-mc: retire: Entorhinal lists a retired agent's chat; it is read again in a minute before anything is deleted");
                 }
             }
+        }
+        if !due.is_empty() {
+            waiting |= self.delete_round(due).await;
         }
         // A chat the list no longer names is forgotten: its sighting, and
         // its record of being left stored.
@@ -298,7 +326,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             .lock()
             .expect("retire sightings")
             .drain()
-            .map(|(session, (_, agent))| (session, agent))
+            .map(|(session, sighting)| (session, sighting.agent))
             .collect();
         let now = super::now_ms();
         let _ = on_writer(&self.host, move |conn| {
@@ -325,7 +353,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         .await;
     }
 
-    fn forget_sighting(&self, session: &str) {
+    pub(super) fn forget_sighting(&self, session: &str) {
         self.sightings
             .lock()
             .expect("retire sightings")
@@ -334,7 +362,12 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
 
     /// Record chat id `session` left stored for `reason`, and log when that
     /// changes its record.
-    async fn record_left_stored(&self, session: &str, agent: &str, reason: &'static str) {
+    pub(super) async fn record_left_stored(
+        &self,
+        session: &str,
+        agent: &str,
+        reason: &'static str,
+    ) {
         let (owned, named) = (session.to_owned(), agent.to_owned());
         let now = super::now_ms();
         let changed = on_writer(&self.host, move |conn| {
@@ -346,20 +379,6 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         }
     }
 
-    /// Whether both stores are ones this build fully knows.
-    async fn stores_known(&self) -> bool {
-        let sessions = match self.host.unknown_session_tables() {
-            Ok(unknown) => unknown.is_empty(),
-            Err(_) => false,
-        };
-        sessions
-            && on_writer(&self.host, |conn| {
-                super::decide::unknown_tables(conn).map_err(|e| e.to_string())
-            })
-            .await
-            .is_ok_and(|unknown| unknown.is_empty())
-    }
-
     /// Make sure a round runs once the earliest waiting sighting is a minute
     /// old, or a minute from now when `waiting` (a move holds a chat, or the
     /// journal was being written).
@@ -369,13 +388,33 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             .lock()
             .expect("retire sightings")
             .values()
-            .map(|(at, _)| *at + self.repeat_after)
+            .map(|sighting| sighting.ended + self.repeat_after)
             .min();
         let due = match (earliest, waiting) {
             (Some(due), _) => due,
             (None, true) => tokio::time::Instant::now() + self.repeat_after,
             (None, false) => return,
         };
+        self.wake_at(due);
+    }
+
+    /// A read was unknown or not caught up: read again after the next step
+    /// of [`super::LIST_RETRY`], so a retire does not wait for the next start
+    /// or an unrelated change once Entorhinal can answer.
+    fn retry_list(self: &Arc<Self>) {
+        let wait = {
+            let mut retries = self.list_retries.lock().expect("retire list retries");
+            let wait = super::LIST_RETRY[(*retries).min(super::LIST_RETRY.len() - 1)];
+            *retries += 1;
+            wait
+        };
+        self.wake_at(tokio::time::Instant::now() + wait);
+    }
+
+    /// Make sure a round runs at `due` at the latest. One timer is kept: an
+    /// earlier one still pending stands, since the round it starts sets the
+    /// next.
+    pub(super) fn wake_at(self: &Arc<Self>, due: tokio::time::Instant) {
         {
             let mut timer = self.timer.lock().expect("retire timer");
             if timer.is_some_and(|set| set <= due && set > tokio::time::Instant::now()) {

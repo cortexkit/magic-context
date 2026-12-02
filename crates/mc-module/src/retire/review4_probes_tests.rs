@@ -272,13 +272,15 @@ fn review4_dreamer_write_gate_discards_a_run_started_while_a_chat_was_still_dele
     // 1. The delete begins (`deleting`), before the observations go.
     assert!(rows::begin_delete(&conn, GONE, AGENT, now).unwrap());
 
-    // 2. Nightly run 77 starts and reads the chat's observation.
+    // 2. Nightly run 77 starts. Since the closed-chat rule, its read leaves
+    // the deleting chat's observation out; the write gate below still
+    // discards its result, for readers that are not filtered.
     crate::retire::fence::mark_run(&conn, 77).unwrap();
     let read_by_run =
         crate::dreamer::tasks::review_user_memories::pending_candidates(&conn, now).unwrap();
     assert!(
-        read_by_run.iter().any(|c| c.session == GONE),
-        "expected run 77 to read the deleting chat's observation"
+        read_by_run.iter().all(|c| c.session != GONE),
+        "run 77 read the observation of a chat being deleted"
     );
 
     // 3. The chat's delete runs to its end (`deleted`).

@@ -47,10 +47,11 @@ pub(crate) fn message_text_fenced(conn: &Connection, session: &str) -> rusqlite:
         return Ok(false);
     }
     let fenced = conn
-        .prepare_cached(
+        .prepare_cached(&format!(
             "UPDATE retire_chats SET fenced_writes = fenced_writes + 1
-              WHERE session = ?1 AND state IN ('deleting', 'deleted', 'parked')",
-        )?
+              WHERE session = ?1 AND state IN {}",
+            super::rows::CLOSED_STATES
+        ))?
         .execute([session])?;
     Ok(fenced > 0)
 }
@@ -72,8 +73,11 @@ struct Mark {
 
 fn mark(conn: &Connection) -> rusqlite::Result<Mark> {
     conn.query_row(
-        "SELECT (SELECT count(*) FROM retire_chats WHERE state IN ('deleted', 'parked')),
-                EXISTS (SELECT 1 FROM retire_chats WHERE state = 'deleting')",
+        &format!(
+            "SELECT (SELECT count(*) FROM retire_chats WHERE state IN {} AND state <> 'deleting'),
+                    EXISTS (SELECT 1 FROM retire_chats WHERE state = 'deleting')",
+            super::rows::CLOSED_STATES
+        ),
         [],
         |row| {
             Ok(Mark {
