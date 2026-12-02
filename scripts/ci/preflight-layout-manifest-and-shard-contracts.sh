@@ -13,6 +13,7 @@ check file-sizes-self-test python3 scripts/check-file-sizes.py --self-test
 check file-sizes python3 scripts/check-file-sizes.py
 check cargo-pins-self-test python3 scripts/cargo-lock-pins.py --self-test
 check nextest-inventory-self-test python3 scripts/check-nextest-inventory.py --self-test
+check windows-nextest-inventory-tests python3 scripts/ci/rust-windows-lib-inventory.test.py
 check artifact-wait-self-test python3 scripts/wait-ci-artifact.py --self-test
 check artifact-download-self-test python3 scripts/download-ci-artifact.py --self-test
 check opencode-installer-tests python3 tests/docker/install-opencode.test.py

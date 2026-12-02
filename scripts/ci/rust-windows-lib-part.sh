@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+logs=target/windows-rust-logs
+source scripts/ci/rust-windows-record.sh
+source scripts/ci/rust-windows-lib-common.sh
+mode=${1:?expected default or live feature set}
+part=${2:?missing library part index}
+parts=${MC_WINDOWS_LIB_PARTS:?missing library part count}
+workspace=$(windows_lib_path)
+export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
+
+record verify-archive verify_windows_lib_archive
+if (( status != 0 )); then exit "$status"; fi
+if [[ ! -s $archive/lib-$part-names.txt || ! -s $archive/cargo-ignored.txt ]]; then
+    printf 'artifact not downloaded: missing libtest inventory for part %s.\n' "$part" >&2
+    exit 1
+fi
+start_windows_home "$MC_WINDOWS_TARGET"
+
+# Verbose mode logs each START as well as completions so the log identifies
+# in-flight tests even if the outer deadline interrupts the entire part.
+# Leave time for the bounded command to report its timeout before Actions
+# stops the measurement step.
+record lib-run bounded 34m cargo nextest run --archive-file "$archive/archive.tar.zst" \
+    --workspace-remap "$workspace" --extract-to target/windows-rust-extracted \
+    --profile ci-windows --no-fail-fast --verbose --color never --show-progress none \
+    --partition "hash:$part/$parts"
+finish_windows_home "$status"

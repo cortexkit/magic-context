@@ -4,3 +4,12 @@ retries = 0
 
 [profile.ci.junit]
 path = "junit.xml"
+
+[profile.ci-windows]
+inherits = "ci"
+status-level = "pass"
+failure-output = "immediate-final"
+success-output = "immediate"
+# Announce long-running tests every minute. Keep the initial test timeout
+# generous until we have timings from both Windows runners.
+slow-timeout = { period = "60s", terminate-after = 10 }
