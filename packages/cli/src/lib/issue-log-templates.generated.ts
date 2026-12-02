@@ -209,6 +209,7 @@ const TEMPLATE_DATA = [
 "Magic Context compacted history, but Pi's native compaction marker is waiting for a resolvable kept entry. It will retry on the next materializing pass.",
 "[magic-context] compaction-marker: flip-off cleanup RETAINED lineage at boundary \x01 — a surviving tail_start_id references a row the deletion would remove\x020i",
 "[magic-context] OpenCode auto-compaction was not disabled in any config layer; turned it off for this instance because Magic Context manages compaction",
+"ck-mc: session: a restore reads an archive sealed under another cut than the one that released the session here; restoring that file over the rows here",
 "provider_usage_not_single_request: \x01 input \x01 exceeds pressure evidence bound \x01; ignoring possible turn-aggregate billing usage and using request estimates",
 "native assistant text replay skipped: missing or ambiguous id/phase match at part \x01 (items=\x01, outputs=\x01); retaining native history for dispatch validation",
 "pi ordinal alignment: stored ordinals run \x01 behind the branch walk (newest compartment end \x01 stored at \x01, branch ordinal \x01); keeping plain branch numbering",

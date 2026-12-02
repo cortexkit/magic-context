@@ -29,6 +29,7 @@ use std::time::Duration;
 use contract::describe::{sync_class, DescribeReply, Store};
 use contract::errors::{may_refuse, Detail, ErrorBody, InvalidStateDetail, RefusalCode};
 use contract::idempotency::{self, Repeat};
+use contract::refs::CutId;
 use contract::release::ReleaseTarget;
 use contract::request::Request;
 use contract::status::StatusReply;
@@ -359,7 +360,9 @@ impl Service {
             .as_ref()
             .and_then(|cut| cut.receipts.get(op.method()))
         {
-            match idempotency::compare(&recorded_request(op, receipt)?, request) {
+            let recorded = recorded_request(op, receipt)?;
+            let recorded = with_restore_source(recorded, request, record.as_ref());
+            match idempotency::compare(&recorded, request) {
                 Repeat::Replay => return Ok((receipt.reply.clone().into_bytes(), Vec::new())),
                 Repeat::Reused => {
                     return Err(ErrorBody::new(
@@ -451,7 +454,12 @@ impl Service {
                 );
                 continue;
             };
-            let params = serde_json::json!({"refs": refs, "cutId": cut});
+            let mut params = serde_json::json!({"refs": refs, "cutId": cut});
+            // A restore's driver repeats activate with the archive's cut, so
+            // the receipt recorded here must name it too.
+            if let Some(source) = contents.cuts.get(&cut).and_then(restore_source) {
+                params["sourceCutId"] = Value::String(source.as_str().to_owned());
+            }
             let request = match Request::decode(Op::Activate.method(), &params) {
                 Ok(request) => request,
                 Err(refusal) => {
@@ -511,7 +519,13 @@ async fn run<H: Host>(host: &H, request: &Request, cut: Option<Cut>) -> Result<D
             source::release(host, release.cut_id.as_str(), &cut, &release.target)
         }
         Request::Import(import) => {
-            receiver::import(host, import.cut_id.as_str(), &import.refs).await
+            receiver::import(
+                host,
+                import.cut_id.as_str(),
+                &import.refs,
+                import.source_cut_id.as_ref().map(CutId::as_str),
+            )
+            .await
         }
         Request::Activate(activate) => {
             let cut = cut.expect("the step machine lets activate run only after import");
@@ -598,7 +612,10 @@ fn allowed(op: Op, refusal: ErrorBody) -> ErrorBody {
 /// without its transcript. The catalog cannot rule out the owner stopping
 /// between this read and Entorhinal's call to it; the move's later steps
 /// then fail at that owner. When the catalog cannot be read, or does not
-/// answer in time, nothing is declared, for the same reason.
+/// answer in time, nothing is declared, for the same reason. While a kind is
+/// declared, the reply also says which snapshot formats this build writes
+/// and reads ([`super::formats`]), so Entorhinal can refuse a restore of a
+/// file this build cannot install before anything is frozen.
 async fn describe<H: Host>(host: &H, archive_releases: bool) -> Result<Vec<u8>, ErrorBody> {
     let providers = match tokio::time::timeout(
         CATALOG_BUDGET,
@@ -621,7 +638,7 @@ async fn describe<H: Host>(host: &H, archive_releases: bool) -> Result<Vec<u8>, 
             Vec::new()
         }
     };
-    let ref_kinds = super::resolve::REF_KINDS
+    let ref_kinds: Vec<String> = super::resolve::REF_KINDS
         .iter()
         .filter(|(_, owner)| providers.iter().any(|provider| provider == owner))
         .map(|(kind, _)| (*kind).to_owned())
@@ -630,9 +647,14 @@ async fn describe<H: Host>(host: &H, archive_releases: bool) -> Result<Vec<u8>, 
         .iter()
         .map(|(name, class)| Store::new(*name, *class))
         .collect();
-    Ok(canonical(
-        &DescribeReply::new(ref_kinds, stores, false).with_archive(archive_releases),
-    ))
+    // Formats are declared per ref kind, so a reply that declares no kind
+    // sends none and stays as a build before formats answered.
+    let formats = (!ref_kinds.is_empty()).then(|| super::formats::formats(&ref_kinds));
+    let mut reply = DescribeReply::new(ref_kinds, stores, false).with_archive(archive_releases);
+    if let Some(formats) = formats {
+        reply = reply.with_formats(formats);
+    }
+    Ok(canonical(&reply))
 }
 
 /// The ids of the modules in `catalog` that claim `capability` and would
@@ -703,6 +725,15 @@ pub(crate) fn receipt(request: &Request, reply: &[u8]) -> Receipt {
     }
 }
 
+/// The request a receipt recorded, decoded again with this build's contract
+/// types.
+///
+/// A restore's receipts name `sourceCutId` inside this text. The journal
+/// file's structure does not change, so the previous build still reads the
+/// journal, but its stricter decoder cannot read those requests back. After
+/// a rollback to that build, a repeat of a restore step on that one cut is
+/// answered `unavailable` until a build that reads `sourceCutId` is back. No
+/// session is refused for it and no other cut is affected.
 fn recorded_request(op: Op, receipt: &Receipt) -> Result<Request, ErrorBody> {
     serde_json::from_str::<Value>(&receipt.request)
         .ok()
@@ -716,6 +747,47 @@ fn recorded_request(op: Op, receipt: &Receipt) -> Result<Request, ErrorBody> {
                 ),
             )
         })
+}
+
+/// The cut an archive file was sealed under, when this cut is a restore from
+/// that file: the `sourceCutId` of the cut's recorded `import`. The step and
+/// receipts stay keyed by the restore's own cut; this is only what later
+/// steps of the same restore name beside it.
+pub(crate) fn restore_source(record: &Cut) -> Option<CutId> {
+    let receipt = record.receipts.get(Op::Import.method())?;
+    match recorded_request(Op::Import, receipt).ok()? {
+        Request::Import(import) => import.source_cut_id,
+        _ => None,
+    }
+}
+
+/// The recorded `activate` or `abort` of a restore, as the driver's repeat
+/// should name it. A build that predates `sourceCutId` can finish an
+/// interrupted restore activate at startup, or answer an abort, and record
+/// the request without it. The driver's repeat, which names the restore's
+/// `sourceCutId`, is the same request when that is the cut its `import`
+/// recorded, so it replays instead of being refused `id_reused` for a step
+/// that already happened. Any other `sourceCutId` still differs.
+fn with_restore_source(recorded: Request, again: &Request, record: Option<&Cut>) -> Request {
+    let source = match again {
+        Request::Activate(again) | Request::Abort(again) => again.source_cut_id.as_ref(),
+        _ => None,
+    };
+    let (Some(source), Some(record)) = (source, record) else {
+        return recorded;
+    };
+    if restore_source(record).as_ref() != Some(source) {
+        return recorded;
+    }
+    match recorded {
+        Request::Activate(first) if first.source_cut_id.is_none() => {
+            Request::Activate(first.with_source_cut_id(source.clone()))
+        }
+        Request::Abort(first) if first.source_cut_id.is_none() => {
+            Request::Abort(first.with_source_cut_id(source.clone()))
+        }
+        recorded => recorded,
+    }
 }
 
 /// RFC 8785 canonical JSON: the same reply always has the same bytes.

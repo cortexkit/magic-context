@@ -26,6 +26,7 @@
 pub mod busy;
 pub(crate) mod crash;
 pub mod door;
+pub mod formats;
 pub mod gate;
 pub mod install;
 pub mod journal;

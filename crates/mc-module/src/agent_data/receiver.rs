@@ -71,7 +71,7 @@ use super::snapshot::{self, Local, Snapshot};
 use super::source::{
     blocking, busy_refusal, cut_folder, label, no_store, session_ref, unavailable,
 };
-use super::{crash, install, moved, resolve};
+use super::{crash, formats, install, moved, resolve};
 use crate::context_db::SCHEMA_VERSION;
 
 /// The undo image's format name.
@@ -160,10 +160,23 @@ fn baseline(contents: &Contents, session: &SessionRef) -> Option<String> {
         .and_then(|entry| entry.baseline.clone())
 }
 
-/// `import {refs, cutId}`: read each ref's snapshot through the door, check
-/// it, and stage it in a private file. The reply's journal write records
-/// every ref staged, which gates the session until `activate` or `abort`.
-pub(crate) async fn import<H: Host>(host: &H, cut: &str, refs: &Refs) -> Result<Done, ErrorBody> {
+/// `import {refs, cutId, sourceCutId?}`: read each ref's snapshot through
+/// the door, check it, and stage it in a private file. The reply's journal
+/// write records every ref staged, which gates the session until `activate`
+/// or `abort`.
+///
+/// `source_cut` is the cut an archive file was sealed under, on a restore
+/// from that file. It finds nothing: the session is found by its binding or
+/// the cut's snapshot, and the install replaces every row of the session's
+/// selection, the facts any earlier cut left reserved included. It is only
+/// compared with the cut that released the session here, so an operator can
+/// see when an older archive file was restored over a newer one.
+pub(crate) async fn import<H: Host>(
+    host: &H,
+    cut: &str,
+    refs: &Refs,
+    source_cut: Option<&str>,
+) -> Result<Done, ErrorBody> {
     let db = host.context_db().ok_or_else(no_store)?;
     let result = stage_each(host, &db, cut, refs).await;
     if result.is_err() {
@@ -198,6 +211,14 @@ pub(crate) async fn import<H: Host>(host: &H, cut: &str, refs: &Refs) -> Result<
             "ck-mc: session: staged by an agent-data cut and refused session_moving until the move is activated or aborted"
         );
     }
+    if let Some(source_cut) = source_cut {
+        log_other_release(
+            host,
+            cut,
+            source_cut,
+            staged.iter().map(|(one, _)| key(one)),
+        );
+    }
     let cut = cut.to_owned();
     Ok(Done {
         reply,
@@ -221,6 +242,38 @@ pub(crate) async fn import<H: Host>(host: &H, cut: &str, refs: &Refs) -> Result<
         }),
         after: Vec::new(),
     })
+}
+
+/// Say, once per recorded restore import, which sessions were released here
+/// by another cut than the archive file the restore reads. That happens when
+/// an agent was archived twice and the older file is restored. Which file to
+/// restore is the person's choice and Entorhinal's check, so the restore
+/// goes on: the install replaces the rows here as for any move back.
+fn log_other_release<H: Host>(
+    host: &H,
+    cut: &str,
+    source_cut: &str,
+    sessions: impl Iterator<Item = SessionRef>,
+) {
+    let Some(contents) = host.journal().contents() else {
+        return;
+    };
+    for session in sessions {
+        let Some(released) = contents
+            .session(&session.runner, &session.harness, &session.session)
+            .and_then(|entry| entry.released.as_ref())
+            .filter(|released| released.cut != source_cut)
+        else {
+            continue;
+        };
+        tracing::warn!(
+            cut = %cut,
+            source_cut = %source_cut,
+            released_cut = %released.cut,
+            session = %label(&session),
+            "ck-mc: session: a restore reads an archive sealed under another cut than the one that released the session here; restoring that file over the rows here"
+        );
+    }
 }
 
 /// A ref `import` staged: what the journal records for it, and the digest
@@ -401,8 +454,10 @@ async fn lookup<H: Host>(host: &H, r: &Ref) -> Result<Option<SessionRef>, ErrorB
 
 /// Read one ref's snapshot of the cut through the door, and check that this
 /// build can install it: the snapshot decodes and checks against the moved
-/// list, names the ref's session, and was read at the schema version both
-/// this build and this machine's `context.db` are at. `named` is the
+/// list, names the ref's session, and was read at this build's schema
+/// version or at an older one whose carried tables have the same shape
+/// ([`formats::readable`]), while this machine's `context.db` is at this
+/// build's version. `named` is the
 /// session Entorhinal's binding names; without one, the ref is the
 /// session's stream and the snapshot names the session ([`identify`]).
 async fn read<H: Host>(
@@ -472,11 +527,31 @@ async fn read<H: Host>(
         crate::context_db::live_schema_version(conn).map_err(|error| error.to_string())
     })
     .await?;
-    for (version, whose) in [
-        (i64::from(SCHEMA_VERSION), "this ck-mc"),
-        (live, "context.db here"),
-    ] {
-        if header.schema_version != version {
+    let build = i64::from(SCHEMA_VERSION);
+    // An older snapshot, such as one an archive file kept across a store
+    // migration, installs while the tables a move carries still have this
+    // build's shape ([`formats`]); a newer one never does.
+    let older_readable = header.schema_version < build && formats::readable(header.schema_version);
+    if header.schema_version < build && !older_readable {
+        return Err(ErrorBody::with_typed_detail(
+            Detail::IncompatibleVersion(IncompatibleVersionDetail::new(
+                required(header.schema_version),
+                required(build),
+            )),
+            format!(
+                "The snapshot of session {} was read at context.db schema version {}, and this ck-mc is at version {build}; the tables a move carries have another shape at that version, so this build cannot install it.",
+                label(&session),
+                header.schema_version
+            ),
+        ));
+    }
+    let snapshot_version = if older_readable {
+        build
+    } else {
+        header.schema_version
+    };
+    for (version, whose) in [(build, "this ck-mc"), (live, "context.db here")] {
+        if snapshot_version != version {
             return Err(ErrorBody::with_typed_detail(
                 Detail::IncompatibleVersion(IncompatibleVersionDetail::new(
                     required(header.schema_version),
@@ -544,7 +619,7 @@ fn identify(cut: &str, r: &Ref, snapshot: &Snapshot) -> Result<SessionRef, Error
 /// The snapshot format and schema version this build installs, or a
 /// snapshot carries, as `incompatible_version` names them.
 fn required(version: i64) -> String {
-    format!("{}+context.db/{version}", snapshot::FORMAT)
+    formats::format(version)
 }
 
 /// What a snapshot that does not decode says it is, as far as it says.

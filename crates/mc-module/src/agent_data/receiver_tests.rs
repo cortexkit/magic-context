@@ -36,6 +36,12 @@ const OTHER_PROJECT: &str = "git:other";
 #[path = "receiver_samples_tests.rs"]
 mod samples;
 
+#[path = "restore_tests.rs"]
+mod restore;
+
+#[path = "restore_samples_tests.rs"]
+mod restore_samples;
+
 /// Engram's session door, shared by both machines: one append-only stream
 /// per session, and the cuts Entorhinal sealed, each with its end and
 /// digest per session.

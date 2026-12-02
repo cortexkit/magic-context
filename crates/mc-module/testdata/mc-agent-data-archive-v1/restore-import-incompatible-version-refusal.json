@@ -1,0 +1,8 @@
+{
+  "code": "incompatible_version",
+  "detail": {
+    "found": "mc-agent-data-session/1+context.db/112",
+    "required": "mc-agent-data-session/1+context.db/113"
+  },
+  "message": "The snapshot of session thalamus-harness/pi/sample-head was read at context.db schema version 112, and this ck-mc is at version 113; the tables a move carries have another shape at that version, so this build cannot install it."
+}

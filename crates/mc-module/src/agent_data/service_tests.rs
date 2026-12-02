@@ -564,9 +564,21 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
         {"name": "project-memory", "sync_class": "shared_merged"},
         {"name": "indexes", "sync_class": "machine_local"},
     ]);
+    let written = format!(
+        "mc-agent-data-session/1+context.db/{}",
+        crate::context_db::SCHEMA_VERSION
+    );
     assert_eq!(
-        service.handle(&host, ENTORHINAL, &body(contract::ops::DESCRIBE, json!({}))).await.unwrap(),
-        br#"{"archive":true,"external":false,"ref_kinds":["broca-session"],"stores":[{"name":"session-history","sync_class":"agent"},{"name":"session-state","sync_class":"machine_local"},{"name":"project-memory","sync_class":"shared_merged"},{"name":"indexes","sync_class":"machine_local"}]}"#,
+        String::from_utf8(
+            service
+                .handle(&host, ENTORHINAL, &body(contract::ops::DESCRIBE, json!({})))
+                .await
+                .unwrap()
+        )
+        .unwrap(),
+        format!(
+            r#"{{"archive":true,"external":false,"formats":{{"reads":["{written}"],"writes":{{"broca-session":"{written}"}}}},"ref_kinds":["broca-session"],"stores":[{{"name":"session-history","sync_class":"agent"}},{{"name":"session-state","sync_class":"machine_local"}},{{"name":"project-memory","sync_class":"shared_merged"}},{{"name":"indexes","sync_class":"machine_local"}}]}}"#
+        ),
     );
     // Computed on every call: the catalog is read again, and what it lists
     // now is what is declared.
@@ -627,6 +639,22 @@ async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_re
         assert_eq!(reply["ref_kinds"], kinds, "{case}");
         assert_eq!(reply["stores"], stores);
         assert_eq!(reply["external"], false);
+        // Formats are declared per kind: a reply with no kind is the reply
+        // of a build before formats.
+        let declared = kinds.as_array().unwrap();
+        if declared.is_empty() {
+            assert_eq!(reply.get("formats"), None, "{case}");
+        } else {
+            let writes = declared
+                .iter()
+                .map(|kind| (kind.as_str().unwrap().to_owned(), json!(written)))
+                .collect::<serde_json::Map<_, _>>();
+            assert_eq!(
+                reply["formats"],
+                json!({"writes": writes, "reads": [written]}),
+                "{case}"
+            );
+        }
     }
     assert_eq!(host.catalog_reads.load(Ordering::SeqCst), 8);
 }

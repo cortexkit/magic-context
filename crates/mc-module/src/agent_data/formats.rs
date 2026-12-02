@@ -1,0 +1,237 @@
+//! Which session snapshots this build can install, across `context.db`
+//! schema versions, and the `formats` member `describe` sends.
+//!
+//! A snapshot records the store version its rows were read at. Between two
+//! machines of one fleet the versions match, since a fleet upgrades
+//! together. An archive file outlives that: the first store migration after
+//! the file was written would make it unrestorable if only the exact
+//! version installed. So an older snapshot installs when the tables a move
+//! carries ([`super::moved::MOVED`]) had the same shape at its version as at
+//! this build's: [`SHAPES`] records that shape's digest per store version.
+//!
+//! A test computes the digest from a fresh store and fails when it differs
+//! from the newest entry. A migration that changes a carried table then has
+//! to choose in the same change: write an upgrade step for snapshot rows of
+//! the older shape, tested with a recorded snapshot of that version, or add
+//! the new version with its new digest, which leaves every older archive
+//! unrestorable here. That second choice raises the floor; it is the
+//! product owner's decision, never a builder's.
+
+use std::collections::BTreeMap;
+
+use cortexkit_role_agent_data::describe::Formats;
+
+use super::snapshot;
+use crate::context_db::SCHEMA_VERSION;
+
+/// Store version → SHA-256 of the carried tables' shape at that version
+/// ([`shape_digest`]), oldest first. The first entry is the floor: no
+/// snapshot read at an older version installs. Every entry older than this
+/// build's version needs a recorded snapshot of that version in the test
+/// data and a test that installs it into a current store, because
+/// `describe` lists it as readable.
+pub const SHAPES: &[(i64, &str)] = &[(
+    113,
+    "cac1f9116eb6ef6c258a67844ffde61ab0f4919ff4c2400cc4b5b29ca31fc7cb",
+)];
+
+/// The door item format of a snapshot read at store `version`, as `prepare`
+/// names it and `incompatible_version` reports it.
+pub fn format(version: i64) -> String {
+    format!("{}+context.db/{version}", snapshot::FORMAT)
+}
+
+/// Whether this build installs a snapshot read at store `version`: its own
+/// version always, an older one listed with the same shape digest as this
+/// build's, and never a newer one, whatever its shape.
+pub fn readable(version: i64) -> bool {
+    with_shapes(|shapes| readable_in(shapes, version))
+}
+
+fn readable_in(shapes: &[(i64, &str)], version: i64) -> bool {
+    let current = i64::from(SCHEMA_VERSION);
+    if version == current {
+        return true;
+    }
+    if version > current {
+        return false;
+    }
+    let digest = |wanted: i64| {
+        shapes
+            .iter()
+            .find(|(listed, _)| *listed == wanted)
+            .map(|(_, digest)| *digest)
+    };
+    matches!((digest(version), digest(current)), (Some(old), Some(now)) if old == now)
+}
+
+/// `describe`'s `formats`: this build writes one format for every ref kind
+/// it declares, and reads every store version from the floor to its own
+/// whose carried tables have its shape, oldest first.
+pub fn formats(ref_kinds: &[String]) -> Formats {
+    let current = i64::from(SCHEMA_VERSION);
+    let writes = ref_kinds
+        .iter()
+        .map(|kind| (kind.clone(), format(current)))
+        .collect::<BTreeMap<_, _>>();
+    let floor = with_shapes(|shapes| shapes.first().map_or(current, |(version, _)| *version));
+    let reads = (floor.min(current)..=current)
+        .filter(|version| readable(*version))
+        .map(format)
+        .collect();
+    Formats::new(writes, reads)
+}
+
+#[cfg(not(test))]
+fn with_shapes<T>(read: impl FnOnce(&[(i64, &str)]) -> T) -> T {
+    read(SHAPES)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's stand-in for [`SHAPES`], so a synthetic older version can be
+    /// proven to install without shipping it in the product table.
+    static TEST_SHAPES: std::cell::RefCell<Option<Vec<(i64, &'static str)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn with_shapes<T>(read: impl FnOnce(&[(i64, &str)]) -> T) -> T {
+    let shapes = TEST_SHAPES.with(|shapes| shapes.borrow().clone());
+    match shapes {
+        Some(shapes) => read(&shapes),
+        None => read(SHAPES),
+    }
+}
+
+/// Replaces [`SHAPES`] on this thread until dropped. The receiver checks the
+/// version on the task that handles the request, which a current-thread test
+/// runtime runs on the test's own thread.
+#[cfg(test)]
+pub(crate) struct TestShapes;
+
+#[cfg(test)]
+impl TestShapes {
+    pub(crate) fn set(shapes: Vec<(i64, &'static str)>) -> Self {
+        TEST_SHAPES.with(|slot| *slot.borrow_mut() = Some(shapes));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestShapes {
+    fn drop(&mut self) {
+        TEST_SHAPES.with(|slot| *slot.borrow_mut() = None);
+    }
+}
+
+/// The SHA-256 of the carried tables' shape in `conn`'s store: per table of
+/// [`super::moved::MOVED`], in its order, every column of the store's table
+/// in column order with its declared type, NOT NULL, primary-key position,
+/// default, whether a snapshot carries it and how the move treats it, then
+/// the table's unique indexes. A column a snapshot does not carry installs
+/// as its default, so a changed default or a new NOT NULL column changes the
+/// digest like a changed carried column does.
+#[cfg(test)]
+pub(crate) fn shape_digest(conn: &rusqlite::Connection) -> Result<String, String> {
+    Ok(snapshot::sha256_hex(shape_text(conn)?.as_bytes()))
+}
+
+/// The text [`shape_digest`] hashes, one line per fact, so a failing test
+/// can show what changed.
+#[cfg(test)]
+pub(crate) fn shape_text(conn: &rusqlite::Connection) -> Result<String, String> {
+    use super::moved::{Mark, Reassigned, Required, MOVED};
+
+    let error = |error: rusqlite::Error| error.to_string();
+    let mut text = String::new();
+    for table in MOVED {
+        text.push_str(&format!("table {}\n", table.name));
+        let mut statement = conn
+            .prepare(
+                "SELECT name, type, \"notnull\", pk, dflt_value FROM pragma_table_info(?1) ORDER BY cid",
+            )
+            .map_err(error)?;
+        let columns = statement
+            .query_map([table.name], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        if columns.is_empty() {
+            return Err(format!("{} is not in this store", table.name));
+        }
+        for (name, declared, not_null, pk, default) in columns {
+            let mark = match table.column(&name).map(|column| column.mark) {
+                None => "unlisted".to_owned(),
+                Some(Mark::Value) => "value".to_owned(),
+                Some(Mark::Reference { table, required }) => {
+                    let required = match required {
+                        Required::Always => "always".to_owned(),
+                        Required::Never => "never".to_owned(),
+                        Required::When { column, value } => format!("when {column}={value}"),
+                    };
+                    format!("reference {table} {required}")
+                }
+                Some(Mark::Reassigned(how)) => format!(
+                    "reassigned {}",
+                    match how {
+                        Reassigned::SessionId => "session_id",
+                        Reassigned::Harness => "harness",
+                        Reassigned::CommitOrder => "commit_order",
+                        Reassigned::FactState => "fact_state",
+                        Reassigned::Reservation => "reservation",
+                    }
+                ),
+                Some(Mark::Excluded(_)) => "excluded".to_owned(),
+            };
+            let carried = table
+                .column(&name)
+                .is_some_and(|column| column.mark.carried());
+            text.push_str(&format!(
+                "column {name}|{declared}|notnull={not_null}|pk={pk}|default={}|carried={carried}|{mark}\n",
+                default.as_deref().unwrap_or("NULL")
+            ));
+        }
+        let mut statement = conn
+            .prepare("SELECT name, partial FROM pragma_index_list(?1) WHERE \"unique\" = 1")
+            .map_err(error)?;
+        let indexes = statement
+            .query_map([table.name], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(error)?;
+        let mut lines = Vec::new();
+        for (index, partial) in indexes {
+            let columns = conn
+                .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([&index], |row| row.get::<_, Option<String>>(0))?
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(error)?
+                .into_iter()
+                .map(|name| name.unwrap_or_else(|| "<expression>".to_owned()))
+                .collect::<Vec<_>>()
+                .join(",");
+            lines.push(format!("unique partial={partial} ({columns})\n"));
+        }
+        lines.sort();
+        text.extend(lines);
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+#[path = "formats_tests.rs"]
+mod tests;

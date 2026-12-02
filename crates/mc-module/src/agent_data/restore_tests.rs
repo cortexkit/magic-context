@@ -1,0 +1,848 @@
+//! A restore of an archived agent from a file (agent-data 0.4.2): a move
+//! back whose cut Entorhinal seals from the archive file, with every
+//! receiver step naming the cut the file was sealed under as `sourceCutId`.
+//! In these tests the file's bytes are the door stream the archive's
+//! `export` admitted, sealed again under the restore's own cut.
+
+use super::*;
+use crate::agent_data::formats::{self, TestShapes};
+use crate::context_db::SCHEMA_VERSION;
+
+/// The cut the archive file was sealed under.
+pub(super) const ARCHIVED: &str = "7f3a9c2e5b8d41f6a0c3e9b7d2f84a15";
+/// A later archive of the same agent, after it was restored once.
+const ARCHIVED_AGAIN: &str = "8e4b0d3f6c9e52a7b1d4fac8e3a95b26";
+/// The restore's own cut.
+pub(super) const RESTORE: &str = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+/// Another restore's cut.
+pub(super) const RESTORE_AGAIN: &str = "b2c3d4e5f60718293a4b5c6d7e8f90a1";
+/// A cut id no archive was sealed under.
+const UNRELATED: &str = "c3d4e5f60718293a4b5c6d7e8f90a1b2";
+pub(super) const ARCHIVE_ID: &str = "112233445566778899aabbccddeeff00";
+/// A cut sealed over a snapshot of a store version this build cannot read.
+pub(super) const UNREADABLE: &str = "d4e5f60718293a4b5c6d7e8f90a1b2c3";
+
+/// `release` of the sessions to the archive file.
+pub(super) fn archive_id_params(cut: &str, names: &[&str]) -> Value {
+    json!({"refs": refs(names), "cutId": cut, "archive": ARCHIVE_ID})
+}
+
+impl Machine {
+    /// Prepare, export and release the sessions to an archive file.
+    pub(super) async fn archive(&self, cut: &str, names: &[&str]) {
+        self.send_out(cut, names).await;
+        assert_eq!(
+            self.call("agent_data.release", archive_id_params(cut, names))
+                .await
+                .unwrap(),
+            json!({"enforced": true})
+        );
+    }
+
+    /// One receiver step of a restore, naming the archive's cut when given.
+    pub(super) async fn restore(
+        &self,
+        op: &str,
+        cut: &str,
+        source: Option<&str>,
+        names: &[&str],
+    ) -> Result<Value, ErrorBody> {
+        self.call(
+            &format!("agent_data.{op}"),
+            restore_params(cut, source, names),
+        )
+        .await
+    }
+
+    /// The journal file's bytes.
+    fn journal_bytes(&self) -> Vec<u8> {
+        std::fs::read(journal_file::path(&self.db)).unwrap()
+    }
+}
+
+pub(super) fn restore_params(cut: &str, source: Option<&str>, names: &[&str]) -> Value {
+    let mut params = json!({"refs": refs(names), "cutId": cut});
+    if let Some(source) = source {
+        params["sourceCutId"] = json!(source);
+    }
+    params
+}
+
+/// Seal `restore` on the door with the bytes the archive under `archived`
+/// holds for the session, as Entorhinal seals a restore from the file.
+pub(super) fn restore_file(shared: &Shared, archived: &str, restore: &str, session: &str) {
+    let stream = source::session_ref(&key(session));
+    let mut door = shared.door.lock().unwrap();
+    let sealed = door.sealed[&(archived.to_owned(), stream.clone())].clone();
+    door.sealed.insert((restore.to_owned(), stream), sealed);
+}
+
+/// Every fact reserved under the cut's key, in any publication.
+fn reserved_under(conn: &Connection, cut: &str) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM memory_pending_facts WHERE reserved_stage_key = ?1",
+        [format!("agent-data:{cut}")],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// Every row of every table, rendered, so two states of a store compare
+/// whole.
+fn dump(conn: &Connection) -> Vec<String> {
+    let tables: Vec<(String, String)> = conn
+        .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut lines = Vec::new();
+    for (table, sql) in tables {
+        lines.push(sql);
+        let mut statement = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let width = statement.column_count();
+        let mut rows: Vec<String> = statement
+            .query_map([], |row| {
+                (0..width)
+                    .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .unwrap()
+            .map(|row| format!("{table} {:?}", row.unwrap()))
+            .collect();
+        rows.sort();
+        lines.extend(rows);
+    }
+    lines
+}
+
+/// On the Mac that archived the agent, a restore is a move back: `diverged`
+/// answers from the hidden rows, `import` stages the file's snapshot,
+/// `activate` replaces the hidden rows with it, clears the tombstone and
+/// lets the session start. The facts the archive's release left reserved
+/// under its cut are replaced with the file's, waiting again, so nothing
+/// stays reserved under the archive's cut. Repeats compare `sourceCutId`
+/// with the rest of the request.
+#[tokio::test]
+async fn a_restore_on_the_mac_that_archived_replaces_the_hidden_copy_and_lifts_the_tombstone() {
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    let before = a.fingerprint("s1");
+    a.archive(ARCHIVED, &["s1"]).await;
+    assert_eq!(a.gate("s1"), Err(SESSION_MOVED));
+    assert_eq!(
+        facts(&a.conn(), "pub-s1"),
+        [reserved(0, ARCHIVED), applied(1)]
+    );
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+
+    // diverged carries no sourceCutId; the contract refuses it there.
+    let refused = a
+        .restore("diverged", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "invalid_request");
+    assert_eq!(a.diverged(RESTORE, &["s1"]).await.unwrap(), ["at_cut"]);
+
+    let imported = a
+        .restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_eq!(a.moving("s1"), Some((RESTORE.into(), MovingState::Staged)));
+    assert_eq!(
+        a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+            .await
+            .unwrap(),
+        imported
+    );
+    for changed in [None, Some(UNRELATED)] {
+        let refused = a
+            .restore("import", RESTORE, changed, &["s1"])
+            .await
+            .unwrap_err();
+        assert_eq!(code(&refused), "id_reused", "{changed:?}");
+    }
+
+    assert_eq!(
+        a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+            .await
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(a.status(RESTORE).await, "activated");
+    assert_eq!(a.gate("s1"), Ok(()));
+    a.setup("s1").unwrap();
+    assert_eq!(a.fingerprint("s1"), before);
+    assert_eq!(facts(&a.conn(), "pub-s1"), [waiting(0), applied(1)]);
+    assert_eq!(reserved_under(&a.conn(), ARCHIVED), 0);
+    assert_eq!(reserved_under(&a.conn(), RESTORE), 0);
+    let entry = a.entry("s1").unwrap();
+    assert_eq!(
+        (entry.moving, entry.released, entry.baseline),
+        (None, None, Some(before.digest))
+    );
+    assert!(!source::cut_folder(&a.db, RESTORE).exists());
+
+    assert_eq!(
+        a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+            .await
+            .unwrap(),
+        json!({})
+    );
+    for changed in [None, Some(UNRELATED)] {
+        let refused = a
+            .restore("activate", RESTORE, changed, &["s1"])
+            .await
+            .unwrap_err();
+        assert_eq!(code(&refused), "id_reused", "{changed:?}");
+    }
+    let refused = a
+        .restore("abort", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "invalid_state");
+
+    // The archive's own cut stays released: an import under it is refused.
+    let refused = a.op("import", ARCHIVED, &["s1"]).await.unwrap_err();
+    assert_eq!(code(&refused), "invalid_state");
+}
+
+/// On a Mac that never held the chat, `sourceCutId` changes nothing: the
+/// restore is a first-time import, and the rows are the file's.
+#[tokio::test]
+async fn a_restore_on_a_mac_that_never_held_the_chat_is_a_first_time_import() {
+    let (a, c) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    let before = a.fingerprint("s1");
+    a.archive(ARCHIVED, &["s1"]).await;
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    assert_eq!(c.entry("s1"), None);
+
+    assert_eq!(c.diverged(RESTORE, &["s1"]).await.unwrap(), ["at_cut"]);
+    c.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    c.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_eq!(c.fingerprint("s1"), before);
+    assert_eq!(facts(&c.conn(), "pub-s1"), [waiting(0), applied(1)]);
+    assert_eq!(reserved_under(&c.conn(), ARCHIVED), 0);
+    assert_eq!(c.gate("s1"), Ok(()));
+    let entry = c.entry("s1").unwrap();
+    assert_eq!((entry.moving, entry.released), (None, None));
+    assert_eq!(entry.baseline, Some(before.digest));
+}
+
+/// An agent archived twice, with the older file restored: the tombstone here
+/// names the newer archive's cut. The restore logs both cuts once and still
+/// goes on, because the hidden rows here are at the baseline the newer
+/// archive recorded; the rows afterwards are the older file's. Nothing stays
+/// reserved under either archive's cut.
+#[tokio::test]
+async fn restoring_an_older_archive_over_a_newer_one_logs_both_cuts_and_installs_the_older_rows() {
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    let older = a.fingerprint("s1");
+    a.archive(ARCHIVED, &["s1"]).await;
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    a.conn()
+        .execute(
+            "UPDATE notes SET content = 'written after the first restore' WHERE session_id = 's1'",
+            [],
+        )
+        .unwrap();
+    let newer = a.fingerprint("s1");
+    assert_ne!(newer, older);
+    a.archive(ARCHIVED_AGAIN, &["s1"]).await;
+    assert_eq!(a.entry("s1").unwrap().released.unwrap().cut, ARCHIVED_AGAIN);
+    assert_eq!(
+        facts(&a.conn(), "pub-s1"),
+        [reserved(0, ARCHIVED_AGAIN), applied(1)]
+    );
+
+    restore_file(&a.shared, ARCHIVED, RESTORE_AGAIN, "s1");
+    assert_eq!(
+        a.diverged(RESTORE_AGAIN, &["s1"]).await.unwrap(),
+        ["at_cut"]
+    );
+    let (imported, log) =
+        crate::test_log::logged_async(a.restore("import", RESTORE_AGAIN, Some(ARCHIVED), &["s1"]))
+            .await;
+    imported.unwrap();
+    let line = "a restore reads an archive sealed under another cut than the one that released the session here";
+    assert_eq!(log.matches(line).count(), 1, "{log}");
+    let logged = log.lines().find(|logged| logged.contains(line)).unwrap();
+    for id in [RESTORE_AGAIN, ARCHIVED, ARCHIVED_AGAIN] {
+        assert!(logged.contains(id), "{logged}");
+    }
+    let (_, log) =
+        crate::test_log::logged_async(a.restore("import", RESTORE_AGAIN, Some(ARCHIVED), &["s1"]))
+            .await;
+    assert!(!log.contains(line), "a replayed import logs nothing: {log}");
+
+    a.restore("activate", RESTORE_AGAIN, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_eq!(a.fingerprint("s1"), older);
+    assert_eq!(a.gate("s1"), Ok(()));
+    assert_eq!(facts(&a.conn(), "pub-s1"), [waiting(0), applied(1)]);
+    for cut in [ARCHIVED, ARCHIVED_AGAIN, RESTORE_AGAIN] {
+        assert_eq!(reserved_under(&a.conn(), cut), 0, "{cut}");
+    }
+}
+
+/// A restore whose tombstone names the same cut as `sourceCutId` logs no
+/// mismatch.
+#[tokio::test]
+async fn a_restore_of_the_archive_that_released_the_session_logs_no_mismatch() {
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    a.archive(ARCHIVED, &["s1"]).await;
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    let (imported, log) =
+        crate::test_log::logged_async(a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])).await;
+    imported.unwrap();
+    assert!(
+        !log.contains("a restore reads an archive sealed under another cut"),
+        "{log}"
+    );
+}
+
+/// An abort before activation removes the staged file and nothing else: the
+/// rows, the tombstone and the baseline stay, so the agent is still archived
+/// here. The store is as it was before the restore, and the journal too,
+/// except for the restore cut's own record.
+#[tokio::test]
+async fn an_abort_before_activation_leaves_the_store_and_journal_as_before_the_restore() {
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    a.archive(ARCHIVED, &["s1"]).await;
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    let journal = a.journal_bytes();
+    let rows = dump(&a.conn());
+    let gated = a.module.journal().gate().check(&key("s1")).unwrap_err();
+    assert_eq!(gated.detail, Some(json!({"archive": ARCHIVE_ID})));
+
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert!(source::cut_folder(&a.db, RESTORE).exists());
+    assert_eq!(
+        a.restore("abort", RESTORE, Some(ARCHIVED), &["s1"])
+            .await
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(a.status(RESTORE).await, "aborted");
+    assert!(!source::cut_folder(&a.db, RESTORE).exists());
+    assert_eq!(dump(&a.conn()), rows);
+    let mut after = journal_file::parse(&a.journal_bytes()).unwrap();
+    assert!(after.cuts.remove(RESTORE).is_some());
+    assert_eq!(
+        String::from_utf8(serde_json::to_vec_pretty(&after).unwrap()).unwrap(),
+        String::from_utf8(journal.clone()).unwrap()
+    );
+    assert_eq!(
+        a.module.journal().gate().check(&key("s1")).unwrap_err(),
+        gated
+    );
+
+    // The abort repeats; a changed or dropped sourceCutId is another request.
+    assert_eq!(
+        a.restore("abort", RESTORE, Some(ARCHIVED), &["s1"])
+            .await
+            .unwrap(),
+        json!({})
+    );
+    for changed in [None, Some(UNRELATED)] {
+        let refused = a
+            .restore("abort", RESTORE, changed, &["s1"])
+            .await
+            .unwrap_err();
+        assert_eq!(code(&refused), "id_reused", "{changed:?}");
+    }
+    assert_eq!(dump(&a.conn()), rows);
+}
+
+/// Once a restore's install is recorded it is finished, never undone: the
+/// abort is refused. A restart finishes the install and records the
+/// activate request the driver repeats, `sourceCutId` included, so the
+/// driver's repeat replays.
+#[tokio::test]
+async fn a_restore_install_cut_short_refuses_abort_and_a_restart_records_the_drivers_request() {
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    let before = a.fingerprint("s1");
+    a.archive(ARCHIVED, &["s1"]).await;
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    let lock = hold_store(&a);
+    let refused = a
+        .restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "unavailable");
+    assert_eq!(
+        a.moving("s1"),
+        Some((RESTORE.into(), MovingState::Activating))
+    );
+    let refused = a
+        .restore("abort", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "invalid_state");
+    drop(lock);
+
+    let a = a.restart().await;
+    assert_eq!(a.status(RESTORE).await, "activated");
+    assert_eq!(a.fingerprint("s1"), before);
+    assert_eq!(a.gate("s1"), Ok(()));
+    let record = a.module.journal().contents().unwrap().cuts[RESTORE].clone();
+    let recorded: Value =
+        serde_json::from_str(&record.receipts["agent_data.activate"].request).unwrap();
+    assert_eq!(recorded["sourceCutId"], ARCHIVED);
+    assert_eq!(
+        a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+            .await
+            .unwrap(),
+        json!({})
+    );
+    let refused = a
+        .restore("activate", RESTORE, Some(UNRELATED), &["s1"])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "id_reused");
+}
+
+/// A build that predates `sourceCutId` can finish an interrupted restore
+/// activate at its start, or answer an abort, and record the request
+/// without `sourceCutId`, beside the import receipt that names it. Back on
+/// this build, the driver's repeat naming the import's `sourceCutId`
+/// replays; any other `sourceCutId` is still `id_reused`.
+#[tokio::test]
+async fn a_restore_step_recorded_without_source_cut_replays_for_the_imports_source_cut() {
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    a.archive(ARCHIVED, &["s1"]).await;
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    restore_file(&a.shared, ARCHIVED, RESTORE_AGAIN, "s1");
+
+    // Activate, as the earlier build's start-up recovery sends it.
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    let lock = hold_store(&a);
+    a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    drop(lock);
+    assert_eq!(
+        a.restore("activate", RESTORE, None, &["s1"]).await.unwrap(),
+        json!({})
+    );
+    let record = a.module.journal().contents().unwrap().cuts[RESTORE].clone();
+    assert!(!record.receipts["agent_data.activate"]
+        .request
+        .contains("sourceCutId"));
+    assert_eq!(
+        a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+            .await
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        a.restore("activate", RESTORE, None, &["s1"]).await.unwrap(),
+        json!({})
+    );
+    let refused = a
+        .restore("activate", RESTORE, Some(UNRELATED), &["s1"])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "id_reused");
+
+    // Abort, as the earlier build answers it.
+    a.archive(ARCHIVED_AGAIN, &["s1"]).await;
+    a.restore("import", RESTORE_AGAIN, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    a.restore("abort", RESTORE_AGAIN, None, &["s1"])
+        .await
+        .unwrap();
+    assert_eq!(
+        a.restore("abort", RESTORE_AGAIN, Some(ARCHIVED), &["s1"])
+            .await
+            .unwrap(),
+        json!({})
+    );
+    let refused = a
+        .restore("abort", RESTORE_AGAIN, Some(ARCHIVED_AGAIN), &["s1"])
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "id_reused");
+}
+
+/// A move between two Macs, with no `sourceCutId` anywhere, records the
+/// receipts it recorded before 0.4.2: the same request text.
+#[tokio::test]
+async fn a_plain_move_records_requests_without_source_cut() {
+    let (a, b) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    move_session(&a, &b, CUT, "machine-b").await;
+    let record = b.module.journal().contents().unwrap().cuts[CUT].clone();
+    let expected = serde_json::to_string(&json!({"cutId": CUT, "refs": refs(&["s1"])})).unwrap();
+    for op in ["agent_data.import", "agent_data.activate"] {
+        assert_eq!(record.receipts[op].request, expected, "{op}");
+    }
+}
+
+/// The session's rows read at store `version`, as a snapshot.
+pub(super) fn snapshot_at(machine: &Machine, session: &str, version: i64) -> Vec<u8> {
+    let rows = snapshot::read_rows(&machine.conn(), HARNESS, session).unwrap();
+    snapshot::encode(&key(session), version, &rows).bytes
+}
+
+/// Append a snapshot to the session's door stream and seal `cut` at its end.
+pub(super) fn seal_snapshot(shared: &Shared, cut: &str, session: &str, bytes: &[u8]) {
+    let stream = source::session_ref(&key(session));
+    let mut door = shared.door.lock().unwrap();
+    let all = door.streams.entry(stream.clone()).or_default();
+    all.extend_from_slice(bytes);
+    let sealed = (all.len(), sha256(all));
+    door.sealed.insert((cut.to_owned(), stream), sealed);
+}
+
+/// A restore's import of session `s1`.
+async fn import(machine: &Machine, cut: &str) -> Result<Value, ErrorBody> {
+    machine
+        .restore("import", cut, Some(ARCHIVED), &["s1"])
+        .await
+}
+
+/// A snapshot read at an older store version installs into a current store
+/// only while the version's shape digest is this build's; a newer version
+/// never does. The older version here is synthetic and listed only for the
+/// test: the product table lists none.
+#[tokio::test]
+async fn an_older_store_version_installs_only_with_the_current_shape() {
+    let current = i64::from(SCHEMA_VERSION);
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    let rows = a.fingerprint("s1");
+    seal_snapshot(
+        &a.shared,
+        RESTORE,
+        "s1",
+        &snapshot_at(&a, "s1", current - 1),
+    );
+    seal_snapshot(
+        &a.shared,
+        RESTORE_AGAIN,
+        "s1",
+        &snapshot_at(&a, "s1", current + 1),
+    );
+    let incompatible = |refusal: ErrorBody, found: i64| {
+        assert_eq!(code(&refusal), "incompatible_version");
+        assert_eq!(
+            refusal.detail,
+            Some(json!({"found": formats::format(found), "required": formats::format(current)})),
+            "{}",
+            refusal.message
+        );
+    };
+
+    // The product table lists no older version.
+    let c = Machine::new(&a.shared);
+    incompatible(import(&c, RESTORE).await.unwrap_err(), current - 1);
+    assert_eq!(
+        code(&c.diverged(RESTORE, &["s1"]).await.unwrap_err()),
+        "incompatible_version"
+    );
+
+    let other = Machine::new(&a.shared);
+    {
+        let _shapes = TestShapes::set(vec![(current - 1, "other shape"), (current, "shape")]);
+        incompatible(import(&other, RESTORE).await.unwrap_err(), current - 1);
+    }
+
+    let newer = Machine::new(&a.shared);
+    {
+        let _shapes = TestShapes::set(vec![(current, "shape"), (current + 1, "shape")]);
+        incompatible(
+            import(&newer, RESTORE_AGAIN).await.unwrap_err(),
+            current + 1,
+        );
+    }
+
+    let same = Machine::new(&a.shared);
+    {
+        let _shapes = TestShapes::set(vec![(current - 1, "shape"), (current, "shape")]);
+        assert_eq!(same.diverged(RESTORE, &["s1"]).await.unwrap(), ["at_cut"]);
+        import(&same, RESTORE).await.unwrap();
+    }
+    same.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_eq!(same.fingerprint("s1"), rows);
+    assert_eq!(facts(&same.conn(), "pub-s1"), [waiting(0), applied(1)]);
+}
+
+/// Every older store version `describe` lists as readable has a recorded
+/// snapshot of that version, which installs into a current store. The
+/// product table has no older version yet, so the list is empty; the test
+/// makes an added entry without its recording fail.
+#[tokio::test]
+async fn every_older_readable_version_has_a_recorded_snapshot_that_installs() {
+    let current = i64::from(SCHEMA_VERSION);
+    let older: Vec<i64> = formats::SHAPES
+        .iter()
+        .map(|(version, _)| *version)
+        .filter(|version| *version < current && formats::readable(*version))
+        .collect();
+    let reads = formats::formats(&["pi-session".to_owned()]).reads;
+    assert_eq!(reads.len(), older.len() + 1);
+    let folder = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/agent-data-snapshot-versions");
+    for version in older {
+        let file = folder.join(format!("context-db-{version}.snapshot"));
+        let bytes = std::fs::read(&file).unwrap_or_else(|error| {
+            panic!(
+                "describe reads store version {version} but {} is missing ({error})",
+                file.display()
+            )
+        });
+        let header = snapshot::decode(&bytes).unwrap().header;
+        assert_eq!(header.schema_version, version);
+        let (a, c) = machines(&[header.session.as_str()]);
+        let session = header.session.clone();
+        a.shared.bindings.lock().unwrap().get_mut(&session).unwrap()["runner"] =
+            json!(header.runner);
+        seal_snapshot(&a.shared, RESTORE, &session, &bytes);
+        c.restore("import", RESTORE, None, &[session.as_str()])
+            .await
+            .unwrap();
+        c.restore("activate", RESTORE, None, &[session.as_str()])
+            .await
+            .unwrap();
+    }
+}
+
+// The journal reader of the build before 0.4.2, copied whole: every type of
+// `agent-data/journal.json` as that build declared it. A journal this build
+// writes during a restore must decode with it and encode back to the same
+// bytes, so a rollback to that build still serves every session.
+mod before_source_cut {
+    use std::collections::BTreeMap;
+
+    use cortexkit_role_agent_data::refs::Refs;
+    use cortexkit_role_agent_data::step::Step;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Contents {
+        pub format: String,
+        #[serde(default)]
+        pub cuts: BTreeMap<String, Cut>,
+        #[serde(default)]
+        pub sessions: Vec<SessionEntry>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Cut {
+        pub step: Step,
+        #[serde(default)]
+        pub refs: Option<Refs>,
+        #[serde(default)]
+        pub receipts: BTreeMap<String, Receipt>,
+        #[serde(default)]
+        pub snapshots: BTreeMap<String, String>,
+        #[serde(default)]
+        pub undo_images: BTreeMap<String, String>,
+        #[serde(default)]
+        pub activate_request: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub prepared: Vec<Prepared>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub imported: Vec<Prepared>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Prepared {
+        pub ref_kind: String,
+        #[serde(rename = "ref")]
+        pub reference: String,
+        pub runner: String,
+        pub harness: String,
+        pub session: String,
+        pub session_ref: String,
+        pub start: u64,
+        pub end: u64,
+        pub digest: String,
+        pub body: String,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Receipt {
+        pub request: String,
+        pub reply: String,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SessionEntry {
+        pub runner: String,
+        pub harness: String,
+        pub session: String,
+        #[serde(default)]
+        pub moving: Option<Moving>,
+        #[serde(default)]
+        pub released: Option<Released>,
+        #[serde(default)]
+        pub baseline: Option<String>,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Moving {
+        pub cut: String,
+        pub state: MovingState,
+    }
+
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum MovingState {
+        Frozen,
+        Staged,
+        Activating,
+    }
+
+    /// The archive build's named tombstone: an archive id beside an empty
+    /// holder, or a holder with an optional box id.
+    #[derive(Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Released {
+        pub cut: String,
+        pub holder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub holder_box: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub archive: Option<String>,
+    }
+}
+
+fn assert_previous_build_reads(machine: &Machine, step: &str) {
+    let bytes = machine.journal_bytes();
+    let decoded: before_source_cut::Contents =
+        serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+            panic!("{step}: the previous build cannot read the journal: {error}")
+        });
+    assert_eq!(
+        String::from_utf8(serde_json::to_vec_pretty(&decoded).unwrap()).unwrap(),
+        String::from_utf8(bytes).unwrap(),
+        "{step}"
+    );
+}
+
+/// A restore records `sourceCutId` only inside the request text of its
+/// receipts; the journal file's structure is the previous build's, at every
+/// step of a restore that activates and of one that is aborted.
+#[tokio::test]
+async fn the_previous_build_reads_every_journal_a_restore_writes() {
+    let (a, _) = machines(&["s1"]);
+    seed(&a.conn(), "s1", PROJECT);
+    a.archive(ARCHIVED, &["s1"]).await;
+    assert_previous_build_reads(&a, "archived");
+    restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_previous_build_reads(&a, "restore staged");
+    a.restore("abort", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_previous_build_reads(&a, "restore aborted");
+
+    restore_file(&a.shared, ARCHIVED, RESTORE_AGAIN, "s1");
+    a.restore("import", RESTORE_AGAIN, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    let lock = hold_store(&a);
+    a.restore("activate", RESTORE_AGAIN, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    assert_previous_build_reads(&a, "restore being installed");
+    drop(lock);
+    a.restore("activate", RESTORE_AGAIN, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_previous_build_reads(&a, "restore activated");
+    let record = a.module.journal().contents().unwrap().cuts[RESTORE_AGAIN].clone();
+    for op in ["agent_data.import", "agent_data.activate"] {
+        let request: Value = serde_json::from_str(&record.receipts[op].request).unwrap();
+        assert_eq!(request["sourceCutId"], ARCHIVED, "{op}");
+    }
+}
+
+/// Every sample recorded before 0.4.2 (`mc-agent-data-samples-v3`, the wire
+/// samples included) decodes with this build's contract types and encodes
+/// back to the same members: without `sourceCutId` and `formats` the wire is
+/// unchanged.
+#[test]
+fn the_samples_before_0_4_2_read_back_unchanged() {
+    use crate::agent_data::sample_files as files;
+
+    let folder = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/mc-agent-data-samples-v3");
+    let mut names: Vec<String> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".json"))
+        .collect();
+    names.sort();
+    let read = |name: &str| -> Value {
+        let bytes = std::fs::read(folder.join(name)).unwrap();
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            format!("{}\n", serde_json::to_string_pretty(&value).unwrap()).into_bytes(),
+            bytes,
+            "{name} is not in the recorded presentation"
+        );
+        value
+    };
+    let mut samples = files::Samples::default();
+    let mut checked = 0;
+    for name in &names {
+        let Some(stem) = name.strip_suffix("-request.json") else {
+            continue;
+        };
+        let body = read(name);
+        let method = body["method"].as_str().unwrap();
+        samples.request(stem, method, body["params"].clone());
+        let op = method.strip_prefix("agent_data.").unwrap();
+        if names.contains(&format!("{stem}-reply.json")) {
+            samples.reply(stem, op, &read(&format!("{stem}-reply.json")));
+            checked += 1;
+        }
+        checked += 1;
+    }
+    for name in &names {
+        if let Some(stem) = name.strip_suffix("-refusal.json") {
+            samples.refusal(stem, &read(name));
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, names.len(), "every sample is read back");
+}
