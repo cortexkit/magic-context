@@ -741,6 +741,8 @@ interface V2ContextPass {
     sessionID: SessionContext["sessionID"];
     refused: boolean;
     checkpointSequence?: number;
+    /** `checkpointSequence` when that checkpoint is a local one (isLocalCheckpoint). */
+    localCheckpointSequence?: number;
     checkpointCoveredThrough?: number;
     legacyCoveredReclaimPermitted?: boolean;
     stageLegacyRetirement?: () => void;
@@ -3160,6 +3162,7 @@ async function setupContext(
                     covered,
                     pass?.checkpointSequence,
                     pass?.checkpointCoveredThrough,
+                    pass?.localCheckpointSequence,
                 );
             },
             compactionOff,
@@ -3777,7 +3780,11 @@ async function setupContext(
             try {
                 syntheticIDs = await readSyntheticProvenance(reader, draft.messages);
                 const cut = reader.latestCompaction(draft.sessionID);
-                if (!rustModeModuleClient) pass.checkpointSequence = cut?.seq;
+                if (!rustModeModuleClient) {
+                    pass.checkpointSequence = cut?.seq;
+                    pass.localCheckpointSequence =
+                        cut && isLocalCheckpoint(cut) ? cut.seq : undefined;
+                }
                 if (nativeFoldReplay)
                     draftSourceIdentity = await nativeFoldReplay.observeSource(
                         draft.sessionID,

@@ -107,6 +107,16 @@ function isRetiredThrough(row: SupersessionRow, through: number): boolean {
     return row.seq <= through && isMarkedInstructionUpdate(row);
 }
 
+// Counts the committed reverts seen per database and session. A pass reads
+// its rows and the stored value before its record is saved, and a revert can
+// commit in between; a reclaim built before such a commit must not raise the
+// value from rows the revert may have deleted.
+const revertCounts = new WeakMap<Database, Map<string, number>>();
+
+function revertCount(db: Database, sessionID: string): number {
+    return revertCounts.get(db)?.get(sessionID) ?? 0;
+}
+
 /**
  * After a committed revert: no row after `before` (the `seq` of the last row
  * the revert kept, null when it kept none) is covered any more. When the
@@ -119,6 +129,13 @@ export function lowerRetiredInstructionThrough(
     sessionID: string,
     before: number | null,
 ): boolean {
+    let sessions = revertCounts.get(db);
+    if (!sessions) revertCounts.set(db, (sessions = new Map()));
+    sessions.set(sessionID, revertCount(db, sessionID) + 1);
+    return saveLowering(db, sessionID, before);
+}
+
+function saveLowering(db: Database, sessionID: string, before: number | null): boolean {
     const pending = pendingLowering(db, sessionID);
     const limit = Math.min(before ?? -1, pending?.through ?? Number.POSITIVE_INFINITY);
     let failure: unknown = "the replay document could not be written";
@@ -152,7 +169,7 @@ export function lowerRetiredInstructionThrough(
 /** Try again to save a committed revert's lowering that could not be saved; never throws. */
 export function retryRetiredInstructionLowering(db: Database, sessionID: string): void {
     const pending = pendingLowering(db, sessionID);
-    if (pending) lowerRetiredInstructionThrough(db, sessionID, pending.through);
+    if (pending) saveLowering(db, sessionID, pending.through);
 }
 
 export function coveredInstructionSupersessionOn(db: Database, sessionID: string): boolean {
@@ -290,6 +307,9 @@ function isMarkedInstructionUpdate(row: SupersessionRow): boolean {
  * or turns the switch on; every other pass replays the persisted decisions.
  * `folded` maps the ids of retired rows the session's completed checkpoint has
  * taken over to their host `seq` (Infinity when the row is gone).
+ * `localCheckpointSequence` is `checkpointSequence` when that checkpoint is a
+ * local one (see isLocalCheckpoint): only then did its rendered instructions
+ * take over every marked row before it.
  */
 export function reclaimInstructionRows(
     db: Database,
@@ -300,7 +320,9 @@ export function reclaimInstructionRows(
     covered: readonly MessageLike[] = [],
     checkpointSequence?: number,
     checkpointCoveredThrough?: number,
+    localCheckpointSequence?: number,
 ): HostRowReclaim {
+    const builtAfterReverts = revertCount(db, sessionID);
     const instructionRows = (list: readonly MessageLike[]) =>
         list.flatMap((message) => {
             const row = hostInstructionRow(message.info) as SupersessionRow | undefined;
@@ -366,11 +388,13 @@ export function reclaimInstructionRows(
     const coverable = (seq: number) => Math.min(seq, servedFrom - 1);
     // Before the stored `seq` existed, releases pruned the ids a checkpoint
     // took over without keeping a `seq` for them. Every marked row before a
-    // completed checkpoint was taken over by it, so a session without a
-    // stored `seq` gets one from its checkpoint, once.
+    // completed local checkpoint was taken over by it, so a session without a
+    // stored `seq` gets one from such a checkpoint, once. A checkpoint the
+    // host wrote with the provider's own compaction restates nothing, so it
+    // gives no value.
     const initialThrough =
-        stored.kind === "absent" && checkpointSequence !== undefined
-            ? Math.max(-1, coverable(checkpointSequence - 1))
+        stored.kind === "absent" && localCheckpointSequence !== undefined
+            ? Math.max(-1, coverable(localCheckpointSequence - 1))
             : undefined;
     const edits: MessageLike[] = [];
     for (const { message, row } of rows) {
@@ -409,10 +433,16 @@ export function reclaimInstructionRows(
                     ? Math.min(storedNow.through, pending?.through ?? Number.POSITIVE_INFINITY)
                     : undefined;
             // The ids the checkpoint took over leave the set; the stored `seq`
-            // keeps them retired should the checkpoint be reverted.
+            // keeps them retired should the checkpoint be reverted. After a
+            // revert committed since this reclaim was built, those rows may be
+            // gone and their `seq` reused: keep the ids and leave the value
+            // as it is; the next pass decides on fresh rows.
             let dropped = -1;
-            for (const [id, seq] of folded) {
-                if (current.delete(id) && Number.isFinite(seq)) dropped = Math.max(dropped, seq);
+            if (revertCount(db, sessionID) === builtAfterReverts) {
+                for (const [id, seq] of folded) {
+                    if (current.delete(id) && Number.isFinite(seq))
+                        dropped = Math.max(dropped, seq);
+                }
             }
             for (const id of newlyRetired) current.add(id);
             if (coverable(dropped) >= 0)
@@ -441,8 +471,11 @@ export function reclaimInstructionRows(
         settle() {
             // The value taken from the checkpoint changes no request, so its
             // write is not one of the pass's decisions: a failure never
-            // refuses the pass, and a later pass tries again.
-            if (initialThrough === undefined) return;
+            // refuses the pass, and a later pass tries again. Nothing is
+            // written after a revert committed since this reclaim was built:
+            // the checkpoint it read may be gone.
+            if (initialThrough === undefined || revertCount(db, sessionID) !== builtAfterReverts)
+                return;
             const initial = initialThrough;
             let failure: unknown = "the replay document could not be written";
             try {

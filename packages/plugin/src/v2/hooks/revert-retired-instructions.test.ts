@@ -3,7 +3,15 @@ import {
     readReplayEnvelope,
     updateReplayDocument,
 } from "../../features/magic-context/storage-replay-document";
-import { liveRetiredInstructionThrough } from "../fold/instruction-supersession";
+import { markHostInstructionRow } from "../../hooks/magic-context/host-served-rows";
+import type { MessageLike } from "../../hooks/magic-context/tag-messages";
+import {
+    liveRetiredInstructionThrough,
+    reclaimInstructionRows,
+} from "../fold/instruction-supersession";
+import { isLocalCheckpoint } from "../fold/native-replay";
+import { seedV2ForkFromParent } from "../fork-inheritance";
+import { V2StoreReader } from "../store-reader";
 import {
     addCodeModeEntries,
     renderCodeModeCatalog,
@@ -600,5 +608,188 @@ test("rows only the retired seq covers are not listed again by id in a later che
         }
     } finally {
         await f.cleanup();
+    }
+}, 60000);
+
+test("a provider-native checkpoint gives no retired seq, so a later request that carries the rows before it serves them as before", async () => {
+    const f = await oc2ContextFixture(34112, {
+        area: "revert-retired-instructions",
+        instructions: false,
+        temporal: false,
+        cacheTtl: "never",
+        host: "2.0.22",
+    });
+    const notice = "The project instructions changed: a rule kept by no later row.";
+    try {
+        f.compartment(4);
+        await f.pass();
+        f.respond();
+        f.instruction(notice, {
+            notice: "instructions",
+            instructionSources: ["project/AGENTS.md"],
+        });
+        for (let turn = 0; turn < 3; turn++) {
+            f.user(`Turn ${turn}.`, 60000);
+            await f.pass();
+            f.respond();
+        }
+        // The host compacts with the provider's own compaction: Magic Context
+        // supplied nothing, and the checkpoint's window restates nothing.
+        f.providerFold(2);
+        f.user("After the provider checkpoint.", 60000);
+        const inWindow = await f.pass();
+        expect(inWindow.bytes).not.toContain(notice);
+        f.respond();
+        expect(storedThrough(f)).toBeUndefined();
+        f.user("A request with the whole history.", 60000);
+        const whole = await f.pass((draft) => {
+            draft.messages = f.rows.map((row) => ({
+                ...(row.type === "system" ? {} : { id: row.id }),
+                role: row.type,
+                content: [{ type: "text" as const, text: row.text }],
+                ...(row.type === "user" ? { metadata: {} } : {}),
+            }));
+        });
+        expect(whole.logs.some((line) => line.includes("rewrite permission: allowed=false"))).toBe(
+            true,
+        );
+        expect(whole.input.some((m) => m.content.some((part) => part.text === notice))).toBe(true);
+        expect(whole.bytes).toContain(notice);
+        expect(storedThrough(f)).toBeUndefined();
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a reclaim built before a committed revert neither raises the retired seq nor prunes ids when saved after it", async () => {
+    const s = await checkpointedSession(34113, true);
+    try {
+        const targetSeq = s.seqOf(s.target);
+        const lastKept = Math.max(
+            ...s.f.rows.filter((row) => row.seq < targetSeq).map((row) => row.seq),
+        );
+        const newSeq = s.seqOf(s.newID);
+        expect(newSeq).toBeGreaterThanOrEqual(targetSeq);
+        // What a pass read before the commit: the checkpoint has taken the
+        // newer catalog row (`s.newID`) over, and the pass retires one more row.
+        const row = {
+            id: "retired-by-the-pass",
+            session_id: s.f.session,
+            type: "system",
+            seq: s.checkpointSeq + 50,
+            data: { text: "x", metadata: code },
+        };
+        const message = {
+            info: {},
+            parts: [{ type: "text", text: "x" }],
+        } as unknown as MessageLike;
+        markHostInstructionRow(message.info, row as never);
+        const reclaim = reclaimInstructionRows(
+            s.f.db,
+            s.f.session,
+            [message],
+            true,
+            new Map([[s.newID, newSeq]]),
+            [],
+            s.checkpointSeq + 100,
+        );
+        expect(reclaim.hasDecisions).toBe(true);
+        await s.revert(s.target);
+        expect(liveRetiredInstructionThrough(s.f.db, s.f.session)).toBe(lastKept);
+        expect(updateReplayDocument(s.f.db, s.f.session, (doc) => reclaim.record(doc))).toBe(true);
+        reclaim.markRetired();
+        reclaim.settle?.();
+        expect(liveRetiredInstructionThrough(s.f.db, s.f.session)).toBe(lastKept);
+        expect(storedThrough(s.f)).toEqual({ session: s.f.session, through: lastKept });
+        // The pass's own decision is recorded; the ids it would have pruned stay.
+        const ids = readReplayEnvelope(s.f.db, s.f.session).instructionSupersession;
+        expect(ids).toContain(row.id);
+        expect(ids).toContain(s.newID);
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
+
+test("a reclaim built before a committed revert writes no value from the checkpoint the revert deleted", async () => {
+    const s = await checkpointedSession(34114, true);
+    try {
+        updateReplayDocument(s.f.db, s.f.session, (doc) => {
+            delete doc[throughKey];
+            return true;
+        });
+        const reclaim = reclaimInstructionRows(
+            s.f.db,
+            s.f.session,
+            [],
+            false,
+            new Map(),
+            [],
+            s.checkpointSeq,
+            undefined,
+            s.checkpointSeq,
+        );
+        await s.revert(s.target);
+        reclaim.markRetired();
+        reclaim.settle?.();
+        expect(storedThrough(s.f)).toBeUndefined();
+    } finally {
+        await s.f.cleanup();
+    }
+}, 60000);
+
+test("a fork whose parent has no retired seq takes its own from its copied local checkpoint", async () => {
+    const s = await checkpointedSession(34115);
+    const reader = new V2StoreReader(process.env.OPENCODE_DB!);
+    try {
+        updateReplayDocument(s.f.db, s.f.session, (doc) => {
+            delete doc[throughKey];
+            return true;
+        });
+        const child = "ses-fork-without-parent-seq";
+        s.f.raw
+            .prepare(
+                `INSERT INTO session_v2(id,directory,fork_session_id,fork_boundary)
+                 SELECT ?, directory, id, json_object('type','through','messageID',
+                     (SELECT id FROM session_message WHERE session_id=? ORDER BY seq DESC LIMIT 1))
+                 FROM session_v2 WHERE id=?`,
+            )
+            .run(child, s.f.session, s.f.session);
+        s.f.raw
+            .prepare(
+                `INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data)
+                 SELECT ? || '_' || seq, ?, type, seq, time_created, time_updated, data
+                 FROM session_message WHERE session_id=?`,
+            )
+            .run(child, child, s.f.session);
+        expect(seedV2ForkFromParent({ db: s.f.db, store: reader, sessionId: child }).kind).toBe(
+            "seeded",
+        );
+        expect(readReplayEnvelope(s.f.db, child)[throughKey]).toBeUndefined();
+        // The fork's latest checkpoint is the parent's checkpoint, copied at
+        // the same seq.
+        const cut = reader.latestCompaction(child)!;
+        expect(cut.seq).toBe(s.checkpointSeq);
+        expect(isLocalCheckpoint(cut)).toBe(true);
+        const reclaim = reclaimInstructionRows(
+            s.f.db,
+            child,
+            [],
+            false,
+            new Map(),
+            [],
+            cut.seq,
+            undefined,
+            cut.seq,
+        );
+        reclaim.markRetired();
+        reclaim.settle?.();
+        expect(readReplayEnvelope(s.f.db, child)[throughKey]).toEqual({
+            session: child,
+            through: cut.seq - 1,
+        });
+        expect(storedThrough(s.f)).toBeUndefined();
+    } finally {
+        reader.close();
+        await s.f.cleanup();
     }
 }, 60000);
