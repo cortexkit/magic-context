@@ -40,6 +40,51 @@ fn surface_workers_and_readers_offer_keep_with_string_tags_and_note() {
     }
 }
 
+/// A history block that starts after the session's first message opens with
+/// a line telling the model that `ctx_search` finds the older messages and
+/// `ctx_expand` opens them (the `main-agent/session-history.older` frame).
+/// The line has one form only, because every session with a history block
+/// can call both: only a preset with a summarizer has one, and each such
+/// preset is served both tools while it compacts. A preset that gets a
+/// summarizer without them fails here, and the line then needs a form that
+/// names neither tool.
+#[test]
+fn every_preset_with_a_history_block_serves_ctx_search_and_ctx_expand() {
+    let definition = tool_catalog::definition();
+    let names: Vec<&str> = definition.preset_tools["compacting"]
+        .keys()
+        .chain(definition.preset_aliases.keys())
+        .map(String::as_str)
+        .collect();
+    let mut with_history = Vec::new();
+    for name in names {
+        let Some(features) = crate::preset::features(name) else {
+            continue;
+        };
+        if !features.summarizer {
+            continue;
+        }
+        with_history.push(name);
+        let preset = tool_catalog::Preset::parse(name).expect(name);
+        let served: Vec<&str> = tool_catalog::served_tools(
+            preset,
+            true,
+            &serde_json::Map::new(),
+            &example_catalog_config(),
+        )
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+        for tool in ["ctx_search", "ctx_expand"] {
+            assert!(
+                served.contains(&tool),
+                "{name} has a history block but no {tool}"
+            );
+        }
+    }
+    assert!(with_history.contains(&"head"), "{with_history:?}");
+}
+
 #[test]
 fn the_catalog_keeps_a_custom_note_description_with_smart_notes_off() {
     let mut config = example_catalog_config();

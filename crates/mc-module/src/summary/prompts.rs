@@ -52,7 +52,7 @@ impl WorkspaceRule {
 
 /// The text of one of Magic Context's own frames (`frames/`), without the
 /// newline that ends its file.
-fn frame(name: &str) -> &'static str {
+pub(crate) fn frame(name: &str) -> &'static str {
     let (_, text) = FRAMES
         .iter()
         .find(|(full, _)| *full == name)
@@ -62,7 +62,7 @@ fn frame(name: &str) -> &'static str {
 
 /// Replace each runtime marker `⟦name⟧` in `template` with its value, in one
 /// pass, so a value that looks like a marker stays as written.
-fn fill(template: &str, values: &[(&str, &str)]) -> String {
+pub(crate) fn fill(template: &str, values: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;
     while let Some(start) = rest.find('⟦') {
