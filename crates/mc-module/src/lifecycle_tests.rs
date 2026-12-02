@@ -162,6 +162,8 @@ mod render_failed_review_tests;
 #[path = "render_failed_contract_tests.rs"]
 mod render_failed_contract_tests;
 
+#[path = "broca_reasoning_rules_tests.rs"]
+mod broca_reasoning_rules_tests;
 #[path = "numbers_unknown_contract_tests.rs"]
 mod numbers_unknown_contract_tests;
 #[path = "omitted_parts_tests.rs"]

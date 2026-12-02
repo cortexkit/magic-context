@@ -1,0 +1,5 @@
+7cf75ac8daa9843a0e1bdaf54d43263e650010d4ceee33787a19171a60e74d58  entries-gpt-6.2-sol-chatgpt-fact-true.json
+97fbc2009e0f34f40035069ced9770d66e8ff60d77f3077d22d7e17fddf3cd48  setup-claude-opus-5-5-anthropic-fact-absent.json
+11bddacb2f32641ae49b25d4891d46ba22344bbb30d850dc345938c04c920014  setup-claude-opus-5-5-anthropic-fact-true.json
+dd1cf349b117f02c37156b513753873d0220f6480058a2386de84174c63a6cf3  setup-claude-opus-5-anthropic-fact-false.json
+e68b04e8ce2fa390aa7d3ee921959e0b4f5652d973c1f70da3af2b25a800e3c8  setup-gpt-6.2-sol-chatgpt-fact-true.json
