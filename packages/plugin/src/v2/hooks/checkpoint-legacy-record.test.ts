@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { clearSession } from "../../features/magic-context/storage-meta-session";
+import { clearPersistedLkgSlot } from "../../hooks/magic-context/lkg-persist";
 import * as supersession from "../fold/instruction-supersession";
 import { instructionsLeftOut } from "../fold/instruction-supersession";
 import { bindNativeRowID } from "../fold/native-replay";
@@ -15,6 +16,7 @@ import {
     permitted,
     publishHistory,
     realOldRelease,
+    settle,
     recordedLeftOut,
     replayRecordKeys,
     rewriteAdmission,
@@ -354,18 +356,16 @@ test("an old record served through the managed-history fallback keeps what it se
     }
 }, 60000);
 /**
- * The one state in which this release has to guess what the last request
- * carried: nothing is recorded yet and the old record no longer names the
- * latest completed checkpoint. The guess is that the old release served that
- * record natively. It is wrong when the old release itself sent a request in
- * that state, through managed history, which carries the covered notice: then
- * the notice leaves on this release's first request without permission, once.
+ * With nothing recorded yet, the first request of this release sends what the
+ * old release's own next request would have sent. After its own failed
+ * checkpoint the old release rebuilt its request from managed history, which
+ * carries the covered notice; the request it saved shows that.
  */
 for (const [seed, kept] of [false, true].entries()) {
     // Only the old release's own code shows what its fallback sends after its
     // failed checkpoint; this code standing in for it leaves the notice out.
     test.skipIf(!realOldRelease)(
-        `after an old release's own request over its failed checkpoint, the covered notice leaves once${kept ? ", while kept signed thinking behind it stays" : ""}`,
+        `after an old release's own request over its failed checkpoint, the first request of this release is the same${kept ? ", kept signed thinking included" : ""}`,
         async () => {
             const f = await oc2ContextFixture(11568 + seed, kept ? boundModel : options);
             const old = oldRelease(f);
@@ -383,6 +383,7 @@ for (const [seed, kept] of [false, true].entries()) {
                     await writeLegacyRecords(f);
                     if (kept) pass = addThinking(f, 211_000);
                     oldServed = await pass();
+                    await settle();
                 } finally {
                     await old.restore();
                 }
@@ -392,11 +393,8 @@ for (const [seed, kept] of [false, true].entries()) {
                 await f.restart();
                 const upgraded = await pass();
                 permitted(upgraded, false);
-                expect(upgraded.bytes).not.toContain(notice);
-                // Nothing on this pass permits dropping the signed thinking, so it
-                // stays behind bytes that changed in front of it, on this one request.
-                if (kept) expect(upgraded.bytes).toContain(thinking);
-                expect(recordedLeftOut(f)).toBeDefined();
+                expect(upgraded.bytes).toBe(oldServed.bytes);
+                expect(recordedLeftOut(f)).toEqual({ through: -1, ids: [] });
                 const next = await pass();
                 permitted(next, false);
                 expect(next.bytes).toBe(upgraded.bytes);
@@ -405,6 +403,68 @@ for (const [seed, kept] of [false, true].entries()) {
                 await old.restore();
                 await f.cleanup();
             }
+        },
+        60000,
+    );
+}
+
+/**
+ * The corner the old release's rule cannot see: its last request was served
+ * natively, then its checkpoint failed before it sent another. Its next
+ * request would have come from managed history; with the request it saved,
+ * this release keeps the last request's rows instead. Without that saved
+ * request it follows the old release's rule, and the covered notice comes
+ * back once, as it would have on the old release's next request, also in
+ * front of kept signed thinking.
+ */
+for (const [seed, [saved, kept]] of [
+    [true, false],
+    [false, false],
+    [false, true],
+].entries()) {
+    // Only the old release's own code leaves the state in which its next
+    // request comes from managed history with the covered notice.
+    test.skipIf(!realOldRelease)(
+        `an old release's failed checkpoint after a natively served request: ${saved ? "its saved request keeps the notice out" : `without a saved request the notice comes back once${kept ? " in front of kept signed thinking" : ""}`}`,
+        async () => {
+        const f = await oc2ContextFixture(11574 + seed, kept ? boundModel : options);
+        const old = oldRelease(f);
+        try {
+            const notice = "A covered unmarked notice before an old-release checkpoint.";
+            await legacyCheckpoint(f, [notice]);
+            const floor = (await admittedReplay(f)).floor.after;
+            await f.restart();
+            const pass = kept ? addThinking(f, 211_000) : () => f.pass();
+            const oldServed = await oldReleasePass(f, pass);
+            expect(oldServed.bytes).not.toContain(notice);
+            if (kept) expect(oldServed.bytes).toContain(thinking);
+            await old.install();
+            try {
+                await f.restart();
+                await f.nativeFold(3, 0, "", undefined, undefined, "failed");
+                await writeLegacyRecords(f);
+            } finally {
+                await old.restore();
+            }
+            if (!saved) clearPersistedLkgSlot(f.db, f.session);
+            await f.restart();
+            const upgraded = await pass();
+            permitted(upgraded, false);
+            if (kept) expect(upgraded.bytes).toContain(thinking);
+            if (saved) {
+                expect(upgraded.bytes).toBe(oldServed.bytes);
+                expect(recordedLeftOut(f)).toEqual({ through: floor, ids: [] });
+            } else {
+                expect(upgraded.bytes).toContain(notice);
+                expect(recordedLeftOut(f)).toEqual({ through: -1, ids: [] });
+            }
+            const next = await pass();
+            permitted(next, false);
+            expect(next.bytes).toBe(upgraded.bytes);
+        } finally {
+            await old.restore();
+            await f.cleanup();
+        }
         },
         60000,
     );
