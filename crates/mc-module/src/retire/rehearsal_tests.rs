@@ -1026,6 +1026,10 @@ fn chosen_filters(conn: &Connection, store: &str) -> Vec<(String, Option<String>
         .collect()
 }
 
+/// Stored-form fragments by class (`store.table.column`), and the ids of
+/// the chosen chats' rows, as [`stored_samples`] returns them.
+type StoredSamples = (Vec<(String, Vec<u8>)>, BTreeSet<Vec<u8>>);
+
 /// Fragments of the chosen chats' rows as the stores keep them, by class
 /// (`store.table.column`): up to [`STORED_PER_CLASS`] per class, from every
 /// text or blob column of the rows the delete removes, in both stores.
@@ -1036,9 +1040,7 @@ fn chosen_filters(conn: &Connection, store: &str) -> Vec<(String, Option<String>
 /// `session`, `id`, and names ending in `_id`, of at least eight
 /// characters), so a fragment left after the delete can be told apart as an
 /// id rather than text.
-fn stored_samples(
-    census: &[(&str, &Connection, &Path)],
-) -> (Vec<(String, Vec<u8>)>, BTreeSet<Vec<u8>>) {
+fn stored_samples(census: &[(&str, &Connection, &Path)]) -> StoredSamples {
     let mut samples: Vec<(String, Vec<u8>)> = Vec::new();
     let mut ids: BTreeSet<Vec<u8>> = BTreeSet::new();
     for (store, conn, _) in census {
