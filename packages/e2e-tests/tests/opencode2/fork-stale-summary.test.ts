@@ -880,7 +880,7 @@ async function runScenario(scenario: (typeof SCENARIOS)[number]) {
 // OpenCode 2 stores a "Today's date is now" system row and sends it on the
 // first request of a new day, so midnight during a run shifts the parent's
 // rows or enters one compared request only. Such a run is repeated once.
-test.each(SCENARIOS)(
+test.each([...SCENARIOS])(
 	"OpenCode 2: %s",
 	(scenario) => repeatIfDayChanged(() => runScenario(scenario)),
 	SCENARIO_TIMEOUT,
