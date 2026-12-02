@@ -3195,6 +3195,7 @@ const TEMPLATE_DATA = [
 "pp.injectM0M1",
 "replayRebuild",
 "retrospective",
+"skeleton_real",
 "tag.assignTag",
 "thinking_hold",
 "conversation\x01:",

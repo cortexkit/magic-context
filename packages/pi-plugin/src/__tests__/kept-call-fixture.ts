@@ -146,9 +146,10 @@ export function fixture(
 	model: Model = router,
 	options: Record<string, unknown> = {},
 	omp = false,
+	databasePath?: string,
 ) {
 	_resetHarnessForTesting();
-	const db = createTestDb();
+	const db = createTestDb(databasePath);
 	if (omp) {
 		_resetHarnessForTesting();
 		setHarness("omp");
@@ -190,12 +191,12 @@ export function fixture(
 	};
 	restart();
 	registerCtxFlushCommand(fake.pi as never, { db });
-	const flush = () =>
+	const flush = (flushModel: Model = model) =>
 		(
 			fake.commands.get("ctx-flush") as {
 				handler: (args: string, ctx: unknown) => Promise<void>;
 			}
-		).handler("", fakeContext(sessionId));
+		).handler("", Object.assign(fakeContext(sessionId), { model: flushModel }));
 	// Percent 0 is a pass without rebuild permission (unless something else
 	// rebuilds); 90 lies in the band where pressure lets a pass rebuild.
 	const pass = async (

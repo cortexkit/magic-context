@@ -336,7 +336,7 @@ export type TagTarget = {
      * source (which never carries the prefix) puts it back with this.
      */
     textPrefix?: string;
-    drop?: () => ToolDropResult;
+    drop?: (keepRealArguments?: boolean) => ToolDropResult;
     /** Legacy skeleton: arguments replaced by the `{"dropped": …}` marker.
      * Replay-only, for `drop_mode = 'truncated'` tags not yet converted. */
     truncate?: () => ToolDropResult;

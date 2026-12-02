@@ -184,7 +184,7 @@ export interface TranscriptPart {
      * means the marker. A host that answers true may note the call, so every
      * copy of it the host sends carries the same arguments.
      */
-    keepsRealArgumentsWhenKept?(): boolean;
+    keepsRealArgumentsWhenKept?(force?: boolean): boolean;
 
     /** Remove one half of a complete tool arc. Callers must remove both halves together. */
     remove?(): boolean;

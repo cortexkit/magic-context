@@ -849,6 +849,7 @@ export function applyFlushedStatuses(
     db: ContextDatabase,
     targets: Map<number, TagTarget>,
     preloadedTags?: readonly Pick<TagEntry, "tagNumber" | "type" | "status" | "dropMode">[],
+    keepRealArgumentsFor?: ReadonlySet<number>,
 ): boolean {
     let didMutateMessage = false;
     // Rows without a target in the visible output cannot change that output.
@@ -883,7 +884,8 @@ export function applyFlushedStatuses(
                         didMutateMessage = true;
                     }
                 } else {
-                    const dropResult = target?.drop?.() ?? "absent";
+                    const dropResult =
+                        target?.drop?.(keepRealArgumentsFor?.has(tag.tagNumber)) ?? "absent";
                     if (dropResult === "removed" || dropResult === "truncated") {
                         didMutateMessage = true;
                     }

@@ -1425,10 +1425,10 @@ function buildAggregateTarget(
 
     // Whether the host keeps this kept call's real arguments. Asks every call
     // occurrence, so the host learns about each call it must send that way.
-    const keepsRealArgumentsWhenKept = (): boolean => {
+    const keepsRealArgumentsWhenKept = (force?: boolean): boolean => {
         let keeps = false;
         for (const occ of occurrences) {
-            if (occ.kind === "tool_use" && occ.part.keepsRealArgumentsWhenKept?.() === true)
+            if (occ.kind === "tool_use" && occ.part.keepsRealArgumentsWhenKept?.(force) === true)
                 keeps = true;
         }
         return keeps;
@@ -1512,7 +1512,7 @@ function buildAggregateTarget(
             }
             return occurrences[0]?.part.getText() ?? null;
         },
-        drop(): "removed" | "truncated" | "absent" | "incomplete" {
+        drop(keepRealArguments?: boolean): "removed" | "truncated" | "absent" | "incomplete" {
             if (!complete()) return "incomplete";
             if (!requiresToolArcSkeleton) {
                 const authorization = occurrences.map((occ) => occ.part.canRemove?.());
@@ -1548,7 +1548,8 @@ function buildAggregateTarget(
             // whose model allowed it), this renders the bytes of a
             // `skeleton_real` row: real arguments, `[dropped §N§]` result. The
             // row stays `full`, so a later pass that can remove the call does.
-            if (keepsRealArgumentsWhenKept()) return skeletonReal();
+            if (keepsRealArgumentsWhenKept(keepRealArguments) || keepRealArguments)
+                return skeletonReal();
             // Otherwise the call keeps its place with a `{"dropped": …}` marker
             // in its arguments. That is the form such a row has had since it was
             // dropped, and replaying it keeps the cached prompt's bytes: a `full`

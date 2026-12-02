@@ -190,6 +190,29 @@ export function saveNativeToolInputs(
     }
 }
 
+/** Remove only the specified saved native tool inputs, leaving other calls and reasoning intact. */
+export function removeNativeToolInputs(
+    db: Database,
+    sessionId: string,
+    callIds: readonly string[],
+): void {
+    if (callIds.length === 0) return;
+    nativeWriteBarriers.get(db)?.get(sessionId)?.();
+    const persisted = updateReplayDocument(db, sessionId, (doc) => {
+        const current = parseNativeReplayState(doc, sessionId);
+        let changed = false;
+        for (const id of callIds) {
+            if (current.toolInputs.delete(id)) changed = true;
+        }
+        if (!changed) return false;
+        replaceNativeReplayState(doc, current, sessionId);
+        return true;
+    });
+    if (!persisted) {
+        throw new Error(`failed to persist native replay state for session ${sessionId}`);
+    }
+}
+
 /**
  * Return assistant entries whose native reasoning was cleared. Missing legacy
  * state is empty; malformed stored native state fails closed.

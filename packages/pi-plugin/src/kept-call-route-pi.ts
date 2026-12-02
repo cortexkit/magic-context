@@ -7,7 +7,8 @@
 // own API accepts the marker, and on its Claude models that sign their
 // thinking over every byte before it, changing an old call's arguments
 // invalidates the signatures that follow and costs one rejected request.
-// So a request to Anthropic's own API keeps the marker, as 0.49.95 sent it.
+// For recorded removals, retain the provider-name match used by older requests.
+// A new flush uses the separate provider-and-API check below.
 // The answer depends only on the pass's model: a model change, which may
 // rebuild the cached prefix, is the only pass where it changes. A router
 // that resolves to Claude is not Anthropic's own API here; its target is not
@@ -16,4 +17,11 @@
 /** Whether kept dropped calls keep the marker for requests to `provider`. */
 export function keptCallsKeepMarkerFor(provider: string | undefined): boolean {
 	return provider === "anthropic";
+}
+
+export function isPiAnthropicMessagesRoute(
+	provider: string | undefined,
+	api: string | undefined,
+): boolean {
+	return provider === "anthropic" && api === "anthropic-messages";
 }

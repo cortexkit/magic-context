@@ -399,7 +399,8 @@ async function keptCallCorpus(): Promise<Passes> {
 				["defer after bust", () => s.pass(router)],
 			]);
 			// `/ctx-flush` on a model that keeps the pair: the queued drops become
-			// `full` rows without a removal record and keep the marker.
+			// `full` rows without a removal record, sent with their arguments and
+			// stored as kept on the first pass that may rebuild (the flush's own).
 			await run("flush-keep-arcs", (s) => [
 				["first", () => s.pass(router)],
 				["queue", async () => s.queueOldest()],
@@ -806,15 +807,16 @@ const CHANGED_PASSES: Array<{
 		why: "a call kept in place gets no removal record",
 	},
 	{
-		// The same after `/ctx-flush` on a model that keeps the pair. The six
-		// flushed calls are `full` rows without a removal record, so they keep
-		// the marker in both copies, as in 0.49.95.
+		// `/ctx-flush` on a model that keeps the pair. 0.49.95 and 0.49.97
+		// sent the six flushed calls, `full` rows without a removal record,
+		// with the marker in both copies on every pass; they now carry the
+		// arguments the model wrote. On the native shapes the bust passes also
+		// change as above: a call kept in place gets no removal record.
 		match: (key) =>
-			/^kept-call\|(pi|omp)\+native\|flush-keep-arcs\|(bust|defer after bust)$/.test(
+			/^kept-call\|(pi|omp)(\+native)?\|flush-keep-arcs\|(defer|defer again|bust|defer after bust)$/.test(
 				key,
 			),
-		why: "a call kept in place gets no removal record; flushed calls keep the marker",
-		keepsMarker: (call) => /^call-[0-5]$/.test(call),
+		why: "flushed calls kept in place are sent with their arguments",
 	},
 	{
 		// On Anthropic's own API the dropped calls keep the marker in both
@@ -900,6 +902,6 @@ describe("requests compared with 0.49.95, pass by pass", () => {
 					problems.push(`${key}: ${call}`);
 		}
 		expect(problems).toEqual([]);
-		expect({ identical, changed }).toEqual({ identical: 174, changed: 60 });
+		expect({ identical, changed }).toEqual({ identical: 162, changed: 72 });
 	});
 });

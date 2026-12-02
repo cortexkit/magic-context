@@ -58,6 +58,10 @@ describe("clearContextHandlerSession internals", () => {
 		// Pinned: was also missing pre-audit.
 		expect(body).toContain("systemPromptRefreshSessions.delete(sessionId)");
 	});
+
+	test("deletes pending /ctx-flush tool decisions", () => {
+		expect(body).toContain("pendingFlushedToolTags.delete(sessionId)");
+	});
 });
 
 describe("session switch handler wiring", () => {

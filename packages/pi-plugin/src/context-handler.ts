@@ -102,6 +102,7 @@ import {
 	isWrapupInProgress,
 	setSessionWorkMetrics,
 	updateSessionMeta,
+	updateTagDropMode,
 } from "@magic-context/core/features/magic-context/storage";
 import { getOrCreateSessionMeta } from "@magic-context/core/features/magic-context/storage-meta";
 import {
@@ -128,7 +129,10 @@ import {
 	resolveEpochFloorForPass,
 	setEmergencyDropSample,
 } from "@magic-context/core/features/magic-context/storage-meta-persisted";
-import { getNativeReplayState } from "@magic-context/core/features/magic-context/storage-native-replay";
+import {
+	getNativeReplayState,
+	removeNativeToolInputs,
+} from "@magic-context/core/features/magic-context/storage-native-replay";
 import { getSourceContents } from "@magic-context/core/features/magic-context/storage-source";
 import { tagIdentityRevisionKey } from "@magic-context/core/features/magic-context/storage-tag-identity-revision";
 import {
@@ -400,7 +404,10 @@ import {
 	keptCallArgumentsMayHaveGrown,
 	rememberReturnedKeptCallArguments,
 } from "./kept-call-fit-pi";
-import { keptCallsKeepMarkerFor } from "./kept-call-route-pi";
+import {
+	isPiAnthropicMessagesRoute,
+	keptCallsKeepMarkerFor,
+} from "./kept-call-route-pi";
 import {
 	canClearNativeReasoning,
 	NATIVE_TOOL_REMOVAL_MARKER,
@@ -1006,6 +1013,51 @@ const commitSeenLastPass = new Map<string, boolean>();
 const historyRefreshSessions = new Set<string>();
 const systemPromptRefreshSessions = new Set<string>();
 const pendingMaterializationSessions = new Set<string>();
+// Only the slash command knows which rows it just moved to dropped. Do not
+// infer that from the stored status: older rows may already replay a marker.
+const pendingFlushedToolTags = new Map<string, Set<number>>();
+
+export function notePiFlushedToolTags(
+	sessionId: string,
+	tagNumbers: readonly number[],
+): void {
+	if (!activeContextHandlerSessions.has(sessionId))
+		trackSessionForProject("", sessionId);
+	let tags = pendingFlushedToolTags.get(sessionId);
+	if (!tags) {
+		tags = new Set();
+		pendingFlushedToolTags.set(sessionId, tags);
+	}
+	for (const tagNumber of tagNumbers) tags.add(tagNumber);
+}
+
+function forgetPiFlushedToolTags(
+	sessionId: string,
+	tags: Set<number>,
+	tagNumbers: Iterable<number>,
+): void {
+	for (const tagNumber of tagNumbers) tags.delete(tagNumber);
+	if (tags.size === 0) pendingFlushedToolTags.delete(sessionId);
+}
+
+function piUndecidedFlushTags(
+	db: ContextDatabase,
+	sessionId: string,
+): Set<number> | undefined {
+	const tags = pendingFlushedToolTags.get(sessionId);
+	if (!tags) return undefined;
+	const undecided = new Set(
+		getTagsByNumbers(db, sessionId, [...tags])
+			.filter((tag) => tag.status === "dropped" && tag.dropMode === "full")
+			.map((tag) => tag.tagNumber),
+	);
+	forgetPiFlushedToolTags(
+		sessionId,
+		tags,
+		[...tags].filter((tag) => !undecided.has(tag)),
+	);
+	return tags.size > 0 ? tags : undefined;
+}
 const deferredHistoryRefreshSessions = new Set<string>();
 const deferredMaterializationSessions = new Set<string>();
 // Fingerprint the effective host prompt, not injection metadata: later extensions
@@ -8014,6 +8066,12 @@ export function registerPiContextHandler(
 						);
 						timing.start("transcriptBuild");
 						const recoverySessionId = sessionIdForError;
+						const flushedToolTags = isPiAnthropicMessagesRoute(
+							ctx.model?.provider,
+							ctx.model?.api,
+						)
+							? undefined
+							: pendingFlushedToolTags.get(recoverySessionId);
 						// Kept drops on the saved request follow the same rule as an
 						// ordinary pass: real arguments when a removal of the pair is
 						// recorded. The records are read once, and only when a kept drop
@@ -8085,6 +8143,7 @@ export function registerPiContextHandler(
 								allowReasoningPrefixRewrite: true,
 							}),
 							drops,
+							flushedToolTags,
 						);
 						const working = recoveryTranscript.getWorkingMessages();
 						recoveryTranscript.commit();
@@ -10653,6 +10712,12 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	// orphaning tags/source_contents/caveman/drop-state. Positional entryIds is
 	// exactly aligned here: tagging runs at transcript-build time, before any splice.
 	let nativeRemovalInputs: Map<string, string> | undefined;
+	const flushedToolTags = isPiAnthropicMessagesRoute(
+		args.resolvedProviderID,
+		args.providerApi,
+	)
+		? undefined
+		: piUndecidedFlushTags(args.db, args.sessionId);
 	let probingExecuteRemoval = false;
 	try {
 		nativeRemovalInputs = getNativeReplayState(
@@ -10716,6 +10781,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 		{
 			preserveReasoningToolArcs:
 				args.reasoningClearing?.preserveReasoningToolArcs,
+			trackFlushedToolArguments: flushedToolTags !== undefined,
 			// A `full` drop this pass keeps in place (the model keeps tool pairs
 			// beside its reasoning, or the call ends the request) carries the
 			// arguments the model wrote when a removal of its pair is recorded: the
@@ -11643,6 +11709,7 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	) {
 		args.tagger.cleanup(args.sessionId);
 		args.tagger.initFromDb(args.sessionId, args.db);
+		if (flushedToolTags) piUndecidedFlushTags(args.db, args.sessionId);
 		nativeRemovalInputs = getNativeReplayState(
 			args.db,
 			args.sessionId,
@@ -11848,14 +11915,26 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 	);
 	const tFlushed = performance.now();
 	runPersistedReplayStage("flushed-status-failure", undefined, () => {
-		const render = () =>
+		const render = (tags = flushedDroppedTags) =>
 			applyFlushedStatuses(
 				args.sessionId,
 				args.db,
 				targets,
-				flushedDroppedTags,
+				tags,
+				flushedToolTags,
 			);
 		const savedRemovalInputs = nativeRemovalInputs;
+		const candidates = flushedToolTags
+			? flushedDroppedTags.filter(
+					(tag) =>
+						tag.type === "tool" &&
+						tag.dropMode === "full" &&
+						flushedToolTags.has(tag.tagNumber) &&
+						targets.get(tag.tagNumber)?.canDrop?.() === true,
+				)
+			: [];
+		const decideFlush =
+			savedRemovalInputs !== undefined && candidates.length > 0;
 		const needsRemovalPreparation =
 			savedRemovalInputs !== undefined &&
 			flushedDroppedTags.some(
@@ -11865,20 +11944,90 @@ async function runPipeline(args: RunPipelineArgs): Promise<RunPipelineResult> {
 					savedRemovalInputs.get(tag.messageId) !== NATIVE_TOOL_REMOVAL_MARKER,
 			);
 		// Replaying existing permissions does not need a new write transaction.
-		if (!isCacheBustingPass || !needsRemovalPreparation) return render();
+		if (!isCacheBustingPass || (!needsRemovalPreparation && !decideFlush))
+			return render();
 		try {
 			// Eager markers and rendering have one failure boundary. A failed render
 			// must not publish durable or in-memory permission for unvisited calls.
 			nativeRemovalInputs = savedRemovalInputs && new Map(savedRemovalInputs);
-			return args.db
-				.transaction(() =>
-					removalBatch((flush) => {
-						prepareFlushedToolRemovals(targets, flushedDroppedTags);
+			const decided: number[] = [];
+			const changed = args.db
+				.transaction(() => {
+					let tags = flushedDroppedTags;
+					let current = candidates;
+					if (decideFlush) {
+						// Another process may have recorded the removal or restored the
+						// row since the pass began. Decide only against the locked read.
+						try {
+							nativeRemovalInputs = getNativeReplayState(
+								args.db,
+								args.sessionId,
+							).toolInputs;
+						} catch (error) {
+							if (!isNativeReplayContentError(error)) throw error;
+							nativeRemovalInputs = undefined;
+						}
+						const ids = candidates.map((tag) => tag.tagNumber);
+						const reread = new Map(
+							getTagsByNumbers(args.db, args.sessionId, ids).map((tag) => [
+								tag.tagNumber,
+								tag,
+							]),
+						);
+						const candidateIds = new Set(ids);
+						tags = flushedDroppedTags.flatMap((tag) => {
+							if (!candidateIds.has(tag.tagNumber)) return [tag];
+							const now = reread.get(tag.tagNumber);
+							if (now?.status !== "dropped" || now.dropMode !== "full")
+								decided.push(tag.tagNumber);
+							return now?.status === "dropped" ? [now] : [];
+						});
+						current = tags.filter(
+							(tag) =>
+								candidateIds.has(tag.tagNumber) && tag.dropMode === "full",
+						);
+					}
+					return removalBatch((flush) => {
+						prepareFlushedToolRemovals(targets, tags);
 						flush();
-						return render();
-					}),
-				)
+						if (decideFlush && nativeRemovalInputs) {
+							const obsoleteInputs: string[] = [];
+							for (const tag of current) {
+								if (
+									!hasRecordedPiToolRemoval({
+										db: args.db,
+										sessionId: args.sessionId,
+										callId: tag.messageId,
+										saved: nativeRemovalInputs,
+									})
+								) {
+									// The batch records every removable pair before this point.
+									// A complete pair with no record must stay in the request.
+									updateTagDropMode(
+										args.db,
+										args.sessionId,
+										tag.tagNumber,
+										"skeleton_real",
+									);
+									if (nativeRemovalInputs.delete(tag.messageId))
+										obsoleteInputs.push(tag.messageId);
+								}
+								decided.push(tag.tagNumber);
+							}
+							// The deciding request uses the host's native input. An old
+							// override must not reappear when later passes replay this row.
+							removeNativeToolInputs(args.db, args.sessionId, obsoleteInputs);
+						}
+						// Fresh kept rows render the same real arguments both before and
+						// after their decision. Retain the transient rule through render
+						// so the native replay stage can see which calls were kept.
+						return render(tags);
+					});
+				})
 				.immediate();
+			if (flushedToolTags)
+				forgetPiFlushedToolTags(args.sessionId, flushedToolTags, decided);
+			return changed;
 		} catch (error) {
 			nativeRemovalInputs = savedRemovalInputs;
 			// Publication failed before rendering; retain the legacy per-call fallback.
@@ -13968,6 +14117,7 @@ export function clearContextHandlerSession(sessionId: string): void {
 	historyRefreshSessions.delete(sessionId);
 	clearPendingMaterialization(pendingMaterializationSessions, sessionId);
 	systemPromptRefreshSessions.delete(sessionId);
+	pendingFlushedToolTags.delete(sessionId);
 	deferredHistoryRefreshSessions.delete(sessionId);
 	deferredMaterializationSessions.delete(sessionId);
 	firstContextPassSeenBySession.delete(sessionId);

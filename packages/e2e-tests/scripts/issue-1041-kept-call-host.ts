@@ -19,18 +19,32 @@ import { Database } from "bun:sqlite";
  *   stuck     A session the published 0.49.93 left refused on the router is
  *             accepted on its very next request with the plugin under test,
  *             and on the requests after it.
+ *   flush     A session that lives on the router (no model change) queues
+ *             drops of 12 codemode calls with ctx_reduce and applies them with
+ *             /ctx-flush. Every request after the flush, a host restart
+ *             included, is accepted with the 12 calls carrying their
+ *             arguments; so are Azure OpenAI Responses and Codex after it.
+ *   flush-stuck
+ *             The published 0.49.97 runs the same flush and is refused on the
+ *             router (calls beside reasoning sent with the marker); the plugin
+ *             under test takes over the same session and its very next
+ *             request is accepted, as are the requests after it.
  * The process exits 0 only when every check passes; otherwise it prints the
- * failed checks and exits 1. Against the published 0.49.93 itself both
- * scenarios fail: that is the fault.
+ * failed checks and exits 1. Against the published 0.49.93 itself the first
+ * two scenarios fail, and against 0.49.97 the flush scenarios fail: that is
+ * the fault.
  *
  * What it needs: network access (it installs @earendil-works/pi-coding-agent
- * 1.7.0 and @cortexkit/pi-magic-context 0.49.93 from npm), Bun, Node, npm, and
- * lsof (fetched from the gate's pinned Debian package when it is missing).
+ * 1.7.0 and @cortexkit/pi-magic-context 0.49.93 and 0.49.97 from npm), Bun,
+ * Node, npm, and lsof (fetched from the Debian package scripts/gate-tools.ts
+ * pins as LSOF_DEB when it is missing).
  *
  * Usage, from the repository root:
  *   bun packages/e2e-tests/scripts/issue-1041-kept-call-host.ts \
  *     --plugin=checkout|published|<path to a packed .tgz> \
- *     [--scenario=reported|stuck|all] [--out=<report.json>]
+ *     [--scenario=reported|stuck|flush|flush-stuck|all] [--out=<report.json>]
+ * `published` runs the scenarios with 0.49.93 (reported, stuck) or 0.49.97
+ * (flush, flush-stuck) as the plugin under test.
  * `checkout` builds and packs packages/pi-plugin from this checkout.
  *
  * Live stores are never touched: every host process runs with HOME, the XDG
@@ -54,6 +68,9 @@ import { MockProvider } from "../src/mock-provider/server";
 
 const PI_VERSION = "1.7.0";
 const PUBLISHED_PLUGIN = "0.49.93";
+// The release whose /ctx-flush left calls beside reasoning with the marker.
+const FLUSH_PUBLISHED_PLUGIN = "0.49.97";
+const FLUSH_SCENARIOS = new Set(["flush", "flush-stuck"]);
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const GRAMMAR_REFUSAL =
 	'Grammar tool call "codemode" requires argument "code" to be a string.';
@@ -67,7 +84,7 @@ const args = new Map(
 const pluginArg = args.get("plugin") ?? "checkout";
 const scenarios =
 	(args.get("scenario") ?? "all") === "all"
-		? ["reported", "stuck"]
+		? ["reported", "stuck", "flush", "flush-stuck"]
 		: [args.get("scenario") as string];
 
 const runBase = join(tmpdir(), "magic-context/issue-1041-kept-call");
@@ -115,7 +132,7 @@ function install(dir: string, plugin: string) {
 
 function pluginUnderTest(): string {
 	if (pluginArg === "published")
-		return `@cortexkit/pi-magic-context@${PUBLISHED_PLUGIN}`;
+		return `published ${PUBLISHED_PLUGIN} or ${FLUSH_PUBLISHED_PLUGIN}, per scenario`;
 	if (pluginArg !== "checkout") return resolve(pluginArg);
 	const pkg = join(REPO_ROOT, "packages/pi-plugin");
 	run(["bun", "run", "build"], pkg, "build packages/pi-plugin");
@@ -585,12 +602,17 @@ export default (pi) => {
 					name?: string;
 					type?: string;
 					arguments?: string;
+					input?: string;
 				}>)
 			: [];
 		for (const item of input) {
 			if (item?.name !== "codemode") continue;
-			if (item.type === "custom_tool_call") code++;
-			else if (item.type === "function_call") {
+			// A custom call carries the code as its input; Oh My Pi sends an
+			// empty input for a marker, so only a non-empty input counts.
+			if (item.type === "custom_tool_call") {
+				if (typeof item.input === "string" && item.input.length > 0) code++;
+				else markers++;
+			} else if (item.type === "function_call") {
 				const parsed = JSON.parse(item.arguments ?? "{}");
 				if (typeof parsed.code === "string") code++;
 				else if (typeof parsed.dropped === "string") markers++;
@@ -680,6 +702,107 @@ export default (pi) => {
 		row.requestsSent >= 1 &&
 		row.wire?.code === code &&
 		row.wire?.markers === 0;
+	/** Accepted on the router itself, with no model change on the way. */
+	const acceptedOnRouter = (row: Awaited<ReturnType<typeof send>>) =>
+		accepted(row, 15) &&
+		(row.contextEvent as { model?: string } | null)?.model === "router/auto";
+	/** Log lines of the plugin's HARD fold conversion, which ends the marker on its own. */
+	const foldConversions = () => {
+		const found = Bun.spawnSync(["grep", "-rh", "HARD fold converted", root]);
+		return found.stdout.toString().trim().split("\n").filter(Boolean).length;
+	};
+	/** The session's tool rows by status and drop mode, and its queued drops. */
+	const storedDrops = () => {
+		const handle = new Database(dbFile, { readonly: true });
+		try {
+			return {
+				pending: (
+					handle
+						.query("SELECT COUNT(*) AS n FROM pending_ops WHERE session_id = ?")
+						.get(sessionId) as { n: number }
+				).n,
+				tools: handle
+					.query(
+						"SELECT status, drop_mode AS mode, COUNT(*) AS n FROM tags WHERE session_id = ? AND type = 'tool' AND tool_name = 'codemode' GROUP BY status, drop_mode ORDER BY status, drop_mode",
+					)
+					.all(sessionId),
+			};
+		} finally {
+			handle.close();
+		}
+	};
+	/**
+	 * On the router (a model that keeps tool pairs beside reasoning): queue
+	 * drops of the 12 oldest codemode calls with ctx_reduce, then apply them
+	 * with /ctx-flush. No model change before the flush.
+	 */
+	const flushOnRouter = async (label: string) => {
+		await switched("router", "auto");
+		const base = await send(`${label}: baseline on the router`);
+		check(
+			`${name}: baseline on the router is accepted with 15 real calls`,
+			accepted(base, 15),
+			base,
+		);
+		await proveStores(label);
+		const handle = new Database(dbFile, { readonly: true });
+		const tags = (
+			handle
+				.query(
+					"SELECT tag_number AS tag FROM tags WHERE session_id = ? AND type = 'tool' AND tool_name = 'codemode' ORDER BY tag_number",
+				)
+				.all(sessionId) as { tag: number }[]
+		).map((row) => row.tag);
+		handle.close();
+		const drop = tags.slice(0, 12).join(",");
+		mock.script([
+			{
+				content: [
+					{
+						type: "tool_use",
+						id: "tu_1041",
+						name: "ctx_reduce",
+						input: { drop },
+					},
+				],
+				stop_reason: "tool_use",
+				openaiOutput: [
+					{
+						type: "function_call",
+						call_id: "call_reduce_1041",
+						name: "ctx_reduce",
+						arguments: JSON.stringify({ drop }),
+					},
+				],
+				usage: { input_tokens: MOCK_INPUT_TOKENS, output_tokens: 5 },
+			},
+			{
+				text: "QUEUED",
+				usage: { input_tokens: MOCK_INPUT_TOKENS, output_tokens: 5 },
+			},
+		]);
+		const queued = await send(`${label}: ctx_reduce queues 12 calls`);
+		check(
+			`${name}: queueing on the router is accepted`,
+			queued.error === null,
+			queued,
+		);
+		const quiet = await send(`${label}: router, drops still queued`);
+		check(
+			`${name}: the router with drops still queued is accepted with 15 real calls`,
+			accepted(quiet, 15),
+			quiet,
+		);
+		await command("prompt", { message: "/ctx-flush" });
+		await Bun.sleep(1000);
+		const flushed = storedDrops();
+		note({ scenario: name, step: `${label}: /ctx-flush`, stored: flushed });
+		check(
+			`${name}: /ctx-flush applied every queued drop`,
+			flushed.pending === 0,
+			flushed,
+		);
+	};
 
 	try {
 		note({ scenario: name, root, pi: piCliIn(hosts.underTest).version });
@@ -725,6 +848,115 @@ export default (pi) => {
 				accepted(again, 15),
 				again,
 			);
+		} else if (name === "flush") {
+			start("underTest");
+			await flushOnRouter("plugin under test");
+			for (const label of [
+				"router, the request after /ctx-flush",
+				"router, the next request",
+			]) {
+				const row = await send(label);
+				check(
+					`flush: ${label} is accepted with 15 real calls`,
+					acceptedOnRouter(row),
+					row,
+				);
+			}
+			const decided = storedDrops();
+			note({
+				scenario: name,
+				step: "rows after the flush pass",
+				stored: decided,
+				foldConversionLogLines: foldConversions(),
+			});
+			check(
+				"flush: the flush pass stored each flushed call as kept with its arguments",
+				JSON.stringify(decided.tools).includes('"mode":"skeleton_real","n":12'),
+				decided,
+			);
+			await stop();
+			start("underTest");
+			await proveStores("plugin under test, after a restart");
+			const restarted = await send("router after a host restart");
+			check(
+				"flush: router after a host restart is accepted with 15 real calls",
+				acceptedOnRouter(restarted),
+				restarted,
+			);
+			await switched("mock-azure", "issue-1041-azure");
+			const azure = await send("Azure after /ctx-flush");
+			check(
+				"flush: Azure is accepted with 15 real calls",
+				accepted(azure, 15),
+				azure,
+			);
+			await switched("openai-codex", "issue-1041-sol");
+			const codex = await send("Codex after /ctx-flush");
+			check(
+				"flush: Codex keeps the 15 calls with their arguments",
+				accepted(codex, 15),
+				codex,
+			);
+			await switched("router", "auto");
+			const back = await send("router after Codex");
+			check(
+				"flush: router after Codex is accepted with 15 real calls",
+				accepted(back, 15),
+				back,
+			);
+		} else if (name === "flush-stuck") {
+			// The published 0.49.97 flushes on the router and is then refused:
+			// the flushed calls sit beside reasoning and go out with the marker.
+			start("old");
+			await flushOnRouter(`published ${FLUSH_PUBLISHED_PLUGIN}`);
+			const stuck = await send(
+				`${FLUSH_PUBLISHED_PLUGIN} on the router after /ctx-flush`,
+			);
+			check(
+				`flush-stuck: ${FLUSH_PUBLISHED_PLUGIN} is refused on the router after /ctx-flush (the fault)`,
+				stuck.error === GRAMMAR_REFUSAL && stuck.requestsSent === 0,
+				stuck,
+			);
+			note({
+				scenario: name,
+				step: "the store the release leaves",
+				stored: storedDrops(),
+			});
+			await stop();
+			start("underTest");
+			await proveStores("plugin under test");
+			for (const label of [
+				"the next request after the upgrade",
+				"the request after it",
+				"a third request",
+			]) {
+				const row = await send(label);
+				check(
+					`flush-stuck: ${label} still refuses the saved marker without sending`,
+					row.error === GRAMMAR_REFUSAL && row.requestsSent === 0,
+					row,
+				);
+			}
+			await switched("openai-codex", "issue-1041-sol");
+			const codex = await send("flush-stuck: switch to Codex for one request");
+			check(
+				"flush-stuck: Codex removes the 12 dropped calls",
+				accepted(codex, 3),
+				codex,
+			);
+			await switched("router", "auto");
+			const router = await send("flush-stuck: switch back to the router");
+			check(
+				"flush-stuck: the router sends all 15 real calls after the switch",
+				acceptedOnRouter(router),
+				router,
+			);
+			note({
+				scenario: name,
+				step: "rows after the upgrade",
+				stored: storedDrops(),
+				foldConversionLogLines: foldConversions(),
+			});
 		} else {
 			// The published 0.49.93 drops the calls on Codex and is then refused
 			// on the router: the stuck session.
@@ -768,16 +1000,28 @@ try {
 	await ensureLsof(runRoot);
 	const underTest = pluginUnderTest();
 	note({ runRoot, plugin: pluginArg, pluginPackage: underTest });
-	const old = install(
-		join(runRoot, "host-published"),
-		`@cortexkit/pi-magic-context@${PUBLISHED_PLUGIN}`,
-	);
+	const installed = new Map<string, string>();
+	const published = (version: string) => {
+		let dir = installed.get(version);
+		if (!dir) {
+			dir = install(
+				join(runRoot, `host-published-${version}`),
+				`@cortexkit/pi-magic-context@${version}`,
+			);
+			installed.set(version, dir);
+		}
+		return dir;
+	};
 	const tested =
 		pluginArg === "published"
-			? old
+			? undefined
 			: install(join(runRoot, "host-under-test"), underTest);
-	for (const name of scenarios)
-		await scenarioRun(name, { old, underTest: tested });
+	for (const name of scenarios) {
+		const old = published(
+			FLUSH_SCENARIOS.has(name) ? FLUSH_PUBLISHED_PLUGIN : PUBLISHED_PLUGIN,
+		);
+		await scenarioRun(name, { old, underTest: tested ?? old });
+	}
 } catch (error) {
 	failures.push(
 		`run failed: ${error instanceof Error ? error.message : String(error)}`,

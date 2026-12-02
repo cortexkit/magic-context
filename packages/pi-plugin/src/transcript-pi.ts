@@ -189,6 +189,7 @@ export function createPiTranscript(
 		 * Asked per call id when the drop renders.
 		 */
 		keptCallKeepsRealArguments?: (callId: string) => boolean;
+		trackFlushedToolArguments?: boolean;
 		/** Optional bulk persistence of the same decisions requested during measurement. */
 		authorizeToolRemovals?: (callIds: readonly string[]) => void;
 		/**
@@ -255,7 +256,7 @@ export function createPiTranscript(
 		toolRemovalProbe.set(working, options.probeToolRemoval);
 	const keptRealArgumentCalls = new Set<string>();
 	const keptRealArgumentBytes = new Map<string, number>();
-	if (options.keptCallKeepsRealArguments)
+	if (options.keptCallKeepsRealArguments || options.trackFlushedToolArguments)
 		keptCallArguments.set(working, {
 			keep: options.keptCallKeepsRealArguments,
 			calls: keptRealArgumentCalls,
@@ -950,9 +951,10 @@ function createPiAssistantPart(
 		remove(): boolean {
 			return markToolRemoval(working, messageIndex, partIndex);
 		},
-		keepsRealArgumentsWhenKept(): boolean {
+		keepsRealArgumentsWhenKept(force?: boolean): boolean {
 			const kept = keptCallArguments.get(working);
-			if (id === undefined || kept?.keep(id) !== true) return false;
+			if (id === undefined || !kept || (!force && kept.keep?.(id) !== true))
+				return false;
 			// Noted so the native replay stage keeps this call's native item as
 			// the host gave it, matching the arguments its message keeps.
 			kept.calls.add(id);
@@ -1197,7 +1199,7 @@ const toolRemovalAuthorization = new WeakMap<
 const keptCallArguments = new WeakMap<
 	PiAgentMessage[],
 	{
-		keep: (callId: string) => boolean;
+		keep?: (callId: string) => boolean;
 		calls: Set<string>;
 		bytes: Map<string, number>;
 	}
