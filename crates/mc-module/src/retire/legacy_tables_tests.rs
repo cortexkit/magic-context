@@ -142,8 +142,7 @@ fn no_rust_code_writes_the_historic_tables_that_hold_chat_text() {
             if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "tests.rs" {
                 continue;
             }
-            let text = std::fs::read_to_string(&path)
-                .unwrap()
+            let text = crate::embedded_text_tests::source_text(&path)
                 .to_ascii_uppercase()
                 .replace(['\n', ' ', '"', '`'], "");
             for table in ["RECALLS", "SESSION_NOTES"] {
@@ -161,7 +160,7 @@ fn no_rust_code_writes_the_historic_tables_that_hold_chat_text() {
                     {
                         writers.push(format!(
                             "{}: {verb} {table}",
-                            path.strip_prefix(&root).unwrap().display()
+                            crate::embedded_text_tests::relative_name(&root, &path)
                         ));
                     }
                 }

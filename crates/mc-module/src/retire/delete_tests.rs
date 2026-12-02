@@ -211,9 +211,15 @@ fn a_delete_removes_the_chat_under_every_harness() {
 }
 
 /// A delete cut off after any of its write transactions, then run again,
-/// ends in exactly the state one uninterrupted run leaves.
+/// ends in exactly the state one uninterrupted run leaves. On Windows a
+/// fixed subset of the cuts runs (`support_tests::cut_sampled`).
 #[test]
 fn an_interrupted_delete_resumes_to_the_same_end_state() {
+    // A fixed clock for the write loop, so every run makes the same commits.
+    let _clock = crate::move_in::tests::writer::fixed_clock(
+        crate::move_in::tests::writer::Clock::Continue,
+        1,
+    );
     let template = tempfile::tempdir().unwrap();
     let seeded_path = template.path().join("context.db");
     let total = {
@@ -228,7 +234,7 @@ fn an_interrupted_delete_resumes_to_the_same_end_state() {
     };
     let (transactions, expected) = total;
     assert!(transactions > 5, "{transactions}");
-    for cut in 1..transactions {
+    for cut in (1..transactions).filter(|cut| super::support_tests::cut_sampled(*cut)) {
         let copy = tempfile::tempdir().unwrap();
         std::fs::copy(&seeded_path, copy.path().join("context.db")).unwrap();
         let mut conn = Connection::open(copy.path().join("context.db")).unwrap();

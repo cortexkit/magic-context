@@ -37,8 +37,9 @@ fn a_long_write_transaction_shrinks_the_next_batch_and_short_ones_grow_it() {
     writer.finish().unwrap();
 }
 
-/// Through the delete itself: with the mover's window held open (a fixed
-/// test clock), only the adaptive bound limits a batch, which starts at one
+/// Through the delete itself: with the time limit on one write transaction
+/// (the mover's window, about 18 ms) held open by a fixed test clock, only
+/// the adaptive bound limits a batch, which starts at one
 /// row and at most doubles: 100 rows of one table take 7 transactions
 /// (1, 2, 4, 8, 16, 32 and the last 37), not one.
 #[test]

@@ -215,6 +215,17 @@ impl Host for Arc<TestHost> {
     }
 }
 
+/// Whether a cut-at-every-commit test runs cut `cut`: every cut, except on
+/// Windows, where only the first three and every seventh run. There each of
+/// the delete's write transactions is followed by a pause of at least one
+/// timer tick (about 15 ms) and each cut costs a whole delete twice, so
+/// every cut of a large chat would take minutes; every cut of a small chat
+/// still runs there
+/// (`index_option_tests::every_cut_of_a_small_chat_resumes_on_a_fresh_connection`).
+pub(crate) fn cut_sampled(cut: usize) -> bool {
+    !cfg!(windows) || cut <= 3 || cut % 7 == 0
+}
+
 /// Delete, as a decided retire would, every chat id recorded at Setup for
 /// `agent`: the delete itself, without the decision that leads to it. Each
 /// chat's outcome, or the error that cut its delete off.

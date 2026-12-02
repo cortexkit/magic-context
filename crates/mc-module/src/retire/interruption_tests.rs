@@ -77,6 +77,15 @@ fn normalize(map: &mut BTreeMap<String, Vec<String>>) {
 
 #[tokio::test]
 async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
+    // A fixed clock for the write loop: batches grow by their bound alone,
+    // so the run that counts the commits and every cut run make the same
+    // commits, however fast the machine is. With the real clock a slower
+    // run can take fewer, larger or more, smaller batches, and a cut meant
+    // for the delete then lands after it (seen on a loaded Windows runner).
+    let _clock = crate::move_in::tests::writer::fixed_clock(
+        crate::move_in::tests::writer::Clock::Continue,
+        1,
+    );
     let root = tempfile::tempdir().unwrap();
     let base = root.path().join("base");
     fixture(&base);
@@ -118,7 +127,7 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
     drop(reference_host);
 
     eprintln!("Retire interruption: {total} context.db commit boundaries");
-    for cut in 1..=total {
+    for cut in (1..=total).filter(|cut| super::support_tests::cut_sampled(*cut)) {
         let dir = root.path().join(format!("cut-{cut}"));
         copy_fixture(&base, &dir);
         let host = open_host(&dir);
@@ -147,7 +156,12 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
             assert_eq!(cut, 1, "unexpected pre-delete rollback at {cut}");
             continue;
         }
-        assert_eq!(decided.as_deref(), Some("deleting"), "cut {cut}/{total}");
+        assert_eq!(
+            decided.as_deref(),
+            Some("deleting"),
+            "cut {cut}/{total}; this run reached {} commits",
+            seen.load(Ordering::SeqCst)
+        );
 
         let restarted = open_host(&dir);
         // host() adds no rows when they already exist; reopening is the process

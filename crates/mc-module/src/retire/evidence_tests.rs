@@ -199,8 +199,8 @@ fn no_writer_creates_clause_evidence_except_by_copying_it() {
     let mut found = Vec::new();
     let mut copies = 0;
     for file in files {
-        let text = std::fs::read_to_string(&file).unwrap();
-        let name = file.strip_prefix(&root).unwrap().display().to_string();
+        let text = crate::embedded_text_tests::source_text(&file);
+        let name = crate::embedded_text_tests::relative_name(&root, &file);
         for hit in insert.find_iter(&text) {
             // The statement runs to the end of its string literal.
             let statement = &text[hit.start()..];
@@ -208,7 +208,7 @@ fn no_writer_creates_clause_evidence_except_by_copying_it() {
             let copied = from_clause_rows.is_match(statement)
                 // The summarizer's revision writes the evidence it read from
                 // the revised memories' own clause rows.
-                || (name.ends_with("two_pass/applier.rs")
+                || (name == "summary/two_pass/applier.rs"
                     && text.contains(
                         "SELECT text_hash, evidence_json FROM memory_clause_evidence WHERE memory_id = ?1 AND revision = ?2",
                     )

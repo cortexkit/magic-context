@@ -83,7 +83,12 @@ async fn a_second_serving_process_on_the_same_stores_is_refused() {
         error.contains(&super::path(&db).unwrap().display().to_string()),
         "{error}"
     );
-    assert!(error.contains(&format!("pid {pid}")), "{error}");
+    assert!(error.contains("held by another ck-mc process"), "{error}");
+    // Windows locks the file's bytes against every other reader while it is
+    // held, so only elsewhere can the refusal name the holder's pid.
+    if cfg!(not(windows)) {
+        assert!(error.contains(&format!("(pid {pid})")), "{error}");
+    }
 }
 
 /// A process started while the old one is still ending waits for it and
@@ -100,9 +105,13 @@ async fn a_new_process_serves_once_the_old_one_exits_within_the_bound() {
     assert!(lock.is_ok(), "{lock:?}");
     assert!(waited >= Duration::from_millis(500), "{waited:?}");
     assert!(waited < super::WAIT_BOUND, "{waited:?}");
-    // The new holder records its own pid.
-    let written = std::fs::read_to_string(super::path(&db).unwrap()).unwrap();
-    assert_eq!(written, std::process::id().to_string());
+    // The new holder records its own pid. Windows locks the file's bytes
+    // against every other reader, this test's own second handle included,
+    // so the pid is read back only elsewhere.
+    if cfg!(not(windows)) {
+        let written = std::fs::read_to_string(super::path(&db).unwrap()).unwrap();
+        assert_eq!(written, std::process::id().to_string());
+    }
 }
 
 /// A process that dies without releasing the lock (killed) leaves none

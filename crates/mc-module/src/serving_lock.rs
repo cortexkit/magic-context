@@ -126,10 +126,10 @@ pub async fn acquire(context_db: &Path, bound: Duration) -> Result<ServingLock, 
         }
         let holder = holder(&mut file);
         if started.elapsed() >= bound {
-            return Err(format!(
-                "serving_lock_held: {} is held by {}; another ck-mc serves these stores, so this one does not",
-                path.display(),
-                holder.map_or_else(|| "another process".to_owned(), |pid| format!("pid {pid}"))
+            return Err(held(
+                &path,
+                holder,
+                "it serves these stores, so this one does not; stop that ck-mc to serve them from here",
             ));
         }
         if !logged {
@@ -155,11 +155,10 @@ pub fn try_acquire(context_db: &Path) -> Result<ServingLock, String> {
     let mut file = open(&path)?;
     match file.try_lock() {
         Ok(()) => Ok(ServingLock { _file: file }),
-        Err(std::fs::TryLockError::WouldBlock) => Err(format!(
-            "serving_lock_held: {} is held by {}; stop the ck-mc that serves these stores first",
-            path.display(),
-            holder(&mut file)
-                .map_or_else(|| "another process".to_owned(), |pid| format!("pid {pid}"))
+        Err(std::fs::TryLockError::WouldBlock) => Err(held(
+            &path,
+            holder(&mut file),
+            "stop the ck-mc that serves these stores first",
         )),
         Err(std::fs::TryLockError::Error(error)) => {
             Err(format!("serving_lock: {}: {error}", path.display()))
@@ -195,6 +194,18 @@ fn same_file(file: &File, path: &Path) -> bool {
         let _ = (file, path);
         true
     }
+}
+
+/// The refusal when another process holds the lock at `path`: what to do,
+/// with the holder's pid when it could be read. On Windows it never can:
+/// the lock covers the file's bytes, so no other process reads them while
+/// it is held.
+fn held(path: &Path, holder: Option<String>, then: &str) -> String {
+    format!(
+        "serving_lock_held: {} is held by another ck-mc process{}; {then}",
+        path.display(),
+        holder.map_or_else(String::new, |pid| format!(" (pid {pid})"))
+    )
 }
 
 /// The pid the holder wrote, when it can be read.

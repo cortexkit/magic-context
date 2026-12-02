@@ -29,14 +29,24 @@ fn index_option(conn: &Connection) -> Option<i64> {
     .ok()
 }
 
-#[test]
-fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end() {
+/// Seed `dir`'s store with `seed`, then cut a delete of [`GONE`] after its
+/// `k`th commit for every `k` that `run` keeps, until a delete runs to its
+/// end, and check each cut as the module docs say. Returns how many cuts
+/// ran and how many commits the delete has.
+fn cut_after_each_commit(
+    seed: impl Fn(&Connection),
+    run: impl Fn(usize) -> bool,
+) -> (usize, usize) {
+    // A fixed clock for the write loop: batches grow by the bound alone, so
+    // every run makes the same commits whatever the machine's speed.
+    let _clock = crate::move_in::tests::writer::fixed_clock(
+        crate::move_in::tests::writer::Clock::Continue,
+        1,
+    );
     let base = tempfile::tempdir().unwrap();
     {
         let conn = store(base.path());
-        assert!(seed_session(&conn, GONE, HARNESS, 2).is_empty());
-        assert!(seed_session(&conn, OTHER, HARNESS, 2).is_empty());
-        seed_messages(&conn, GONE, "pi2", 30);
+        seed(&conn);
         conn.execute(
             "INSERT OR REPLACE INTO message_fts_rowid_map_backfill_state (id, watermark_rowid, completed, updated_at) VALUES (1, 0, 1, 0)",
             [],
@@ -75,7 +85,11 @@ fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same
     };
     let mut cuts = 0;
     let mut problems = Vec::new();
+    let mut commits = 0;
     for k in 1..2000 {
+        if !run(k) {
+            continue;
+        }
         let dir = tempfile::tempdir().unwrap();
         copy(dir.path());
         let mut conn = open(dir.path());
@@ -83,6 +97,7 @@ fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same
         let cut = delete_session(&mut conn, everything(HARNESS, GONE));
         interrupt::clear();
         if cut.is_ok() {
+            commits = k;
             break;
         }
         cuts += 1;
@@ -107,6 +122,8 @@ fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same
             [],
         )
         .unwrap();
+        // The restart: every file handle of the cut process is closed, and
+        // the delete runs again on a fresh connection.
         drop(conn);
         let mut again = open(dir.path());
         delete_session(&mut again, everything(HARNESS, GONE)).unwrap();
@@ -123,6 +140,43 @@ fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same
             ));
         }
     }
-    assert!(cuts > 10, "{cuts}");
     assert!(problems.is_empty(), "{problems:#?}");
+    (cuts, commits)
+}
+
+/// A small chat (two summaries, a few tags, three messages) cut after every
+/// one of its commits, on every platform: each cut ends with the cut
+/// connection closed and the delete run again on a new one, which is where
+/// Windows, with its own file handles and locks, could differ.
+#[test]
+fn every_cut_of_a_small_chat_resumes_on_a_fresh_connection() {
+    let (cuts, commits) = cut_after_each_commit(
+        |conn| {
+            assert!(seed_session(conn, GONE, HARNESS, 1).is_empty());
+            assert!(seed_session(conn, OTHER, HARNESS, 1).is_empty());
+            seed_messages(conn, GONE, "pi2", 3);
+        },
+        |_| true,
+    );
+    assert!(cuts > 10, "{cuts}");
+    assert_eq!(cuts + 1, commits, "every cut ran");
+}
+
+/// A larger chat (thirty messages under a second harness besides its other
+/// rows) cut after each commit. On Windows, where each of the delete's
+/// write transactions is followed by a pause of a timer tick (about 15 ms)
+/// and each cut costs a whole delete twice, only a fixed subset runs: the
+/// first three cuts and every seventh. Every cut of the small chat above
+/// covers what is particular to Windows.
+#[test]
+fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end() {
+    let (cuts, _) = cut_after_each_commit(
+        |conn| {
+            assert!(seed_session(conn, GONE, HARNESS, 2).is_empty());
+            assert!(seed_session(conn, OTHER, HARNESS, 2).is_empty());
+            seed_messages(conn, GONE, "pi2", 30);
+        },
+        super::support_tests::cut_sampled,
+    );
+    assert!(cuts > 3, "{cuts}");
 }

@@ -8,13 +8,12 @@ use super::fixture_tests::{store, PROJECT};
 use crate::retire::rows;
 use crate::retire::scrub::{evidence_rows, scrub_history, scrub_journal, Material};
 
-/// Every non-test source file of this crate, with its path.
+/// Every non-test source file of this crate, with its path below `src`
+/// (components joined with `/`) and its text with LF line ends.
 fn sources() -> Vec<(String, String)> {
+    let root = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"));
     let mut found = Vec::new();
-    let mut stack = vec![std::path::PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/src"
-    ))];
+    let mut stack = vec![root.clone()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
@@ -27,8 +26,8 @@ fn sources() -> Vec<(String, String)> {
                 continue;
             }
             found.push((
-                path.display().to_string(),
-                std::fs::read_to_string(&path).unwrap(),
+                crate::embedded_text_tests::relative_name(&root, &path),
+                crate::embedded_text_tests::source_text(&path),
             ));
         }
     }
@@ -50,7 +49,7 @@ fn no_query_spells_its_own_list_of_closed_states() {
             if !listing.is_match(line) || line.contains("'left_stored'") {
                 continue;
             }
-            if path.ends_with("retire/rows.rs") && line.contains("pub(crate) const CLOSED_STATES") {
+            if path == "retire/rows.rs" && line.contains("pub(crate) const CLOSED_STATES") {
                 continue;
             }
             spelled.push(format!("{path}:{}: {}", n + 1, line.trim()));

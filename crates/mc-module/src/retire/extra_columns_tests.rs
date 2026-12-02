@@ -346,7 +346,8 @@ fn every_trigger_compiles_against_the_inventorys_columns() {
 #[test]
 fn a_table_the_scrub_edits_is_never_declared_every_row_goes() {
     use crate::retire::scrub::EDITED;
-    const SOURCE: &str = include_str!("scrub.rs");
+    // With LF line ends whatever the checkout wrote.
+    let source = include_str!("scrub.rs").replace("\r\n", "\n");
     // The scrub's record of the chat's saved fact ids, keyed by the chat
     // itself: not another chat's row.
     const OWN_RECORD: &str = "schema_migrations_meta";
@@ -357,7 +358,7 @@ fn a_table_the_scrub_edits_is_never_declared_every_row_goes() {
     )
     .unwrap();
     let written: std::collections::BTreeSet<String> = statement
-        .captures_iter(SOURCE)
+        .captures_iter(&source)
         .map(|found| found[1].to_owned())
         .filter(|table| table != "SET")
         .collect();

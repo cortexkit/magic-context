@@ -55,8 +55,8 @@ fn no_code_path_updates_or_deletes_the_record_of_who_started_a_chat() {
     let mut found = Vec::new();
     let mut added = 0;
     for file in files {
-        let text = std::fs::read_to_string(&file).unwrap();
-        let name = file.strip_prefix(&root).unwrap().display().to_string();
+        let text = crate::embedded_text_tests::source_text(&file);
+        let name = crate::embedded_text_tests::relative_name(&root, &file);
         for hit in writes.find_iter(&text) {
             found.push(format!("{name}: {}", hit.as_str()));
         }

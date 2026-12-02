@@ -155,8 +155,10 @@ fn every_plan_names_its_chat_ids() {
         ),
         ("move_renumber.rs", "plan.guard(&[session]);"),
     ] {
-        let text =
-            std::fs::read_to_string(format!("{}/src/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let text = crate::embedded_text_tests::source_text(std::path::Path::new(&format!(
+            "{}/src/{path}",
+            env!("CARGO_MANIFEST_DIR")
+        )));
         let staged = text.matches("Plan::default()").count();
         assert!(staged > 0, "{path}");
         assert_eq!(text.matches(needle).count(), staged, "{path}");

@@ -30,8 +30,10 @@ use serde_json::Value;
 const OPEN: &str = "('reserved', 'sending', 'replied')";
 
 /// The tables whose rows of other chats the scrub edits, to remove copies
-/// of a retired chat's text: the second turn's stage and check records, and
-/// the history and journal of decisions on the chat's facts. Such a table is
+/// of a retired chat's text: the stage and check records of the
+/// summarizer's second turn (the run that turns a chat's facts into
+/// project memory, whose prompts can carry several chats' facts), and the
+/// history and journal of decisions on the chat's facts. Such a table is
 /// never one whose rows all go with a chat ([`super::tables::ChatRows`]): an
 /// unknown column of a row the scrub edits could keep a copy it cannot
 /// clear. A test reads this file's statements and fails when one writes a

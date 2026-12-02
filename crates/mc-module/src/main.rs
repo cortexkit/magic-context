@@ -779,7 +779,10 @@ mod tests {
             "rekey-runner",
             "move-in",
         ];
-        let source = include_str!("main.rs");
+        // Read with LF line ends whatever the checkout wrote (Git for
+        // Windows checks text files out with CRLF): the scan looks for "\n}\n".
+        let source = include_str!("main.rs").replace("\r\n", "\n");
+        let source = source.as_str();
         let body = |name: &str| {
             let start = source
                 .find(&format!("fn {name}("))
