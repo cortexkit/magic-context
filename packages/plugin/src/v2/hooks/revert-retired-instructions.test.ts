@@ -63,7 +63,7 @@ const systemTexts = (served: Served) =>
 const storedThrough = (f: Oc2ContextFixture) => readReplayEnvelope(f.db, f.session)[throughKey];
 
 /**
- * The reporter's session: `OLD` is retired while live (the newer full
+ * The session from the original report: `OLD` is retired while live (the newer full
  * catalog `NEW` restates it), a manual checkpoint takes `OLD` over, and the
  * next pass that may rewrite the prompt retires `NEW` and prunes `OLD`'s id.
  * `target` is a user row after both updates and before the checkpoint.
@@ -201,12 +201,6 @@ function moveLastRow(f: Oc2ContextFixture, seq: number) {
 test("a revert across a checkpoint on a pass without permission serves neither retired update and changes the request first at the revert target", async () => {
     const s = await checkpointedSession(34101);
     try {
-        // Nothing before the checkpoint is served any more, so the first pass
-        // after it covers every row before it.
-        expect(storedThrough(s.f)).toEqual({
-            session: s.f.session,
-            through: s.checkpointSeq - 1,
-        });
         const targetIndex = s.afterCheckpoint.draft.messages.findIndex(
             (message) => message.id === s.target,
         );
@@ -224,6 +218,14 @@ test("a revert across a checkpoint on a pass without permission serves neither r
         const after = served.draft.messages.map((message) => JSON.stringify(message));
         const firstChange = after.findIndex((message, index) => message !== before[index]);
         expect(firstChange).toBe(targetIndex);
+        // Nothing before the checkpoint was served after it, so the first pass
+        // after it covered every row before it; the revert lowered that to
+        // the last row it kept.
+        const kept = s.f.rows.filter((row) => row.seq < s.seqOf(s.target));
+        expect(storedThrough(s.f)).toEqual({
+            session: s.f.session,
+            through: Math.max(...kept.map((row) => row.seq)),
+        });
     } finally {
         await s.f.cleanup();
     }

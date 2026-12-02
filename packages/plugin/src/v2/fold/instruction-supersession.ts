@@ -309,9 +309,10 @@ export function reclaimInstructionRows(
             servedFrom = Math.min(servedFrom, row.seq);
     }
     const coverable = (seq: number) => Math.min(seq, servedFrom - 1);
-    // Releases before this value pruned the ids a checkpoint took over without
-    // keeping it. Every marked row before a completed checkpoint was taken over
-    // by it, so a session without the value gets it from its checkpoint once.
+    // Before the stored `seq` existed, releases pruned the ids a checkpoint
+    // took over without keeping a `seq` for them. Every marked row before a
+    // completed checkpoint was taken over by it, so a session without a
+    // stored `seq` gets one from its checkpoint, once.
     const initialThrough =
         stored.kind === "absent" && checkpointSequence !== undefined
             ? Math.max(-1, coverable(checkpointSequence - 1))
