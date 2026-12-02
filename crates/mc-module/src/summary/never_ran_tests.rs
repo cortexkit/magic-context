@@ -5,11 +5,12 @@ use super::*;
 use crate::client::ClientError;
 use cortexkit_role_compaction::read::{ReadPage, ReadRequest};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
-use cortexkit_role_llm_runner::run::{FinalMessage, RunError};
+use cortexkit_role_llm_runner::run::{FinalMessage, RunError, RunStatus, RunStatusRequest};
 use cortexkit_role_llm_runner::send::{SendReply, REASON_HOST_REFUSED, REASON_WITHDRAWN};
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 pub(crate) struct Client {
@@ -23,6 +24,9 @@ pub(crate) struct Client {
     pub(crate) reads: Mutex<Vec<String>>,
     pub(crate) read_started: tokio::sync::Notify,
     pub(crate) hold_result: bool,
+    pub(crate) terminal_error_at: Option<usize>,
+    pub(crate) terminal_error_after_status: bool,
+    status_read: AtomicBool,
     pub(crate) result_release: tokio::sync::Notify,
     pub(crate) hold_workspace: bool,
     pub(crate) workspace_started: tokio::sync::Notify,
@@ -54,6 +58,9 @@ impl Client {
             reads: Mutex::new(Vec::new()),
             read_started: tokio::sync::Notify::new(),
             hold_result: false,
+            terminal_error_at: None,
+            terminal_error_after_status: false,
+            status_read: AtomicBool::new(false),
             result_release: tokio::sync::Notify::new(),
             hold_workspace: false,
             workspace_started: tokio::sync::Notify::new(),
@@ -136,6 +143,15 @@ impl RunnerClient for Client {
         self.cancels.lock().unwrap().push(id.into());
         Ok(self.confirms_cancel)
     }
+
+    async fn child_status(&self, _: &Child, _: RunStatusRequest) -> Result<RunStatus, ClientError> {
+        if self.terminal_error_at == Some(self.sends.lock().unwrap().len()) {
+            self.status_read.store(true, Ordering::SeqCst);
+            Ok(RunStatus::new(states::ERROR))
+        } else {
+            Err(ClientError::new("run.status unavailable"))
+        }
+    }
     async fn report_child_usage(&self, request: ReportRequest) {
         self.report(request).await;
     }
@@ -146,6 +162,18 @@ impl RunnerClient for Client {
     ) -> Result<RunResult, ClientError> {
         self.reads.lock().unwrap().push(request.run_id.clone());
         self.read_started.notify_one();
+        if self.terminal_error_at == Some(self.sends.lock().unwrap().len()) {
+            if self.terminal_error_after_status && !self.status_read.load(Ordering::SeqCst) {
+                return Ok(RunResult::new(request.run_id, states::ACTIVE));
+            }
+            return Ok(
+                RunResult::new(request.run_id, states::ERROR).with_error(RunError::new(
+                    "permanent",
+                    "the child failed on its own",
+                    "provider_error",
+                )),
+            );
+        }
         if self.hold_result {
             self.result_release.notified().await;
         }

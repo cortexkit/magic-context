@@ -11,7 +11,7 @@ use cortexkit_role_compaction::{
     view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest},
 };
 use cortexkit_role_llm_runner::{
-    run::{FinalMessage, RunResult, RunResultRequest},
+    run::{FinalMessage, RunError, RunResult, RunResultRequest, RunStatus, RunStatusRequest},
     send::{SendReply, SendRequest},
 };
 use cortexkit_role_routing::{
@@ -30,6 +30,13 @@ enum Turn {
     Ordinary,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum StretchRead {
+    Normal,
+    Failed,
+    FailedAfterStatus,
+}
+
 #[derive(Clone)]
 struct MockRunner(Arc<Trace>);
 
@@ -45,6 +52,8 @@ struct Trace {
     hold: Mutex<Option<Turn>>,
     release: Semaphore,
     invalid: AtomicBool,
+    stretch_read: Mutex<StretchRead>,
+    stretch_status_read: AtomicBool,
     over_first: bool,
     host_refused: AtomicBool,
     /// The context window every route reports.
@@ -66,6 +75,8 @@ impl MockRunner {
             hold: Mutex::new(hold),
             release: Semaphore::new(0),
             invalid: AtomicBool::new(false),
+            stretch_read: Mutex::new(StretchRead::Normal),
+            stretch_status_read: AtomicBool::new(false),
             over_first: hold == Some(Turn::Shorten),
             host_refused: AtomicBool::new(false),
             window: std::sync::atomic::AtomicU64::new(400_000),
@@ -195,6 +206,23 @@ impl RunnerClient for MockRunner {
             "Ordinary" => Turn::Ordinary,
             _ => unreachable!(),
         };
+        if turn == Turn::Stretch {
+            let script = *self.0.stretch_read.lock().unwrap();
+            if script != StretchRead::Normal {
+                if script == StretchRead::FailedAfterStatus
+                    && !self.0.stretch_status_read.load(Ordering::SeqCst)
+                {
+                    return Ok(RunResult::new(request.run_id, "active"));
+                }
+                return Ok(
+                    RunResult::new(request.run_id, "error").with_error(RunError::new(
+                        "permanent",
+                        "the stretch failed on its own",
+                        "provider_error",
+                    )),
+                );
+            }
+        }
         let hold = *self.0.hold.lock().unwrap() == Some(turn);
         if hold {
             self.0.release.acquire().await.unwrap().forget();
@@ -230,6 +258,15 @@ impl RunnerClient for MockRunner {
     async fn cancel_child_run(&self, _: &Child, _: &str) -> Result<bool, ClientError> {
         self.0.cleanup.fetch_add(1, Ordering::SeqCst);
         Ok(true)
+    }
+
+    async fn child_status(&self, _: &Child, _: RunStatusRequest) -> Result<RunStatus, ClientError> {
+        if *self.0.stretch_read.lock().unwrap() == StretchRead::FailedAfterStatus {
+            self.0.stretch_status_read.store(true, Ordering::SeqCst);
+            Ok(RunStatus::new("error"))
+        } else {
+            Err(ClientError::new("run.status unavailable"))
+        }
     }
 
     async fn retract_child_send(&self, _: &Child, _: &str) -> Result<bool, ClientError> {
@@ -742,6 +779,117 @@ async fn stop_session_stretch_writer_and_its_rewrite_follow_deadline_bookkeeping
                 }).unwrap();
             }
         }
+    }
+}
+
+fn stretch_outcome(db: &ContextDb, owner: &SessionRef) -> Option<(String, Option<String>)> {
+    use rusqlite::OptionalExtension;
+    db.with_connection(|conn| conn.query_row(
+        "SELECT status, failure_reason FROM historian_runs WHERE session_id = ?1 AND run_kind = 'stretch'",
+        [&owner.session], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_stretch_deadline_is_pinned_without_a_stop() {
+    for turn in [Turn::Stretch, Turn::Shorten] {
+        let capture = crate::test_log::capture();
+        let f = Fixture::new(Some(turn));
+        let owner = key("runner", "deadline-stretch");
+        let module = f.module();
+        let db = module.inner.db.as_ref().unwrap();
+        seed_history(db, &owner, 1);
+        setup(&module, &owner);
+        let first = turn == Turn::Stretch;
+        f.runner.wait_for(if first { 1 } else { 2 }).await;
+        tokio::time::advance(crate::summary::run::RUN_TIMEOUT).await;
+        spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+        let row = rows(&module, &owner).remove(0);
+        assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 1);
+        assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 1);
+        assert!(capture
+            .text()
+            .contains("a child run no longer has a reader; cancelled it"));
+        if first {
+            assert_eq!(row.attempts, 1);
+            assert_eq!(
+                row.next_attempt_at
+                    .map(|at| at - module.inner.stretch_clock.now()),
+                Some(300_000)
+            );
+            assert!(!row.has_text());
+            assert_eq!(
+                stretch_outcome(db, &owner),
+                Some(("failed".into(), Some("send_failed".into())))
+            );
+        } else {
+            assert_eq!((row.attempts, row.next_attempt_at), (0, None));
+            assert_eq!(
+                row.forms.each_ref().map(Option::is_some),
+                [false, true, true, true]
+            );
+            assert_eq!(stretch_outcome(db, &owner), Some(("success".into(), None)));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_stretch_failure_read_from_runner_keeps_its_label_and_log() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    for stop in [false, true] {
+        let capture = crate::test_log::capture();
+        let f = Fixture::new(None);
+        *f.runner.0.stretch_read.lock().unwrap() = if stop {
+            StretchRead::FailedAfterStatus
+        } else {
+            StretchRead::Failed
+        };
+        let module = f.module();
+        let owner = key("runner", "failing-stretch");
+        let db = module.inner.db.as_ref().unwrap();
+        seed_history(db, &owner, 1);
+        setup(&module, &owner);
+        f.runner.wait_for(1).await;
+        if stop {
+            let reply = module
+                .stop_session(
+                    SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+                    "stop-failing-stretch".into(),
+                )
+                .await;
+            assert_eq!(reply.items.len(), 1);
+            assert_eq!(reply.items[0].outcome, "already_finished");
+            assert_eq!(reply.items[0].id.as_deref(), Some("Stretch"));
+        }
+        spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+        assert_eq!(
+            stretch_outcome(db, &owner),
+            Some(("failed".into(), Some("send_failed".into())))
+        );
+        let invocation: (String, String) = db
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT status, error FROM subagent_invocations WHERE session_id = ?1",
+                    [&owner.session],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(invocation, ("failed".into(), "permanent".into()));
+        assert_eq!(rows(&module, &owner)[0].attempts, 1);
+        assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            f.runner.0.route_tries.load(Ordering::SeqCst),
+            if stop { 1 } else { 2 }
+        );
+        let log = capture.text();
+        assert!(
+            log.lines().any(|line| line
+                .contains("ck-mc: stretch model did not produce usable text")
+                && line.contains("send_failed")),
+            "{log}"
+        );
     }
 }
 

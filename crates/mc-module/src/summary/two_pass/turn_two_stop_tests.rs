@@ -142,7 +142,7 @@ async fn stop_session_suppresses_b_fresh_send_while_b_recovers_a_without_touchin
         .is_empty());
     runner.result_release.notify_one();
     tokio::select! {
-        outcome = &mut work => assert_eq!(outcome.unwrap(), Outcome::NothingToSend),
+        outcome = &mut work => assert_eq!(outcome.unwrap(), Outcome::Stopped),
         () = runner.read_started.notified() => panic!("the stopped job started another send"),
     }
     assert_eq!(runner.sends.lock().unwrap().len(), 1);
@@ -243,6 +243,126 @@ fn fact_reason(db: &ContextDb, id: i64) -> Option<String> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stop_session_memory_deadline_three_times_is_pinned_without_a_stop() {
+    let (_dir, db, job) = store_with_candidates();
+    let sessions = Arc::new(Sessions::default());
+    for attempt in 1..=4 {
+        let capture = crate::test_log::capture();
+        let runner = cancellable(vec![active_run()]);
+        let result = run_tracked(runner.as_ref(), &db, &job, sessions.clone()).await;
+        let (facts, stages) = ledger(&db);
+        let charged = attempt.min(3);
+        let state = if attempt >= 3 {
+            "decided_pending"
+        } else {
+            "retryable"
+        };
+        assert_eq!(facts, vec![(state.into(), charged, None); 2]);
+        assert_eq!(
+            stages,
+            vec!["transport_failed".to_owned(); charged as usize]
+        );
+        assert_eq!(fact_reason(&db, 1).as_deref(), Some("stage2_transport"));
+        assert_eq!(fact_reason(&db, 2).as_deref(), Some("stage2_transport"));
+        if attempt < 4 {
+            assert!(
+                matches!(result, Outcome::Failed(ref error) if error == "the second turn failed to send: the run did not finish in time")
+            );
+            assert_eq!(runner.sends.lock().unwrap().len(), 1);
+            assert_eq!(*runner.cancels.lock().unwrap(), ["run"]);
+            assert!(capture
+                .text()
+                .contains("a child run no longer has a reader; cancelled it"));
+        } else {
+            assert_eq!(result, Outcome::NothingToSend);
+            assert!(runner.sends.lock().unwrap().is_empty());
+            assert!(runner.cancels.lock().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_one_job_three_chats_two_stops() {
+    for reached_b in [false, true] {
+        let (_dir, db, a) = store_with_candidates();
+        let db = Arc::new(db);
+        let stage_a = reserve_for_recovery(&db, &a, 1).await;
+        let b = other_publication(&db, &a);
+        let b_fact = candidate(&db, &b, "Chat B files this fact.");
+        let stage_b = reserve_for_recovery(&db, &b, 2).await;
+        let mut c = other_publication(&db, &b);
+        c.owner.session = "third".into();
+        c.continuation.child.session.session = "third-summary".into();
+        let c_fact = candidate(&db, &c, "Chat C files this fact.");
+        let mut results = if reached_b {
+            vec![new_reply(&[1, 2]), active_run()]
+        } else {
+            vec![active_run()]
+        };
+        results.push(new_reply(&[c_fact]));
+        let runner = cancellable(results);
+        let sessions = Arc::new(Sessions::default());
+        let (db_run, runner_run, sessions_run) = (db.clone(), runner.clone(), sessions.clone());
+        let mut work = tokio::spawn(async move {
+            run_tracked(runner_run.as_ref(), &db_run, &c, sessions_run).await
+        });
+        waiting_for(&runner, if reached_b { 2 } else { 1 }, &mut work).await;
+        assert_eq!(runner.sends.lock().unwrap()[0].1.send_id, stage_a);
+        let (reply_a, reply_b) = tokio::join!(biased;
+            sessions.stop(a.owner.clone(), "stop-a".into()),
+            sessions.stop(b.owner.clone(), "stop-b".into()),
+        );
+        let (active_reply, untouched) = if reached_b {
+            (&reply_b, &reply_a)
+        } else {
+            (&reply_a, &reply_b)
+        };
+        assert!(untouched.items.is_empty());
+        assert_eq!(active_reply.items.len(), 1);
+        assert_eq!(active_reply.items[0].outcome, "stopped");
+        assert_eq!(active_reply.items[0].id.as_deref(), Some("run"));
+        let outcome = work.await.unwrap();
+        let triggered: Vec<_> = runner
+            .sends
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(child, request)| (child.session.session.clone(), request.send_id.clone()))
+            .collect();
+        assert_eq!(
+            triggered.iter().any(|(_, id)| id == &stage_b),
+            reached_b,
+            "B's stage must not start after B's stop"
+        );
+        assert_eq!(triggered.len(), if reached_b { 3 } else { 2 });
+        assert_eq!(triggered.last().unwrap().0, "third-summary");
+        assert_eq!(outcome, Outcome::Resolved);
+        assert_eq!(*runner.cancels.lock().unwrap(), ["run"]);
+        assert_eq!(sessions.stage_resting(&stage_b), reached_b);
+        let facts = ledger(&db).0;
+        assert_eq!(facts[c_fact as usize - 1], ("applied".into(), 0, None));
+        if reached_b {
+            assert_eq!(facts[b_fact as usize - 1], ("retryable".into(), 1, None));
+            assert_eq!(facts[0], ("applied".into(), 0, None));
+        } else {
+            assert_eq!(
+                facts[b_fact as usize - 1],
+                ("in_flight".into(), 0, Some(stage_b))
+            );
+            let next = Client::new(vec![active()], vec![new_reply(&[b_fact])]);
+            assert_eq!(
+                run_tracked(&next, &db, &b, sessions).await,
+                Outcome::NothingToSend
+            );
+            assert_eq!(
+                ledger(&db).0[b_fact as usize - 1],
+                ("applied".into(), 0, None)
+            );
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn stop_session_recovered_stage_belongs_to_stored_chat_and_released_facts_rest() {
     for own_resumes in [false, true] {
         let (_dir, db, original) = store_with_candidates();
@@ -282,7 +402,7 @@ async fn stop_session_recovered_stage_belongs_to_stored_chat_and_released_facts_
         assert_eq!(reply.items[0].outcome, "stopped");
         assert_eq!(
             work.await.unwrap(),
-            Outcome::NothingToSend,
+            Outcome::Stopped,
             "the already-running recovery job cannot re-file the facts"
         );
         assert_eq!(*active_client.cancels.lock().unwrap(), ["run"]);
@@ -618,6 +738,48 @@ fn check_stage_reply(fact_one: bool) -> RunResult {
         "kept": [{"memory_id": 42, "clause": 2}], "final_text": KEPT}),
     );
     completed(json!({"result":{"step":"turn_two","decisions":decisions}}).to_string())
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_memory_failure_read_from_runner_keeps_its_reason_and_warning() {
+    for stop in [false, true] {
+        let (_dir, db, job) = check_fixture();
+        let mut runner = Client::new(vec![active()], vec![check_stage_reply(true)]);
+        runner.terminal_error_at = Some(2);
+        runner.terminal_error_after_status = stop;
+        let (db, runner, sessions) = (
+            Arc::new(db),
+            Arc::new(runner),
+            Arc::new(Sessions::default()),
+        );
+        let capture = crate::test_log::capture();
+        let mut work = tokio::spawn({
+            let (db, runner, sessions, job) =
+                (db.clone(), runner.clone(), sessions.clone(), job.clone());
+            async move { run_tracked(runner.as_ref(), &db, &job, sessions).await }
+        });
+        if stop {
+            waiting_for(&runner, 2, &mut work).await;
+            let reply = sessions
+                .stop(job.owner.clone(), "stop-failing-check".into())
+                .await;
+            assert_eq!(reply.items.len(), 1);
+            assert_eq!(reply.items[0].outcome, "already_finished");
+            assert_eq!(reply.items[0].id.as_deref(), Some("run"));
+        }
+        assert_eq!(work.await.unwrap(), Outcome::Resolved);
+        assert_eq!(fact_reason(&db, 2).as_deref(), Some("check_transport"));
+        assert_eq!(ledger(&db).0[1], ("retryable".into(), 1, None));
+        assert!(runner.cancels.lock().unwrap().is_empty());
+        let log = capture.text();
+        assert!(
+            log.lines().any(
+                |line| line.contains("ck-mc: turn two: check failed to send")
+                    && line.contains("the child failed on its own")
+            ),
+            "{log}"
+        );
+    }
 }
 
 fn passing_checks() -> Client {

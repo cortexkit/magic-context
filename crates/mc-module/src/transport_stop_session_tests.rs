@@ -271,9 +271,13 @@ fn launch(
                 "a completed run keeps its normal reader result"
             ),
             ReplyMode::Queued | ReplyMode::LostReplay => {
-                assert!(matches!(result, Err(SummaryError::NeverRan(_))))
+                assert!(
+                    matches!(result, Err(SummaryError::SessionStopped(error)) if matches!(*error, SummaryError::NeverRan(_)))
+                )
             }
-            ReplyMode::UnknownSend => assert!(matches!(result, Err(SummaryError::Uncertain(_)))),
+            ReplyMode::UnknownSend => assert!(
+                matches!(result, Err(SummaryError::SessionStopped(error)) if matches!(*error, SummaryError::Uncertain(_)))
+            ),
             ReplyMode::Preparing => assert!(matches!(result, Err(SummaryError::StoppedBeforeSend))),
             _ => {}
         }

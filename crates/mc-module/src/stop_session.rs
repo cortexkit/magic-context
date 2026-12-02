@@ -77,7 +77,7 @@ struct State {
     resting: HashMap<String, Rest>,
     replies: HashMap<SessionRef, VecDeque<CachedAnswer>>,
     reaping_replies: bool,
-    memory_jobs: HashMap<u64, JobState>,
+    memory_jobs: HashMap<u64, HashSet<SessionRef>>,
 }
 
 struct CachedAnswer {
@@ -87,20 +87,12 @@ struct CachedAnswer {
     expires: Option<Instant>,
 }
 
-struct JobState {
-    owner: SessionRef,
-    stopped_owners: HashSet<SessionRef>,
-}
-
 struct Entry {
     owner: SessionRef,
     kind: Kind,
     stage: Option<(String, Vec<i64>)>,
-    memory_job: Option<u64>,
     run: Option<Arc<Run>>,
     stop: Option<Instant>,
-    /// Unlike `stop`, this says the stop actually interrupted the work.
-    stopped_work: bool,
 }
 
 struct Rest {
@@ -145,9 +137,9 @@ impl Drop for Work {
     }
 }
 
-/// A turn-two invocation can recover work for several owners. Its own
-/// owner is suppressible before it actually starts preparing a fresh step,
-/// but the dormant job is not a stop item.
+/// A memory filing job can recover stages for several chats. It skips work
+/// for any chat stopped while the job was registered. The job itself is not
+/// a stop item; only the work it has already started is.
 pub(crate) struct MemoryJob {
     sessions: Arc<Sessions>,
     id: u64,
@@ -161,9 +153,7 @@ impl Drop for MemoryJob {
 
 impl MemoryJob {
     pub(crate) fn suppresses(&self, owner: &SessionRef) -> bool {
-        self.sessions.0.lock().unwrap().memory_jobs[&self.id]
-            .stopped_owners
-            .contains(owner)
+        self.sessions.0.lock().unwrap().memory_jobs[&self.id].contains(owner)
     }
 
     pub(crate) async fn track<T>(
@@ -201,7 +191,7 @@ impl Sessions {
         memory_job: Option<u64>,
     ) -> Option<Work> {
         let mut state = self.0.lock().unwrap();
-        if memory_job.is_some_and(|job| state.memory_jobs[&job].stopped_owners.contains(owner)) {
+        if memory_job.is_some_and(|job| state.memory_jobs[&job].contains(owner)) {
             return None;
         }
         let id = state.next;
@@ -212,10 +202,8 @@ impl Sessions {
                 owner: owner.clone(),
                 kind,
                 stage,
-                memory_job,
                 run: None,
                 stop: None,
-                stopped_work: false,
             },
         );
         Some(Work {
@@ -224,17 +212,11 @@ impl Sessions {
         })
     }
 
-    pub(crate) fn memory_job(self: &Arc<Self>, owner: &SessionRef) -> MemoryJob {
+    pub(crate) fn memory_job(self: &Arc<Self>) -> MemoryJob {
         let mut state = self.0.lock().unwrap();
         let id = state.next;
         state.next += 1;
-        state.memory_jobs.insert(
-            id,
-            JobState {
-                owner: owner.clone(),
-                stopped_owners: HashSet::new(),
-            },
-        );
+        state.memory_jobs.insert(id, HashSet::new());
         MemoryJob {
             sessions: self.clone(),
             id,
@@ -305,8 +287,8 @@ impl Sessions {
             memory_jobs,
             ..
         } = &mut *state;
-        for job in memory_jobs.values_mut().filter(|job| job.owner == owner) {
-            job.stopped_owners.insert(owner.clone());
+        for stopped_owners in memory_jobs.values_mut() {
+            stopped_owners.insert(owner.clone());
         }
         let mut targets = Vec::new();
         for entry in active.values_mut().filter(|entry| entry.owner == owner) {
@@ -325,9 +307,6 @@ impl Sessions {
                 );
             }
             entry.stop.get_or_insert(now);
-            if let Some(job) = entry.memory_job.and_then(|id| memory_jobs.get_mut(&id)) {
-                job.stopped_owners.insert(owner.clone());
-            }
             if let Some(run) = &entry.run {
                 run.deadline.send_if_modified(|previous| {
                     if previous.is_none() {
@@ -339,7 +318,6 @@ impl Sessions {
                 });
                 targets.push((entry.kind, Some(run.clone())));
             } else {
-                entry.stopped_work = true;
                 targets.push((entry.kind, None));
             }
         }
@@ -456,7 +434,6 @@ impl Reading {
             let mut state = work.sessions.0.lock().unwrap();
             let entry = state.active.get_mut(&work.id).expect("tracked worker");
             if entry.stop.is_some() {
-                entry.stopped_work = true;
                 return Err(());
             }
             let run = Arc::new(Run {
@@ -510,19 +487,6 @@ impl Reading {
         }
     }
 
-    pub(crate) fn stop_work(&self) {
-        if let Some(entry) = self
-            .sessions
-            .0
-            .lock()
-            .unwrap()
-            .active
-            .get_mut(&self.work_id)
-        {
-            entry.stopped_work = true;
-        }
-    }
-
     pub(crate) fn completed(&self, outcome: Outcome) {
         self.run.outcome.send_replace(Some(outcome));
     }
@@ -553,17 +517,11 @@ impl Drop for Reading {
 
 pub(crate) fn stopping() -> bool {
     WORK.try_with(|work| {
-        let mut state = work.sessions.0.lock().unwrap();
-        let entry = state.active.get_mut(&work.id).expect("tracked worker");
-        entry.stopped_work |= entry.stop.is_some();
-        entry.stop.is_some()
+        work.sessions.0.lock().unwrap().active[&work.id]
+            .stop
+            .is_some()
     })
     .unwrap_or(false)
-}
-
-pub(crate) fn was_stopped() -> bool {
-    WORK.try_with(|work| work.sessions.0.lock().unwrap().active[&work.id].stopped_work)
-        .unwrap_or(false)
 }
 
 /// Fresh preparation starts before there is a stage key. Once the store
