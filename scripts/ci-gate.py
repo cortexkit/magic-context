@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify release workflows or wait fail-fast for CI on one exact commit."""
+"""Verify release workflows or wait for CI on one exact commit."""
 
 import argparse
 import json
@@ -10,25 +10,96 @@ import sys
 import time
 
 REPOSITORY = "cortexkit/magic-context"
+GH_TIMEOUT = 60
+READ_RETRY_SECONDS = 15
+MAX_READ_RETRY_SECONDS = 60
+HTTP_CLIENT_RETRIES = 3
+UNDETERMINED_EXIT = 3  # argparse already uses 2 for usage errors.
+
+# gh --include prints a header block after each slurp delimiter.
+HTTP_HEADERS = re.compile(r"(?m)(?:^|(?<=[\[,]))HTTP/\d(?:\.\d)? +([1-5]\d\d)\b[^\r\n]*\r?\n"
+                          r"((?:[^\r\n]+\r?\n)*)\r?\n")
+WAIT_ITEM_TYPES = {
+    "workflow_runs": {"id": (int,), "head_sha": (str,), "name": (str,), "head_branch": (str, type(None)),
+                      "event": (str,), "status": (str,), "conclusion": (str, type(None))},
+    "jobs": {"name": (str,), "status": (str,), "conclusion": (str, type(None))},
+}
 
 
-def inventory(route, key):
-    result = subprocess.run(
-        ["gh", "api", "--paginate", "--slurp", f"repos/{REPOSITORY}/{route}"],
-        check=True, capture_output=True, text=True, timeout=60,
-    )
-    pages = json.loads(result.stdout)
-    if not isinstance(pages, list) or not pages or any(not isinstance(page.get(key), list) for page in pages):
-        raise RuntimeError(f"Invalid GitHub response for {key}")
-    return [item for page in pages for item in page[key]]
+class Undetermined(RuntimeError):
+    pass
+
+
+class GitHubReadError(RuntimeError):
+    def __init__(self, message, *, bounded=False):
+        super().__init__(message)
+        self.bounded = bounded
+
+
+def gh_read_error(key, error):
+    stdout, stderr = error.stdout or "", error.stderr or ""
+    responses = list(HTTP_HEADERS.finditer(stdout))
+    last = responses[-1] if responses else None
+    if last and int(last[1]) >= 400:
+        status, headers, body = int(last[1]), last[2], stdout[last.end():]
+    else:
+        # A transport error can follow successfully read pages of an inventory.
+        code = re.search(r"\bHTTP\s+([45]\d\d)\b", stderr)
+        status, headers, body = int(code[1]) if code else 0, "", "" if last else stdout
+    rate_limited = status == 429 or (status == 403 and (
+        re.search(r"(?im)^(?:x-ratelimit-remaining:[ \t]*0[ \t]*\r?$|retry-after:[ \t]*\S)", headers)
+        or re.search(r"rate limit", stderr + body, re.IGNORECASE)))
+    label = f"HTTP {status}" if status else f"gh exit {error.returncode}"
+    detail = " ".join((stderr + " " + body).split())
+    return GitHubReadError(f"{key}: {label}" + (f": {detail}" if detail else ""),
+                           bounded=400 <= status < 500 and not rate_limited)
+
+
+def inventory(route, key, *, deadline=None):
+    command = ["gh", "api", "--paginate", "--slurp"]
+    timeout = GH_TIMEOUT
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise GitHubReadError(f"{key}: no time left for a GitHub read")
+        # A 403 without the rate-limit headers is a permission error, not throttling.
+        command.append("--include")
+    try:
+        result = subprocess.run([*command, f"repos/{REPOSITORY}/{route}"],
+                                check=True, capture_output=True, text=True, timeout=timeout)
+    except subprocess.CalledProcessError as error:
+        if deadline is None:
+            raise
+        raise gh_read_error(key, error) from error
+    except (subprocess.TimeoutExpired, UnicodeDecodeError) as error:
+        if deadline is None:
+            raise
+        raise GitHubReadError(f"{key}: {error}") from error
+    except OSError as error:
+        if deadline is None:
+            raise
+        raise Undetermined(f"could not determine the result: {error}") from error
+    try:
+        pages = json.loads(HTTP_HEADERS.sub("", result.stdout) if deadline is not None else result.stdout)
+    except json.JSONDecodeError as error:
+        raise GitHubReadError(f"Invalid GitHub JSON for {key}: {error}") from error
+    if not isinstance(pages, list) or not pages or any(
+            not isinstance(page, dict) or not isinstance(page.get(key), list) for page in pages):
+        raise GitHubReadError(f"Invalid GitHub response for {key}: expected a paginated {key} list")
+    items = [item for page in pages for item in page[key]]
+    if deadline is not None and any(not isinstance(item, dict) or any(
+            field not in item or type(item[field]) not in types for field, types in WAIT_ITEM_TYPES[key].items())
+            for item in items):
+        raise GitHubReadError(f"Invalid GitHub response for {key}: unexpected item fields")
+    return items
 
 
 def slow_required(run):
     return run.get("event") == "schedule" or str(run.get("head_branch", "")).startswith("train/check-")
 
 
-def matching_runs(sha, name, branch=None, slow_only=False):
-    runs = inventory(f"actions/runs?head_sha={sha}&per_page=100", "workflow_runs")
+def matching_runs(sha, name, branch=None, slow_only=False, *, deadline=None):
+    runs = inventory(f"actions/runs?head_sha={sha}&per_page=100", "workflow_runs", deadline=deadline)
     names = {name}
     if name == "Smoke":
         names.add("Smoke (opencode bring-up on Linux)")
@@ -37,8 +108,8 @@ def matching_runs(sha, name, branch=None, slow_only=False):
             and (not slow_only or slow_required(run))]
 
 
-def latest_run(sha, name, branch=None, slow_only=False):
-    matches = matching_runs(sha, name, branch, slow_only)
+def latest_run(sha, name, branch=None, slow_only=False, *, deadline=None):
+    matches = matching_runs(sha, name, branch, slow_only, deadline=deadline)
     # Waiting for a branch push follows its newest run, not older evidence.
     return max(matches, key=lambda run: int(run["id"])) if matches else None
 
@@ -105,10 +176,37 @@ def verify_release(sha, sleep=time.sleep):
 
 def wait_ci(sha, branch, timeout, interval):
     deadline = time.monotonic() + timeout
+    retry_delay = READ_RETRY_SECONDS
+    client_errors = 0
+    last_error = None
     while time.monotonic() < deadline:
-        run = latest_run(sha, "CI", branch)
+        try:
+            run = latest_run(sha, "CI", branch, deadline=deadline)
+            jobs = []
+            if run:
+                jobs = inventory(f"actions/runs/{int(run['id'])}/jobs?filter=latest&per_page=100",
+                                 "jobs", deadline=deadline)
+        except GitHubReadError as error:
+            last_error = error
+            client_errors += error.bounded
+            if client_errors > HTTP_CLIENT_RETRIES:
+                raise Undetermined(f"CI for {sha}: could not determine the result after "
+                                   f"{client_errors} GitHub client errors; last read: {error}") from error
+            delay = max(interval, retry_delay)
+            remaining = deadline - time.monotonic()
+            if delay >= remaining:
+                if remaining > 0:
+                    time.sleep(remaining)
+                break
+            print(f"ci-gate: {error}; retrying in {delay:g}s", file=sys.stderr, flush=True)
+            time.sleep(delay)
+            retry_delay = min(retry_delay * 2, MAX_READ_RETRY_SECONDS)
+            # A rerun may have started during the outage. Refresh the run before reading its jobs.
+            continue
+        last_error = None
+        retry_delay = READ_RETRY_SECONDS
+        client_errors = 0
         if run:
-            jobs = inventory(f"actions/runs/{int(run['id'])}/jobs?filter=latest&per_page=100", "jobs")
             for job in jobs:
                 if job.get("conclusion") not in (None, "success", "skipped", "neutral"):
                     raise RuntimeError(f"CI job {job['name']}: {job['conclusion']} (run {run['id']}, {sha})")
@@ -120,7 +218,8 @@ def wait_ci(sha, branch, timeout, interval):
                 print(f"CI: completed/success for {sha} (run {run['id']})", flush=True)
                 return
         time.sleep(min(interval, max(0, deadline - time.monotonic())))
-    raise RuntimeError(f"CI for {sha} timed out after {timeout:g}s")
+    detail = f"; last GitHub read: {last_error}" if last_error else ""
+    raise Undetermined(f"CI for {sha}: could not determine the result (timed out after {timeout:g}s){detail}")
 
 
 def main():
@@ -146,5 +245,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except Undetermined as error:
+        print(f"ci-gate: {error}", file=sys.stderr)
+        sys.exit(UNDETERMINED_EXIT)
     except (RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as error:
         sys.exit(f"ci-gate: {error}")

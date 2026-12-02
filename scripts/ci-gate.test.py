@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Focused tests for exact-run selection and bounded, fail-fast CI waits."""
 
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
+from io import StringIO
 import json
 from pathlib import Path
+import runpy
 import sys
 import unittest
 from unittest.mock import patch
@@ -122,11 +125,160 @@ class GateTests(unittest.TestCase):
 GREEN = {"id": 7, "name": "CI", "head_sha": SHA, "head_branch": "train/check-pr-123",
          "event": "push", "status": "completed", "conclusion": "success"}
 SMOKE = dict(GREEN, id=8, name="Smoke (opencode bring-up on Linux)")
+RUNS_ROUTE = f"actions/runs?head_sha={SHA}&per_page=100"
+JOBS_ROUTE = "actions/runs/7/jobs?filter=latest&per_page=100"
+GREEN_RUNS = json.dumps([{"workflow_runs": [GREEN]}])
+GREEN_JOBS = json.dumps([{"jobs": SLOW_JOBS}])
+
+
+def http_error(status, body, headers=""):
+    # gh --include puts headers inside the slurped output, before each page body.
+    return gate.subprocess.CalledProcessError(
+        1, "gh", output=f"[HTTP/2.0 {status}\n{headers}\r\n{body}]\n", stderr=f"gh: HTTP {status}\n")
+
+
+class WaitRetryTests(unittest.TestCase):
+    def run_wait(self, replies, timeout=300, interval=10):
+        remaining_replies = iter(replies)
+        self.now, self.sleeps, self.call_timeouts = 0, [], []
+
+        def gh(args, **kwargs):
+            expected_route, reply = next(remaining_replies)
+            self.assertEqual(args[-1], f"repos/cortexkit/magic-context/{expected_route}")
+            self.assertIn("--paginate", args)
+            self.assertIn("--slurp", args)
+            self.call_timeouts.append(kwargs["timeout"])
+            if reply is None:
+                self.now += kwargs["timeout"]
+                raise gate.subprocess.TimeoutExpired(args, kwargs["timeout"])
+            if isinstance(reply, Exception):
+                raise reply
+            return gate.subprocess.CompletedProcess(args, 0, stdout=reply)
+
+        def sleep(seconds):
+            self.sleeps.append(seconds)
+            self.now += seconds
+
+        script = str(Path(__file__).with_name("ci-gate.py"))
+        argv = [script, "wait", SHA, "--branch", GREEN["head_branch"],
+                "--timeout", str(timeout), "--interval", str(interval)]
+        stderr, stdout = StringIO(), StringIO()
+        with patch.object(gate.subprocess, "run", side_effect=gh), patch.object(sys, "argv", argv), \
+                patch.object(gate.time, "monotonic", side_effect=lambda: self.now), \
+                patch.object(gate.time, "sleep", side_effect=sleep), redirect_stderr(stderr), redirect_stdout(stdout):
+            try:
+                runpy.run_path(script, run_name="__main__")
+            except SystemExit as error:
+                code = error.code
+                # sys.exit(string) prints the string and exits 1 in the CLI.
+                if isinstance(code, str):
+                    print(code, file=stderr)
+                    code = 1
+            else:
+                code = 0
+        if code == 0:
+            self.assertIsNone(next(remaining_replies, None), stderr.getvalue())
+        return code, stderr.getvalue().splitlines()
+
+    def test_wait_retries_jobs_timeout_then_succeeds(self):
+        code, lines = self.run_wait([(RUNS_ROUTE, GREEN_RUNS), (JOBS_ROUTE, None),
+                                     (RUNS_ROUTE, GREEN_RUNS), (JOBS_ROUTE, GREEN_JOBS)])
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.sleeps, [15])
+        self.assertEqual(len(lines), 1)
+        self.assertIn("timed out after 60 seconds; retrying in 15s", lines[0])
+
+    def test_wait_retries_two_502_responses_without_outpacing_normal_polls(self):
+        bad_gateway = http_error(502, "Bad gateway")
+        code, lines = self.run_wait([(RUNS_ROUTE, bad_gateway)] * 2 +
+                                    [(RUNS_ROUTE, GREEN_RUNS), (JOBS_ROUTE, GREEN_JOBS)], interval=20)
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.sleeps, [20, 30])
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertIn("HTTP 502", line)
+            self.assertIn("Bad gateway", line)
+
+    def test_unreachable_github_uses_the_wait_budget_and_returns_undetermined(self):
+        code, lines = self.run_wait([(RUNS_ROUTE, None)] * 2, timeout=80)
+        self.assertEqual(code, 3, lines)
+        self.assertEqual(self.call_timeouts, [60, 5])
+        self.assertEqual(self.sleeps, [15])
+        self.assertEqual(self.now, 80)
+        self.assertIn("could not determine the result (timed out after 80s)", lines[-1])
+        self.assertNotIn("failed", lines[-1])
+
+    def test_failed_or_cancelled_run_returns_failure_without_retry(self):
+        for conclusion in ("failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                runs = json.dumps([{"workflow_runs": [dict(GREEN, conclusion=conclusion)]}])
+                code, lines = self.run_wait([(RUNS_ROUTE, runs), (JOBS_ROUTE, '[{"jobs": []}]')])
+                self.assertEqual(code, 1, lines)
+                self.assertEqual(self.call_timeouts, [60, 60])
+                self.assertEqual(self.sleeps, [])
+                self.assertEqual(len(lines), 1)
+                self.assertIn(f"CI run 7: {conclusion}", lines[0])
+
+    def test_non_rate_limited_4xx_exhausts_only_three_retries(self):
+        for status in (401, 403, 404):
+            with self.subTest(status=status):
+                error = http_error(status, '{"message":"This inventory is not accessible"}',
+                                   "X-RateLimit-Remaining: 4999\r\n")
+                code, lines = self.run_wait([(RUNS_ROUTE, error)] * 4)
+                self.assertEqual(code, 3, lines)
+                self.assertEqual(len(self.call_timeouts), 4)
+                self.assertEqual(self.sleeps, [15, 30, 60])
+                self.assertIn("could not determine the result after 4 GitHub client errors", lines[-1])
+                self.assertIn(f"HTTP {status}", lines[-1])
+                self.assertIn("This inventory is not accessible", lines[-1])
+
+    def test_wait_reselects_run_after_jobs_error_and_follows_rerun(self):
+        running_rerun = dict(GREEN, status="in_progress", conclusion=None, run_attempt=2)
+        failed_rerun = dict(running_rerun, status="completed", conclusion="failure")
+        running_jobs = [{"name": "Rust shard", "status": "in_progress", "conclusion": None}, *SLOW_JOBS]
+        code, lines = self.run_wait([
+            (RUNS_ROUTE, GREEN_RUNS), (JOBS_ROUTE, http_error(502, "Bad gateway")),
+            (RUNS_ROUTE, json.dumps([{"workflow_runs": [running_rerun]}])),
+            (JOBS_ROUTE, json.dumps([{"jobs": running_jobs}])),
+            (RUNS_ROUTE, json.dumps([{"workflow_runs": [failed_rerun]}])), (JOBS_ROUTE, GREEN_JOBS),
+        ])
+        self.assertEqual(code, 1, lines)
+        self.assertEqual(len(self.call_timeouts), 6)
+        self.assertEqual(self.sleeps, [15, 10])
+        self.assertIn("CI run 7: failure", lines[-1])
+
+    def test_rate_limits_use_wait_budget_instead_of_client_error_limit(self):
+        for error in (http_error(429, "Too many requests"),
+                      http_error(403, "Forbidden", "X-RateLimit-Remaining: 0\r\n"),
+                      http_error(403, "Forbidden", "Retry-After: 30\r\n"),
+                      http_error(403, "You have exceeded a secondary rate limit")):
+            with self.subTest(response=error.stdout):
+                code, lines = self.run_wait([(RUNS_ROUTE, error)] * 5 +
+                                            [(RUNS_ROUTE, GREEN_RUNS), (JOBS_ROUTE, GREEN_JOBS)])
+                self.assertEqual(code, 0, lines)
+                self.assertEqual(self.sleeps, [15, 30, 60, 60, 60])
+                self.assertEqual(len(lines), 5)
+
+    def test_wait_retries_transport_errors_and_malformed_inventories(self):
+        network_error = gate.subprocess.CalledProcessError(1, "gh", stderr="dial tcp: connection reset by peer")
+        jobs = '[HTTP/2.0 200 OK\n\r\n{"jobs": []}\n,HTTP/2.0 200 OK\n\r\n' + GREEN_JOBS[1:]
+        code, lines = self.run_wait([
+            (RUNS_ROUTE, network_error), (RUNS_ROUTE, "not JSON"), (RUNS_ROUTE, "[null]"),
+            (RUNS_ROUTE, '{"workflow_runs": []}'), (RUNS_ROUTE, '[{"workflow_runs": [{}]}]'),
+            (RUNS_ROUTE, GREEN_RUNS), (JOBS_ROUTE, jobs),
+        ])
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.sleeps, [15, 30, 60, 60, 60])
+        self.assertEqual(len(lines), 5)
+        self.assertIn("connection reset by peer", lines[0])
+        self.assertIn("Invalid GitHub JSON", lines[1])
+        for line in lines[2:]:
+            self.assertIn("Invalid GitHub response", line)
 
 
 class ReleaseEvidenceTests(unittest.TestCase):
     def verify(self, runs):
-        def inventory(route, key):
+        def inventory(route, key, *, deadline=None):
             return runs if key == "workflow_runs" else SLOW_JOBS
 
         with patch.object(gate, "inventory", side_effect=inventory):
