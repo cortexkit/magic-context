@@ -172,7 +172,7 @@ fn no_rust_code_writes_the_historic_tables_that_hold_chat_text() {
 }
 
 /// The chat's text in a leftover table is overwritten when its rows go
-/// (SQLite's `secure_delete` for those steps), not left in freed pages of
+/// (SQLite's `secure_delete`, on for the whole delete), not left in freed pages of
 /// the store's file; another chat's text in the same table stays.
 #[test]
 fn the_chats_recalled_text_is_not_left_in_the_store_file() {

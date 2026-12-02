@@ -80,7 +80,30 @@ struct Step {
 /// Delete every row of the chat that [`super::tables`] says goes, under
 /// every harness, clear the chat excerpts of the rows it keeps and the
 /// copies of its text in other records. No other table is touched.
+///
+/// Every write transaction of the delete runs with SQLite's `secure_delete`
+/// on, on this connection: a deleted or rewritten row's bytes, and a page
+/// freed by the delete, are overwritten with zeros rather than left in the
+/// store's file, where the chat's text could otherwise be read back after
+/// it is gone. The setting is restored to what it was afterwards, also when
+/// the delete fails.
 pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Removed, String> {
+    let before: i64 = conn
+        .pragma_query_value(None, "secure_delete", |row| row.get(0))
+        .map_err(|e| e.to_string())?;
+    conn.pragma_update(None, "secure_delete", 1)
+        .map_err(|e| e.to_string())?;
+    let deleted = delete_overwriting(conn, target);
+    let restored = conn
+        .pragma_update(None, "secure_delete", before)
+        .map_err(|e| e.to_string());
+    let removed = deleted?;
+    restored?;
+    Ok(removed)
+}
+
+/// [`delete_session`]'s work, with `secure_delete` already on.
+fn delete_overwriting(conn: &mut Connection, target: Target) -> Result<Removed, String> {
     let session = target.session;
     // An empty id is what observations copied from another computer carry;
     // it never names a chat of this one.
@@ -109,22 +132,6 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
             // The chat's kept classification rows lose their excerpt
             // before the publications go; neither depends on the other.
             clear_excerpts(conn, session, &mut removed)?;
-        }
-        if PLAIN_TEXT_TABLES.contains(&step.table.as_str()) {
-            // These tables hold the chat's text in ordinary columns: with
-            // SQLite's secure_delete on, a deleted row's bytes are overwritten
-            // rather than left in freed pages, whether the table has rowids
-            // or not. Restored to what it was right after.
-            let before: i64 = conn
-                .pragma_query_value(None, "secure_delete", |row| row.get(0))
-                .map_err(|e| e.to_string())?;
-            conn.pragma_update(None, "secure_delete", 1)
-                .map_err(|e| e.to_string())?;
-            let applied = apply_step(conn, &step, target, &mut removed);
-            conn.pragma_update(None, "secure_delete", before)
-                .map_err(|e| e.to_string())?;
-            applied?;
-            continue;
         }
         if step.keyed {
             apply_keyed_step(conn, &step, session, &mut removed)?;
@@ -283,20 +290,6 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
     Ok(removed)
 }
 
-/// Delete a step's rows, by key when the table has no rowids.
-fn apply_step(
-    conn: &mut Connection,
-    step: &Step,
-    target: Target,
-    removed: &mut Removed,
-) -> Result<(), String> {
-    if step.keyed {
-        return apply_keyed_step(conn, step, target.session, removed);
-    }
-    let rows = discover(conn, step, target)?;
-    apply(conn, step, &rows, target, removed)
-}
-
 /// Delete a table's rows with no rowids, by key, when the table is keyed by
 /// the chat id.
 fn apply_keyed_step(
@@ -340,10 +333,6 @@ fn steps(conn: &Connection) -> Result<Vec<Step>, String> {
     }
     Ok(steps)
 }
-
-/// Tables of the first plugin versions whose rows are the chat's text in
-/// ordinary columns ([`super::tables`]).
-const PLAIN_TEXT_TABLES: &[&str] = &["recalls", "session_notes"];
 
 /// Turn FTS5's `secure-delete` option of the message search index on or
 /// off.
