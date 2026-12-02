@@ -254,9 +254,15 @@ fn check(conn: &Connection, moved: &[Table], not_moved: &[NotMoved]) -> BTreeSet
             problems.insert(format!("{} is not moved but gives no reason", entry.name));
         }
         match entry.install {
-            Install::Untouched(reason) if reason.trim().is_empty() => {
+            Install::Untouched(reason)
+                if reason.trim().is_empty()
+                    || (reason == super::moved::NO_MOVED_ROWS
+                        && columns(conn, entry.name)
+                            .iter()
+                            .any(|column| is_session_column(&column.name))) =>
+            {
                 problems.insert(format!(
-                    "{} does not say why the install leaves its rows",
+                    "{} does not say why a restore may leave its rows",
                     entry.name
                 ));
             }
@@ -270,15 +276,30 @@ fn check(conn: &Connection, moved: &[Table], not_moved: &[NotMoved]) -> BTreeSet
                     entry.name
                 ));
             }
-            Install::DeletedForSession => {
+            Install::DeletedForSession | Install::DeletedOnOtherLineage(..) => {
                 let columns = columns(conn, entry.name);
-                for key in ["session_id", "harness"] {
+                let keys: &[&str] = if matches!(
+                    entry.install,
+                    Install::DeletedOnOtherLineage(super::moved::SessionKey::Id, _)
+                ) {
+                    &["session_id"]
+                } else {
+                    &["session_id", "harness"]
+                };
+                for &key in keys {
                     if !columns.iter().any(|column| column.name == key) {
                         problems.insert(format!(
                             "{} is deleted by session but has no {key}",
                             entry.name
                         ));
                     }
+                }
+                if matches!(entry.install, Install::DeletedOnOtherLineage(_, why) if why.trim().is_empty())
+                {
+                    problems.insert(format!(
+                        "{} does not say why a restore clears its rows",
+                        entry.name
+                    ));
                 }
             }
             _ => {}

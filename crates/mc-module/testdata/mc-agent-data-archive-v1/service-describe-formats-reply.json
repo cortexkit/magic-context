@@ -1,0 +1,39 @@
+{
+  "archive": true,
+  "external": false,
+  "formats": {
+    "reads": [
+      "mc-agent-data-session/1+context.db/113"
+    ],
+    "writes": {
+      "broca-session": "mc-agent-data-session/1+context.db/113",
+      "claude-code-session": "mc-agent-data-session/1+context.db/113",
+      "opencode2-session": "mc-agent-data-session/1+context.db/113",
+      "pi-session": "mc-agent-data-session/1+context.db/113"
+    }
+  },
+  "ref_kinds": [
+    "broca-session",
+    "opencode2-session",
+    "pi-session",
+    "claude-code-session"
+  ],
+  "stores": [
+    {
+      "name": "session-history",
+      "sync_class": "agent"
+    },
+    {
+      "name": "session-state",
+      "sync_class": "machine_local"
+    },
+    {
+      "name": "project-memory",
+      "sync_class": "shared_merged"
+    },
+    {
+      "name": "indexes",
+      "sync_class": "machine_local"
+    }
+  ]
+}

@@ -11,7 +11,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 /// `project_identity` are the ones the 0.49 merge re-keyed; `project_id` is
 /// the module's own (`memory_observations`). `memories` is keyed by `level`
 /// and `owner_id` and is handled on its own (see the `memories` module).
-pub(super) const PROJECT_COLUMNS: &[&str] = &["project_path", "project_identity", "project_id"];
+pub(crate) const PROJECT_COLUMNS: &[&str] = &["project_path", "project_identity", "project_id"];
 
 /// Full-text tables, their shadow tables and their rowid maps mirror another
 /// table through triggers, so they follow when that table changes.

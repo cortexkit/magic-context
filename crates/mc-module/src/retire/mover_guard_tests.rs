@@ -149,10 +149,7 @@ fn every_plan_names_its_chat_ids() {
             "plan.guard(&[session_id, &target.session]);",
         ),
         ("move_in.rs", "plan.guard(&[session]);"),
-        (
-            "agent_data/install.rs",
-            "plan.guard(&[&incoming.header.session]);",
-        ),
+        ("agent_data/install.rs", "plan.guard(&[&self.session]);"),
         ("move_renumber.rs", "plan.guard(&[session]);"),
     ] {
         let text = crate::embedded_text_tests::source_text(std::path::Path::new(&format!(

@@ -73,8 +73,18 @@ impl Samples {
     }
 
     pub fn finish(self, prefix: &str) {
-        let committed =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("testdata/mc-agent-data-samples-v4");
+        self.finish_in(
+            "testdata/mc-agent-data-samples-v4",
+            &[prefix],
+            &["wire-", "service-", "receiver-", "source-"],
+        );
+    }
+
+    /// Check, or with `MC_REGENERATE_AGENT_DATA_SAMPLES` write, the files of
+    /// `dir` this producer owns: every file starting with one of `owned`.
+    /// `known` lists every prefix the folder's producers use.
+    pub fn finish_in(self, dir: &str, owned: &[&str], known: &[&str]) {
+        let committed = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(dir);
         let mut root = committed.clone();
         let output = std::env::var_os("MC_REGENERATE_AGENT_DATA_SAMPLES");
         let regenerate = output.is_some();
@@ -91,8 +101,9 @@ impl Samples {
                 .unwrap();
             }
         }
+        let owns = |name: &str| owned.iter().any(|prefix| name.starts_with(prefix));
         for (name, bytes) in &self.0 {
-            assert!(name.starts_with(prefix));
+            assert!(owns(name), "{name} is not owned here");
             if regenerate {
                 std::fs::write(root.join(name), bytes).unwrap();
             }
@@ -115,13 +126,10 @@ impl Samples {
                 "unexpected file {name}"
             );
             assert!(
-                name == "README.md"
-                    || ["wire-", "service-", "receiver-", "source-"]
-                        .iter()
-                        .any(|prefix| name.starts_with(prefix)),
+                name == "README.md" || known.iter().any(|prefix| name.starts_with(prefix)),
                 "unowned sample prefix {name}"
             );
-            if name.starts_with(prefix) {
+            if owns(&name) {
                 assert!(self.0.contains_key(&name), "unowned sample {name}");
             }
             files.insert(name, std::fs::read(entry.path()).unwrap());

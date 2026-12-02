@@ -1013,8 +1013,10 @@ async fn export_admits_the_snapshot_in_pages_and_resumes_from_what_the_door_hold
         );
         assert_eq!(door.streams[&session_ref], bytes);
     }
-    let header = snapshot::decode(&bytes).unwrap().header;
-    assert_eq!(baseline(&f), Some(header.body_sha256));
+    assert_eq!(
+        baseline(&f),
+        Some(snapshot::export_baseline(&bytes).unwrap())
+    );
     assert_eq!(f.status(CUT).await, "exported");
     // A repeat replays the reply and admits nothing again.
     assert_eq!(f.export(CUT, &["s1"]).await.unwrap(), reply);
@@ -1747,9 +1749,10 @@ impl Fixture {
     /// The same machine after a crash: the module and everything it kept in
     /// memory are gone, jobs its workers held included, and a new module
     /// starts over the same stores and journal, as `main.rs` starts one.
-    fn restart(self) -> Self {
+    async fn restart(self) -> Self {
         let Self { module, db, _dir } = self;
         drop(module);
+        crate::agent_data::crash::drain_store_work(&db).await;
         let journal = Arc::new(Journal::load(journal_file::path(&db)));
         source::sweep(&db, &journal);
         let module = Module::with_journal(
@@ -1781,7 +1784,7 @@ async fn a_notice_held_when_the_process_crashes_is_asked_for_a_setup_after_the_a
     f.module.idle(&key("s1")).await.unwrap();
     assert_eq!(f.durable("s1"), before, "held, not run");
 
-    let f = f.restart();
+    let f = f.restart().await;
     let refused = |result: Result<NoticeAnswer, ModuleError>| match result {
         Err(ModuleError::Gated(gated)) => gated.code,
         other => panic!("{other:?}"),

@@ -1654,7 +1654,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         tokio::spawn(async move {
             let join_reader = crate::replica::join_history::EntorhinalJoinHistory(consumer);
             tokio::join!(
-                crate::legacy_projects::run(client.as_ref(), Arc::clone(&db), Arc::clone(&wake)),
+                crate::legacy_projects::run_for_installs(
+                    client.as_ref(),
+                    Arc::clone(&db),
+                    Arc::clone(&wake)
+                ),
                 crate::legacy_projects::joins::run(&join_reader, db, wake),
             );
         });
@@ -2921,6 +2925,10 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> crate::agent_data::Host f
             Some(store) => store.clear_session(session),
             None => Ok(()),
         }
+    }
+
+    fn wake_legacy_projects(&self) {
+        self.inner.legacy_wake.installed_legacy_rows();
     }
 
     async fn door(

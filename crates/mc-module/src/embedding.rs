@@ -735,10 +735,13 @@ fn cap_input(input: &mut String, budget: u64) {
     }
 }
 
-/// The vectors in an embeddings response, one slot per input in order (an
-/// unindexed response keeps array order). `None` when the envelope is
-/// malformed or names a different model than the one requested; a `None`
-/// slot when that input's vector is missing, empty or not finite.
+/// The vectors in an embeddings response, one slot per input in order.
+/// If no item has an `index` key, keep array order. Otherwise a missing key
+/// means index 0: Google's OpenAI-compatible endpoint uses proto3 JSON, which
+/// omits zero-valued fields. Explicit indices must be non-negative integers,
+/// and all resolved indices must be in range and unique.
+/// Returns `None` when the envelope is malformed or names a different model
+/// than requested; a `None` slot means the vector is missing, empty or not finite.
 fn parse_response(raw: &[u8], requested: &str, count: usize) -> Option<Vec<Option<Vec<f32>>>> {
     let body: Value = serde_json::from_slice(raw).ok()?;
     if let Some(served) = body["model"].as_str().filter(|served| !served.is_empty()) {
@@ -755,7 +758,10 @@ fn parse_response(raw: &[u8], requested: &str, count: usize) -> Option<Vec<Optio
     let mut slots = vec![None; count];
     for (position, item) in items.iter().enumerate() {
         let index = if indexed {
-            let index = usize::try_from(item["index"].as_u64()?).ok()?;
+            let index = match item.get("index") {
+                Some(index) => usize::try_from(index.as_u64()?).ok()?,
+                None => 0,
+            };
             if index >= count || !seen.insert(index) {
                 return None;
             }
@@ -1086,6 +1092,63 @@ mod tests {
         assert!(models_match("nomic-embed-text:latest", "nomic-embed-text"));
         assert!(models_match("org/qwen3-embedding-8b", "qwen3-embedding-8b"));
         assert!(!models_match("model:a", "model:b"));
+    }
+
+    #[test]
+    fn indexed_response_accepts_omitted_zero_in_input_order() {
+        let body = br#"{"data":[{"embedding":[0.5]},{"index":1,"embedding":[1.5]},{"index":2,"embedding":[2.5]}]}"#;
+        assert_eq!(
+            parse_response(body, "gemini-embedding-001", 3),
+            Some(vec![Some(vec![0.5]), Some(vec![1.5]), Some(vec![2.5])])
+        );
+    }
+
+    #[test]
+    fn indexed_response_places_omitted_zero_by_index_not_position() {
+        let body = br#"{"data":[{"index":2,"embedding":[2.5]},{"index":1,"embedding":[1.5]},{"embedding":[0.5]}]}"#;
+        assert_eq!(
+            parse_response(body, "gemini-embedding-001", 3),
+            Some(vec![Some(vec![0.5]), Some(vec![1.5]), Some(vec![2.5])])
+        );
+
+        let body = br#"{"data":[{"index":1,"embedding":[1.5]},{"embedding":[0.5]}]}"#;
+        assert_eq!(
+            parse_response(body, "gemini-embedding-001", 2),
+            Some(vec![Some(vec![0.5]), Some(vec![1.5])])
+        );
+    }
+
+    #[test]
+    fn indexed_response_refuses_duplicate_or_invalid_indices() {
+        for (body, count) in [
+            (
+                r#"{"data":[{"embedding":[0.5]},{"index":1,"embedding":[1.5]},{"embedding":[2.5]}]}"#,
+                3,
+            ),
+            (
+                r#"{"data":[{"embedding":[0.5]},{"index":0,"embedding":[1.5]}]}"#,
+                2,
+            ),
+            (
+                r#"{"data":[{"embedding":[0.5]},{"index":2,"embedding":[1.5]}]}"#,
+                2,
+            ),
+        ] {
+            assert_eq!(
+                parse_response(body.as_bytes(), "gemini-embedding-001", count),
+                None,
+                "{body}"
+            );
+        }
+
+        for invalid in [Value::Null, json!("1"), json!(1.0), json!(-1)] {
+            let body = json!({"data": [{"index": invalid, "embedding": [0.5]}]});
+            assert_eq!(
+                parse_response(body.to_string().as_bytes(), "gemini-embedding-001", 2),
+                None,
+                "{body}"
+            );
+        }
     }
 
     #[test]

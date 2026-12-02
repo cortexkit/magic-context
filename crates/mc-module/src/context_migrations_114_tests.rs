@@ -3,7 +3,9 @@
 use super::*;
 use crate::context_db::{live_schema_version, ContextDb, FRESH_SCHEMA};
 
-fn store_at_113(path: &std::path::Path) -> Connection {
+/// A store at schema version 113, made as the module made one before
+/// migration 114.
+pub(crate) fn store_at_113(path: &std::path::Path) -> Connection {
     let mut conn = Connection::open(path).unwrap();
     conn.execute_batch(&FRESH_SCHEMA.replace(":applied_at", "0"))
         .unwrap();

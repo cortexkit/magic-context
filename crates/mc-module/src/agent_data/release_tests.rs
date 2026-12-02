@@ -293,8 +293,23 @@ async fn move_release_journal_matches_the_legacy_bytes() {
         json!({"enforced": true})
     );
     let bytes = std::fs::read(journal_file::path(&f.db)).unwrap();
+    let contents = f.module.journal().contents().unwrap();
+    let marked = contents
+        .session(RUNNER, HARNESS, "s1")
+        .unwrap()
+        .baseline
+        .as_deref()
+        .unwrap();
+    let raw = &contents.cuts[CUT].prepared[0].body;
+    assert!(matches!(
+        snapshot::BaselineForm::of_saved(Some(marked)),
+        snapshot::BaselineForm::ProjectNeutral
+    ));
+    let token = format!("\"baseline\": \"{marked}\"");
+    let body = std::str::from_utf8(&bytes).unwrap();
+    assert_eq!(body.matches(&token).count(), 1);
     assert_eq!(
-        std::str::from_utf8(&bytes).unwrap(),
+        body.replacen(&token, &format!("\"baseline\": \"{raw}\""), 1),
         include_str!("../../testdata/agent-data-legacy-move-journal.json"),
     );
     let legacy: LegacyJournal = serde_json::from_slice(&bytes).unwrap();

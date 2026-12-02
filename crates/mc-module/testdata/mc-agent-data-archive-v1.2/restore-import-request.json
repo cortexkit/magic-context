@@ -1,0 +1,13 @@
+{
+  "method": "agent_data.import",
+  "params": {
+    "cutId": "a1b2c3d4e5f60718293a4b5c6d7e8f90",
+    "refs": [
+      {
+        "ref": "sample-head",
+        "ref_kind": "pi-session"
+      }
+    ],
+    "sourceCutId": "7f3a9c2e5b8d41f6a0c3e9b7d2f84a15"
+  }
+}

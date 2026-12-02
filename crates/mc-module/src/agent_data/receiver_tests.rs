@@ -36,10 +36,22 @@ const OTHER_PROJECT: &str = "git:other";
 #[path = "receiver_samples_tests.rs"]
 mod samples;
 
+#[path = "agent-restore-review-1-1202-tests.rs"]
+mod archive_review;
+#[path = "r2_baseline.rs"]
+mod baseline_tests;
+#[path = "exact_integer_tests.rs"]
+mod exact_integer_tests;
+#[path = "restore_tests.rs"]
+mod restore;
+
+#[path = "restore_samples_tests.rs"]
+mod restore_samples;
+
 /// Engram's session door, shared by both machines: one append-only stream
 /// per session, and the cuts Entorhinal sealed, each with its end and
 /// digest per session.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Door {
     streams: HashMap<String, Vec<u8>>,
     sealed: HashMap<(String, String), (usize, String)>,
@@ -51,14 +63,57 @@ struct Shared {
     /// Entorhinal's binding per ref.
     bindings: Mutex<HashMap<String, Value>>,
     door: Mutex<Door>,
+    ready_participants: Mutex<Vec<String>>,
+    transcript: Mutex<Vec<cortexkit_role_compaction::read::Entry>>,
+    registry: Mutex<Option<Value>>,
+}
+
+impl Shared {
+    fn copy(&self) -> Self {
+        Self {
+            bindings: Mutex::new(self.bindings.lock().unwrap().clone()),
+            door: Mutex::new(self.door.lock().unwrap().clone()),
+            ready_participants: Mutex::new(self.ready_participants.lock().unwrap().clone()),
+            transcript: Mutex::new(self.transcript.lock().unwrap().clone()),
+            registry: Mutex::new(self.registry.lock().unwrap().clone()),
+        }
+    }
 }
 
 /// One machine's runner, Entorhinal and door, as a move meets them.
 struct Mover(Arc<Shared>);
 
 impl RunnerClient for Mover {
-    async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
-        Ok(ReadPage::new(vec![], Head::new()))
+    async fn ready_participants(&self, _: &str) -> Result<Vec<String>, String> {
+        Ok(self.0.ready_participants.lock().unwrap().clone())
+    }
+
+    async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
+        use cortexkit_role_compaction::read::{Cursor, Select};
+        let all = self.0.transcript.lock().unwrap();
+        if all.is_empty() {
+            return Ok(ReadPage::new(vec![], Head::new()));
+        }
+        let Select::After {
+            after_ordinal,
+            limit,
+        } = request.select
+        else {
+            return Err(ClientError::new(
+                "expected an ordinal read for search catch-up",
+            ));
+        };
+        let mut head = Head::new();
+        head.newest = all
+            .last()
+            .map(|e| Cursor::new(e.ordinal, e.mid.clone(), e.digest.clone()));
+        let rows = all
+            .iter()
+            .filter(|e| e.ordinal > after_ordinal.unwrap_or(0))
+            .take(limit.map_or(usize::MAX, |n| n as usize))
+            .cloned()
+            .collect();
+        Ok(ReadPage::new(rows, head))
     }
     async fn apply_view(
         &self,
@@ -86,6 +141,15 @@ impl RunnerClient for Mover {
         body: Vec<u8>,
     ) -> Option<Result<Vec<u8>, EntorhinalRefusal>> {
         let request: Value = serde_json::from_slice(&body).unwrap();
+        if request["method"] == "enumerate" {
+            return self
+                .0
+                .registry
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|registry| Ok(serde_json::to_vec(registry).unwrap()));
+        }
         let reference = request["params"]["ref"].as_str().unwrap();
         let found = self.0.bindings.lock().unwrap().get(reference).cloned();
         Some(match found {
@@ -220,6 +284,48 @@ struct Machine {
     dir: tempfile::TempDir,
 }
 
+/// A pre-crash fixture with its stores closed. Each replay makes its own
+/// copy of the files and mock door so one crash cannot affect the next.
+struct MachineImage {
+    shared: Arc<Shared>,
+    dir: tempfile::TempDir,
+}
+
+impl MachineImage {
+    fn machine(&self) -> Machine {
+        fn copy_tree(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(from)? {
+                let entry = entry?;
+                let dst = to.join(entry.file_name());
+                if entry.file_type()?.is_dir() {
+                    std::fs::create_dir(&dst)?;
+                    copy_tree(&entry.path(), &dst)?;
+                    std::fs::set_permissions(dst, entry.metadata()?.permissions())?;
+                } else {
+                    assert!(
+                        entry.file_type()?.is_file(),
+                        "unexpected file in test fixture"
+                    );
+                    std::fs::copy(entry.path(), dst)?;
+                }
+            }
+            Ok(())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        copy_tree(self.dir.path(), dir.path()).unwrap();
+        let db = dir.path().join("context.db");
+        let shared = Arc::new(self.shared.copy());
+        let module = Machine::module(&shared, &dir, &db, ContextDb::open(&db).unwrap());
+        Machine {
+            module,
+            shared,
+            db,
+            dir,
+        }
+    }
+}
+
 fn key(session: &str) -> SessionRef {
     SessionRef::new(RUNNER, HARNESS, session)
 }
@@ -265,9 +371,7 @@ impl Machine {
         )
     }
 
-    /// The same machine after a restart: a new module over the same stores
-    /// and journal, which finishes any install the journal records started.
-    async fn restart(self) -> Self {
+    async fn into_image(self) -> MachineImage {
         let Self {
             module,
             shared,
@@ -275,8 +379,35 @@ impl Machine {
             dir,
         } = self;
         drop(module);
-        let context = ContextDb::open(&db).unwrap();
-        let module = Self::module(&shared, &dir, &db, context);
+        crate::agent_data::crash::drain_store_work(&db).await;
+        MachineImage { shared, dir }
+    }
+
+    /// The same machine after a restart: a new module over the same stores
+    /// and journal, which finishes any install the journal records started.
+    async fn restart(self) -> Self {
+        self.reboot(true).await
+    }
+
+    async fn reboot(self, agent_data: bool) -> Self {
+        let Self {
+            module,
+            shared,
+            db,
+            dir,
+        } = self;
+        drop(module);
+        crate::agent_data::crash::drain_store_work(&db).await;
+        let journal = Arc::new(Journal::load(journal_file::path(&db)));
+        source::sweep(&db, &journal);
+        let module = Module::with_journal(
+            Mover(Arc::clone(&shared)),
+            Settings::default(),
+            Some(ContextDb::open(&db).unwrap()),
+            Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
+            journal,
+            agent_data,
+        );
         module.inner.agent_data.recover(&module).await;
         Self {
             module,
@@ -380,6 +511,17 @@ impl Machine {
     /// The session's rows as a snapshot body encodes them.
     fn fingerprint(&self, session: &str) -> snapshot::Fingerprint {
         snapshot::fingerprint(&self.conn(), HARNESS, session).unwrap()
+    }
+
+    fn marked_fingerprint(&self, session: &str) -> String {
+        snapshot::fingerprint_for(
+            &self.conn(),
+            HARNESS,
+            session,
+            snapshot::BaselineForm::ProjectNeutral,
+        )
+        .unwrap()
+        .digest
     }
 
     fn gate(&self, session: &str) -> Result<(), &'static str> {
@@ -626,7 +768,7 @@ async fn a_move_installs_the_session_and_a_move_back_replaces_the_hidden_rows() 
     assert_eq!(b.fingerprint("s1"), before);
     assert_eq!(b.gate("s1"), Ok(()));
     let entry = b.entry("s1").unwrap();
-    assert_eq!(entry.baseline, Some(before.digest.clone()));
+    assert_eq!(entry.baseline, Some(a.marked_fingerprint("s1")));
     assert_eq!((entry.moving, entry.released), (None, None));
     assert_eq!(facts(&b.conn(), "pub-s1"), [waiting(0), applied(1)]);
     assert_eq!(
@@ -658,7 +800,7 @@ async fn a_move_installs_the_session_and_a_move_back_replaces_the_hidden_rows() 
     assert_eq!(facts(&a.conn(), "pub-s1"), [waiting(0), applied(1)]);
     assert_eq!(commit_orders(&a.conn()), [("pub-s1".to_owned(), 1)]);
     let entry = a.entry("s1").unwrap();
-    assert_eq!(entry.baseline, Some(before.digest));
+    assert_eq!(entry.baseline, Some(a.marked_fingerprint("s1")));
     assert_eq!(entry.released, None);
 }
 
@@ -1009,7 +1151,7 @@ async fn an_install_cut_short_is_finished_by_a_repeat_and_never_aborted() {
     assert_eq!(b.status(CUT).await, "activated");
     assert_eq!(facts(&b.conn(), "pub-s1"), [waiting(0), applied(1)]);
     let entry = b.entry("s1").unwrap();
-    assert_eq!(entry.baseline, Some(a.fingerprint("s1").digest));
+    assert_eq!(entry.baseline, Some(a.marked_fingerprint("s1")));
     assert_eq!(entry.moving, None);
     assert!(b.module.journal().contents().unwrap().cuts[CUT]
         .activate_request
@@ -1185,7 +1327,7 @@ async fn a_cut_of_two_sessions_installs_both() {
         assert_eq!(b.fingerprint(session), a.fingerprint(session), "{session}");
         assert_eq!(
             b.entry(session).unwrap().baseline,
-            Some(a.fingerprint(session).digest)
+            Some(a.marked_fingerprint(session))
         );
         assert_eq!(
             facts(&b.conn(), &format!("pub-{session}")),
@@ -1414,7 +1556,7 @@ async fn a_broca_session_moves_to_a_machine_whose_entorhinal_does_not_bind_it_ye
     assert_eq!(b.broca_gate("s1"), Ok(()));
     assert_eq!(
         b.broca_entry("s1").unwrap().baseline,
-        Some(before.digest.clone())
+        Some(a.marked_fingerprint("s1"))
     );
 
     // Entorhinal binds the ref once the move is activated. The first
@@ -1431,7 +1573,7 @@ async fn a_broca_session_moves_to_a_machine_whose_entorhinal_does_not_bind_it_ye
     assert_eq!(a.fingerprint("s1"), before);
     let entry = a.broca_entry("s1").unwrap();
     assert_eq!((entry.moving, entry.released), (None, None));
-    assert_eq!(entry.baseline, Some(before.digest));
+    assert_eq!(entry.baseline, Some(a.marked_fingerprint("s1")));
     assert_eq!(b.broca_gate("s1"), Err(SESSION_MOVED));
 }
 

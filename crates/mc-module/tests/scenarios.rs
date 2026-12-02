@@ -43,6 +43,8 @@ mod lifecycle_scenarios;
 mod one_summarizer;
 #[path = "scenarios/signed_floor.rs"]
 mod signed_floor;
+#[path = "scenarios/size_refusal.rs"]
+mod size_refusal;
 
 #[cfg(feature = "context-db-timing")]
 #[path = "scenarios/write_lock_budget.rs"]

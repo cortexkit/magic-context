@@ -15,6 +15,10 @@ use crate::replica::join_ids;
 use crate::replica::join_outbox;
 use crate::replica::join_status::{IdChange, Kind};
 
+#[cfg(test)]
+#[path = "r2_joins_perf.rs"]
+mod perf_tests;
+
 fn key(join: &FinishedJoin) -> String {
     format!(
         "hub_join_applied_seq:{:019}/{}/{}",
@@ -49,6 +53,19 @@ pub(crate) fn is_project_alias(conn: &Connection, from: &str, to: &str) -> rusql
     Ok(plan(&recorded(conn)?)?
         .iter()
         .any(|pair| pair.kind == Kind::Project && pair.old_id == from && pair.new_id == to))
+}
+
+pub(crate) fn project_aliases(
+    conn: &Connection,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let pairs = recorded(conn)
+        .and_then(|history| plan(&history))
+        .map_err(|_| "this computer's record of fleet joins cannot be read".to_owned())?;
+    Ok(pairs
+        .into_iter()
+        .filter(|pair| pair.kind == Kind::Project)
+        .map(|pair| (pair.old_id, pair.new_id))
+        .collect())
 }
 
 pub(super) enum Step {
@@ -298,9 +315,8 @@ impl std::fmt::Debug for Timing {
     }
 }
 
-/// One join applied on its own, as tests and the store-copy rehearsal do;
-/// the module's round applies every join it has not recorded together
-/// ([`apply_joins`]).
+/// One join applied on its own; the module's round applies every join it
+/// has not recorded together ([`apply_joins`]).
 #[cfg(test)]
 pub(crate) fn apply(db: &ContextDb, join: &FinishedJoin) -> rusqlite::Result<Timing> {
     apply_with(db, join, || {})
