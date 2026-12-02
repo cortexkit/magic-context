@@ -3,10 +3,8 @@ name: CI (Windows Rust)
 # Keep this separate while Windows is not required: the release gate checks
 # the conclusion of the main CI workflow, not only its aggregate jobs.
 #
-# A push runs only the two native jobs (x64 and ARM64), which hold every
-# assertion. The timing and trace jobs measure where time goes and assert
-# nothing new, so they run only when someone starts the workflow by hand
-# with `diagnostics` switched on.
+# Normal jobs exercise both feature sets on native x64 and ARM64 runners.
+# The separate timing and trace diagnostics run only by manual request.
 on:
   push:
     branches: [master, main, "0.50", mode3-clean, "train/**"]
@@ -19,47 +17,216 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_TERM_COLOR: never
+  PYTHONUTF8: "1"
+  # Measure the initial split before fixing the part count and time budgets.
+  MC_WINDOWS_LIB_PARTS: "6"
 
 jobs:
   rust-windows:
-    name: Rust (Windows ${{ matrix.target }})
+    name: Rust (Windows ${{ matrix.target }} ${{ matrix.mode }} non-lib)
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 180
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: windows-latest
-            target: x86_64-pc-windows-msvc
-          - runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
+        target: &windows-targets [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+        mode: &windows-modes [default, live]
+        include: &windows-runners
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: stable-${{ matrix.target }}
-      - name: Build and test the Rust workspace natively
+      - name: Build and test non-library targets
         shell: bash
-        # Leave time for the log upload if more than one command hits its limit.
-        timeout-minutes: 165
+        timeout-minutes: 47
         env:
           MC_WINDOWS_TARGET: ${{ matrix.target }}
           RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
-        run: bash scripts/ci/rust-windows-build-and-test.sh
+        run: bash scripts/ci/rust-windows-build-and-test.sh "${{ matrix.mode }}"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
-          name: rust-windows-${{ matrix.target }}-${{ github.run_attempt }}
+          name: rust-windows-non-lib-${{ matrix.target }}-${{ matrix.mode }}-${{ github.run_attempt }}
           path: target/windows-rust-logs/
           if-no-files-found: error
 
+  rust-windows-lib-archive:
+    name: Rust (Windows ${{ matrix.target }} ${{ matrix.mode }} lib archive)
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        target: *windows-targets
+        mode: *windows-modes
+        include: *windows-runners
+    env:
+      MC_WINDOWS_TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-${{ matrix.target }}
+      - &windows-python
+        uses: actions/setup-python@v6
+        timeout-minutes: 4
+        with:
+          python-version: "3.13"
+      - &windows-nextest
+        uses: taiki-e/install-action@v2
+        timeout-minutes: 4
+        with:
+          tool: cargo-nextest@0.9.138
+          fallback: none
+      - name: Compile lib once and prove inventory equality
+        shell: bash
+        timeout-minutes: 27
+        run: bash scripts/ci/rust-windows-lib-archive.sh "${{ matrix.mode }}"
+      - name: Publish lib archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-windows-lib-${{ github.sha }}-${{ matrix.target }}-${{ matrix.mode }}-${{ github.run_attempt }}
+          path: ci-windows-rust-lib/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: rust-windows-lib-build-logs-${{ matrix.target }}-${{ matrix.mode }}-${{ github.run_attempt }}
+          path: target/windows-rust-logs/
+          if-no-files-found: warn
+
+  rust-windows-lib:
+    name: Rust (Windows ${{ matrix.target }} ${{ matrix.mode }} lib part ${{ matrix.part }})
+    needs: rust-windows-lib-archive
+    # A failed producer must not suppress parts with a valid archive from
+    # another target or feature set. The artifact lookup checks each producer.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 48
+    strategy:
+      fail-fast: false
+      matrix:
+        target: *windows-targets
+        mode: *windows-modes
+        part: [1, 2, 3, 4, 5, 6]
+        include: *windows-runners
+    env:
+      MC_WINDOWS_TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-${{ matrix.target }}
+      - *windows-python
+      - *windows-nextest
+      - uses: ./.github/actions/wait-ci-artifact
+        id: archive
+        with:
+          artifact: rust-windows-lib-${{ github.sha }}-${{ matrix.target }}-${{ matrix.mode }}
+          producer: Rust (Windows ${{ matrix.target }} ${{ matrix.mode }} lib archive)
+          timeout-minutes: "35"
+      - name: Download lib archive
+        shell: bash
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.archive.outputs.artifact-id }}
+        run: time python3 scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path ci-windows-rust-lib
+      - name: Run lib partition
+        id: lib
+        shell: bash
+        timeout-minutes: 35
+        run: bash scripts/ci/rust-windows-lib-part.sh "${{ matrix.mode }}" "${{ matrix.part }}"
+      - name: Check every selected test executed and print timings
+        if: ${{ always() && (steps.lib.outcome == 'success' || steps.lib.outcome == 'failure' || steps.lib.outcome == 'cancelled') }}
+        shell: bash
+        timeout-minutes: 2
+        run: bash scripts/ci/rust-windows-lib-results.sh "${{ matrix.part }}"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: rust-windows-lib-logs-${{ matrix.target }}-${{ matrix.mode }}-${{ matrix.part }}-${{ github.run_attempt }}
+          path: target/windows-rust-logs/
+          if-no-files-found: warn
+
+  rust-windows-lib-probes:
+    name: Rust (Windows ${{ matrix.target }} lib probes)
+    needs: rust-windows-lib-archive
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: *windows-targets
+        include: *windows-runners
+    env:
+      MC_WINDOWS_TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-${{ matrix.target }}
+      - *windows-python
+      - *windows-nextest
+      - uses: ./.github/actions/wait-ci-artifact
+        id: archive
+        with:
+          artifact: rust-windows-lib-${{ github.sha }}-${{ matrix.target }}-default
+          producer: Rust (Windows ${{ matrix.target }} default lib archive)
+          timeout-minutes: "35"
+      - name: Download lib archive
+        shell: bash
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.archive.outputs.artifact-id }}
+        run: time python3 scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path ci-windows-rust-lib
+      - name: Run existing lib probes from the default archive
+        shell: bash
+        timeout-minutes: 15
+        run: bash scripts/ci/rust-windows-lib-probes.sh
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: rust-windows-probe-logs-${{ matrix.target }}-${{ github.run_attempt }}
+          path: target/windows-rust-logs/
+          if-no-files-found: warn
+
+  rust-windows-lib-summary:
+    name: Rust (Windows lib summary)
+    needs: [rust-windows-lib-archive, rust-windows-lib]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Summarize library part times and non-passing tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" |
+            python3 scripts/ci/rust-windows-lib-summary.py "$MC_WINDOWS_LIB_PARTS"
+
   rust-windows-lib-timing:
     name: Rust (Windows x64 lib timing)
-    needs: rust-windows
+    needs: [rust-windows, rust-windows-lib, rust-windows-lib-probes]
     # Use a fresh runner after the matrix so the diagnostic cannot consume
     # either normal job's time budget or interfere with its test files.
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.diagnostics }}
@@ -88,7 +255,7 @@ jobs:
 
   rust-windows-long-head:
     name: Rust (Windows x64 long-head scenario)
-    needs: rust-windows
+    needs: [rust-windows, rust-windows-lib, rust-windows-lib-probes]
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.diagnostics }}
     runs-on: windows-latest
     timeout-minutes: 40

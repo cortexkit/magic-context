@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+logs=target/windows-rust-logs
+source scripts/ci/rust-windows-record.sh
+source scripts/ci/rust-windows-lib-common.sh
+mode=default
+workspace=$(windows_lib_path)
+export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
+
+record verify-archive verify_windows_lib_archive
+if (( status != 0 )); then exit "$status"; fi
+start_windows_home "$MC_WINDOWS_TARGET"
+
+extract_executable() {
+    bounded 3m cargo nextest list --archive-file "$archive/archive.tar.zst" \
+        --workspace-remap "$workspace" --extract-to target/windows-rust-extracted \
+        --run-ignored all --message-format json > "$logs/probe-inventory.json"
+}
+record extract-archive extract_executable
+if (( status != 0 )); then finish_windows_home "$status"; fi
+test_exe=$(python3 - "$logs/probe-inventory.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as inventory:
+    suites = json.load(inventory)["rust-suites"]
+if len(suites) != 1:
+    sys.exit("Expected exactly one mc-module library test executable")
+print(next(iter(suites.values()))["binary-path"])
+PY
+)
+test_exe=${test_exe//$'\r'/}
+runner="$PWD/scripts/ci/rust-windows-home.sh"
+
+run_probe() (
+    local limit=$1
+    shift
+    cd crates/mc-module || return
+    bounded "$limit" bash "$runner" run-test "$test_exe" "$@"
+)
+
+probe() {
+    local label=$1 limit=$2 test=$3
+    shift 3
+    record "probe-$label" run_probe "$limit" "$test" --exact --nocapture "$@"
+}
+
+probe sqlite-create 5m context_db::creation_probe::fresh_store_creation_timing --ignored
+probe sqlite-commit 3m store::commit_probe::production_store_commit_timing --ignored
+probe crash-resume 5m move_in::tests::crash_resume_at_every_transaction_boundary
+probe child-workdir 3m child_scopes::tests::a_relative_folder_or_no_daemon_is_refused_by_name
+probe lab-frozen-path 3m dreamer::lab::tests::spec_refuses_live_path_hardlink_and_checkout_escape
+probe legacy-dir-key 3m legacy_projects::key::tests::a_folder_outside_any_checkout_keeps_the_plugins_directory_key
+probe app-read-pin 3m app_read::tests::samples_v5_remain_pinned
+probe catalog-pin 3m catalog::tests::text_revision_is_the_one_config_json_records
+probe lease-pin 3m dreamer::lease::tests::the_copied_samples_match_their_published_digests
+probe git-export 3m dreamer::branches::tests::a_copy_holds_one_commit_reads_its_history_up_to_there_and_is_deleted_when_dropped
+probe lab-git 3m dreamer::lab::git::review_tests::lab_git_allows_five_commands_without_running_textconv
+probe project-publication 3m context_db::tests::a_publish_records_the_sessions_project_only_when_it_has_one
+probe primer-publication 3m context_db::tests::a_runs_events_and_primer_candidate_land_with_its_summaries
+
+finish_windows_home "$status"
