@@ -36,6 +36,8 @@ const OTHER_PROJECT: &str = "git:other";
 #[path = "receiver_samples_tests.rs"]
 mod samples;
 
+#[path = "agent-restore-review-1-1202-tests.rs"]
+mod archive_review;
 #[path = "restore_tests.rs"]
 mod restore;
 
@@ -57,14 +59,44 @@ struct Shared {
     /// Entorhinal's binding per ref.
     bindings: Mutex<HashMap<String, Value>>,
     door: Mutex<Door>,
+    ready_participants: Mutex<Vec<String>>,
+    transcript: Mutex<Vec<cortexkit_role_compaction::read::Entry>>,
 }
 
 /// One machine's runner, Entorhinal and door, as a move meets them.
 struct Mover(Arc<Shared>);
 
 impl RunnerClient for Mover {
-    async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
-        Ok(ReadPage::new(vec![], Head::new()))
+    async fn ready_participants(&self, _: &str) -> Result<Vec<String>, String> {
+        Ok(self.0.ready_participants.lock().unwrap().clone())
+    }
+
+    async fn read(&self, _: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
+        use cortexkit_role_compaction::read::{Cursor, Select};
+        let all = self.0.transcript.lock().unwrap();
+        if all.is_empty() {
+            return Ok(ReadPage::new(vec![], Head::new()));
+        }
+        let Select::After {
+            after_ordinal,
+            limit,
+        } = request.select
+        else {
+            return Err(ClientError::new(
+                "expected an ordinal read for search catch-up",
+            ));
+        };
+        let mut head = Head::new();
+        head.newest = all
+            .last()
+            .map(|e| Cursor::new(e.ordinal, e.mid.clone(), e.digest.clone()));
+        let rows = all
+            .iter()
+            .filter(|e| e.ordinal > after_ordinal.unwrap_or(0))
+            .take(limit.map_or(usize::MAX, |n| n as usize))
+            .cloned()
+            .collect();
+        Ok(ReadPage::new(rows, head))
     }
     async fn apply_view(
         &self,

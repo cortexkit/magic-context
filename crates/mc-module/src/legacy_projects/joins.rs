@@ -79,6 +79,16 @@ pub(crate) fn is_project_alias(conn: &Connection, from: &str, to: &str) -> rusql
         .any(|pair| pair.kind == Kind::Project && pair.old_id == from && pair.new_id == to))
 }
 
+pub(crate) fn project_aliases(
+    conn: &Connection,
+) -> rusqlite::Result<std::collections::HashMap<String, String>> {
+    Ok(plan(&recorded(conn)?)?
+        .into_iter()
+        .filter(|pair| pair.kind == Kind::Project)
+        .map(|pair| (pair.old_id, pair.new_id))
+        .collect())
+}
+
 pub(super) enum Step {
     Moved {
         project: Option<String>,
@@ -120,6 +130,17 @@ impl<'a> Move<'a> {
     }
 
     fn step_with(
+        &mut self,
+        conn: &mut Connection,
+        fixed_limit: Option<usize>,
+        before_marker: impl FnOnce(),
+    ) -> rusqlite::Result<Step> {
+        crate::agent_data::journal::while_stable(|| {
+            self.step_locked(conn, fixed_limit, before_marker)
+        })
+    }
+
+    fn step_locked(
         &mut self,
         conn: &mut Connection,
         fixed_limit: Option<usize>,

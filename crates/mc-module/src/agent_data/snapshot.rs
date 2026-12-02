@@ -195,20 +195,28 @@ impl Local {
 
 /// The session's fingerprint and its colliding rows for `incoming`, in one
 /// read transaction.
-pub fn local(conn: &mut Connection, incoming: &Snapshot) -> Result<Local, String> {
+pub fn local(
+    conn: &mut Connection,
+    incoming: &Snapshot,
+    replacing_publications: bool,
+) -> Result<Local, String> {
     let tx = conn.transaction().map_err(|error| error.to_string())?;
-    let local = local_on(&tx, incoming)?;
+    let local = local_on(&tx, incoming, replacing_publications)?;
     tx.finish().map_err(|error| error.to_string())?;
     Ok(local)
 }
 
 /// [`local`], read on `conn` inside whatever transaction it has open.
-pub fn local_on(conn: &Connection, incoming: &Snapshot) -> Result<Local, String> {
+pub fn local_on(
+    conn: &Connection,
+    incoming: &Snapshot,
+    replacing_publications: bool,
+) -> Result<Local, String> {
     let harness = &incoming.header.harness;
     let session = &incoming.header.session;
     Ok(Local {
         fingerprint: fingerprint(conn, harness, session)?,
-        colliding: colliding(conn, incoming)?,
+        colliding: colliding(conn, incoming, replacing_publications)?,
     })
 }
 
@@ -221,7 +229,11 @@ pub fn local_on(conn: &Connection, incoming: &Snapshot) -> Result<Local, String>
 ///   rows under the same session id collide.
 /// - A publication id is unique across the machine, and so is the stage
 ///   key of its first turn, which embeds it.
-pub fn colliding(conn: &Connection, incoming: &Snapshot) -> Result<u64, String> {
+fn colliding(
+    conn: &Connection,
+    incoming: &Snapshot,
+    replacing_publications: bool,
+) -> Result<u64, String> {
     let harness = incoming.header.harness.as_str();
     let session = incoming.header.session.as_str();
     let mut found = 0;
@@ -255,7 +267,11 @@ pub fn colliding(conn: &Connection, incoming: &Snapshot) -> Result<u64, String> 
             &selections,
         )?;
     }
-    let publications = moved::publications();
+    let publications = if replacing_publications {
+        moved::OWNED_PUBLICATIONS.to_owned()
+    } else {
+        moved::publications()
+    };
     let mut present = conn
         .prepare(&format!(
             "SELECT COUNT(*) FROM memory_publications
@@ -269,18 +285,42 @@ pub fn colliding(conn: &Connection, incoming: &Snapshot) -> Result<u64, String> 
                 .map_err(|error| error.to_string())? as u64;
         }
     }
+    let replaced_attempt = if replacing_publications {
+        format!("publication_id IN ({publications})")
+    } else {
+        format!("(publication_id IN ({publications}) AND stage = 'turn_one' AND state = 'published' AND session_id = ?1 AND harness = ?2)")
+    };
     let mut staged = conn
         .prepare(&format!(
             "SELECT COUNT(*) FROM memory_stage_attempts
-             WHERE stage_key = ?3
-               AND NOT (publication_id IN ({publications}) AND stage = 'turn_one'
-                        AND state = 'published' AND session_id = ?1 AND harness = ?2)"
+             WHERE (stage_key = ?3 OR (publication_id = ?4 AND run_attempt = ?5 AND stage = ?6 AND project_path = ?7))
+               AND NOT ({replaced_attempt})"
         ))
         .map_err(|error| error.to_string())?;
-    for row in incoming.rows.table("memory_stage_attempts") {
+    let attempts = incoming.rows.table("memory_stage_attempts");
+    let aliases = if attempts.is_empty() {
+        Default::default()
+    } else {
+        crate::legacy_projects::joins::project_aliases(conn).map_err(|error| error.to_string())?
+    };
+    for row in attempts {
         if let Some(key) = row.get("stage_key").and_then(Value::as_str) {
+            let project = row["project_path"]
+                .as_str()
+                .map(|project| aliases.get(project).map_or(project, String::as_str));
             found += staged
-                .query_row(params![session, harness, key], |row| row.get::<_, i64>(0))
+                .query_row(
+                    params![
+                        session,
+                        harness,
+                        key,
+                        row["publication_id"].as_str(),
+                        row["run_attempt"].as_i64(),
+                        row["stage"].as_str(),
+                        project
+                    ],
+                    |row| row.get::<_, i64>(0),
+                )
                 .map_err(|error| error.to_string())? as u64;
         }
     }

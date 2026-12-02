@@ -40,6 +40,18 @@ pub fn path(context_db: &Path) -> PathBuf {
     folder(context_db).join("journal.json")
 }
 
+/// A project re-key batch and a journal change are ordered in this process.
+/// If the batch wins, the later freeze exports the new keys; if the freeze
+/// wins, the batch sees the hold and won't change those rows. This guard
+/// never spans asynchronous work or waits for a session worker.
+pub(crate) fn while_stable<T>(run: impl FnOnce() -> T) -> T {
+    static WRITES: Mutex<()> = Mutex::new(());
+    let _locked = WRITES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    run()
+}
+
 /// Everything the journal holds. Unknown fields make the file unreadable on
 /// purpose, for the same reason as an unknown format.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,21 +466,41 @@ impl Journal {
     /// two changes never lose each other, whichever cuts they touch. If the
     /// write fails, neither the journal nor the gate changes.
     pub fn change<R>(&self, edit: impl FnOnce(&mut Contents) -> R) -> Result<R, ChangeError> {
+        self.try_change(|next| Ok::<_, std::convert::Infallible>(edit(next)))
+            .map(|result| result.unwrap())
+    }
+
+    /// Validate and edit under one lock; a refused edit must leave neither
+    /// a receipt nor a tentative change to the session gate.
+    pub(crate) fn try_change<R, E>(
+        &self,
+        edit: impl FnOnce(&mut Contents) -> Result<R, E>,
+    ) -> Result<Result<R, E>, ChangeError> {
+        while_stable(|| self.try_change_locked(edit))
+    }
+
+    fn try_change_locked<R, E>(
+        &self,
+        edit: impl FnOnce(&mut Contents) -> Result<R, E>,
+    ) -> Result<Result<R, E>, ChangeError> {
         let mut current = self.contents.lock().expect("agent-data journal");
         let Some(contents) = current.as_ref() else {
             return Err(ChangeError::Unreadable);
         };
         let mut next = contents.clone();
-        let result = edit(&mut next);
+        let result = match edit(&mut next) {
+            Ok(result) => result,
+            Err(error) => return Ok(Err(error)),
+        };
         if next == *contents {
-            return Ok(result);
+            return Ok(Ok(result));
         }
         if let Some(path) = &self.path {
             write(path, &next).map_err(ChangeError::Io)?;
         }
         self.gate.rebuild(&next);
         *current = Some(next);
-        Ok(result)
+        Ok(Ok(result))
     }
 }
 

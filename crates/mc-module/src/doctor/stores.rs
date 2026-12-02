@@ -180,7 +180,7 @@ pub(super) fn check_with_open(
             Err(JournalError::Unreadable) => findings.push(finding(
                 "moves.journal_unreadable",
                 Severity::Error,
-                "Magic Context cannot read its session-move journal and will refuse to serve sessions.",
+                "Magic Context cannot read its session-move journal. It refuses to serve sessions and leaves chat rows under their current project ids.",
                 vec![path_evidence("path", data, &path)],
             )),
         }

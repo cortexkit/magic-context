@@ -21,8 +21,8 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, params_from_iter, Connection, ToSql};
 use serde_json::{json, Map, Value};
 
-use super::moved::{self, Install, Mark, Reassigned, Scope, Table, MOVED, NOT_MOVED};
-use super::snapshot::{quoted, scope_sql, stored, table_scope_sql, Snapshot};
+use super::moved::{self, Install, Mark, Reassigned, Scope, SessionKey, Table, MOVED, NOT_MOVED};
+use super::snapshot::{quoted, scope_sql, sha256_hex, stored, table_scope_sql, Snapshot};
 use crate::move_batches::{self, Plan};
 
 /// The key the install's plan and progress are saved under.
@@ -30,9 +30,29 @@ pub fn key(cut: &str, harness: &str, session: &str) -> String {
     format!("agent_data_install:{}", json!([cut, harness, session]))
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    /// Also used on a first install, where there is no closed copy to discard.
+    SameLineage,
+    /// A restore over a copy released by a different cut.
+    OtherLineage,
+}
+
+impl Mode {
+    pub(super) fn discards_lineage(self) -> bool {
+        matches!(self, Self::OtherLineage)
+    }
+}
+
 /// Stage the install of `incoming` for `cut` and apply it.
-pub fn stage(conn: &mut Connection, incoming: &Snapshot, cut: &str) -> Result<(), String> {
-    let steps = steps(conn, incoming, cut)?;
+pub(super) fn stage(
+    conn: &mut Connection,
+    incoming: &Snapshot,
+    cut: &str,
+    mode: Mode,
+) -> Result<(), String> {
+    let aliases = project_aliases(conn)?;
+    let steps = plan_steps(conn, incoming, cut, mode, &aliases)?;
     let plan = Plan::default();
     for step in &steps {
         plan.phase(&step.phase);
@@ -41,11 +61,35 @@ pub fn stage(conn: &mut Connection, incoming: &Snapshot, cut: &str) -> Result<()
             .map_err(|error| error.to_string())?;
     }
     let header = &incoming.header;
-    plan.stage(
-        conn,
-        &key(cut, &header.harness, &header.session),
-        json!({"cut": cut, "harness": header.harness, "session": header.session}),
-    )
+    let mut record = json!({"cut": cut, "harness": header.harness, "session": header.session});
+    if let Some(baseline) = mapped_baseline(incoming, &aliases) {
+        // The plan must remember what it installed, not treat unrelated
+        // writes after an interrupted install as part of the incoming cut.
+        record["baseline"] = baseline.into();
+    }
+    plan.stage(conn, &key(cut, &header.harness, &header.session), record)
+}
+
+fn mapped_baseline(incoming: &Snapshot, aliases: &HashMap<String, String>) -> Option<String> {
+    let mapped = |value: &Value| value.as_str().and_then(|id| aliases.get(id));
+    if !incoming
+        .rows
+        .tables
+        .iter()
+        .flatten()
+        .any(|row| row.get("project_path").is_some_and(|p| mapped(p).is_some()))
+    {
+        return None;
+    }
+    let mut rows = incoming.rows.clone();
+    for row in rows.tables.iter_mut().flatten() {
+        if let Some(project) = row.get_mut("project_path") {
+            if let Some(canonical) = mapped(project) {
+                *project = Value::String(canonical.clone());
+            }
+        }
+    }
+    Some(sha256_hex(&rows.body()))
 }
 
 /// Apply what is left of a staged install. False when no plan is staged
@@ -56,9 +100,12 @@ pub fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
     move_batches::resume(conn, key)
 }
 
-/// Whether the install staged under `key` has applied its last batch.
-pub fn done(conn: &Connection, key: &str) -> Result<bool, String> {
-    Ok(move_batches::record(conn, key)?.is_some_and(|record| record["state"] == "done"))
+/// The completed install's expected fingerprint, using the incoming one
+/// unless the write plan mapped one of its project ids.
+pub(super) fn done(conn: &Connection, key: &str, incoming: &str) -> Result<Option<String>, String> {
+    Ok(move_batches::record(conn, key)?
+        .filter(|record| record["state"] == "done")
+        .map(|record| record["baseline"].as_str().unwrap_or(incoming).to_owned()))
 }
 
 /// Check that this store can hold every row of `incoming`: each carried
@@ -101,23 +148,41 @@ pub(crate) struct Step {
 }
 
 /// The plan's writes, in order.
-pub(crate) fn steps(
+pub(super) fn steps(
     conn: &Connection,
     incoming: &Snapshot,
     cut: &str,
+    mode: Mode,
+) -> Result<Vec<Step>, String> {
+    plan_steps(conn, incoming, cut, mode, &project_aliases(conn)?)
+}
+
+fn project_aliases(conn: &Connection) -> Result<HashMap<String, String>, String> {
+    crate::legacy_projects::joins::project_aliases(conn).map_err(|error| error.to_string())
+}
+
+fn plan_steps(
+    conn: &Connection,
+    incoming: &Snapshot,
+    cut: &str,
+    mode: Mode,
+    aliases: &HashMap<String, String>,
 ) -> Result<Vec<Step>, String> {
     check_store(conn, incoming)?;
     let harness = incoming.header.harness.as_str();
     let session = incoming.header.session.as_str();
     let mut steps = Vec::new();
-    // The receiver's waiting publications of the session, read before any
-    // delete: deleting their facts first would take them out of the
-    // predicate that finds them.
+    // Read these before deleting facts or first-turn rows that establish
+    // eligibility. The same lineage replaces only backlog. A different
+    // lineage replaces the whole timeline, including decided publications.
+    let selection = match mode {
+        Mode::SameLineage => moved::publications(),
+        Mode::OtherLineage => moved::OWNED_PUBLICATIONS.into(),
+    };
     let publications: Vec<String> = conn
         .prepare(&format!(
             "SELECT publication_id FROM memory_publications
-             WHERE publication_id IN ({}) ORDER BY commit_order",
-            moved::publications()
+             WHERE publication_id IN ({selection}) ORDER BY commit_order"
         ))
         .and_then(|mut statement| {
             statement
@@ -125,6 +190,40 @@ pub(crate) fn steps(
                 .collect()
         })
         .map_err(|error| error.to_string())?;
+    // Remove tags and chunks before the host metadata that their delete
+    // triggers can touch. Only a restore over another lineage does this.
+    if mode.discards_lineage() {
+        let derived = |name| matches!(name, "session_meta" | "session_meta_collection_revisions");
+        for other in NOT_MOVED.iter().filter(|other| !derived(other.name)) {
+            if let Install::DeletedOnOtherLineage(key, _) = other.install {
+                deletes(
+                    conn,
+                    &mut steps,
+                    other.name,
+                    key.predicate(),
+                    session_args(key, session, harness).as_slice(),
+                )?;
+            }
+        }
+        for other in NOT_MOVED.iter().filter(|other| derived(other.name)) {
+            if let Install::DeletedOnOtherLineage(key, _) = other.install {
+                // A delete trigger can create the metadata even if there
+                // was no row to count while building the plan.
+                steps.push(Step {
+                    phase: format!("agent_data/delete/{}", other.name),
+                    sql: format!(
+                        "DELETE FROM {} WHERE {}",
+                        quoted(other.name),
+                        key.predicate()
+                    ),
+                    args: session_args(key, session, harness)
+                        .into_iter()
+                        .map(|arg| SqlValue::Text(arg.to_owned()))
+                        .collect(),
+                });
+            }
+        }
+    }
     for table in MOVED.iter().rev() {
         if table.name == "compartments" {
             // Clear rows derived from the receiver's old summaries before replacing them.
@@ -132,7 +231,7 @@ pub(crate) fn steps(
                 let scope = match other.install {
                     Install::DeletedWithCompartments => Scope::Compartment,
                     Install::DeletedForSession => Scope::Session(""),
-                    Install::Untouched(_) => continue,
+                    Install::Untouched(_) | Install::DeletedOnOtherLineage(..) => continue,
                 };
                 deletes(
                     conn,
@@ -152,10 +251,11 @@ pub(crate) fn steps(
                 &[session, harness],
             )?,
             Scope::Publication(filter) => {
-                let scope = if filter.is_empty() {
-                    "publication_id = ?3".to_owned()
-                } else {
-                    format!("publication_id = ?3 AND {filter}")
+                let scope = match mode {
+                    Mode::SameLineage if !filter.is_empty() => {
+                        format!("publication_id = ?3 AND {filter}")
+                    }
+                    _ => "publication_id = ?3".into(),
                 };
                 for publication in &publications {
                     deletes(
@@ -182,10 +282,21 @@ pub(crate) fn steps(
     }
     for (table, rows) in MOVED.iter().zip(&incoming.rows.tables) {
         for row in rows {
-            steps.push(insert(table, row, harness, session, cut));
+            steps.push(insert(table, row, harness, session, cut, aliases));
         }
     }
     Ok(steps)
+}
+
+pub(super) fn session_args<'a>(
+    key: SessionKey,
+    session: &'a str,
+    harness: &'a str,
+) -> Vec<&'a str> {
+    match key {
+        SessionKey::Id => vec![session],
+        SessionKey::HarnessAndId => vec![session, harness],
+    }
 }
 
 /// One delete per row in `scope`, each of one row, so a plan unit stays at
@@ -205,9 +316,29 @@ fn deletes(
             |row| row.get(0),
         )
         .map_err(|error| error.to_string())?;
-    let sql = format!(
-        "DELETE FROM {quoted_table} WHERE rowid IN (SELECT rowid FROM {quoted_table} WHERE {scope} LIMIT 1)"
-    );
+    if count == 0 {
+        return Ok(());
+    }
+    let without_rowid: bool = conn
+        .query_row(
+            "SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = ?1",
+            [table],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    let key = if without_rowid {
+        let keys = conn
+            .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")
+            .and_then(|mut s| {
+                s.query_map([table], |row| Ok(quoted(&row.get::<_, String>(0)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(|error| error.to_string())?;
+        keys.join(", ")
+    } else {
+        "rowid".into()
+    };
+    let sql = format!("DELETE FROM {quoted_table} WHERE ({key}) IN (SELECT {key} FROM {quoted_table} WHERE {scope} LIMIT 1)");
     for _ in 0..count {
         steps.push(Step {
             phase: format!("agent_data/delete/{table}"),
@@ -227,6 +358,7 @@ fn insert(
     harness: &str,
     session: &str,
     cut: &str,
+    aliases: &HashMap<String, String>,
 ) -> Step {
     let state = table
         .columns
@@ -242,7 +374,13 @@ fn insert(
         let value = match column.mark {
             Mark::Excluded(_) => continue,
             Mark::Value => {
-                args.push(stored(&row[column.name]));
+                let value = &row[column.name];
+                args.push(
+                    match (column.name, value.as_str().and_then(|key| aliases.get(key))) {
+                        ("project_path", Some(canonical)) => SqlValue::Text(canonical.clone()),
+                        _ => stored(value),
+                    },
+                );
                 "?".to_owned()
             }
             Mark::Reference { table: target, .. } => {

@@ -55,7 +55,7 @@ impl Machine {
     }
 
     /// The journal file's bytes.
-    fn journal_bytes(&self) -> Vec<u8> {
+    pub(super) fn journal_bytes(&self) -> Vec<u8> {
         std::fs::read(journal_file::path(&self.db)).unwrap()
     }
 }
@@ -89,7 +89,7 @@ fn reserved_under(conn: &Connection, cut: &str) -> i64 {
 
 /// Every row of every table, rendered, so two states of a store compare
 /// whole.
-fn dump(conn: &Connection) -> Vec<String> {
+pub(super) fn dump(conn: &Connection) -> Vec<String> {
     let tables: Vec<(String, String)> = conn
         .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name")
         .unwrap()
@@ -425,10 +425,8 @@ async fn a_restore_install_cut_short_refuses_abort_and_a_restart_records_the_dri
 }
 
 /// A build that predates `sourceCutId` can finish an interrupted restore
-/// activate at its start, or answer an abort, and record the request
-/// without `sourceCutId`, beside the import receipt that names it. Back on
-/// this build, the driver's repeat naming the import's `sourceCutId`
-/// replays; any other `sourceCutId` is still `id_reused`.
+/// at startup. Its activate receipt lacks the source cut in the import
+/// receipt. Only the driver's exact original restore request replays it.
 #[tokio::test]
 async fn a_restore_step_recorded_without_source_cut_replays_for_the_imports_source_cut() {
     let (a, _) = machines(&["s1"]);
@@ -437,19 +435,33 @@ async fn a_restore_step_recorded_without_source_cut_replays_for_the_imports_sour
     restore_file(&a.shared, ARCHIVED, RESTORE, "s1");
     restore_file(&a.shared, ARCHIVED, RESTORE_AGAIN, "s1");
 
-    // Activate, as the earlier build's start-up recovery sends it.
     a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
         .await
         .unwrap();
-    let lock = hold_store(&a);
     a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
         .await
-        .unwrap_err();
-    drop(lock);
-    assert_eq!(
-        a.restore("activate", RESTORE, None, &["s1"]).await.unwrap(),
-        json!({})
-    );
+        .unwrap();
+    // The old build's startup records the same receipt without the member.
+    a.module
+        .journal()
+        .change(|contents| {
+            let receipt = contents
+                .cuts
+                .get_mut(RESTORE)
+                .unwrap()
+                .receipts
+                .get_mut("agent_data.activate")
+                .unwrap();
+            let mut params: Value = serde_json::from_str(&receipt.request).unwrap();
+            params
+                .as_object_mut()
+                .unwrap()
+                .remove("sourceCutId")
+                .unwrap();
+            receipt.request =
+                String::from_utf8(crate::agent_data::service::canonical(&params)).unwrap();
+        })
+        .unwrap();
     let record = a.module.journal().contents().unwrap().cuts[RESTORE].clone();
     assert!(!record.receipts["agent_data.activate"]
         .request
@@ -460,35 +472,13 @@ async fn a_restore_step_recorded_without_source_cut_replays_for_the_imports_sour
             .unwrap(),
         json!({})
     );
-    assert_eq!(
-        a.restore("activate", RESTORE, None, &["s1"]).await.unwrap(),
-        json!({})
-    );
-    let refused = a
-        .restore("activate", RESTORE, Some(UNRELATED), &["s1"])
-        .await
-        .unwrap_err();
-    assert_eq!(code(&refused), "id_reused");
-
-    // Abort, as the earlier build answers it.
-    a.archive(ARCHIVED_AGAIN, &["s1"]).await;
-    a.restore("import", RESTORE_AGAIN, Some(ARCHIVED), &["s1"])
-        .await
-        .unwrap();
-    a.restore("abort", RESTORE_AGAIN, None, &["s1"])
-        .await
-        .unwrap();
-    assert_eq!(
-        a.restore("abort", RESTORE_AGAIN, Some(ARCHIVED), &["s1"])
+    for changed in [None, Some(UNRELATED)] {
+        let refused = a
+            .restore("activate", RESTORE, changed, &["s1"])
             .await
-            .unwrap(),
-        json!({})
-    );
-    let refused = a
-        .restore("abort", RESTORE_AGAIN, Some(ARCHIVED_AGAIN), &["s1"])
-        .await
-        .unwrap_err();
-    assert_eq!(code(&refused), "id_reused");
+            .unwrap_err();
+        assert_eq!(code(&refused), "id_reused");
+    }
 }
 
 /// A move between two Macs, with no `sourceCutId` anywhere, records the

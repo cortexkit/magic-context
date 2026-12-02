@@ -48,6 +48,10 @@ fn the_floor_is_store_version_113() {
         SHAPES.windows(2).all(|pair| pair[0].0 < pair[1].0),
         "SHAPES lists each version once, oldest first"
     );
+    assert!(all_versions_since_floor_are_readable(
+        SHAPES,
+        i64::from(SCHEMA_VERSION)
+    ));
 }
 
 #[test]

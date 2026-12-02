@@ -163,15 +163,18 @@ pub enum Probe {
 /// what to do once both are durable.
 pub(crate) struct Done {
     pub reply: Vec<u8>,
-    pub edit: Box<dyn FnOnce(&mut Contents) + Send>,
+    pub edit: JournalEdit,
     pub after: Vec<After>,
 }
+
+type JournalEdit =
+    Box<dyn FnOnce(&mut Contents, &dyn Fn(&SessionRef) -> bool) -> Result<(), ErrorBody> + Send>;
 
 impl Done {
     pub fn reply<T: Serialize>(reply: &T) -> Self {
         Self {
             reply: canonical(reply),
-            edit: Box::new(|_| {}),
+            edit: Box::new(|_, _| Ok(())),
             after: Vec::new(),
         }
     }
@@ -294,9 +297,13 @@ impl Service {
                 super::receiver::diverged(host, diverged.cut_id.as_str(), &diverged.refs).await
             }
             _ => self
-                .keyed_then(host.journal(), &request, refuse_first, |cut| {
-                    run(host, &request, cut)
-                })
+                .keyed_then(
+                    host.journal(),
+                    &request,
+                    refuse_first,
+                    |key| host.active(key),
+                    |cut| run(host, &request, cut),
+                )
                 .await
                 .map(|(reply, after)| {
                     carry_out(host, after);
@@ -318,7 +325,7 @@ impl Service {
         F: FnOnce(Option<Cut>) -> Fut,
         Fut: Future<Output = Result<Done, ErrorBody>>,
     {
-        self.keyed_then(journal, request, None, run)
+        self.keyed_then(journal, request, None, |_| false, run)
             .await
             .map(|(reply, _)| reply)
     }
@@ -338,6 +345,7 @@ impl Service {
         journal: &Journal,
         request: &Request,
         refuse_first: Option<ErrorBody>,
+        active: impl Fn(&SessionRef) -> bool,
         run: F,
     ) -> Result<(Vec<u8>, Vec<After>), ErrorBody>
     where
@@ -361,7 +369,7 @@ impl Service {
             .and_then(|cut| cut.receipts.get(op.method()))
         {
             let recorded = recorded_request(op, receipt)?;
-            let recorded = with_restore_source(recorded, request, record.as_ref());
+            let recorded = with_restore_source(recorded, record.as_ref());
             match idempotency::compare(&recorded, request) {
                 Repeat::Replay => return Ok((receipt.reply.clone().into_bytes(), Vec::new())),
                 Repeat::Reused => {
@@ -383,6 +391,7 @@ impl Service {
         }
         let current = record.as_ref().map_or(Step::None, |cut| cut.step);
         let next = step::advance(op, current).map_err(|refusal| step_refused(&cut_id, refusal))?;
+        check_source_cut(request, record.as_ref(), current)?;
         step::check_ref_set(
             op,
             current,
@@ -402,14 +411,14 @@ impl Service {
         // here has no set.
         let starts = matches!(op, Op::Prepare | Op::Import);
         journal
-            .change(move |contents| {
+            .try_change(move |contents| {
                 let cut = contents.cuts.entry(cut_id).or_default();
                 cut.step = next;
                 if starts {
                     cut.refs = Some(refs);
                 }
                 cut.receipts.insert(op.method().to_owned(), receipt);
-                edit(contents);
+                edit(contents, &active)
             })
             .map_err(|error| {
                 ErrorBody::new(
@@ -418,7 +427,7 @@ impl Service {
                         "The reply could not be recorded ({error}); send the same request again."
                     ),
                 )
-            })?;
+            })??;
         super::crash::point(&format!("{} recorded", op.method())).await;
         Ok((reply, after))
     }
@@ -476,9 +485,13 @@ impl Service {
                 "ck-mc: agent-data cut: finishing the install that the last run of ck-mc started"
             );
             match self
-                .keyed_then(host.journal(), &request, None, |record| {
-                    run(host, &request, record)
-                })
+                .keyed_then(
+                    host.journal(),
+                    &request,
+                    None,
+                    |key| host.active(key),
+                    |record| run(host, &request, record),
+                )
                 .await
             {
                 Ok((_, after)) => {
@@ -497,6 +510,34 @@ impl Service {
             }
         }
     }
+}
+
+fn check_source_cut(request: &Request, record: Option<&Cut>, step: Step) -> Result<(), ErrorBody> {
+    let supplied = match request {
+        Request::Activate(cut) | Request::Abort(cut) => cut.source_cut_id.as_ref(),
+        _ => return Ok(()),
+    };
+    if let Some(in_progress) = record
+        .and_then(|cut| cut.activate_request.as_ref())
+        .filter(|_| matches!(request, Request::Activate(_)))
+    {
+        let digest = snapshot::sha256_hex(receipt(request, b"").request.as_bytes());
+        if *in_progress != digest {
+            return Err(ErrorBody::new(
+                RefusalCode::IdReused,
+                "Activation already began for a different request for this cut.",
+            ));
+        }
+    }
+    // An abort can be the first message this participant gets, if another
+    // participant refused before the driver sent this one an import.
+    if step != Step::None && supplied != record.and_then(restore_source).as_ref() {
+        return Err(ErrorBody::with_typed_detail(
+            Detail::InvalidState(InvalidStateDetail::new(step)),
+            "sourceCutId must match the import of this cut; a plain move does not name one.",
+        ));
+    }
+    Ok(())
 }
 
 /// What a state-changing op does once the step machine allows it: the
@@ -638,11 +679,27 @@ async fn describe<H: Host>(host: &H, archive_releases: bool) -> Result<Vec<u8>, 
             Vec::new()
         }
     };
-    let ref_kinds: Vec<String> = super::resolve::REF_KINDS
+    let mut ref_kinds: Vec<String> = super::resolve::REF_KINDS
         .iter()
         .filter(|(_, owner)| providers.iter().any(|provider| provider == owner))
         .map(|(kind, _)| (*kind).to_owned())
         .collect();
+    if !ref_kinds.is_empty() {
+        let ready = if let Some(db) = host.context_db() {
+            super::source::blocking(&db, |conn| {
+                Ok(crate::context_db::live_schema_version(conn)
+                    .map_err(|error| error.to_string())?
+                    == i64::from(crate::context_db::SCHEMA_VERSION))
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        if !ready {
+            ref_kinds.clear();
+        }
+    }
     let stores = STORES
         .iter()
         .map(|(name, class)| Store::new(*name, *class))
@@ -728,12 +785,10 @@ pub(crate) fn receipt(request: &Request, reply: &[u8]) -> Receipt {
 /// The request a receipt recorded, decoded again with this build's contract
 /// types.
 ///
-/// A restore's receipts name `sourceCutId` inside this text. The journal
-/// file's structure does not change, so the previous build still reads the
-/// journal, but its stricter decoder cannot read those requests back. After
-/// a rollback to that build, a repeat of a restore step on that one cut is
-/// answered `unavailable` until a build that reads `sourceCutId` is back. No
-/// session is refused for it and no other cut is affected.
+/// A restore's receipts name `sourceCutId` inside this text, so the previous
+/// build still reads the journal. Its wire decoder rejects requests with
+/// that member, including abort, as `invalid_request` before checking for a
+/// receipt. The driver does not retry that refusal.
 fn recorded_request(op: Op, receipt: &Receipt) -> Result<Request, ErrorBody> {
     serde_json::from_str::<Value>(&receipt.request)
         .ok()
@@ -761,30 +816,16 @@ pub(crate) fn restore_source(record: &Cut) -> Option<CutId> {
     }
 }
 
-/// The recorded `activate` or `abort` of a restore, as the driver's repeat
-/// should name it. A build that predates `sourceCutId` can finish an
-/// interrupted restore activate at startup, or answer an abort, and record
-/// the request without it. The driver's repeat, which names the restore's
-/// `sourceCutId`, is the same request when that is the cut its `import`
-/// recorded, so it replays instead of being refused `id_reused` for a step
-/// that already happened. Any other `sourceCutId` still differs.
-fn with_restore_source(recorded: Request, again: &Request, record: Option<&Cut>) -> Request {
-    let source = match again {
-        Request::Activate(again) | Request::Abort(again) => again.source_cut_id.as_ref(),
-        _ => None,
-    };
-    let (Some(source), Some(record)) = (source, record) else {
+/// An older build can finish an interrupted activation at startup and
+/// record it without `sourceCutId`. Recover its identity from the import
+/// receipt before comparing; a request without the member still differs.
+fn with_restore_source(recorded: Request, record: Option<&Cut>) -> Request {
+    let Some(source) = record.and_then(restore_source) else {
         return recorded;
     };
-    if restore_source(record).as_ref() != Some(source) {
-        return recorded;
-    }
     match recorded {
         Request::Activate(first) if first.source_cut_id.is_none() => {
-            Request::Activate(first.with_source_cut_id(source.clone()))
-        }
-        Request::Abort(first) if first.source_cut_id.is_none() => {
-            Request::Abort(first.with_source_cut_id(source.clone()))
+            Request::Activate(first.with_source_cut_id(source))
         }
         recorded => recorded,
     }

@@ -122,10 +122,11 @@ pub(crate) async fn prepare<H: Host>(host: &H, cut: &str, refs: &Refs) -> Result
     let prepared: Vec<Prepared> = prepared.into_iter().map(|(one, _)| one).collect();
     Ok(Done {
         reply,
-        edit: Box::new(move |contents| {
+        edit: Box::new(move |contents, _| {
             if let Some(record) = contents.cuts.get_mut(&cut) {
                 record.prepared = prepared;
             }
+            Ok(())
         }),
         after: Vec::new(),
     })
@@ -194,6 +195,8 @@ async fn prepare_one<H: Host>(
     check_running(host, r, session, parked.as_ref())?;
     check_facts(db, r, session).await?;
     // 2. The freeze, durable before anything is reserved or read.
+    #[cfg(test)]
+    crash::point("prepare ready to freeze").await;
     freeze(host.journal(), cut, r, session)?;
     crash::point("prepare frozen").await;
     // A session with no worker at the check may have got one since, from a
@@ -316,12 +319,13 @@ pub(crate) async fn export<H: Host>(
     let prepared = record.prepared.clone();
     Ok(Done {
         reply: canonical(&ExportReply::new(items)),
-        edit: Box::new(move |contents| {
+        edit: Box::new(move |contents, _| {
             for one in prepared {
                 contents
                     .session_mut(&one.runner, &one.harness, &one.session)
                     .baseline = Some(one.body);
             }
+            Ok(())
         }),
         after: Vec::new(),
     })
@@ -384,13 +388,14 @@ pub(crate) fn release<H: Host>(
     };
     Ok(Done {
         reply: canonical(&ReleaseReply::new(true)),
-        edit: Box::new(move |contents| {
+        edit: Box::new(move |contents, _| {
             for session in &sessions {
                 let entry =
                     contents.session_mut(&session.runner, &session.harness, &session.session);
                 entry.moving = None;
                 entry.released = Some(tombstone.clone());
             }
+            Ok(())
         }),
         after,
     })
@@ -452,10 +457,11 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str) -> Result<Done, ErrorBod
     }
     let cut = cut.to_owned();
     Ok(Done {
-        edit: Box::new(move |contents| {
+        edit: Box::new(move |contents, _| {
             for session in &frozen {
                 lift(contents, session, &cut);
             }
+            Ok(())
         }),
         after,
         ..Done::reply(&EmptyReply::new())

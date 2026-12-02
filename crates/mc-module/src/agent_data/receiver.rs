@@ -122,8 +122,13 @@ pub(crate) async fn diverged<H: Host>(
         };
         let incoming = read(host, &db, Op::Diverged, cut, r, Some(session)).await?;
         let baseline = baseline(&contents, &incoming.session);
+        // Diverged does not carry sourceCutId. A closed copy can be replaced
+        // by a different archive; count foreign collisions here and let
+        // import enforce the exact replacement mode it was asked for.
+        let closed = released(&contents, &incoming.session);
         let snapshot = incoming.snapshot;
-        let state = match blocking(&db, move |conn| snapshot::local(conn, &snapshot)).await {
+        let state = match blocking(&db, move |conn| snapshot::local(conn, &snapshot, closed)).await
+        {
             Ok(local) => verdict(&local, baseline.as_deref()),
             Err(error) => {
                 tracing::warn!(
@@ -165,12 +170,9 @@ fn baseline(contents: &Contents, session: &SessionRef) -> Option<String> {
 /// write records every ref staged, which gates the session until `activate`
 /// or `abort`.
 ///
-/// `source_cut` is the cut an archive file was sealed under, on a restore
-/// from that file. It finds nothing: the session is found by its binding or
-/// the cut's snapshot, and the install replaces every row of the session's
-/// selection, the facts any earlier cut left reserved included. It is only
-/// compared with the cut that released the session here, so an operator can
-/// see when an older archive file was restored over a newer one.
+/// A restore's `source_cut` is compared with the cut that released the
+/// session here. A different lineage needs a broader replacement plan and
+/// gets a log line. The session itself still comes from the ref or snapshot.
 pub(crate) async fn import<H: Host>(
     host: &H,
     cut: &str,
@@ -178,7 +180,7 @@ pub(crate) async fn import<H: Host>(
     source_cut: Option<&str>,
 ) -> Result<Done, ErrorBody> {
     let db = host.context_db().ok_or_else(no_store)?;
-    let result = stage_each(host, &db, cut, refs).await;
+    let result = stage_each(host, &db, cut, refs, source_cut).await;
     if result.is_err() {
         // Nothing is recorded for a refused import, so its files are
         // nobody's: a later import of the cut writes them afresh.
@@ -202,30 +204,48 @@ pub(crate) async fn import<H: Host>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let reply = canonical(&ImportReply::new(items));
-    for (one, _) in &staged {
-        tracing::info!(
-            cut = %cut,
-            runner = %one.runner,
-            harness = %one.harness,
-            session = %one.session,
-            "ck-mc: session: staged by an agent-data cut and refused session_moving until the move is activated or aborted"
-        );
-    }
-    if let Some(source_cut) = source_cut {
-        log_other_release(
-            host,
-            cut,
-            source_cut,
-            staged.iter().map(|(one, _)| key(one)),
-        );
-    }
+    let source_cut = source_cut.map(str::to_owned);
+    let folder = cut_folder(&db, cut);
     let cut = cut.to_owned();
     Ok(Done {
         reply,
-        edit: Box::new(move |contents| {
+        edit: Box::new(move |contents, active| {
+            // Staging reads snapshots from Engram and can overlap other
+            // cuts. Check every ref under the journal lock before claiming any.
+            let checked = staged.iter().try_for_each(|(one, _)| {
+                let session = key(one);
+                let r = Ref::new(&one.ref_kind, &one.reference);
+                may_stage(contents, &cut, &r, &session, active)?;
+                if contents.session(&one.runner, &one.harness, &one.session) != one.prior.as_ref() {
+                    return Err(invalid_state(
+                        Step::None,
+                        "The session changed while its import was staging.".into(),
+                    ));
+                }
+                Ok(())
+            });
+            if let Err(refusal) = checked {
+                let _ = std::fs::remove_dir_all(&folder);
+                return Err(refusal);
+            }
+            if let Some(source_cut) = &source_cut {
+                log_other_release(
+                    contents,
+                    &cut,
+                    source_cut,
+                    staged.iter().map(|(one, _)| key(one)),
+                );
+            }
             let mut imported = Vec::with_capacity(staged.len());
             let mut digests = BTreeMap::new();
             for (one, _) in staged {
+                tracing::info!(
+                    cut = %cut,
+                    runner = %one.runner,
+                    harness = %one.harness,
+                    session = %one.session,
+                    "ck-mc: session: staged by an agent-data cut and refused session_moving until the move is activated or aborted"
+                );
                 contents
                     .session_mut(&one.runner, &one.harness, &one.session)
                     .moving = Some(Moving {
@@ -239,6 +259,7 @@ pub(crate) async fn import<H: Host>(
                 record.imported = imported;
                 record.snapshots = digests;
             }
+            Ok(())
         }),
         after: Vec::new(),
     })
@@ -249,15 +270,12 @@ pub(crate) async fn import<H: Host>(
 /// an agent was archived twice and the older file is restored. Which file to
 /// restore is the person's choice and Entorhinal's check, so the restore
 /// goes on: the install replaces the rows here as for any move back.
-fn log_other_release<H: Host>(
-    host: &H,
+fn log_other_release(
+    contents: &Contents,
     cut: &str,
     source_cut: &str,
     sessions: impl Iterator<Item = SessionRef>,
 ) {
-    let Some(contents) = host.journal().contents() else {
-        return;
-    };
     for session in sessions {
         let Some(released) = contents
             .session(&session.runner, &session.harness, &session.session)
@@ -281,6 +299,7 @@ fn log_other_release<H: Host>(
 struct Staged {
     prepared: Prepared,
     digest_of_file: String,
+    prior: Option<super::journal::SessionEntry>,
 }
 
 impl std::ops::Deref for Staged {
@@ -297,6 +316,7 @@ async fn stage_each<H: Host>(
     db: &Path,
     cut: &str,
     refs: &Refs,
+    source_cut: Option<&str>,
 ) -> Result<Vec<(Staged, BTreeMap<String, u64>)>, ErrorBody> {
     // Each ref's session, by Entorhinal's binding or, where Entorhinal
     // binds none here yet, by the cut's snapshot, which is read for it now.
@@ -333,37 +353,30 @@ async fn stage_each<H: Host>(
     {
         let contents = host.journal().contents().ok_or_else(journal_unreadable)?;
         for (r, session) in refs.iter().zip(&sessions) {
-            held_elsewhere(&contents, cut, r, session)?;
-            if host.active(session) && !released(&contents, session) {
-                return Err(busy_refusal(
-                    r,
-                    cortexkit_role_agent_data::busy::reason_codes::RUN_ACTIVE,
-                    "The session runs on this machine; it can be replaced only while it does not.",
-                ));
-            }
+            may_stage(&contents, cut, r, session, &|key| host.active(key))?;
         }
     }
-    let mut staged = Vec::with_capacity(refs.len());
+    let mut checked = Vec::with_capacity(refs.len());
     for (r, (session, incoming)) in refs.iter().zip(named) {
         let incoming = match incoming {
             Some(incoming) => incoming,
             None => read(host, db, Op::Import, cut, r, Some(session)).await?,
         };
         let contents = host.journal().contents().ok_or_else(journal_unreadable)?;
+        let prior = contents
+            .session(
+                &incoming.session.runner,
+                &incoming.session.harness,
+                &incoming.session.session,
+            )
+            .cloned();
         let baseline = baseline(&contents, &incoming.session);
-        check_local(db, r, &incoming, baseline).await?;
-        let file = staged_file(db, cut, &incoming.session_ref);
-        crate::private_permissions::write_file_atomic(&file, &incoming.bytes).map_err(|error| {
-            unavailable(format!(
-                "the snapshot of {} could not be staged in {} ({error})",
-                label(&incoming.session),
-                file.display()
-            ))
-        })?;
-        crash::point("import staged").await;
+        let mode = replacement(&contents, &incoming.session, source_cut);
+        check_local(db, r, &incoming, baseline, mode, cut, Op::Import).await?;
         let dropped = incoming.snapshot.header.dropped.clone();
-        staged.push((
+        checked.push((
             Staged {
+                prior,
                 digest_of_file: snapshot::sha256_hex(&incoming.bytes),
                 prepared: Prepared {
                     ref_kind: r.ref_kind.clone(),
@@ -379,7 +392,22 @@ async fn stage_each<H: Host>(
                 },
             },
             dropped,
+            incoming.bytes,
         ));
+    }
+    // Nothing is written until every ref has passed the read-only trial.
+    let mut staged = Vec::with_capacity(checked.len());
+    for (one, dropped, bytes) in checked {
+        let file = staged_file(db, cut, &one.session_ref);
+        crate::private_permissions::write_file_atomic(&file, &bytes).map_err(|error| {
+            unavailable(format!(
+                "the snapshot of {} could not be staged in {} ({error})",
+                label(&key(&one)),
+                file.display()
+            ))
+        })?;
+        crash::point("import staged").await;
+        staged.push((one, dropped));
     }
     Ok(staged)
 }
@@ -392,17 +420,30 @@ async fn check_local(
     r: &Ref,
     incoming: &Incoming,
     baseline: Option<String>,
+    mode: install::Mode,
+    cut: &str,
+    op: Op,
 ) -> Result<Local, ErrorBody> {
     let snapshot = incoming.snapshot.clone();
-    let (local, fits) = blocking(db, move |conn| {
+    let cut = cut.to_owned();
+    let (local, state, fit) = blocking(db, move |conn| {
         let tx = conn.transaction().map_err(|error| error.to_string())?;
-        let local = snapshot::local_on(&tx, &snapshot)?;
-        let fits = install::check_store(&tx, &snapshot);
+        let local = snapshot::local_on(&tx, &snapshot, mode.discards_lineage())?;
+        let state = verdict(&local, baseline.as_deref());
+        let mut fit = Ok(());
+        if state == DivergedState::AtCut {
+            let live = crate::context_db::live_schema_version(&tx).map_err(|error| error.to_string())?;
+            fit = if live == i64::from(SCHEMA_VERSION) {
+                super::trial::run(&tx, &snapshot, &cut, mode)
+            } else {
+                Err(super::trial::Failure::Unavailable(format!("the live store is at schema version {live}; this build writes version {SCHEMA_VERSION}")))
+            };
+        }
         tx.finish().map_err(|error| error.to_string())?;
-        Ok((local, fits))
+        Ok((local, state, fit))
     })
     .await?;
-    if verdict(&local, baseline.as_deref()) != DivergedState::AtCut {
+    if state != DivergedState::AtCut {
         return Err(ErrorBody::new(
             RefusalCode::LocalAdvanced,
             format!(
@@ -415,7 +456,29 @@ async fn check_local(
             ),
         ));
     }
-    if let Err(why) = fits {
+    if let Err(error) = fit {
+        let why = match error {
+            super::trial::Failure::Constraint(why) => why,
+            super::trial::Failure::Unavailable(why) => {
+                return Err(unavailable(format!(
+                    "the install trial for session {} could not run ({why})",
+                    label(&incoming.session)
+                )))
+            }
+        };
+        if op == Op::Activate {
+            // Activate can only answer a refusal from its contract row.
+            // A schema that accepted the rows at import but rejects them
+            // now needs an operator, not repeated automatic activation.
+            let reason = format!("context.db changed since import: {why}");
+            return Err(ErrorBody::with_participant_failed_detail(
+                ParticipantFailedDetail::new(&reason),
+                format!(
+                    "Cannot install session {}: {reason}.",
+                    label(&incoming.session)
+                ),
+            ));
+        }
         return Err(incompatible(
             &incoming.snapshot,
             format!(
@@ -713,6 +776,24 @@ fn held_elsewhere(
     Ok(())
 }
 
+fn may_stage(
+    contents: &Contents,
+    cut: &str,
+    r: &Ref,
+    session: &SessionRef,
+    active: &dyn Fn(&SessionRef) -> bool,
+) -> Result<(), ErrorBody> {
+    held_elsewhere(contents, cut, r, session)?;
+    if active(session) && !released(contents, session) {
+        return Err(busy_refusal(
+            r,
+            cortexkit_role_agent_data::busy::reason_codes::RUN_ACTIVE,
+            "The session runs on this machine; it can be replaced only while it does not.",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether the session was released from here to another machine.
 fn released(contents: &Contents, session: &SessionRef) -> bool {
     contents
@@ -732,6 +813,8 @@ pub(crate) async fn activate<H: Host>(
     let db = host.context_db().ok_or_else(no_store)?;
     let contents = host.journal().contents().ok_or_else(journal_unreadable)?;
     let mut staged = Vec::new();
+    let source = super::service::restore_source(record);
+    let source = source.as_ref().map(|cut| cut.as_str());
     for one in &record.imported {
         match contents
             .session(&one.runner, &one.harness, &one.session)
@@ -753,41 +836,65 @@ pub(crate) async fn activate<H: Host>(
         prepare_install(host, &db, cut, record, &staged, &contents, request).await?;
     }
     // 5. Every install, before any session's step 6.
+    let mut installed = Vec::with_capacity(record.imported.len());
     for one in &record.imported {
-        install_one(&db, cut, record, one).await?;
+        let session = key(one);
+        let baseline = install_one(
+            &db,
+            cut,
+            record,
+            one,
+            replacement(&contents, &session, source),
+        )
+        .await?;
+        installed.push((session, baseline));
     }
     // 6. Per ref: what this process and sessions.db keep for the session, and
     // the facts the cut holds reserved in its own publications.
     for one in &record.imported {
         release_one(host, &db, cut, one).await?;
     }
-    let imported = record.imported.clone();
     let mut after = vec![After::Remove(cut_folder(&db, cut))];
     after.extend(
-        imported
+        installed
             .iter()
-            .map(|one| After::Activated(key(one), cut.to_owned())),
+            .map(|(session, _)| After::Activated(session.clone(), cut.to_owned())),
     );
     let cut = cut.to_owned();
     Ok(Done {
-        edit: Box::new(move |contents| {
-            // 7. Every ref activated, with the installed snapshot's body as
-            // its baseline, which the installed rows encode to.
-            for one in imported {
-                let entry = contents.session_mut(&one.runner, &one.harness, &one.session);
+        edit: Box::new(move |contents, _| {
+            // 7. Record the expected baseline, after any project re-keying.
+            for (session, baseline) in installed {
+                let entry =
+                    contents.session_mut(&session.runner, &session.harness, &session.session);
                 entry.moving = None;
                 entry.released = None;
-                entry.baseline = Some(one.body);
+                entry.baseline = Some(baseline);
             }
             if let Some(record) = contents.cuts.get_mut(&cut) {
                 record.activate_request = None;
             }
+            Ok(())
         }),
         // 8. The staged snapshots and undo images; the gate lifts with the
         // journal write.
         after,
         ..Done::reply(&EmptyReply::new())
     })
+}
+
+fn replacement(contents: &Contents, session: &SessionRef, source: Option<&str>) -> install::Mode {
+    let other = source.is_some_and(|source| {
+        contents
+            .session(&session.runner, &session.harness, &session.session)
+            .and_then(|entry| entry.released.as_ref())
+            .is_some_and(|released| released.cut != source)
+    });
+    if other {
+        install::Mode::OtherLineage
+    } else {
+        install::Mode::SameLineage
+    }
 }
 
 /// Steps 1 to 4 for the refs still staged.
@@ -807,6 +914,8 @@ async fn prepare_install<H: Host>(
     }
     // 2. Divergence again, with every ref checked before any is touched.
     let mut locals = Vec::with_capacity(staged.len());
+    let source = super::service::restore_source(record);
+    let source = source.as_ref().map(|cut| cut.as_str());
     for (one, (bytes, snapshot)) in staged.iter().zip(&snapshots) {
         let session = key(one);
         let r = Ref::new(&one.ref_kind, &one.reference);
@@ -827,7 +936,8 @@ async fn prepare_install<H: Host>(
             session,
         };
         let baseline = baseline(contents, &incoming.session);
-        locals.push(check_local(db, &r, &incoming, baseline).await?);
+        let mode = replacement(contents, &incoming.session, source);
+        locals.push(check_local(db, &r, &incoming, baseline, mode, cut, Op::Activate).await?);
     }
     // 3. An undo image of each session with rows here, in either store.
     let mut images = BTreeMap::new();
@@ -932,7 +1042,13 @@ fn staged_snapshot(
 /// no plan is staged or its staging was cut short, build the plan from the
 /// staged snapshot and apply it. A plan already done passes straight
 /// through, so its own rows are never judged as changes here.
-async fn install_one(db: &Path, cut: &str, record: &Cut, one: &Prepared) -> Result<(), ErrorBody> {
+async fn install_one(
+    db: &Path,
+    cut: &str,
+    record: &Cut,
+    one: &Prepared,
+    mode: install::Mode,
+) -> Result<String, ErrorBody> {
     let key = install::key(cut, &one.harness, &one.session);
     let resumed = {
         let key = key.clone();
@@ -941,16 +1057,17 @@ async fn install_one(db: &Path, cut: &str, record: &Cut, one: &Prepared) -> Resu
     if !resumed {
         let (_, snapshot) = staged_snapshot(db, cut, record, one)?;
         let cut = cut.to_owned();
-        blocking(db, move |conn| install::stage(conn, &snapshot, &cut)).await?;
+        blocking(db, move |conn| install::stage(conn, &snapshot, &cut, mode)).await?;
     }
-    let done = blocking(db, move |conn| install::done(conn, &key)).await?;
-    if !done {
-        return Err(unavailable(format!(
-            "the install of session {} for cut {cut} did not finish; send activate again",
-            label(&self::key(one))
-        )));
-    }
-    Ok(())
+    let incoming = one.body.clone();
+    blocking(db, move |conn| install::done(conn, &key, &incoming))
+        .await?
+        .ok_or_else(|| {
+            unavailable(format!(
+                "the install of session {} for cut {cut} did not finish; send activate again",
+                label(&self::key(one))
+            ))
+        })
 }
 
 /// Step 6 for one ref. Each part is safe to repeat: the session is still
@@ -1043,7 +1160,7 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str, record: &Cut) -> Result<
     }
     let cut = cut.to_owned();
     Ok(Done {
-        edit: Box::new(move |contents| {
+        edit: Box::new(move |contents, _| {
             contents.sessions.retain_mut(|entry| {
                 let lifted = staged.iter().any(|session| {
                     entry.runner == session.runner
@@ -1059,6 +1176,7 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str, record: &Cut) -> Result<
                 }
                 true
             });
+            Ok(())
         }),
         after,
         ..Done::reply(&EmptyReply::new())

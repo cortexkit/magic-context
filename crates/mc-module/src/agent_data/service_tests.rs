@@ -84,6 +84,15 @@ impl Stand {
         }
     }
 
+    fn with_store() -> (tempfile::TempDir, Self) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("context.db");
+        drop(crate::context_db::ContextDb::create_for_tests(&path).unwrap());
+        let mut host = Self::new(Journal::in_memory());
+        host.db = Some(path);
+        (directory, host)
+    }
+
     /// Entorhinal resolves `reference` of `kind` to this session.
     fn bind(
         &self,
@@ -555,7 +564,7 @@ async fn the_published_describe_busy_and_status_vectors_decode_and_match() {
 #[tokio::test]
 async fn describe_declares_its_stores_and_broca_session_only_while_broca_is_a_ready_verified_participant(
 ) {
-    let host = Stand::new(Journal::in_memory());
+    let (_directory, host) = Stand::with_store();
     let service = Service::new(true);
     let describe = || call(&service, &host, contract::ops::DESCRIBE, json!({}));
     let stores = json!([
@@ -672,6 +681,21 @@ async fn describe_advertises_archive_only_when_release_accepts_it() {
             enabled.then_some(&Value::Bool(true))
         );
     }
+}
+
+#[tokio::test]
+async fn describe_omits_formats_when_a_ready_runner_has_no_local_store() {
+    let host = Stand::new(Journal::in_memory());
+    let reply = call(
+        &Service::new(true),
+        &host,
+        contract::ops::DESCRIBE,
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply["ref_kinds"], json!([]));
+    assert!(reply.get("formats").is_none());
 }
 
 #[tokio::test]

@@ -35,7 +35,7 @@ async fn capture(
 #[tokio::test]
 async fn agent_data_samples_v1_service() {
     let mut samples = files::Samples::default();
-    let host = Stand::new(Journal::in_memory());
+    let (_directory, host) = Stand::with_store();
     let service = Service::new(true);
     // The v3 files record the 0.4.0 wire. This build's describe differs from
     // that reply only by `formats`, which mc-agent-data-archive-v1 records.
@@ -184,7 +184,7 @@ async fn agent_data_samples_v1_service() {
 #[tokio::test]
 async fn agent_data_archive_samples_v1_describe() {
     let mut samples = files::Samples::default();
-    let host = Stand::new(Journal::in_memory());
+    let (_directory, host) = Stand::with_store();
     let service = Service::new(true);
     let ours = participant("magic-context");
     for (name, catalog, kinds) in [

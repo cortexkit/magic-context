@@ -42,8 +42,28 @@ mod key;
 mod memories;
 mod pace;
 mod pool;
+mod session_holds;
 mod store;
 pub(crate) use store::keys_with_rows;
+
+#[cfg(test)]
+pub(crate) fn move_legacy_project_for_test(db: &ContextDb, from: &str, to: &str) {
+    let mut progress = pool::Progress::default();
+    while let pool::Outcome::Done(_) = db
+        .with_connection(|conn| {
+            pool::move_step(
+                conn,
+                &mut progress,
+                from,
+                to,
+                &BTreeSet::new(),
+                1,
+                pool::BATCH,
+            )
+        })
+        .unwrap()
+    {}
+}
 
 #[cfg(test)]
 mod pool_size_tests;

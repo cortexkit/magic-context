@@ -37,6 +37,7 @@ pub mod resolve;
 pub mod service;
 pub mod snapshot;
 pub mod source;
+mod trial;
 
 #[cfg(test)]
 mod midstate_tests;

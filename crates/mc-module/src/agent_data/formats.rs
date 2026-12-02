@@ -32,7 +32,7 @@ use crate::context_db::SCHEMA_VERSION;
 /// `describe` lists it as readable.
 pub const SHAPES: &[(i64, &str)] = &[(
     113,
-    "cac1f9116eb6ef6c258a67844ffde61ab0f4919ff4c2400cc4b5b29ca31fc7cb",
+    "9379372e26279c1c05a2591182723ffc957e1daeacf1c302b18080ae86c8f43f",
 )];
 
 /// The door item format of a snapshot read at store `version`, as `prepare`
@@ -49,7 +49,10 @@ pub fn readable(version: i64) -> bool {
 }
 
 fn readable_in(shapes: &[(i64, &str)], version: i64) -> bool {
-    let current = i64::from(SCHEMA_VERSION);
+    readable_at(shapes, version, i64::from(SCHEMA_VERSION))
+}
+
+fn readable_at(shapes: &[(i64, &str)], version: i64, current: i64) -> bool {
     if version == current {
         return true;
     }
@@ -63,6 +66,11 @@ fn readable_in(shapes: &[(i64, &str)], version: i64) -> bool {
             .map(|(_, digest)| *digest)
     };
     matches!((digest(version), digest(current)), (Some(old), Some(now)) if old == now)
+}
+
+#[cfg(test)]
+pub(crate) fn all_versions_since_floor_are_readable(shapes: &[(i64, &str)], current: i64) -> bool {
+    (113..=current).all(|version| readable_at(shapes, version, current))
 }
 
 /// `describe`'s `formats`: this build writes one format for every ref kind
@@ -141,12 +149,47 @@ pub(crate) fn shape_digest(conn: &rusqlite::Connection) -> Result<String, String
 /// can show what changed.
 #[cfg(test)]
 pub(crate) fn shape_text(conn: &rusqlite::Connection) -> Result<String, String> {
-    use super::moved::{Mark, Reassigned, Required, MOVED};
+    use super::moved::{self, Mark, Reassigned, Required, MOVED};
 
     let error = |error: rusqlite::Error| error.to_string();
-    let mut text = String::new();
+    let mut text = format!(
+        "publication selection {}\ninstall ownership {}\n",
+        normalized_sql(&moved::publications()),
+        normalized_sql(moved::OWNED_PUBLICATIONS)
+    );
     for table in MOVED {
         text.push_str(&format!("table {}\n", table.name));
+        text.push_str(&format!(
+            "inventory id={:?}|key={:?}|id_names={:?}|scope={:?}|order={}\n",
+            table.id, table.key, table.id_names, table.scope, table.order_by
+        ));
+        let schema = conn
+            .prepare(
+                "SELECT type, name, sql FROM sqlite_schema
+             WHERE tbl_name = ?1 AND type IN ('table', 'index', 'trigger') AND sql IS NOT NULL
+             ORDER BY type, name",
+            )
+            .and_then(|mut s| {
+                s.query_map([table.name], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(error)?;
+        for (kind, name, sql) in schema {
+            text.push_str(&format!("{kind} {name} {}\n", normalized_sql(&sql)));
+        }
+        let fks = conn.prepare("SELECT json_array(id, seq, \"table\", \"from\", \"to\", on_update, on_delete, \"match\")
+             FROM pragma_foreign_key_list(?1) ORDER BY id, seq").and_then(|mut s| {
+                 s.query_map([table.name], |row| row.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()
+             }).map_err(error)?;
+        for fk in fks {
+            text.push_str(&format!("foreign key {fk}\n"));
+        }
         let mut statement = conn
             .prepare(
                 "SELECT name, type, \"notnull\", pk, dflt_value FROM pragma_table_info(?1) ORDER BY cid",
@@ -230,6 +273,44 @@ pub(crate) fn shape_text(conn: &rusqlite::Connection) -> Result<String, String> 
         text.extend(lines);
     }
     Ok(text)
+}
+
+/// Ignore runs of whitespace outside literals and identifiers without
+/// changing a quoted value (such as a default, predicate or CHECK).
+#[cfg(test)]
+fn normalized_sql(sql: &str) -> String {
+    let mut text = String::new();
+    let mut quote = None;
+    let mut spacing = false;
+    let mut chars = sql.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(end) = quote {
+            text.push(c);
+            if c == end {
+                quote = None;
+            }
+        } else if c.is_ascii_whitespace() {
+            spacing = true;
+        } else {
+            if spacing {
+                text.push(' ');
+                spacing = false;
+            }
+            if c == '-' && chars.peek() == Some(&'-') {
+                // Skip SQL line comments, keeping the token separator.
+                chars.by_ref().take_while(|c| *c != '\n').for_each(drop);
+                spacing = !text.is_empty() && !text.ends_with(' ');
+                continue;
+            }
+            quote = match c {
+                '\'' | '"' | '`' => Some(c),
+                '[' => Some(']'),
+                _ => None,
+            };
+            text.push(c);
+        }
+    }
+    text.trim().to_owned()
 }
 
 #[cfg(test)]

@@ -632,6 +632,12 @@ pub(super) fn copy_row<'a>(
 
 /// Every 0.49 legacy key that still has rows in a table this move handles.
 pub(crate) fn keys_with_rows(conn: &Connection) -> rusqlite::Result<BTreeSet<String>> {
+    let holds = super::session_holds::Holds::read(conn);
+    if matches!(holds, super::session_holds::Holds::Unreadable) {
+        // Keep polling after a bad journal rather than settling a scan in
+        // which every chat row is provisionally ineligible.
+        return Err(rusqlite::Error::InvalidQuery);
+    }
     let mut keys: BTreeSet<String> = conn
         .prepare(&format!(
             "SELECT DISTINCT owner_id FROM memories WHERE level = 'project' AND {}",
@@ -642,10 +648,11 @@ pub(crate) fn keys_with_rows(conn: &Connection) -> rusqlite::Result<BTreeSet<Str
     for table in discover(conn)? {
         let found: Vec<String> = conn
             .prepare(&format!(
-                "SELECT DISTINCT {column} FROM {name} WHERE {range}",
+                "SELECT DISTINCT {column} FROM {name} WHERE {range} AND ({eligible})",
                 column = quoted(&table.column),
                 name = quoted(&table.name),
-                range = legacy_range(&table.column)
+                range = legacy_range(&table.column),
+                eligible = holds.eligible(&table),
             ))?
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;

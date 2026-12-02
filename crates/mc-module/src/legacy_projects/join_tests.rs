@@ -52,6 +52,51 @@ fn count(conn: &Connection, sql: &str, key: &str) -> i64 {
     conn.query_row(sql, [key], |r| r.get(0)).unwrap()
 }
 
+#[tokio::test]
+async fn a_join_batch_and_a_journal_freeze_cannot_commit_in_parallel() {
+    use crate::agent_data::journal::{self, Moving, MovingState};
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let db = ContextDb::create_for_tests(&path).unwrap();
+    let journal = journal::Journal::load(journal::path(&path));
+    let (in_batch, entered) = tokio::sync::oneshot::channel();
+    let (resume, next) = std::sync::mpsc::channel();
+    let mover = tokio::task::spawn_blocking(move || {
+        joins::apply_with(&db, &join(), || {
+            in_batch.send(()).unwrap();
+            next.recv().unwrap();
+        })
+        .unwrap();
+    });
+    entered.await.unwrap();
+    let (will_freeze, waiting) = tokio::sync::oneshot::channel();
+    let mut freezer = tokio::task::spawn_blocking(move || {
+        will_freeze.send(()).unwrap();
+        journal
+            .change(|next| {
+                next.session_mut("runner", "pi", "chat").moving = Some(Moving {
+                    cut: "cut".into(),
+                    state: MovingState::Frozen,
+                });
+            })
+            .unwrap();
+    });
+    waiting.await.unwrap();
+    let committed_early = tokio::time::timeout(Duration::from_millis(150), &mut freezer)
+        .await
+        .is_ok();
+    resume.send(()).unwrap();
+    mover.await.unwrap();
+    if !committed_early {
+        freezer.await.unwrap();
+    }
+    assert!(
+        !committed_early,
+        "the cut froze while a mover batch still owned the write order"
+    );
+}
+
 #[test]
 fn fleet_join_project_notices_are_spaced_and_every_moved_project_gets_one_final_notice() {
     use crate::app_read::Change;
