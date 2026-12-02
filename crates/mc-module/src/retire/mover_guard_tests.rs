@@ -58,7 +58,7 @@ fn a_plan_naming_a_closed_chat_id_is_refused_before_it_writes() {
         let before = tags(&conn, S);
         assert!(rows::begin_delete(&conn, closed, AGENT, 1).unwrap());
         let plan = rekey_plan(&conn, &[S, T]);
-        let refused = plan.stage(&mut conn, "mode3_rekey:test", serde_json::json!({}));
+        let refused = plan.stage(&mut conn, "plan_rekey:test", serde_json::json!({}));
         assert!(
             refused
                 .as_ref()
@@ -67,7 +67,7 @@ fn a_plan_naming_a_closed_chat_id_is_refused_before_it_writes() {
         );
         assert_eq!(tags(&conn, S), before, "{closed}");
         assert_eq!(tags(&conn, T), 0, "{closed}");
-        assert!(move_batches::record(&conn, "mode3_rekey:test")
+        assert!(move_batches::record(&conn, "plan_rekey:test")
             .unwrap()
             .is_none());
         assert!(rows::unfinished_plans(&conn, S).unwrap().is_empty());
@@ -86,28 +86,28 @@ fn a_plan_resumed_after_its_chat_was_closed_moves_nothing() {
         let before = tags(&conn, S);
         let plan = rekey_plan(&conn, &[S, T]);
         crate::move_in::tests::exit_after_phase("stage/ready");
-        let stopped = plan.stage(&mut conn, "mode3_rekey:test", serde_json::json!({}));
+        let stopped = plan.stage(&mut conn, "plan_rekey:test", serde_json::json!({}));
         assert!(
             stopped.is_err(),
             "the staging pass stops after it is durable"
         );
         assert_eq!(
             rows::unfinished_plans(&conn, S).unwrap(),
-            ["mode3_rekey:test"]
+            ["plan_rekey:test"]
         );
         if legacy {
-            let mut record = move_batches::record(&conn, "mode3_rekey:test")
+            let mut record = move_batches::record(&conn, "plan_rekey:test")
                 .unwrap()
                 .unwrap();
             record.as_object_mut().unwrap().remove("retire_guard");
             conn.execute(
                 "UPDATE schema_migrations_meta SET value = ?2 WHERE key = ?1",
-                params!["mode3_rekey:test", record.to_string()],
+                params!["plan_rekey:test", record.to_string()],
             )
             .unwrap();
         }
         assert!(rows::begin_delete(&conn, S, AGENT, 1).unwrap());
-        let refused = move_batches::resume(&mut conn, "mode3_rekey:test");
+        let refused = move_batches::resume(&mut conn, "plan_rekey:test");
         assert!(
             refused
                 .as_ref()
@@ -116,7 +116,7 @@ fn a_plan_resumed_after_its_chat_was_closed_moves_nothing() {
         );
         assert_eq!(tags(&conn, S), before, "legacy={legacy}");
         assert_eq!(tags(&conn, T), 0, "legacy={legacy}");
-        let record = move_batches::record(&conn, "mode3_rekey:test")
+        let record = move_batches::record(&conn, "plan_rekey:test")
             .unwrap()
             .unwrap();
         assert_eq!(record["next"], 0, "legacy={legacy}");
@@ -131,7 +131,7 @@ fn a_finished_plan_names_no_chat_id() {
     let mut conn = seeded(dir.path());
     let epoch = rows::plan_epoch(&conn).unwrap();
     rekey_plan(&conn, &[S, T])
-        .stage(&mut conn, "mode3_rekey:test", serde_json::json!({}))
+        .stage(&mut conn, "plan_rekey:test", serde_json::json!({}))
         .unwrap();
     assert_eq!(tags(&conn, S), 0);
     assert!(rows::unfinished_plans(&conn, S).unwrap().is_empty());
@@ -175,7 +175,7 @@ fn a_plan_resumed_into_a_closed_id_after_the_fence_came_down_is_refused() {
     let plan = rekey_plan(&conn, &[S, T]);
     crate::move_in::tests::exit_after_phase("stage/ready");
     assert!(plan
-        .stage(&mut conn, "mode3_rekey:test", serde_json::json!({}))
+        .stage(&mut conn, "plan_rekey:test", serde_json::json!({}))
         .is_err());
     conn.execute(
         "INSERT INTO retire_chats (session, agent_id, state, state_at) VALUES (?1, 'agent-1', 'deleted', 1)",
@@ -183,7 +183,7 @@ fn a_plan_resumed_into_a_closed_id_after_the_fence_came_down_is_refused() {
     )
     .unwrap();
     crate::context_migrations::retire_114::drop_fence(&conn).unwrap();
-    let refused = move_batches::resume(&mut conn, "mode3_rekey:test");
+    let refused = move_batches::resume(&mut conn, "plan_rekey:test");
     assert!(
         refused
             .as_ref()

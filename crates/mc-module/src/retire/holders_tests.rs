@@ -322,11 +322,11 @@ async fn a_holder_not_listed_or_a_move_unfinished_is_decided_again_later() {
 
     // An unfinished plan naming the id, later finished.
     let (_dir, host) = host_with(|_| {});
-    rows::name_plan(&host.conn.lock().unwrap(), &[S.to_owned()], "mode3_rekey:x").unwrap();
+    rows::name_plan(&host.conn.lock().unwrap(), &[S.to_owned()], "plan_rekey:x").unwrap();
     let retire = two_reads(&host, listed_broca()).await;
     assert_eq!(outcome(&host, S), format!("left_stored:{MOVE_UNFINISHED}"));
     assert_eq!(compartments(&host, S), 1);
-    rows::unname_plan(&host.conn.lock().unwrap(), &[S.to_owned()], "mode3_rekey:x").unwrap();
+    rows::unname_plan(&host.conn.lock().unwrap(), &[S.to_owned()], "plan_rekey:x").unwrap();
     retire.check().await;
     tokio::time::advance(REPEAT_AFTER).await;
     retire.check().await;
