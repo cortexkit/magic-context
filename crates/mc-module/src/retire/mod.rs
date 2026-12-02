@@ -502,7 +502,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         for (runner, harness) in self.host.holders(session)? {
             state_rows += self.host.clear_sessions_db(&runner, &harness, session)?;
         }
-        let fenced = {
+        let (fenced, clause_rows) = {
             let session = session.to_owned();
             let now = now_ms();
             on_writer(&self.host, move |conn| {
@@ -520,6 +520,8 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             context_rows = removed.rows,
             excerpts_cleared = removed.excerpts,
             copies_cleared = removed.scrubbed,
+            quotes_removed = removed.quotes,
+            clause_evidence_rows = clause_rows,
             sessions_rows = state_rows,
             transactions = removed.transactions,
             longest_transaction_ms = removed.longest.as_millis() as u64,

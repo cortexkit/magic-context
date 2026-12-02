@@ -245,7 +245,11 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
              -- How many module starts in a row finishing the delete failed
              -- with the same error, and that error.
              failed_starts INTEGER NOT NULL DEFAULT 0,
-             last_error TEXT
+             last_error TEXT,
+             -- Clause evidence rows of the memories whose quotes of the chat
+             -- the delete removed. No writer creates such rows from chat text,
+             -- so this is 0 on real stores; any found are left and counted.
+             clause_evidence_rows INTEGER NOT NULL DEFAULT 0
          );
          -- Chats Entorhinal lists for a retired agent that were moved to this
          -- computer and never opened here, named by the ref of their move,

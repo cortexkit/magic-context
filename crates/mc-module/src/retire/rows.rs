@@ -350,27 +350,29 @@ pub(crate) fn park(conn: &Connection, session: &str, now_ms: i64) -> rusqlite::R
 }
 
 /// Mark chat id `session` deleted, the last step of deleting its data, and
-/// return how many writes the fence dropped while it was being deleted. The
-/// row stays, ids only, and closes the chat id on this computer.
+/// return how many writes the fence dropped while it was being deleted and
+/// how many clause evidence rows of the memories its quotes were removed
+/// from the delete found and left. The row stays, ids only, and closes the
+/// chat id on this computer.
 pub(crate) fn finish_delete(
     conn: &Connection,
     session: &str,
     now_ms: i64,
-) -> rusqlite::Result<i64> {
-    let fenced: i64 = conn
+) -> rusqlite::Result<(i64, i64)> {
+    let counts: (i64, i64) = conn
         .query_row(
-            "SELECT fenced_writes FROM retire_chats WHERE session = ?1",
+            "SELECT fenced_writes, clause_evidence_rows FROM retire_chats WHERE session = ?1",
             [session],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
-        .unwrap_or(0);
+        .unwrap_or((0, 0));
     conn.execute(
         "UPDATE retire_chats SET state = 'deleted', state_at = ?2
           WHERE session = ?1 AND state = 'deleting'",
         params![session, now_ms],
     )?;
-    Ok(fenced)
+    Ok(counts)
 }
 
 /// Whether chat id `session` is closed on this computer: a retire is

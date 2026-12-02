@@ -7,6 +7,8 @@ mod decision_tests;
 mod delete_tests;
 #[path = "engram_tests.rs"]
 mod engram_tests;
+#[path = "evidence_tests.rs"]
+mod evidence_tests;
 #[path = "fence_cost_tests.rs"]
 mod fence_cost_tests;
 #[path = "fence_tests.rs"]

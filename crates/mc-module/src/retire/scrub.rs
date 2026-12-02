@@ -423,3 +423,126 @@ pub(crate) fn after_close(conn: &Connection, stage: &str) -> rusqlite::Result<bo
     conn.execute(&format!("{SCRUB_STAGE} WHERE stage_key = ?1"), [stage])?;
     Ok(true)
 }
+
+/// The history and journal rows of decisions taken on one of `material`'s
+/// facts: a memory revision keeps the words it quoted from the chat as
+/// evidence there. The row names no chat; its decision key's receipt names
+/// the fact, and the fact the chat. Both writers of these rows record that
+/// receipt with its fact id. Returns the rowids of `memory_history` and of
+/// `memory_journal`, and the memories the history rows are of. Read without
+/// the write lock.
+pub(crate) fn evidence_rows(
+    conn: &Connection,
+    material: &Material,
+) -> rusqlite::Result<(Vec<i64>, Vec<i64>, BTreeSet<i64>)> {
+    if material.facts.is_empty() {
+        return Ok((Vec::new(), Vec::new(), BTreeSet::new()));
+    }
+    let facts = serde_json::to_string(&material.facts).expect("ids are JSON");
+    let keys = "SELECT decision_key FROM memory_decision_receipts
+                 WHERE fact_id IN (SELECT value FROM json_each(?1))";
+    let mut history = Vec::new();
+    let mut memories = BTreeSet::new();
+    let mut statement = conn.prepare(&format!(
+        "SELECT rowid, memory_id FROM memory_history WHERE decision_key IN ({keys}) ORDER BY rowid"
+    ))?;
+    let mut rows = statement.query([&facts])?;
+    while let Some(row) = rows.next()? {
+        history.push(row.get(0)?);
+        if let Some(memory) = row.get::<_, Option<i64>>(1)? {
+            memories.insert(memory);
+        }
+    }
+    let journal = conn
+        .prepare(&format!(
+            "SELECT rowid FROM memory_journal WHERE decision_key IN ({keys}) ORDER BY rowid"
+        ))?
+        .query_map([&facts], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((history, journal, memories))
+}
+
+/// Remove, from each piece of evidence in `value` (an array of spans), the
+/// quoted words (`text`) and the message text around them (`window`). The
+/// span's place in the chat (ordinals and offsets) stays. Returns whether
+/// anything was removed.
+fn strip_quotes(value: &mut serde_json::Value) -> bool {
+    let Some(spans) = value.as_array_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for span in spans {
+        if let Some(span) = span.as_object_mut() {
+            changed |= span.remove("text").is_some();
+            changed |= span.remove("window").is_some();
+        }
+    }
+    changed
+}
+
+/// Remove the chat's quotes from one history row's evidence; the memory
+/// texts, the revision and the decision stay.
+pub(crate) fn scrub_history(conn: &Connection, rowid: i64) -> rusqlite::Result<usize> {
+    let evidence: Option<String> = conn
+        .query_row(
+            "SELECT evidence_json FROM memory_history WHERE rowid = ?1",
+            [rowid],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(mut value) = evidence.and_then(|text| serde_json::from_str(&text).ok()) else {
+        return Ok(0);
+    };
+    if !strip_quotes(&mut value) {
+        return Ok(0);
+    }
+    conn.execute(
+        "UPDATE memory_history SET evidence_json = ?2 WHERE rowid = ?1",
+        params![rowid, crate::memory_writes::history_json(&value)],
+    )
+}
+
+/// Remove the chat's quotes from the `evidence` of one journal row's
+/// decision, before and after.
+pub(crate) fn scrub_journal(conn: &Connection, rowid: i64) -> rusqlite::Result<usize> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT before_json, after_json FROM memory_journal WHERE rowid = ?1",
+            [rowid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((before, after)) = row else {
+        return Ok(0);
+    };
+    let scrubbed = |text: Option<String>| -> Option<String> {
+        let mut value: serde_json::Value = serde_json::from_str(text.as_deref()?).ok()?;
+        strip_quotes(value.get_mut("evidence")?)
+            .then(|| crate::memory_writes::history_json(&value))
+    };
+    let (before, after) = (scrubbed(before), scrubbed(after));
+    if before.is_none() && after.is_none() {
+        return Ok(0);
+    }
+    conn.execute(
+        "UPDATE memory_journal SET before_json = COALESCE(?2, before_json),
+                                   after_json = COALESCE(?3, after_json)
+          WHERE rowid = ?1",
+        params![rowid, before, after],
+    )
+}
+
+/// How many clause evidence rows the memories in `memories` have. No writer
+/// creates such a row from a decision's evidence or from chat text, only by
+/// copying earlier ones, so real stores hold none; a retire leaves any it
+/// finds and reports how many there were.
+pub(crate) fn clause_rows(conn: &Connection, memories: &BTreeSet<i64>) -> rusqlite::Result<i64> {
+    let mut count = 0;
+    let mut statement =
+        conn.prepare_cached("SELECT count(*) FROM memory_clause_evidence WHERE memory_id = ?1")?;
+    for memory in memories {
+        count += statement.query_row([memory], |row| row.get::<_, i64>(0))?;
+    }
+    Ok(count)
+}

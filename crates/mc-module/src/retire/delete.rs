@@ -36,6 +36,9 @@ pub(crate) struct Removed {
     /// prompts and replies) whose copies of this session's
     /// text were cleared ([`super::scrub`]).
     pub scrubbed: u64,
+    /// Revisions of kept memories whose quotes of the chat were removed
+    /// from their history or journal.
+    pub quotes: u64,
     /// How many write transactions it took, and the longest one.
     pub transactions: usize,
     pub longest: Duration,
@@ -237,6 +240,31 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
             })?;
             removed.scrubbed += stages + checks;
         }
+        // The words kept memories' revisions quoted from the chat as
+        // evidence: removed from the history and journal of decisions on
+        // the chat's facts, with the text around them.
+        let (history, journal, memories) = super::scrub::evidence_rows(conn, &material)
+            .map_err(|error| format!("finding quoted evidence: {error}"))?;
+        let quoted = batched(conn, "retire/history_evidence", &history, &mut removed, |tx, rowid| {
+            super::scrub::scrub_history(tx, rowid)
+                .map(|n| n as u64)
+                .map_err(|e| e.to_string())
+        })?;
+        let journaled = batched(conn, "retire/journal_evidence", &journal, &mut removed, |tx, rowid| {
+            super::scrub::scrub_journal(tx, rowid)
+                .map(|n| n as u64)
+                .map_err(|e| e.to_string())
+        })?;
+        removed.quotes += quoted + journaled;
+        // Recorded before the saved ids are forgotten, so a delete a
+        // restart cuts off after this point still reports it.
+        let clause_rows = super::scrub::clause_rows(conn, &memories)
+            .map_err(|error| format!("counting clause evidence: {error}"))?;
+        conn.execute(
+            "UPDATE retire_chats SET clause_evidence_rows = ?2 WHERE session = ?1",
+            rusqlite::params![session, clause_rows],
+        )
+        .map_err(|error| format!("recording clause evidence: {error}"))?;
         super::scrub::forget(conn, session)
             .map_err(|error| format!("forgetting the session's fact ids: {error}"))?;
     }

@@ -627,3 +627,150 @@ async fn review4_shared_chat_id_across_harnesses_preserves_other_agents_recalls_
         Some(("left_stored".into(), "agent-retired".into()))
     );
 }
+
+/// Probe 12: a revision of a kept memory stored the words it quoted from
+/// the chat, and the text around them, in its history and journal. The
+/// delete removes them there; the memory, its revisions and the decision
+/// stay. The probe also seeded a clause evidence row by hand; no writer
+/// produces one, so the expectation for it changed: the row is left and
+/// the finished delete reports it.
+#[tokio::test]
+async fn review4_completed_delete_leaves_no_verbatim_chat_evidence_in_memory_history_or_journal() {
+    use crate::summary::two_pass::applier::{commit_revision, Reservation};
+    use crate::summary::two_pass::gates::{AddedClause, Plan, Revision};
+    use crate::summary::two_pass::text::EvidenceSpan;
+
+    const QUOTE: &str = "zqverbatim_chat_quote_in_historyzq";
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    assert!(seed_session(&conn, GONE, HARNESS, 1).is_empty());
+    stamp(&conn, RUNNER, HARNESS, GONE, AGENT);
+
+    // Seed a project memory (revision 1) and a Turn Two reservation from GONE's publication.
+    conn.execute(
+        "INSERT INTO memories (id, level, owner_id, category, origin_category, content,
+             normalized_hash, revision, first_seen_at, created_at, updated_at, last_seen_at, status)
+         VALUES (501, 'project', ?1, 'swe:naming', 'NAMING', 'Initial rule.', 'h501', 1, 1, 1, 1, 1, 'active')",
+        [PROJECT],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO memory_clause_evidence (memory_id, revision, clause_ordinal, text_hash, evidence_json)
+         VALUES (501, 1, 0, ?1, ?2)",
+        params![
+            crate::summary::two_pass::text::lifecycle_text_hash("Initial rule."),
+            json!({"quote": QUOTE}).to_string()
+        ],
+    )
+    .unwrap();
+    let fact_id: i64 = conn
+        .query_row(
+            "SELECT id FROM memory_pending_facts WHERE publication_id = ?1 LIMIT 1",
+            [format!("pub-{GONE}")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    conn.execute(
+        "INSERT INTO memory_stage_attempts (stage_key, project_path, publication_id, run_attempt,
+             stage, session_id, harness, carrier, state, request_json, started_at)
+         VALUES ('s2-key', ?1, ?2, 1, 'turn_two', ?3, ?4, 'ck-mc', 'replied', '{}', 5)",
+        params![PROJECT, format!("pub-{GONE}"), GONE, HARNESS],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE memory_pending_facts SET state = 'in_flight', fact_attempts = 1, reserved_stage_key = 's2-key'
+         WHERE id = ?1",
+        [fact_id],
+    )
+    .unwrap();
+
+    let decision = Revision {
+        key: "dec-edit-501".into(),
+        action: "edit".into(),
+        project: PROJECT.into(),
+        workspace: None,
+        expected: vec![(501, 1)],
+        survivor: 501,
+        final_text: "Initial rule. Updated clause.".into(),
+        changes: Vec::new(),
+        added: vec![AddedClause {
+            text: "Updated clause.".into(),
+            block: 1,
+            excerpt: QUOTE.into(),
+        }],
+        expires: None,
+    };
+    let plan = Plan {
+        checks: Vec::new(),
+        kept: vec![crate::summary::two_pass::gates::Operand {
+            id: "[501,1,0]".into(),
+            text: "Initial rule.".into(),
+        }],
+        spans: vec![EvidenceSpan {
+            block_start_ordinal: 1,
+            part_index: 0,
+            start: 0,
+            end: QUOTE.len(),
+            text: QUOTE.into(),
+            window: format!("user message window around {QUOTE}"),
+        }],
+    };
+    let reservation = Reservation {
+        stage_key: "s2-key".into(),
+        fact_id,
+        project: PROJECT.into(),
+        attempts: 1,
+    };
+    commit_revision(&mut conn, &decision, &plan, fact_id, Some(&reservation), None, None).unwrap();
+
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    let retire = Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host));
+    super::support_tests::delete_recorded(&retire, AGENT).await;
+
+
+    let conn = host.conn.lock().unwrap();
+    assert_eq!(
+        rows::decided(&conn, GONE).unwrap().map(|(s, _)| s).as_deref(),
+        Some("deleted")
+    );
+    let in_history: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM memory_history WHERE instr(evidence_json, ?1) > 0",
+            [QUOTE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let in_journal: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM memory_journal WHERE instr(before_json, ?1) > 0 OR instr(after_json, ?1) > 0",
+            [QUOTE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let in_clause: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM memory_clause_evidence WHERE instr(evidence_json, ?1) > 0",
+            [QUOTE],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((in_history, in_journal), (0, 0), "a quote of the deleted chat stayed in the history of a kept memory");
+    // No writer creates a clause evidence row from a decision or from chat
+    // text, so a real store holds none; this one was seeded by hand. The
+    // delete leaves it, and reports it on the chat's record.
+    assert!(in_clause > 0);
+    let reported: i64 = conn
+        .query_row(
+            "SELECT clause_evidence_rows FROM retire_chats WHERE session = ?1",
+            [GONE],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(reported, in_clause);
+    // The memory and its revisions stay.
+    let revision: i64 = conn
+        .query_row("SELECT revision FROM memories WHERE id = 501", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(revision, 2);
+}
+

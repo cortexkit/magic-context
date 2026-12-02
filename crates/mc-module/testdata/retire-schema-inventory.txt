@@ -53,15 +53,15 @@ context memory_applied_rows deleted applied_revision,harness,memory_id,project_p
 context memory_applied_snapshots deleted committed_fragments_json,fragment_watermark,generation,hard_memory_block,harness,legacy,m0_sha256,project_path,session_id per-session state of the session
 context memory_check_attempts deleted check_key,decision_key,harness,input_hash,kind,operand_ids_json,reply_json,reported_profile_json,request_json,request_profile_hash,session_id,started_at,state,usage_json the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
 context memory_classification_items kept clipping_json,enqueue_sequence,excerpt,importance,memory_id,project_path,proposed_class,save_ordinal,saved_revision,scored_at,source_session_id,state,tool_call_part_id the queue that scores a saved project memory; the session's rows keep their place and lose only their chat excerpt
-context memory_clause_evidence unrelated clause_ordinal,evidence_json,memory_id,revision,text_hash holds nothing of a chat
+context memory_clause_evidence unrelated clause_ordinal,evidence_json,memory_id,revision,text_hash copies of earlier clause evidence; no writer creates it from chat text, and a retire reports any it finds
 context memory_conflict_links unrelated decision_key,left_id,right_id holds nothing of a chat
 context memory_decision_receipts kept decision_key,fact_id,project_path,receipt_json,resolved_at the project memory's record of the decisions applied to it
 context memory_embedding_watermarks unrelated embedded_memory_id,project_path,updated_at,written_memory_id holds nothing of a chat
 context memory_embeddings unrelated embedding,memory_id,model_id holds nothing of a chat
 context memory_fact_block_links deleted block_id,fact_id the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
 context memory_fact_blocks deleted end_ordinal,id,joined_text,parts_json,publication_id,role,source_session_id,start_ordinal the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
-context memory_history unrelated after_json,after_text,applied_at,before_json,decision_key,evidence_json,id,memory_id,previous_text,reason,revision,source_ids_json holds nothing of a chat
-context memory_journal unrelated after_json,applied_at,before_json,decision_key,id,operation,project_path,receipt_json holds nothing of a chat
+context memory_history cleared after_json,after_text,applied_at,before_json,decision_key,evidence_json,id,memory_id,previous_text,reason,revision,source_ids_json the quotes a revision kept from a deleted chat as evidence lose their words and the text around them; the record stays
+context memory_journal cleared after_json,applied_at,before_json,decision_key,id,operation,project_path,receipt_json the quotes a decision kept from a deleted chat as evidence lose their words and the text around them; the record stays
 context memory_observations deleted agent_id,consumed_at,content,created_at,global_id,id,origin_profile,origin_profile_digest,origin_profile_version,project_id,proposed_category,revision,session_id,source_end_ordinal,source_start_ordinal,workspace_id what the summarizer noticed about the person, read by the review or not; the user memories made from it stay. The replica sends each delete to the user's other computers, whose copies carry no session id
 context memory_pending_facts deleted anchor_known,category,compartment_id,content,fact_attempts,fact_index,id,mapping_json,matched_memory_id,project_path,publication_id,reason,reserved_stage_key,state the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
 context memory_publications deleted commit_order,committed_at,project_path,publication_id,source_session_id the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
@@ -124,7 +124,7 @@ context rescore_batches cleared created_at,current_attempt_id,id,job_id,sequence
 context rescore_items cleared attempt_id,batch_id,compartment_id,id,job_id,skipped_job_id,source_identity,state,target_session_id the chat's items go
 context rescore_jobs cleared blocking_job_id,consecutive_failed_batches,created_at,cutoff,heartbeat_at,id,last_error,model_profile,originating_harness,owner_generation,pause_reason,project_path,rubric_version,snapshot_id,state,updated_at goes with a snapshot that named only the chat
 context rescore_snapshots cleared cost_estimate,created_at,cutoff,id,items,model_profile,project_path,rubric_version,scope,scope_key,seed_policy,superseded_at,target_sessions loses the chat's entries; goes when it named only the chat
-context retire_chats own agent_id,discards,failed_starts,fenced_writes,last_error,reason,session,state,state_at what a retire decided for a chat id; ids and a reason only
+context retire_chats own agent_id,clause_evidence_rows,discards,failed_starts,fenced_writes,last_error,reason,session,state,state_at what a retire decided for a chat id; ids and a reason only
 context retire_refs own found,ref,ref_kind,seen_at moved chats a retired agent's list names that hold nothing here; refs only
 context retrospective_processed_windows unrelated processed_at,project_path,window_key holds nothing of a chat
 context schema_migrations unrelated applied_at,description,version holds nothing of a chat
