@@ -120,8 +120,11 @@ pub(crate) struct TestHost {
     /// Run once, after the first read of a chat's `sessions.db` holders has
     /// been answered: a test adds a holder or a plan write here, between a
     /// round's look for holders and its decision.
-    pub after_holders: Mutex<Option<Box<dyn FnOnce(&TestHost) + Send>>>,
+    pub after_holders: Mutex<Option<AfterHolders>>,
 }
+
+/// What [`TestHost::after_holders`] runs.
+pub(crate) type AfterHolders = Box<dyn FnOnce(&TestHost) + Send>;
 
 /// Rows a test writes as an in-flight job of a chat being stopped would.
 pub(crate) type LateWrite = Box<dyn FnMut(&Connection) + Send>;

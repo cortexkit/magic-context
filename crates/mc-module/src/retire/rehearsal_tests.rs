@@ -1078,9 +1078,8 @@ struct Chosen {
     session: String,
     /// Why it was chosen.
     why: String,
-    /// The retired agent the stand-in list names for it.
-    agent: String,
-    /// The stand-in list's entries for its chat id.
+    /// The stand-in list's entries for its chat id, naming the retired
+    /// agent the stand-in list gives it.
     entries: Vec<RetiredChat>,
 }
 
@@ -1434,7 +1433,6 @@ async fn retire_rehearse_on_store_copies() {
                 harness,
                 session,
                 why,
-                agent,
                 entries,
             }
         })

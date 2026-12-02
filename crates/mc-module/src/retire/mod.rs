@@ -35,7 +35,7 @@ pub(crate) mod tests;
 #[path = "rehearsal_tests.rs"]
 mod rehearsal_tests;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -530,7 +530,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         self: &Arc<Self>,
         agent: &str,
         session: &str,
-        named: &BTreeSet<String>,
+        named: &std::collections::BTreeSet<String>,
     ) -> Result<Done, String> {
         let decided = {
             let session = session.to_owned();
