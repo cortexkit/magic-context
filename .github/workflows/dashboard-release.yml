@@ -118,7 +118,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version: latest
 
@@ -277,7 +277,7 @@ jobs:
       # Bun runs scripts/dashboard-updater-manifest.ts and, with the workspace
       # dependencies, scripts/dashboard-updater-verify.ts, which imports the CLI
       # installer's signature verifier.
-      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/setup-bun
         with:
           bun-version: latest
 

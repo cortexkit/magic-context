@@ -21,13 +21,24 @@ for (const job of Object.values(workflow.jobs)) {
 const releaseWorkflow = Bun.YAML.parse(releaseText) as { jobs: Record<string, Job> };
 const allWorkflowDocuments = await Promise.all(
     (await readdir(resolve(root, ".github/workflows")))
-        .filter((file) => file.endsWith(".yml"))
+        .filter((file) => /\.ya?ml$/.test(file))
         .map(async (file) => ({
             file,
             workflow: Bun.YAML.parse(await Bun.file(resolve(root, ".github/workflows", file)).text()) as { jobs: Record<string, Job> },
         })),
 );
 const waitAction = Bun.YAML.parse(waitActionText) as { inputs: Record<string, { description: string; default?: string; required: boolean }>; runs: { steps: Array<{ env?: Record<string, string>; run?: string }> } };
+
+test("workflows install Bun through the local retry action", () => {
+    const directSetup = allWorkflowDocuments.flatMap(({ file, workflow: current }) =>
+        Object.entries(current.jobs).flatMap(([id, job]) =>
+            (job.steps ?? [])
+                .filter((step) => /^oven-sh\/setup-bun(?:@|$)/i.test(step.uses ?? ""))
+                .map((step) => `${file}:${id}: ${step.uses}`),
+        ),
+    );
+    expect(directSetup).toEqual([]);
+});
 
 test("summary requires every job and always runs", () => {
     const summary = workflow.jobs["ci-summary"]!;
@@ -223,7 +234,7 @@ test("unit matrices preserve both modes, package wrappers and Pi assertion isola
 
 test("remaining Rust crates retain Bun migration oracles and hermetic archives retain executable variants", () => {
     const remaining = workflow.jobs["rust-workspace-crates"]!.steps;
-    expect(remaining.some((step) => step.uses === "oven-sh/setup-bun@v2")).toBe(true);
+    expect(remaining.some((step) => step.uses === "./.github/actions/setup-bun")).toBe(true);
     expect(remaining.some((step) => step.run === "bun install --frozen-lockfile")).toBe(true);
     const hermetic = workflow.jobs["e2e-rust-hermetic"]!;
     const wait = hermetic.steps.find((step) => step.uses === "./.github/actions/wait-ci-artifact")!;

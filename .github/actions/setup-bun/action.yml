@@ -1,0 +1,41 @@
+name: Set up Bun with retries
+description: Install Bun with bounded retries for transient download failures
+inputs:
+  bun-version:
+    description: Bun version to install
+    required: true
+runs:
+  using: composite
+  steps:
+    # Give transient GitHub download failures two chances to clear without
+    # delaying successful jobs or retrying a persistent failure indefinitely.
+    - name: Install Bun (attempt 1)
+      id: first
+      uses: oven-sh/setup-bun@v2
+      continue-on-error: true
+      with:
+        bun-version: ${{ inputs.bun-version }}
+    - name: Wait 20 seconds before retrying
+      if: ${{ steps.first.outcome == 'failure' }}
+      shell: bash
+      run: sleep 20
+    - name: Install Bun (attempt 2)
+      if: ${{ steps.first.outcome == 'failure' }}
+      id: second
+      uses: oven-sh/setup-bun@v2
+      continue-on-error: true
+      with:
+        bun-version: ${{ inputs.bun-version }}
+    - name: Wait 60 seconds before retrying
+      if: ${{ steps.second.outcome == 'failure' }}
+      shell: bash
+      run: sleep 60
+    - name: Install Bun (attempt 3)
+      if: ${{ steps.second.outcome == 'failure' }}
+      uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: ${{ inputs.bun-version }}
+    # Catch a missing or unusable executable before later steps depend on Bun.
+    - name: Verify Bun is runnable
+      shell: bash
+      run: bun --version
