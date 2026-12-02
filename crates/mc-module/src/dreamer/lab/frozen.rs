@@ -107,7 +107,7 @@ impl Related {
                     let missing = || {
                         format!("{kind} memory {id} does not exist in the frozen store for project {:?} or its workspace", spec.project)
                     };
-                    let (level, owner, mut memory) = row.ok_or_else(&missing)?;
+                    let (level, owner, mut memory) = row.ok_or_else(missing)?;
                     match level.as_str() {
                         "project" if owner == spec.project => {}
                         "workspace" => {
