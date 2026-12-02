@@ -172,6 +172,8 @@ mod omitted_twin_cases;
 mod omitted_twin_checks;
 #[path = "thalamus_omitted_parts_tests.rs"]
 mod thalamus_omitted_parts_tests;
+#[path = "thalamus_reasoning_rules_tests.rs"]
+mod thalamus_reasoning_rules_tests;
 
 #[path = "fork_call_tests.rs"]
 mod fork_call_tests;
