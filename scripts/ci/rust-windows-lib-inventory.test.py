@@ -15,7 +15,8 @@ import xml.etree.ElementTree as ET
 inventory = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-inventory.py")))
 check = inventory["check"]
 timings = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-measure.py")))["timings"]
-rows = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-summary.py")))["rows"]
+summary_script = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-summary.py")))
+rows = summary_script["rows"]
 
 
 class InventoryTests(unittest.TestCase):
@@ -106,6 +107,34 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("0 of 4 parts passed", summary.read_text(encoding="utf-8"))
 
+    def test_summary_reports_install_failure_as_setup(self):
+        script = Path(__file__).with_name("rust-windows-lib-summary.py")
+        producer = "Rust (Windows x86_64-pc-windows-msvc default lib archive)"
+        jobs = [{"jobs": [{"name": producer, "steps": [{"name": "Install cargo-nextest", "conclusion": "failure"}]}]}]
+        with tempfile.TemporaryDirectory() as scratch:
+            summary = Path(scratch) / "summary.md"
+            result = subprocess.run([sys.executable, str(script), "1"], input=json.dumps(jobs),
+                                    env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary)}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            text = summary.read_text(encoding="utf-8")
+            self.assertIn("archive not built (tool install failed)", text)
+            self.assertIn(f"{producer} | Install cargo-nextest | failure", text)
+            self.assertIn("No non-passing test outcomes were recorded.", text)
+
+    def test_summary_reports_default_and_named_timeout_limits(self):
+        profile = {"slow-timeout": {"period": "60s", "terminate-after": 10}, "overrides": [
+            {"filter": "test(=slow)", "slow-timeout": {"period": "60s", "terminate-after": 25}},
+            {"filter": "test(=ordinary)", "test-group": "windows-durable"},
+        ]}
+        failures = [("x64", "live", "1", "slow", "1500.2", "TIMEOUT"),
+                    ("x64", "live", "1", "ordinary", "600.2", "TIMEOUT"),
+                    ("x64", "live", "1", "unfinished", "—", "running at cutoff")]
+        text = "\n".join(summary_script["failure_table"](failures, profile))
+        self.assertIn("slow | 1500.2 | 1500 | TIMEOUT", text)
+        self.assertIn("ordinary | 600.2 | 600 | TIMEOUT", text)
+        self.assertIn("unfinished | — | — | running at cutoff", text)
+        self.assertIn("raise the limit in .config/nextest.toml if the test is not hung", text)
+
 
 def windows_fixture(root, scratch):
     checkout = scratch / "checkout"
@@ -125,24 +154,25 @@ def windows_fixture(root, scratch):
     stub("git", "exit 0\n")
     target = "x86_64-pc-windows-msvc"
     stub("rustc", f"printf 'host: {target}\\n'\n")
+    stub("rustup", 'test "$*" = "run $RUSTUP_TOOLCHAIN rustc -vV"\nexec rustc -vV\n')
     env = {**os.environ, "GITHUB_WORKSPACE": str(checkout), "GITHUB_SHA": "commit",
            "RUNNER_TEMP": str(scratch), "USERPROFILE": str(scratch), "MC_WINDOWS_TARGET": target,
-           "MC_WINDOWS_LIB_PARTS": "8", "MC_WINDOWS_LIB_STEP_CAPS": "[0,25,25,35,35,25,25,25,25]",
+           "MC_WINDOWS_LIB_PARTS": "8", "MC_WINDOWS_LIB_STEP_CAPS": "[0,21,33,33,34,18,27,32,18]",
+           "RUSTUP_TOOLCHAIN": f"stable-{target}",
            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
     return checkout, env, stub
 
 
-class FreshCheckoutTests(unittest.TestCase):
-    def test_both_consumers_prepare_the_extract_directory_on_a_fresh_checkout(self):
-        root = Path(__file__).resolve().parents[2]
-        for lane, args in [("part", ["default", "1"]), ("probes", [])]:
-            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as scratch:
-                checkout, env, stub = windows_fixture(root, Path(scratch))
-                archive = checkout / "ci-windows-rust-lib"
-                archive.mkdir()
-                target = env["MC_WINDOWS_TARGET"]
-                stub("mc-module.exe", 'test "$PWD" = "$GITHUB_WORKSPACE/crates/mc-module"\nprintf "running 1 test\\n"\n')
-                stub("cargo", '''subcommand=$2
+def downloaded_archive_fixture(checkout, env, stub):
+    archive = checkout / "ci-windows-rust-lib"
+    archive.mkdir()
+    target = env["MC_WINDOWS_TARGET"]
+    stub("mc-module.exe", 'test "$PWD" = "$GITHUB_WORKSPACE/crates/mc-module"\nprintf "running 1 test\\n"\n')
+    stub("cargo", 'printf "Unexpected Cargo invocation\\n" >&2\nexit 1\n')
+    (archive / "cargo-nextest.exe").write_text('''#!/usr/bin/env bash
+set -euo pipefail
+test "$1" = nextest
+subcommand=$2
 while (( $# > 0 )); do
     case "$1" in
         --workspace-remap) test "$2" = "$GITHUB_WORKSPACE"; shift ;;
@@ -156,18 +186,43 @@ if [[ $subcommand == list ]]; then
     printf '{"rust-suites":{"mc-module":{"binary-path":"%s"}}}\\n' "$(command -v mc-module.exe)"
 fi
 ''')
-                (archive / "archive.tar.zst").write_bytes(b"mock archive")
-                digest = subprocess.check_output(["sha256sum", "archive.tar.zst"], cwd=archive)
-                (archive / "archive.sha256").write_bytes(digest)
-                (archive / "identity.txt").write_text(f"commit\n{target}\ndefault\n{checkout}\n")
-                (archive / "rustc.txt").write_text(f"host: {target}\n")
-                (archive / "lib-1-names.txt").write_text("mock_test\n")
-                (archive / "cargo-ignored.txt").write_text("0 tests, 0 benchmarks\n")
+    (archive / "archive.tar.zst").write_bytes(b"mock archive")
+    for file, manifest in (("archive.tar.zst", "archive.sha256"), ("cargo-nextest.exe", "cargo-nextest.sha256")):
+        (archive / manifest).write_bytes(subprocess.check_output(["sha256sum", file], cwd=archive))
+    (archive / "identity.txt").write_text(f"commit\n{target}\ndefault\n{checkout}\n")
+    (archive / "rustc.txt").write_text(f"host: {target}\n")
+    (archive / "lib-1-names.txt").write_text("mock_test\n")
+    (archive / "cargo-ignored.txt").write_text("0 tests, 0 benchmarks\n")
+    return archive
+
+
+class FreshCheckoutTests(unittest.TestCase):
+    def test_both_consumers_prepare_the_extract_directory_on_a_fresh_checkout(self):
+        root = Path(__file__).resolve().parents[2]
+        for lane, args in [("part", ["default", "1"]), ("probes", [])]:
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as scratch:
+                checkout, env, stub = windows_fixture(root, Path(scratch))
+                downloaded_archive_fixture(checkout, env, stub)
                 self.assertFalse((checkout / "target").exists())
                 result = subprocess.run(["bash", f"scripts/ci/rust-windows-lib-{lane}.sh", *args], cwd=checkout,
                                         env=env, capture_output=True, text=True)
                 log = checkout / "target/windows-rust-logs" / ("lib-run.log" if lane == "part" else "extract-archive.log")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr + log.read_text())
+
+    def test_both_consumers_reject_corrupt_nextest_before_execution(self):
+        root = Path(__file__).resolve().parents[2]
+        for lane, args in [("part", ["default", "1"]), ("probes", [])]:
+            with self.subTest(lane=lane), tempfile.TemporaryDirectory() as scratch:
+                checkout, env, stub = windows_fixture(root, Path(scratch))
+                archive = downloaded_archive_fixture(checkout, env, stub)
+                with (archive / "cargo-nextest.exe").open("a") as binary:
+                    binary.write("touch nextest-ran\n")
+                result = subprocess.run(["bash", f"scripts/ci/rust-windows-lib-{lane}.sh", *args], cwd=checkout,
+                                        env=env, capture_output=True, text=True)
+                log = checkout / "target/windows-rust-logs/verify-archive.log"
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("cargo-nextest.exe: FAILED", log.read_text())
+                self.assertFalse((checkout / "nextest-ran").exists())
 
     def test_integration_lanes_execute_each_target_once(self):
         root = Path(__file__).resolve().parents[2]

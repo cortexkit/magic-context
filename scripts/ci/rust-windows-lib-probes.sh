@@ -9,18 +9,18 @@ workspace=$(windows_lib_path)
 export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
 
 record verify-archive verify_windows_lib_archive
-if (( status != 0 )); then exit "$status"; fi
+if (( status != 0 )); then cat "$logs/verify-archive.log"; exit "$status"; fi
 start_windows_home "$MC_WINDOWS_TARGET"
 extract_to=$(windows_lib_extract_path)
 
 extract_executable() {
-    bounded 3m cargo nextest list --archive-file "$archive/archive.tar.zst" \
+    bounded 3m "$nextest" nextest list --archive-file "$archive/archive.tar.zst" \
         --workspace-remap "$workspace" --extract-to "$extract_to" \
         --run-ignored all --message-format json > "$logs/probe-inventory.json"
 }
 record extract-archive extract_executable
 if (( status != 0 )); then finish_windows_home "$status"; fi
-test_exe=$(python3 - "$logs/probe-inventory.json" <<'PY'
+test_exe=$("$python" - "$logs/probe-inventory.json" <<'PY'
 import json
 import sys
 

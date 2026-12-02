@@ -22,11 +22,14 @@ permissions:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  # Archive-only consumers must never cause rustup to fetch a toolchain.
+  RUSTUP_AUTO_INSTALL: "0"
   PYTHONUTF8: "1"
   MC_WINDOWS_LIB_PARTS: "8"
-  # Indexed by part, with index zero unused. Parts 3 and 4 carry tests
-  # whose individual 25-minute caps need a larger step budget.
-  MC_WINDOWS_LIB_STEP_CAPS: '[0, 25, 25, 35, 35, 25, 25, 25, 25]'
+  # Indexed by part, with index zero unused. Allow eight minutes above each
+  # part's longest individual cap for the remainder and timeout reporting.
+  MC_WINDOWS_LIB_STEP_CAPS: '[0, 21, 33, 33, 34, 18, 27, 32, 18]'
 
 jobs:
   rust-windows:
@@ -44,17 +47,31 @@ jobs:
             runner: windows-latest
           - target: aarch64-pc-windows-msvc
             runner: windows-11-arm
+    env:
+      MC_WINDOWS_TARGET: ${{ matrix.target }}
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable-${{ matrix.target }}
+      - &windows-rust-install
+        name: Install native Rust toolchain
+        shell: bash
+        timeout-minutes: 5
+        env:
+          RUSTUP_PERMIT_COPY_RENAME: "1"
+        run: |
+          for attempt in 1 2 3; do
+            echo "Install $RUSTUP_TOOLCHAIN (attempt $attempt/3)"
+            if timeout --kill-after=5s 80s rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update; then
+              rustup run "$RUSTUP_TOOLCHAIN" rustc -vV
+              exit 0
+            fi
+            if [[ $attempt != 3 ]]; then sleep 10; fi
+          done
+          echo "::error::Rust toolchain install failed for $RUSTUP_TOOLCHAIN"
+          exit 1
       - name: Build and test non-library targets
         shell: bash
         timeout-minutes: 47
-        env:
-          MC_WINDOWS_TARGET: ${{ matrix.target }}
-          RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
         run: bash scripts/ci/rust-windows-build-and-test.sh "${{ matrix.mode }}" "${{ matrix.lane }}"
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
@@ -78,15 +95,13 @@ jobs:
       RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable-${{ matrix.target }}
+      - *windows-rust-install
       - &windows-python
-        uses: actions/setup-python@v6
-        timeout-minutes: 4
-        with:
-          python-version: "3.13"
-      - &windows-nextest
+        name: Check image Python
+        shell: bash
+        timeout-minutes: 1
+        run: python --version
+      - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         timeout-minutes: 4
         with:
@@ -131,24 +146,21 @@ jobs:
       RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable-${{ matrix.target }}
       - *windows-python
-      - *windows-nextest
       - uses: ./.github/actions/wait-ci-artifact
         id: archive
         with:
           artifact: rust-windows-lib-${{ github.sha }}-${{ matrix.target }}-${{ matrix.mode }}
           producer: Rust (Windows ${{ matrix.target }} ${{ matrix.mode }} lib archive)
           timeout-minutes: "35"
-      - name: Download lib archive
+      - &windows-download
+        name: Download lib archive
         shell: bash
         timeout-minutes: 5
         env:
           GH_TOKEN: ${{ github.token }}
           ARTIFACT_ID: ${{ steps.archive.outputs.artifact-id }}
-        run: time python3 scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path ci-windows-rust-lib
+        run: time python scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path ci-windows-rust-lib
       - name: Run lib partition
         id: lib
         shell: bash
@@ -182,24 +194,14 @@ jobs:
       RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable-${{ matrix.target }}
       - *windows-python
-      - *windows-nextest
       - uses: ./.github/actions/wait-ci-artifact
         id: archive
         with:
           artifact: rust-windows-lib-${{ github.sha }}-${{ matrix.target }}-default
           producer: Rust (Windows ${{ matrix.target }} default lib archive)
           timeout-minutes: "35"
-      - name: Download lib archive
-        shell: bash
-        timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ARTIFACT_ID: ${{ steps.archive.outputs.artifact-id }}
-        run: time python3 scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path ci-windows-rust-lib
+      - *windows-download
       - name: Run existing lib probes from the default archive
         shell: bash
         timeout-minutes: 15
@@ -213,7 +215,7 @@ jobs:
 
   rust-windows-lib-summary:
     name: Rust (Windows lib summary)
-    needs: [rust-windows-lib-archive, rust-windows-lib]
+    needs: [rust-windows-lib-archive, rust-windows-lib, rust-windows, rust-windows-lib-timing, rust-windows-long-head]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -235,19 +237,30 @@ jobs:
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.diagnostics }}
     runs-on: windows-latest
     timeout-minutes: 65
+    env:
+      MC_WINDOWS_TARGET: x86_64-pc-windows-msvc
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable-x86_64-pc-windows-msvc
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.138
+      - name: Locate x64 default lib archive
+        id: archive
+        shell: bash
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAIT_ARTIFACT: rust-windows-lib-${{ github.sha }}-x86_64-pc-windows-msvc-default
+        run: |
+          python --version
+          if ! python scripts/wait-ci-artifact.py --artifact "$WAIT_ARTIFACT" \
+            --producer 'Rust (Windows x86_64-pc-windows-msvc default lib archive)' --timeout-minutes 35; then
+            echo '::error::no archive artifact for this commit: the x64 default producer did not finish'
+            exit 1
+          fi
+      - *windows-download
+      - *windows-rust-install
       - name: Record per-test library times
         shell: bash
         timeout-minutes: 50
-        env:
-          RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
         run: bash scripts/ci/rust-windows-lib-timing.sh
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
@@ -262,16 +275,14 @@ jobs:
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.diagnostics }}
     runs-on: windows-latest
     timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable-x86_64-pc-windows-msvc
+      - *windows-rust-install
       - name: Trace the single long-head integration scenario
         shell: bash
         timeout-minutes: 35
-        env:
-          RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
         run: bash scripts/ci/rust-windows-long-head.sh
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}

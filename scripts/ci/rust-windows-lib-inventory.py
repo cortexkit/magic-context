@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check Windows Nextest discovery against Cargo libtest."""
 
+from collections import defaultdict
 from importlib import import_module
 import json
 import os
@@ -10,18 +11,25 @@ import runpy
 import sys
 
 
-def windows_limits(profile, expected):
+def windows_profile():
+    # The Windows runner image supplies Python with a TOML parser.
+    return import_module("tomllib").loads(Path(".config/nextest.toml").read_text(encoding="utf-8"))["profile"]["ci-windows"]
+
+
+def windows_limits(profile, expected=None):
     def minutes(setting):
         if setting["period"] != "60s" or setting["terminate-after"] < 1:
             raise ValueError("Windows test limits must use a positive number of one-minute periods")
         return setting["terminate-after"]
 
     default = minutes(profile["slow-timeout"])
-    limits = dict.fromkeys(expected, default)
+    limits: defaultdict[str, int] = defaultdict(lambda: default)
+    if expected is not None:
+        limits.update(dict.fromkeys(expected, default))
     for override in profile["overrides"]:
         for expression in override["filter"].split(" | "):
             match = re.fullmatch(r"test\(=([\w:]+)\)", expression)
-            if not match or match[1] not in limits:
+            if not match or (expected is not None and match[1] not in expected):
                 raise ValueError(f"Windows Nextest override does not name a listed test: {expression}")
             if "slow-timeout" in override:
                 limits[match[1]] = minutes(override["slow-timeout"])
@@ -70,6 +78,4 @@ def check(directory, parts, profile=None, step_caps=None):
 
 
 if __name__ == "__main__":
-    # The archive producer installs Python 3.13, which ships a TOML parser.
-    profile = import_module("tomllib").loads(Path(".config/nextest.toml").read_text(encoding="utf-8"))["profile"]["ci-windows"]
-    check(Path(sys.argv[1]), int(sys.argv[2]), profile, json.loads(os.environ["MC_WINDOWS_LIB_STEP_CAPS"]))
+    check(Path(sys.argv[1]), int(sys.argv[2]), windows_profile(), json.loads(os.environ["MC_WINDOWS_LIB_STEP_CAPS"]))

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Shared by the Windows archive producer and the jobs that use the archive.
 archive=ci-windows-rust-lib
+nextest=$archive/cargo-nextest.exe
+python=python3
+if [[ ${RUNNER_OS:-} == Windows ]]; then python=python; fi
 
 windows_lib_path() {
     local checkout workspace
@@ -27,8 +30,9 @@ windows_lib_extract_path() {
 
 verify_windows_lib_archive() {
     if [[ ! -s $archive/archive.tar.zst || ! -s $archive/archive.sha256 ||
+          ! -s $nextest || ! -s $archive/cargo-nextest.sha256 ||
           ! -s $archive/identity.txt || ! -s $archive/rustc.txt ]]; then
-        printf 'artifact not downloaded: missing Windows library archive files.\n' >&2
+        printf 'artifact not downloaded: missing Windows library archive or Nextest files.\n' >&2
         return 1
     fi
     # Nextest can remap the runtime cwd, but not a path compiled into a test
@@ -37,6 +41,14 @@ verify_windows_lib_archive() {
         printf 'Windows library archive commit, target, features, or checkout path do not match.\n' >&2
         return 1
     fi
-    (cd "$archive" && sha256sum --check archive.sha256) || return
-    bounded 2m rustc -vV | diff -u "$archive/rustc.txt" -
+    (cd "$archive" && sha256sum --check archive.sha256 cargo-nextest.sha256) || return
+    # rustup run only uses installed toolchains, unlike the rustc proxy.
+    local version
+    if ! version=$(bounded 2m rustup run "${RUSTUP_TOOLCHAIN:?missing native toolchain name}" rustc -vV); then
+        printf 'Required toolchain %s is absent or unusable on the runner; no download attempted.\n' "$RUSTUP_TOOLCHAIN" >&2
+        return 1
+    fi
+    printf '%s\n' "$version"
+    printf '%s\n' "$version" | diff -u "$archive/rustc.txt" - || return
+    chmod +x -- "$nextest"
 }

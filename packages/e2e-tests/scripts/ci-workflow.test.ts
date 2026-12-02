@@ -179,6 +179,7 @@ test("same-run artifact downloads retry transient failures and guard consumers",
     expect(actualRetryConsumers).toEqual([
         "ci-rust-windows.yml:rust-windows-lib",
         "ci-rust-windows.yml:rust-windows-lib-probes",
+        "ci-rust-windows.yml:rust-windows-lib-timing",
         "ci.yml:rust-mc-module-lib",
     ]);
     for (const { workflow: current } of allWorkflowDocuments) {
@@ -284,18 +285,17 @@ test("Windows uses an independent archive per native target and feature set", as
         const logs = job.steps.find((step) => step.with?.path === "target/windows-rust-logs/");
         expect(logs?.if).toBe("${{ always() }}");
         expect(logs?.with?.name).toContain("matrix.target");
-        if (job === nonLib) continue;
-        const tool = job.steps.find((step) => step.uses === "taiki-e/install-action@v2");
-        expect(tool?.with).toEqual({ tool: linuxNextest, fallback: "none" });
-        expect(Number(tool?.["timeout-minutes"])).toBeGreaterThan(0);
     }
+    const tool = producer.steps.find((step) => step.uses === "taiki-e/install-action@v2");
+    expect(tool?.with).toEqual({ tool: linuxNextest, fallback: "none" });
+    expect(Number(tool?.["timeout-minutes"])).toBeGreaterThan(0);
     expect(producer.needs).toBeUndefined();
     expect(nonLib.needs).toBeUndefined();
     const partCount = Number(windows.env.MC_WINDOWS_LIB_PARTS);
     expect(partCount).toBeGreaterThan(1);
     expect(partition.strategy.matrix.part).toEqual(Array.from({ length: partCount }, (_, index) => index + 1));
     expect(partCount).toBe(8);
-    expect(JSON.parse(windows.env.MC_WINDOWS_LIB_STEP_CAPS!)).toEqual([0, 25, 25, 35, 35, 25, 25, 25, 25]);
+    expect(JSON.parse(windows.env.MC_WINDOWS_LIB_STEP_CAPS!)).toEqual([0, 21, 33, 33, 34, 18, 27, 32, 18]);
     for (const [job, run] of [[partition, "Run lib partition"], [probe, "Run existing lib probes from the default archive"]] as const) {
         expect(job.needs).toBe(archiveId);
         expect(job.if).toBe("${{ !cancelled() }}");
@@ -308,27 +308,61 @@ test("Windows uses an independent archive per native target and feature set", as
     expect(partition.steps.find((step) => step.name === "Run lib partition")?.["timeout-minutes"]).toBe("${{ fromJSON(env.MC_WINDOWS_LIB_STEP_CAPS)[matrix.part] }}");
     expect(partition.steps.find((step) => step.name === "Check every selected test executed and print timings")?.run).toContain("rust-windows-lib-results.sh");
     expect(partition.steps.find((step) => step.with?.path === "target/windows-rust-logs/")?.with?.name).toContain("matrix.part");
-    expect(windows.jobs["rust-windows-lib-summary"]?.needs).toEqual([archiveId, "rust-windows-lib"]);
+    expect(windows.jobs["rust-windows-lib-summary"]?.needs).toEqual([
+        archiveId, "rust-windows-lib", "rust-windows", "rust-windows-lib-timing", "rust-windows-long-head",
+    ]);
+});
+
+test("Windows archive-only consumers have no network tool install steps", () => {
+    const windows = allWorkflowDocuments.find(({ file }) => file === "ci-rust-windows.yml")!.workflow as typeof workflow & { env: Record<string, string> };
+    expect(windows.env.RUSTUP_AUTO_INSTALL).toBe("0");
+    for (const [id, commands] of [
+        ["rust-windows-lib", [
+            'bash scripts/ci/rust-windows-lib-part.sh "${{ matrix.mode }}" "${{ matrix.part }}"',
+            'bash scripts/ci/rust-windows-lib-results.sh "${{ matrix.part }}"',
+        ]],
+        ["rust-windows-lib-probes", ["bash scripts/ci/rust-windows-lib-probes.sh"]],
+    ] as const) {
+        expect(windows.jobs[id]!.steps.map((step) => step.uses ?? step.run)).toEqual([
+            "actions/checkout@v5", "python --version", "./.github/actions/wait-ci-artifact",
+            'time python scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path ci-windows-rust-lib',
+            ...commands, "actions/upload-artifact@v4",
+        ]);
+    }
+    expect(Object.entries(windows.jobs).flatMap(([id, job]) => job.steps
+        .filter((step) => step.uses?.startsWith("taiki-e/install-action@"))
+        .map(() => id))).toEqual(["rust-windows-lib-archive"]);
+    const timing = windows.jobs["rust-windows-lib-timing"]!.steps;
+    expect(timing.find((step) => step.name === "Locate x64 default lib archive")?.run)
+        .toContain("no archive artifact for this commit: the x64 default producer did not finish");
+    expect(timing.findIndex((step) => step.name === "Download lib archive")).toBeLessThan(
+        timing.findIndex((step) => step.name === "Install native Rust toolchain"),
+    );
 });
 
 test("Windows checks exactly one partition per test without recompiling library consumers", async () => {
     const script = (name: string) => Bun.file(resolve(root, `scripts/ci/rust-windows-${name}.sh`)).text();
-    const [archive, part, probes, nonLib, results] = await Promise.all([
-        script("lib-archive"), script("lib-part"), script("lib-probes"), script("build-and-test"), script("lib-results"),
+    const [archive, common, part, probes, nonLib, results, timing] = await Promise.all([
+        script("lib-archive"), script("lib-common"), script("lib-part"), script("lib-probes"), script("build-and-test"), script("lib-results"), script("lib-timing"),
     ]);
-    expect(archive).toContain("cargo nextest archive --locked -p mc-module --lib");
+    expect(archive).toContain('"$nextest" nextest archive --locked -p mc-module --lib');
+    expect(archive).toContain("sha256sum cargo-nextest.exe > cargo-nextest.sha256");
+    expect(common).toContain("sha256sum --check archive.sha256 cargo-nextest.sha256");
+    expect(common).toContain("rustup run");
     expect(archive).toContain('--partition "hash:$part/$parts"');
     expect(archive).toContain("rust-windows-lib-inventory.py");
     expect(part).toContain("verify_windows_lib_archive");
-    expect(part).toContain("cargo nextest run --archive-file");
+    expect(part).toContain('"$nextest" nextest run --archive-file');
     expect(part).toContain("--profile ci-windows --no-fail-fast --verbose");
     expect(part).toContain('--partition "hash:$part/$parts"');
     expect(part).not.toContain("cargo test");
     expect(results).toContain("scripts/check-nextest-inventory.py --junit");
-    expect(probes).toContain("cargo nextest list --archive-file");
+    expect(probes).toContain('"$nextest" nextest list --archive-file');
     expect(probes).not.toContain("cargo test");
     expect(probes.match(/^probe /gm)).toHaveLength(13);
     expect(probes.match(/^probe .* --ignored$/gm)).toHaveLength(2);
+    expect(timing).toContain("verify_windows_lib_archive");
+    expect(timing).toContain('"$nextest" nextest run --locked -p mc-module --lib');
     expect(nonLib).toContain('--no-run --bin ck-mc "${integration_args[@]}"');
     expect(nonLib).toContain("test_module_binary integration-scenarios 10m --test scenarios");
     expect(nonLib).toContain("test_module_binary bin 3m --bin ck-mc");
@@ -343,10 +377,10 @@ test("Windows inherits the unchanged Linux Nextest profile and enables timeout d
     const { overrides, ...windows } = config.profile["ci-windows"]!;
     expect(windows).toEqual({
         inherits: "ci", "status-level": "pass", "failure-output": "immediate-final", "success-output": "immediate",
-        "slow-timeout": { period: "60s", "terminate-after": 4 },
+        "slow-timeout": { period: "60s", "terminate-after": 10 },
     });
     expect(config["test-groups"]).toEqual({ "windows-durable": { "max-threads": 1 } });
-    expect(overrides?.flatMap((override) => override["slow-timeout"] ?? [])).toEqual([25, 25, 17, 12, 11, 8]
+    expect(overrides?.flatMap((override) => override["slow-timeout"] ?? [])).toEqual([25, 25, 26, 24, 13, 19]
         .map((minutes) => ({ period: "60s", "terminate-after": minutes })));
 });
 

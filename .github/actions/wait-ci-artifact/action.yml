@@ -33,4 +33,4 @@ runs:
         if [[ -n "$WAIT_MAX_WAIT" ]]; then
           args+=(--max-wait-minutes "$WAIT_MAX_WAIT")
         fi
-        python3 scripts/wait-ci-artifact.py "${args[@]}"
+        ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/wait-ci-artifact.py "${args[@]}"

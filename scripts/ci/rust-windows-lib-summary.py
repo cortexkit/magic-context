@@ -6,9 +6,15 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
+
+
+WINDOWS_CONFIG = runpy.run_path(str(Path(__file__).with_name("rust-windows-lib-inventory.py")))
+INSTALL_STEPS = ("Install native Rust toolchain", "Install cargo-nextest")
+BAD_STEP_RESULTS = {"failure", "cancelled", "timed_out"}
 
 
 def step(job, name):
@@ -23,6 +29,13 @@ def seconds(entry):
     return str(int((end - start).total_seconds()))
 
 
+def install_failures(job):
+    for name in INSTALL_STEPS:
+        conclusion = step(job, name).get("conclusion")
+        if conclusion in BAD_STEP_RESULTS:
+            yield name, conclusion
+
+
 def rows(jobs, parts):
     for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
         for mode in ("default", "live"):
@@ -34,6 +47,8 @@ def rows(jobs, parts):
                 test = step(job, "Run lib partition")
                 if not archive_built and test.get("conclusion") in (None, "skipped"):
                     result = "archive not built"
+                    if any(install_failures(producer)):
+                        result += " (tool install failed)"
                 elif not job:
                     result = "job missing"
                 elif test.get("conclusion") in (None, "skipped"):
@@ -61,6 +76,19 @@ def failure_rows(target, mode, part, job):
                 yield target, mode, str(part), row["test"], row["seconds"], row["result"]
 
 
+def failure_table(failures, profile):
+    limits = WINDOWS_CONFIG["windows_limits"](profile)
+    yield ""
+    yield "| Target | Features | Part | Test | Seconds | Limit (s) | Result |"
+    yield "| --- | --- | ---: | --- | ---: | ---: | --- |"
+    for target, mode, part, test, elapsed, result in failures:
+        limit = str(limits[test] * 60) if result == "TIMEOUT" else "—"
+        yield "| " + " | ".join((target, mode, part, test, elapsed, limit, result)) + " |"
+    if any(row[-1] == "TIMEOUT" for row in failures):
+        yield ""
+        yield "For an individual timeout, raise the limit in .config/nextest.toml if the test is not hung."
+
+
 def main():
     jobs = {job["name"]: job for page in json.load(sys.stdin) for job in page["jobs"]}
     parts = int(sys.argv[1])
@@ -76,14 +104,16 @@ def main():
         total += 1
         passed += result == "success"
         summary.append(f"| {target} | {mode} | {part}/{parts} | {seconds(test)} | {result} |")
-        if test.get("conclusion") in {"failure", "cancelled", "timed_out"}:
+        if test.get("conclusion") in BAD_STEP_RESULTS:
             failures.extend(failure_rows(target, mode, part, job))
     summary.extend(["", f"{passed} of {total} parts passed."])
+    installs = [(job, name, result) for job, info in jobs.items() for name, result in install_failures(info)]
+    if installs:
+        summary.extend(["", "### Tool install failures", "", "| Job | Install step | Result |", "| --- | --- | --- |"])
+        summary.extend("| " + " | ".join(row) + " |" for row in installs)
     summary.extend(["", "### Failed, timed-out, and interrupted tests"])
     if failures:
-        summary.extend(["", "| Target | Features | Part | Test | Seconds | Result |",
-                        "| --- | --- | ---: | --- | ---: | --- |"])
-        summary.extend("| " + " | ".join(row) + " |" for row in failures)
+        summary.extend(failure_table(failures, WINDOWS_CONFIG["windows_profile"]()))
     else:
         summary.append("No non-passing test outcomes were recorded.")
     output = "\n".join(summary) + "\n"

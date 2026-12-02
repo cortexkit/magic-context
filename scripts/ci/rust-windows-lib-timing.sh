@@ -2,14 +2,18 @@
 set -euo pipefail
 
 logs=target/windows-rust-timing
-source "$(dirname -- "${BASH_SOURCE[0]}")/rust-windows-home.sh"
-mkdir -p "$logs"
+source scripts/ci/rust-windows-record.sh
+source scripts/ci/rust-windows-lib-common.sh
+mode=default
+workspace=$(windows_lib_path)
+record verify-archive verify_windows_lib_archive
+if (( status != 0 )); then cat "$logs/verify-archive.log"; exit "$status"; fi
 log=$logs/nextest.log
-{ rustc -vV; cargo nextest --version; } > "$log" 2>&1
+{ rustc -vV; "$nextest" nextest --version; } > "$log" 2>&1
 
 start_windows_home x86_64-pc-windows-msvc
 
-command=(cargo nextest run --locked -p mc-module --lib --no-fail-fast --color never
+command=("$nextest" nextest run --locked -p mc-module --lib --no-fail-fast --color never
     --show-progress none --status-level pass --final-status-level none --failure-output never)
 printf '\n+ %s\n' "${command[*]}" >> "$log"
 start=$SECONDS
