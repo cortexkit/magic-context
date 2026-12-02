@@ -715,6 +715,8 @@ interface V2ContextPass {
     refused: boolean;
     checkpointSequence?: number;
     checkpointCoveredThrough?: number;
+    legacyCoveredReclaimPermitted?: boolean;
+    stageLegacyRetirement?: () => void;
     storageNoticeWake?: boolean;
     recoveredCheckpointID?: string;
     nativeReplayCheckpointID?: string;
@@ -3020,17 +3022,20 @@ async function setupContext(
                 checkpointPassPermissions.set(sessionID, permission);
             },
             onHistoryPublished: considerPublishedHostFold,
-            reclaimHostRows: (sessionID, messages, permitted, covered) =>
-                reclaimInstructionRows(
+            reclaimHostRows: (sessionID, messages, permitted, covered) => {
+                const pass = contextPass.getStore();
+                if (pass) pass.legacyCoveredReclaimPermitted = permitted;
+                return reclaimInstructionRows(
                     database,
                     sessionID,
                     messages,
                     permitted,
                     foldedInstructionIDs.get(sessionID),
                     covered,
-                    contextPass.getStore()?.checkpointSequence,
-                    contextPass.getStore()?.checkpointCoveredThrough,
-                ),
+                    pass?.checkpointSequence,
+                    pass?.checkpointCoveredThrough,
+                );
+            },
             compactionOff,
             // OpenCode 2 reads `session_message`, which numbers the same
             // conversation differently from the v1 tables a converted store
@@ -3365,7 +3370,7 @@ async function setupContext(
                         // it off nothing is restored after a host checkpoint, and
                         // Magic Context never resends its last successfully served
                         // request in that mode, so this path isn't reached.
-                        let served: "native" | "fallback" | undefined;
+                        let leftOut: InstructionsLeftOut | undefined;
                         if (!compactionOff && localCut && incoming && replayDb) {
                             const admission = nativeFoldReplay
                                 ? await nativeFoldReplay.replayAdmission(
@@ -3375,7 +3380,6 @@ async function setupContext(
                                   )
                                 : "legacy";
                             if (admission === undefined) return undefined;
-                            served = admission === "native" ? "native" : "fallback";
                             if (admission === "native" && nativeFoldReplay) {
                                 const restored = await nativeFoldReplay.projectReplay({
                                     sessionID: draft.sessionID,
@@ -3385,17 +3389,25 @@ async function setupContext(
                                     bounded: true,
                                 });
                                 if (!restored) return undefined;
+                                const legacy = await nativeFoldReplay.leftOutForPass(
+                                    draft.sessionID,
+                                    localCut,
+                                    reader,
+                                    "native",
+                                );
+                                leftOut = legacy?.leftOut;
                                 messages = await restoreAdmittedCheckpoint(
                                     draft,
                                     messages,
                                     incoming,
                                     restored,
                                     reader,
-                                    await nativeFoldReplay.coveredInstructionReclaimBoundary(
-                                        draft.sessionID,
-                                        localCut,
-                                        reader,
-                                    ),
+                                    legacy?.restoreCoveredThrough ??
+                                        (await nativeFoldReplay.coveredInstructionReclaimBoundary(
+                                            draft.sessionID,
+                                            localCut,
+                                            reader,
+                                        )),
                                 );
                             } else {
                                 messages = await restoreAfterCheckpoint({
@@ -3406,20 +3418,21 @@ async function setupContext(
                                     cut: localCut,
                                     incoming,
                                 });
+                                leftOut = (
+                                    await nativeFoldReplay?.leftOutForPass(
+                                        draft.sessionID,
+                                        localCut,
+                                        reader,
+                                        "fallback",
+                                    )
+                                )?.leftOut;
                             }
                         } else if (localCut) return undefined;
                         messages = await retireInstructionMessages(
                             draft.sessionID,
                             reader,
                             messages,
-                            localCut && served
-                                ? await nativeFoldReplay?.leftOutForPass(
-                                      draft.sessionID,
-                                      localCut,
-                                      reader,
-                                      served,
-                                  )
-                                : undefined,
+                            leftOut,
                         );
                         times = readTimes(reader, messages);
                     }
@@ -3616,6 +3629,9 @@ async function setupContext(
             let syntheticIDs: Set<string>;
             let messageTimes: ReturnType<V2StoreReader["messageTimes"]> | undefined;
             let instructionRows: ReadonlyMap<string, SupersessionRow> = new Map();
+            let legacyInstructions:
+                | Awaited<ReturnType<NativeFoldReplay["leftOutForPass"]>>
+                | undefined;
             const reader = openStoreReader();
             let checkpoint: SessionContext["messages"][number] | undefined;
             let submitted: string | undefined;
@@ -3787,12 +3803,17 @@ async function setupContext(
                             cut,
                             reader,
                         );
-                // Which path rebuilt the rows before the checkpoint, for the
-                // instruction rows an old checkpoint record left out.
-                let served: "native" | "fallback" | undefined;
                 if (cut && incoming && nativeRestored) {
                     pass.restoredAfterSummaryId = nativeRestoredAfterSummaryId;
-                    served = "native";
+                    if (!rustModeModuleClient) {
+                        legacyInstructions = await nativeFoldReplay?.leftOutForPass(
+                            draft.sessionID,
+                            cut,
+                            reader,
+                            "native",
+                        );
+                        pass.checkpointCoveredThrough ??= legacyInstructions?.restoreCoveredThrough;
+                    }
                     draft.messages.splice(
                         0,
                         draft.messages.length,
@@ -3853,7 +3874,6 @@ async function setupContext(
                                 "v2 host fold: note checkpoint without a recorded head; serving restored history",
                             );
                     }
-                    served = "fallback";
                     draft.messages.splice(
                         0,
                         draft.messages.length,
@@ -3870,6 +3890,13 @@ async function setupContext(
                             },
                         })),
                     );
+                    if (!rustModeModuleClient)
+                        legacyInstructions = await nativeFoldReplay?.leftOutForPass(
+                            draft.sessionID,
+                            cut,
+                            reader,
+                            "fallback",
+                        );
                 }
                 instructionRows = new Map(
                     bindKeptInstructionCoordinates(
@@ -3883,14 +3910,7 @@ async function setupContext(
                     draft.sessionID,
                     reader,
                     draft.messages,
-                    !rustModeModuleClient && cut && served
-                        ? await nativeFoldReplay?.leftOutForPass(
-                              draft.sessionID,
-                              cut,
-                              reader,
-                              served,
-                          )
-                        : undefined,
+                    legacyInstructions?.leftOut,
                 );
                 messageTimes = readTimes(reader, draft.messages);
             } finally {
@@ -3968,6 +3988,11 @@ async function setupContext(
                 >[1],
             );
             mapped.commit();
+            // Advance the saved value only if the shared reclaim gate let the
+            // request omit the restored rows and the hook returns it rather
+            // than replaying a saved request or refusing the turn.
+            if (pass.legacyCoveredReclaimPermitted && replayHead === undefined)
+                pass.stageLegacyRetirement = legacyInstructions?.stageRetirement;
             if (
                 replayHead === undefined &&
                 (pass.recoveredCheckpointID ||
@@ -4405,6 +4430,7 @@ async function setupContext(
                 if (!deletedSessions.has(draft.sessionID)) {
                     let recorded = false;
                     try {
+                        pass.stageLegacyRetirement?.();
                         recorded = nativeFoldReplay?.commitPassLeftOut(draft.sessionID) ?? true;
                     } catch {
                         recorded = false;

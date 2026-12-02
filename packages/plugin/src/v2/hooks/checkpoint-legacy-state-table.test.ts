@@ -5,6 +5,7 @@ import {
     admittedRecord,
     type Fixture,
     failNextWrite,
+    hiddenConversationRows,
     legacyCheckpoint,
     oldRelease,
     oldReleasePass,
@@ -14,6 +15,7 @@ import {
     replayRecordKeys,
     rewriteAdmission,
     servedChecks,
+    settle,
     writeLegacyRecords,
 } from "./__tests__/legacy-record.fixture";
 import { instructionTexts, oc2ContextFixture } from "./__tests__/oc2-context.fixture";
@@ -192,3 +194,33 @@ for (const [i, [form, names]] of rows.entries()) {
         }, 60000);
     }
 }
+
+test("an admissible old record whose last request came from managed history: the next requests keep their instruction rows", async () => {
+    const f = await oc2ContextFixture(12100, options);
+    const old = oldRelease(f);
+    try {
+        const native = await origin(f, true, "absent");
+        expect(native.bytes).not.toContain(notice);
+        const [row] = await hiddenConversationRows(f);
+        f.edit(row!.id, "The host edited a hidden reply before the checkpoint.");
+        // The old release did not consult the remembered instruction rows on
+        // its fallback, even when its previous request was native.
+        await old.install();
+        await f.restart();
+        const before = await f.pass();
+        await settle();
+        await old.restore();
+        permitted(before, true);
+        expect(before.bytes).toContain(notice);
+        expect((await admittedRecord(f))?.replay.reclaimCoveredInstructionsThrough).toBeUndefined();
+        expect(recordedLeftOut(f)).toBeUndefined();
+
+        await f.restart();
+        sameInstructionRows(await f.pass(), before, false);
+        await f.restart();
+        sameInstructionRows(await f.pass(), before, false);
+    } finally {
+        await old.restore();
+        await f.cleanup();
+    }
+}, 60000);

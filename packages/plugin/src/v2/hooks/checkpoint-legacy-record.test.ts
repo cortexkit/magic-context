@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { clearSession } from "../../features/magic-context/storage-meta-session";
 import { clearPersistedLkgSlot } from "../../hooks/magic-context/lkg-persist";
+import { openTestDb } from "../../shared/test-db";
 import * as supersession from "../fold/instruction-supersession";
 import { instructionsLeftOut } from "../fold/instruction-supersession";
 import { bindNativeRowID } from "../fold/native-replay";
@@ -8,6 +9,7 @@ import { foldDigest } from "../fold/owner";
 import {
     admittedReplay,
     type Fixture,
+    hiddenConversationRows,
     legacyCheckpoint,
     legacyValidators,
     oldRelease,
@@ -553,6 +555,79 @@ test("a refused first pass records nothing, and the next sent pass records what 
     }
 }, 60000);
 
+test("a refused pass cannot leave a value for a later request with no old record", async () => {
+    const f = await oc2ContextFixture(11581, options);
+    const transient = installTransientFailure();
+    try {
+        await legacyCheckpoint(f, ["A covered notice from an older checkpoint."]);
+        await f.restart();
+        transient.state.failNext = true;
+        const refused = await f.attempt();
+        expect(refused.error).toBeDefined();
+        expect(recordedLeftOut(f)).toBeUndefined();
+
+        for (const key of replayRecordKeys(f.session)) await f.hostStorage.set(key, null);
+        const sent = await f.pass();
+        expect(sent.bytes).toContain("A covered notice from an older checkpoint.");
+        expect(recordedLeftOut(f)).toBeUndefined();
+    } finally {
+        transient.restore();
+        await f.cleanup();
+    }
+}, 60000);
+
+test("a second writer merges a stale floor and new IDs into the recorded value", async () => {
+    const f = await oc2ContextFixture(11582, options);
+    try {
+        await f.pass();
+        const { file } = f.db.prepare("PRAGMA database_list").get() as { file: string };
+        const secondConnection = openTestDb(file);
+        const first = { through: 26, ids: ["row-from-first-writer"] };
+        const second = { through: 12, ids: ["row-from-second-writer"] };
+        try {
+            expect(instructionsLeftOut(secondConnection, f.session)).toBeUndefined();
+            expect(supersession.recordInstructionsLeftOut(f.db, f.session, first)).toBe(true);
+            expect(
+                supersession.recordInstructionsLeftOut(secondConnection, f.session, second),
+            ).toBe(true);
+            expect(recordedLeftOut(f)).toEqual({ through: 26, ids: [...first.ids, ...second.ids] });
+        } finally {
+            secondConnection.close();
+        }
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
+test("replacing an old record at a checkpoint does not raise an already recorded fallback", async () => {
+    const f = await oc2ContextFixture(11588, options);
+    try {
+        const notice = "The managed-history request carried this covered notice.";
+        await legacyCheckpoint(f, [notice]);
+        const key = replayRecordKeys(f.session)[0]!;
+        const original = await f.hostStorage.get(key);
+        await rewriteAdmission(f, (record) => {
+            record.proof.summaryDigest = foldDigest("Mismatch forces managed history.");
+        });
+        await f.restart();
+        expect((await f.pass()).bytes).toContain(notice);
+        const recorded = recordedLeftOut(f);
+        expect(recorded).toEqual({ through: -1, ids: [] });
+
+        // The record is admissible again, but the checkpoint hook has no new
+        // request proving that the already-recorded notice was left out.
+        await f.hostStorage.set(key, original);
+        await settle();
+        clearPersistedLkgSlot(f.db, f.session);
+        await f.restart();
+        await f.nativeFold(3, 0, "");
+        expect((await admittedReplay(f)).reclaimCoveredInstructionsThrough).toBeNumber();
+        expect(recordedLeftOut(f)).toEqual(recorded);
+    } finally {
+        await f.cleanup();
+    }
+}, 60000);
+
 test("a session of this release records nothing and reads no more host storage per pass than the release before", async () => {
     const f = await oc2ContextFixture(11567, options);
     try {
@@ -880,6 +955,166 @@ test("a downgrade to an old release and back keeps what the old release left out
         await f.cleanup();
     }
 }, 60000);
+
+for (const [i, carried] of [false, true].entries()) {
+    test.skipIf(!realOldRelease)(
+        `returning after a newer old checkpoint keeps its additional notice ${carried ? "in" : "out"} as last sent`,
+        async () => {
+            const f = await oc2ContextFixture(11586 + i, options);
+            const old = oldRelease(f);
+            const earlier = "A notice covered by the first checkpoint.";
+            const added = "A notice covered only by the newer checkpoint.";
+            try {
+                await legacyCheckpoint(f, [earlier]);
+                await f.restart();
+                expect((await f.pass()).bytes).not.toContain(earlier);
+                const recorded = recordedLeftOut(f)!;
+                await f.nativeFold(3, 0, "");
+
+                await old.install();
+                await f.restart();
+                f.instruction(added);
+                const addedSeq = f.rows.at(-1)!.seq;
+                publishHistory(f);
+                f.setSystem("The old release's host changed its system prompt.");
+                expect((await f.pass()).bytes).toContain(added);
+                await f.nativeFold(3, 0, "");
+                const floor = (await admittedReplay(f)).floor.after;
+                expect(addedSeq).toBeGreaterThan(recorded.through);
+                expect(addedSeq).toBeLessThanOrEqual(floor);
+                expect((await f.pass()).bytes).not.toContain(added);
+                if (carried) {
+                    const [row] = await hiddenConversationRows(f);
+                    f.edit(row!.id, "The host rewrote a reply before its newer checkpoint.");
+                }
+                const lastOld = await f.pass();
+                expect(lastOld.bytes.includes(added)).toBe(carried);
+                await settle();
+                await old.restore();
+                await f.restart();
+
+                const upgraded = await f.pass();
+                permitted(upgraded, false);
+                // The first notice is already recorded as left out. The only
+                // decision here is what happens to the notice above that floor.
+                expect(upgraded.bytes).not.toContain(earlier);
+                expect(upgraded.bytes.includes(added)).toBe(carried);
+                if (!carried) expect(upgraded.bytes).toBe(lastOld.bytes);
+                expect(recordedLeftOut(f)!.through).toBe(carried ? recorded.through : floor);
+
+                f.setSystem("The host changed its system prompt again.");
+                const rebuild = await f.pass();
+                permitted(rebuild, true);
+                expect(rebuild.bytes).not.toContain(added);
+                expect(recordedLeftOut(f)!.through).toBe(floor);
+            } finally {
+                await old.restore();
+                await f.cleanup();
+            }
+        },
+        60000,
+    );
+}
+
+const legacyNotice = "The previous release carried this project instruction.";
+
+function keptThinking(pass: Pass) {
+    expect(pass.logs).toContainEqual(expect.stringContaining("thinking_hold=true"));
+    expect(pass.bytes).toContain("signed-prefix");
+}
+
+for (const [i, cause] of ["missed record read", "hidden-row edit"].entries()) {
+    test.skipIf(!realOldRelease)(
+        `an old managed-history request after a ${cause} keeps its covered row on native admission`,
+        async () => {
+            const f = await oc2ContextFixture(11583 + i, boundModel);
+            try {
+                await legacyCheckpoint(f, [legacyNotice]);
+                const pass = addThinking(f, 211_000);
+                const native = await oldReleasePass(f, pass);
+                expect(native.bytes).not.toContain(legacyNotice);
+                const key = replayRecordKeys(f.session)[0]!;
+                const original = await f.hostStorage.get(key);
+                const get = f.hostStorage.get.bind(f.hostStorage);
+                const miss =
+                    cause === "missed record read" &&
+                    spyOn(f.hostStorage, "get").mockImplementation(async (name: string) =>
+                        name === key ? undefined : get(name),
+                    );
+                if (!miss) {
+                    const [row] = await hiddenConversationRows(f);
+                    f.edit(row!.id, "An edit to a reply before the checkpoint.");
+                }
+                let lastOld: Pass;
+                try {
+                    lastOld = await oldReleasePass(f, pass);
+                } finally {
+                    if (miss) miss.mockRestore();
+                }
+                if (miss) expect(await f.hostStorage.get(key)).toEqual(original);
+                else expect(await f.hostStorage.get(key)).not.toEqual(original);
+                expect(lastOld.bytes).toContain(legacyNotice);
+                keptThinking(lastOld);
+                expect(recordedLeftOut(f)).toBeUndefined();
+
+                for (let turn = 0; turn < 3; turn++) {
+                    if (turn === 2) await f.restart();
+                    const after = await pass();
+                    permitted(after, false);
+                    keptThinking(after);
+                    expect(after.bytes).toBe(lastOld.bytes);
+                    expect(servedChecks(after)).toEqual([]);
+                    expect(recordedLeftOut(f)).toEqual({ through: -1, ids: [] });
+                }
+            } finally {
+                await f.cleanup();
+            }
+        },
+        60000,
+    );
+}
+
+test.skipIf(!realOldRelease)(
+    "native re-admission keeps the recorded fallback after two hidden-row edits until permission",
+    async () => {
+        const f = await oc2ContextFixture(11585, boundModel);
+        try {
+            await legacyCheckpoint(f, [legacyNotice]);
+            const pass = addThinking(f, 211_000);
+            expect((await oldReleasePass(f, pass)).bytes).not.toContain(legacyNotice);
+            const [first, second] = await hiddenConversationRows(f);
+            f.edit(first!.id, "The old release sees the first in-place edit.");
+            expect((await oldReleasePass(f, pass)).bytes).toContain(legacyNotice);
+            f.edit(second!.id, "The new release sees the second in-place edit.");
+            const fallback = await pass();
+            permitted(fallback, true);
+            expect(fallback.bytes).toContain(legacyNotice);
+            keptThinking(fallback);
+            const floor = (await admittedReplay(f)).floor.after;
+            expect(recordedLeftOut(f)).toEqual({ through: -1, ids: [] });
+
+            for (const restart of [false, true]) {
+                if (restart) await f.restart();
+                const held = await pass();
+                permitted(held, false);
+                keptThinking(held);
+                expect(held.bytes).toBe(fallback.bytes);
+                expect(servedChecks(held)).toEqual([]);
+                expect(recordedLeftOut(f)).toEqual({ through: -1, ids: [] });
+            }
+
+            f.setSystem("The host changed its system prompt independently of the checkpoint.");
+            const rebuild = await f.pass();
+            permitted(rebuild, true);
+            expect(rebuild.bytes).not.toContain(legacyNotice);
+            expect(recordedLeftOut(f)).toEqual({ through: floor, ids: [] });
+            expect((await f.pass()).bytes).toBe(rebuild.bytes);
+        } finally {
+            await f.cleanup();
+        }
+    },
+    60000,
+);
 
 test("an old-release validator rejects a coordinate record and serves the same request from managed history", async () => {
     const f = await oc2ContextFixture(11533, options);

@@ -133,6 +133,18 @@ export async function admittedRecord(f: Fixture): Promise<replayV3.AdmissionV3 |
         | undefined;
     return record ? JSON.parse(record.payload) : undefined;
 }
+
+/** An edit there invalidates the record's history proof, without moving the cut. */
+export async function hiddenConversationRows(f: Fixture) {
+    const record = await admittedRecord(f);
+    if (!record) throw new Error("Expected a checkpoint admission record");
+    const cut = f.raw
+        .prepare("SELECT seq FROM session_message WHERE session_id=? AND id=?")
+        .get(f.session, record.proof.admissionID) as { seq: number };
+    return f.rows.filter(
+        (row) => row.type !== "system" && row.seq > record.replay.floor.after && row.seq < cut.seq,
+    );
+}
 export async function rewriteAdmission(f: Fixture, edit: (value: replayV3.AdmissionV3) => void) {
     const key = replayRecordKeys(f.session)[0]!;
     const record = (await f.hostStorage.get(key)) as { payload: string };
@@ -243,7 +255,7 @@ export function oldRelease(f: Fixture) {
     const ignoreLeftOut = () => [
         spyOn(supersession, "instructionsLeftOut").mockReturnValue(undefined),
         spyOn(supersession, "recordInstructionsLeftOut").mockReturnValue(true),
-        spyOn(NativeFoldReplay.prototype, "leftOutForPass").mockResolvedValue(undefined),
+            spyOn(NativeFoldReplay.prototype, "leftOutForPass").mockResolvedValue({}),
     ];
     return {
         rejected: validators.rejected,
