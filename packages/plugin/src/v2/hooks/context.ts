@@ -204,6 +204,7 @@ import {
     withSqliteTransformPass,
 } from "../../shared/sqlite";
 import { renderUserFacingFailure, userFacingFailureCode } from "../../shared/user-facing-codes";
+import { DREAMER_ONLY_MEMORY_TOOL_NAMES } from "../../tools/ctx-memory/constants";
 import { CTX_NOTE_DESCRIPTION, withoutSmartNoteText } from "../../tools/ctx-note/constants";
 import { CTX_NOTE_LIGHT_DESCRIPTION } from "../../tools/light-descriptions";
 import { applyJsonSchemaParameterDescriptions } from "../../tools/parameter-descriptions";
@@ -984,7 +985,8 @@ export function catalogModels(
 }
 
 export function removeDreamerOnlyTools(draft: SessionContext): void {
-    if (draft.tools) delete draft.tools.ctx_memory_list;
+    if (!draft.tools) return;
+    for (const id of DREAMER_ONLY_MEMORY_TOOL_NAMES) delete draft.tools[id];
 }
 
 /** Rewrite Magic Context ctx_* tool descriptions for this draft's model. */

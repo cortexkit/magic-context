@@ -117,7 +117,7 @@ import { importPluginModule } from "./shared/stale-plugin-build";
 import { setStoragePrivatePermissionEnforcement } from "./shared/storage-permissions";
 import { applyHiddenSubagentTemperature } from "./shared/subagent-temperature";
 import { registerStandalonePluginMarker } from "./standalone-plugin-marker";
-import { CTX_MEMORY_LIST_TOOL_NAME } from "./tools/ctx-memory";
+import { DREAMER_ONLY_MEMORY_TOOL_NAMES } from "./tools/ctx-memory/constants";
 import { setup } from "./v2/server";
 
 const BOOT_SERVER_DEADLINE_MS = 15_000;
@@ -1092,7 +1092,7 @@ const server: Plugin = async (ctx) => {
                 }
                 config.permission = {
                     ...(config.permission ?? {}),
-                    [CTX_MEMORY_LIST_TOOL_NAME]: "deny",
+                    ...Object.fromEntries(DREAMER_ONLY_MEMORY_TOOL_NAMES.map((id) => [id, "deny"])),
                 } as typeof config.permission;
                 // See buildHiddenAgentConfig (agents/hidden-agent-registrations.ts)
                 // for permission precedence and hard `steps`/`maxSteps` cap semantics.

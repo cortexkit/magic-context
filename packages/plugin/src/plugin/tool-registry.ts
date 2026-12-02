@@ -23,8 +23,8 @@ import type { Database } from "../shared/sqlite";
 import { createCtxExpandTools } from "../tools/ctx-expand";
 import {
     CTX_MEMORY_ACTIONS,
-    createCtxMemoryListTools,
     createCtxMemoryTools,
+    createDreamerMemoryTools,
 } from "../tools/ctx-memory";
 import { createCtxNoteTools } from "../tools/ctx-note";
 import { withoutSmartNoteText } from "../tools/ctx-note/constants";
@@ -185,15 +185,14 @@ export function createToolRegistry(args: {
                   ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,
                   // Primary agents get the full mutation surface (write/archive/
                   // update/merge) on memories they can already see (with ids) in
-                  // the injected <project-memory> block. Only `list` (bulk
-                  // enumeration) stays dreamer-only (runtime-gated via
-                  // toolContext.agent in tools.ts).
+                  // the injected <project-memory> block. Bulk enumeration and
+                  // Curate's successor argument stay on dreamer-only tools.
                   allowedActions: [...CTX_MEMORY_ACTIONS],
                   rustToolBackends,
               })
             : {}),
         ...(memoryEnabled && args.includeDreamerOnlyTools
-            ? createCtxMemoryListTools({
+            ? createDreamerMemoryTools({
                   db,
                   resolveProjectPath,
                   ensureProjectRegistered: ensureProjectRegisteredFromOpenCodeDirectory,

@@ -31,6 +31,7 @@ import {
 } from "../../../shared/assistant-message-extractor";
 import { teardownChildSession } from "../../../shared/child-session-teardown";
 import { describeError } from "../../../shared/error-message";
+import { getHarness } from "../../../shared/harness";
 import { log } from "../../../shared/logger";
 import type { ModelInput } from "../../../shared/model-resolution";
 import { getSdkContextLimit } from "../../../shared/models-dev-cache";
@@ -43,6 +44,10 @@ import {
 } from "../../../shared/resolve-fallbacks";
 import type { Database } from "../../../shared/sqlite";
 import { dreamFailureCode, userFacingFailureCode } from "../../../shared/user-facing-codes";
+import {
+    CTX_MEMORY_CURATE_TOOL_NAME,
+    CTX_MEMORY_TOOL_NAME,
+} from "../../../tools/ctx-memory/constants";
 import { getCompartmentEvents } from "../compartment-events";
 import {
     getMemoriesByProject,
@@ -119,10 +124,10 @@ import {
 } from "./storage-task-schedule";
 import { getDreamTaskBacklog } from "./task-gates";
 import {
+    buildCurateSystemPrompt,
     buildDreamTaskPrompt,
     buildFrictionGatePrompt,
     buildRetrospectivePrompt,
-    CURATE_SYSTEM_PROMPT,
     type CuratePromptMemory,
     chunkCurateMemories,
     FRICTION_GATE_SYSTEM_PROMPT,
@@ -391,7 +396,8 @@ export function inspectCurateMemoryOperations(messages: unknown): CurateMemoryOp
         for (const part of message.parts) {
             if (!isRecord(part) || part.type !== "tool") continue;
             const toolName = part.tool ?? part.name;
-            if (toolName !== "ctx_memory") continue;
+            if (toolName !== CTX_MEMORY_TOOL_NAME && toolName !== CTX_MEMORY_CURATE_TOOL_NAME)
+                continue;
             const state = isRecord(part.state) ? part.state : null;
             const input = isRecord(state?.input) ? state.input : null;
             const action = input?.action;
@@ -2231,6 +2237,15 @@ async function runAgenticTask(
                 ? curateChunks
                 : [{ memories: [] as CuratePromptMemory[], crossChunkCandidates: [] as string[] }];
         const curateOperations = emptyCurateMemoryOperations();
+        const harness = getHarness();
+        const curateMemoryTool =
+            harness === "pi" || harness === "omp"
+                ? CTX_MEMORY_TOOL_NAME
+                : CTX_MEMORY_CURATE_TOOL_NAME;
+        const taskSystemPrompt =
+            task === "maintain-docs"
+                ? MAINTAIN_DOCS_SYSTEM_PROMPT
+                : buildCurateSystemPrompt(curateMemoryTool);
         let curateRefused = 0;
         let run: { output: unknown[]; validated: string | CurateMemoryOperationSummary } = {
             output: [],
@@ -2263,6 +2278,7 @@ async function runAgenticTask(
                               category: curateCategory,
                               memories: batch.memories,
                               crossChunkCandidates: batch.crossChunkCandidates,
+                              memoryTool: curateMemoryTool,
                           }
                         : undefined,
             });
@@ -2272,10 +2288,7 @@ async function runAgenticTask(
                     parentSessionId: parent ?? undefined,
                     sessionDirectory: docsDir,
                     agent: task === "maintain-docs" ? DREAMER_DOCS_AGENT : DREAMER_AGENT,
-                    system:
-                        task === "maintain-docs"
-                            ? MAINTAIN_DOCS_SYSTEM_PROMPT
-                            : CURATE_SYSTEM_PROMPT,
+                    system: taskSystemPrompt,
                     prompt: taskPrompt,
                     title: `magic-context-dream-${task}`,
                     callContext: `dreamer:${task}`,
@@ -2330,14 +2343,14 @@ async function runAgenticTask(
                         body: {
                             // Each agentic task gets its OWN scoped agent + system prompt so
                             // it never sees another task's tools/rules: curate runs on the
-                            // base `dreamer` (ctx_memory only, no codebase tools);
+                            // base `dreamer` (memory tools only, no codebase tools);
                             // maintain-docs uses a locked read-only agent; the host validates final text.
                             agent: task === "maintain-docs" ? DREAMER_DOCS_AGENT : DREAMER_AGENT,
                             system:
                                 task === "maintain-docs"
-                                    ? MAINTAIN_DOCS_SYSTEM_PROMPT
+                                    ? taskSystemPrompt
                                     : withContentLanguageDirective(
-                                          CURATE_SYSTEM_PROMPT,
+                                          taskSystemPrompt,
                                           config.language ?? deps.language,
                                       ),
                             ...modelBodyField(config.model),
