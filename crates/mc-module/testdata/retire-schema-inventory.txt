@@ -1,0 +1,171 @@
+# Every table of context.db and sessions.db, with what a retire does to it.
+# store table disposition columns reason
+# Regenerate with MC_REGENERATE_RETIRE_INVENTORY=<path>, then review every change.
+context attribution_facts kept body,fact_id,published_at_ms,recorded_at_ms,seq ids for the spend record, no chat text
+context compartment_chunk_embeddings deleted chunk_hash,compartment_id,created_at,dims,end_ordinal,harness,id,model_id,project_path,session_id,start_ordinal,vector,window_index the session's summaries and rows derived from them
+context compartment_events deleted at_compartment,compartment_id,created_at,fields_json,harness,id,kind,session_id the session's summaries and rows derived from them
+context compartment_history_versions deleted generation,rewrite_version,seeded,session_id,version the session's summaries and rows derived from them
+context compartment_score_revisions deleted attempt_id,batch_id,compartment_id,completed_at,id,job_id,model,new_importance,old_importance,prompt_hash,reason,rubric_version,seed_ids,session_id,source_identity the session's summaries and rows derived from them
+context compartment_score_selections deleted attempt_id,batch_id,compartment_id,job_id,origin,revision_id,sequence,session_id the session's summaries and rows derived from them
+context compartment_state_lease deleted acquired_at,expires_at,holder_id,owner_pid,session_id the session's summaries and rows derived from them
+context compartments deleted content,created_at,end_block_index,end_message,end_message_id,episode_type,harness,id,importance,legacy,p1,p1_embedding,p1_embedding_model_id,p2,p3,p4,rebase_status,sequence,session_id,start_block_index,start_message,start_message_id,title the session's summaries and rows derived from them
+context compression_depth deleted depth,harness,message_ordinal,session_id a standalone plugin host's per-session transform state
+context context_privilege_state unrelated enabled,id holds nothing of a chat
+context context_store_meta unrelated key,value holds nothing of a chat
+context docs_proposals unrelated architecture_base_sha256,architecture_result_sha256,base_commit,body,changes_json,checkout,created_at,dropped_json,id,project,published_at,run_id,status,status_at,structure_base_sha256,structure_result_sha256 holds nothing of a chat
+context domain_mutation_epoch unrelated domain,epoch,project_path holds nothing of a chat
+context dream_locks unrelated acquired_at,expires_at,holder,level,owner_id,task holds nothing of a chat
+context dream_schedules unrelated failures,last_error,last_run_at,last_status,level,next_due_at,owner_id,schedule,task,watermark_json holds nothing of a chat
+context dream_task_runs unrelated applied,batches_json,dropped_json,ended_at,error,failure_class,id,input_tokens,kind,leases_json,level,outcome,output_tokens,owner_id,profile,proposed,started_at,task holds nothing of a chat
+context embedding_identity_active unrelated last_active_at,model_id,project_path,scope holds nothing of a chat
+context embedding_measurement_corpus deleted cohort_key,corpus_hash,coverage_json,created_at,dedup_key,id,primary_epoch,primary_failed,primary_fingerprint,primary_latency_ms,primary_model_id,primary_result_ids_json,project_path,query_text_hash,session_id,shadow_epoch,shadow_failed,shadow_fingerprint,shadow_latency_ms,shadow_model_id,shadow_result_ids_json the session's rows of the message search index
+context embedding_registrations unrelated chunk_model_id,dims,fingerprint,generation,model_id,project_path,provenance_json,provider_identity,table_epoch,updated_at holds nothing of a chat
+context git_commit_embeddings unrelated created_at,embedding,model_id,project_path,sha holds nothing of a chat
+context git_commit_fts_rowid_map unrelated fts_rowid,project_path,sha holds nothing of a chat
+context git_commits unrelated author,committed_at,indexed_at,message,project_path,sha,short_sha holds nothing of a chat
+context git_commits_fts unrelated git_commits_fts,message,project_path,rank,sha holds nothing of a chat
+context git_commits_fts_config unrelated k,v holds nothing of a chat
+context git_commits_fts_content unrelated c0,c1,c2,id holds nothing of a chat
+context git_commits_fts_data unrelated block,id holds nothing of a chat
+context git_commits_fts_docsize unrelated id,sz holds nothing of a chat
+context git_commits_fts_idx unrelated pgno,segid,term holds nothing of a chat
+context git_sweep_coordinator unrelated last_swept_at,lease_expires_at,lease_holder,project_path holds nothing of a chat
+context historian_runs deleted chunk_end_ordinal,chunk_start_ordinal,compartment_id_max,compartment_id_min,compartments_produced,created_at,discarded_last,events_emitted,facts_by_category_json,facts_emitted,failure_reason,harness,id,importance_avg,importance_max,importance_min,legacy,run_kind,session_id,status,subagent_invocation_id,unprocessed_from run records of the session
+context history_stretches deleted attempts,created_at,first_message,first_sequence,harness,input_fingerprint,input_tokens,last_message,last_sequence,members,model,next_attempt_at,p1,p1_tokens,p2,p2_tokens,p3,p3_tokens,p4,p4_tokens,session_id,stretch_index,written_at the session's summaries and rows derived from them
+context host_runner_entries deleted created_at,harness,hook_json,ingest_json,ingested,lineage_id,message_id,op_version,ordinal,race,session_id a standalone plugin host's per-session transform state
+context host_runner_ids deleted harness,lineage_id,message_id,ordinal,session_id a standalone plugin host's per-session transform state
+context host_runner_state deleted ancestry_json,bootstrap_cursor,bootstrap_refused_json,cursor,harness,issued_newest,issued_request_id,last_not_applied_json,lineage_id,next_ordinal,ordinal_divergence,pipeline_exit_json,plan_json,rebuild_generation_seen,record_version,served_through_ordinal,session_id,setup_json,unserved_json,wait_json a standalone plugin host's per-session transform state
+context host_runner_views deleted applied_at,compaction_id,coverage_json,harness,lineage_id,range_from,range_to,replacement_json,session_id,state,version a standalone plugin host's per-session transform state
+context identity_merge_log unrelated action,from_identity,id,merged_at,row_id,table_name,target_row_id,to_identity holds nothing of a chat
+context lkg_served_markers deleted full_coverage,served_capture_id,served_digest,session_id,slot_state a standalone plugin host's per-session transform state
+context lkg_slot_chunks deleted body,chunk,hash,session_id a standalone plugin host's per-session transform state
+context lkg_slots deleted capture_sequence,captured_at,input_content_digests,input_content_signatures,input_id_seq,input_move_digests,json_prefix_chars,json_prefix_chunks,json_prefix_hash,last_input_message_id,model_key,provider_key,row_version,served_capture_id,session_id a standalone plugin host's per-session transform state
+context m0_mutation_log deleted id,mutation_type,queued_at,session_id,target_id a standalone plugin host's per-session transform state
+context memories kept applies_to_json,authority,category,classified_at,content,created_at,decay_class,epistemic,expires_at,first_seen_at,global_id,id,importance,last_retrieved_at,last_seen_at,level,merged_from,metadata_json,mural_cue,mural_cue_at,mural_cue_hash,mural_cue_rejection_count,normalized_hash,origin_category,origin_profile,origin_profile_digest,origin_profile_version,overrides_memory_id,overrides_revision,owner_id,retrieval_count,revision,safety_critical,scope,seen_count,sensitive,shareable,source_agent_id,source_branch,source_commit,source_ordinals_json,source_project_id,source_session_id,source_type,status,superseded_by_memory_id,updated_at,verification_status,verified_at,verify_commit,verify_files_json,verify_result project memories of every level; source_session_id and source_agent_id are ids, no chat text
+context memories_fts kept content,memories_fts,origin_category,rank the full-text index of kept memories
+context memories_fts_config kept k,v the full-text index of kept memories
+context memories_fts_data kept block,id the full-text index of kept memories
+context memories_fts_docsize kept id,sz the full-text index of kept memories
+context memories_fts_idx kept pgno,segid,term the full-text index of kept memories
+context memory_activity_ledger deleted committed_at,compartment_id,project_path,publication_id,sequence the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
+context memory_agent_fragments deleted created_at,current_id,harness,id,lines,memory_ids_json,operation_key,project_path,session_id,visible_texts_json per-session state of the session
+context memory_applied_rows deleted applied_revision,harness,memory_id,project_path,projected_metadata_json,projected_text,session_id per-session state of the session
+context memory_applied_snapshots deleted committed_fragments_json,fragment_watermark,generation,hard_memory_block,harness,legacy,m0_sha256,project_path,session_id per-session state of the session
+context memory_check_attempts deleted check_key,decision_key,harness,input_hash,kind,operand_ids_json,reply_json,reported_profile_json,request_json,request_profile_hash,session_id,started_at,state,usage_json the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
+context memory_classification_items kept clipping_json,enqueue_sequence,excerpt,importance,memory_id,project_path,proposed_class,save_ordinal,saved_revision,scored_at,source_session_id,state,tool_call_part_id the queue that scores a saved project memory; the session's rows keep their place and lose only their chat excerpt
+context memory_clause_evidence unrelated clause_ordinal,evidence_json,memory_id,revision,text_hash copies of earlier clause evidence; no writer creates it from chat text, and a retire reports any it finds
+context memory_conflict_links unrelated decision_key,left_id,right_id holds nothing of a chat
+context memory_decision_receipts kept decision_key,fact_id,project_path,receipt_json,resolved_at the project memory's record of the decisions applied to it
+context memory_embedding_watermarks unrelated embedded_memory_id,project_path,updated_at,written_memory_id holds nothing of a chat
+context memory_embeddings unrelated embedding,memory_id,model_id holds nothing of a chat
+context memory_fact_block_links deleted block_id,fact_id the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
+context memory_fact_blocks deleted end_ordinal,id,joined_text,parts_json,publication_id,role,source_session_id,start_ordinal the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
+context memory_history cleared after_json,after_text,applied_at,before_json,decision_key,evidence_json,id,memory_id,previous_text,reason,revision,source_ids_json the quotes a revision kept from a deleted chat as evidence lose their words and the text around them; the record stays
+context memory_journal cleared after_json,applied_at,before_json,decision_key,id,operation,project_path,receipt_json the quotes a decision kept from a deleted chat as evidence lose their words and the text around them; the record stays
+context memory_observations deleted agent_id,consumed_at,content,created_at,global_id,id,origin_profile,origin_profile_digest,origin_profile_version,project_id,proposed_category,revision,session_id,source_end_ordinal,source_start_ordinal,workspace_id what the summarizer noticed about the person, read by the review or not; the user memories made from it stay. The replica sends each delete to the user's other computers, whose copies carry no session id
+context memory_pending_facts deleted anchor_known,category,compartment_id,content,fact_attempts,fact_index,id,mapping_json,matched_memory_id,project_path,publication_id,reason,reserved_stage_key,state the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
+context memory_publications deleted commit_order,committed_at,project_path,publication_id,source_session_id the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
+context memory_stage_attempts deleted carrier,child_session_id,classification_watermark,harness,project_path,publication_id,reply_json,reported_profile_json,request_json,run_attempt,session_id,stage,stage_key,started_at,state,usage_json the summarizer's publications and facts taken from the chat; a fact that became a memory lives on as that memory
+context memory_successor_links unrelated decision_key,source_id,successor_id holds nothing of a chat
+context memory_tool_proposals deleted created_at,expected_revisions_json,id,operation,project_path,proposal_json,proposal_key,reason,source_session_id,target_ids_json,writer proposals against project memory from the chat; a leftover of an older plugin line that nothing writes, reads or decides today
+context memory_verifications unrelated file_path,mapped_at,mapping_origin,memory_id,verified_at holds nothing of a chat
+context message_fts_rowid_map deleted fts_rowid,message_ordinal,message_time_ms,session_id the session's rows of the message search index
+context message_fts_rowid_map_backfill_state unrelated completed,id,updated_at,watermark_rowid holds nothing of a chat
+context message_history_fts deleted content,message_history_fts,message_id,message_ordinal,rank,role,session_id the session's rows of the message search index
+context message_history_fts_config unrelated k,v the message index's settings
+context message_history_fts_content deleted c0,c1,c2,c3,c4,id the full-text index of message_history_fts; FTS5 removes the chat's entries when its rows go
+context message_history_fts_data deleted block,id the full-text index of message_history_fts; FTS5 removes the chat's entries when its rows go
+context message_history_fts_docsize deleted id,sz the full-text index of message_history_fts; FTS5 removes the chat's entries when its rows go
+context message_history_fts_idx deleted pgno,segid,term the full-text index of message_history_fts; FTS5 removes the chat's entries when its rows go
+context message_history_index deleted dirty_floor_ordinal,harness,last_indexed_ordinal,session_id,updated_at the session's rows of the message search index
+context message_history_orphan_sweep kept cursor_session_id,harness,last_swept_at a global sweep cursor, no chat text
+context message_history_source deleted harness,message_id,message_ordinal,normalized_content_hash,role,session_id,source_version,updated_at the session's rows of the message search index
+context message_time_backfill_state kept completed,cursor_ordinal,cursor_session_id,id,updated_at a global backfill cursor, no chat text
+context migration_pending kept content_sha256,created_at,final_path,migration_key,phase,pi_session_id,source_session_id,stage_path,target_harness a plugin host's journal of an offline move on this machine
+context mirror_cursors unrelated cursor,domain,updated_at holds nothing of a chat
+context mirror_identity unrelated context_row_id,domain,module_project,module_row_id holds nothing of a chat
+context mirror_live_memory_rows unrelated category,full_row_snapshot,module_project,module_row_id,normalized_hash holds nothing of a chat
+context mirror_live_staging unrelated category,full_row_snapshot,generation,module_project,module_row_id,normalized_hash holds nothing of a chat
+context mirror_note_revisions unrelated context_row_id,module_project,module_row_id,status_version holds nothing of a chat
+context mirror_pending_references unrelated domain,module_project,module_row_id,target_module_row_id holds nothing of a chat
+context mirror_resnapshot_state unrelated domain,generation,status,updated_at holds nothing of a chat
+context mural_manifest unrelated content_hash,height,image,memory_ids_json,model,project_path,rendered_at,width holds nothing of a chat
+context notes deleted anchor_block_id,anchor_ordinal,check_compiled_at,check_cron,check_failure_count,check_false_since_at,check_hash,check_last_liveness_at,check_network_failure_count,check_next_due_at,check_quarantined_until,check_status,check_version,compile_status,compiled_at,compiled_check,compiled_config,compiled_provider,content,created_at,harness,id,last_checked_at,manifest_json,policy_version,project_path,ready_at,ready_reason,session_id,status,surface_condition,type,updated_at session notes; smart notes (type 'smart') belong to the project and stay
+context pending_ops deleted harness,id,operation,queued_at,session_id,tag_id a standalone plugin host's per-session transform state
+context pending_session_cleanup deleted harness,last_attempt_at,requested_at,session_id a queued cleanup of the session, which this deletion does
+context plugin_messages deleted consumed_at,created_at,direction,id,payload,session_id,type a standalone plugin host's per-session transform state
+context primer_candidates deleted created_at,harness,id,normalized_question,project_path,question,question_embedding,question_embedding_model_id,session_id,source_compartment_end,source_compartment_start,source_end_message_id,source_message_time,source_start_message_id questions taken from the chat that are not yet promoted primers
+context primers kept answer,answer_refreshed_at,created_at,global_id,id,last_observed_at,project_path,question,question_embedding,question_embedding_model_id,revision,source_candidate_ids,source_candidate_provenance,status,total_support,updated_at promoted primers are project property; their source ids then point at nothing
+context primers_fts kept answer,primers_fts,project_path,question,rank the full-text index of kept primers
+context primers_fts_config kept k,v the full-text index of kept primers
+context primers_fts_data kept block,id the full-text index of kept primers
+context primers_fts_docsize kept id,sz the full-text index of kept primers
+context primers_fts_idx kept pgno,segid,term the full-text index of kept primers
+context project_key_files unrelated content,content_hash,generated_at,generated_by_model,generation_config_hash,local_token_estimate,path,project_path,stale_reason holds nothing of a chat
+context project_key_files_version unrelated project_path,version holds nothing of a chat
+context project_state unrelated project_memory_epoch,project_path,updated_at holds nothing of a chat
+context recomp_compartments deleted content,created_at,end_block_index,end_message,end_message_id,episode_type,harness,id,importance,p1,p2,p3,p4,pass_number,rebase_status,sequence,session_id,start_block_index,start_message,start_message_id,title the session's summaries and rows derived from them
+context recomp_facts deleted category,content,created_at,harness,id,pass_number,session_id the session's summaries and rows derived from them
+context replica_applied unrelated global_id,revision,sender holds nothing of a chat
+context replica_applying unrelated applying holds nothing of a chat
+context replica_derived unrelated local_id,status,superseded_by,survivor holds nothing of a chat
+context replica_fences unrelated epoch,global_id,role holds nothing of a chat
+context replica_ids unrelated deleted_at,global_id,kind,level,local_id,owner,revision,seq,subject,undone,written holds nothing of a chat
+context replica_outbox cleared actor,base_revision,change,created_at,epoch,frozen,global_id,id,kind,level,local_id,owner,revision,run_id,sender,state,stream_seq a sent change of a deleted observation loses its snapshot; tombstones stay
+context replica_passed cleared body,global_id,revision,seq an arrival passed over for a deleted observation goes
+context replica_pending_links unrelated detail,field,kind,local_id,target_global_id holds nothing of a chat
+context replica_rejects unrelated global_id,id,reason,recorded_at,stream_seq,subject holds nothing of a chat
+context replica_restore unrelated global_id,seq holds nothing of a chat
+context replica_state unrelated box_id,held_epoch,held_since,held_why,id,joined_at,store_id,stream_created,stream_message_id,stream_seq holds nothing of a chat
+context replica_writer unrelated actor,epoch,role,run_id holds nothing of a chat
+context rescore_activation unrelated activated_at,id holds nothing of a chat
+context rescore_attempts cleared admitted_at,batch_id,carrier_run_id,handle_map,id,item_outcomes,job_id,model,outcome,owner_generation,payload,prompt_hash,seed_ids,settled_at,state an admitted attempt for the chat's batch loses its reasons
+context rescore_batches cleared created_at,current_attempt_id,id,job_id,sequence,state goes with a snapshot that named only the chat
+context rescore_items cleared attempt_id,batch_id,compartment_id,id,job_id,skipped_job_id,source_identity,state,target_session_id the chat's items go
+context rescore_jobs cleared blocking_job_id,consecutive_failed_batches,created_at,cutoff,heartbeat_at,id,last_error,model_profile,originating_harness,owner_generation,pause_reason,project_path,rubric_version,snapshot_id,state,updated_at goes with a snapshot that named only the chat
+context rescore_snapshots cleared cost_estimate,created_at,cutoff,id,items,model_profile,project_path,rubric_version,scope,scope_key,seed_policy,superseded_at,target_sessions loses the chat's entries; goes when it named only the chat
+context retire_chats own agent_id,attempts,clause_evidence_rows,discards,fenced_writes,last_error,reason,session,state,state_at what a retire decided for a chat id; ids and a reason only
+context retire_refs own found,ref,ref_kind,seen_at moved chats a retired agent's list names that hold nothing here; refs only
+context retrospective_processed_windows unrelated processed_at,project_path,window_key holds nothing of a chat
+context schema_migrations unrelated applied_at,description,version holds nothing of a chat
+context schema_migrations_meta unrelated key,value holds nothing of a chat
+context session_agent own agent_id,first_seen_at,harness,role,runner,session the agent each chat was stamped for at its Setup; ids only
+context session_facts deleted category,content,created_at,harness,id,session_id,updated_at the session's facts that wait for the summarizer
+context session_meta deleted cache_alert_sent,cache_ttl,cached_m0_last_baseline_end_message_id,cached_m0_materialized_at,cached_m0_max_compartment_seq,cached_m0_max_memory_id,cached_m0_max_memory_mutation_id,cached_m0_max_mutation_id,cached_m0_model_key,cached_m0_mural_hash,cached_m0_project_docs_hash,cached_m0_project_identity,cached_m0_project_memory_epoch,cached_m0_project_user_profile_version,cached_m0_score_selection_watermark,cached_m0_session_facts_version,cached_m0_system_hash,cached_m0_tool_set_hash,cached_m0_workspace_fingerprint,channel2_nudge_claim_token,channel2_nudge_claimed_at,channel2_nudge_state,cleared_reasoning_through_tag,compaction_marker_state,compaction_marker_target_end_message_id,compaction_mode_record,compartment_in_progress,conversation_tokens,coordinate_generation,coordinate_rebase_notice,counter,deferred_execute_state,detected_context_limit,detected_context_limit_model_key,detected_context_limit_provenance,emergency_drain_active,emergency_recovery_origin,force_emergency_bypass_used,force_emergency_bypass_window_start,harness,held_release,historian_drain_failure_at,historian_failure_count,historian_last_error,historian_last_failure_at,is_subagent,key_files,last_context_percentage,last_emergency_input_sample,last_input_tokens,last_nudge_band,last_nudge_level,last_nudge_tokens,last_nudge_undropped,last_observed_model_key,last_response_time,last_todo_state,last_transform_error,last_usage_context_limit,memory_block_count,needs_emergency_recovery,new_work_tokens,note_last_read_at,note_nudge_sticky_message_id,note_nudge_sticky_text,note_nudge_trigger_message_id,note_nudge_trigger_pending,nudge_anchor_message_id,nudge_anchor_text,observed_safe_input_tokens,pending_compaction_marker_state,pending_pi_compaction_marker_state,pi_stable_id_scheme,prior_boundary_ordinal,protected_tail_drain_tokens,protected_tail_drain_window_started_at,protected_tail_policy_version,protected_tokens_effective,protected_tokens_pre_snapshot,recomp_partial_range_end,recomp_partial_range_start,recovery_no_eligible_head_count,served_prefix,session_id,sticky_turn_reminder_message_id,sticky_turn_reminder_text,system_prompt_hash,system_prompt_tokens,tags_version,thinking_binding_recovery_target,times_execute_threshold_reached,todo_permission_denied,todo_synthetic_anchor_message_id,todo_synthetic_call_id,todo_synthetic_state_json,tool_call_tokens,tool_reclaim_watermark,total_input_tokens,upgrade_reminded_at,upgrade_reminder_count,upgrade_reminder_last_sent_at,wrapup_in_progress_state a standalone plugin host's per-session transform state
+context session_meta_chunks deleted body,chunk,column_name,session_id a standalone plugin host's per-session transform state
+context session_meta_collection_revisions deleted column_name,id,revision,session_id a standalone plugin host's per-session transform state
+context session_projects deleted harness,project_path,session_id,updated_at per-session state of the session
+context session_render_cache deleted cache_key,session_id,value a standalone plugin host's per-session transform state
+context session_replay_decisions deleted decision,message_id,session_id a standalone plugin host's per-session transform state
+context shadow_embedding_registrations unrelated dims,fingerprint,generation,model_id,project_path,provenance_json,scope,table_epoch,updated_at holds nothing of a chat
+context single_store_state unrelated backup_dir,id,migrated_at,migrated_by,report_json,state holds nothing of a chat
+context source_contents deleted content,created_at,harness,session_id,tag_id a standalone plugin host's per-session transform state
+context subagent_invocations deleted cache_read_tokens,cache_write_tokens,ended_at,error,harness,id,input_tokens,model_id,output_tokens,parent_invocation_id,provider_id,session_id,started_at,status,subagent,task run records of the session
+context synapse_batch_ledger deleted created_at,cursor,id,job_id,manifest_json,project_path,request_key,scope,session_id,status,updated_at the session's rows of the message search index
+context tags deleted byte_size,caveman_depth,drop_mode,entry_fingerprint,harness,id,input_byte_size,input_token_count,message_id,reasoning_byte_size,reasoning_token_count,session_id,status,tag_number,token_count,tool_name,tool_owner_message_id,type the session's tags and pending drops
+context temporal_decisions deleted marker,message_id,session_id a standalone plugin host's per-session transform state
+context tool_definition_measurements unrelated agent_name,model_id,provider_id,recorded_at,token_count,tool_id holds nothing of a chat
+context tool_owner_backfill_state deleted completed_at,last_error,lease_expires_at,session_id,started_at,status a standalone plugin host's per-session transform state
+context transform_decisions deleted decision,dropped_count,dropped_tokens,emergency,harness,input_tokens,m0_model_key_new,m0_model_key_prev,m0_tool_set_hash_new,m0_tool_set_hash_prev,materialize_reason,materialized,message_id,session_id,system_hash_new,system_hash_prev,ts_ms run records of the session
+context v22_backfill_failures unrelated error_class,error_message,failed_at,id,raw_project_path,row_id,table_name holds nothing of a chat
+context v22_identity_rekey_map unrelated new_project_path,old_project_path,rekeyed_at holds nothing of a chat
+context workspace_members unrelated added_at,display_name,display_path,project_path,workspace_id holds nothing of a chat
+context workspaces unrelated created_at,id,name,share_categories,updated_at holds nothing of a chat
+sessions app_read_headers deleted harness,header,runner,session the chat's state, cleared with it
+sessions app_read_message_index deleted at_ms,harness,message_id,ordinal,runner,session the chat's state, cleared with it
+sessions app_read_messages deleted at_ms,harness,message_id,ordinal,row,runner,session the chat's state, cleared with it
+sessions head_murals deleted content_hash,harness,png,runner,session the chat's state, cleared with it
+sessions memory_contexts deleted context,harness,runner,session the chat's state, cleared with it
+sessions owner_command_answers unrelated answer,caller,principal,request_digest,request_id,stored_at,subject answers to owner commands, not keyed by a chat
+sessions sessions deleted harness,runner,session,state the chat's state, cleared with it
+sessions state_text_refs deleted harness,id,runner,session the chat's state, cleared with it
+sessions state_texts deleted id,text a text no remaining chat refers to goes with the chat
+sessions view_decisions deleted at_ms,harness,record,runner,session,view_version the chat's state, cleared with it
+# Historic leftovers: tables no current migration creates that real stores
+# carry from earlier plugin versions. A store may hold any of them or none;
+# regeneration keeps this section as it is.
+context mirror_memory_repair_state kept dirty,id,updated_at a singleton dirty-repair latch of an older mirror writer (created by context-authority.ts from b8c13169f3, 2026-07-23, until 9b3968653d); no chat data
+context recalls deleted created_at,original_content,session_id,tag_id originals of the chat's messages recalled by the first plugin versions (before this repository's extraction, 2026-03); chat text, deleted for the chat
+context session_notes deleted content,created_at,id,session_id the chat's notes as the first plugin versions kept them (storage-db.ts from f41ebbf11b, 2026-03-17, until bad700cedb, 2026-04-24; migration 1 moved them into notes and dropped the table, which later opens recreated empty); deleted for the chat
+context session_project_backfill_state kept completed_at,harness,holder_id,lease_expires_at,started_at,status a per-harness lease ledger of the 0.49 project backfill (session-project-backfill.ts from 67affbffeb, 2026-07-04); no chat data
+context smart_notes kept content,created_at,created_session_id,id,last_checked_at,project_path,ready_at,ready_reason,status,surface_condition,updated_at the old home of smart notes (storage-db.ts from 2c9230f707, 2026-03-30, until bad700cedb; migration 1 moved them into notes as type smart): project property, kept as smart notes in notes are, created_session_id left as it is

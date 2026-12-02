@@ -113,6 +113,10 @@ mod reach_tests;
 mod reconcile_tests;
 
 #[cfg(test)]
+#[path = "messages_statement_tests.rs"]
+mod statement_tests;
+
+#[cfg(test)]
 mod attribution_tests {
     use super::*;
     use cortexkit_role_compaction::part::{Part, ToolPart, ToolStatus};
@@ -583,8 +587,12 @@ fn insert(
 ) -> rusqlite::Result<bool> {
     let number = entry.ordinal as i64;
     let role = role_name(entry);
+    // Each statement is prepared once per connection and reused: preparing
+    // it anew for every message also compiles any trigger on its table,
+    // which made a bulk index several times slower while a retire's fence
+    // stood.
     let source_timing = crate::notice_cost_timing::span("search.source_insert");
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO message_history_source
             (session_id, message_id, message_ordinal, source_version, normalized_content_hash, role, harness, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -592,34 +600,40 @@ fn insert(
             message_ordinal = excluded.message_ordinal, source_version = excluded.source_version,
             normalized_content_hash = excluded.normalized_content_hash, role = excluded.role,
             updated_at = excluded.updated_at",
-        params![session, entry.mid, number, entry.digest.to_string(), content_hash(content), role, harness, now_ms()],
-    )?;
+    )?
+    .execute(params![session, entry.mid, number, entry.digest.to_string(), content_hash(content), role, harness, now_ms()])?;
     drop(source_timing);
     if content.is_empty() {
         return Ok(false);
     }
+    // A chat being deleted gets no new searchable text: the full-text table
+    // is virtual and cannot carry the store's fence trigger.
+    if crate::retire::fence::message_text_fenced(conn, session)? {
+        return Ok(false);
+    }
     let fts_timing = crate::notice_cost_timing::span("search.fts_insert");
-    conn.execute(
+    conn.prepare_cached(
         "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content)
          VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![session, number, entry.mid, role, content],
-    )?;
+    )?
+    .execute(params![session, number, entry.mid, role, content])?;
     drop(fts_timing);
     let _timing = crate::notice_cost_timing::span("search.rowid_insert");
     let rowid = conn.last_insert_rowid();
-    let mapped = conn.execute(
-        "INSERT INTO message_fts_rowid_map (session_id, message_ordinal, fts_rowid, message_time_ms)
-         VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id, message_ordinal) DO NOTHING",
-        params![session, number, rowid, entry.written_at as i64],
-    )?;
+    let mapped = conn
+        .prepare_cached(
+            "INSERT INTO message_fts_rowid_map (session_id, message_ordinal, fts_rowid, message_time_ms)
+             VALUES (?1, ?2, ?3, ?4) ON CONFLICT(session_id, message_ordinal) DO NOTHING",
+        )?
+        .execute(params![session, number, rowid, entry.written_at as i64])?;
     if mapped == 0 {
         // Unlike a paired append, replacing a map entry can leave its old
         // FTS row without a map entry.
-        conn.execute(
+        conn.prepare_cached(
             "UPDATE message_fts_rowid_map SET fts_rowid = ?3, message_time_ms = ?4
              WHERE session_id = ?1 AND message_ordinal = ?2",
-            params![session, number, rowid, entry.written_at as i64],
-        )?;
+        )?
+        .execute(params![session, number, rowid, entry.written_at as i64])?;
     }
     Ok(mapped == 0)
 }

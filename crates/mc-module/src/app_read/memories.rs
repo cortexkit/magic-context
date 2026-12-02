@@ -429,6 +429,13 @@ impl Replica {
                FROM memory_observations WHERE consumed_at IS NULL",
         );
         let mut binds: Vec<Sql> = Vec::new();
+        // A chat a retire holds is left out from the moment its delete is
+        // decided: its rows are still there until the delete reaches them.
+        let retired = self.retired_sessions();
+        if !retired.is_empty() {
+            sql.push_str(" AND session_id NOT IN (SELECT value FROM json_each(?))");
+            binds.push(Sql::Text(json!(retired).to_string()));
+        }
         if let Some(after) = after {
             sql.push_str(" AND (created_at < ? OR (created_at = ? AND id < ?))");
             binds.extend([after[0].clone(), after[0].clone(), after[1].clone()]);
@@ -478,13 +485,18 @@ impl Replica {
         let after = keyset.after(p, "i")?;
         let conn = self.context()?;
         // Applied and covered facts have left the queue; the other states
-        // still wait for a decision.
+        // still wait for a decision. A fact taken from a chat a retire holds
+        // is left out from the moment its delete is decided.
+        let retired = json!(self.retired_sessions()).to_string();
         let rows: Vec<(i64, String, String, String, i64, Option<String>)> = conn
             .prepare(
                 "SELECT id, content, category, state, fact_attempts, reason
                    FROM memory_pending_facts
                   WHERE project_path = ?1 AND state IN ('retryable', 'in_flight', 'decided_pending')
                     AND id > ?2
+                    AND (?4 = '[]' OR publication_id NOT IN (
+                         SELECT publication_id FROM memory_publications
+                          WHERE source_session_id IN (SELECT value FROM json_each(?4))))
                   ORDER BY id LIMIT ?3",
             )
             .and_then(|mut statement| {
@@ -498,7 +510,8 @@ impl Replica {
                                     _ => None,
                                 })
                                 .unwrap_or(0),
-                            limit as i64 + 1
+                            limit as i64 + 1,
+                            retired
                         ],
                         |row| {
                             Ok((
@@ -523,6 +536,18 @@ impl Replica {
             }
         }
         Ok(page.finish(&keyset, "facts"))
+    }
+}
+
+impl Replica {
+    /// The chat ids a retire holds, as the move Gate knows them; none
+    /// without the Gate.
+    fn retired_sessions(&self) -> Vec<String> {
+        self.apps
+            .attached
+            .as_ref()
+            .map(|attached| attached.gate.retired_sessions())
+            .unwrap_or_default()
     }
 }
 

@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
 
-use crate::{calibration, catalog, config, context_db, doctor, memory_profile};
+use crate::{calibration, catalog, config, context_db, doctor, memory_profile, retire};
 
 // Paths are relative to the crate. Take the bytes from the actual product
 // constants, not a second inclusion that could hide a change to those constants.
@@ -35,6 +35,10 @@ fn visit_embedded_text(mut visit: impl FnMut(&str, &str, &[u8])) {
     );
     entry!("testdata/context-schema.sql", context_db::FRESH_SCHEMA);
     entry!("doctor-manifest.json", doctor::MANIFEST);
+    entry!(
+        "testdata/retire-schema-inventory.txt",
+        retire::decide::SCHEMA_INVENTORY
+    );
     entry!("src/memory_profile/history.json", memory_profile::BUNDLED);
     entry!(
         "profiles/schema/mc-memory-profile-v1.schema.json",

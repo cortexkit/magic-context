@@ -1,8 +1,12 @@
-# mc-agent-data-samples-v3
+# mc-agent-data-samples-v4
 
-Same wire format as v2, from a ck-mc whose `context.db` is at schema version
-113. The new `history_stretches` table is not part of a moved session; the
-receiver cuts its installed summaries into stretches and writes its own texts.
+Same wire format as v3, from a ck-mc whose `context.db` is at schema version
+114. The tables that version adds for deleting a retired agent's chats
+(`session_agent`, `retire_chats`) are not part of a moved
+session; the receiver records a chat for its agent at its first Setup there.
+A chat whose data a retire is deleting or deleted is not moved: prepare
+refuses it `not_exportable` (`unavailable` while the retire is still
+deciding), and import refuses to install it over such a chat.
 
 These are JSON bodies accepted or produced by ck-mc's `agent-data/v1`
 participant, using `cortexkit-role-agent-data` 0.4.0. The two `describe` replies

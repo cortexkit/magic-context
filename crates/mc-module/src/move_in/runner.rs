@@ -41,6 +41,7 @@ pub(super) fn move_in(
             return Err("target_exists: destination already has runner state".into());
         }
         let plan = Plan::default();
+        plan.guard(&[session_id, &target.session]);
         // Validate every coordinate and destination before staging the first
         // batch, so named refusals leave both databases unchanged.
         let mut record = crate::move_renumber::plan_renumber(conn, source, session_id, &numbering, &plan, Some((&target.harness, &target.session)))?;
@@ -105,7 +106,7 @@ pub(super) fn move_in(
         "tag_checkpoint": tag_checkpoint, "cut": cut_mid,
         "view_version": view.version, "view_checksum": view.checksum, "moved_at": request.now,
     });
-    db.with_connection(|conn| {
+    let fenced = db.with_connection(|conn| {
         // The original plugin fence is deliberately not removed. Updating the
         // source-runner fence records its outgoing move and prevents a repeat.
         check_fences(conn, &from_fence, &to_fence, source, session_id)?;
@@ -118,6 +119,10 @@ pub(super) fn move_in(
             &progress,
         )?;
         move_batches::transaction(conn, "fence", |tx| {
+            super::refuse_retired(tx, session_id)?;
+            if target.session != session_id {
+                super::refuse_retired(tx, &target.session)?;
+            }
             for key in [&from_fence, &to_fence] {
                 tx.execute(
                     "INSERT OR REPLACE INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
@@ -127,7 +132,8 @@ pub(super) fn move_in(
             }
             Ok(())
         })
-    })?;
+    });
+    super::take_back_if_retired(store, target, fenced)?;
     Ok(Moved {
         view,
         tag_checkpoint,

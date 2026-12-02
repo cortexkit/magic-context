@@ -354,9 +354,10 @@ pub fn move_in(
         "view_checksum": view.checksum,
         "moved_at": request.now,
     });
-    db.with_connection(|conn| {
+    let fenced = db.with_connection(|conn| {
         verify_source_unchanged(conn, &key.session, source, &key.harness)?;
         crate::move_batches::transaction(conn, "fence", |tx| {
+            refuse_retired(tx, &key.session)?;
             for fence in &fences {
                 tx.execute(
                     "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
@@ -366,13 +367,48 @@ pub fn move_in(
             }
             Ok(())
         })
-    })?;
+    });
+    take_back_if_retired(store, key, fenced)?;
     Ok(Moved {
         view,
         tag_checkpoint,
         warnings,
         source_state_kept: None,
     })
+}
+
+/// The refusal [`refuse_retired`] gives.
+const SESSION_RETIRED: &str = "session_retired";
+
+/// Inside a move's last write, the one that commits it: refuse when a retire
+/// is deleting this chat id, deleted it, or parked its delete. A serving
+/// module may have decided the delete while this offline command ran, after
+/// the check made before it started; committing would leave the chat moved
+/// in over a delete.
+pub(super) fn refuse_retired(tx: &Connection, session: &str) -> Result<(), String> {
+    if crate::retire::rows::closed_chat(tx, session).map_err(|error| error.to_string())? {
+        return Err(format!(
+            "{SESSION_RETIRED}: {session} is being deleted or was deleted by a retire of its agent; the move is not committed and its saved state is taken back"
+        ));
+    }
+    Ok(())
+}
+
+/// After the last write: when it refused because the chat was retired, take
+/// back the `sessions.db` state the move saved, which the retire's delete
+/// may already have passed.
+pub(super) fn take_back_if_retired(
+    store: &Store,
+    key: &SessionRef,
+    fenced: Result<(), String>,
+) -> Result<(), String> {
+    match fenced {
+        Err(error) if error.starts_with(SESSION_RETIRED) => {
+            store.clear_session_counted(key)?;
+            Err(error)
+        }
+        other => other,
+    }
 }
 
 /// Move every session/harness table, including schema-discovered virtual
@@ -392,6 +428,7 @@ fn rekey(conn: &mut Connection, session: &str, from: &str, to: &str) -> Result<(
         return Ok(());
     }
     let plan = crate::move_batches::Plan::default();
+    plan.guard(&[session]);
     for table in crate::move_batches::session_tables(conn)? {
         let rows = crate::move_batches::harness_rows(conn, &table, session)?;
         let old = rows.iter().any(|(_, h)| h == from);

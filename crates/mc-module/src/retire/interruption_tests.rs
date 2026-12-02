@@ -1,0 +1,216 @@
+//! A retire cut off at any commit of `context.db`, or between the two
+//! stores, ends after a restart in the same store an uninterrupted retire
+//! leaves. From the second independent review's probes.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use cortexkit_role_compaction::read::SessionRef;
+use rusqlite::Connection;
+
+use super::fixture_tests::{dump, seed_session, GONE, HARNESS, OTHER};
+use super::support_tests::{keep_state, TestHost};
+use crate::retire::rows::{self, Role, Row};
+use crate::retire::Retire;
+
+/// The retired agent: the one the fixture's observations name.
+const OLD: &str = super::fixture_tests::AGENT;
+
+fn state(conn: &Connection) -> Option<String> {
+    rows::decided(conn, GONE).unwrap().map(|(state, _)| state)
+}
+
+fn fixture(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let conn = super::fixture_tests::store(dir);
+    assert!(seed_session(&conn, GONE, HARNESS, 2).is_empty());
+    assert!(seed_session(&conn, OTHER, HARNESS, 2).is_empty());
+    let key = SessionRef::new("runner", HARNESS, GONE);
+    rows::insert(
+        &conn,
+        &Row {
+            session: key,
+            agent_id: OLD.into(),
+            role: Role::Head,
+        },
+        1,
+    )
+    .unwrap();
+}
+
+fn host_seeding(dir: &std::path::Path, seed: bool) -> Arc<TestHost> {
+    let conn = Connection::open(dir.join("context.db")).unwrap();
+    let host = Arc::new(TestHost::new(conn, dir));
+    if seed {
+        keep_state(&host.store, &SessionRef::new("runner", HARNESS, GONE));
+        keep_state(&host.store, &SessionRef::new("runner", HARNESS, OTHER));
+    }
+    host
+}
+
+fn open_host(dir: &std::path::Path) -> Arc<TestHost> {
+    host_seeding(dir, false)
+}
+
+fn copy_fixture(base: &std::path::Path, dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::copy(base.join("context.db"), dir.join("context.db")).unwrap();
+    std::fs::copy(base.join("sessions.db"), dir.join("sessions.db")).unwrap();
+}
+
+fn normalize(map: &mut BTreeMap<String, Vec<String>>) {
+    // The retire's own records carry times; their state is asserted apart.
+    for table in crate::context_migrations::retire_114::TABLES {
+        map.remove(*table);
+    }
+    for table in ["replica_outbox", "replica_ids"] {
+        if let Some(rows) = map.get_mut(table) {
+            *rows = rows
+                .iter()
+                .map(|row| row.split(',').take(3).collect::<Vec<_>>().join(","))
+                .collect();
+            rows.sort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path().join("base");
+    fixture(&base);
+    drop(host_seeding(&base, true)); // checkpoint and close both fixture stores.
+
+    let reference_dir = root.path().join("reference");
+    copy_fixture(&base, &reference_dir);
+    let reference_host = open_host(&reference_dir);
+    let commits = Arc::new(AtomicUsize::new(0));
+    {
+        let count = Arc::clone(&commits);
+        let mut conn = reference_host.conn.lock().unwrap();
+        let _ = conn.commit_hook(Some(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            false
+        }));
+    }
+    let reference = Retire::new(
+        super::support_tests::nothing_listed(),
+        Arc::clone(&reference_host),
+    );
+    super::support_tests::delete_recorded(&reference, OLD).await;
+    let total = commits.load(Ordering::SeqCst);
+    {
+        let mut conn = reference_host.conn.lock().unwrap();
+        let _ = conn.commit_hook(None::<fn() -> bool>);
+    }
+    let key = SessionRef::new("runner", HARNESS, GONE);
+    assert_eq!(
+        state(&reference_host.conn.lock().unwrap()).as_deref(),
+        Some("deleted")
+    );
+    assert!(
+        total > 5,
+        "the fixture must cross many commits, got {total}"
+    );
+    let mut expected = dump(&reference_host.conn.lock().unwrap());
+    normalize(&mut expected);
+    drop(reference_host);
+
+    eprintln!("Retire interruption: {total} context.db commit boundaries");
+    for cut in 1..=total {
+        let dir = root.path().join(format!("cut-{cut}"));
+        copy_fixture(&base, &dir);
+        let host = open_host(&dir);
+        let seen = Arc::new(AtomicUsize::new(0));
+        {
+            let seen_hook = Arc::clone(&seen);
+            let mut conn = host.conn.lock().unwrap();
+            let _ = conn.commit_hook(Some(move || {
+                seen_hook.fetch_add(1, Ordering::SeqCst) + 1 == cut
+            }));
+        }
+        super::support_tests::delete_recorded(
+            &Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host)),
+            OLD,
+        )
+        .await;
+        {
+            let mut conn = host.conn.lock().unwrap();
+            let _ = conn.commit_hook(None::<fn() -> bool>);
+        }
+        let decided = state(&host.conn.lock().unwrap());
+        drop(host);
+        if decided.is_none() {
+            // The decision's own commit rolled back: nothing was decided, so
+            // a fresh round decides again rather than resume.
+            assert_eq!(cut, 1, "unexpected pre-delete rollback at {cut}");
+            continue;
+        }
+        assert_eq!(decided.as_deref(), Some("deleting"), "cut {cut}/{total}");
+
+        let restarted = open_host(&dir);
+        // host() adds no rows when they already exist; reopening is the process
+        // boundary. settle restores a missing trigger before resume writes.
+        {
+            let mut conn = restarted.conn.lock().unwrap();
+            crate::context_migrations::retire_114::settle(&mut conn).unwrap();
+        }
+        Retire::new(
+            super::support_tests::nothing_listed(),
+            Arc::clone(&restarted),
+        )
+        .resume()
+        .await;
+        assert_eq!(
+            state(&restarted.conn.lock().unwrap()).as_deref(),
+            Some("deleted"),
+            "cut {cut}"
+        );
+        assert!(restarted.store.memory_context(&key).is_none(), "cut {cut}");
+        let mut actual = dump(&restarted.conn.lock().unwrap());
+        normalize(&mut actual);
+        assert_eq!(actual, expected, "cut {cut}/{total}");
+    }
+}
+
+/// The explicit boundary after the last context.db commit and before the
+/// sessions.db clear, which a context commit hook cannot represent.
+#[tokio::test]
+async fn a_retire_cut_between_the_stores_resumes_and_clears_sessions_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = super::fixture_tests::store(dir.path());
+    assert!(seed_session(&conn, GONE, HARNESS, 1).is_empty());
+    let key = SessionRef::new("runner", HARNESS, GONE);
+    rows::insert(
+        &conn,
+        &Row {
+            session: key.clone(),
+            agent_id: OLD.into(),
+            role: Role::Head,
+        },
+        1,
+    )
+    .unwrap();
+    assert!(rows::begin_delete(&conn, GONE, OLD, 2).unwrap());
+    let mut conn = conn;
+    crate::retire::delete::delete_session(
+        &mut conn,
+        crate::retire::delete::Target {
+            session: GONE,
+            agent: OLD,
+        },
+    )
+    .unwrap();
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    keep_state(&host.store, &key);
+    assert!(host.store.memory_context(&key).is_some());
+    Retire::new(super::support_tests::nothing_listed(), Arc::clone(&host))
+        .resume()
+        .await;
+    assert!(host.store.memory_context(&key).is_none());
+    assert_eq!(
+        state(&host.conn.lock().unwrap()).as_deref(),
+        Some("deleted")
+    );
+}

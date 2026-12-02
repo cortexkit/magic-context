@@ -24,6 +24,12 @@ thread_local! {
     static CHECKPOINTS: RefCell<Vec<CheckpointSample>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Make the next commit of `phase` on this thread end as a process exit
+/// would, right after it is durable.
+pub(crate) fn exit_after_phase(phase: &'static str) {
+    CRASH_PHASE.with_borrow_mut(|wanted| *wanted = Some(phase));
+}
+
 pub(crate) fn checkpoint_target(default: i64) -> i64 {
     CHECKPOINT_TARGET.with_borrow(|target| target.unwrap_or(default))
 }
@@ -523,4 +529,36 @@ fn a_move_in_queues_nothing_to_send() {
     let db = ContextDb::open(&dir.path().join("context.db")).unwrap();
     let changed = db.with_connection(|conn| assert_changes_captured(conn, &before));
     assert!(changed.is_empty(), "{changed:?}");
+}
+
+/// A retire that started deleting the chat while this offline move ran is
+/// found inside the move's last write: the move is not committed (no
+/// fence), and the `sessions.db` state it saved is taken back.
+#[test]
+fn a_move_in_over_a_chat_a_retire_is_deleting_is_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = fixture(&dir.path().join("context.db"), 200, 2);
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO retire_chats (session, agent_id, state, state_at)
+             VALUES ('moving', 'agent-retired', 'deleting', 1)",
+            [],
+        )
+        .unwrap();
+    });
+    drop(db);
+    let request = request(200);
+    let refused = run(dir.path(), &request).unwrap_err();
+    assert!(refused.starts_with("session_retired"), "{refused}");
+    let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+    assert!(!store.has_rows(&request.session).unwrap());
+    let conn = Connection::open(dir.path().join("context.db")).unwrap();
+    let fences: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM schema_migrations_meta WHERE key LIKE '%moving%' AND value LIKE '%\"moved\"%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fences, 0);
 }

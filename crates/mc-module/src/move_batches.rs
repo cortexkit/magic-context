@@ -16,10 +16,17 @@ use std::cell::RefCell;
 
 mod checkpoints;
 mod fts;
+pub(crate) use checkpoints::Writer;
 /// How long one write transaction of the mover keeps adding work; the
 /// install's lock measurement reports it beside its transactions.
 #[cfg(all(test, feature = "context-db-timing"))]
 pub(crate) use checkpoints::WRITE_WINDOW;
+
+/// The mover's write window, for tests that hold other writers to it.
+#[cfg(test)]
+pub(crate) fn write_window() -> std::time::Duration {
+    checkpoints::WRITE_WINDOW
+}
 pub(crate) use fts::ordinal_update;
 
 const BATCH_WRITES: usize = 32;
@@ -27,12 +34,12 @@ const DISCOVERY_ROWS: usize = 512;
 
 // Tests can fix the write-loop clock; production always reads the real clock.
 #[cfg(not(test))]
-fn write_window_open(started: std::time::Instant) -> bool {
+pub(crate) fn write_window_open(started: std::time::Instant) -> bool {
     started.elapsed() < checkpoints::WRITE_WINDOW
 }
 
 #[cfg(test)]
-fn write_window_open(started: std::time::Instant) -> bool {
+pub(crate) fn write_window_open(started: std::time::Instant) -> bool {
     crate::move_in::tests::writer::write_window_open(started, checkpoints::WRITE_WINDOW)
 }
 
@@ -42,7 +49,10 @@ pub(crate) fn quoted(name: &str) -> String {
 
 /// Completed backfills provide an indexed session -> FTS rowid lookup. Older
 /// stores may contain unmapped rows: walk bounded rowid pages in autocommit
-/// mode, releasing each read snapshot before reading the next page.
+/// mode, releasing each read snapshot before reading the next page. Old
+/// stores also hold index rows with no chat id or no message id: a row with
+/// no chat id is no chat's and is passed over, and one with no message id is
+/// returned with an empty one, so neither stops a delete half way.
 pub(crate) fn message_rows(
     conn: &Connection,
     session: &str,
@@ -68,7 +78,10 @@ pub(crate) fn message_rows(
                 ORDER BY m.fts_rowid LIMIT {DISCOVERY_ROWS}"
                 ))?
                 .query_map(params![session, cursor], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    ))
                 })?
                 .collect::<Result<_, _>>()?;
             if rows.is_empty() {
@@ -84,7 +97,7 @@ pub(crate) fn message_rows(
     let mut cursor = i64::MIN;
     let mut relation = ">=";
     loop {
-        let rows: Vec<(i64, String, String)> = conn.prepare(&format!(
+        let rows: Vec<(i64, Option<String>, Option<String>)> = conn.prepare(&format!(
             "SELECT rowid, session_id, message_id FROM message_history_fts WHERE rowid {relation} ?1 ORDER BY rowid LIMIT {DISCOVERY_ROWS}"))?
             .query_map(params![cursor], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?.collect::<Result<_,_>>()?;
         if rows.is_empty() {
@@ -94,8 +107,8 @@ pub(crate) fn message_rows(
         relation = ">";
         found.extend(
             rows.into_iter()
-                .filter(|(_, owner, _)| owner == session)
-                .map(|(id, _, mid)| (id, mid)),
+                .filter(|(_, owner, _)| owner.as_deref() == Some(session))
+                .map(|(id, _, mid)| (id, mid.unwrap_or_default())),
         );
     }
     Ok(found)
@@ -175,9 +188,59 @@ struct Batch {
 pub(crate) struct Plan {
     phase: RefCell<String>,
     batches: RefCell<Vec<Batch>>,
+    /// The chat ids the plan moves rows out of or into.
+    guarded: RefCell<Vec<String>>,
+}
+
+/// The field of a plan's progress record naming the chat ids it re-keys
+/// ([`Plan::guard`]).
+const GUARD: &str = "retire_guard";
+
+/// Refuse to go on when a retire has closed one of the plan's chat ids, and
+/// tell a retire that a plan is at work: a plan re-keys rows of a chat id
+/// (out of it or into it), and a retire deletes everything under an id. If
+/// both ran at once, rows could leave a chat being deleted and escape the
+/// delete, or arrive in a closed id. Checked in the same transaction as each
+/// write of the plan, so SQLite orders it against the retire's decision
+/// transaction, which refuses while an unfinished plan names the id
+/// ([`crate::retire::rows::unfinished_plans`]).
+fn guard_check(tx: &Connection, guarded: &[String]) -> Result<(), String> {
+    for session in guarded {
+        if crate::retire::rows::closed_chat(tx, session).map_err(|e| e.to_string())? {
+            return Err(format!(
+                "session_retired: {session} was closed by a retire of its agent; nothing was moved"
+            ));
+        }
+    }
+    crate::retire::rows::bump_plan_epoch(tx).map_err(|e| e.to_string())
+}
+
+/// The chat ids a staged plan's record names.
+fn guarded_of(record: &Value) -> Vec<String> {
+    record[GUARD]
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl Plan {
+    /// Name the chat ids this plan moves rows out of or into: the source and
+    /// the destination. The plan is refused while a retire has closed one
+    /// of them ([`guard_check`]).
+    pub(crate) fn guard(&self, sessions: &[&str]) {
+        let mut guarded = self.guarded.borrow_mut();
+        for session in sessions {
+            if !session.trim().is_empty() && !guarded.iter().any(|known| known == session) {
+                guarded.push((*session).to_owned());
+            }
+        }
+    }
+
     pub(crate) fn phase(&self, phase: &str) {
         *self.phase.borrow_mut() = phase.into();
     }
@@ -227,14 +290,20 @@ impl Plan {
         mut record: Value,
     ) -> Result<(), String> {
         let batches = self.batches.into_inner();
+        let guarded = self.guarded.into_inner();
         let total = batches.len();
+        record[GUARD] = guarded.clone().into();
         record["state"] = "staging".into();
         record["batches"] = batches.len().into();
         record["next"] = 0.into();
         // An incomplete staging pass has changed no session rows and can be
         // rebuilt. Publish 'applying' only after every batch is durable.
         let mut writer = checkpoints::Writer::new(conn)?;
-        writer.transaction("stage/start", |tx| save(tx, key, &record))?;
+        writer.transaction("stage/start", |tx| {
+            guard_check(tx, &guarded)?;
+            crate::retire::rows::name_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+            save(tx, key, &record)
+        })?;
         let mut source = batches.into_iter().enumerate();
         let mut pending = std::collections::VecDeque::new();
         let mut staged = 0;
@@ -323,6 +392,7 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
     // A retry may follow a global schema migration. Saved absolute ordinals
     // are still valid, but their physical FTS update path must be revalidated.
     let ordinal_update = fts::ordinal_update(conn).map_err(|e| e.to_string())?;
+    let guarded = guarded_of(&progress);
     let mut writer = checkpoints::Writer::new(conn)?;
     let mut pending = std::collections::VecDeque::<(usize, Batch)>::new();
     let mut loaded = next;
@@ -342,6 +412,7 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
             if record(tx, key)?.as_ref() != Some(&expected) {
                 return Err("move_in_progress: another mover advanced the session; retry".into());
             }
+            guard_check(tx, &guarded)?;
             let started = std::time::Instant::now();
             let mut count = 0;
             while count < limit
@@ -379,7 +450,11 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
         next += completed;
     }
     progress["state"] = "done".into();
-    writer.transaction("finish", |tx| save(tx, key, &progress))?;
+    writer.transaction("finish", |tx| {
+        crate::retire::rows::unname_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+        crate::retire::rows::bump_plan_epoch(tx).map_err(|e| e.to_string())?;
+        save(tx, key, &progress)
+    })?;
     writer.finish()?;
     Ok(true)
 }

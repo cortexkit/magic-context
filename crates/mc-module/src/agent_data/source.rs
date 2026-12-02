@@ -190,6 +190,28 @@ async fn prepare_one<H: Host>(
     session: &SessionRef,
 ) -> Result<(Prepared, String), ErrorBody> {
     // 1. Stop the session's worker between two jobs, and check busy there.
+    // The chat id is claimed against a retire first, before anything of it
+    // is read, and stays claimed until the freeze makes the journal hold it:
+    // a retire and a move never both start on one chat. A chat id a retire
+    // holds is not moved: while it decides, ask again later; once its rows
+    // are being deleted or deleted, never.
+    let _claim = host
+        .journal()
+        .gate()
+        .claim_for_move(&session.session)
+        .map_err(|gated| match gated.code {
+            super::gate::SESSION_MOVING => unavailable(format!(
+                "{} is held while a retire of its agent decides about it; prepare again later",
+                label(session)
+            )),
+            _ => ErrorBody::new(
+                RefusalCode::NotExportable,
+                format!(
+                    "{} belonged to a retired agent and its data is deleted on this computer; it is not moved",
+                    label(session)
+                ),
+            ),
+        })?;
     let mut parked = park(host, r, session).await?;
     check_running(host, r, session, parked.as_ref())?;
     check_facts(db, r, session).await?;

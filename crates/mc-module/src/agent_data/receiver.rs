@@ -277,6 +277,11 @@ async fn stage_each<H: Host>(
             ));
         }
     }
+    for session in &sessions {
+        if let Some(refusal) = retired_refusal(host, session) {
+            return Err(refusal);
+        }
+    }
     {
         let contents = host.journal().contents().ok_or_else(journal_unreadable)?;
         for (r, session) in refs.iter().zip(&sessions) {
@@ -735,6 +740,10 @@ async fn prepare_install<H: Host>(
     for (one, (bytes, snapshot)) in staged.iter().zip(&snapshots) {
         let session = key(one);
         let r = Ref::new(&one.ref_kind, &one.reference);
+        // A retire may have closed the chat id since the import.
+        if let Some(refusal) = retired_refusal(host, &session) {
+            return Err(refusal);
+        }
         if host.historian_running(&session) {
             return Err(busy_refusal(
                 &r,
@@ -988,6 +997,27 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str, record: &Cut) -> Result<
         after,
         ..Done::reply(&EmptyReply::new())
     })
+}
+
+/// The refusal of a move that would install chat id `session` while a
+/// retire holds it here: while the retire decides, ask again later
+/// (`unavailable`); once its data is being deleted or deleted, the chat id is
+/// closed on this computer and the move fails.
+fn retired_refusal<H: Host>(host: &H, session: &SessionRef) -> Option<ErrorBody> {
+    use super::gate::Retired;
+    match host.journal().gate().retired(&session.session)? {
+        Retired::Deciding => Some(unavailable(format!(
+            "{} is held while a retire of its agent decides about it; import again later",
+            label(session)
+        ))),
+        Retired::Deleting | Retired::Deleted => Some(ErrorBody::with_participant_failed_detail(
+            ParticipantFailedDetail::new("retired: the chat id is closed on this computer"),
+            format!(
+                "{} belonged to a retired agent whose data was deleted on this computer; it cannot be moved here",
+                label(session)
+            ),
+        )),
+    }
 }
 
 fn key(one: &Prepared) -> SessionRef {

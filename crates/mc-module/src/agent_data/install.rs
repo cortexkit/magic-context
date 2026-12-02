@@ -34,6 +34,7 @@ pub fn key(cut: &str, harness: &str, session: &str) -> String {
 pub fn stage(conn: &mut Connection, incoming: &Snapshot, cut: &str) -> Result<(), String> {
     let steps = steps(conn, incoming, cut)?;
     let plan = Plan::default();
+    plan.guard(&[&incoming.header.session]);
     for step in &steps {
         plan.phase(&step.phase);
         let args: Vec<&dyn ToSql> = step.args.iter().map(|arg| arg as &dyn ToSql).collect();

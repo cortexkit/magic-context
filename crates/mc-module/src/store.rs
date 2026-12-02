@@ -760,6 +760,12 @@ impl Store {
     /// The store's memory of its last save and of the texts it wrote is
     /// dropped too, since both may name rows that are gone.
     pub fn clear_session(&self, key: &SessionRef) -> Result<(), String> {
+        self.clear_session_counted(key).map(|_| ())
+    }
+
+    /// [`Self::clear_session`], returning how many rows went.
+    pub(crate) fn clear_session_counted(&self, key: &SessionRef) -> Result<u64, String> {
+        let mut removed = 0u64;
         let mut saved = self.last_saved.lock().expect("last saved session state");
         let mut cached = self.text_cache.lock().expect("store text cache");
         let mut connection = self.lock();
@@ -778,22 +784,22 @@ impl Store {
             .map_err(|e| e.to_string())?;
         for table in session_tables(&transaction).map_err(|e| e.to_string())? {
             let quoted = table.replace('"', "\"\"");
-            transaction
+            removed += transaction
                 .execute(
                     &format!(
                         "DELETE FROM \"{quoted}\" WHERE runner=?1 AND harness=?2 AND session=?3"
                     ),
                     params![key.runner, key.harness, key.session],
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())? as u64;
         }
         for id in &retired {
-            transaction
+            removed += transaction
                 .execute(
                     "DELETE FROM state_texts WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM state_text_refs WHERE id=?1)",
                     [id],
                 )
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.to_string())? as u64;
         }
         transaction
             .commit()
@@ -802,7 +808,36 @@ impl Store {
             *saved = None;
         }
         *cached = Default::default();
-        Ok(())
+        Ok(removed)
+    }
+
+    /// The chats this store holds with chat id `session`, under any runner
+    /// and harness, in any per-session table: `(runner, harness)`.
+    /// The tables of this store that this build does not know, by exact name
+    /// ([`crate::retire::decide::unknown_tables_in`]).
+    pub(crate) fn unknown_tables(&self) -> Result<Vec<String>, String> {
+        crate::retire::decide::unknown_tables_in(&self.lock(), "sessions")
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn session_holders(&self, session: &str) -> Result<Vec<(String, String)>, String> {
+        let connection = self.lock();
+        let found = (|| {
+            let mut holders = BTreeSet::<(String, String)>::new();
+            for table in session_tables(&connection)? {
+                let quoted = table.replace('"', "\"\"");
+                let mut statement = connection.prepare_cached(&format!(
+                    "SELECT DISTINCT runner, harness FROM \"{quoted}\" WHERE session=?1"
+                ))?;
+                for holder in statement.query_map(params![session], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })? {
+                    holders.insert(holder?);
+                }
+            }
+            rusqlite::Result::Ok(holders.into_iter().collect::<Vec<_>>())
+        })();
+        found.map_err(|error: rusqlite::Error| error.to_string())
     }
 
     pub fn load(&self, key: &SessionRef) -> Option<Durable> {
@@ -1915,3 +1950,31 @@ mod tests {
 #[cfg(test)]
 #[path = "store_view_decisions_tests.rs"]
 mod view_decisions_tests;
+
+/// Remove the retire feature's mark (`agent_gone`) from every stored memory
+/// context in the `sessions.db` at `path`, as part of rolling `context.db`
+/// back from schema 114: a later 114 build then reads each context as
+/// resolved afresh. Returns how many contexts changed; a missing file
+/// changes nothing. Every program using the store must be stopped.
+pub fn rollback_agent_gone(path: &std::path::Path) -> Result<usize, String> {
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let conn = Connection::open(path).map_err(|error| error.to_string())?;
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'memory_contexts')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    if !has_table {
+        return Ok(0);
+    }
+    conn.execute(
+        "UPDATE memory_contexts SET context = json_remove(context, '$.agent_gone')
+          WHERE json_valid(context) AND json_type(context, '$.agent_gone') IS NOT NULL",
+        [],
+    )
+    .map_err(|error| error.to_string())
+}

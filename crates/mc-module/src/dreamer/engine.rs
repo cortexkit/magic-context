@@ -550,6 +550,15 @@ impl Engine {
                     .carrier_refused(gate.owner, gate.carrier)
                     .map(Gated::Refused),
             };
+            // A run that showed a model rows of a chat a retire deleted since
+            // must not store what it derived from them: its whole result is
+            // discarded, updates of existing memories included.
+            let stop = match stop {
+                Some(stop) => Some(stop),
+                None => crate::retire::fence::chat_closed_since(tx, gate.run_id)
+                    .map_err(|error| error.to_string())?
+                    .map(Gated::Refused),
+            };
             if let Some(stop) = stop {
                 *stopped.borrow_mut() = Some(stop);
                 return Err("the write was stopped before its commit".into());
@@ -2592,7 +2601,11 @@ fn begin_run(
     profile: &Profile,
 ) -> Result<i64, String> {
     match db.with_connection(|conn| {
-        store::start_run(conn, &due.owner, &due.task, kind, &profile.name, now_ms())
+        let run_id = store::start_run(conn, &due.owner, &due.task, kind, &profile.name, now_ms())?;
+        // Before the run reads anything: which chats a retire had already
+        // closed, so its write gate can tell one closed while it ran.
+        crate::retire::fence::mark_run(conn, run_id)?;
+        Ok::<_, rusqlite::Error>(run_id)
     }) {
         Ok(id) => {
             tell(db, &due.owner);
@@ -2784,3 +2797,7 @@ mod refused_tests;
 #[cfg(test)]
 #[path = "engine_planning_tests.rs"]
 mod planning_tests;
+
+#[cfg(test)]
+#[path = "engine_retire_tests.rs"]
+mod retire_tests;
