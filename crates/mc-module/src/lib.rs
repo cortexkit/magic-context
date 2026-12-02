@@ -17263,21 +17263,22 @@ fn ctx_reduce_ack_details(unknown: &[u64]) -> String {
 }
 
 fn ctx_reduce_reply(stamped_count: usize, self_stamp_count: usize) -> String {
-    let mut parts = Vec::new();
+    // When at least one tag was stamped, report only the count. A request names
+    // tags with ranges like "3-5,8", and such a range usually includes the tags
+    // of earlier ctx_reduce calls too, so repeating the self-call note on every
+    // success is noise. When nothing was stamped but the request named ctx_reduce
+    // calls, say so explicitly: those calls need no retry because they are
+    // cleaned up automatically.
     if stamped_count > 0 {
-        parts.push(format!(
+        return format!(
             "{stamped_count} tag{} stamped.",
             if stamped_count == 1 { "" } else { "s" }
-        ));
+        );
     }
     if self_stamp_count > 0 {
-        parts.push(if self_stamp_count == 1 {
-            "1 was a ctx_reduce call; leave those alone, they are cleaned up automatically.".to_owned()
-        } else {
-            format!("{self_stamp_count} were ctx_reduce calls; leave those alone, they are cleaned up automatically.")
-        });
+        return "Nothing stamped: ctx_reduce calls are cleaned up automatically.".to_owned();
     }
-    parts.join(" ")
+    String::new()
 }
 
 fn cached_tool_name_for_tag(
@@ -31480,15 +31481,12 @@ mod tests {
         );
 
         let ack = tool_text(call_facade(&handler, "ctx_reduce", json!({ "drop": "1,2,3" })).await);
-        assert_eq!(
-            ack,
-            "2 tags stamped. 1 was a ctx_reduce call; leave those alone, they are cleaned up automatically."
-        );
+        assert_eq!(ack, "2 tags stamped.");
         assert!(!ack.contains("§1§"), "{ack}");
         assert!(store.load_pending_agent_drops("ses").unwrap().is_empty());
         assert_eq!(
             tool_text(call_facade(&handler, "ctx_reduce", json!({ "drop": "1" })).await),
-            "1 was a ctx_reduce call; leave those alone, they are cleaned up automatically."
+            "Nothing stamped: ctx_reduce calls are cleaned up automatically."
         );
 
         let delivered = handler.handle_agent_drops_value(
@@ -31635,7 +31633,7 @@ mod tests {
             ],
         );
         let ack = tool_text(call_facade(&handler, "ctx_reduce", json!({"drop":"2,1,3"})).await);
-        assert_eq!(ack, "2 tags stamped. 1 was a ctx_reduce call; leave those alone, they are cleaned up automatically.");
+        assert_eq!(ack, "2 tags stamped.");
         assert!(store.load_pending_agent_drops("ses").unwrap().is_empty());
         let delivered = tool_body(handler.handle_agent_drops_value(7, json!({
             "method":"agent_drops.append", "session_id":"ses", "drop":"2,1,3", "command_id":"mixed-reply",
