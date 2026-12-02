@@ -524,3 +524,35 @@ fn a_move_in_queues_nothing_to_send() {
     let changed = db.with_connection(|conn| assert_changes_captured(conn, &before));
     assert!(changed.is_empty(), "{changed:?}");
 }
+
+/// A retire that started deleting the chat while this offline move ran is
+/// found inside the move's last write: the move is not committed (no
+/// fence), and the `sessions.db` state it saved is taken back.
+#[test]
+fn a_move_in_over_a_chat_a_retire_is_deleting_is_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = fixture(&dir.path().join("context.db"), 200, 2);
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO retire_chats (session, agent_id, state, state_at)
+             VALUES ('moving', 'agent-retired', 'deleting', 1)",
+            [],
+        )
+        .unwrap();
+    });
+    drop(db);
+    let request = request(200);
+    let refused = run(dir.path(), &request).unwrap_err();
+    assert!(refused.starts_with("session_retired"), "{refused}");
+    let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+    assert!(!store.has_rows(&request.session).unwrap());
+    let conn = Connection::open(dir.path().join("context.db")).unwrap();
+    let fences: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM schema_migrations_meta WHERE key LIKE '%moving%' AND value LIKE '%\"moved\"%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fences, 0);
+}

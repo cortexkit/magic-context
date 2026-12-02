@@ -207,7 +207,15 @@ fn trace(event: TraceEvent<'_>) {
                     && normalized
                         == format!("SELECT value FROM schema_migrations_meta WHERE key='{key}'")
             });
-            if !allowed_progress_read {
+            // The commit point also reads, by key, whether a retire closed
+            // the chat meanwhile (`move_in::refuse_retired`).
+            let allowed_retire_check = tx.phase == "fence"
+                && (normalized
+                    == "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')"
+                    || normalized.starts_with(
+                        "SELECT EXISTS(SELECT 1 FROM retire_chats WHERE session = 'moving' AND state IN",
+                    ));
+            if !allowed_progress_read && !allowed_retire_check {
                 state.errors.push(format!(
                     "{}: read inside write transaction: {sql}",
                     tx.phase
@@ -294,7 +302,8 @@ fn every_move_write_transaction_has_bounded_work_and_releases_the_lock() {
             }
             "stage/start" | "stage/ready" | "finish" | "fence" => {
                 assert_eq!(tx.statements, if tx.phase == "fence" { 2 } else { 1 });
-                assert_eq!(tx.reads, 0);
+                // The commit point's two key reads of the retire's record.
+                assert_eq!(tx.reads, if tx.phase == "fence" { 2 } else { 0 });
             }
             _ => {
                 assert_eq!(tx.applied, 1, "clock must be checked between applied units");
