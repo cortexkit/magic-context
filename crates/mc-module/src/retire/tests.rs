@@ -26,7 +26,7 @@ pub(crate) mod fixture_tests;
 #[path = "holders_tests.rs"]
 mod holders_tests;
 #[path = "index_option_tests.rs"]
-mod index_option_tests;
+pub(crate) mod index_option_tests;
 #[path = "inflight_tests.rs"]
 mod inflight_tests;
 #[path = "interruption_tests.rs"]

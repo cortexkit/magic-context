@@ -127,10 +127,16 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
     drop(reference_host);
 
     eprintln!("Retire interruption: {total} context.db commit boundaries");
-    for cut in (1..=total).filter(|cut| super::support_tests::cut_sampled(*cut)) {
+    let mut spent = super::index_option_tests::CutTimes::default();
+    for cut in 1..=total {
+        let at = std::time::Instant::now();
         let dir = root.path().join(format!("cut-{cut}"));
         copy_fixture(&base, &dir);
+        spent.copy += at.elapsed();
+        let at = std::time::Instant::now();
         let host = open_host(&dir);
+        spent.open += at.elapsed();
+        let at = std::time::Instant::now();
         let seen = Arc::new(AtomicUsize::new(0));
         {
             let seen_hook = Arc::clone(&seen);
@@ -150,6 +156,7 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
         }
         let decided = state(&host.conn.lock().unwrap());
         drop(host);
+        spent.cut += at.elapsed();
         if decided.is_none() {
             // The decision's own commit rolled back: nothing was decided, so
             // a fresh round decides again rather than resume.
@@ -163,7 +170,10 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
             seen.load(Ordering::SeqCst)
         );
 
+        let at = std::time::Instant::now();
         let restarted = open_host(&dir);
+        spent.open += at.elapsed();
+        let at = std::time::Instant::now();
         // host() adds no rows when they already exist; reopening is the process
         // boundary. settle restores a missing trigger before resume writes.
         {
@@ -176,6 +186,8 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
         )
         .resume()
         .await;
+        spent.resume += at.elapsed();
+        let at = std::time::Instant::now();
         assert_eq!(
             state(&restarted.conn.lock().unwrap()).as_deref(),
             Some("deleted"),
@@ -185,7 +197,9 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
         let mut actual = dump(&restarted.conn.lock().unwrap());
         normalize(&mut actual);
         assert_eq!(actual, expected, "cut {cut}/{total}");
+        spent.compare += at.elapsed();
     }
+    spent.print("interruption_tests", total);
 }
 
 /// The explicit boundary after the last context.db commit and before the

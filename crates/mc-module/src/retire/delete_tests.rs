@@ -211,8 +211,7 @@ fn a_delete_removes_the_chat_under_every_harness() {
 }
 
 /// A delete cut off after any of its write transactions, then run again,
-/// ends in exactly the state one uninterrupted run leaves. On Windows a
-/// fixed subset of the cuts runs (`support_tests::cut_sampled`).
+/// ends in exactly the state one uninterrupted run leaves.
 #[test]
 fn an_interrupted_delete_resumes_to_the_same_end_state() {
     // A fixed clock for the write loop, so every run makes the same commits.
@@ -234,20 +233,35 @@ fn an_interrupted_delete_resumes_to_the_same_end_state() {
     };
     let (transactions, expected) = total;
     assert!(transactions > 5, "{transactions}");
-    for cut in (1..transactions).filter(|cut| super::support_tests::cut_sampled(*cut)) {
+    let mut spent = super::index_option_tests::CutTimes::default();
+    for cut in 1..transactions {
+        let at = std::time::Instant::now();
         let copy = tempfile::tempdir().unwrap();
         std::fs::copy(&seeded_path, copy.path().join("context.db")).unwrap();
+        spent.copy += at.elapsed();
+        let at = std::time::Instant::now();
         let mut conn = Connection::open(copy.path().join("context.db")).unwrap();
+        spent.open += at.elapsed();
+        let at = std::time::Instant::now();
         interrupt::after(cut);
-        // Write groups adapt to measured time, so a run may need fewer
-        // transactions than the measuring one; a cut past its end is none.
-        if let Err(error) = delete_session(&mut conn, everything(HARNESS, GONE)) {
-            assert_eq!(error, "interrupted", "cut after {cut}");
-        }
+        // On the fixed clock every run makes the measuring run's commits, so
+        // each cut before the last lands inside the delete.
+        let cut_off = delete_session(&mut conn, everything(HARNESS, GONE));
         interrupt::clear();
+        assert_eq!(
+            cut_off.err().as_deref(),
+            Some("interrupted"),
+            "cut after {cut}"
+        );
+        spent.cut += at.elapsed();
+        let at = std::time::Instant::now();
         drop(conn);
         let mut conn = Connection::open(copy.path().join("context.db")).unwrap();
+        spent.open += at.elapsed();
+        let at = std::time::Instant::now();
         delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
+        spent.resume += at.elapsed();
+        let at = std::time::Instant::now();
         let mut after = dump(&conn);
         let mut expected = expected.clone();
         // The outbox records when each change was captured; compare what.
@@ -268,7 +282,9 @@ fn an_interrupted_delete_resumes_to_the_same_end_state() {
             }
         }
         assert_eq!(after, expected, "cut after {cut} of {transactions}");
+        spent.compare += at.elapsed();
     }
+    spent.print("delete_tests", transactions - 1);
 }
 
 #[test]
