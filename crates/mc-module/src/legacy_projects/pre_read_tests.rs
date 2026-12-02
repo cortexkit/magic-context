@@ -316,3 +316,34 @@ fn fleet_join_measure_pre_read_cost_on_a_warm_store() {
         println!("pre-read {reading}: {timing:?}");
     }
 }
+
+/// The same comparison on a store larger than the connection's page cache,
+/// opened fresh for each run, so that the move starts with nothing of the
+/// store in SQLite's cache. The copy just written is still in the operating
+/// system's file cache; no run here waits on the disk.
+#[test]
+#[ignore = "timed move on a store larger than the page cache, with and without the pre-read; run explicitly"]
+fn fleet_join_measure_pre_read_cost_on_a_cold_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let seeded = seeded(dir.path());
+    let mut stamp = join("pj-old-memories");
+    for old in ["pj-old-journal", "pj-old-big", "pj-old-commits"] {
+        stamp.id_changes.push(IdChange {
+            kind: Kind::Project,
+            old_id: old.into(),
+            new_id: NEW.into(),
+        });
+    }
+    for (round, reading) in [false, true, false, true].into_iter().enumerate() {
+        let path = dir.path().join(format!("cold-{round}.db"));
+        std::fs::copy(&seeded, &path).unwrap();
+        let db = ContextDb::open(&path).unwrap();
+        let timing = if reading {
+            joins::apply(&db, &stamp)
+        } else {
+            joins::apply_without_pre_read(&db, &stamp)
+        }
+        .unwrap();
+        println!("cold store, pre-read {reading}: {timing:?}");
+    }
+}
