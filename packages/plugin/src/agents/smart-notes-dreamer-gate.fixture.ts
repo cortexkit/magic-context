@@ -5,7 +5,8 @@
  * setting the ctx_* tool list depends on. `renderToolSurfaces` renders the
  * OpenCode 1 registry and the OpenCode 2 registration plus per-request rewrite
  * for one parsed config and returns, per host, a short digest of ctx_note and
- * one of every other tool together.
+ * one of every other legacy registration together. New dreamer-only tools
+ * have separate digests after checking that the primary request omits them.
  *
  * The committed golden (`smart-notes-dreamer-gate.golden.json`) holds these
  * digests as produced by the code before the dreamer gate existed, so the test
@@ -20,7 +21,11 @@ import type { MagicContextPluginConfig } from "../config";
 import { createToolRegistry } from "../plugin/tool-registry";
 import { createPromptSurfaceRuntime } from "../shared/prompt-surface-runtime";
 import type { Database } from "../shared/sqlite";
-import { applyV2PromptSurfaceTools } from "../v2/hooks/context";
+import {
+    CTX_MEMORY_LIST_TOOL_NAME,
+    DREAMER_ONLY_MEMORY_TOOL_NAMES,
+} from "../tools/ctx-memory/constants";
+import { applyV2PromptSurfaceTools, removeDreamerOnlyTools } from "../v2/hooks/context";
 import { registerTools } from "../v2/hooks/tools";
 
 export const GATE_CASE_COUNT = 240;
@@ -79,7 +84,7 @@ export function gateCases(): Record<string, unknown>[] {
 const shortDigest = (value: unknown) =>
     createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 16);
 
-/** `note` digests ctx_note's { description, schema }; `other` digests every other tool. */
+/** `note` digests ctx_note's { description, schema }; `other` digests the other legacy registrations. */
 export interface HostDigests {
     note: string;
     other: string;
@@ -90,6 +95,8 @@ export interface ToolSurfaceDigests {
     oc1: HostDigests;
     /** OpenCode 2 registration after the per-request description rewrite. */
     oc2: HostDigests;
+    /** Dreamer-only tools added after the original OpenCode 2 registration capture. */
+    oc2DreamerOnly: Record<string, string>;
     /** Full text per host, kept out of the golden; used for content checks. */
     text: { oc1: string; oc2: string };
 }
@@ -158,6 +165,21 @@ export async function renderToolSurfaces(args: {
             .sort()
             .map((name) => [name, draft.tools[name]]),
     );
+    const primaryDraft = { ...draft, tools: { ...draft.tools } };
+    removeDreamerOnlyTools(primaryDraft as never);
+    const legacyOc2 = { ...oc2Surfaces };
+    const oc2DreamerOnly: Record<string, string> = {};
+    for (const name of DREAMER_ONLY_MEMORY_TOOL_NAMES) {
+        if (Object.hasOwn(primaryDraft.tools, name)) {
+            throw new Error(
+                `OpenCode 2 exposes the dreamer-only tool ${name} to the primary agent`,
+            );
+        }
+        // The original golden measured registrations and already included the list tool.
+        if (name === CTX_MEMORY_LIST_TOOL_NAME || !Object.hasOwn(oc2Surfaces, name)) continue;
+        oc2DreamerOnly[name] = shortDigest(oc2Surfaces[name]);
+        delete legacyOc2[name];
+    }
 
     const digests = (surfaces: Record<string, unknown>): HostDigests => {
         const { ctx_note: note, ...other } = surfaces;
@@ -165,7 +187,8 @@ export async function renderToolSurfaces(args: {
     };
     return {
         oc1: digests(oc1Surfaces),
-        oc2: digests(oc2Surfaces),
+        oc2: digests(legacyOc2),
+        oc2DreamerOnly,
         text: { oc1: JSON.stringify(oc1Surfaces), oc2: JSON.stringify(oc2Surfaces) },
     };
 }
