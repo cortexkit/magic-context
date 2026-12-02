@@ -6,6 +6,7 @@ source scripts/ci/rust-windows-record.sh
 source scripts/ci/rust-windows-lib-common.sh
 mode=${1:?expected default or live feature set}
 parts=${MC_WINDOWS_LIB_PARTS:?missing library part count}
+exclude_cargo=$(windows_lib_inventory --without-cargo-tests)
 windows_features "$mode"
 workspace=$(windows_lib_path)
 export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
@@ -41,7 +42,7 @@ archive_list() {
 }
 record discover-all archive_list all
 for ((part = 1; part <= parts; part++)); do
-    record "discover-lib-$part" archive_list "lib-$part" --partition "hash:$part/$parts"
+    record "discover-lib-$part" archive_list "lib-$part" -E "$exclude_cargo" --partition "hash:$part/$parts"
 done
 record verify-inventory bounded 2m "$python" scripts/ci/rust-windows-lib-inventory.py "$archive" "$parts"
 cat "$logs/verify-inventory.log"

@@ -1,21 +1,44 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-logs=target/windows-rust-logs
-source "$(dirname -- "${BASH_SOURCE[0]}")/rust-windows-record.sh"
 mode=${1:?expected default or live feature set}
-lane=${2:?expected non-lib or scenarios lane}
-windows_features "$mode"
+lane=${2:?expected non-lib, scenarios or cargo-lib lane}
+logs=target/windows-rust-logs
 case "$lane" in
     non-lib|scenarios) ;;
-    *) printf 'Expected non-lib or scenarios lane, got %s.\n' "$lane" >&2; exit 2 ;;
+    cargo-lib) logs+=/cargo-lib ;;
+    *) printf 'Expected non-lib, scenarios or cargo-lib lane, got %s.\n' "$lane" >&2; exit 2 ;;
 esac
+source "$(dirname -- "${BASH_SOURCE[0]}")/rust-windows-record.sh"
+windows_features "$mode"
 
 test_module_binary() {
     local label=$1 limit=$2
     shift 2
     record "module-$mode-test-$label" bounded "$limit" cargo test --locked -p mc-module \
         "${features[@]}" "$@" --no-fail-fast -- --nocapture
+}
+
+test_cargo_dependent_lib() {
+    source scripts/ci/rust-windows-lib-common.sh
+    local names test_name label output index=0
+    names=$(windows_lib_inventory --cargo-tests) || return
+    while IFS= read -r test_name; do
+        index=$((index + 1))
+        label=cargo-test-$index
+        record "$label" bounded 14m cargo test --locked -p mc-module --lib \
+            "${features[@]}" -- --exact "$test_name"
+        output=$logs/$label.log
+        if [[ $(grep -Ec '^running [0-9]+ tests?[[:space:]]*$' "$output") != 1 ||
+              $(grep -Ec '^running 1 test[[:space:]]*$' "$output") != 1 ||
+              $(tr -d '\r' < "$output" | grep -Fxc "test $test_name ... ok") != 1 ]]; then
+            cat "$output"
+            printf 'Expected exactly one successful execution of %s.\n' "$test_name" >&2
+            status=1
+        else
+            printf 'Ran exactly one Cargo-dependent library test: %s\n' "$test_name"
+        fi
+    done <<< "$names"
 }
 
 record toolchain toolchain
@@ -28,6 +51,10 @@ if [[ $mode == default && $lane == non-lib ]]; then
 fi
 
 start_windows_home "$MC_WINDOWS_TARGET"
+if [[ $lane == cargo-lib ]]; then
+    test_cargo_dependent_lib
+    finish_windows_home "$status"
+fi
 if [[ $lane == scenarios ]]; then
     record "module-$mode-test-compile" bounded 20m cargo test --locked -p mc-module \
         "${features[@]}" --no-run --test scenarios
@@ -45,8 +72,8 @@ for test_file in crates/mc-module/tests/*.rs; do
     integration_targets+=("$test_name")
     integration_args+=(--test "$test_name")
 done
-# Cargo's unqualified --no-run would also link the libtest executable. The
-# archive jobs are the only jobs that build it.
+# Limit this compile to the binary and integration targets. The separate
+# Cargo-dependent library step links libtest only for its exact filters.
 record "module-$mode-test-compile" bounded 20m cargo test --locked -p mc-module \
     "${features[@]}" --no-run --bin ck-mc "${integration_args[@]}"
 

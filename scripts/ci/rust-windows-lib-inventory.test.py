@@ -60,6 +60,18 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ignored-test policy differs"):
             check(self.directory, 2)
 
+    def test_hash_parts_and_cargo_lane_must_form_an_exact_disjoint_inventory(self):
+        self.write_selection("lib-1", {"probe"})
+        self.write_selection("lib-2", {"b"})
+        check(self.directory, 2, cargo_tests=["a"])
+        self.assertNotIn("a\n", (self.directory / "lib-1-names.txt").read_text())
+        for name in ("absent", "probe"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "missing or ignored: " + name):
+                check(self.directory, 2, cargo_tests=[name])
+        self.write_selection("lib-1", {"a", "probe"})
+        with self.assertRaisesRegex(ValueError, "missing, duplicated or changed"):
+            check(self.directory, 2, cargo_tests=["a"])
+
     def test_removed_test_invalidates_its_override(self):
         profile = {"slow-timeout": {"period": "60s", "terminate-after": 4},
                    "overrides": [{"filter": "test(=a) | test(=renamed)"}]}
@@ -107,6 +119,27 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("0 of 4 parts passed", summary.read_text(encoding="utf-8"))
 
+    def test_summary_names_missing_cargo_test_even_when_all_parts_pass(self):
+        script = Path(__file__).with_name("rust-windows-lib-summary.py")
+        jobs = []
+        for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
+            for mode in ("default", "live"):
+                key = f"Rust (Windows {target} {mode}"
+                jobs.append({"name": key + " lib part 1)", "conclusion": "success",
+                             "steps": [{"name": "Run lib partition", "conclusion": "success"}]})
+                if (target, mode) != ("x86_64-pc-windows-msvc", "live"):
+                    jobs.append({"name": key + " non-lib)",
+                                 "steps": [{"name": "Run Cargo-dependent library tests", "conclusion": "success"}]})
+        with tempfile.TemporaryDirectory() as scratch:
+            summary = Path(scratch) / "summary.md"
+            result = subprocess.run([sys.executable, str(script), "1"], input=json.dumps([{"jobs": jobs}]),
+                                    env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary)}, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            text = summary.read_text(encoding="utf-8")
+            self.assertIn("4 of 4 parts passed", text)
+            for name in inventory["windows_cargo_tests"]():
+                self.assertIn(f"x86_64-pc-windows-msvc | live | {name} | not run", text)
+
     def test_summary_reports_install_failure_as_setup(self):
         script = Path(__file__).with_name("rust-windows-lib-summary.py")
         producer = "Rust (Windows x86_64-pc-windows-msvc default lib archive)"
@@ -134,6 +167,14 @@ class MeasurementTests(unittest.TestCase):
         self.assertIn("ordinary | 600.2 | 600 | TIMEOUT", text)
         self.assertIn("unfinished | — | — | running at cutoff", text)
         self.assertIn("raise the limit in .config/nextest.toml if the test is not hung", text)
+
+    def test_summary_cites_part_logs_for_test_failures_not_timeouts(self):
+        profile = {"slow-timeout": {"period": "60s", "terminate-after": 10}, "overrides": []}
+        failures = [("x64", "live", "1", "assertion_failure", "208.144", "FAIL")]
+        text = "\n".join(summary_script["failure_table"](failures, profile))
+        self.assertIn("assertion_failure | 208.144 | — | FAIL", text)
+        self.assertIn("`lib-run.log` or `junit.xml`", text)
+        self.assertNotIn("raise the limit", text)
 
 
 def windows_fixture(root, scratch):
@@ -248,6 +289,30 @@ class FreshCheckoutTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("cargo-nextest.exe: FAILED", log.read_text())
                 self.assertFalse((checkout / "nextest-ran").exists())
+
+    def test_cargo_lane_requires_exactly_one_completed_named_test(self):
+        root = Path(__file__).resolve().parents[2]
+        for outcome in ("one", "zero", "two", "wrong-name"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as scratch:
+                checkout, env, stub = windows_fixture(root, Path(scratch))
+                stub("cargo", '''if [[ $* == -Vv ]]; then printf 'cargo 1.100.1\\n'; exit 0; fi
+[[ $* == 'test --locked -p mc-module --lib --features agent-data,managed-settings,memory-replica -- --exact '* ]]
+case "$TEST_OUTCOME" in
+    one) printf 'running 1 test\\ntest %s ... ok\\n' "${!#}" ;;
+    zero) printf 'running 0 tests\\n' ;;
+    two) printf 'running 2 tests\\ntest %s ... ok\\ntest different ... ok\\n' "${!#}" ;;
+    wrong-name) printf 'running 1 test\\ntest different ... ok\\n' ;;
+esac
+''')
+                result = subprocess.run(["bash", "scripts/ci/rust-windows-build-and-test.sh", "live", "cargo-lib"],
+                                        cwd=checkout, env={**env, "TEST_OUTCOME": outcome}, capture_output=True, text=True)
+                for name in inventory["windows_cargo_tests"]():
+                    if outcome == "one":
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn(f"Ran exactly one Cargo-dependent library test: {name}", result.stdout)
+                    else:
+                        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                        self.assertIn(f"Expected exactly one successful execution of {name}", result.stderr)
 
     def test_integration_lanes_execute_each_target_once(self):
         root = Path(__file__).resolve().parents[2]

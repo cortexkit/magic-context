@@ -1,0 +1,3 @@
+# The log manifest generator invokes `cargo metadata` at runtime.
+# `doctor::tests::doctor_manifest_is_current` also uses it but is Unix-only.
+log_manifest_tests::every_production_log_has_a_manifest_template

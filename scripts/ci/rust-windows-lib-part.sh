@@ -12,6 +12,7 @@ workspace=$(windows_lib_path)
 export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
 
 windows_lib_remove_compilers
+exclude_cargo=$(windows_lib_inventory --without-cargo-tests)
 record verify-archive verify_windows_lib_archive
 if (( status != 0 )); then cat "$logs/verify-archive.log"; exit "$status"; fi
 if [[ ! -s $archive/lib-$part-names.txt || ! -s $archive/cargo-ignored.txt ]]; then
@@ -28,5 +29,5 @@ extract_to=$(windows_lib_extract_path)
 record lib-run bounded "${bounded_minutes}m" "$nextest" nextest run --archive-file "$archive/archive.tar.zst" \
     --workspace-remap "$workspace" --extract-to "$extract_to" \
     --profile ci-windows --no-fail-fast --verbose --color never --show-progress none \
-    --partition "hash:$part/$parts"
+    -E "$exclude_cargo" --partition "hash:$part/$parts"
 finish_windows_home "$status"
