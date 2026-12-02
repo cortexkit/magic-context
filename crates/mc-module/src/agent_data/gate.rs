@@ -210,6 +210,21 @@ impl Gate {
         moved.map_or(Ok(()), Err)
     }
 
+    /// Every chat id a retire holds (deciding, being deleted, deleted or
+    /// parked), for a read that lists rows of many chats: it leaves them
+    /// out. Empty, without a lock, while nobody is retired.
+    pub fn retired_sessions(&self) -> Vec<String> {
+        if !self.any_retired.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        self.retired
+            .read()
+            .expect("agent-data gate")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     /// Whether a retire holds chat id `session`.
     pub fn retired(&self, session: &str) -> Option<Retired> {
         if !self.any_retired.load(Ordering::Acquire) {

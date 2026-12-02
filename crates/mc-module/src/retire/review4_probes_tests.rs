@@ -14,13 +14,28 @@ use std::time::Duration;
 
 use cortexkit_role_compaction::part::{Part, PartBody};
 use cortexkit_role_compaction::read::{Entry, Role as MsgRole, SessionRef};
+use cortexkit_role_compaction::read::{Head, ReadPage, ReadRequest};
+use cortexkit_role_compaction::rules::{EditCost, ProviderRules, SignedParts};
+use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
+use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
+use cortexkit_role_llm_runner::run::{RunResult, RunResultRequest};
+use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
+use cortexkit_role_routing::report::ReportRequest;
+use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
 use rusqlite::params;
+use serde_json::json;
 
-use super::fixture_tests::{seed_session, store, AGENT, GONE, HARNESS};
+use super::fixture_tests::{seed_session, store, AGENT, GONE, HARNESS, PROJECT};
 use super::support_tests::{keep_state, TestHost};
+use crate::client::{Child, ClientError, RunnerClient};
 use crate::context_db::ContextDb;
+use crate::module::Module;
+use crate::pass::Settings;
 use crate::retire::rows::{self, Role, Row};
 use crate::retire::Retire;
+use crate::route::{Project, Route};
+use crate::routing::{self, Router};
+use crate::store::Store;
 
 const RUNNER: &str = "thalamus-harness";
 
@@ -321,5 +336,124 @@ fn review4_message_indexer_makes_zero_retire_sql_writes_when_nobody_is_retired()
         retire_updates.load(Ordering::SeqCst),
         0,
         "the message indexer wrote to retire_chats while nobody is retired"
+    );
+}
+
+/// Probe 10: the two app reads that list observations and facts leave out
+/// a chat from the moment its delete is decided, while its rows are still
+/// there to read.
+#[tokio::test]
+async fn review4_chat_being_deleted_is_left_out_of_observations_page_and_facts_page() {
+    #[derive(Clone, Default)]
+    struct IdleRunner;
+    impl RunnerClient for IdleRunner {
+        async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
+            Ok(ReadPage::new(vec![], Head::new()))
+        }
+        async fn apply_view(
+            &self,
+            _: &SessionRef,
+            _: ApplyViewRequest,
+        ) -> Result<ApplyViewAnswer, ClientError> {
+            Ok(ApplyViewAnswer::Accepted)
+        }
+        async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
+            Ok(AppliedViewAnswer::default())
+        }
+        async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
+            Err(ClientError::new("unused"))
+        }
+        async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
+            Err(ClientError::new("unused"))
+        }
+        async fn child_result(
+            &self,
+            _: &Child,
+            _: RunResultRequest,
+        ) -> Result<RunResult, ClientError> {
+            Err(ClientError::new("unused"))
+        }
+    }
+    impl Router for IdleRunner {
+        async fn select(&self, _: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
+            unreachable!()
+        }
+        async fn report(&self, _: ReportRequest) {}
+    }
+
+    const OBS_SECRET: &str = "zqdeleting_obs_secretzq";
+    const FACT_SECRET: &str = "zqdeleting_fact_secretzq";
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx_path = dir.path().join("context.db");
+    let ses_path = dir.path().join("sessions.db");
+    {
+        let db = ContextDb::create_for_tests(&ctx_path).unwrap();
+        db.with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO memory_observations (content, session_id, agent_id, project_id, created_at, consumed_at)
+                 VALUES (?1, ?2, ?3, ?4, 10, NULL)",
+                params![OBS_SECRET, GONE, AGENT, PROJECT],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memory_publications (publication_id, project_path, source_session_id, commit_order, committed_at)
+                 VALUES ('pub-del', ?1, ?2, 1, 10)",
+                params![PROJECT, GONE],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO memory_pending_facts (project_path, publication_id, fact_index, category, content, state)
+                 VALUES (?1, 'pub-del', 0, 'naming', ?2, 'retryable')",
+                params![PROJECT, FACT_SECRET],
+            )
+            .unwrap();
+            assert!(rows::begin_delete(conn, GONE, AGENT, 20).unwrap());
+        });
+    }
+
+    let module = Module::new(
+        IdleRunner,
+        Settings::default(),
+        Some(ContextDb::open(&ctx_path).unwrap()),
+        Some(Store::open(&ses_path).unwrap()),
+    );
+    assert_eq!(module.hold_closed_chats().unwrap(), 1);
+    module
+        .setup(
+            Route {
+                session: SessionRef::new(RUNNER, HARNESS, "ses_live_sibling"),
+                project: Some(Project {
+                    id: PROJECT.into(),
+                    root: "/work/proj".into(),
+                }),
+                workdir: Some("/work/proj".into()),
+                agent_id: Some("agent-live".into()),
+            },
+            SetupRequest::new(
+                "head",
+                ModelRef::new("anthropic", "claude-opus-5-5"),
+                200_000,
+                16_000,
+                ProviderRules::new(SignedParts::None, EditCost::Suffix),
+                vec![],
+                1,
+            ),
+        )
+        .unwrap();
+
+    let obs = module
+        .app_request("observations.page", json!({}))
+        .await
+        .unwrap()
+        .to_string();
+    let facts = module
+        .app_request("facts.page", json!({"project": PROJECT}))
+        .await
+        .unwrap()
+        .to_string();
+    assert!(
+        !obs.contains(OBS_SECRET) && !facts.contains(FACT_SECRET),
+        "app reads exposed a deleting chat's observations/facts: obs={obs}, facts={facts}"
     );
 }
