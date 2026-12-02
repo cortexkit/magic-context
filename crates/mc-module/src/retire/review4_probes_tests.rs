@@ -3,8 +3,8 @@
 //! Probes 1 to 4 tested code that no longer exists (the module following
 //! merges, reading the fleet's list of gone agents, and drawing ownership
 //! from its own rows). Each keeps its scenario and asserts what the
-//! decision on Entorhinal's list does with it now. Probes 5 to 13 are the
-//! reviewer's fixtures.
+//! decision on Entorhinal's list does with it now. The others are the
+//! reviewer's fixtures, adapted only where they called removed code.
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
@@ -455,5 +455,175 @@ async fn review4_chat_being_deleted_is_left_out_of_observations_page_and_facts_p
     assert!(
         !obs.contains(OBS_SECRET) && !facts.contains(FACT_SECRET),
         "app reads exposed a deleting chat's observations/facts: obs={obs}, facts={facts}"
+    );
+}
+
+/// The live agent's chat [`GONE`] on a store that also holds another chat,
+/// with the given reads of Entorhinal's list in order.
+fn listed_store(
+    dir: &std::path::Path,
+    reads: Vec<crate::retire::listing::Listing>,
+) -> (Tested, Arc<TestHost>) {
+    let conn = store(dir);
+    assert!(seed_session(&conn, GONE, HARNESS, 2).is_empty());
+    stamp(&conn, RUNNER, HARNESS, GONE, "agent-live");
+    let host = Arc::new(TestHost::new(conn, dir));
+    keep_state(&host.store, &SessionRef::new(RUNNER, HARNESS, GONE));
+    (
+        Retire::new(
+            super::support_tests::Listed::with(reads),
+            Arc::clone(&host),
+        ),
+        host,
+    )
+}
+
+fn summaries(host: &TestHost) -> i64 {
+    host.conn
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM compartments WHERE session_id = ?1",
+            [GONE],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// Probe 1: one wrong answer about a live agent once deleted its chat a
+/// minute later. Now one read that wrongly lists a live agent's chat
+/// deletes nothing: the next read no longer lists it, the sighting is
+/// forgotten, and no record is ever changed.
+#[tokio::test(start_paused = true)]
+async fn review4_single_stale_merged_answer_does_not_delete_a_live_agents_chat() {
+    use super::support_tests::{complete, opened};
+    let dir = tempfile::tempdir().unwrap();
+    let (retire, host) = listed_store(
+        dir.path(),
+        vec![
+            complete(vec![opened("agent-retired", "agent-live", HARNESS, GONE)], true),
+            complete(Vec::new(), true),
+        ],
+    );
+    for _ in 0..4 {
+        retire.check().await;
+        tokio::time::advance(crate::retire::REPEAT_AFTER).await;
+    }
+    assert_eq!(summaries(&host), 2);
+    let conn = host.conn.lock().unwrap();
+    assert_eq!(rows::decided(&conn, GONE).unwrap(), None);
+    assert_eq!(
+        rows::stamps(&conn, GONE).unwrap(),
+        [(RUNNER.to_owned(), HARNESS.to_owned(), "agent-live".to_owned())]
+    );
+}
+
+/// Probe 2: a chat first named in a later read was deleted at once when
+/// another chat's proof was already a minute old. Now each chat needs its
+/// own two reads a minute apart.
+#[tokio::test(start_paused = true)]
+async fn review4_single_merged_answer_in_second_check_does_not_delete_in_zero_seconds() {
+    use super::support_tests::{complete, opened};
+    let dir = tempfile::tempdir().unwrap();
+    let first = opened("agent-retired", "agent-retired", HARNESS, "ses_first");
+    let late = opened("agent-retired", "agent-live", HARNESS, GONE);
+    let (retire, host) = listed_store(
+        dir.path(),
+        vec![
+            complete(vec![first.clone()], true),
+            complete(vec![first.clone(), late.clone()], true),
+            complete(vec![first, late], true),
+        ],
+    );
+    retire.check().await;
+    tokio::time::advance(crate::retire::REPEAT_AFTER).await;
+    retire.check().await;
+    assert_eq!(summaries(&host), 2, "deleted on its first read");
+    assert_eq!(
+        rows::decided(&host.conn.lock().unwrap(), "ses_first")
+            .unwrap()
+            .map(|(state, _)| state)
+            .as_deref(),
+        Some("deleted")
+    );
+    tokio::time::advance(crate::retire::REPEAT_AFTER).await;
+    retire.check().await;
+    assert_eq!(summaries(&host), 0, "its own second read a minute later");
+}
+
+/// Probe 3: a self-contradicting fleet list once deleted a live agent's
+/// chat that had no local record, without one question about that agent.
+/// The module reads no fleet list now; a chat Entorhinal's list of retired
+/// agents' chats does not name is never deleted, however often it is read.
+#[tokio::test(start_paused = true)]
+async fn review4_contradictory_agent_list_with_live_and_merged_fates_deletes_nothing() {
+    use super::support_tests::{complete, opened};
+    let dir = tempfile::tempdir().unwrap();
+    let other = opened("agent-retired", "agent-retired", HARNESS, "ses_first");
+    let (retire, host) = listed_store(dir.path(), vec![complete(vec![other], true)]);
+    host.conn
+        .lock()
+        .unwrap()
+        .execute("DELETE FROM session_agent WHERE session = ?1", [GONE])
+        .unwrap();
+    for _ in 0..4 {
+        retire.check().await;
+        tokio::time::advance(crate::retire::REPEAT_AFTER).await;
+    }
+    assert_eq!(summaries(&host), 2);
+    assert_eq!(rows::decided(&host.conn.lock().unwrap(), GONE).unwrap(), None);
+}
+
+/// Probe 4: two agents holding one chat id under two harnesses lost the
+/// live agent's harnessless rows. Now Entorhinal says another agent holds
+/// the chat id, and the chat is left stored whole: recalls and session
+/// notes included.
+#[tokio::test(start_paused = true)]
+async fn review4_shared_chat_id_across_harnesses_preserves_other_agents_recalls_and_session_notes()
+{
+    use super::support_tests::{complete, held_by, opened};
+    let dir = tempfile::tempdir().unwrap();
+    let shared = held_by(
+        opened("agent-retired", "agent-retired", "opencode", GONE),
+        "agent-live",
+        HARNESS,
+    );
+    let (retire, host) = listed_store(dir.path(), vec![complete(vec![shared], true)]);
+    {
+        let conn = host.conn.lock().unwrap();
+        super::fixture_tests::add_legacy_tables(&conn);
+        conn.execute(
+            "DELETE FROM session_agent WHERE session = ?1",
+            [GONE],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO recalls (tag_id, session_id, original_content, created_at) VALUES (1, ?1, 'live recall', 1)",
+            [GONE],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_notes (session_id, content, created_at) VALUES (?1, 'live note', 1)",
+            [GONE],
+        )
+        .unwrap();
+    }
+    for _ in 0..3 {
+        retire.check().await;
+        tokio::time::advance(crate::retire::REPEAT_AFTER).await;
+    }
+    let conn = host.conn.lock().unwrap();
+    let kept: i64 = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM recalls WHERE session_id = ?1)
+                  + (SELECT count(*) FROM session_notes WHERE session_id = ?1)",
+            [GONE],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(kept, 2);
+    assert_eq!(
+        rows::decided(&conn, GONE).unwrap(),
+        Some(("left_stored".into(), "agent-retired".into()))
     );
 }

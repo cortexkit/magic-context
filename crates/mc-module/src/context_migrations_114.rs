@@ -282,6 +282,7 @@ pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// Drop every trigger of the fence that exists.
+#[cfg(test)]
 pub(crate) fn drop_fence(conn: &Connection) -> rusqlite::Result<()> {
     for name in triggers() {
         conn.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{name}\""))?;
@@ -340,12 +341,28 @@ pub(crate) fn settle(conn: &mut Connection) -> rusqlite::Result<Fence> {
         // start must not clear the flag another store's fence relies on.
         #[cfg(not(test))]
         crate::retire::fence::fence_may_stand(false);
-        if missing_fence(&tx)?.len() < triggers().len() {
+        // Normally no trigger of the fence exists: one read finds which do,
+        // instead of a check and a drop per trigger at every start.
+        let standing: Vec<String> = tx
+            .prepare(
+                "SELECT name FROM sqlite_schema
+                  WHERE type = 'trigger' AND name LIKE 'retire\\_fence\\_%' ESCAPE '\\'",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let ours = triggers();
+        let standing: Vec<String> = standing
+            .into_iter()
+            .filter(|name| ours.contains(name))
+            .collect();
+        if !standing.is_empty() {
             tracing::info!(
                 "ck-mc: retire: no chat is being deleted; the fence is removed at start"
             );
         }
-        drop_fence(&tx)?;
+        for name in standing {
+            tx.execute_batch(&format!("DROP TRIGGER IF EXISTS \"{name}\""))?;
+        }
         Fence::Dropped
     };
     tx.commit()?;
