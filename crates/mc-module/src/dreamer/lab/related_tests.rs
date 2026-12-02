@@ -194,6 +194,39 @@ async fn twins_and_related_render_full_text_markers_and_pointers() {
 }
 
 #[tokio::test]
+async fn combined_layout_without_newer_keeps_the_first_message_byte_for_byte() {
+    let fixture = Fixture::new();
+    add_related_rows(&fixture);
+    let mut spec = scoped_spec(&fixture);
+    spec["workspace"] = json!("1");
+    spec["twins"] = json!({"7":[4],"2":[7]});
+    spec["related"] = json!({"7":[3,2],"2":[3,4]});
+    fixture.run(spec, Ends::LabTools(vec![])).await;
+    let expected = format!(
+        "## Context note\n\nA fixed context note.\n\n{MEMORY_7}{}{}{MEMORY_2}{}{}\nCall `submit` with the verdicts. Git is available.",
+        concat!(
+            "Written at the same moment from the same work:\n",
+            "#4 (workspace) swe:constraints: The workspace's full note.\n\n",
+        ),
+        concat!(
+            "Related memories:\n",
+            "#3 swe:constraints (1970-01-02): The project's full note.\nThe second line stays.\n",
+            "#2 (in your set) swe:architecture (1970-01-01): Second memory from the frozen fixture.\n\n",
+        ),
+        concat!(
+            "Written at the same moment from the same work:\n",
+            "#7 (in your set) swe:architecture: Invariant sharedterm from the frozen fixture.\n\n",
+        ),
+        concat!(
+            "Related memories:\n",
+            "#3 (shown under memory 7)\n",
+            "#4 (workspace) swe:constraints (1970-01-03): The workspace's full note.\n\n",
+        ),
+    );
+    assert_eq!(fixture.output("request.json")["first_message"], expected);
+}
+
+#[tokio::test]
 async fn an_empty_twins_map_selects_the_new_related_header_without_empty_blocks() {
     let fixture = Fixture::new();
     add_related_rows(&fixture);
@@ -316,4 +349,230 @@ async fn workspace_related_and_twins_require_a_workspace_in_the_spec() {
         assert!(error.contains("spec names no workspace"), "{error}");
         assert!(!fixture.out.exists());
     }
+}
+
+const NEWER_HEADING: &str = "Newer memories on the same subject:";
+
+fn newer_spec(fixture: &Fixture) -> Value {
+    let mut spec = scoped_spec(fixture);
+    spec["workspace"] = json!("1");
+    spec["twins"] = json!({});
+    spec
+}
+
+#[tokio::test]
+async fn newer_renders_after_twins_and_related_with_full_text_and_marks() {
+    let fixture = Fixture::new();
+    add_related_rows(&fixture);
+    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    conn.execute_batch(
+        "UPDATE memories SET created_at = 1001 WHERE id = 2;
+         INSERT INTO memories (id, level, owner_id, category, origin_category, content,
+               normalized_hash, first_seen_at, created_at, updated_at, last_seen_at)
+         VALUES (8, 'project', 'p', 'swe:architecture', 'ARCHITECTURE',
+                 'From the same work.', 'from the same work', 1, 1000, 1000, 1000);",
+    )
+    .unwrap();
+    drop(conn);
+    let mut spec = newer_spec(&fixture);
+    spec["memory_ids"] = json!([7, 2, 8]);
+    spec["twins"] = json!({"7":[8]});
+    spec["related"] = json!({"7":[3]});
+    spec["newer"] = json!({"7":[2,4],"2":[]});
+    fixture.run(spec, Ends::LabTools(vec![])).await;
+    let request = fixture.output("request.json");
+    let prompt = request["first_message"].as_str().unwrap();
+    let expected = format!(
+        "{MEMORY_7}{}{}{NEWER_HEADING}\n{}",
+        "Written at the same moment from the same work:\n#8 (in your set) swe:architecture: From the same work.\n\n",
+        "Related memories:\n#3 swe:constraints (1970-01-02): The project's full note.\nThe second line stays.\n\n",
+        concat!(
+            "#2 (in your set) swe:architecture (1970-01-01): Second memory from the frozen fixture.\n",
+            "#4 (workspace) swe:constraints (1970-01-03): The workspace's full note.\n\n",
+            "### Memory 2\n",
+        ),
+    );
+    assert!(prompt.contains(&expected), "{prompt}");
+    assert_eq!(prompt.matches(NEWER_HEADING).count(), 1, "{prompt}");
+}
+
+#[tokio::test]
+async fn newer_and_related_share_pointers_only_for_memories_outside_the_set() {
+    let fixture = Fixture::new();
+    add_related_rows(&fixture);
+    let mut spec = newer_spec(&fixture);
+    spec["memory_ids"] = json!([7, 2, 3]);
+    spec["related"] = json!({"7":[3],"2":[4]});
+    spec["newer"] = json!({"7":[4],"2":[3]});
+    fixture.run(spec, Ends::LabTools(vec![])).await;
+    let request = fixture.output("request.json");
+    let prompt = request["first_message"].as_str().unwrap();
+    assert!(prompt.contains(&format!(
+        "{NEWER_HEADING}\n#4 (workspace) swe:constraints (1970-01-03): The workspace's full note.\n\n{MEMORY_2}Related memories:\n#4 (shown under memory 7)\n\n{NEWER_HEADING}\n#3 (in your set) swe:constraints (1970-01-02): The project's full note.\nThe second line stays.\n"
+    )), "{prompt}");
+    assert_eq!(prompt.matches("The workspace's full note.").count(), 1);
+    assert_eq!(prompt.matches("The project's full note.").count(), 3);
+}
+
+async fn assert_newer_refused(fixture: &Fixture, spec: &Value, expected: &str) {
+    assert_eq!(fixture.start(spec).await.err().as_deref(), Some(expected));
+    assert!(!fixture.out.exists());
+}
+
+#[tokio::test]
+async fn newer_requires_twins_even_for_an_empty_map() {
+    let fixture = Fixture::new();
+    let mut spec = scoped_spec(&fixture);
+    spec["newer"] = json!({});
+    assert_newer_refused(&fixture, &spec, "newer requires twins").await;
+}
+
+#[tokio::test]
+async fn newer_requires_keys_in_the_judged_set() {
+    let fixture = Fixture::new();
+    let mut spec = newer_spec(&fixture);
+    spec["newer"] = json!({"3":[]});
+    assert_newer_refused(&fixture, &spec, "newer: memory 3 is not in memory_ids").await;
+}
+
+#[tokio::test]
+async fn newer_refuses_lists_over_eight() {
+    let fixture = Fixture::new();
+    add_related_rows(&fixture);
+    let mut spec = newer_spec(&fixture);
+    spec["newer"] = json!({"7":[3,3,3,3,3,3,3,3,4]});
+    assert_newer_refused(
+        &fixture,
+        &spec,
+        "newer: memory 7 lists 9 newer memories (at most 8)",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn newer_refuses_the_judged_memory_itself() {
+    let fixture = Fixture::new();
+    let mut spec = newer_spec(&fixture);
+    spec["newer"] = json!({"7":[7]});
+    assert_newer_refused(&fixture, &spec, "newer: memory 7 cannot list itself").await;
+}
+
+#[tokio::test]
+async fn newer_refuses_ids_already_listed_as_twins_or_related() {
+    let fixture = Fixture::new();
+    add_related_rows(&fixture);
+    for (list, expected) in [
+        ("twins", "memory 7 lists memory 3 in both twins and newer"),
+        (
+            "related",
+            "memory 7 lists memory 3 in both related and newer",
+        ),
+    ] {
+        let mut spec = newer_spec(&fixture);
+        spec[list] = json!({"7":[3]});
+        spec["newer"] = json!({"7":[3]});
+        assert_newer_refused(&fixture, &spec, expected).await;
+    }
+}
+
+#[tokio::test]
+async fn newer_refuses_missing_memories() {
+    let fixture = Fixture::new();
+    let mut spec = newer_spec(&fixture);
+    spec["newer"] = json!({"7":[999]});
+    assert_newer_refused(
+        &fixture,
+        &spec,
+        "newer memory 999 does not exist in the frozen store for project \"p\" or its workspace",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn newer_refuses_memories_outside_the_project_and_workspace() {
+    let fixture = Fixture::new();
+    add_related_rows(&fixture);
+    let conn = rusqlite::Connection::open(&fixture.frozen).unwrap();
+    conn.execute(
+        "UPDATE memories SET created_at = 1001 WHERE id IN (5, 6, 9)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    for (id, expected) in [
+        (
+            5,
+            "newer memory 5 belongs to workspace \"2\", not the spec's workspace \"1\"",
+        ),
+        (
+            6,
+            "newer memory 6 does not exist in the frozen store for project \"p\" or its workspace",
+        ),
+        (
+            9,
+            "newer memory 9 does not exist in the frozen store for project \"p\" or its workspace",
+        ),
+    ] {
+        let mut spec = newer_spec(&fixture);
+        spec["newer"] = json!({"7":[id]});
+        assert_newer_refused(&fixture, &spec, expected).await;
+    }
+}
+
+#[tokio::test]
+async fn newer_requires_the_spec_to_name_the_workspace() {
+    let fixture = Fixture::new();
+    add_related_rows(&fixture);
+    let mut spec = newer_spec(&fixture);
+    spec["workspace"] = Value::Null;
+    spec["newer"] = json!({"7":[4]});
+    assert_newer_refused(
+        &fixture,
+        &spec,
+        "newer memory 4 is at workspace level, but the spec names no workspace",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn newer_requires_a_judged_memory_in_the_frozen_project() {
+    let fixture = Fixture::new();
+    add_related_rows(&fixture);
+    let mut spec = newer_spec(&fixture);
+    spec["memory_ids"] = json!([9]);
+    spec["newer"] = json!({"9":[3]});
+    assert_newer_refused(
+        &fixture,
+        &spec,
+        "newer: the frozen store contains no memory 9 of project \"p\"",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn newer_refuses_equal_creation_times() {
+    let fixture = Fixture::new();
+    let mut spec = newer_spec(&fixture);
+    spec["newer"] = json!({"7":[2]});
+    assert_newer_refused(
+        &fixture,
+        &spec,
+        "newer: memory 2 must be newer than memory 7",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn newer_refuses_older_creation_times() {
+    let fixture = Fixture::new();
+    add_related_rows(&fixture);
+    let mut spec = newer_spec(&fixture);
+    spec["memory_ids"] = json!([3]);
+    spec["newer"] = json!({"3":[2]});
+    assert_newer_refused(
+        &fixture,
+        &spec,
+        "newer: memory 2 must be newer than memory 3",
+    )
+    .await;
 }

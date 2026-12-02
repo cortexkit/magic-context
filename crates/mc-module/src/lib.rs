@@ -167,6 +167,11 @@ mod write_lock_timing;
 /// Magic Context's module id, as runners and core name it.
 pub const MODULE_ID: &str = "magic-context";
 
+/// The display name `ck setup`, `ck doctor`, `ck health` and the apps show
+/// for this module. Declared on the manifest ([`transport::manifest_for`]);
+/// kept here, next to the module id, so a rename touches both.
+pub const MODULE_DISPLAY_NAME: &str = "Context and Memory Manager";
+
 pub mod engram_catalog;
 #[cfg(test)]
 mod log_manifest_tests;

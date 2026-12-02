@@ -1944,6 +1944,7 @@ const TEMPLATE_DATA = [
 "ck-mc: deleted the files of an agent-data cut that has ended",
 "ck-mc: dreamer: a run carried over tokens from account waits",
 "ck-mc: history stretch rewrite gave up; keeping the old text",
+"ck-mc: module display name rejected, sending no display name",
 "ck-mc: replica: memory sharing resumed for the installed hub",
 "ck-mc: session: holding validated summaries for the next job",
 "ctx_reduce permission read before freeze failed (fail-open):",
