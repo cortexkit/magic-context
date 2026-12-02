@@ -73,11 +73,6 @@ jobs:
         shell: bash
         timeout-minutes: 47
         run: bash scripts/ci/rust-windows-build-and-test.sh "${{ matrix.mode }}" "${{ matrix.lane }}"
-      - name: Run Cargo-dependent library tests
-        if: ${{ !cancelled() && matrix.lane == 'non-lib' }}
-        shell: bash
-        timeout-minutes: 15
-        run: bash scripts/ci/rust-windows-build-and-test.sh "${{ matrix.mode }}" cargo-lib
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
@@ -98,6 +93,13 @@ jobs:
     env:
       MC_WINDOWS_TARGET: ${{ matrix.target }}
       RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
+    # Each matrix leg sets only its own output. Report failures in the tests
+    # that need Cargo without skipping the jobs that run archive partitions.
+    outputs:
+      x86_64-pc-windows-msvc-default: ${{ matrix.target == 'x86_64-pc-windows-msvc' && matrix.mode == 'default' && steps.cargo-lib.outcome || '' }}
+      x86_64-pc-windows-msvc-live: ${{ matrix.target == 'x86_64-pc-windows-msvc' && matrix.mode == 'live' && steps.cargo-lib.outcome || '' }}
+      aarch64-pc-windows-msvc-default: ${{ matrix.target == 'aarch64-pc-windows-msvc' && matrix.mode == 'default' && steps.cargo-lib.outcome || '' }}
+      aarch64-pc-windows-msvc-live: ${{ matrix.target == 'aarch64-pc-windows-msvc' && matrix.mode == 'live' && steps.cargo-lib.outcome || '' }}
     steps:
       - uses: actions/checkout@v5
       - *windows-rust-install
@@ -124,6 +126,12 @@ jobs:
           compression-level: 0
           retention-days: 1
           if-no-files-found: error
+      - name: Run Cargo-dependent library tests
+        id: cargo-lib
+        continue-on-error: true
+        shell: bash
+        timeout-minutes: 3
+        run: bash scripts/ci/rust-windows-lib-archive.sh "${{ matrix.mode }}" cargo-lib
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
@@ -227,6 +235,7 @@ jobs:
       - name: Summarize library coverage, part times and non-passing tests
         env:
           GH_TOKEN: ${{ github.token }}
+          MC_WINDOWS_CARGO_TEST_OUTCOMES: ${{ toJSON(needs.rust-windows-lib-archive.outputs) }}
         run: |
           set -o pipefail
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" |

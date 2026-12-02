@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import runpy
 import sys
+import xml.etree.ElementTree as ET
 
 
 def windows_profile():
@@ -28,8 +29,19 @@ def windows_cargo_tests():
     return names
 
 
-def without_cargo_tests(names):
-    return "not (" + " | ".join(f"test(={name})" for name in names) + ")"
+def only_cargo_tests(names):
+    return " | ".join(f"test(={name})" for name in names)
+
+
+def check_cargo_junit(path, names):
+    cases = list(ET.parse(path).iter("testcase"))
+    executed = sorted(case.attrib["name"] for case in cases)
+    if executed != sorted(names):
+        raise ValueError(f"Expected exactly the Cargo-dependent library tests {names!r}; ran {executed!r}")
+    for case in cases:
+        if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
+            raise ValueError(f"Cargo-dependent library test did not pass: {case.attrib['name']}")
+        print(f"PASS: Cargo-dependent library test ran exactly once: {case.attrib['name']}")
 
 
 def windows_limits(profile, expected=None):
@@ -92,19 +104,21 @@ def check(directory, parts, profile=None, step_caps=None, cargo_tests=()):
         (directory / (label + "-names.txt")).write_text("".join(name + "\n" for name in names), encoding="utf-8")
         print(f"{label}: {len(names)} discovered ({len(set(names) & set(ignored))} ignored)")
 
-    # The native non-library lane accounts for the exact Cargo-dependent
-    # names that are excluded from the archive parts.
+    # The producer runs the exact Cargo-dependent names excluded from the
+    # parts after publishing the archive.
     shared["assert_union"](expected, [*partitions, cargo_tests])
     print(f"PASS: exact disjoint union of {len(expected)} names; {len(ignored)} remain ignored; "
-          f"{len(cargo_tests)} require the Cargo lane")
+          f"{len(cargo_tests)} run on the producer with Cargo")
 
 
 if __name__ == "__main__":
     cargo_tests = windows_cargo_tests()
-    if sys.argv[1:] == ["--cargo-tests"]:
-        print("\n".join(cargo_tests))
+    if sys.argv[1:] == ["--only-cargo-tests"]:
+        print(only_cargo_tests(cargo_tests))
     elif sys.argv[1:] == ["--without-cargo-tests"]:
-        print(without_cargo_tests(cargo_tests))
+        print(f"not ({only_cargo_tests(cargo_tests)})")
+    elif len(sys.argv) == 3 and sys.argv[1] == "--cargo-junit":
+        check_cargo_junit(Path(sys.argv[2]), cargo_tests)
     else:
         check(Path(sys.argv[1]), int(sys.argv[2]), windows_profile(),
               json.loads(os.environ["MC_WINDOWS_LIB_STEP_CAPS"]), cargo_tests)

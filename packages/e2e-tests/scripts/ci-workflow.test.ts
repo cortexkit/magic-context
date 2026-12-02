@@ -262,10 +262,12 @@ test("Windows uses an independent archive per native target and feature set", as
     type WindowsJob = Omit<Job, "needs" | "strategy" | "steps"> & {
         needs?: string | string[];
         "runs-on": string;
-        steps: (Omit<Step, "timeout-minutes"> & { "timeout-minutes"?: number | string })[];
+        outputs?: Record<string, string>;
+        steps: (Omit<Step, "timeout-minutes"> & { id?: string; "continue-on-error"?: boolean; "timeout-minutes"?: number | string })[];
         strategy: { "fail-fast": boolean; matrix: { target: string[]; mode?: string[]; lane?: string[]; part?: number[]; include: { target: string; runner: string }[] } };
     };
-    const windows = Bun.YAML.parse(await Bun.file(resolve(root, ".github/workflows/ci-rust-windows.yml")).text()) as { jobs: Record<string, WindowsJob>; env: Record<string, string> };
+    const windows = Bun.YAML.parse(await Bun.file(resolve(root, ".github/workflows/ci-rust-windows.yml")).text()) as { name: string; jobs: Record<string, WindowsJob>; env: Record<string, string> };
+    expect(windows.name).toBe("CI (Windows Rust)");
     const archiveId = "rust-windows-lib-archive";
     const partition = windows.jobs["rust-windows-lib"]!;
     const producer = windows.jobs[archiveId]!;
@@ -291,9 +293,20 @@ test("Windows uses an independent archive per native target and feature set", as
     expect(Number(tool?.["timeout-minutes"])).toBeGreaterThan(0);
     expect(producer.needs).toBeUndefined();
     expect(nonLib.needs).toBeUndefined();
-    const cargoLib = nonLib.steps.find((step) => step.name === "Run Cargo-dependent library tests");
-    expect(cargoLib?.if).toBe("${{ !cancelled() && matrix.lane == 'non-lib' }}");
-    expect(cargoLib?.run).toBe('bash scripts/ci/rust-windows-build-and-test.sh "${{ matrix.mode }}" cargo-lib');
+    expect(nonLib.steps.some((step) => step.name === "Run Cargo-dependent library tests")).toBe(false);
+    const publish = producer.steps.findIndex((step) => step.name === "Publish lib archive");
+    expect(publish).toBeGreaterThan(0);
+    expect(producer.steps[publish + 1]).toMatchObject({
+        id: "cargo-lib", name: "Run Cargo-dependent library tests", "continue-on-error": true,
+        run: 'bash scripts/ci/rust-windows-lib-archive.sh "${{ matrix.mode }}" cargo-lib',
+    });
+    for (const target of producer.strategy.matrix.target) {
+        for (const mode of producer.strategy.matrix.mode!) {
+            expect(producer.outputs?.[`${target}-${mode}`]).toBe(
+                "${{ matrix.target == '" + target + "' && matrix.mode == '" + mode + "' && steps.cargo-lib.outcome || '' }}",
+            );
+        }
+    }
     const partCount = Number(windows.env.MC_WINDOWS_LIB_PARTS);
     expect(partCount).toBeGreaterThan(1);
     expect(partition.strategy.matrix.part).toEqual(Array.from({ length: partCount }, (_, index) => index + 1));
@@ -314,6 +327,8 @@ test("Windows uses an independent archive per native target and feature set", as
     expect(windows.jobs["rust-windows-lib-summary"]?.needs).toEqual([
         archiveId, "rust-windows-lib", "rust-windows", "rust-windows-lib-timing", "rust-windows-long-head",
     ]);
+    expect(windows.jobs["rust-windows-lib-summary"]?.steps.find((step) => step.env?.GH_TOKEN)?.env?.MC_WINDOWS_CARGO_TEST_OUTCOMES)
+        .toBe("${{ toJSON(needs.rust-windows-lib-archive.outputs) }}");
 });
 
 test("Windows archive-only consumers have no network tool install steps", () => {
@@ -355,6 +370,8 @@ test("Windows checks exactly one partition per test without recompiling library 
     expect(common).toContain('"$nextest" nextest --version');
     expect(archive).toContain('--partition "hash:$part/$parts"');
     expect(archive).toContain('-E "$exclude_cargo"');
+    expect(archive).toContain('filter=$(windows_lib_inventory --only-cargo-tests)');
+    expect(archive).toContain('--cargo-junit "$logs/junit.xml"');
     expect(archive).toContain("rust-windows-lib-inventory.py");
     expect(part).toContain("verify_windows_lib_archive");
     expect(part).toContain("windows_lib_remove_compilers");
@@ -372,7 +389,7 @@ test("Windows checks exactly one partition per test without recompiling library 
     expect(timing).toContain("verify_windows_lib_archive");
     expect(timing).toContain('"$nextest" nextest run --locked -p mc-module --lib');
     expect(nonLib).toContain('--no-run --bin ck-mc "${integration_args[@]}"');
-    expect(nonLib).toContain('"${features[@]}" -- --exact "$test_name"');
+    expect(nonLib).not.toContain('"${features[@]}" -- --exact "$test_name"');
     expect(nonLib).toContain("test_module_binary integration-scenarios 10m --test scenarios");
     expect(nonLib).toContain("test_module_binary bin 3m --bin ck-mc");
     expect(nonLib).toContain("test_module_binary doc 5m --doc");

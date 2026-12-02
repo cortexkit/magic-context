@@ -119,26 +119,34 @@ class MeasurementTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("0 of 4 parts passed", summary.read_text(encoding="utf-8"))
 
-    def test_summary_names_missing_cargo_test_even_when_all_parts_pass(self):
+    def test_summary_names_missing_or_failed_cargo_test_even_when_all_parts_pass(self):
         script = Path(__file__).with_name("rust-windows-lib-summary.py")
         jobs = []
+        outputs = {}
         for target in ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"):
             for mode in ("default", "live"):
                 key = f"Rust (Windows {target} {mode}"
                 jobs.append({"name": key + " lib part 1)", "conclusion": "success",
                              "steps": [{"name": "Run lib partition", "conclusion": "success"}]})
+                jobs.append({"name": key + " lib archive)", "conclusion": "success",
+                             "steps": [{"name": "Publish lib archive", "conclusion": "success"},
+                                       {"name": "Run Cargo-dependent library tests", "conclusion": "success"}]})
                 if (target, mode) != ("x86_64-pc-windows-msvc", "live"):
-                    jobs.append({"name": key + " non-lib)",
-                                 "steps": [{"name": "Run Cargo-dependent library tests", "conclusion": "success"}]})
-        with tempfile.TemporaryDirectory() as scratch:
-            summary = Path(scratch) / "summary.md"
-            result = subprocess.run([sys.executable, str(script), "1"], input=json.dumps([{"jobs": jobs}]),
-                                    env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary)}, capture_output=True, text=True)
-            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            text = summary.read_text(encoding="utf-8")
-            self.assertIn("4 of 4 parts passed", text)
-            for name in inventory["windows_cargo_tests"]():
-                self.assertIn(f"x86_64-pc-windows-msvc | live | {name} | not run", text)
+                    outputs[f"{target}-{mode}"] = "success"
+        for outcome in ("not run", "failure"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as scratch:
+                summary = Path(scratch) / "summary.md"
+                if outcome == "failure":
+                    outputs["x86_64-pc-windows-msvc-live"] = "failure"
+                result = subprocess.run([sys.executable, str(script), "1"], input=json.dumps([{"jobs": jobs}]),
+                                        env={**os.environ, "GITHUB_STEP_SUMMARY": str(summary),
+                                             "MC_WINDOWS_CARGO_TEST_OUTCOMES": json.dumps(outputs)},
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                text = summary.read_text(encoding="utf-8")
+                self.assertIn("4 of 4 parts passed", text)
+                for name in inventory["windows_cargo_tests"]():
+                    self.assertIn(f"x86_64-pc-windows-msvc | live | {name} | {outcome}", text)
 
     def test_summary_reports_install_failure_as_setup(self):
         script = Path(__file__).with_name("rust-windows-lib-summary.py")
@@ -290,29 +298,40 @@ class FreshCheckoutTests(unittest.TestCase):
                 self.assertIn("cargo-nextest.exe: FAILED", log.read_text())
                 self.assertFalse((checkout / "nextest-ran").exists())
 
-    def test_cargo_lane_requires_exactly_one_completed_named_test(self):
+    def test_producer_cargo_test_reuses_archive_and_requires_exactly_one_named_pass(self):
         root = Path(__file__).resolve().parents[2]
-        for outcome in ("one", "zero", "two", "wrong-name"):
+        names = inventory["windows_cargo_tests"]()
+        for outcome in ("one", "zero", "two", "wrong-name", "failed"):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as scratch:
                 checkout, env, stub = windows_fixture(root, Path(scratch))
-                stub("cargo", '''if [[ $* == -Vv ]]; then printf 'cargo 1.100.1\\n'; exit 0; fi
-[[ $* == 'test --locked -p mc-module --lib --features agent-data,managed-settings,memory-replica -- --exact '* ]]
-case "$TEST_OUTCOME" in
-    one) printf 'running 1 test\\ntest %s ... ok\\n' "${!#}" ;;
-    zero) printf 'running 0 tests\\n' ;;
-    two) printf 'running 2 tests\\ntest %s ... ok\\ntest different ... ok\\n' "${!#}" ;;
-    wrong-name) printf 'running 1 test\\ntest different ... ok\\n' ;;
-esac
-''')
-                result = subprocess.run(["bash", "scripts/ci/rust-windows-build-and-test.sh", "live", "cargo-lib"],
-                                        cwd=checkout, env={**env, "TEST_OUTCOME": outcome}, capture_output=True, text=True)
-                for name in inventory["windows_cargo_tests"]():
+                archive = checkout / "ci-windows-rust-lib"
+                archive.mkdir()
+                stub("cargo-nextest.exe", '''[[ $1 == nextest && $2 == run && $3 == --archive-file ]]
+test "${@: -2:1}" = -E
+test "${!#}" = "$TEST_FILTER"
+command -v cargo
+mkdir -p target/nextest/ci-windows
+printf '%s\\n' "$TEST_JUNIT" > target/nextest/ci-windows/junit.xml
+''', archive)
+                suite = ET.Element("testsuite")
+                executed = {"one": names, "zero": [], "two": names + names,
+                            "wrong-name": ["other"], "failed": names}[outcome]
+                for name in executed:
+                    case = ET.SubElement(suite, "testcase", name=name)
+                    if outcome == "failed":
+                        ET.SubElement(case, "failure")
+                env.update(TEST_FILTER=" | ".join(f"test(={name})" for name in names),
+                           TEST_JUNIT=ET.tostring(suite, encoding="unicode"))
+                result = subprocess.run(["bash", "scripts/ci/rust-windows-lib-archive.sh", "live", "cargo-lib"],
+                                        cwd=checkout, env=env, capture_output=True, text=True)
+                for name in names:
                     if outcome == "one":
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                        self.assertIn(f"Ran exactly one Cargo-dependent library test: {name}", result.stdout)
+                        self.assertIn(f"PASS: Cargo-dependent library test ran exactly once: {name}", result.stdout)
                     else:
                         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-                        self.assertIn(f"Expected exactly one successful execution of {name}", result.stderr)
+                        self.assertIn(f"Cargo-dependent library test did not pass: {name}" if outcome == "failed" else name,
+                                      result.stdout)
 
     def test_integration_lanes_execute_each_target_once(self):
         root = Path(__file__).resolve().parents[2]

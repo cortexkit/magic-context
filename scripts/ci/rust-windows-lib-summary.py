@@ -62,13 +62,11 @@ def rows(jobs, parts):
                 yield target, mode, part, test, job, result
 
 
-def cargo_rows(jobs, names):
+def cargo_rows(outcomes, names):
     for target in WINDOWS_TARGETS:
         for mode in WINDOWS_MODES:
-            job = jobs.get(f"Rust (Windows {target} {mode} non-lib)", {})
-            test = step(job, "Run Cargo-dependent library tests")
-            result = test.get("conclusion")
-            if result in (None, "skipped"):
+            result = outcomes.get(f"{target}-{mode}")
+            if not result or result == "skipped":
                 result = "not run"
             for name in names:
                 yield target, mode, name, result
@@ -123,12 +121,15 @@ def main():
         if test.get("conclusion") in BAD_STEP_RESULTS:
             failures.extend(failure_rows(target, mode, part, job))
     summary.extend(["", f"{passed} of {total} parts passed."])
-    cargo = list(cargo_rows(jobs, WINDOWS_CONFIG["windows_cargo_tests"]()))
+    outcomes = json.loads(os.environ.get("MC_WINDOWS_CARGO_TEST_OUTCOMES") or "{}")
+    cargo = list(cargo_rows(outcomes, WINDOWS_CONFIG["windows_cargo_tests"]()))
     cargo_passed = sum(row[-1] == "success" for row in cargo)
-    summary.extend(["", "### Cargo-dependent library tests (non-lib jobs)", "",
+    summary.extend(["", "### Cargo-dependent library tests (archive producers)", "",
                     "| Target | Features | Test | Result |", "| --- | --- | --- | --- |"])
     summary.extend("| " + " | ".join(row) + " |" for row in cargo)
     summary.extend(["", f"{cargo_passed} of {len(cargo)} Cargo-dependent library executions passed."])
+    if cargo_passed != len(cargo):
+        summary.append("See `cargo-lib/cargo-tests.log` and `cargo-lib/junit.xml` in the matching producer log artifact.")
     installs = [(job, name, result) for job, info in jobs.items() for name, result in install_failures(info)]
     if installs:
         summary.extend(["", "### Tool install failures", "", "| Job | Install step | Result |", "| --- | --- | --- |"])

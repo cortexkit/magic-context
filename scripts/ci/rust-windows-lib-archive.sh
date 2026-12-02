@@ -1,16 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+mode=${1:?expected default or live feature set}
+phase=${2:-archive}
 logs=target/windows-rust-logs
+case "$phase" in
+    archive) ;;
+    cargo-lib) logs+=/cargo-lib ;;
+    *) printf 'Expected archive or cargo-lib phase, got %s.\n' "$phase" >&2; exit 2 ;;
+esac
 source scripts/ci/rust-windows-record.sh
 source scripts/ci/rust-windows-lib-common.sh
-mode=${1:?expected default or live feature set}
-parts=${MC_WINDOWS_LIB_PARTS:?missing library part count}
-exclude_cargo=$(windows_lib_inventory --without-cargo-tests)
 windows_features "$mode"
 workspace=$(windows_lib_path)
 export MC_WINDOWS_TEST_CWD="$workspace/crates/mc-module"
 
+if [[ $phase == cargo-lib ]]; then
+    # Reuse the producer's archive so even a changed Cargo fingerprint cannot
+    # link the library again. The test still sees the producer's Cargo on PATH.
+    start_windows_home "$MC_WINDOWS_TARGET"
+    filter=$(windows_lib_inventory --only-cargo-tests)
+    extract_to=$(windows_lib_extract_path)
+    report=target/nextest/ci-windows/junit.xml
+    rm -f -- "$report"
+    record cargo-tests bounded 90s "$nextest" nextest run --archive-file "$archive/archive.tar.zst" \
+        --workspace-remap "$workspace" --extract-to "$extract_to" \
+        --profile ci-windows --no-fail-fast --color never --show-progress none -E "$filter"
+    if [[ -f $report ]]; then cp -- "$report" "$logs/junit.xml"; fi
+    record verify-cargo-tests bounded 15s "$python" scripts/ci/rust-windows-lib-inventory.py --cargo-junit "$logs/junit.xml"
+    cat "$logs/verify-cargo-tests.log"
+    if (( status != 0 )); then cat "$logs/cargo-tests.log"; fi
+    finish_windows_home "$status"
+fi
+
+parts=${MC_WINDOWS_LIB_PARTS:?missing library part count}
+exclude_cargo=$(windows_lib_inventory --without-cargo-tests)
 record toolchain toolchain
 if (( status != 0 )); then exit "$status"; fi
 start_windows_home "$MC_WINDOWS_TARGET"
