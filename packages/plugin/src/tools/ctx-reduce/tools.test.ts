@@ -196,18 +196,16 @@ describe("createCtxReduceTools", () => {
 
             const result = await tool.ctx_reduce.execute({ drop: "41,42" }, toolContext());
 
-            expect(result).toBe(
-                "1 tag stamped. 1 was a ctx_reduce call; leave those alone, they are cleaned up automatically.",
-            );
+            expect(result).toBe("1 tag stamped.");
             expect(getPendingOps(db, "ses-1")).toEqual([
                 expect.objectContaining({ tag_id: 42, operation: "drop" }),
             ]);
             expect(await tool.ctx_reduce.execute({ drop: "41" }, toolContext())).toBe(
-                "1 was a ctx_reduce call; leave those alone, they are cleaned up automatically.",
+                "Nothing stamped: ctx_reduce calls are cleaned up automatically.",
             );
         });
 
-        it("orders free drops, protected tags, then ctx_reduce self-stamp counts", async () => {
+        it("orders free drops and protected tags while leaving ctx_reduce self-stamps out of the reply", async () => {
             seedTags(db, [
                 { id: 1, sessionId: "ses-1", type: "tool", toolName: "custom" },
                 { id: 2, sessionId: "ses-1", type: "tool", toolName: "ctx_reduce" },
@@ -219,9 +217,7 @@ describe("createCtxReduceTools", () => {
                 protectedTools: { custom: 1 },
             });
             const result = await tool.ctx_reduce.execute({ drop: "2,1,3" }, toolContext());
-            expect(result).toBe(
-                "2 tags stamped. 1 was a ctx_reduce call; leave those alone, they are cleaned up automatically.",
-            );
+            expect(result).toBe("2 tags stamped.");
             expect(
                 getPendingOps(db, "ses-1")
                     .map((op) => op.tag_id)

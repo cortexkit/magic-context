@@ -136,7 +136,7 @@ async fn ctx_reduce_self_stamp() {
     assert_not_queued(
         &mut session,
         &client,
-        "1 was a ctx_reduce call; leave those alone, they are cleaned up automatically.",
+        "Nothing stamped: ctx_reduce calls are cleaned up automatically.",
     )
     .await;
     assert_not_measured(&session);

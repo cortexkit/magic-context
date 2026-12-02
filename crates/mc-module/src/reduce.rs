@@ -131,24 +131,22 @@ pub fn parse_tags(spec: &str) -> Result<Vec<u64>, String> {
 }
 
 /// The plugin's acknowledgement, including calls it leaves for automatic cleanup.
+/// A stamped tag is all the reply reports: ranges usually name earlier
+/// `ctx_reduce` calls alongside real work, so repeating the cleanup note on
+/// every stamped reply would be noise. A call that names only such calls
+/// stamps nothing, and then the note is the whole reply, so the model learns
+/// that retrying is pointless.
 pub fn reply(stamped: usize, self_stamps: usize) -> String {
-    let mut parts = Vec::new();
     if stamped > 0 {
-        parts.push(format!(
+        return format!(
             "{stamped} tag{} stamped.",
             if stamped == 1 { "" } else { "s" }
-        ));
+        );
     }
-    match self_stamps {
-        0 => {}
-        1 => parts.push(
-            "1 was a ctx_reduce call; leave those alone, they are cleaned up automatically.".into(),
-        ),
-        n => parts.push(format!(
-            "{n} were ctx_reduce calls; leave those alone, they are cleaned up automatically."
-        )),
+    if self_stamps > 0 {
+        return "Nothing stamped: ctx_reduce calls are cleaned up automatically.".into();
     }
-    parts.join(" ")
+    String::new()
 }
 
 #[cfg(test)]
@@ -162,6 +160,28 @@ mod tests {
         assert!(parse_tags("x").is_err());
         assert!(parse_tags(" , ").is_err());
         assert!(parse_tags("1-999999999").is_err());
+    }
+
+    #[test]
+    fn reply_reports_only_the_stamped_count_once_anything_stamped() {
+        assert_eq!(reply(1, 0), "1 tag stamped.");
+        assert_eq!(reply(3, 0), "3 tags stamped.");
+        assert_eq!(reply(1, 1), "1 tag stamped.");
+        assert_eq!(reply(2, 1), "2 tags stamped.");
+        assert_eq!(reply(2, 3), "2 tags stamped.");
+    }
+
+    #[test]
+    fn reply_names_the_cleanup_note_only_when_nothing_stamped() {
+        assert_eq!(
+            reply(0, 1),
+            "Nothing stamped: ctx_reduce calls are cleaned up automatically."
+        );
+        assert_eq!(
+            reply(0, 2),
+            "Nothing stamped: ctx_reduce calls are cleaned up automatically."
+        );
+        assert_eq!(reply(0, 0), "");
     }
 
     #[test]
