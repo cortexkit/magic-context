@@ -263,8 +263,9 @@ impl Replica {
         };
         // The rows after the cursor, and one more that tells the page there
         // is a next one. Their note counts are read before the page is
-        // filled, so each row is measured with its count; only a page the
-        // frame budget cuts short shows fewer rows than were counted.
+        // filled, so each row is measured with its count; only a page cut
+        // short by the reply size limit (`REPLY_BUDGET`) shows fewer rows
+        // than were counted.
         let candidates: Vec<_> = rows
             .into_iter()
             .filter(|(sort, key, _, _)| {
@@ -355,9 +356,11 @@ impl Replica {
         let conn = self.context.as_ref().ok_or_else(pages::store_unavailable)?;
         let ids: BTreeSet<&str> = sessions.iter().map(|key| key.session.as_str()).collect();
         let (listed, mut binds) = self.listed_notes(project, true);
+        // `+type` keeps SQLite off the type index as `listed_notes` keeps it
+        // off the project index: every session note has this type.
         let sql = format!(
             "SELECT harness, session_id, COUNT(*) FROM notes
-              WHERE {listed} AND type = 'session' AND status IS NOT 'dismissed'
+              WHERE {listed} AND +type = 'session' AND status IS NOT 'dismissed'
                 AND session_id IN ({})
               GROUP BY harness, session_id",
             vec!["?"; ids.len()].join(", ")
