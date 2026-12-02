@@ -439,6 +439,7 @@ const TEMPLATE_DATA = [
 "[magic-context] boot hooks phase settled after its deadline; Magic Context runtime installed and fail-closed cleared",
 "ck-mc: cannot resolve context.db but the previous store exists; set MAGIC_CONTEXT_STORAGE_DIR to the store directory",
 "ck-mc: existing history texts were not marked for rewriting; module continues, rewriting is off until the next start",
+"ck-mc: retire: Entorhinal's list has a member this build does not know; retire is paused until the module is updated",
 "ck-mc: retire: Entorhinal's list of retired agents' chats could not be read in full; nothing is deleted until it can",
 "ck-mc: session: transcript_behind_summaries: the transcript holds the summaries' messages again; the session resumes",
 "latest-turn thinking recovery: restore unavailable (missing-thinking-original); removing the turn's thinking instead",

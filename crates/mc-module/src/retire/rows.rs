@@ -403,3 +403,66 @@ pub(crate) fn closed_chat(conn: &Connection, session: &str) -> rusqlite::Result<
         |row| row.get(0),
     )
 }
+
+/// The `schema_migrations_meta` key that records the last unknown read of
+/// Entorhinal's list caused by a member this build does not know. Local
+/// state of this computer's store: nothing shares, moves or deletes it with
+/// a chat, and the rollback to 113 removes it with the retire's other keys
+/// (`retire_%`).
+pub(crate) const UNKNOWN_MEMBER_KEY: &str = "retire_list_unknown_member";
+
+/// Record that a read of the list was unknown because of the member at
+/// `path` (its place only, never its value), with when it was first seen.
+/// The record is written only when the path differs from the one recorded;
+/// returns whether it was written.
+pub(crate) fn note_unknown_member(
+    conn: &Connection,
+    path: &str,
+    now_ms: i64,
+) -> rusqlite::Result<bool> {
+    if unknown_member(conn)?.is_some_and(|(recorded, _)| recorded == path) {
+        return Ok(false);
+    }
+    let value = serde_json::json!({"path": path, "since_ms": now_ms}).to_string();
+    conn.execute(
+        "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        params![UNKNOWN_MEMBER_KEY, value],
+    )?;
+    Ok(true)
+}
+
+/// The recorded member path and when it was first seen, if any.
+pub(crate) fn unknown_member(conn: &Connection) -> rusqlite::Result<Option<(String, i64)>> {
+    let value: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_migrations_meta WHERE key = ?1",
+            [UNKNOWN_MEMBER_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value.and_then(|value| {
+        let value: serde_json::Value = serde_json::from_str(&value).ok()?;
+        Some((
+            value.get("path")?.as_str()?.to_owned(),
+            value.get("since_ms")?.as_i64()?,
+        ))
+    }))
+}
+
+/// A complete read: forget the recorded member. Writes nothing when none is
+/// recorded, so a round with nobody retired stays read-only.
+pub(crate) fn forget_unknown_member(conn: &Connection) -> rusqlite::Result<()> {
+    let recorded: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key = ?1)",
+        [UNKNOWN_MEMBER_KEY],
+        |row| row.get(0),
+    )?;
+    if recorded {
+        conn.execute(
+            "DELETE FROM schema_migrations_meta WHERE key = ?1",
+            [UNKNOWN_MEMBER_KEY],
+        )?;
+    }
+    Ok(())
+}

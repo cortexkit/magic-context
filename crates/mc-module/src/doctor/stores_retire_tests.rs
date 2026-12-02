@@ -71,3 +71,34 @@ fn a_parked_delete_and_moved_chats_with_nothing_here_are_reported() {
     assert!(text.contains("nothing_stored_here"), "{text}");
     assert!(!text.contains("retire.left_stored"), "{text}");
 }
+
+/// The module's last recorded observation of a list member this build does
+/// not know is reported with the member's place and when it was first seen;
+/// with nothing recorded there is no such finding.
+#[test]
+fn an_unknown_list_member_the_module_recorded_is_reported_with_its_place_and_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    let mut findings = Vec::new();
+    super::retire_left_stored(&conn, &[], &mut findings).unwrap();
+    assert!(!format!("{findings:?}").contains("retire.list_member_unknown"));
+    crate::retire::rows::note_unknown_member(
+        &conn,
+        "result.chats[3].New_Member",
+        1_700_000_000_000,
+    )
+    .unwrap();
+    let mut findings = Vec::new();
+    super::retire_left_stored(&conn, &[], &mut findings).unwrap();
+    assert_eq!(findings.len(), 1);
+    let text = format!("{:?}", findings[0]);
+    assert!(text.contains("retire.list_member_unknown"), "{text}");
+    assert!(text.contains("Warning"), "{text}");
+    assert!(text.contains("last recorded observation"), "{text}");
+    assert!(
+        text.contains("has a member this build does not know"),
+        "{text}"
+    );
+    assert!(text.contains("result.chats-3-.new_member"), "{text}");
+    assert!(text.contains("1700000000000"), "{text}");
+}

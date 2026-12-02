@@ -28,6 +28,11 @@ pub(crate) mod wire;
 #[cfg(test)]
 pub(crate) mod tests;
 
+// Run by hand on copies of a real store pair before a build is placed.
+#[cfg(test)]
+#[path = "rehearsal_tests.rs"]
+mod rehearsal_tests;
+
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -167,6 +172,9 @@ pub(crate) struct Retire<L, H> {
     timer: Mutex<Option<tokio::time::Instant>>,
     /// The list was found unknown since start (logged once).
     list_warned: AtomicBool,
+    /// The list was found to have a member this build does not know since
+    /// start (logged once, apart from the other reasons).
+    member_warned: AtomicBool,
     /// The next round is the first since the module started: a delete it
     /// fails to finish counts toward parking it.
     starting: AtomicBool,
@@ -203,6 +211,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             sightings: Mutex::default(),
             timer: Mutex::default(),
             list_warned: AtomicBool::new(false),
+            member_warned: AtomicBool::new(false),
             starting: AtomicBool::new(true),
             repeat_after,
         })

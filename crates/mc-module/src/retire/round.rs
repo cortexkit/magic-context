@@ -158,6 +158,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         let refs = grouped.refs.clone();
         let now = super::now_ms();
         let stored = on_writer(&self.host, move |conn| {
+            rows::forget_unknown_member(conn).map_err(|e| e.to_string())?;
             rows::replace_refs(conn, &refs, now).map_err(|e| e.to_string())?;
             let mut stored = Stored {
                 decided: BTreeMap::new(),
@@ -274,10 +275,23 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
 
     /// An unknown read: every sighting is forgotten, and each chat that had
     /// one, or was left stored, is recorded left stored because the list is
-    /// unknown.
+    /// unknown. When a member this build does not know made it unknown, its
+    /// path is recorded for `ck doctor` and logged in its own words: such a
+    /// list stays unknown until the module is updated, so it must not read
+    /// like a passing failure.
     async fn unknown(&self, why: &str) {
-        if !self.list_warned.swap(true, Ordering::SeqCst) {
-            tracing::warn!(reason = %why, "ck-mc: retire: Entorhinal's list of retired agents' chats could not be read in full; nothing is deleted until it can");
+        let member = super::listing::unknown_member_path(why).map(str::to_owned);
+        match &member {
+            Some(path) => {
+                if !self.member_warned.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(member = %path, "ck-mc: retire: Entorhinal's list has a member this build does not know; retire is paused until the module is updated");
+                }
+            }
+            None => {
+                if !self.list_warned.swap(true, Ordering::SeqCst) {
+                    tracing::warn!(reason = %why, "ck-mc: retire: Entorhinal's list of retired agents' chats could not be read in full; nothing is deleted until it can");
+                }
+            }
         }
         let sighted: Vec<(String, String)> = self
             .sightings
@@ -288,6 +302,9 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             .collect();
         let now = super::now_ms();
         let _ = on_writer(&self.host, move |conn| {
+            if let Some(path) = &member {
+                rows::note_unknown_member(conn, path, now).map_err(|e| e.to_string())?;
+            }
             let mut chats: BTreeMap<String, String> = sighted.into_iter().collect();
             for (session, _) in rows::left_stored(conn).map_err(|e| e.to_string())? {
                 let agent: String = conn

@@ -296,6 +296,7 @@ fn retire_left_stored(
         return Ok(());
     }
     retire_refs(conn, findings)?;
+    retire_list_member(conn, findings)?;
     let parked: u64 = conn.query_row(
         "SELECT COUNT(*) FROM retire_chats WHERE state = 'parked'",
         [],
@@ -381,6 +382,34 @@ fn retire_refs(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlite::Resu
             details,
         ));
     }
+    Ok(())
+}
+
+/// The module's last recorded observation that Entorhinal's list of retired
+/// agents' chats has a member this build does not know. Such a list is never
+/// acted on, so retire stays paused until the module is updated. The doctor
+/// reads the store while the module is stopped, so this is what the module
+/// last saw, with when it first saw it, not the present state.
+fn retire_list_member(conn: &Connection, findings: &mut Vec<Finding>) -> rusqlite::Result<()> {
+    let Some((path, since_ms)) = crate::retire::rows::unknown_member(conn)? else {
+        return Ok(());
+    };
+    let path = match table_code(&path) {
+        coded if coded.is_empty() => "-".to_owned(),
+        coded => coded,
+    };
+    findings.push(finding(
+        "retire.list_member_unknown",
+        Severity::Warning,
+        "The module's last recorded observation: Entorhinal's list of retired Alfonsos' chats has a member this build does not know, so retire is paused until the module is updated.",
+        vec![
+            code("member_path_code", &path),
+            evidence(
+                "since",
+                EvidenceValue::TimestampMs(u64::try_from(since_ms).unwrap_or(0)),
+            ),
+        ],
+    ));
     Ok(())
 }
 

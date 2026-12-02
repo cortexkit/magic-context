@@ -89,6 +89,59 @@ const CHAT_MEMBERS: &[&str] = &[
     "ref",
     "also_held_by",
 ];
+/// A chat's one optional member.
+const CHAT_OPTIONAL: &str = "role";
+const HELD_MEMBERS: &[&str] = &["agent_id", "harness"];
+
+/// How long a reported member path may be, in characters. The path names
+/// where the member sits, never its value; a longer one is cut.
+const PATH_MAX: usize = 200;
+
+/// The first member of an answer this build does not know, as a path such
+/// as `result.chats[3].new_member`: a member beside `result`, in the
+/// result, in a chat, or in one of a chat's `also_held_by` entries. Only
+/// the member's name and place are given, never its value.
+fn unknown_member(outcome: &serde_json::Map<String, Value>) -> Option<String> {
+    let unknown = |object: &serde_json::Map<String, Value>, known: &dyn Fn(&str) -> bool| {
+        object
+            .keys()
+            .find(|member| !known(member))
+            .map(|member| match member.as_str() {
+                "" => "(empty)".to_owned(),
+                named => named.to_owned(),
+            })
+    };
+    let path = (|| {
+        if let Some(member) = unknown(outcome, &|member| member == "result") {
+            return Some(member);
+        }
+        let result = outcome.get("result")?.as_object()?;
+        if let Some(member) = unknown(result, &|member| REPLY_MEMBERS.contains(&member)) {
+            return Some(format!("result.{member}"));
+        }
+        for (n, chat) in result.get("chats")?.as_array()?.iter().enumerate() {
+            let Some(chat) = chat.as_object() else {
+                continue;
+            };
+            if let Some(member) = unknown(chat, &|member| {
+                CHAT_MEMBERS.contains(&member) || member == CHAT_OPTIONAL
+            }) {
+                return Some(format!("result.chats[{n}].{member}"));
+            }
+            let held = chat.get("also_held_by").and_then(Value::as_array);
+            for (m, entry) in held.into_iter().flatten().enumerate() {
+                let Some(entry) = entry.as_object() else {
+                    continue;
+                };
+                if let Some(member) = unknown(entry, &|member| HELD_MEMBERS.contains(&member)) {
+                    return Some(format!("result.chats[{n}].also_held_by[{m}].{member}"));
+                }
+            }
+        }
+        None
+    })()?;
+    Some(path.chars().take(PATH_MAX).collect())
+}
 
 fn named(value: &str) -> bool {
     !value.trim().is_empty()
@@ -105,8 +158,12 @@ pub(crate) fn decode_page(bytes: &[u8]) -> Result<Page, String> {
     if let Some(code) = outcome.get("code") {
         return Err(format!("refused: {code}"));
     }
-    if outcome.len() != 1 {
-        return Err("the answer carries members this build does not know".into());
+    // An unknown member anywhere makes the whole read unknown, not only the
+    // chat that carries it: a newer Entorhinal may have added a member that
+    // changes what an entry means. The path is reported, so a build that is
+    // behind is noticed as such.
+    if let Some(path) = unknown_member(outcome) {
+        return Err(format!("{}{path}", super::listing::UNKNOWN_MEMBER));
     }
     let result = outcome
         .get("result")

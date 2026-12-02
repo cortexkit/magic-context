@@ -25,6 +25,8 @@ mod legacy_tables_tests;
 mod listing_tests;
 #[path = "marker_tests.rs"]
 mod marker_tests;
+#[path = "member_tests.rs"]
+mod member_tests;
 #[path = "parking_tests.rs"]
 mod parking_tests;
 #[path = "record_tests.rs"]

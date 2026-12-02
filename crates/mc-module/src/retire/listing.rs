@@ -81,6 +81,16 @@ pub(crate) struct Page {
 /// makes the read unknown instead of looping.
 pub(crate) const MAX_PAGES: usize = 1_000;
 
+/// How an unknown read caused by a member this build does not know is
+/// worded: this, then the member's path ([`unknown_member_path`]).
+pub(crate) const UNKNOWN_MEMBER: &str = "Entorhinal's list has a member this build does not know: ";
+
+/// The member's path when `why` says a read was unknown because the list
+/// has a member this build does not know.
+pub(crate) fn unknown_member_path(why: &str) -> Option<&str> {
+    why.strip_prefix(UNKNOWN_MEMBER)
+}
+
 /// Read the list to its end through `fetch` (the page after a cursor,
 /// `None` for the first).
 ///
