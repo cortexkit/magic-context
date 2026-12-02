@@ -687,6 +687,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
         reply["capabilities"],
         json!([
             "compacting-preflight/v1",
+            cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES,
             subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY,
             subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY,
             "stop-session/v1"
@@ -709,6 +710,7 @@ async fn stop_session_manifest_and_role_describe_declare_the_provider_capability
             cp::COMPACTION_SIGNED_FLOOR_PROVIDES,
             cp::COMPACTION_NOTES_TOKENS_PROVIDES,
             cp::COMPACTION_LIMITS_PROVIDES,
+            cp::COMPACTION_MEDIA_LIMITS_PROVIDES,
             cp::COMPACTION_RENDER_FAILED_PROVIDES,
             cp::COMPACTION_NUMBERS_UNKNOWN_PROVIDES,
             cp::COMPACTION_STATEMENT_SEQ_PROVIDES,
