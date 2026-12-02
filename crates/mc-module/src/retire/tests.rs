@@ -47,6 +47,8 @@ mod rescore_tests;
 mod review4_probes_tests;
 #[path = "review5_probes_tests.rs"]
 mod review5_probes_tests;
+#[path = "review6_probes_tests.rs"]
+mod review6_probes_tests;
 #[path = "schema_guard_tests.rs"]
 mod schema_guard_tests;
 #[path = "scrub_tests.rs"]
