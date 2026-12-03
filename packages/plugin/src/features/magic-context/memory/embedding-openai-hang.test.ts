@@ -72,8 +72,9 @@ describe("embedding endpoint that accepts but never responds", () => {
             void provider.embed("fourth", undefined, "query").then((value) => {
                 fourth = value;
             });
-            // After its preflight continuations the fourth call must be finished,
-            // with no fetch dispatched (regardless of loopback delivery time).
+            // The open circuit refuses the fourth call before any request is sent. One
+            // turn of the event loop is enough for that refusal to settle, however
+            // slowly the loopback server delivers.
             await new Promise<void>((resolve) => setImmediate(resolve));
             expect(sent).toHaveBeenCalledTimes(3);
             expect(fourth).toBeNull();

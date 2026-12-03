@@ -196,7 +196,9 @@ describe.if(isPosix)("opencode helpers with a resolved binary path", () => {
 
     it("getOpenCodeVersion invokes the given absolute binary", () => {
         const bin = fakeOpencode('if [ "$1" = "--version" ]; then echo "1.2.3"; fi');
-        // The real executable witnesses the path and argument, not the budget.
+        // A timeout of 0 means no time limit, so a slow machine cannot turn this
+        // into a missing version. This test checks that the given binary is run
+        // with `--version`; the next test checks the time limit.
         expect(getOpenCodeVersion(bin, 0)).toBe("1.2.3");
     });
 
