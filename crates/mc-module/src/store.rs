@@ -36,6 +36,9 @@ fn no_command_answers(answers: &Arc<Vec<CommandAnswer>>) -> bool {
 /// What a session keeps across a restart.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Durable {
+    /// The offline mover can repeat its reply until a serving session saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_reply: Option<MoveReplyReceipt>,
     #[serde(default, skip_serializing_if = "no_command_answers")]
     pub command_answers: Arc<Vec<CommandAnswer>>,
     /// Anchored manual summary boundary, retained until summaries cover it.
@@ -173,6 +176,12 @@ pub struct Durable {
     /// change.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub numbers_unknown_tags: std::collections::BTreeSet<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MoveReplyReceipt {
+    pub checksum: String,
+    pub reply: String,
 }
 
 pub struct Store {
@@ -652,7 +661,34 @@ impl Store {
             .pragma_update(None, "user_version", SCHEMA_VERSION)
             .and_then(|()| connection.execute_batch("COMMIT;"))
             .map_err(|error| format!("store {}: {error}", path.display()))?;
-        Ok(Self {
+        Ok(Self::from_connection(path, connection, lease))
+    }
+
+    /// Open an already initialized store for an offline translated move.
+    /// Neither migrations nor routine startup maintenance may run before
+    /// the two-store move has passed preflight.
+    pub fn open_for_move(path: &Path) -> Result<Self, String> {
+        let lease = lock_store(path, false)?;
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|error| format!("store {}: {error}", path.display()))?;
+        connection
+            .busy_timeout(Duration::ZERO)
+            .map_err(|error| error.to_string())?;
+        let version: u32 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|error| format!("store {}: {error}", path.display()))?;
+        if version > SCHEMA_VERSION {
+            return Err(format!("store_too_new: {} has schema version {version}; this ck-mc supports {SCHEMA_VERSION}", path.display()));
+        }
+        if version != SCHEMA_VERSION {
+            return Err(format!("move_store_version_mismatch: {} has schema version {version}; required {SCHEMA_VERSION}; start the module once on this build before moving", path.display()));
+        }
+        Ok(Self::from_connection(path, connection, lease))
+    }
+
+    fn from_connection(path: &Path, connection: Connection, lease: std::fs::File) -> Self {
+        Self {
             last_saved: Mutex::new(None),
             text_cache: Mutex::new(Default::default()),
             #[cfg(test)]
@@ -671,7 +707,7 @@ impl Store {
             connection: Mutex::new(connection),
             _lease: lease,
             path: path.to_owned(),
-        })
+        }
     }
 
     /// Detect occupied destination keys without decoding state. Malformed

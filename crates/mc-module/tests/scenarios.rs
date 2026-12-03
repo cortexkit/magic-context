@@ -4597,6 +4597,9 @@ async fn a_fully_summarized_standalone_session_moves_in_with_its_history_and_num
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[path = "support/harness_change_move.rs"]
+mod harness_change_move;
+
 #[test]
 fn a_session_that_changes_harness_moves_every_row_to_the_runners_harness() {
     use mc_module::move_in::{move_in, MoveRequest};

@@ -71,6 +71,40 @@ Back up and restore the two together. If `sessions.db` names summaries that `con
 - **The gate.** Every move is recorded in `agent-data/journal.json` beside `context.db`, and the journal is enforced in every build, flag on or off. A session frozen at the source, or staged or being installed at the destination, is refused `session_moving`. A session released to another machine is refused `session_moved`, and the refusal names the new holder. Both refusals apply to Setup, notices, rides, tool calls, app and context reads, `ck-mc move-in` and `ck-mc rekey-runner`. A journal that cannot be read refuses every session. At startup an install the journal records as started is finished, and the files of ended moves are deleted. Jobs a frozen session's worker holds live only in memory, so a crash loses them: after the move is aborted, the runner's next notice is answered `setup_required`.
 - **Accepted losses.** Note numbers change on the destination, since a note's number is its row id there. A publication travels only while it holds a waiting fact. If the destination decides all of a moved publication's waiting facts, a later move back leaves that publication out, and the original machine's install deletes its hidden copy, decided facts included. The destination keeps the decided rows, and the memories they made sync through Engram on their own.
 
+## Moving a runner session on the same machine
+
+`ck-mc move-in` reads a JSON request on standard input. For a runner-to-runner move, set `source_runner_entries: true`, give the destination `session` (runner, harness, session id), and name the old key with `source_harness` and `source_session`. Hold both chats against writes until the move finishes. Other chats can keep running. A translated move requires a different, unused harness/session key and opens both stores at their current schema versions without migrating them. A refusal may still leave a new `sessions.db.lock` file.
+
+The `messages` array is in transcript order. Each row has:
+
+| Field | Meaning |
+| --- | --- |
+| `source_entry` | The old ordinal, or explicit `null` when the source has no entry. Required on every row. |
+| `entry` | The new ordinal, or `null` when the destination does not keep this row. Numbered entries start at 1 and have no gaps. |
+| `mid` | The destination's exact id, including any `.<n>` suffix on a repeated id. If there is no destination entry, use the source id as a placeholder. |
+| `source_mid` | Optional. The exact id stored by the source for a row with a `source_entry`. If absent, the old id is `mid`. |
+| `added` | `true` for a destination-only entry owned by the preceding numbered source row, such as a tool-results entry. Set `source_entry` to `null` and omit `source_mid`. |
+| `merged_into` | Optional on a numbered source row with `entry: null`. Names the numbered, non-added destination entry carrying its text. A row without this field and without a destination entry is left out. |
+
+`newest` names the last numbered destination entry. Optional top-level `tag_floor` is the highest tag number the source runner exported. The reply returns a versioned `view` with its checksum and a `tag_checkpoint` at least as large as `tag_floor`; the destination runner installs both. Sample requests, including forward and reverse translations and a refusal, are in `crates/mc-module/testdata/harness-change-move/`.
+
+A move is translated if the harness/session key changes or any row has `source_mid`. When it is translated, every destination entry before `newest` must fall inside a mapped summary range. The mover refuses an uncovered entry rather than hide an unsummarized message. It cuts through at most the predecessor of `newest`; the caller must ensure that the newest message does not contain tool results for calls the cut would hide. The previous runner's edits to individual message parts, such as dropped tool output or replaced text, are not carried.
+
+For `merged_into`, search joins the indexed text in source transcript order into one row for that destination entry. Its stored runner digest is empty: the joined index text did not come from a runner read, and a later read replaces that row with the runner's text rather than appending to it. Citation ranges can use the merged entry; summary and super-summary ranges cannot. A fact block, observation, or chunk embedding with no destination entry of its own uses a merged entry where available, else the nearest earlier entry, else the first. Nonzero `fallback_ranges` and `consolidated_blocks` in the reply count those ranges and the fact blocks absorbed into another block of the same publication, respectively.
+
+The move commits by writing fences under both harness/session keys in `context.db`. The fence records `version`, `state`, `runner`, `harness`, `session` (the destination), `source_harness`, `source_session`, `source_runner_entries`, `tag_checkpoint` (the same high-water mark returned to the runner), `cut`, `view_version`, `view_checksum`, and `moved_at`. An incoming runner move is a valid source for another move only after its fence commits and then only to a fresh destination. The next fence's `previous_move` is the whole overwritten incoming runner fence, including any earlier `previous_move`. A first runner move after import from the standalone Magic Context 0.49 plugin does not include that import's fence. The original source state in `sessions.db` stays where it was.
+
+If the reply is lost after a name-changing move commits, resend the same source name, complete destination key (including runner), and message list. The mover returns the saved reply from the destination's session state, byte for byte and without writing. Once the runner loads and saves the destination state, or if the keys or list checksum differ, retry can answer `session_already_moved` instead. A same-name runner change retains the old response on retry; `move-in` can only succeed on that path when there is no context history to move.
+
+To rehearse on closed SQLite copies outside the module's live data directory, provide the directory holding `context.db` and `sessions.db`, both harness/session keys, and the complete request:
+
+```sh
+cargo run -p mc-module --example renumber_rehearsal --locked -- \
+  --runner-move /path/to/closed-store-copies opencode2/old-id claude-code/new-id request.json
+```
+
+The rehearsal works on a second disposable copy. Its read-only pass checks the same preconditions as the move and reports coordinate obstacles, unmapped search rows, and repaired ranges before staging any writes. On success it reports the destination's row counts by table, the cut, and the tag checkpoint.
+
 ## Testing and placing
 
 - `cargo test -p mc-module` runs the unit tests and the scenario suite (`tests/scenarios/`), which drives whole sessions against the mock runner.

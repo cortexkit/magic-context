@@ -111,7 +111,7 @@ impl Fixture {
             .iter()
             .filter(|r| r.source_entry.flatten().is_some())
             .collect();
-        for (seq, from, to) in [(1, 1, 3), (2, 4, 8)] {
+        for (seq, from, to) in [(1, 1, 3), (2, 4, if host == "opencode2" { 10 } else { 12 })] {
             let first = source
                 .iter()
                 .find(|r| r.source_entry.flatten() == Some(from))
@@ -194,6 +194,16 @@ impl Fixture {
 
     fn refuses_unchanged(&self, code: &str) {
         let before = self.dumps();
+        if self.request.source_runner_entries {
+            let db = ContextDb::open_for_move(&self.dir.path().join("context.db")).unwrap();
+            let report =
+                mc_module::move_in::inspect_runner_list(&db, &self.store, &self.request).unwrap();
+            assert!(
+                report.details.iter().any(|error| error.starts_with(code)),
+                "first pass missed {code}: {:?}",
+                report.details
+            );
+        }
         let error = self.run().unwrap_err();
         assert!(error.starts_with(code), "{error}");
         assert_eq!(self.dumps(), before, "{code} changed a database");
@@ -267,7 +277,7 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
         assert_eq!(destination.version, 1);
         assert_eq!(
             destination.cut,
-            Some(if host == "opencode2" { 9 } else { 7 })
+            Some(if host == "opencode2" { 12 } else { 11 })
         );
         assert_eq!(fixture.scalar::<String>("SELECT value FROM schema_migrations_meta WHERE key LIKE 'mode3_move:plugin-host:%'"), plugin_fence);
 
@@ -299,9 +309,9 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
         assert_eq!(
             ranges,
             if host == "opencode2" {
-                vec![(1, 4), (5, 9)]
+                vec![(1, 4), (5, 12)]
             } else {
-                vec![(1, 2), (3, 7)]
+                vec![(1, 2), (3, 11)]
             }
         );
         let chunks: Vec<(i64, i64)> = fixture
@@ -453,28 +463,8 @@ fn runner_moves_use_source_entries_for_opencode2_and_pi() {
 #[test]
 fn runner_cut_includes_added_results_but_never_the_raw_tail() {
     let fixture = Fixture::new("opencode2");
-    // Source entry 2 is an assistant call; Broca split its result into entry 3.
-    fixture
-        .conn
-        .execute("DELETE FROM compartments WHERE sequence=2", [])
-        .unwrap();
-    let mid = fixture
-        .request
-        .messages
-        .as_ref()
-        .unwrap()
-        .iter()
-        .find(|r| r.source_entry.flatten() == Some(2))
-        .unwrap()
-        .mid
-        .as_str();
-    fixture
-        .conn
-        .execute(
-            "UPDATE compartments SET end_message=2,end_message_id=?1",
-            params![mid],
-        )
-        .unwrap();
+    // The last covered source entry is a call; Broca split its result into
+    // the destination entry immediately preceding the raw tail.
     let moved = fixture.run().unwrap();
     let added = fixture
         .request
@@ -482,7 +472,7 @@ fn runner_cut_includes_added_results_but_never_the_raw_tail() {
         .as_ref()
         .unwrap()
         .iter()
-        .find(|r| r.entry == Some(3))
+        .find(|r| r.entry == Some(12))
         .unwrap();
     assert!(moved
         .view
@@ -491,29 +481,23 @@ fn runner_cut_includes_added_results_but_never_the_raw_tail() {
         .any(|edit| matches!(&edit.op,EditOp::Cut{through} if through==&added.mid)));
     assert_eq!(
         fixture.store.load(&fixture.request.session).unwrap().cut,
-        Some(3)
+        Some(12)
+    );
+    assert_eq!(
+        fixture.scalar::<String>("SELECT end_message_id FROM compartments WHERE sequence=2"),
+        added.mid
     );
 }
 
 #[test]
-fn runner_without_summaries_starts_without_a_cut_and_keeps_the_plugin_tag_floor() {
+fn runner_name_change_without_summaries_refuses_to_hide_raw_history() {
     let mut fixture = Fixture::new("pi");
     fixture.request.tag_floor = Some(10);
     fixture
         .conn
         .execute("DELETE FROM compartments", [])
         .unwrap();
-    let moved = fixture.run().unwrap();
-    assert_eq!(moved.tag_checkpoint, 500);
-    assert!(!moved
-        .view
-        .edits
-        .iter()
-        .any(|e| matches!(e.op, EditOp::Cut { .. })));
-    assert_eq!(
-        fixture.store.load(&fixture.request.session).unwrap().cut,
-        None
-    );
+    fixture.refuses_unchanged("summaries_do_not_reach_newest: destination entry 1");
 }
 
 #[test]
@@ -541,11 +525,67 @@ fn runner_refusals_leave_both_full_database_dumps_unchanged() {
 
     let mut fixture = Fixture::new("opencode2");
     fixture.run().unwrap();
+    fixture.request.messages.as_mut().unwrap()[0].finished_summary = true;
     fixture.refuses_unchanged("session_already_moved:");
-    fixture.request.source_harness = Some("broca".into());
-    fixture.request.source_session = Some(TARGET.into());
-    fixture.request.session.session = "third-session".into();
+}
+
+fn second_same_id_move(fixture: &Fixture, session: &str) -> MoveRequest {
+    let rows = fixture
+        .request
+        .messages
+        .as_ref()
+        .unwrap()
+        .iter()
+        .filter_map(|row| {
+            let entry = row.entry?;
+            Some(json!({"mid": row.mid, "entry": entry, "source_entry": entry}))
+        })
+        .collect::<Vec<_>>();
+    serde_json::from_value(json!({
+        "session":{"runner":"broca", "harness":"opencode2", "session":session},
+        "source_harness":"broca", "source_session":TARGET, "source_runner_entries":true,
+        "preset":"head", "model":fixture.request.model, "rules":fixture.request.rules,
+        "context_window":100_000, "output_reserve":1000,
+        "newest":fixture.request.newest, "now":11, "messages":rows,
+    }))
+    .unwrap()
+}
+
+#[test]
+fn runner_same_id_move_accepts_a_finished_incoming_chat_but_not_its_old_key() {
+    let mut fixture = Fixture::new("opencode2");
+    fixture.run().unwrap();
+    let source = fixture.store.load(&fixture.source_key).unwrap();
+    fixture.request = second_same_id_move(&fixture, SOURCE);
     fixture.refuses_unchanged("session_already_moved:");
+    fixture.request.session.session = "fresh-return-session".into();
+    let first = fixture.scalar::<i64>("SELECT start_message FROM compartments WHERE sequence=1")
+        as usize
+        - 1;
+    let correct = std::mem::replace(
+        &mut fixture.request.messages.as_mut().unwrap()[first].mid,
+        "wrong-first-id".into(),
+    );
+    fixture.refuses_unchanged("ordinal_mismatch:");
+    fixture.request.messages.as_mut().unwrap()[first].mid = correct;
+    fixture.run().unwrap();
+    assert_eq!(fixture.store.load(&fixture.source_key).unwrap(), source);
+    assert_eq!(
+        fixture.scalar::<i64>(
+            "SELECT count(*) FROM compartments WHERE session_id='fresh-return-session'"
+        ),
+        2
+    );
+}
+
+#[test]
+fn runner_second_move_refuses_an_unfinished_incoming_chat() {
+    let mut fixture = Fixture::new("opencode2");
+    let state = Connection::open(fixture.dir.path().join("sessions.db")).unwrap();
+    state.execute_batch("CREATE TRIGGER fail_destination BEFORE INSERT ON sessions WHEN NEW.harness='broca' BEGIN SELECT RAISE(FAIL,'destination unavailable'); END;").unwrap();
+    assert!(fixture.run().unwrap_err().starts_with("state_save_failed:"));
+    fixture.request = second_same_id_move(&fixture, "fresh-return-session");
+    fixture.refuses_unchanged("incoming_move_unfinished:");
 }
 
 #[test]
@@ -593,7 +633,7 @@ fn runner_move_resumes_after_the_destination_state_save_fails() {
     fixture.run().unwrap();
     assert_eq!(
         fixture.store.load(&fixture.request.session).unwrap().cut,
-        Some(9)
+        Some(12)
     );
 }
 
@@ -610,7 +650,7 @@ fn runner_move_can_keep_the_source_session_name() {
     assert_eq!(fixture.store.load(&fixture.source_key).unwrap(), source);
     assert_eq!(
         fixture.store.load(&fixture.request.session).unwrap().cut,
-        Some(7)
+        Some(11)
     );
 }
 

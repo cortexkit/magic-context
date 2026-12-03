@@ -5,6 +5,251 @@ use super::*;
 use crate::move_batches::{self, Plan};
 use crate::move_renumber::Numbering;
 use serde_json::{json, Value};
+use std::cell::RefCell;
+
+const PROGRESS_PREFIX: &str = "mode3_runner_move:";
+
+pub(super) fn progress_key(harness: &str, session: &str) -> String {
+    format!("{PROGRESS_PREFIX}{harness}:{session}")
+}
+
+enum Prepared {
+    Reply(Moved),
+    Resume(Value, Option<Value>),
+    Start(Plan, Value, Option<Value>),
+}
+
+struct RunnerMove<'a> {
+    request: &'a MoveRequest,
+    source: &'a str,
+    session_id: &'a str,
+    progress_key: String,
+    from_fence: String,
+    to_fence: String,
+}
+
+impl<'a> RunnerMove<'a> {
+    fn new(request: &'a MoveRequest) -> Self {
+        let target = &request.session;
+        let source = request.source_harness.as_deref().unwrap_or(&target.harness);
+        let session_id = request.source_session.as_deref().unwrap_or(&target.session);
+        Self {
+            request,
+            source,
+            session_id,
+            progress_key: progress_key(source, session_id),
+            from_fence: fence_key(source, session_id),
+            to_fence: fence_key(&target.harness, &target.session),
+        }
+    }
+
+    fn finished_reply(&self, conn: &Connection, store: &Store) -> Result<Option<Moved>, String> {
+        if !self.request.changes_name() {
+            return Ok(None);
+        }
+        let Some(fence) = move_batches::record(conn, &self.from_fence)?.filter(|record| {
+            record["state"] == "moved"
+                && record["source_runner_entries"] == true
+                && record["source_harness"] == self.source
+                && record["source_session"] == self.session_id
+        }) else {
+            return Ok(None);
+        };
+        let refused = || {
+            format!(
+                "session_already_moved: {} already has an outgoing move",
+                self.session_id
+            )
+        };
+        let target = &self.request.session;
+        if fence["runner"] != target.runner
+            || fence["harness"] != target.harness
+            || fence["session"] != target.session
+            || move_batches::record(conn, &self.to_fence)?.as_ref() != Some(&fence)
+        {
+            return Err(refused());
+        }
+        let checksum = self
+            .request
+            .messages
+            .as_deref()
+            .map(Numbering::runner_checksum)
+            .ok_or_else(refused)?;
+        let progress = move_batches::record(conn, &self.progress_key)?.ok_or_else(refused)?;
+        if progress["state"] != "done"
+            || progress["checksum"] != checksum
+            || progress["target"] != json!(target)
+        {
+            return Err(refused());
+        }
+        let receipt = store
+            .load(target)
+            .and_then(|state| state.move_reply)
+            .ok_or_else(refused)?;
+        if receipt.checksum != checksum {
+            return Err(refused());
+        }
+        let reply: Moved = serde_json::from_str(&receipt.reply).map_err(|error| {
+            format!("move_reply_unavailable: stored move reply cannot be decoded: {error}")
+        })?;
+        if json!(reply.view.version) != fence["view_version"]
+            || json!(reply.view.checksum) != fence["view_checksum"]
+        {
+            return Err("move_reply_unavailable: destination view changed since the move".into());
+        }
+        Ok(Some(reply))
+    }
+
+    fn prepare(
+        &self,
+        conn: &Connection,
+        store: &Store,
+        report: Option<&RefCell<crate::move_renumber::RunnerMoveObstacles>>,
+    ) -> Result<Prepared, String> {
+        if let Some(reply) = self.finished_reply(conn, store)? {
+            return Ok(Prepared::Reply(reply));
+        }
+        let Self {
+            request,
+            source,
+            session_id,
+            progress_key,
+            from_fence,
+            to_fence,
+        } = self;
+        let target = &request.session;
+        preset::features(&request.preset)
+            .ok_or_else(|| format!("unknown preset `{}`", request.preset))?;
+        let messages = request
+            .messages
+            .as_deref()
+            .ok_or("invalid_messages: runner moves require messages with source_entry")?;
+        let numbering =
+            Numbering::runner_for_move(messages, &request.newest, request.changes_name())?;
+        if numbering.translates_ids() && !request.changes_name() {
+            return Err("translated_move_requires_new_session: source and destination harness/session keys must differ".into());
+        }
+        let previous_move = check_fences(
+            conn,
+            from_fence,
+            to_fence,
+            source,
+            session_id,
+            &target.runner,
+        )?;
+        check_incoming_moves(
+            conn,
+            progress_key,
+            [(&target.harness, &target.session), (source, session_id)],
+        )?;
+        if let Some(record) =
+            move_batches::record(conn, progress_key)?.filter(|record| record["state"] != "staging")
+        {
+            if record["checksum"] != numbering.checksum() || record["target"] != json!(target) {
+                return Err("renumber_conflict: source runner already has a move with a different transcript or destination".into());
+            }
+            crate::move_renumber::check_plan_endpoints(
+                conn,
+                &record,
+                &numbering,
+                source,
+                session_id,
+                Some((&target.harness, &target.session)),
+            )?;
+            serde_json::from_value::<Option<(u64, String)>>(record["cut"].clone())
+                .map_err(|error| format!("move_progress_invalid: saved cut: {error}"))?;
+            move_batches::validate_runner_resume(conn, progress_key, &record)?;
+            return Ok(Prepared::Resume(record, previous_move));
+        }
+        if store
+            .has_rows(target)
+            .map_err(|e| format!("state_read_failed: {e}"))?
+        {
+            return Err("target_exists: destination already has runner state".into());
+        }
+        // The FTS tables cannot distinguish harnesses at the same session
+        // id. Do not sweep a third harness into this move.
+        if source != &target.harness && session_id == &target.session && numbering.translates_ids()
+        {
+            let other: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM message_history_source WHERE session_id=?1 AND harness<>?2)", params![session_id,source], |row| row.get(0)).map_err(|error| error.to_string())?;
+            if other {
+                return Err(
+                    "target_exists: another harness owns search rows for this session id".into(),
+                );
+            }
+        }
+        let plan = Plan::default();
+        // The post-move head reads project/global memories from the same
+        // store. Discover a read failure before changing session ownership.
+        if numbering.translates_ids() {
+            let project = request.project.as_ref().map(|project| project.id.as_str());
+            crate::head_memories::read_rows(
+                conn,
+                project,
+                None,
+                request.now.min(i64::MAX as u64) as i64,
+            )
+            .map_err(|error| format!("history_head_unavailable: reading memories: {error}"))?;
+        }
+        let mut record = crate::move_renumber::plan_with_report(
+            conn,
+            (source, session_id),
+            &numbering,
+            &plan,
+            Some((&target.harness, &target.session)),
+            report,
+        )?;
+        plan_rekey(
+            conn,
+            &plan,
+            (source, session_id),
+            (&target.harness, &target.session),
+            &numbering,
+            &record,
+        )?;
+        let last: Option<i64> = conn.query_row(
+            "SELECT end_message FROM compartments WHERE session_id=?1 AND harness=?2 ORDER BY sequence DESC LIMIT 1",
+            params![session_id, source], |row| row.get(0),
+        ).optional().map_err(|e| e.to_string())?;
+        record["cut"] = json!(last.and_then(|end| numbering.runner_cut(end)));
+        record["target"] = json!(target);
+        Ok(Prepared::Start(plan, record, previous_move))
+    }
+}
+
+pub(super) fn inspect(
+    db: &ContextDb,
+    store: &Store,
+    request: &MoveRequest,
+) -> crate::move_renumber::RunnerMoveObstacles {
+    let report = RefCell::new(crate::move_renumber::RunnerMoveObstacles::default());
+    let movement = RunnerMove::new(request);
+    let prepared = crate::agent_data::refuse_offline(
+        &db.path,
+        [
+            (movement.source, movement.session_id),
+            (&request.session.harness, &request.session.session),
+        ],
+    )
+    .and_then(|()| db.with_connection(|conn| movement.prepare(conn, store, Some(&report))));
+    let mut report = report.into_inner();
+    match prepared {
+        Ok(Prepared::Start(_, record, _) | Prepared::Resume(record, _)) => {
+            report.unmapped_search_rows = record["unmapped_search_rows"].as_u64().unwrap_or(0);
+            report.fallback_ranges = record["fallback_ranges"].as_u64().unwrap_or(0);
+            report.consolidated_blocks = record["consolidated_blocks"].as_u64().unwrap_or(0);
+        }
+        Ok(Prepared::Reply(_)) => {}
+        Err(error) => {
+            let code = error
+                .split_once(':')
+                .map_or(error.as_str(), |(code, _)| code);
+            *report.counts.entry(code.into()).or_default() += 1;
+            report.details.push(error);
+        }
+    }
+    report
+}
 
 pub(super) fn move_in(
     db: ContextDb,
@@ -13,47 +258,28 @@ pub(super) fn move_in(
     request: &MoveRequest,
 ) -> Result<Moved, String> {
     let target = &request.session;
-    let source = request.source_harness.as_deref().unwrap_or(&target.harness);
-    let session_id = request.source_session.as_deref().unwrap_or(&target.session);
-    let features = preset::features(&request.preset)
-        .ok_or_else(|| format!("unknown preset `{}`", request.preset))?;
-    let messages = request
-        .messages
-        .as_deref()
-        .ok_or("invalid_messages: runner moves require messages with source_entry")?;
-    let numbering = Numbering::runner(messages, &request.newest)?;
-    let progress_key = format!("mode3_runner_move:{source}:{session_id}");
-    let from_fence = fence_key(source, session_id);
-    let to_fence = fence_key(&target.harness, &target.session);
-    let progress = db.with_connection(|conn| {
-        check_fences(conn, &from_fence, &to_fence, source, session_id)?;
-        if let Some(record) = move_batches::record(conn, &progress_key)? {
-            if record["checksum"] != numbering.checksum()
-                || record["target"] != serde_json::to_value(target).map_err(|e| e.to_string())? {
-                return Err("renumber_conflict: source runner already has a move with a different transcript or destination".into());
+    let movement = RunnerMove::new(request);
+    let (source, session_id) = (movement.source, movement.session_id);
+    let (from_fence, to_fence) = (&movement.from_fence, &movement.to_fence);
+    let prepared = db.with_connection(|conn| {
+        // Inspect and validate exactly the plan that will be staged.
+        match movement.prepare(conn, store, None)? {
+            Prepared::Reply(reply) => Ok::<_, String>(Err(reply)),
+            Prepared::Resume(record, previous) => {
+                move_batches::resume(conn, &movement.progress_key)?;
+                Ok(Ok((record, previous)))
             }
-            crate::move_renumber::check_plan_endpoints(conn, &record, &numbering, source, session_id, Some((&target.harness, &target.session)))?;
-            if move_batches::resume(conn, &progress_key)? {
-                return Ok(record);
+            Prepared::Start(plan, record, previous) => {
+                plan.stage(conn, &movement.progress_key, record.clone())?;
+                Ok(Ok((record, previous)))
             }
         }
-        if store.has_rows(target).map_err(|e|format!("state_read_failed: {e}"))? {
-            return Err("target_exists: destination already has runner state".into());
-        }
-        let plan = Plan::default();
-        // Validate every coordinate and destination before staging the first
-        // batch, so named refusals leave both databases unchanged.
-        let mut record = crate::move_renumber::plan_renumber(conn, source, session_id, &numbering, &plan, Some((&target.harness, &target.session)))?;
-        plan_rekey(conn, &plan, source, session_id, &target.harness, &target.session)?;
-        let last: Option<i64> = conn.query_row(
-            "SELECT end_message FROM compartments WHERE session_id=?1 AND harness=?2 ORDER BY sequence DESC LIMIT 1",
-            params![session_id, source], |row| row.get(0),
-        ).optional().map_err(|e| e.to_string())?;
-        record["cut"] = json!(last.and_then(|end| numbering.cut(end)));
-        record["target"] = serde_json::to_value(target).map_err(|e| e.to_string())?;
-        plan.stage(conn, &progress_key, record.clone())?;
-        Ok::<_, String>(record)
     })?;
+    let (progress, previous_move) = match prepared {
+        Ok(progress) => progress,
+        Err(reply) => return Ok(reply),
+    };
+    let features = preset::features(&request.preset).expect("preset checked before staging");
 
     let setup = SetupRequest::new(
         request.preset.clone(),
@@ -86,7 +312,7 @@ pub(super) fn move_in(
     let view = session
         .first_view_after_move(&settings, cut.as_ref().map(|(n, mid)| (*n, mid.as_str())))?;
     let cut_mid = view.edits.iter().find_map(|edit| match &edit.op {
-        cortexkit_role_compaction::view::EditOp::Cut { through } => Some(through.as_str()),
+        cortexkit_role_compaction::view::EditOp::Cut { through } => Some(through.clone()),
         _ => None,
     });
     let tag_checkpoint = db
@@ -95,20 +321,50 @@ pub(super) fn move_in(
         .max(request.tag_floor.unwrap_or(0));
     // Save only the destination key. Source views, pending requests to drop
     // parts and tag state remain untouched so a rollback can restore them.
+    let reply = Moved {
+        view,
+        tag_checkpoint,
+        warnings: Vec::new(),
+        source_state_kept: Some(true),
+        fallback_ranges: progress["fallback_ranges"].as_u64().unwrap_or(0),
+        consolidated_blocks: progress["consolidated_blocks"].as_u64().unwrap_or(0),
+    };
+    let mut durable = session.durable();
+    if request.changes_name() {
+        durable.move_reply = Some(crate::store::MoveReplyReceipt {
+            checksum: progress["checksum"]
+                .as_str()
+                .expect("progress has checksum")
+                .into(),
+            reply: serde_json::to_string(&reply).map_err(|error| error.to_string())?,
+        });
+    }
     store
-        .save(target, &session.durable())
+        .save(target, &durable)
         .map_err(|e| format!("state_save_failed: {e}"))?;
-    let fence = json!({
+    #[cfg(test)]
+    super::tests::after_commit("runner/state_save")?;
+    let mut fence = json!({
         "version": 3, "session": target.session, "harness": target.harness,
         "runner": target.runner, "state": "moved", "source_runner_entries": true,
         "source_harness": source, "source_session": session_id,
         "tag_checkpoint": tag_checkpoint, "cut": cut_mid,
-        "view_version": view.version, "view_checksum": view.checksum, "moved_at": request.now,
+        "view_version": reply.view.version, "view_checksum": reply.view.checksum, "moved_at": request.now,
     });
+    if let Some(previous_move) = previous_move {
+        fence["previous_move"] = previous_move;
+    }
     db.with_connection(|conn| {
         // The original plugin fence is deliberately not removed. Updating the
         // source-runner fence records its outgoing move and prevents a repeat.
-        check_fences(conn, &from_fence, &to_fence, source, session_id)?;
+        check_fences(
+            conn,
+            from_fence,
+            to_fence,
+            source,
+            session_id,
+            &target.runner,
+        )?;
         verify_source(
             conn,
             source,
@@ -116,9 +372,10 @@ pub(super) fn move_in(
             &target.harness,
             &target.session,
             &progress,
+            request.translates_ids(),
         )?;
         move_batches::transaction(conn, "fence", |tx| {
-            for key in [&from_fence, &to_fence] {
+            for key in [from_fence, to_fence] {
                 tx.execute(
                     "INSERT OR REPLACE INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
                     params![key, fence.to_string()],
@@ -128,12 +385,14 @@ pub(super) fn move_in(
             Ok(())
         })
     })?;
-    Ok(Moved {
-        view,
-        tag_checkpoint,
-        warnings: Vec::new(),
-        source_state_kept: Some(true),
-    })
+    if let Some(removed) = progress["removed_stale_stretches"].as_u64() {
+        tracing::info!(
+            session = session_id,
+            removed,
+            "ck-mc move-in: discarded stale history stretches"
+        );
+    }
+    Ok(reply)
 }
 
 /// Include tables without a harness (such as the FTS rowid map) and cited
@@ -150,14 +409,26 @@ fn tables(conn: &Connection) -> Result<Vec<(String, String, bool)>, String> {
 fn plan_rekey(
     conn: &Connection,
     plan: &Plan,
-    from: &str,
-    source: &str,
-    to: &str,
-    target: &str,
+    (from, source): (&str, &str),
+    (to, target): (&str, &str),
+    numbering: &Numbering,
+    record: &Value,
 ) -> Result<(), String> {
+    let first_stale_stretch = record.get("first_stale_stretch").and_then(Value::as_i64);
+    let move_scores = source != target
+        && conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM compartment_score_selections WHERE session_id=?1)",
+                [source],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| error.to_string())?;
     for (table, column, harness) in tables(conn)? {
         if !harness && source == target {
             continue;
+        }
+        if numbering.translates_ids() {
+            source_row_count(conn, &table, &column, harness, from, source)?;
         }
         let quoted = move_batches::quoted(&table);
         let target_filter = if harness {
@@ -185,9 +456,23 @@ fn plan_rekey(
                 | "message_fts_rowid_map"
                 | "session_meta"
                 | "compartment_history_versions"
-        ) {
+        ) || (move_scores
+            && matches!(
+                table.as_str(),
+                "compartment_score_selections" | "compartment_score_revisions"
+            ))
+            || (record["direct_search_rekey"] == true
+                && matches!(
+                    table.as_str(),
+                    "message_history_source" | "message_history_fts"
+                ))
+            || (numbering.maps_message_ids() && table == "primer_candidates")
+        {
             continue;
         }
+        // The previous plugin's tags, replay and marker rows only change
+        // owners. The plugin checks the fence and stops serving the chat;
+        // the runner has its own part identities and never reads these ids.
         let without_rowid: bool = conn
             .query_row(
                 "SELECT wr FROM pragma_table_list WHERE name=?1",
@@ -207,7 +492,15 @@ fn plan_rekey(
             )?;
             continue;
         }
-        let rows: Vec<i64> = if harness {
+        let rows: Vec<i64> = if let Some(first) =
+            first_stale_stretch.filter(|_| table == "history_stretches")
+        {
+            // The plan deletes the stale suffix before rekeying. Another
+            // chat may claim a freed rowid while the mover yields its lock.
+            conn.prepare("SELECT rowid FROM history_stretches WHERE session_id=?1 AND harness=?2 AND stretch_index<?3")
+                .and_then(|mut s| s.query_map(params![source, from, first], |r| r.get(0))?.collect())
+                .map_err(|error| error.to_string())?
+        } else if harness {
             move_batches::harness_rows(conn, &table, source)?
                 .into_iter()
                 .filter_map(|(id, h)| (h == from).then_some(id))
@@ -232,6 +525,12 @@ fn plan_rekey(
             }
             .map_err(|e| e.to_string())?;
         }
+    }
+    if source != target {
+        plan_pending_rescores(conn, plan, source, target)?;
+    }
+    if move_scores {
+        plan_scores(conn, plan, source, target)?;
     }
     // Summary and tag updates can create or advance these singleton rows.
     // Move them last, after those triggers have run, including a row that did
@@ -307,6 +606,74 @@ fn plan_rekey(
     Ok(())
 }
 
+fn plan_pending_rescores(
+    conn: &Connection,
+    plan: &Plan,
+    source: &str,
+    target: &str,
+) -> Result<(), String> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rescore_items from_item JOIN rescore_items to_item
+          USING(job_id,compartment_id) WHERE from_item.target_session_id=?1 AND from_item.state='pending' AND to_item.target_session_id=?2)",
+        params![source,target], |row| row.get(0),
+    ).map_err(|error| error.to_string())?;
+    if exists {
+        return Err(
+            "target_exists: rescore_items already holds a pending item's destination key".into(),
+        );
+    }
+    let items: Vec<String> = conn.prepare("SELECT id FROM rescore_items WHERE target_session_id=?1 AND state='pending' ORDER BY id")
+        .and_then(|mut s| s.query_map([source], |row| row.get(0))?.collect()).map_err(|e| e.to_string())?;
+    plan.phase("rekey/rescore_items");
+    for id in items {
+        plan.execute("UPDATE rescore_items SET target_session_id=?1 WHERE id=?2 AND target_session_id=?3 AND state='pending'", params![target,id,source]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn plan_scores(conn: &Connection, plan: &Plan, source: &str, target: &str) -> Result<(), String> {
+    let selections: Vec<Vec<rusqlite::types::Value>> = conn.prepare(
+        "SELECT rowid, compartment_id, sequence, revision_id, origin, job_id, batch_id, attempt_id
+           FROM compartment_score_selections WHERE session_id=?1 ORDER BY rowid",
+    ).and_then(|mut s| s.query_map([source], |row| (0..8).map(|i| row.get(i)).collect())?.collect())
+        .map_err(|e| e.to_string())?;
+    // Like snapshot installation, remove children before moving their
+    // parents, then insert the children again. Selections forbid UPDATE.
+    plan.phase("rekey/compartment_score_selections/delete");
+    for row in &selections {
+        plan.execute(
+            "DELETE FROM compartment_score_selections WHERE rowid=?1",
+            params![row[0]],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    let revisions: Vec<i64> = conn
+        .prepare("SELECT id FROM compartment_score_revisions WHERE session_id=?1 ORDER BY id")
+        .and_then(|mut s| s.query_map([source], |row| row.get(0))?.collect())
+        .map_err(|e| e.to_string())?;
+    plan.phase("rekey/compartment_score_revisions");
+    for id in revisions {
+        plan.execute(
+            "UPDATE compartment_score_revisions SET session_id=?1 WHERE id=?2",
+            params![target, id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    plan.phase("rekey/compartment_score_selections/insert");
+    for row in selections {
+        // SQLite may have assigned the deleted rowid to another chat while
+        // the mover yielded. The selection's identity is its session and sequence.
+        let mut args: Vec<&dyn rusqlite::ToSql> = row[1..].iter().map(|value| value as _).collect();
+        args.push(&target);
+        plan.execute(
+            "INSERT INTO compartment_score_selections(compartment_id,sequence,revision_id,origin,job_id,batch_id,attempt_id,session_id)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            &args,
+        ).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn plan_keyed_table(
     conn: &Connection,
     plan: &Plan,
@@ -377,46 +744,41 @@ fn verify_source(
     to: &str,
     target: &str,
     progress: &Value,
+    translated: bool,
 ) -> Result<(), String> {
     for (table, column, harness) in tables(conn)? {
         if !harness && source == target {
             continue;
         }
-        let filter = if harness {
-            format!("{column}=?1 AND harness=?2")
-        } else {
-            format!("{column}=?1 AND ?2 IS NOT NULL")
-        };
-        let count: usize = conn
-            .query_row(
-                &format!(
-                    "SELECT count(*) FROM {} WHERE {filter}",
-                    move_batches::quoted(&table)
-                ),
-                params![source, from],
-                |r| crate::store::read_unsigned(r, 0),
-            )
-            .map_err(|e| e.to_string())?;
+        let count = source_row_count(conn, &table, &column, harness, from, source)?;
         if count > 0 {
             return Err(source_changed(source, &table, count));
         }
     }
-    let found: u64 = conn
-        .query_row(
+    let found: u64 = if translated {
+        move_batches::search_source_rows(conn, to, target)
+            .map_err(|e| e.to_string())?
+            .len() as u64
+    } else {
+        conn.query_row(
             "SELECT count(*) FROM message_history_source WHERE session_id=?1 AND harness=?2",
             params![target, to],
             |r| crate::store::read_unsigned(r, 0),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+    };
     if progress["source_rows"]
         .as_u64()
         .is_some_and(|expected| expected != found)
     {
         return Err(source_changed(source, "message_history_source", 1));
     }
-    let found = move_batches::message_rows(conn, target)
-        .map_err(|e| e.to_string())?
-        .len() as u64;
+    let rows = if translated {
+        move_batches::all_message_rows
+    } else {
+        move_batches::message_rows
+    };
+    let found = rows(conn, target).map_err(|e| e.to_string())?.len() as u64;
     if progress["search_rows"]
         .as_u64()
         .is_some_and(|expected| expected != found)
@@ -426,22 +788,96 @@ fn verify_source(
     Ok(())
 }
 
+fn source_row_count(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    harness: bool,
+    from: &str,
+    source: &str,
+) -> Result<usize, String> {
+    let filter = if harness {
+        format!("{column}=?1 AND harness=?2")
+    } else {
+        format!("{column}=?1 AND ?2 IS NOT NULL")
+    };
+    conn.query_row(
+        &format!(
+            "SELECT count(*) FROM {} WHERE {filter}",
+            move_batches::quoted(table)
+        ),
+        params![source, from],
+        |row| crate::store::read_unsigned(row, 0),
+    )
+    .map_err(|e| e.to_string())
+}
+
 fn check_fences(
     conn: &Connection,
     from: &str,
     to: &str,
     harness: &str,
     session: &str,
-) -> Result<(), String> {
+    runner: &str,
+) -> Result<Option<Value>, String> {
     let source = move_batches::record(conn, from)?;
     let incoming = source.as_ref().is_none_or(|record| {
         record["state"] == "moved"
             && record["harness"] == harness
             && record["session"] == session
-            && record["source_runner_entries"] != true
+            && (record["source_runner_entries"] != true || record["runner"] == runner)
     });
     if !incoming || move_batches::record(conn, to)?.is_some() {
         return Err(format!("session_already_moved: {session} already has an outgoing move or the destination was moved"));
+    }
+    Ok(source.filter(|record| record["source_runner_entries"] == true))
+}
+
+fn check_incoming_moves(
+    conn: &Connection,
+    retry: &str,
+    keys: [(&str, &str); 2],
+) -> Result<(), String> {
+    // The progress cursor is durable before rows change. Its `done` state
+    // only means the context batches finished; the source fence commits the
+    // whole move, including the destination's saved view.
+    let rows: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT key, value FROM schema_migrations_meta WHERE key GLOB (?1 || '*') AND key<>?2",
+        )
+        .and_then(|mut s| {
+            s.query_map([PROGRESS_PREFIX, retry], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect()
+        })
+        .map_err(|e| e.to_string())?;
+    for (key, body) in rows {
+        let Ok(progress) = serde_json::from_str::<Value>(&body) else {
+            continue;
+        };
+        let target = &progress["target"];
+        let Some((harness, session)) = keys.into_iter().find(|&(harness, session)| {
+            target["harness"] == harness && target["session"] == session
+        }) else {
+            continue;
+        };
+        let source_key = &key[PROGRESS_PREFIX.len()..];
+        let fence = match source_key.split_once(':') {
+            Some((harness, session)) => move_batches::record(conn, &fence_key(harness, session))?,
+            None => None,
+        };
+        let finished = progress["state"] == "done"
+            && fence.is_some_and(|fence| {
+                fence["state"] == "moved"
+                    && fence["source_runner_entries"] == true
+                    && fence["harness"] == harness
+                    && fence["session"] == session
+                    && fence["runner"] == target["runner"]
+            });
+        if !finished {
+            return Err(format!("incoming_move_unfinished: {harness}/{session} is the destination of an unfinished runner move"));
+        }
     }
     Ok(())
 }

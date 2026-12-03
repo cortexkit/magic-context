@@ -4,6 +4,7 @@
 //!
 //! ```text
 //! cargo run -p mc-module --example renumber_rehearsal -- <context.db copy> <harness> <session> <messages.json>
+//! cargo run -p mc-module --example renumber_rehearsal -- --runner-move <store-copy dir> <source-harness>/<id> <target-harness>/<id> <move-in.json>
 //! ```
 //!
 //! `messages.json` is the list the runner's move tool would send: every
@@ -15,8 +16,16 @@
 use cortexkit_role_compaction::read::Cursor;
 use mc_module::move_renumber::{renumber, HostMessage, Numbering};
 
+#[path = "renumber_rehearsal/runner.rs"]
+mod runner;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, dir, source, target, request] = args.as_slice() {
+        if flag == "--runner-move" {
+            return runner::rehearse(dir.as_ref(), source, target, request.as_ref());
+        }
+    }
     let [db, harness, session, messages] = args.as_slice() else {
         return Err(
             "usage: renumber_rehearsal <context.db copy> <harness> <session> <messages.json>"

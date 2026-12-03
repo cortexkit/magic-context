@@ -535,7 +535,10 @@ fn select_facts(
 }
 
 /// A fact's stored evidence blocks with their source session, oldest first.
-fn fact_blocks(conn: &Connection, fact: i64) -> rusqlite::Result<Vec<(String, EvidenceBlock)>> {
+pub(crate) fn fact_blocks(
+    conn: &Connection,
+    fact: i64,
+) -> rusqlite::Result<Vec<(String, EvidenceBlock)>> {
     conn.prepare_cached(
         "SELECT b.source_session_id, b.start_ordinal, b.end_ordinal, b.role, b.parts_json, b.joined_text
          FROM memory_fact_block_links l JOIN memory_fact_blocks b ON b.id = l.block_id

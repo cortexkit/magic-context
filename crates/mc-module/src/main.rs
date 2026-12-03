@@ -419,9 +419,21 @@ fn move_in() -> Result<(), Box<dyn Error + Send + Sync>> {
     if !context_path.exists() {
         return Err(MISSING_STORE.into());
     }
-    let db = open_context_db(&context_path)?;
-    let store = Store::open(&store_path(&context_path).map_err(CliPathRefusal)?)?;
-    let request: mc_module::move_in::MoveRequest = serde_json::from_reader(std::io::stdin())?;
+    let request: Result<mc_module::move_in::MoveRequest, _> =
+        serde_json::from_reader(std::io::stdin());
+    let translated = request
+        .as_ref()
+        .is_ok_and(mc_module::move_in::MoveRequest::translates_ids);
+    let (db, store) = if translated {
+        let db = ContextDb::open_for_move(&context_path)?;
+        let store = Store::open_for_move(&store_path(&context_path).map_err(CliPathRefusal)?)?;
+        (db, store)
+    } else {
+        let db = open_context_db(&context_path)?;
+        let store = Store::open(&store_path(&context_path).map_err(CliPathRefusal)?)?;
+        (db, store)
+    };
+    let request = request?;
     // The session's rows are rewritten under both the harness it runs as and
     // the one the plugin kept it under; a move holding either is refused.
     let source_harness = request

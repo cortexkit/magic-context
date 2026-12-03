@@ -13,5 +13,9 @@ pub mod text;
 pub mod turn_one;
 pub mod turn_two;
 
+pub(crate) fn join_evidence_parts(parts: &[String]) -> String {
+    parts.join(" / ")
+}
+
 #[cfg(test)]
 mod tests;

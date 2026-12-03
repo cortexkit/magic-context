@@ -327,6 +327,7 @@ impl Session {
     pub fn durable(&self) -> crate::store::Durable {
         let _timing = crate::notice_cost_timing::span("session.durable");
         crate::store::Durable {
+            move_reply: None,
             command_answers: self.command_answers_for_save(),
             wrapup_target: self.wrapup_target.clone(),
             app: self.app.clone(),
@@ -368,7 +369,9 @@ impl Session {
     }
 
     /// Take back what a previous ck-mc process saved for the session.
-    pub fn restore(&mut self, durable: crate::store::Durable) {
+    pub fn restore(&mut self, mut durable: crate::store::Durable) {
+        // The offline reply is not part of a serving session's state.
+        durable.move_reply = None;
         self.command_answers = durable.command_answers;
         self.wrapup_target = durable.wrapup_target;
         self.app = durable.app.clone();

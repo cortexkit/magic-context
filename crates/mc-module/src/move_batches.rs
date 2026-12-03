@@ -101,6 +101,27 @@ pub(crate) fn message_rows(
     Ok(found)
 }
 
+/// Include rows displaced from the rowid map by an index replacement.
+pub(crate) fn all_message_rows(
+    conn: &Connection,
+    session: &str,
+) -> rusqlite::Result<Vec<(i64, String)>> {
+    conn.prepare(
+        "SELECT rowid, message_id FROM message_history_fts WHERE session_id=?1 ORDER BY rowid",
+    )?
+    .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
+}
+
+pub(crate) fn search_source_rows(
+    conn: &Connection,
+    harness: &str,
+    session: &str,
+) -> rusqlite::Result<Vec<(i64, String)>> {
+    conn.prepare("SELECT rowid, message_id FROM message_history_source WHERE session_id = ?1 AND harness = ?2")?
+        .query_map(params![session, harness], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+}
+
 pub(crate) fn session_tables(conn: &Connection) -> Result<Vec<String>, String> {
     conn.prepare(
         "SELECT m.name FROM sqlite_master m WHERE m.type='table'
@@ -231,10 +252,40 @@ impl Plan {
         record["state"] = "staging".into();
         record["batches"] = batches.len().into();
         record["next"] = 0.into();
+        // A corrected list may need fewer batches than an interrupted stage.
+        // Its old suffix must not survive the new plan's completion.
+        let obsolete = if crate::move_batches::record(conn, key)?
+            .is_some_and(|prior| prior["state"] == "staging")
+        {
+            let first = batch_key(key, 0);
+            let prefix = &first[..first.len() - 8];
+            let mut statement = conn.prepare("SELECT key FROM schema_migrations_meta WHERE substr(key,1,length(?1))=?1 ORDER BY key").map_err(|e| e.to_string())?;
+            let old = statement
+                .query_map([prefix], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            old.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|key| {
+                    key[prefix.len()..]
+                        .parse::<usize>()
+                        .is_ok_and(|index| index >= total)
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         // An incomplete staging pass has changed no session rows and can be
         // rebuilt. Publish 'applying' only after every batch is durable.
         let mut writer = checkpoints::Writer::new(conn)?;
         writer.transaction("stage/start", |tx| save(tx, key, &record))?;
+        for key in obsolete {
+            writer.transaction("stage/discard", |tx| {
+                tx.execute("DELETE FROM schema_migrations_meta WHERE key=?1", [key])
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            })?;
+        }
         let mut source = batches.into_iter().enumerate();
         let mut pending = std::collections::VecDeque::new();
         let mut staged = 0;
@@ -300,6 +351,44 @@ fn save(conn: &Connection, key: &str, record: &Value) -> Result<(), String> {
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
+}
+
+/// A runner retry must find every remaining batch before it applies one.
+pub(crate) fn validate_runner_resume(
+    conn: &Connection,
+    key: &str,
+    progress: &Value,
+) -> Result<(), String> {
+    match progress["state"].as_str() {
+        Some("done") => Ok(()),
+        Some("applying") => {
+            let total = progress["batches"]
+                .as_u64()
+                .ok_or("move_progress_invalid: batches")? as usize;
+            let next = progress["next"]
+                .as_u64()
+                .ok_or("move_progress_invalid: next")? as usize;
+            if next > total {
+                return Err("move_progress_invalid: cursor is past its batches".into());
+            }
+            for index in next..total {
+                let batch = read_batch(conn, key, index)
+                    .map_err(|error| format!("move_progress_invalid: batch {index}: {error}"))?;
+                if batch
+                    .writes
+                    .iter()
+                    .flat_map(|write| &write.args)
+                    .any(|arg| !arg.is_null() && !arg.is_string() && arg.as_i64().is_none())
+                {
+                    return Err(format!(
+                        "move_progress_invalid: unsupported argument in batch {index}"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        _ => Err("move_progress_invalid: runner move state".into()),
+    }
 }
 
 /// False means staging was interrupted: it is safe to rediscover original

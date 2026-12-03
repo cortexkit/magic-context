@@ -369,16 +369,22 @@ impl ContextDb {
     /// Open an existing store, bringing one at the plugin's last version up
     /// to [`SCHEMA_VERSION`]. Refuses a missing file and any other version.
     pub fn open(path: &Path) -> Result<Self, String> {
-        Self::open_writable(path, true)
+        Self::open_writable(path, true, false)
+    }
+
+    /// Open the exact schema the translated mover expects without migrating
+    /// or changing the database's journal mode.
+    pub fn open_for_move(path: &Path) -> Result<Self, String> {
+        Self::open_writable(path, false, true)
     }
 
     /// The background indexer must never change the shared store's mode. Its
     /// foreground owner establishes WAL first; a legacy mode stays retryable.
     pub(crate) fn open_background(path: &Path) -> Result<Self, String> {
-        Self::open_writable(path, false)
+        Self::open_writable(path, false, false)
     }
 
-    fn open_writable(path: &Path, establish_wal: bool) -> Result<Self, String> {
+    fn open_writable(path: &Path, establish_wal: bool, offline_move: bool) -> Result<Self, String> {
         let connection = Connection::open_with_flags(
             path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -403,6 +409,9 @@ impl ContextDb {
                 .map_err(|error| format!("context.db {}: {error}", path.display()))?;
         }
         if found != i64::from(SCHEMA_VERSION) {
+            if offline_move && found < i64::from(SCHEMA_VERSION) {
+                return Err(format!("move_store_version_mismatch: context.db {} is at schema version {found}; required {SCHEMA_VERSION}; start the module once on this build before moving", path.display()));
+            }
             return Err(format!(
                 "context.db {} is at schema version {found}; this ck-mc reads version {SCHEMA_VERSION}",
                 path.display()
@@ -454,7 +463,7 @@ impl ContextDb {
                 ),
             }
         }
-        if !mode.eq_ignore_ascii_case("wal") && !establish_wal {
+        if !mode.eq_ignore_ascii_case("wal") && !establish_wal && !offline_move {
             return Err(format!(
                 "context_wal_required: {} is in {mode} mode",
                 path.display()

@@ -379,7 +379,7 @@ mod attribution_tests {
     }
 }
 
-fn content_hash(content: &str) -> String {
+pub(crate) fn content_hash(content: &str) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(content.as_bytes()))
 }

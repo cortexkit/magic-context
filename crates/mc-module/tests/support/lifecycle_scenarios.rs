@@ -353,6 +353,8 @@ fn lifecycle_move_converts_the_plugins_numbers_across_a_compaction() {
     request.newest = cortexkit_role_compaction::read::Cursor::new(4, "m6", "d");
     let row = |mid: &str, entry: Option<u64>, finished_summary: bool| HostMessage {
         source_entry: None,
+        source_mid: None,
+        merged_into: None,
         mid: mid.into(),
         entry,
         finished_summary,

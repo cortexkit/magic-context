@@ -356,7 +356,11 @@ pub fn commit(
                         } else {
                             format!("{}-{}", block.start, block.end)
                         };
-                        format!("[{span}] {}: {}", block.role, block.parts.join(" / "))
+                        format!(
+                            "[{span}] {}: {}",
+                            block.role,
+                            super::join_evidence_parts(&block.parts)
+                        )
                     })
                     .collect()
             } else {
@@ -376,7 +380,7 @@ pub fn commit(
                     range.end as i64,
                     role,
                     serde_json::to_string(&parts).expect("strings serialize"),
-                    parts.join(" / "),
+                    super::join_evidence_parts(&parts),
                 ],
             )?;
             let block_id: i64 = tx.query_row(
