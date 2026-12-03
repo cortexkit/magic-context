@@ -1169,9 +1169,10 @@ pub fn parse_opencode_models_output(text: &str) -> Vec<String> {
 // Loading providers and plugins on a cold OpenCode 2 startup can take much longer
 // than the short probe used for install-state detection.
 const MODEL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+// Use the same timeout as doctor to give providers time to load when the service starts.
 const OPENCODE_V2_MODEL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
-// Keep the version rules the same as in `packages/plugin/src/shared/opencode-db-path.ts`.
+// Use the same rules as `openCodeHostGenerationFromVersion` in `packages/plugin/src/shared/opencode-db-path.ts`.
 fn is_opencode_v2(version: &str) -> bool {
     version.split_whitespace().any(|word| {
         let word = word.trim_start_matches('v');
@@ -1318,6 +1319,7 @@ async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, St
             if let Some(catalog) = probe_opencode_v2_catalog(&bin, &cwd).await {
                 return Ok(catalog);
             }
+            // Skip the verbose probe so its timeout cannot stop the last Windows fallback.
             if let Ok(models) = probe_opencode_catalog(&bin, MODEL_PROBE_TIMEOUT, false, &cwd).await
             {
                 return Ok(models);
@@ -2517,6 +2519,48 @@ esac
             assert_eq!(catalog.models, vec!["anthropic/claude-opus-5-5"]);
             assert!(catalog.variants.is_empty());
             assert_eq!(calls, "api\nverbose\nplain\n");
+        }
+    }
+
+    #[test]
+    fn opencode_catalog_v2_classifies_host_versions() {
+        for (version, expected) in [
+            ("0.0.0-beta-19234", true),
+            ("0.0.0-dev-19234", true),
+            ("opencode v2.0.12", true),
+            ("1.14.41", false),
+            ("unknown", false),
+        ] {
+            assert_eq!(super::is_opencode_v2(version), expected, "{version}");
+        }
+    }
+
+    #[test]
+    fn opencode_catalog_v2_sorts_deduplicates_and_validates_rows() {
+        let rows = serde_json::json!([
+            {"providerID": "zeta", "id": "model", "variants": []},
+            {"providerID": "alpha", "id": "nested/model", "variants": [
+                {"id": "low"}, {"id": "high"}, {"id": "low"}
+            ]},
+            {"providerID": "zeta", "id": "model", "variants": []},
+            {"providerID": "bad/provider", "id": "model"},
+            {"id": "missing-provider"},
+            {"providerID": "missing-id"},
+            {"providerID": "beta", "id": "no-variants"}
+        ]);
+        for (shape, payload) in [
+            ("wrapped", serde_json::json!({"data": &rows})),
+            ("bare", rows),
+        ] {
+            let catalog = super::parse_opencode_v2_catalog(&payload.to_string()).expect(shape);
+            assert_eq!(
+                catalog.models,
+                ["alpha/nested/model", "beta/no-variants", "zeta/model"],
+                "{shape}"
+            );
+            assert_eq!(catalog.variants.len(), 2, "{shape}");
+            assert_eq!(catalog.variants["alpha/nested/model"], ["high", "low"]);
+            assert!(catalog.variants["zeta/model"].is_empty(), "{shape}");
         }
     }
 
