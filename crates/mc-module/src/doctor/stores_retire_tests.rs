@@ -54,7 +54,10 @@ fn wrong_owner_and_old_move_records_are_left_and_counted_without_naming_chat_ids
     assert_eq!(findings.len(), 1);
     let text = format!("{:?}", findings[0]);
     assert!(text.contains("retire.unowned_move_records"), "{text}");
-    assert!(text.contains("mode3_move"), "{text}");
+    assert!(
+        text.contains(crate::move_in::FENCE_PREFIX.trim_end_matches(':')),
+        "{text}"
+    );
     assert!(
         text.contains("legacy_fences_may_hold_summary_text"),
         "{text}"
@@ -65,7 +68,7 @@ fn wrong_owner_and_old_move_records_are_left_and_counted_without_naming_chat_ids
             .unwrap()
             .unowned()
             .collect::<Vec<_>>(),
-        [("mode3_move:", 3)]
+        [(crate::move_in::FENCE_PREFIX, 3)]
     );
 }
 

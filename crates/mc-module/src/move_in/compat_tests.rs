@@ -156,9 +156,9 @@ fn canonical_context(path: &std::path::Path, only_113: bool) -> Vec<u8> {
                                 return None;
                             }
                             if [
-                                "mode3_runner_move:",
-                                "mode3_renumber:",
-                                "mode3_rekey:",
+                                crate::move_in::RUNNER_PROGRESS_PREFIX,
+                                crate::move_renumber::PROGRESS_PREFIX,
+                                crate::move_in::REKEY_PROGRESS_PREFIX,
                                 "agent_data_install:",
                             ]
                             .iter()

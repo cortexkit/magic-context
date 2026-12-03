@@ -78,7 +78,7 @@ fn a_runner_progress_target_that_disagrees_is_left_stored_and_counted() {
     let records = MoveRecords::read(&conn).unwrap();
     assert_eq!(
         records.unowned().collect::<Vec<_>>(),
-        [("mode3_runner_move:", 1)]
+        [(crate::move_in::RUNNER_PROGRESS_PREFIX, 1)]
     );
     delete_with_move_records(&mut conn, everything(HARNESS, "source"), &records).unwrap();
     assert_eq!(raw(&conn, &old), None);
@@ -287,7 +287,8 @@ fn mark_stager(conn: &mut Connection) {
 }
 
 fn has_scratch(conn: &Connection) -> bool {
-    conn.query_row("SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key >= 'mode3_batch:' AND key < 'mode3_batch;' AND instr(value, ?1)>0)", [SCRATCH_TEXT], |row| row.get(0)).unwrap()
+    let (low, high) = crate::move_batches::batch_bounds(&runner_progress_key(HARNESS, STAGER));
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key >= ?1 AND key < ?2 AND instr(value, ?3)>0)", params![low, high, SCRATCH_TEXT], |row| row.get(0)).unwrap()
 }
 
 fn assert_scratch_removed(conn: Connection, key: &str, db: &std::path::Path) {

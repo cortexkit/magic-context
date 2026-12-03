@@ -60,9 +60,18 @@ fn retire_removes_only_the_metadata_of_the_exact_session_id_after_an_index_cut()
             save(&conn, key, &format!("payload for {key}"));
         }
         conn.execute("INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES (?1,'mid',1,'user','message')", [chat]).unwrap();
+        conn.execute("INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES (?1,1,?2)", params![chat, conn.last_insert_rowid()]).unwrap();
         crate::move_in::tests::exit_after_phase("retire/message_history_fts");
         let cut = delete_session(&mut conn, everything(HARNESS, chat)).unwrap_err();
         assert_eq!(cut, "simulated process exit after commit");
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM message_history_fts WHERE session_id=?1",
+                [chat],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
         assert!(read(&conn, &skip(chat)).is_some());
         drop(conn);
 
@@ -171,8 +180,9 @@ fn finished_progress_and_its_batches_go_without_a_prefix_chat_batch() {
         &json!({"state":"done","target":{"harness":"new","session":"new-id","runner":"same"}})
             .to_string(),
     );
-    let mine = format!("mode3_batch:{progress}:00000000");
-    let other = format!("mode3_batch:{progress}:00000000:00000000");
+    let prefix = crate::move_batches::BATCH_PREFIX;
+    let mine = format!("{prefix}{progress}:00000000");
+    let other = format!("{prefix}{progress}:00000000:00000000");
     save(&conn, &mine, "orphaned text for the deleted chat");
     save(&conn, &other, "text for another chat");
     delete_session(&mut conn, everything(HARNESS, "old")).unwrap();
@@ -210,7 +220,7 @@ fn metadata_write_sites_and_their_families_are_classified() {
         ("mc-module/src/move_in.rs", 1),
         ("mc-module/src/move_in/runner.rs", 2),
         ("mc-module/src/move_batches.rs", 2),
-        ("mc-module/src/move_renumber.rs", 3),
+        ("mc-module/src/move_renumber.rs", 4),
         ("mc-module/src/retire/rows.rs", 3),
         ("mc-module/src/retire/scrub.rs", 1),
         ("mc-module/src/replica/apply.rs", 1),
