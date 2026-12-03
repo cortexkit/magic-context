@@ -193,8 +193,14 @@ export interface RunnerStatus {
     observed: "last_completion" | "resolved_for_route";
 }
 
+export interface CheckpointInstructionEstimate {
+    rows: number;
+    tokens: number;
+}
+
 export interface StatusDetail extends SidebarSnapshot {
     compartmentScores?: import("./score-visibility").CompartmentScoreVisibility;
+    checkpointInstructions?: CheckpointInstructionEstimate;
     /**
      * Version of the Magic Context package the answering server runs. The TUI
      * compares it with its own so the status dialog can say when the two differ

@@ -1724,3 +1724,290 @@ async fn an_owner_edit_and_delete_each_wake_the_project_with_a_higher_revision()
     );
     assert!(!crate::memory_changed::tests::carried(&test_bus).contains("zebra"));
 }
+
+/// Every row of `memories`, column by column, to compare the store before
+/// and after a command.
+fn memory_rows(conn: &Connection) -> BTreeMap<i64, Vec<rusqlite::types::Value>> {
+    let mut statement = conn.prepare("SELECT * FROM memories ORDER BY id").unwrap();
+    let columns = statement.column_count();
+    statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>("id")?,
+                (0..columns)
+                    .map(|index| row.get(index))
+                    .collect::<rusqlite::Result<Vec<_>>>()?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+/// A project memory whose row holds a value undo history can't record (a
+/// scope no writer uses), so an archive leaves it as it is.
+fn unrecordable(conn: &Connection, content: &str) -> i64 {
+    let id = memory(conn, "project", PROJECT, ARCHITECTURE, content);
+    conn.execute("UPDATE memories SET scope = 'galaxy' WHERE id = ?1", [id])
+        .unwrap();
+    id
+}
+
+/// An archive run answer, decoded and checked by the user-commands
+/// contract's own reply type, so a shape the contract refuses fails here.
+fn contract_reply(answer: &Value) -> wire::RunReply {
+    let reply: wire::RunReply = serde_json::from_value(answer.clone()).unwrap();
+    reply.check().unwrap();
+    reply
+}
+
+#[tokio::test]
+async fn an_archive_answer_names_each_memory_it_left_as_it_is_in_the_order_sent() {
+    let owner = Owner::new();
+    let conn = owner.conn();
+    let live = memory(&conn, "project", PROJECT, ARCHITECTURE, "First rule.");
+    let archived = memory(&conn, "project", PROJECT, ARCHITECTURE, "Second rule.");
+    conn.execute(
+        "UPDATE memories SET status = 'archived' WHERE id = ?1",
+        [archived],
+    )
+    .unwrap();
+    let odd = unrecordable(&conn, "Third rule.");
+    let other_live = memory(&conn, "project", PROJECT, ARCHITECTURE, "Fourth rule.");
+    let before = memory_rows(&conn);
+    let ids = json!({"ids": format!("{odd},{live},{archived},{other_live}")});
+    let (preview, answer) = owner
+        .apply("project_memory_archive", project(), ids, "archive-mixed")
+        .await;
+    // The preview counts what the answer names, from the same list.
+    assert_eq!(
+        preview["facts"],
+        json!([
+            {"label": "Memories", "value": 2.0, "unit": "count", "noun": "memories"},
+            {"label": "Already archived", "value": 1.0, "unit": "count", "noun": "memories"},
+            {"label": "History can't record", "value": 1.0, "unit": "count", "noun": "memories"},
+        ])
+    );
+    contract_reply(&answer);
+    assert_eq!(
+        answer,
+        json!({"outcome": "applied", "facts": [
+            {"label": "Memories archived", "value": 2.0, "unit": "count", "noun": "memories"},
+            {"label": format!("Memory {odd}: history can't record"), "state": "unavailable"},
+            {"label": format!("Memory {archived}: already archived"), "state": "off"},
+        ]})
+    );
+    // Exactly the two live, recordable memories changed; the two left as
+    // they are kept every column.
+    let after = memory_rows(&conn);
+    let changed: Vec<i64> = before
+        .keys()
+        .filter(|id| before[id] != after[id])
+        .copied()
+        .collect();
+    assert_eq!(changed, [live, other_live]);
+    assert_eq!(row(&conn, live).unwrap().3, "archived");
+    assert_eq!(row(&conn, other_live).unwrap().3, "archived");
+    for id in [odd, archived] {
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM memory_history WHERE memory_id = ?1",
+                id
+            ),
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_archive_answer_names_at_most_what_the_contract_allows() {
+    let owner = Owner::new();
+    let conn = owner.conn();
+    let live = memory(&conn, "project", PROJECT, ARCHITECTURE, "The live rule.");
+    let archived: Vec<i64> = (0..20)
+        .map(|index| {
+            let id = memory(
+                &conn,
+                "project",
+                PROJECT,
+                ARCHITECTURE,
+                &format!("Archived rule {index}."),
+            );
+            conn.execute(
+                "UPDATE memories SET status = 'archived' WHERE id = ?1",
+                [id],
+            )
+            .unwrap();
+            id
+        })
+        .collect();
+    let ids: Vec<String> = std::iter::once(live)
+        .chain(archived.iter().copied())
+        .map(|id| id.to_string())
+        .collect();
+    let (_, answer) = owner
+        .apply(
+            "project_memory_archive",
+            project(),
+            json!({"ids": ids.join(",")}),
+            "archive-capped",
+        )
+        .await;
+    let reply = contract_reply(&answer);
+    let facts = reply.facts.unwrap();
+    // The count, fourteen named memories in the order sent, and one count
+    // of the rest: sixteen, the contract's most.
+    assert_eq!(facts.len(), 16);
+    assert_eq!(answer["facts"][0]["label"], "Memories archived");
+    for (index, id) in archived.iter().take(14).enumerate() {
+        assert_eq!(
+            answer["facts"][index + 1]["label"],
+            format!("Memory {id}: already archived")
+        );
+    }
+    assert_eq!(
+        answer["facts"][15],
+        json!({"label": "More unchanged", "value": 6.0, "unit": "count", "noun": "memories"})
+    );
+}
+
+#[tokio::test]
+async fn a_restore_answer_still_counts_only_what_it_restored() {
+    let owner = Owner::new();
+    let conn = owner.conn();
+    let live = memory(&conn, "project", PROJECT, ARCHITECTURE, "Live rule.");
+    let archived = memory(&conn, "project", PROJECT, ARCHITECTURE, "Archived rule.");
+    conn.execute(
+        "UPDATE memories SET status = 'archived' WHERE id = ?1",
+        [archived],
+    )
+    .unwrap();
+    let (preview, answer) = owner
+        .apply(
+            "project_memory_restore",
+            project(),
+            json!({"ids": format!("{live},{archived}")}),
+            "restore-mixed",
+        )
+        .await;
+    assert_eq!(preview["facts"][1]["label"], "Not archived");
+    assert_eq!(
+        answer,
+        json!({"outcome": "applied", "facts": [
+            {"label": "Memories restored", "value": 1.0, "unit": "count", "noun": "memories"},
+        ]})
+    );
+}
+
+/// The tagged sample set `mc-user-commands-samples-v5`: every v4 sample,
+/// byte for byte, and two archive answers that name the memories they left
+/// as they are: a mixed batch, and one with more than the answer has room
+/// to name. Regenerate with `MC_UPDATE_USER_COMMAND_SAMPLES=1` (or set
+/// `MC_USER_COMMAND_SAMPLES_V5_DIR` to a writable folder).
+#[tokio::test]
+async fn owner_commands_record_v5_samples() {
+    use sha2::{Digest, Sha256};
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let v4 = testdata.join("mc-user-commands-samples-v4");
+    let mut samples: BTreeMap<String, String> = std::fs::read_to_string(v4.join("SHA256SUMS"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (_, name) = line.split_once("  ").unwrap();
+            (
+                name.to_owned(),
+                std::fs::read_to_string(v4.join(name)).unwrap(),
+            )
+        })
+        .collect();
+    let owner = Owner::new();
+    let conn = owner.conn();
+    let live = memory(
+        &conn,
+        "project",
+        PROJECT,
+        ARCHITECTURE,
+        "Views are immutable.",
+    );
+    let archived = memory(&conn, "project", PROJECT, ARCHITECTURE, "Folds re-tier.");
+    conn.execute(
+        "UPDATE memories SET status = 'archived' WHERE id = ?1",
+        [archived],
+    )
+    .unwrap();
+    let odd = unrecordable(&conn, "The cut moves on a rebuild.");
+    let (_, mixed) = owner
+        .apply(
+            "project_memory_archive",
+            project(),
+            json!({"ids": format!("{live},{archived},{odd}")}),
+            "sample-archive-mixed",
+        )
+        .await;
+    let first = memory(
+        &conn,
+        "project",
+        PROJECT,
+        ARCHITECTURE,
+        "Summaries publish.",
+    );
+    let mut ids = vec![first.to_string()];
+    for index in 0..18 {
+        let id = memory(
+            &conn,
+            "project",
+            PROJECT,
+            ARCHITECTURE,
+            &format!("Archived rule {index}."),
+        );
+        conn.execute(
+            "UPDATE memories SET status = 'archived' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        ids.push(id.to_string());
+    }
+    let (_, capped) = owner
+        .apply(
+            "project_memory_archive",
+            project(),
+            json!({"ids": ids.join(",")}),
+            "sample-archive-capped",
+        )
+        .await;
+    for (name, body) in [
+        ("project-memory-archive-mixed-run.json", mixed),
+        ("project-memory-archive-capped-run.json", capped),
+    ] {
+        contract_reply(&body);
+        let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
+        assert!(samples.insert(name.into(), bytes).is_none(), "{name}");
+    }
+    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V5_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v5"));
+    let update = std::env::var_os("MC_UPDATE_USER_COMMAND_SAMPLES").is_some();
+    if update {
+        std::fs::create_dir_all(&dir).unwrap();
+    }
+    let mut sums = String::new();
+    for (name, bytes) in &samples {
+        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes.as_bytes())));
+        if update && std::fs::read_to_string(dir.join(name)).ok().as_ref() != Some(bytes) {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join(name)).unwrap_or_default(),
+            *bytes,
+            "{name}"
+        );
+    }
+    if update {
+        std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap_or_default(),
+        sums
+    );
+}

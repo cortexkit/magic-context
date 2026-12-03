@@ -367,13 +367,19 @@ export function commitLkgWithRecoveryFence(args: {
     slot: LkgSlot;
     load: () => LkgSlot | undefined;
     commit: () => boolean;
+    // Pi's paired publication must know the write committed before readback or certification.
+    onCommitted?: () => void;
     rebuild?: boolean;
     retainDirtyRevision?: string;
     ownDirtyRevision?: string;
     requiredRevision?: string;
     cleanDigest?: string;
 }): boolean {
-    if (!durableFencesSupported()) return args.commit();
+    if (!durableFencesSupported()) {
+        const committed = args.commit();
+        if (committed) args.onCommitted?.();
+        return committed;
+    }
     const state = known(args.sessionId);
     // Once this process knows its fence is clean, it does not read or clear
     // another process's dirty mark. The fence does not guarantee byte stability
@@ -388,6 +394,7 @@ export function commitLkgWithRecoveryFence(args: {
         if (committed) {
             observer?.("committed");
             remember(args.sessionId, { state: "clean", record: null });
+            args.onCommitted?.();
         }
         return committed;
     }
@@ -409,6 +416,7 @@ export function commitLkgWithRecoveryFence(args: {
             publish(args.sessionId, args.load() ?? args.slot, "dirty", randomUUID());
         if (!args.commit()) return false;
         observer?.("committed");
+        args.onCommitted?.();
         const saved = args.load();
         if (!saved || representationKey(saved) !== representationKey(args.slot))
             throw new LkgRecoveryFenceError("Last-good commit did not match its certificate");

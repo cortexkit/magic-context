@@ -3,6 +3,7 @@ import { getTagsBySession } from "../../features/magic-context/storage";
 import { initializeDatabase } from "../../features/magic-context/storage-db";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { preloadTokenizer } from "./read-session-formatting";
 import type { MessageLike } from "./tag-messages";
 
 /**
@@ -79,11 +80,95 @@ export function registerTerminalToolArcTests(
             sessionId: string,
             fixture: TerminalToolArcFixture,
             percentage: number,
+            sizing?: {
+                currentTotalInputTokens: number;
+                ceilingTokens: number;
+                refusedInputTokens?: number;
+            },
         ) => number;
         terminalShape: (fixture: TerminalToolArcFixture) => TerminalShape;
     },
 ) {
     describe(`${harness} emergency drop keeps the request user-terminated`, () => {
+        test("a refusal drops extra arcs after the usual drops without keeping their large inputs", async () => {
+            await preloadTokenizer();
+            const run = (withRefusal: boolean) => {
+                const db = new Database(":memory:");
+                initializeDatabase(db);
+                const sessionId = `terminal-order-${harness}`;
+                try {
+                    const prompt = "Run both checks.";
+                    const calls = [
+                        { name: "read", input: { path: "a.ts" }, output: " the".repeat(2_500) },
+                        {
+                            name: "bash",
+                            input: { command: " the".repeat(10_000) },
+                            output: " the".repeat(5_000),
+                        },
+                    ];
+                    const fixture: TerminalToolArcFixture = {
+                        opencode: [
+                            {
+                                info: { id: "user", role: "user" },
+                                parts: [{ type: "text", text: prompt }],
+                            },
+                            {
+                                info: { id: "assistant", role: "assistant" },
+                                parts: calls.map(({ name, input, output }) => ({
+                                    type: "tool",
+                                    tool: name,
+                                    callID: name,
+                                    state: { status: "completed", input, output },
+                                })),
+                            },
+                        ],
+                        pi: [
+                            { role: "user", content: prompt, timestamp: 1 },
+                            {
+                                role: "assistant",
+                                stopReason: "toolUse",
+                                timestamp: 2,
+                                content: calls.map(({ name, input }) => ({
+                                    type: "toolCall",
+                                    id: name,
+                                    name,
+                                    arguments: input,
+                                })),
+                            },
+                            ...calls.map(({ name, output }, i) => ({
+                                role: "toolResult",
+                                toolName: name,
+                                toolCallId: name,
+                                timestamp: 3 + i,
+                                content: [{ type: "text", text: output }],
+                            })),
+                        ],
+                    };
+                    const dropped = adapter.cleanup(db, sessionId, fixture, 96, {
+                        currentTotalInputTokens: 66_000,
+                        ceilingTokens: 60_000,
+                        ...(withRefusal ? { refusedInputTokens: 75_000 } : {}),
+                    });
+                    const bash = getTagsBySession(db, sessionId).find(
+                        (tag) => tag.toolName === "bash",
+                    );
+                    const wire = JSON.stringify(
+                        harness === "opencode" ? fixture.opencode : fixture.pi,
+                    );
+                    return { dropped, bash: bash?.dropMode, length: wire.length };
+                } finally {
+                    closeQuietly(db);
+                }
+            };
+            const usual = run(false);
+            expect(usual.dropped).toBe(1);
+            expect(usual.bash).toBe("full");
+            const refused = run(true);
+            expect(refused.dropped).toBe(2);
+            expect(refused.bash).toBe("full");
+            expect(refused.length).toBeLessThan(usual.length);
+        });
+
         for (const percentage of [95, 100]) {
             test(`at ${percentage}% the newest completed arc survives as a skeleton`, () => {
                 const db = new Database(":memory:");

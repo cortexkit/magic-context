@@ -269,7 +269,10 @@ export function serializeTasks() {
 // including installs inside package test wrappers, so serialize those writers.
 export function writesWorkspace(command: string, id: string): boolean {
     return (
-        command.trim() === "bun install --frozen-lockfile" || resources(id).lock === "package-tests"
+        [
+            "bun install --frozen-lockfile",
+            "bash scripts/ci/install-workspace.sh --frozen-lockfile",
+        ].includes(command.trim()) || resources(id).lock === "package-tests"
     );
 }
 

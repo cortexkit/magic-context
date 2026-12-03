@@ -32,9 +32,15 @@ jobs:
     # Allowlist: operator + MC's GitHub App. Add SUBC's dispatch actor when named.
     if: contains(fromJSON('["ualtinok","magic-alfonso[bot]"]'), github.actor)
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Fetch and verify input bytes
+        env:
+          ARTIFACT_URL: ${{ inputs.artifact_url }}
         run: |
-          curl -fsSL -o input.zip "${{ inputs.artifact_url }}"
+          python3 scripts/ci/retry-install.py --label 'input signing archive' --timeout 60 \
+            --reset input.zip -- curl -fsSL -o input.zip -- "$ARTIFACT_URL"
           got="$(shasum -a 256 input.zip | awk '{print $1}')"
           if [ "$got" != "${{ inputs.sha256 }}" ]; then
             echo "REFUSED: input digest mismatch (got $got, pinned ${{ inputs.sha256 }})"

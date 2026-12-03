@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync, readFileSync, rmdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { log } from "./logger";
 import { isPidAlive, readProcessStartTime } from "./rpc-utils";
 import {
     ensurePrivateStorageDirectorySync,
@@ -74,6 +75,17 @@ export function withStorageFileMutex<T>(directory: string, work: () => T, timeou
             writeStorageFileSync(ownPath, encodedTicket(), { flag: "wx", forcePrivate: true });
             break;
         } catch (error) {
+            // The write can fail after it created the file. Only this call uses this name,
+            // so remove that empty ticket: its live owner would otherwise block every
+            // contender for this directory until the process exits. If the removal fails,
+            // the caller still sees the write error.
+            try {
+                rmSync(ownPath, { force: true });
+            } catch (cleanupError) {
+                log(
+                    `[magic-context] storage mutex could not remove its unwritten ticket ${ownPath}: ${String(cleanupError)}`,
+                );
+            }
             // A peer can remove the empty directory before this process writes its ticket.
             // On macOS, this race can also give EEXIST from mkdir or EINVAL from open.
             const code = (error as NodeJS.ErrnoException).code;

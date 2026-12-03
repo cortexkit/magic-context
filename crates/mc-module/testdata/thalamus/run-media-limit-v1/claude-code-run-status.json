@@ -1,0 +1,17 @@
+{
+  "error": {
+    "class": "permanent",
+    "detail": {
+      "limit": "long_edge_above"
+    },
+    "message": "the model request exceeds a media limit",
+    "provider_code": "media_limit_exceeded"
+  },
+  "state": "error",
+  "undelivered_steers": [],
+  "usage": {
+    "by_model": [],
+    "steps": 0,
+    "unreported_steps": 0
+  }
+}

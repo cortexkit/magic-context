@@ -1,5 +1,65 @@
 use super::fixture_tests::{head, worker, Fixture, EMPTY, PROJECT, T};
 use super::*;
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use std::cell::RefCell;
+
+thread_local! {
+    static NOTE_READS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn note_read(event: TraceEvent<'_>) {
+    if let TraceEvent::Stmt(_, sql) = event {
+        if sql.contains("FROM notes") {
+            NOTE_READS.with(|reads| reads.borrow_mut().push(sql.to_owned()));
+        }
+    }
+}
+
+/// Each statement reading the notes table that `work` runs on the
+/// replica's `context.db` connection.
+fn note_reads<R>(replica: &mut Replica, work: impl FnOnce(&mut Replica) -> R) -> (R, Vec<String>) {
+    NOTE_READS.with(|reads| reads.borrow_mut().clear());
+    let conn = replica.context.as_mut().unwrap();
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(note_read))
+        .unwrap();
+    let result = work(replica);
+    let conn = replica.context.as_mut().unwrap();
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .unwrap();
+    (result, NOTE_READS.with(RefCell::take))
+}
+
+/// A note of `harness`/`session` in `project`, written beside the fixture's
+/// own notes 1 to 4.
+fn note(
+    conn: &Connection,
+    id: i64,
+    kind: &str,
+    status: &str,
+    session: (&str, &str),
+    project: &str,
+) {
+    conn.execute(
+        "INSERT INTO notes (id, type, status, content, harness, session_id, project_path, created_at, updated_at)
+           VALUES (?1, ?2, ?3, 'A note.', ?4, ?5, ?6, ?7, ?7)",
+        params![id, kind, status, session.0, session.1, project, T + id],
+    )
+    .unwrap();
+}
+
+fn counts(page: &Value) -> Vec<(String, i64)> {
+    page["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["session"]["session"].as_str().unwrap().to_owned(),
+                row["note_count"].as_i64().unwrap(),
+            )
+        })
+        .collect()
+}
 
 fn sessions(page: &Value) -> Vec<String> {
     page["sessions"]
@@ -20,7 +80,7 @@ fn sessions_page_lists_the_projects_compacted_sessions_newest_activity_first() {
     assert_eq!(sessions(&page), ["s", "s-worker", "s-reader"]);
     assert_eq!(
         page["sessions"][0],
-        json!({"session": head(), "preset": "head", "last_activity_at": T + 9_000_000})
+        json!({"session": head(), "preset": "head", "last_activity_at": T + 9_000_000, "note_count": 1})
     );
     assert_eq!(page["sessions"][2]["preset"], "reader");
     let mut params = json!({"project":PROJECT,"limit":2});
@@ -47,7 +107,7 @@ fn sessions_page_lists_the_projects_compacted_sessions_newest_activity_first() {
         .unwrap();
     assert_eq!(
         empty["sessions"],
-        json!([{"session":{"runner":"thalamus-harness","harness":"opencode2","session":"s-empty"},"preset":"head"}])
+        json!([{"session":{"runner":"thalamus-harness","harness":"opencode2","session":"s-empty"},"preset":"head","note_count":0}])
     );
     for (params, code) in [
         (json!({"project":"pj-never"}), "project_unknown"),
@@ -62,6 +122,242 @@ fn sessions_page_lists_the_projects_compacted_sessions_newest_activity_first() {
             code
         );
     }
+}
+
+#[test]
+fn each_session_row_counts_the_live_notes_notes_page_lists_for_it() {
+    let fixture = Fixture::new();
+    let conn = fixture.context();
+    // The fixture gives session `s` (opencode2) one active and one
+    // dismissed note, and the project two smart notes.
+    note(&conn, 10, "session", "active", ("opencode2", "s"), PROJECT);
+    note(&conn, 11, "session", "active", ("pi", "s-reader"), PROJECT);
+    note(
+        &conn,
+        12,
+        "session",
+        "dismissed",
+        ("opencode2", "s-worker"),
+        PROJECT,
+    );
+    // Not `s`'s notes in this project: another project's, another
+    // harness's session with the same id, and a smart note naming it.
+    note(
+        &conn,
+        13,
+        "session",
+        "active",
+        ("opencode2", "s"),
+        "pj-other",
+    );
+    note(&conn, 14, "session", "active", ("pi", "s"), PROJECT);
+    note(&conn, 15, "smart", "pending", ("opencode2", "s"), PROJECT);
+    let mut replica = fixture.replica();
+    let page = replica
+        .read("sessions.page", &json!({"project":PROJECT}))
+        .unwrap();
+    assert_eq!(
+        counts(&page),
+        [
+            ("s".to_owned(), 2),
+            ("s-worker".to_owned(), 0),
+            ("s-reader".to_owned(), 1)
+        ]
+    );
+    // Each count is what notes.page lists for that session as live.
+    for row in page["sessions"].as_array().unwrap() {
+        let notes = replica
+            .read(
+                "notes.page",
+                &json!({"project":PROJECT,"session":row["session"],"type":"session"}),
+            )
+            .unwrap();
+        let live = notes["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|note| note["status"] != "dismissed")
+            .count();
+        assert_eq!(row["note_count"], live, "{row}");
+    }
+    // A session with no note at all counts zero.
+    let empty = replica
+        .read("sessions.page", &json!({"project":EMPTY}))
+        .unwrap();
+    assert_eq!(counts(&empty), [("s-empty".to_owned(), 0)]);
+}
+
+#[test]
+fn a_page_reads_its_note_counts_in_one_query() {
+    let fixture = Fixture::new();
+    let conn = fixture.context();
+    note(
+        &conn,
+        10,
+        "session",
+        "active",
+        ("opencode2", "s-worker"),
+        PROJECT,
+    );
+    note(
+        &conn,
+        11,
+        "session",
+        "active",
+        ("opencode2", "s-worker"),
+        PROJECT,
+    );
+    let mut replica = fixture.replica();
+    let params = json!({"project":PROJECT,"limit":2});
+    let (page, reads) = note_reads(&mut replica, |replica| {
+        replica.read("sessions.page", &params).unwrap()
+    });
+    assert_eq!(
+        counts(&page),
+        [("s".to_owned(), 1), ("s-worker".to_owned(), 2)]
+    );
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    // The query names exactly the page's sessions: the reader on the next
+    // page is not read.
+    assert_eq!(reads[0].matches('?').count(), 1 + 2, "{}", reads[0]);
+    let mut next = params.clone();
+    next["cursor"] = page["next"].clone();
+    let (second, reads) = note_reads(&mut replica, |replica| {
+        replica.read("sessions.page", &next).unwrap()
+    });
+    assert_eq!(counts(&second), [("s-reader".to_owned(), 0)]);
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    // A page with no row reads no note.
+    let (none, reads) = note_reads(&mut replica, |replica| {
+        replica
+            .read("sessions.page", &json!({"project":EMPTY,"preset":"reader"}))
+            .unwrap()
+    });
+    assert_eq!(none["sessions"], json!([]));
+    assert!(reads.is_empty(), "{reads:?}");
+}
+
+/// The note counts of a page are found through the session index, for the
+/// page's sessions only, however many notes the project holds. Prints what
+/// the read costs on a store of a few thousand notes (run with
+/// `--nocapture` to see it).
+#[test]
+fn note_counts_use_the_session_index_on_a_store_of_thousands_of_notes() {
+    const MANY: &str = "pj-many";
+    let fixture = Fixture::new();
+    let mut conn = fixture.context();
+    let keys: Vec<SessionRef> = (0..150)
+        .map(|index| SessionRef::new("thalamus-harness", "opencode2", format!("m-{index:03}")))
+        .collect();
+    let tx = conn.transaction().unwrap();
+    let mut id = 100;
+    for key in &keys {
+        // Twenty notes per session, every third dismissed.
+        for index in 0..20 {
+            id += 1;
+            let status = if index % 3 == 0 {
+                "dismissed"
+            } else {
+                "active"
+            };
+            note(
+                &tx,
+                id,
+                "session",
+                status,
+                ("opencode2", &key.session),
+                MANY,
+            );
+        }
+    }
+    for index in 0..2000 {
+        id += 1;
+        let session = format!("other-{}", index % 100);
+        note(
+            &tx,
+            id,
+            "session",
+            "active",
+            ("opencode2", &session),
+            "pj-other",
+        );
+    }
+    tx.commit().unwrap();
+    let total: i64 = conn
+        .query_row("SELECT COUNT(*) FROM notes", [], |row| row.get(0))
+        .unwrap();
+    let mut replica = fixture.replica();
+    for key in &keys {
+        replica.session_seen(key.clone(), MANY.into(), "/work/many".into(), "head".into());
+    }
+
+    // A full page: fifty rows, the most sessions.page sends.
+    let started = std::time::Instant::now();
+    let (page, reads) = note_reads(&mut replica, |replica| {
+        replica
+            .read("sessions.page", &json!({"project":MANY}))
+            .unwrap()
+    });
+    let page_elapsed = started.elapsed();
+    let rows = counts(&page);
+    assert_eq!(rows.len(), 50);
+    assert!(rows.iter().all(|(_, count)| *count == 13), "{rows:?}");
+    assert_eq!(reads.len(), 1, "{reads:?}");
+
+    // The same query for a hundred sessions, run directly.
+    let hundred: Vec<&SessionRef> = keys.iter().take(100).collect();
+    let started = std::time::Instant::now();
+    let (counted, reads) = note_reads(&mut replica, |replica| {
+        replica.note_counts(MANY, &hundred).unwrap()
+    });
+    let hundred_elapsed = started.elapsed();
+    assert_eq!(counted.len(), 100);
+    assert!(counted.values().all(|count| *count == 13));
+    let sql = &reads[0];
+    let conn = replica.context.as_ref().unwrap();
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .unwrap()
+        .query_map(
+            rusqlite::params_from_iter(vec![rusqlite::types::Value::Null; 1 + 100]),
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("USING INDEX idx_notes_session_status (session_id=?)")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.starts_with("SCAN notes")
+            || step.contains("idx_notes_project_status")
+            || step.contains("idx_notes_type_status")),
+        "{plan:?}"
+    );
+    // What the statement does: virtual machine steps, rows read by a full
+    // scan, and the time of the whole read.
+    let mut statement = conn.prepare(sql).unwrap();
+    let mut binds = vec![rusqlite::types::Value::Text(MANY.into())];
+    binds.extend(
+        hundred
+            .iter()
+            .map(|key| rusqlite::types::Value::Text(key.session.clone())),
+    );
+    let groups = statement
+        .query_map(rusqlite::params_from_iter(binds), |_| Ok(()))
+        .unwrap()
+        .count();
+    assert_eq!(groups, 100);
+    let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
+    let scanned = statement.get_status(rusqlite::StatementStatus::FullscanStep);
+    assert_eq!(scanned, 0);
+    eprintln!(
+        "note counts: {total} notes in the store; page of 50 read in {page_elapsed:?}; \
+         100 sessions counted in {hundred_elapsed:?}, {steps} VM steps, {scanned} full-scan steps; \
+         plan {plan:?}"
+    );
 }
 
 #[test]

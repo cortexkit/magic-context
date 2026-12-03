@@ -3,6 +3,8 @@ use std::process::{Command, Stdio};
 
 use super::*;
 
+pub(in super::super) const TEST_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// `(input, key)` pairs the 0.49 plugin's `resolveProjectIdentity` printed
 /// for paths that don't exist, which is its `dir:` fallback of the resolved
 /// path (carried over from the 0.49 Rust module's tests).
@@ -84,9 +86,9 @@ fn a_checkout_with_history_gets_its_smallest_root_commit_from_git() {
     golden_repository(&repo);
     assert_eq!(without_git(&repo), Probe::NeedsGit);
     let expected = format!("git:{GOLDEN_ROOT_COMMIT}");
-    assert_eq!(with_git(&repo, GIT_TIMEOUT), Ok(expected.clone()));
+    assert_eq!(with_git(&repo, TEST_GIT_TIMEOUT), Ok(expected.clone()));
     // A subfolder of the checkout has the checkout's key, as in the plugin.
-    assert_eq!(with_git(&repo.join("sub"), GIT_TIMEOUT), Ok(expected));
+    assert_eq!(with_git(&repo.join("sub"), TEST_GIT_TIMEOUT), Ok(expected));
     assert_eq!(
         smallest_root_commit("ffffffff\n  0123abcd \nnot-a-hash\n"),
         Some("0123abcd".to_owned())
@@ -101,7 +103,7 @@ fn a_repository_without_commits_keeps_its_directory_key() {
     git(&repo, &["init", "-q", "-b", "main"]);
     assert_eq!(without_git(&repo), Probe::Known(directory_key(&repo)));
     // Git says the same when the files alone can't.
-    assert_eq!(with_git(&repo, GIT_TIMEOUT), Ok(directory_key(&repo)));
+    assert_eq!(with_git(&repo, TEST_GIT_TIMEOUT), Ok(directory_key(&repo)));
 }
 
 #[test]
@@ -115,5 +117,5 @@ fn a_checkout_git_cannot_read_has_no_key() {
     )
     .unwrap();
     assert_eq!(without_git(&broken), Probe::NeedsGit);
-    assert!(with_git(&broken, GIT_TIMEOUT).is_err());
+    assert!(with_git(&broken, TEST_GIT_TIMEOUT).is_err());
 }

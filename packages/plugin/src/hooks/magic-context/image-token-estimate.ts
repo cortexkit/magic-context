@@ -23,7 +23,7 @@ export function estimateImageTokensFromDataUrl(url: string): number {
     return estimateImageTokensFromBase64(url.slice(0, comma), url.slice(comma + 1));
 }
 
-function estimateImageTokensFromBase64(header: string, payload: string): number {
+export function estimateImageTokensFromBase64(header: string, payload: string): number {
     // Only decode the first 512 base64 characters (384 bytes): enough for the
     // PNG IHDR, GIF and WebP headers. JPEG reads further on demand below,
     // because an EXIF block before the frame header can run to 64 KiB.

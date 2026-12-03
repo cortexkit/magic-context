@@ -46,7 +46,15 @@ RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
 
 # Bun: the CLI's setup wizard may invoke Bun-shaped tooling on some paths, and
 # real users frequently have it installed.
-RUN curl -fsSL https://bun.sh/install | bash
+# The installer downloads a release asset from GitHub, which now and then
+# answers 5xx for a minute. Try again a few times before failing the build.
+# A failed download of the installer itself leaves the pipe's exit status at
+# zero, so success also needs the binary to be there.
+RUN for attempt in 1 2 3 4 5; do \
+        if curl -fsSL https://bun.sh/install | bash && [ -x "$HOME/.bun/bin/bun" ]; then break; fi; \
+        if [ "$attempt" = 5 ]; then echo "bun install failed 5 times" >&2; exit 1; fi; \
+        sleep $((attempt * 20)); \
+    done
 ENV PATH="/root/.bun/bin:$PATH"
 
 # OpenCode (official curl|bash install), so the OpenCode setup/doctor path has a

@@ -14,27 +14,25 @@ fn line(branch: Option<&str>, commit: &str) -> Line {
 
 #[test]
 fn a_folders_line_is_its_branch_and_commit_or_its_commit_when_detached() {
+    let of_folder = |path: &Path| Line::of_folder_with_timeout(path, Duration::from_secs(60));
     let repo = Repo::on("master", &[("a.rs", "a\n")]);
     let head = repo.git(&["rev-parse", "HEAD"]).trim().to_owned();
-    assert_eq!(
-        Line::of_folder(repo.path()),
-        Some(line(Some("master"), &head))
-    );
+    assert_eq!(of_folder(repo.path()), Some(line(Some("master"), &head)));
     let (_outer, worktree) = repo.worktree("feature/x");
     std::fs::create_dir_all(worktree.join("deep")).unwrap();
     assert_eq!(
-        Line::of_folder(&worktree.join("deep")),
+        of_folder(&worktree.join("deep")),
         Some(line(Some("feature/x"), &head))
     );
     git_at(&worktree, &["checkout", "-q", "--detach"]);
-    assert_eq!(Line::of_folder(&worktree), Some(line(None, &head)));
+    assert_eq!(of_folder(&worktree), Some(line(None, &head)));
     // No repository, no folder, and a branch without a commit: no line.
     let plain = tempfile::tempdir().unwrap();
-    assert_eq!(Line::of_folder(plain.path()), None);
-    assert_eq!(Line::of_folder(&plain.path().join("missing")), None);
+    assert_eq!(of_folder(plain.path()), None);
+    assert_eq!(of_folder(&plain.path().join("missing")), None);
     let empty = tempfile::tempdir().unwrap();
     git_at(empty.path(), &["init", "-q"]);
-    assert_eq!(Line::of_folder(empty.path()), None);
+    assert_eq!(of_folder(empty.path()), None);
 }
 
 fn store() -> (tempfile::TempDir, ContextDb) {

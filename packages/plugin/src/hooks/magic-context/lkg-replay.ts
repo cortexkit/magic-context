@@ -469,6 +469,7 @@ export function buildLkgPrefix(
             prefix.push(visible);
         }
     }
+    canCountFromArray &&= canCountWithoutToJSON(prefix);
     let jsonPrefix: string;
     try {
         jsonPrefix = JSON.stringify(prefix);
@@ -734,6 +735,19 @@ export function validateLkgSeam(
     return true;
 }
 
+type LkgReplayStage = "savedRequestLoad" | "identityCheck" | "replayRebuild";
+
+function observeReplayStage(
+    onStage: ((stage: LkgReplayStage) => void) | undefined,
+    stage: LkgReplayStage,
+) {
+    try {
+        onStage?.(stage);
+    } catch {
+        // Observation cannot change whether a saved request is safe to replay.
+    }
+}
+
 export function replayLkg(args: {
     sessionId: string;
     messages: MessageLike[];
@@ -743,13 +757,16 @@ export function replayLkg(args: {
     skipSeamValidation?: boolean;
     /** Reapply persisted thinking-strip decisions before validating the candidate's wire shape. */
     prepareReplay?: (messages: MessageLike[]) => void;
+    onStage?: (stage: LkgReplayStage) => void;
 }): { ok: true; messages: MessageLike[] } | { ok: false; reason: LkgValidationFailure } {
     // A capture its pass never returned (withheld, then the pass threw or was
     // refused) was never sent. Replay the last request actually sent instead,
     // which is the saved one.
     discardWithheldServedCapture(args.sessionId);
+    if (args.onStage) observeReplayStage(args.onStage, "savedRequestLoad");
     const slot = getSlot(args.sessionId);
     if (!slot) return { ok: false, reason: "lkg_invalidated_reshape" };
+    if (args.onStage) observeReplayStage(args.onStage, "identityCheck");
     const requestedModelKeys = canonicalLkgModelKeys(args.modelKey, args.providerKey);
     const capturedModelKeys = canonicalLkgModelKeys(slot.modelKey, slot.providerKey);
     if (
@@ -781,6 +798,7 @@ export function replayLkg(args: {
         dropSlot(args.sessionId, "lkg_content_mismatch");
         return { ok: false, reason: "lkg_content_mismatch" };
     }
+    if (args.onStage) observeReplayStage(args.onStage, "replayRebuild");
     let prefix: MessageLike[];
     try {
         const parsed = JSON.parse(slot.jsonPrefix) as unknown;

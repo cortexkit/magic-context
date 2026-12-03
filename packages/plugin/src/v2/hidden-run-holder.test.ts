@@ -6,6 +6,7 @@ import type { HiddenChildHost, HiddenChildSetupBudget } from "./hidden-child-rec
 import {
     hiddenRunPlacement,
     matchesHiddenRunLocation,
+    supportsHolderArchive,
     supportsQuietHiddenChildren,
 } from "./hidden-run-holder";
 
@@ -127,12 +128,19 @@ test("all three displaced holder candidates are reported without creating a chil
     const { dir, cleanup } = createTestTempDir("oc2-holder-");
     try {
         const ids: string[] = [];
+        const archived: string[] = [];
         const create: CreateHolder = async (input) => {
             ids.push(input.id);
             return { ...input, location: { directory: join(dir, "elsewhere") } };
         };
-        const error = await hiddenRunPlacement(create, dir).catch((error: Error) => error);
+        const error = await hiddenRunPlacement(create, dir, undefined, {
+            update: async ({ sessionID }) => {
+                archived.push(sessionID);
+            },
+            log() {},
+        }).catch((error: Error) => error);
         expect(ids).toEqual([ids[0], `${ids[0]}_2`, `${ids[0]}_3`]);
+        expect(archived).toEqual([]);
         expect(error).toBeInstanceOf(Error);
         expect((error as Error).message).toBe(
             `No background holder at ${dir}; displaced holders: ${ids.join(", ")}`,
@@ -140,6 +148,14 @@ test("all three displaced holder candidates are reported without creating a chil
     } finally {
         cleanup();
     }
+});
+
+test("known old stable hosts skip holder archive, but newer and unknown hosts try it", () => {
+    expect(supportsHolderArchive("2.0.22")).toBe(false);
+    expect(supportsHolderArchive("2.3.2")).toBe(false);
+    expect(supportsHolderArchive("2.4.2")).toBe(false);
+    for (const version of ["2.4.3", "2.5.0", "0.0.0-dev-1367", undefined])
+        expect(supportsHolderArchive(version)).toBe(true);
 });
 
 test("a host-normalized location does not make the holder look displaced", async () => {
@@ -152,6 +168,109 @@ test("a host-normalized location does not make the holder look displaced", async
         }, dir);
         expect(ids).toEqual([placement.parentID]);
     } finally {
+        cleanup();
+    }
+});
+
+test("concurrent first holder placements start one archive without waiting for it", async () => {
+    const { dir, cleanup } = createTestTempDir("oc2-holder-archive-");
+    const pending = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const archive = {
+        update: ({ sessionID }: { sessionID: string }) => {
+            calls.push(sessionID);
+            started.resolve();
+            return pending.promise;
+        },
+        log() {},
+    };
+    const create: CreateHolder = async (input) => input;
+    try {
+        const placed = Promise.all([
+            hiddenRunPlacement(create, dir, undefined, archive),
+            hiddenRunPlacement(create, dir, undefined, archive),
+        ]);
+        const [first, second] = await Promise.race([
+            placed,
+            started.promise.then(async () => {
+                await Bun.sleep(125);
+                throw new Error("holder placement waited for the archive");
+            }),
+        ]);
+        expect(calls).toEqual([first.parentID]);
+        expect(second.parentID).toBe(first.parentID);
+        expect(second.id).not.toBe(first.id);
+    } finally {
+        pending.resolve();
+        cleanup();
+    }
+});
+
+test("an already archived holder returned by create does not receive an update", async () => {
+    const { dir, cleanup } = createTestTempDir("oc2-holder-archived-");
+    try {
+        const calls: string[] = [];
+        const create: CreateHolder = async (input) => ({ ...input, time: { archived: 123 } });
+        const placement = await hiddenRunPlacement(create, dir, undefined, {
+            update: async ({ sessionID }: { sessionID: string }) => {
+                calls.push(sessionID);
+            },
+            log() {},
+        });
+        expect(placement.parentID).toStartWith("ses_mc_bg_");
+        expect(calls).toEqual([]);
+    } finally {
+        cleanup();
+    }
+});
+
+test("failed archive attempts leave placements usable, retry on the next placement and log once", async () => {
+    const { dir, cleanup } = createTestTempDir("oc2-holder-archive-refused-");
+    try {
+        let attempts = 0;
+        const logs: string[] = [];
+        const archive = {
+            update: () => {
+                if (++attempts === 1) throw new Error("host threw during archive");
+                return Promise.reject(new Error("host rejected archive"));
+            },
+            log: (message: string) => logs.push(message),
+        };
+        const create: CreateHolder = async (input) => input;
+        const first = await hiddenRunPlacement(create, dir, undefined, archive);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(attempts).toBe(1);
+        const second = await hiddenRunPlacement(create, dir, undefined, archive);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(second.parentID).toBe(first.parentID);
+        expect(attempts).toBe(2);
+        expect(logs).toHaveLength(1);
+        expect(logs[0]).toContain("host threw during archive");
+    } finally {
+        cleanup();
+    }
+});
+
+test("a stalled archive expires without holding child placement or blocking the next attempt", async () => {
+    const { dir, cleanup } = createTestTempDir("oc2-holder-archive-stalled-");
+    const pending = Promise.withResolvers<void>();
+    try {
+        let attempts = 0;
+        const archive = {
+            update: () => (++attempts === 1 ? pending.promise : Promise.resolve()),
+            log() {},
+        };
+        const create: CreateHolder = async (input) => input;
+        const first = await hiddenRunPlacement(create, dir, undefined, archive);
+        expect(attempts).toBe(1);
+        // The unresolved host call cannot consume the hidden child setup budget.
+        await Bun.sleep(300);
+        const second = await hiddenRunPlacement(create, dir, undefined, archive);
+        expect(second.parentID).toBe(first.parentID);
+        expect(attempts).toBe(2);
+    } finally {
+        pending.resolve();
         cleanup();
     }
 });

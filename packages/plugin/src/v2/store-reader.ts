@@ -11,6 +11,7 @@ import {
 } from "../shared/opencode-db-path";
 import { sameProjectDirectory } from "../shared/project-directory-key";
 import { Database } from "../shared/sqlite";
+import { readCheckpointInstructionEstimate } from "./checkpoint-instruction-status";
 
 /** Compatibility export; shared/opencode-db-path.ts is the single filename authority. */
 export function sourceDatabaseFilename(
@@ -306,15 +307,42 @@ interface ReaderConnection {
     blobTable?: boolean;
 }
 
-function connect(path: string, identity = ""): ReaderConnection {
+function fileIdentity(path: string): string {
     const stat = statSync(path);
-    const acquiredIdentity = identity || `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+    return `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+}
+
+function openConfirmed(path: string, identity: string): Database | undefined {
     const db = new Database(path, { readonly: true, fileMustExist: true });
     try {
-        assertOpenCodeStoreGeneration(db, "v2", path);
+        // The SQLite bindings don't expose descriptor identity. Path stats detect
+        // a rename during open, but not a swap away and back or an in-place
+        // overwrite that keeps the inode (copying a backup over the file). They
+        // also can't tell whether OpenCode, after a backup was moved over its
+        // path while it runs, still serves drafts from its own connection to
+        // the old, unlinked file.
+        // `hostIdentity()` also includes the machine's host name, read on every
+        // call: a host name that changes while the process runs changes every
+        // identity. That costs a cache rebuild (or one refused turn if it lands
+        // inside a pass's restore), never a wrong request.
+        if (fileIdentity(path) === identity) {
+            assertOpenCodeStoreGeneration(db, "v2", path);
+            return db;
+        }
     } catch (error) {
         db.close();
         throw error;
+    }
+    db.close();
+    return undefined;
+}
+
+function connect(path: string, identity = fileIdentity(path)): ReaderConnection {
+    let db = openConfirmed(path, identity);
+    if (!db) {
+        identity = fileIdentity(path);
+        db = openConfirmed(path, identity);
+        if (!db) throw new Error("OpenCode database file changed during reader open");
     }
     const counters = debugCounters();
     counters.openReaders += 1;
@@ -323,7 +351,7 @@ function connect(path: string, identity = ""): ReaderConnection {
     return {
         db,
         statements: new Map(),
-        identity: acquiredIdentity,
+        identity,
         leases: 0,
         retired: false,
         ordinalSequences: new Map(),
@@ -369,8 +397,7 @@ export class V2StoreReaderPool {
     acquire(path: string): ReaderConnection {
         if (this.closed) throw new Error("Store reader pool is closed");
         const key = resolve(path);
-        const stat = statSync(key);
-        const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+        const identity = fileIdentity(key);
         let connection = this.connections.get(key);
         if (connection && connection.identity !== identity) {
             this.connections.delete(key);
@@ -501,7 +528,7 @@ export class V2StoreReader {
         this.db = this.connection.db;
     }
 
-    /** Identifies the database file this reader's connection actually opened: the
+    /** Identifies the database file as checked at connection open: the
      * machine's host name, the resolved path, and the file's device, inode and
      * creation time recorded when the connection was opened.
      * If OpenCode's database file is later replaced (for example a new file moved
@@ -1277,6 +1304,10 @@ export class V2StoreReader {
         });
     }
 
+    checkpointInstructionEstimate(sessionID: string) {
+        return readCheckpointInstructionEstimate(this.db, sessionID);
+    }
+
     sequenceForId(sessionID: string, id: string | null | undefined): number | undefined {
         if (!id) return undefined;
         const row = this.prepare(
@@ -1362,6 +1393,31 @@ export class V2StoreReader {
         const [predecessor, boundary] = rows;
         if (!predecessor || boundary?.id !== cutoff || rows.length > limit + 1) return undefined;
         return { predecessor, messageIDs: rows.slice(1).map(({ id }) => id) };
+    }
+
+    /**
+     * The `seq` of the last row before `cutoff`: null when `cutoff` is the
+     * session's first row, undefined when the session has no such row.
+     */
+    sequenceBefore(sessionID: string, cutoff: string): number | null | undefined {
+        const row = this.prepare(
+            `WITH target AS (SELECT seq FROM session_message WHERE session_id = ? AND id = ?)
+             SELECT (SELECT seq FROM target) AS target,
+                    (SELECT MAX(seq) FROM session_message
+                      WHERE session_id = ? AND seq < (SELECT seq FROM target)) AS before`,
+        ).get(sessionID, cutoff, sessionID) as
+            | { target: number | null; before: number | null }
+            | undefined;
+        if (typeof row?.target !== "number") return undefined;
+        return typeof row.before === "number" ? row.before : null;
+    }
+
+    /** The highest row `seq` below `seq` in the session, or null when there is none. */
+    highestSequenceBelow(sessionID: string, seq: number): number | null {
+        const row = this.prepare(
+            "SELECT MAX(seq) AS seq FROM session_message WHERE session_id = ? AND seq < ?",
+        ).get(sessionID, seq) as { seq: number | null } | undefined;
+        return typeof row?.seq === "number" ? row.seq : null;
     }
 
     /** Check the retained row and missing suffix in one SQLite read snapshot. */

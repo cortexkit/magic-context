@@ -1,0 +1,3 @@
+[
+  {"op":"hub.join_history","request":{},"principal":{"kind":"direct"},"reply":{"result":{"incarnation":"0123456789abcdef","joins":[{"done_at_ms":700,"hub_id":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","id_changes":[{"kind":"project","new_id":"pj-0000000000000002","old_id":"pj-0000000000000001"},{"kind":"agent","new_id":"agent_0000000000000014","old_id":"agent_000000000000000a"},{"agent_id":"agent_000000000000000b","kind":"agent_name","new_name":"Robin-Workshop","old_name":"Robin"}],"seq":1},{"done_at_ms":700,"hub_id":"efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef","id_changes":[{"agent_id":"agent_000000000000000b","kind":"agent_name","new_name":"Robin-Workshop-Workshop","old_name":"Robin-Workshop"}],"seq":2}]}}}
+]

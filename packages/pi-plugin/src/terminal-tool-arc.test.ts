@@ -5,7 +5,7 @@ import { applyPiHeuristicCleanup } from "./heuristic-cleanup-pi";
 import { createPiTranscript } from "./transcript-pi";
 
 registerTerminalToolArcTests("pi", {
-	cleanup(db, sessionId, fixture, percentage) {
+	cleanup(db, sessionId, fixture, percentage, sizing) {
 		const tagger = createTagger();
 		tagger.initFromDb(sessionId, db);
 		const transcript = createPiTranscript(fixture.pi, sessionId);
@@ -24,6 +24,7 @@ registerTerminalToolArcTests("pi", {
 					currentTotalInputTokens: percentage * 2000,
 					ceilingTokens: 200000 * 0.65,
 					usagePercentage: percentage,
+					...sizing,
 				},
 			},
 		);

@@ -44,6 +44,22 @@
             "hosts": ["opencode"]
         },
         {
+            "path": "tests/dreamer-curate-successor-oc1.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "OpenCode 1 advertises a successor argument only to the hidden Curate child, which archives into the named survivor; PID lsof verifies private stores.",
+            "contract_refs": ["DREAMER-TIMEOUTS"],
+            "hosts": ["opencode"]
+        },
+        {
+            "path": "tests/opencode2/dreamer-curate-successor.test.ts",
+            "tier": "ts-only",
+            "invocation": { "ts": true, "rust": false },
+            "rationale": "OpenCode 2 advertises a successor argument only to the hidden Curate child, which archives into the named survivor; PID lsof verifies private stores.",
+            "contract_refs": ["OC2-S2"],
+            "hosts": ["opencode2"]
+        },
+        {
             "path": "tests/opencode2/issue-889-model-switch.test.ts",
             "tier": "ts-only",
             "invocation": { "ts": true, "rust": false },
@@ -2693,6 +2709,15 @@
         },
         {
             "path": "src/contention-turn-outcome.test.ts",
+            "tier": "excluded",
+            "invocation": { "ts": false, "rust": false },
+            "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",
+            "rationale": "Verifies e2e infrastructure without launching a real host.",
+            "contract_refs": ["packages/e2e-tests/mode-manifest.json"],
+            "hosts": []
+        },
+        {
+            "path": "src/day-change.test.ts",
             "tier": "excluded",
             "invocation": { "ts": false, "rust": false },
             "runs_in": "scripts/ci/preflight-layout-manifest-and-shard-contracts.sh",

@@ -621,7 +621,9 @@ export function createMagicContextCommandHandler(deps: {
             }
 
             if (isFlush) {
-                result = executeFlush(deps.db, sessionId, deps.signedThinkingHold === "on");
+                result = executeFlush(deps.db, sessionId, {
+                    deferToTransform: deps.signedThinkingHold === "on",
+                });
                 deps.onFlush?.(sessionId);
                 if (isTuiConnected(sessionId)) {
                     pushNotification(

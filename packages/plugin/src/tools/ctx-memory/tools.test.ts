@@ -18,7 +18,10 @@ import {
     recordMemoryMapping,
     setMemoryClassification,
 } from "../../features/magic-context";
-import { takeCurateSafetyRefusalCount } from "../../features/magic-context/dreamer/curate-memory-safety";
+import {
+    parseCurateSafetyRefusal,
+    takeCurateSafetyRefusalCount,
+} from "../../features/magic-context/dreamer/curate-memory-safety";
 import { writeTaskStateJson } from "../../features/magic-context/dreamer/storage-task-schedule";
 import { V2_MEMORY_CATEGORIES } from "../../features/magic-context/memory/constants";
 import {
@@ -41,7 +44,9 @@ import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 
-const { createCtxMemoryListTools, createCtxMemoryTools } = await import("./tools");
+const { createCtxMemoryListTools, createCtxMemoryTools, createDreamerMemoryTools } = await import(
+    "./tools"
+);
 
 import { installMemoryLifecycleSchema } from "../../features/magic-context/migration-v99-memory-lifecycle";
 
@@ -1288,6 +1293,110 @@ describe("createCtxMemoryTools", () => {
             );
 
             expectAutomatedEdit(db, result, [source, successor]);
+        });
+
+        it("archives into the named survivor through ctx_memory_curate", async () => {
+            const projectPath = "/repo/project";
+            const category = "ARCHITECTURE";
+            const source = insertMemory(db, {
+                projectPath,
+                category,
+                content: "The loader starts the registry.",
+            });
+            const survivor = insertMemory(db, {
+                projectPath,
+                category,
+                content: "The loader validates and starts the registry.",
+            });
+            const { ctx_memory_curate: curate } = createDreamerMemoryTools({
+                db,
+                resolveProjectPath: () => projectPath,
+            });
+            const args = { action: "archive", ids: [source.id], content: "", category };
+            const context = dreamerToolContext(projectPath, "ses-curate-archive");
+            for (const agent of ["build", "explore"]) {
+                expect(
+                    await curate.execute(
+                        { ...args, superseded_by: survivor.id },
+                        { ...context, agent },
+                    ),
+                ).toBe("Error: ctx_memory_curate is only available to the dreamer agent.");
+            }
+            expect(await curate.execute(args, context)).toBe(
+                `Skipped archive for memory [ID: ${source.id}]: curate safety refusal (missing-active-same-category-successor); refused=1.`,
+            );
+            expect(getMemoryById(db, source.id)?.status).toBe("active");
+            expect(await curate.execute({ ...args, superseded_by: survivor.id }, context)).toBe(
+                `Archived memory [ID: ${source.id}].`,
+            );
+            expect(getMemoryById(db, source.id)).toMatchObject({
+                status: "archived",
+                supersededByMemoryId: survivor.id,
+            });
+            expect(takeCurateSafetyRefusalCount(context.sessionID)).toBe(1);
+        });
+
+        it("steers legacy dreamer calls that omit the required survivor to ctx_memory_curate", async () => {
+            const projectPath = "/repo/project";
+            const category = "ARCHITECTURE";
+            const memory = insertMemory(db, {
+                projectPath,
+                category,
+                content: "The project registry validates entries before starting.",
+            });
+            const context = dreamerToolContext(projectPath, "ses-curate-steer");
+            for (const [action, reason] of [
+                ["archive", "missing-active-same-category-successor"],
+                ["update", "content-loss"],
+            ] as const) {
+                const result = await tools.ctx_memory.execute(
+                    { action, ids: [memory.id], content: "Short.", category },
+                    context,
+                );
+                expect(result).toContain(
+                    "Use ctx_memory_curate to name the survivor with superseded_by.",
+                );
+                expect(parseCurateSafetyRefusal(action, String(result))).toEqual([reason]);
+            }
+            expect(takeCurateSafetyRefusalCount(context.sessionID)).toBe(2);
+            expect(getMemoryById(db, memory.id)).toMatchObject({
+                status: "active",
+                content: memory.content,
+            });
+        });
+
+        it("tells Curate to leave a memory alone at its third refusal, even across different verdicts", async () => {
+            const projectPath = "/repo/project";
+            const category = "ARCHITECTURE";
+            const seed = (content: string) => insertMemory(db, { projectPath, category, content });
+            const source = seed("The project registry validates entries before starting.");
+            const other = seed("The project registry reports configuration problems.");
+            const context = dreamerToolContext(projectPath, "ses-curate-repeat");
+            // A supplied but unusable successor continues to give just the safety verdict on the first two attempts.
+            const refuse = async (id: number, action: "update" | "archive") =>
+                String(
+                    await tools.ctx_memory.execute(
+                        { action, ids: [id], content: "Short.", category, superseded_by: id },
+                        context,
+                    ),
+                );
+            const archive = (id: number, count: number) =>
+                `Skipped archive for memory [ID: ${id}]: curate safety refusal (missing-active-same-category-successor); refused=${count}.`;
+            expect(await refuse(source.id, "update")).toBe(
+                `Skipped update for memory [ID: ${source.id}]: curate safety refusal (content-loss); refused=1.`,
+            );
+            expect(await refuse(source.id, "archive")).toBe(archive(source.id, 2));
+            const third = await refuse(source.id, "archive");
+            expect(third).toBe(
+                `${archive(source.id, 3)}\nMemory [ID: ${source.id}] is left as it is for this run. Do not try it again.`,
+            );
+            expect(parseCurateSafetyRefusal("archive", third)).toEqual([
+                "missing-active-same-category-successor",
+            ]);
+            expect(await refuse(other.id, "archive")).toBe(archive(other.id, 4));
+            expect(takeCurateSafetyRefusalCount(context.sessionID)).toBe(4);
+            expect(await refuse(source.id, "archive")).toBe(archive(source.id, 1));
+            expect(takeCurateSafetyRefusalCount(context.sessionID)).toBe(1);
         });
 
         it("allows a user-profile reason for a legacy user category when consolidation is valid", async () => {

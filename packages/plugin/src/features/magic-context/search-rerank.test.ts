@@ -379,6 +379,102 @@ test("product captures eligible lanes once and passes only fused top twenty text
     ).toBe(true);
 });
 
+const historyQuery = "durable writers share transaction fencing";
+const relevantPassage = `${historyQuery} with compare-and-swap locks.`;
+const longHistoryPrefix = "Révision: reviewed the background job and updated its notes. ".repeat(
+    34,
+);
+
+test("rerank keeps a complete short history body byte-for-byte", () => {
+    const body = `${historyQuery}\n\nRevisit in the next draft. `;
+    expect(candidateText("message m1", "assistant", body, historyQuery)).toBe(
+        `message m1\nassistant\n${body}`,
+    );
+});
+
+function indexHistory(database: Database, bodies: string[]) {
+    ensureMessagesIndexed(database, "s", () =>
+        bodies.map((text, index) => ({
+            id: `m${index + 1}`,
+            ordinal: index + 1,
+            role: "assistant",
+            parts: [{ type: "text", text }],
+        })),
+    );
+}
+
+test("reranks a late message match above the short result without altering returned text", async () => {
+    const database = store();
+    const short = `${historyQuery} in the old notes.\n\nSee the previous draft.`;
+    indexHistory(database, [short, `${longHistoryPrefix}\n${relevantPassage}`]);
+    const historyOptions = { ...options, sources: ["message"] } satisfies UnifiedSearchOptions;
+    const original = await unifiedSearch(database, "s", "git:test", historyQuery, {
+        ...historyOptions,
+        rerank: false,
+    });
+    expect(original.map((hit) => hit.source === "message" && hit.messageId)).toEqual(["m1", "m2"]);
+    const previousDocuments = candidateTexts(database, "s", "git:test", original);
+    expect(previousDocuments[1]).not.toContain(relevantPassage);
+    let documents: string[] = [];
+    const reranked = await unifiedSearch(database, "s", "git:test", historyQuery, {
+        ...historyOptions,
+        rerankClient: client((method, params) => {
+            if (method === "models.list") return catalog;
+            documents = (params as { candidates: string[] }).candidates;
+            return {
+                ...response,
+                scores: documents.map((text) => Number(text.includes(relevantPassage))),
+            };
+        }),
+    });
+    expect(reranked).toEqual([original[1], original[0]]);
+    expect(documents[0]).toBe(previousDocuments[0]);
+    expect(documents[1]).toContain(relevantPassage);
+    expect(documents.every((text) => Buffer.byteLength(text) <= 1024)).toBe(true);
+});
+
+test("rerank windows a matching compartment and keeps a meaning-only chunk's prefix", () => {
+    const database = store();
+    indexHistory(database, [
+        longHistoryPrefix,
+        relevantPassage,
+        longHistoryPrefix,
+        "All queued work is recovered.",
+    ]);
+    const compartments = [1, 3].map(
+        (startOrdinal): UnifiedSearchResult => ({
+            source: "compartment",
+            compartmentId: startOrdinal,
+            sessionId: "s",
+            startOrdinal,
+            endOrdinal: startOrdinal + 1,
+            title: "Background work",
+            content: "Displayed summary",
+            matchType: "semantic",
+            score: 1,
+        }),
+    );
+    const prefixes = candidateTexts(database, "s", "git:test", compartments);
+    expect(prefixes[0]).not.toContain(relevantPassage);
+    const documents = candidateTexts(database, "s", "git:test", compartments, historyQuery);
+    expect(documents[0]).toContain(relevantPassage);
+    expect(documents[1]).toBe(prefixes[1]);
+    expect(documents.every((text) => Buffer.byteLength(text) <= 1024)).toBe(true);
+});
+
+test("rerank does not window a non-history body even when it contains a late match", () => {
+    const database = store();
+    const memory = insertMemory(database, {
+        projectPath: "git:test",
+        category: "ARCHITECTURE",
+        content: `${longHistoryPrefix}\n${relevantPassage}`,
+    });
+    const pool = [hit(memory.id)];
+    const previous = candidateTexts(database, "s", "git:test", pool);
+    expect(previous[0]).not.toContain(relevantPassage);
+    expect(candidateTexts(database, "s", "git:test", pool, historyQuery)).toEqual(previous);
+});
+
 test("explicit multilingual prose reaches the reranker", async () => {
     const database = store();
     const query = "缓存预算为什么需要保持稳定 cache";

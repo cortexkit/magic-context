@@ -5,6 +5,7 @@ import {
     detectThinkingBindingMismatch,
     extractErrorMessage,
     isPrefixBoundThinkingModel,
+    isProviderSizeRefusal,
     parseReportedInputTokens,
     parseReportedLimit,
 } from "./overflow-detection";
@@ -369,6 +370,20 @@ describe("overflow-detection / detectOverflow", () => {
     });
 
     test.each([
+        // LiteLLM can omit the unit in the limit even when the input has one.
+        "input (485974 tokens) is longer than the model's context length (262144)",
+        // The same wording inside LiteLLM's HTTP 400 message, without the class name.
+        "litellm.BadRequestError: OpenAIException - The input (485974 tokens) is longer than the model's context length (262144).",
+    ])("detects LiteLLM overflow without the limit's unit and parses both counts: %s", (message) => {
+        expect(detectOverflow({ status: 400, message })).toMatchObject({
+            isOverflow: true,
+            reportedInputTokens: 485_974,
+            reportedLimit: 262_144,
+            reportedLimitProvenance: "combined",
+        });
+    });
+
+    test.each([
         1_260_773, 1_260_808,
     ])("extracts DeepSeek rejected input %d without counting completion tokens", (input) => {
         const message =
@@ -392,10 +407,164 @@ describe("overflow-detection / detectOverflow", () => {
         "The input (626827 tokens) could not be sent: connection reset",
         "Invalid API key; model's context length (262144 tokens)",
         "The input (626827 tokens) is longer than the configured log limit (262144 tokens)",
+        "The input (626827 tokens) is longer than the configured log limit (262144)",
+        "input (485974 tokens) is longer than expected; model's context length (262144)",
         "BadRequestError: expected an image in the messages, not text in the completion",
         "BadRequestError: invalid schema (1260773 in the messages, 131072 in the completion)",
     ])("does not classify ordinary provider errors as overflow: %s", (message) => {
         expect(detectOverflow({ status: 400, message })).toEqual({ isOverflow: false });
+    });
+
+    test("the unitless LiteLLM wording needs an input larger than the limit", () => {
+        // Counts that contradict an overflow are not one, even in the exact wording.
+        expect(
+            detectOverflow({
+                status: 400,
+                message: "input (19 tokens) is longer than the model's context length (262144)",
+            }),
+        ).toEqual({ isOverflow: false });
+    });
+
+    test("the unitless LiteLLM wording quoted by an authentication failure is not an overflow", () => {
+        const message =
+            "Invalid API key; rejected example body: input (485974 tokens) is longer than the model's context length (262144)";
+        // The failure's own words decide when the status is not given.
+        expect(detectOverflow({ message })).toEqual({ isOverflow: false });
+    });
+
+    test("an authentication status alone vetoes the unitless LiteLLM wording", () => {
+        const message = "input (485974 tokens) is longer than the model's context length (262144)";
+        expect(detectOverflow({ status: 401, message })).toEqual({ isOverflow: false });
+    });
+
+    // Probes of the unitless wording inside other errors. The status is read
+    // from status fields at every nesting level, never from the text.
+    const BARE = "input (485974 tokens) is longer than the model's context length (262144)";
+    test.each<[string, unknown, boolean]>([
+        [
+            "an authentication status nested under an outer 400",
+            { status: 400, error: { status: 401, message: BARE } },
+            false,
+        ],
+        [
+            "a permission status nested under an outer 400",
+            { statusCode: 400, data: { error: { statusCode: 403, message: BARE } } },
+            false,
+        ],
+        [
+            "an authentication message without an authentication status",
+            { status: 400, message: `Incorrect API key provided; example: ${BARE}` },
+            false,
+        ],
+        [
+            "an authentication error type with no status",
+            { type: "authentication_error", message: BARE },
+            false,
+        ],
+        [
+            "a permission error type nested in the body",
+            { status: 400, error: { type: "permission_error", message: BARE } },
+            false,
+        ],
+        [
+            "a permission error code in an HTTP body",
+            {
+                status: 400,
+                responseBody: JSON.stringify({
+                    error: { code: "permission_error", message: BARE },
+                }),
+            },
+            false,
+        ],
+        [
+            "a schema error quoting the sentence (422)",
+            { status: 422, message: `Unexpected examples[0] string: ${BARE}` },
+            false,
+        ],
+        [
+            "a quota error quoting the sentence (429)",
+            { status: 429, message: `quota exceeded: ${BARE}` },
+            false,
+        ],
+        [
+            "an input equal to the limit",
+            { status: 400, message: BARE.replace("485974", "262144") },
+            false,
+        ],
+        [
+            "a grouped input count that starts with 401",
+            { status: 400, message: BARE.replace("485974", "401,974") },
+            true,
+        ],
+        [
+            "a grouped input count that starts with 403",
+            { status: 400, message: BARE.replace("485974", "403 974") },
+            true,
+        ],
+        ["the bare sentence in an outer 400", { status: 400, message: BARE }, true],
+        [
+            "the bare sentence nested under an outer 400",
+            { statusCode: 400, data: { message: BARE } },
+            true,
+        ],
+    ])("unitless LiteLLM wording: %s", (_name, error, isOverflow) => {
+        expect(detectOverflow(error).isOverflow).toBe(isOverflow);
+    });
+
+    test.each<[string, unknown, boolean]>([
+        // The class-name and with-unit patterns run before the unitless check.
+        // The authentication guard covers only the unitless wording.
+        [
+            "an authentication status quoting the LiteLLM class name",
+            { status: 401, message: `ContextWindowExceededError: ${BARE}` },
+            true,
+        ],
+        [
+            "an authentication status quoting the wording with its unit",
+            { status: 401, message: `The ${BARE.replace("262144)", "262144 tokens)")}` },
+            true,
+        ],
+        [
+            "the old with-unit wording without its required leading article",
+            { status: 400, message: BARE.replace("262144)", "262144 tokens)") },
+            false,
+        ],
+        // Wordings no provider has been seen to send; not recognised.
+        [
+            "another wording of the same refusal",
+            {
+                status: 400,
+                message:
+                    "Model has a context window of 262144 tokens, but received 485974 input tokens.",
+            },
+            false,
+        ],
+        [
+            "the wording with a typographic apostrophe",
+            { status: 400, message: BARE.replace("model's", "model\u2019s") },
+            false,
+        ],
+        [
+            "the OpenAI wording",
+            {
+                status: 400,
+                message:
+                    "This model maximum context length is 262144 tokens. However, your messages resulted in 485974 tokens.",
+            },
+            true,
+        ],
+    ])("pin, as in the release: %s", (_name, error, isOverflow) => {
+        expect(detectOverflow(error).isOverflow).toBe(isOverflow);
+    });
+
+    test("a grouped input count is parsed whole", () => {
+        expect(
+            detectOverflow({ status: 400, message: BARE.replace("485974", "401,974") }),
+        ).toMatchObject({
+            isOverflow: true,
+            reportedInputTokens: 401_974,
+            reportedLimit: 262_144,
+        });
     });
 
     test("does not extract LiteLLM counts from ordinary errors or incomplete DeepSeek fields", () => {
@@ -680,5 +849,116 @@ describe("llama.cpp context-size limit extraction", () => {
                 "context size problem occurred while handling the request submitted at position 99999999 tokens",
             ),
         ).toBeUndefined();
+    });
+});
+
+describe("overflow-detection / plain-text status of a measured size refusal", () => {
+    // Pi and Oh My Pi hand the plugin a provider failure as one string. Its status can be
+    // written in several ways at the start of that string; every one of them is read.
+    const SPELLINGS: ReadonlyArray<(status: number) => string> = [
+        (status) => `${status}`,
+        (status) => `HTTP ${status}`,
+        (status) => `HTTP/1.1 ${status}`,
+        (status) => `HTTP/2 ${status}`,
+        (status) => `Error ${status}`,
+        (status) => `error: ${status}`,
+        (status) => `Error code: ${status}`,
+        (status) => `status ${status}`,
+        (status) => `status code ${status}`,
+        (status) => `status: ${status}`,
+        (status) => `[${status}]`,
+        (status) => `(${status})`,
+    ];
+    const REASONS: Record<number, string> = {
+        400: "Bad Request",
+        401: "Unauthorized",
+        403: "Forbidden",
+        404: "Not Found",
+        408: "Request Timeout",
+        413: "Payload Too Large",
+        422: "Unprocessable Entity",
+        429: "Too Many Requests",
+        500: "Internal Server Error",
+        502: "Bad Gateway",
+        503: "Service Unavailable",
+        504: "Gateway Timeout",
+        529: "Overloaded",
+    };
+    const SIZE_WORDING = "prompt is too long: 210000 tokens > 200000 maximum";
+    // The status alone, followed by a colon, or followed by its reason phrase.
+    const shapes = (status: number) =>
+        SPELLINGS.flatMap((spell) => [
+            `${spell(status)} ${SIZE_WORDING}`,
+            `${spell(status)}: ${SIZE_WORDING}`,
+            `${spell(status)} ${REASONS[status]}: ${SIZE_WORDING}`,
+        ]);
+
+    test.each([
+        401, 403, 404, 408, 422, 429, 500, 502, 503, 504, 529,
+    ])("a vetoed status %d rejects the refusal in every spelling", (status) => {
+        for (const text of shapes(status)) {
+            expect({ text, overflow: detectOverflow(text).isOverflow }).toEqual({
+                text,
+                overflow: true,
+            });
+            expect({ text, refusal: isProviderSizeRefusal(text) }).toEqual({
+                text,
+                refusal: false,
+            });
+        }
+    });
+
+    test.each([
+        400, 413,
+    ])("a leading %d still accepts a size wording in every spelling", (status) => {
+        for (const text of shapes(status))
+            expect({ text, refusal: isProviderSizeRefusal(text) }).toEqual({
+                text,
+                refusal: true,
+            });
+    });
+
+    test.each([
+        "prompt is too long: the limit of 429 tokens was exceeded",
+        "prompt is too long after 413 ms",
+        "Prompt exceeds the limit of 64000 tokens; retried 503 times",
+        "prompt is too long (429 tokens over)",
+    ])("a number elsewhere in the sentence is not a status: %s", (text) => {
+        expect(isProviderSizeRefusal(text)).toBe(true);
+    });
+
+    // Each provider wording the overflow detector recognizes (OVERFLOW_PATTERNS and its
+    // special cases) is still both an overflow and a measured size refusal.
+    test.each<[string, string]>([
+        ["Anthropic", "prompt is too long: 210000 tokens > 200000 maximum"],
+        ["Bedrock", "Input is too long for requested model."],
+        ["OpenAI", "This model's maximum context length is 128000 tokens"],
+        ["Gemini", "Input token count 1234567 exceeds the maximum number of tokens allowed"],
+        ["xAI", "the maximum prompt length is 256000 tokens but the prompt was 300000"],
+        ["Groq", "Please reduce the length of the messages or completion"],
+        ["OpenRouter", "the maximum context length is 32768 tokens"],
+        ["Copilot", "Prompt exceeds the limit of 64000 tokens"],
+        ["llama.cpp", "Prompt exceeds the available context size"],
+        ["LM Studio", "Prompt greater than the context length of the model"],
+        ["MiniMax", "context window exceeds limit"],
+        ["Moonshot", "exceeded model token limit of 131072"],
+        ["generic code text", "context_length_exceeded"],
+        ["HTTP 413", "413 request entity too large"],
+        ["vLLM limit", "context length is only 4096 tokens, prompt was 5000"],
+        ["vLLM model", "maximum model length is 8192 tokens"],
+        ["vLLM input", "input length 10000 exceeds the context length of 8000"],
+        ["Ollama", "prompt too long; exceeded max context length"],
+        ["Mistral", "Prompt too large for model with 32768 maximum context length"],
+        ["z.ai", "model_context_window_exceeded"],
+        ["Lemonade", "Context size has been exceeded"],
+        ["local engine", "AI_APICallError: prepared prompt exceeds Engine max_context 262144"],
+        [
+            "LiteLLM unitless",
+            "input (485974 tokens) is longer than the model's context length (262144)",
+        ],
+        ["cold request", "This request is too large to start a new session (limit 350000)"],
+    ])("a released provider wording still arms a measured refusal: %s", (_, text) => {
+        expect(detectOverflow(text).isOverflow).toBe(true);
+        expect(isProviderSizeRefusal(text)).toBe(true);
     });
 });

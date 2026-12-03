@@ -81,6 +81,8 @@ fn status_shows_the_lock_each_task_and_its_last_run() {
         json!({
             "task": "swe:classify-memories",
             "kind": "classify-memories",
+            "title": "Classify memories",
+            "description": "Sets each new memory's kind and importance, which decide where it appears in the prompt.",
             "enabled": true,
             "schedule": {"every": "day", "at": "06:00", "time_zone": ZONE},
             "next_due_at": FUTURE,
@@ -94,6 +96,8 @@ fn status_shows_the_lock_each_task_and_its_last_run() {
         json!({
             "task": "swe:compress-cues",
             "kind": "compress-cues",
+            "title": "Shorten memory cues",
+            "description": "Writes the short cue of each memory that the memory mural shows.",
             "enabled": true,
             "schedule": {"cron": "15 */2 * * *", "time_zone": ZONE},
             "next_due_at": 1_700_010_000_000_i64,
@@ -107,8 +111,11 @@ fn status_shows_the_lock_each_task_and_its_last_run() {
         .unwrap();
     assert_eq!(forms["tasks"][0]["schedule"]["every"], "hour");
     assert_eq!(forms["tasks"][1]["schedule"]["every"], "week");
-    // No run and no profile in this process: the kind is not known.
+    // No run and no profile in this process: the kind is not known, and
+    // neither are its words.
     assert!(forms["tasks"][0].get("kind").is_none());
+    assert!(forms["tasks"][0].get("title").is_none());
+    assert!(forms["tasks"][0].get("description").is_none());
     assert!(forms["tasks"][0].get("last").is_none());
     assert!(forms.get("lock").is_none());
     let empty = replica
@@ -125,6 +132,57 @@ fn status_shows_the_lock_each_task_and_its_last_run() {
             .code,
         "project_unknown"
     );
+}
+
+#[test]
+fn a_task_of_a_kind_the_module_does_not_word_has_no_title_or_description() {
+    let fixture = Fixture::new();
+    fixture
+        .context()
+        .execute_batch(&format!(
+            "INSERT INTO dream_schedules (level, owner_id, task, schedule, next_due_at, last_run_at,
+                 last_status, last_error, failures)
+               VALUES ('project', '{FORMS}', 'swe:future-task', '0 6 * * *', {FUTURE}, NULL, NULL, NULL, 0);
+             INSERT INTO dream_task_runs (id, task, kind, level, owner_id, profile, started_at, ended_at,
+                 outcome, failure_class, error, input_tokens, output_tokens, proposed, applied,
+                 dropped_json, batches_json)
+               VALUES (40, 'swe:future-task', 'future-task', 'project', '{FORMS}', 'memory-swe',
+                       1700000000000, 1700000060000, 'applied', NULL, NULL, 0, 0, 0, 0, NULL, NULL);"
+        ))
+        .unwrap();
+    let mut replica = fixture.replica();
+    let forms = replica
+        .read("dreamer.status", &json!({"project":FORMS}))
+        .unwrap();
+    let task = forms["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["task"] == "swe:future-task")
+        .unwrap();
+    assert_eq!(task["kind"], "future-task");
+    assert!(task.get("title").is_none(), "{task}");
+    assert!(task.get("description").is_none(), "{task}");
+}
+
+/// Every kind with a default schedule, and every kind the dreamer runs, has
+/// a title and a description for the apps, so a new task can't ship
+/// without them.
+#[test]
+fn every_task_kind_the_module_knows_has_its_words() {
+    let run: Vec<&str> = crate::dreamer::tasks()
+        .iter()
+        .map(|task| task.kind())
+        .collect();
+    assert!(!run.is_empty());
+    for kind in crate::dreamer::engine::scheduled_kinds().chain(run) {
+        let words = crate::dreamer::engine::task_words(kind);
+        assert!(
+            words.is_some_and(|(title, description)| !title.is_empty() && !description.is_empty()),
+            "{kind} has no title and description"
+        );
+    }
+    assert_eq!(crate::dreamer::engine::task_words("future-task"), None);
 }
 
 #[test]

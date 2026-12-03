@@ -33,6 +33,7 @@ import {
 } from "./omp-request-kind";
 import {
 	PI_CONTEXT_BUDGET,
+	PI_LATE_LKG_RECOVERY,
 	PiContextBudget,
 	PiContextDeadlineError,
 	PiContextSupersededError,
@@ -569,7 +570,10 @@ export function registerPiGuardedContext(
 			? `${identityConflict.message}. ${budget.diagnostic()}`
 			: reason instanceof PiDegradedPassError
 				? `${reason.message} ${budget.diagnostic()}`
-				: `${RETRY_MESSAGE} ${budget.diagnostic()} (${reason instanceof Error ? reason.message : String(reason)})`;
+				: reason instanceof PiContextDeadlineError &&
+						budget.recovery === PI_LATE_LKG_RECOVERY
+					? `${RETRY_MESSAGE} ${budget.diagnostic()}`
+					: `${RETRY_MESSAGE} ${budget.diagnostic()} (${reason instanceof Error ? reason.message : String(reason)})`;
 		log("[magic-context][pi] CONTEXT REFUSED", message);
 		try {
 			ctx.ui?.notify(message, "error");

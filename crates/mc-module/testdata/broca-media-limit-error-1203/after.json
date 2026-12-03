@@ -1,0 +1,1 @@
+{"class":"permanent","detail":{"limit":"request_bytes"},"message":"413: {\"error\":{\"type\":\"request_too_large\",\"message\":\"Request exceeds the maximum size\"}}","provider":"stub","provider_code":"media_limit_exceeded","provider_detail_code":"request_too_large","status":413}

@@ -63,7 +63,7 @@ describe("newestUserText", () => {
         ).toBe("mc:hidden:input");
     });
 
-    it("gives the Curate child only ctx_memory", () => {
+    it("gives the Curate child only the mutation tools", () => {
         const hook = new HiddenChildHook();
         hook.registerAttempt("mc:hidden:curate", {
             childSessionId: "ses-child",
@@ -87,10 +87,11 @@ describe("newestUserText", () => {
             read: { description: "read", input: {} },
             ctx_memory: { description: "memory", input: {} },
             ctx_memory_list: { description: "list", input: {} },
+            ctx_memory_curate: { description: "curate", input: {} },
         };
 
         expect(hook.apply(candidate)).toBe(true);
-        expect(Object.keys(candidate.tools).sort()).toEqual(["ctx_memory"]);
+        expect(Object.keys(candidate.tools).sort()).toEqual(["ctx_memory", "ctx_memory_curate"]);
     });
 
     it("matches an attempt after v2 ordinal prefixes", () => {

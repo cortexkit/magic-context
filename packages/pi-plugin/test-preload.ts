@@ -12,7 +12,6 @@
 import { afterAll, afterEach } from "bun:test";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import { __setPiHarnessKindForTesting } from "./src/pi-harness-kind";
 import { __setLocalEmbeddingPoolingTestFallback } from "@magic-context/core/features/magic-context/memory/local-embedding-pooling";
 import { getHarness, setHarness } from "@magic-context/core/shared/harness";
 import { resetReusableWorkersForTests } from "@magic-context/core/shared/reusable-worker";
@@ -41,10 +40,6 @@ process.env.MAGIC_CONTEXT_TEST_DATA_DIR = isolatedDataHome;
 process.env.XDG_DATA_HOME = isolatedDataHome;
 process.env.XDG_CONFIG_HOME = isolatedDataHome;
 process.env.XDG_STATE_HOME = isolatedDataHome;
-// Installing both host SDKs must not make fixture sessions boot as Oh My Pi.
-// Host-detection tests clear this override when they exercise real detection.
-__setPiHarnessKindForTesting("pi");
-
 // Oh My Pi (OMP) compatibility dependencies can expose pi-utils beside the test
 // runner. Select Pi before index.ts captures host detection at module load.
 // Tests simulating OMP can override detection; the cleanup guard still rejects
@@ -63,19 +58,25 @@ __setLocalEmbeddingPoolingTestFallback({
 afterAll(() => {
 	const packageDir = process.cwd();
 	const violations: string[] = [];
-	const scan = (directory: string): void => {
+	// The cwd's top-level `target/` holds build output and, on build servers,
+	// other tasks' scratch copies of the source tree with their own test data.
+	// None of it is this run's storage, so a store there is not a leak. Without
+	// this skip a run from the repository root fails on another task's files.
+	// `node_modules/` is skipped at every depth below.
+	const scan = (directory: string, top: boolean): void => {
 		for (const entry of readdirSync(directory, { withFileTypes: true })) {
 			const path = join(directory, entry.name);
 			if (entry.isDirectory()) {
 				if (entry.name === "node_modules" || entry.name === ".git") continue;
+				if (top && entry.name === "target") continue;
 				if (entry.name === "undefined") violations.push(path);
-				scan(path);
+				scan(path, false);
 			} else if (entry.isFile() && entry.name === "context.db") {
 				violations.push(path);
 			}
 		}
 	};
-	scan(packageDir);
+	scan(packageDir, true);
 	if (violations.length > 0) {
 		throw new Error(
 			`Test storage leaked into the package directory:\n${violations.join("\n")}`,

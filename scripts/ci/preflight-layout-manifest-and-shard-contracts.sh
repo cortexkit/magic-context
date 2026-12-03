@@ -16,8 +16,10 @@ check nextest-inventory-self-test python3 scripts/check-nextest-inventory.py --s
 check windows-nextest-inventory-tests python3 scripts/ci/rust-windows-lib-inventory.test.py
 check artifact-wait-self-test python3 scripts/wait-ci-artifact.py --self-test
 check artifact-download-self-test python3 scripts/download-ci-artifact.py --self-test
+check install-retry-tests python3 scripts/ci/retry-install.test.py -v
 check opencode-installer-tests python3 tests/docker/install-opencode.test.py
 check opencode-docker-lane-tests python3 tests/docker/test-opencode-lane.test.py -v
+check pi-tokenizer-docker-lane-tests python3 tests/docker/test-pi-tokenizer-lane.test.py -v
 check ci-evidence-tests timeout 180s python3 scripts/ci-gate.test.py -v
 check release-tests timeout 180s python3 scripts/release.test.py -v
 check merge-tests timeout 180s python3 scripts/merge-pr.test.py -v
@@ -32,6 +34,7 @@ check e2e-harness-tests bash -c 'cd packages/e2e-tests && bun test \
     scripts/check-rust-prerequisites.test.ts \
     scripts/tool-sweep-concurrency-gate.test.ts \
     src/contention-turn-outcome.test.ts \
+    src/day-change.test.ts \
     src/harness.test.ts \
     src/host-open-files.test.ts \
     src/live-providers/calibrate.test.ts \

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { OpenCode } from "@opencode/client";
 import { Database } from "../../../plugin/src/shared/sqlite";
+import { expectedOpenCode2Version } from "../../src/opencode2-runner/cli-resolution";
 import { isolation, inspectOpenFiles, spawnOpencode2, waitForPluginActive } from "../../src/opencode2-runner/spawn";
 
 test("real host KV deletion revokes digest-only provenance before any restarted context pass", async () => {
@@ -17,6 +18,7 @@ test("real host KV deletion revokes digest-only provenance before any restarted 
     const clientFor = () => OpenCode.make({ baseUrl: host.url, headers: { authorization: `Basic ${btoa(`opencode:${host.password}`)}` } });
     const samples: unknown[] = [];
     const sample = () => {
+        expect(host.version).toBe(expectedOpenCode2Version());
         const paths = inspectOpenFiles(host.pid!, fixture.root, host.env).filter(path => /\.db(?:-wal|-shm)?$/.test(path));
         expect(paths.length).toBeGreaterThan(0);
         expect(paths.every(path => path.startsWith(fixture.root + "/"))).toBe(true);
@@ -29,6 +31,7 @@ test("real host KV deletion revokes digest-only provenance before any restarted 
         finally { db.close(); }
     };
     try {
+        sample();
         let client = clientFor();
         await waitForPluginActive(client, fixture.cwd);
         const session = await client.session.create({ title: "durable provenance deletion", location: { directory: fixture.cwd },
@@ -52,7 +55,7 @@ test("real host KV deletion revokes digest-only provenance before any restarted 
         for (const key of ["sourceDigest", "summaryDigest", "historyDigest"])
             expect(provenance.proof[key]).toMatch(/^[a-f0-9]{64}$/);
         const replay = provenance.replay;
-        expect(Object.keys(replay).every(key => ["floor", "controls", "blocked", "upgrade", "withoutRecentContext"].includes(key))).toBe(true);
+        expect(Object.keys(replay).every(key => ["floor", "controls", "blocked", "upgrade", "withoutRecentContext", "reclaimCoveredInstructionsThrough"].includes(key))).toBe(true);
         expect(Object.keys(replay.floor).sort()).toEqual(["after", "digest", "id", "kind", "seq"]);
         expect(["start", "summary", "checkpoint", "host-checkpoint"]).toContain(replay.floor.kind);
         expect(replay.floor.digest).toMatch(/^[a-f0-9]{64}$/);
@@ -76,8 +79,15 @@ test("real host KV deletion revokes digest-only provenance before any restarted 
             source.exec("PRAGMA busy_timeout = 5000");
             const floor = source.prepare("SELECT seq FROM session_message WHERE session_id=? AND id=?").get(session.id, replay.floor.id) as { seq: number } | null;
             expect(floor?.seq).toBe(replay.floor.seq);
-            const cut = source.prepare("SELECT data FROM session_message WHERE session_id=? AND id=? AND type='compaction'").get(session.id, provenance.proof.admissionID) as { data: string } | null;
+            const cut = source.prepare("SELECT seq, data FROM session_message WHERE session_id=? AND id=? AND type='compaction'").get(session.id, provenance.proof.admissionID) as { seq: number; data: string } | null;
             expect(cut).toBeTruthy();
+            const coveredThrough = replay.reclaimCoveredInstructionsThrough;
+            if (coveredThrough !== undefined) {
+                expect(Number.isSafeInteger(coveredThrough)).toBe(true);
+                expect(coveredThrough).toBeGreaterThanOrEqual(0);
+                expect(coveredThrough).toBeLessThanOrEqual(replay.floor.after);
+                expect(coveredThrough).toBeLessThan(cut!.seq);
+            }
             expect(provenance.proof.summaryDigest).toBe(createHash("sha256").update(JSON.parse(cut!.data).summary ?? "").digest("hex"));
             for (const control of replay.controls) if (control.after)
                 expect(source.prepare("SELECT id FROM session_message WHERE session_id=? AND id=?").get(session.id, control.after)).toBeTruthy();
@@ -98,6 +108,6 @@ test("real host KV deletion revokes digest-only provenance before any restarted 
         while (rows().length && Date.now() < deadline) await Bun.sleep(25);
         const after = rows();
         expect(after).toEqual([]);
-        console.log("PROVENANCE_KV_EVIDENCE " + JSON.stringify({ version: process.env.MC_E2E_OPENCODE2_VERSION, root: fixture.root, before, after, samples }));
+        console.log("PROVENANCE_KV_EVIDENCE " + JSON.stringify({ version: host.version, root: fixture.root, before, after, samples }));
     } finally { await host.stop(); }
 }, 180000);

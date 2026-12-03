@@ -1,0 +1,6 @@
+[
+  {"op":"hub.join_status","request":{},"principal":{"kind":"direct"},"reply":{"result":{"hub_id":null,"id_changes":[],"state":"none"}}},
+  {"op":"hub.join_status","request":{},"principal":{"kind":"direct"},"reply":{"result":{"hub_id":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","id_changes":[],"state":"join_pending"}}},
+  {"op":"hub.join_status","request":{},"principal":{"kind":"direct"},"reply":{"result":{"hub_id":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","id_changes":[],"state":"applying"}}},
+  {"op":"hub.join_status","request":{},"principal":{"kind":"direct"},"reply":{"result":{"done_at_ms":700,"hub_id":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","id_changes":[{"kind":"project","new_id":"pj-0000000000000002","old_id":"pj-0000000000000001"},{"kind":"agent","new_id":"agent_0000000000000014","old_id":"agent_000000000000000a"}],"state":"done"}}}
+]

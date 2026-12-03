@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, setSystemTime, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -171,6 +171,8 @@ function toolResponse(api: string, first: boolean): Response {
 	);
 }
 
+afterEach(() => setSystemTime());
+
 afterAll(() => {
 	__setPiHarnessKindForTesting(undefined);
 	for (const [key, value] of saved) {
@@ -268,6 +270,11 @@ for (const { version, rulesEntry, buildGrpcRequest } of cursorBuilders) {
 					userMessage(blocks ? [{ type: "text", text }] : text, index + 1),
 				);
 				const h = harness("omp", "cursor-agent", false, messages);
+				// The test formats today's date for the reminder and the Cursor
+				// root hashing formats it again when the request is sent. A run
+				// across midnight would give the two different days, so the clock
+				// stays at midday of a fixed day for the whole test.
+				setSystemTime(new Date(2026, 0, 15, 12, 0, 0));
 				await h.prepare();
 				const date = new Date();
 				const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;

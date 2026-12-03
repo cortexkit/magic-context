@@ -175,7 +175,7 @@ describe("message-index-async", () => {
     it("replays the same source revision without replacing its FTS row", async () => {
         const converted = message("m-direct", 1, "direct source", 1);
         scheduleIncrementalIndex(db, "ses-watermark", converted.id, converted);
-        await wait(140);
+        await waitUntil(() => countMessageRows(db, "ses-watermark", converted.id) === 1);
         const before = db
             .prepare(
                 "SELECT rowid FROM message_history_fts WHERE session_id = ? AND message_id = ?",
@@ -197,11 +197,11 @@ describe("message-index-async", () => {
     it("re-indexes a terminal same-ID edit", async () => {
         const original = message("m-edit", 1, "original searchable bytes", 1);
         scheduleReconciliation(db, "ses-edit", () => [original]);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-edit"));
 
         const edited = message("m-edit", 1, "replacement searchable bytes", 2);
         scheduleIncrementalIndex(db, "ses-edit", edited.id, edited);
-        await wait(140);
+        await waitUntil(() => searchMessageIds(db, "ses-edit", "replacement").length === 1);
 
         expect(searchMessageIds(db, "ses-edit", "original")).toEqual([]);
         expect(searchMessageIds(db, "ses-edit", "replacement")).toEqual(["m-edit"]);
@@ -211,11 +211,11 @@ describe("message-index-async", () => {
     it("deletes the indexed row when a same-ID message is redacted to empty", async () => {
         const original = message("m-redact", 1, "secret redaction target", 1);
         scheduleReconciliation(db, "ses-redact", () => [original]);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-redact"));
 
         const redacted = message("m-redact", 1, "", 2);
         scheduleIncrementalIndex(db, "ses-redact", redacted.id, redacted);
-        await wait(140);
+        await waitUntil(() => countMessageRows(db, "ses-redact", "m-redact") === 0);
 
         expect(searchMessageIds(db, "ses-redact", "secret")).toEqual([]);
         expect(countMessageRows(db, "ses-redact", "m-redact")).toBe(0);
@@ -281,7 +281,11 @@ describe("message-index-async", () => {
         expect(isSessionReconciled("ses-hole")).toBe(true);
 
         scheduleIncrementalIndex(db, "ses-hole", "m-2", () => fullHistory[1] ?? null);
-        await wait(140);
+        // The failed insert records its dirty floor on a later tick. Every wait in this
+        // file for something that must HAPPEN polls for it: a fixed delay loses on a
+        // loaded CI machine. Fixed delays remain only before assertions that something
+        // did NOT happen.
+        await waitUntil(() => getDirtyIndexFloor(db, "ses-hole") === 2);
         expect(countMessageRows(db, "ses-hole", "m-2")).toBe(0);
         expect(getDirtyIndexFloor(db, "ses-hole")).toBe(2);
         expect(isSessionReconciled("ses-hole")).toBe(false);
@@ -292,7 +296,7 @@ describe("message-index-async", () => {
         expect(countMessageRows(db, "ses-hole", "m-3")).toBe(0);
 
         scheduleReconciliation(db, "ses-hole", () => fullHistory);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-hole"));
 
         expect(searchMessageIds(db, "ses-hole", "beta")).toEqual(["m-2"]);
         expect(countMessageRows(db, "ses-hole", "m-3")).toBe(1);
@@ -396,11 +400,16 @@ describe("message-index-async", () => {
     it("clears and rebuilds after a removed message", async () => {
         const first = [message("m-1", 1, "old"), message("m-2", 2, "keep")];
         scheduleReconciliation(db, "ses-clear", () => first);
-        await wait(20);
+        await waitUntil(() => isSessionReconciled("ses-clear"));
 
         const rebuilt = [message("m-2", 1, "keep")];
         scheduleClearAndReindex(db, "ses-clear", () => rebuilt);
-        await wait(20);
+        await waitUntil(
+            () =>
+                countMessageRows(db, "ses-clear", "m-1") === 0 &&
+                countMessageRows(db, "ses-clear", "m-2") === 1 &&
+                isSessionReconciled("ses-clear"),
+        );
 
         expect(countMessageRows(db, "ses-clear", "m-1")).toBe(0);
         expect(countMessageRows(db, "ses-clear", "m-2")).toBe(1);

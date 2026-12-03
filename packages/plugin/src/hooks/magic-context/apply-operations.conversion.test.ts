@@ -168,3 +168,100 @@ test("aged skeletons keep thinking, incomplete arcs, host guards and restored-th
         drop_mode: "full",
     });
 });
+
+// A conversion records a removal (prepareRemovals / prepareRemoval) only for a
+// call it removes, and only after every decision: on Pi a recorded removal is
+// replayed into the call's native history item while a kept call stays in the
+// request.
+test("legacy conversion asks to record removals only for rows that stay or become full, after deciding", () => {
+    const db = fixture();
+    db.exec("UPDATE tags SET drop_mode='full' WHERE tag_number IN (3,4)");
+    const events: string[] = [];
+    const decide = (id: number, cannot: boolean) => () => {
+        events.push(`decide ${id}`);
+        return cannot;
+    };
+    const prepared = prepareLegacyToolSkeletonConversions(
+        db,
+        "s",
+        new Map([
+            // truncated, small input: kept in place as a skeleton
+            [1, target({ cannotRemove: decide(1, false) })],
+            // truncated, large input: becomes a full drop
+            [2, target({ cannotRemove: decide(2, false), inputStringBytes: () => 5000 })],
+            // full, cannot be removed: kept in place as a skeleton
+            [3, target({ cannotRemove: decide(3, true) })],
+            // full and removable: stays full
+            [4, target({ cannotRemove: decide(4, false) })],
+            // truncated, large, would end the request on the assistant: kept
+            [
+                5,
+                target({
+                    cannotRemove: decide(5, false),
+                    inputStringBytes: () => 5000,
+                    wouldStrandConversationEnd: () => true,
+                }),
+            ],
+        ]),
+        {
+            prepareRemovals: (rows) =>
+                events.push(`record ${rows.map((row) => row.tagNumber).join(",")}`),
+        },
+    );
+    expect([...prepared.converted]).toEqual([
+        [1, "skeleton_real"],
+        [2, "full"],
+        [3, "skeleton_real"],
+        [5, "skeleton_real"],
+    ]);
+    expect(events.at(-1)).toBe("record 2,4");
+    expect(events.filter((event) => event.startsWith("record"))).toHaveLength(1);
+});
+
+test("aged conversion records only the skeletons it retires, after every decision", () => {
+    const db = fixture();
+    const events: string[] = [];
+    const tracked = (id: number, overrides: Partial<TagTarget> = {}) =>
+        target({
+            prepareDrop: () => {
+                events.push(`admit ${id}`);
+                return true;
+            },
+            prepareRemoval: () => {
+                events.push(`record ${id}`);
+                return id !== 4;
+            },
+            ...overrides,
+        });
+    const prepared = prepareAgedToolSkeletonConversions(
+        db,
+        "s",
+        new Map([
+            [1, tracked(1)],
+            [2, tracked(2, { cannotRemove: () => true })],
+            [3, tracked(3, { wouldStrandConversationEnd: () => true })],
+            [4, tracked(4)],
+            [5, tracked(5)],
+        ]),
+        {
+            prepareRemovals: (rows) =>
+                events.push(`batch ${rows.map((row) => row.tagNumber).join(",")}`),
+        },
+    );
+    // A retirement whose record cannot be written stays a skeleton.
+    expect([...prepared.converted]).toEqual([
+        [1, "full"],
+        [5, "full"],
+    ]);
+    expect(events).toEqual([
+        "admit 1",
+        "admit 2",
+        "admit 3",
+        "admit 4",
+        "admit 5",
+        "batch 1,4,5",
+        "record 1",
+        "record 4",
+        "record 5",
+    ]);
+});

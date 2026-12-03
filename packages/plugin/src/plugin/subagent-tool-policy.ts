@@ -1,8 +1,9 @@
 import type { ToolDefinition } from "@opencode-ai/plugin";
 import { getOrCreateSessionMeta } from "../features/magic-context/storage";
 import type { Database } from "../shared/sqlite";
+import { CTX_MEMORY_CURATE_TOOL_NAME } from "../tools/ctx-memory/constants";
 
-const PRIMARY_ONLY_TOOLS = new Set(["ctx_memory", "ctx_note"]);
+const PRIMARY_ONLY_TOOLS = new Set(["ctx_memory", "ctx_note", CTX_MEMORY_CURATE_TOOL_NAME]);
 
 /** OC1's task tool turns primary_tools into child-session permission denies. */
 export function primaryOnlyToolIds(existing: readonly string[] = []): string[] {

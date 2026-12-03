@@ -144,6 +144,8 @@ pub mod store;
 mod store_text;
 pub mod summary;
 mod synapse_catalog;
+#[cfg(test)]
+mod thalamus_media_samples_tests;
 pub mod thread_protection;
 #[cfg(test)]
 mod thread_protection_tests;

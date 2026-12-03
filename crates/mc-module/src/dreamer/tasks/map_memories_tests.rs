@@ -585,16 +585,34 @@ fn a_memory_naming_no_file_gets_the_files_its_code_names_are_found_in() {
     // The real search reads the tracked files with the profile's extensions.
     let repo = repo();
     let checkout = repo.checkout();
-    let found = checkout
-        .search(&["build_view".into()], &extensions(&declaration()))
-        .unwrap();
+    let search = |term: &str| {
+        checkout.search_with_limits(
+            &[term.into()],
+            &extensions(&declaration()),
+            Duration::from_secs(60),
+            SEARCH_MAX_OUTPUT,
+        )
+    };
+    let found = search("build_view").unwrap();
     let mut paths: Vec<&str> = found.iter().map(|(path, _)| path.as_str()).collect();
     paths.sort();
     assert_eq!(paths, ["src/head.rs", "src/view.rs"]);
     // Nothing found is an empty answer, not a failure.
+    assert_eq!(search("NoSuchName"), Some(Vec::new()));
+}
+
+#[test]
+fn a_search_with_no_time_left_returns_no_evidence() {
+    let repo = repo();
+    let checkout = repo.checkout();
     assert_eq!(
-        checkout.search(&["NoSuchName".into()], &extensions(&declaration())),
-        Some(Vec::new())
+        checkout.search_with_limits(
+            &["build_view".into()],
+            &extensions(&declaration()),
+            Duration::ZERO,
+            SEARCH_MAX_OUTPUT,
+        ),
+        None
     );
 }
 

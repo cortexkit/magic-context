@@ -13,7 +13,7 @@ use cortexkit_role_llm_runner::send::{SendReply, SendRequest};
 use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
-use super::key::tests::{golden_repository, GOLDEN_ROOT_COMMIT};
+use super::key::tests::{golden_repository, GOLDEN_ROOT_COMMIT, TEST_GIT_TIMEOUT};
 use super::{key, round, run, Mover, Report, Round, Wake};
 use crate::client::{Child, ClientError, EntorhinalRefusal, RunnerClient};
 use crate::context_db::ContextDb;
@@ -175,6 +175,13 @@ fn golden_key() -> String {
     format!("git:{GOLDEN_ROOT_COMMIT}")
 }
 
+fn git_fixture_mover() -> Mover {
+    Mover {
+        git_timeout: TEST_GIT_TIMEOUT,
+        ..Mover::default()
+    }
+}
+
 fn entorhinal(reply: Value) -> Entorhinal {
     Entorhinal {
         reply: Mutex::new(Some(reply)),
@@ -203,7 +210,7 @@ async fn a_git_folder_and_a_plain_folder_each_move_to_their_project() {
             ("pj-dir", &[(&plain, "bound")]),
         ],
     ));
-    let report = settled(round(&client, &fixture.db, &mut Mover::default()).await);
+    let report = settled(round(&client, &fixture.db, &mut git_fixture_mover()).await);
     assert!(report.complete);
     assert!(!report.left, "nothing is left under a 0.49 key");
     assert_eq!(report.pools.len(), 2);
@@ -227,7 +234,7 @@ async fn a_project_with_two_folders_gets_both_pools() {
         1,
         &[("pj-a", &[(&repo, "bound"), (&plain, "bound")])],
     ));
-    settled(round(&client, &fixture.db, &mut Mover::default()).await);
+    settled(round(&client, &fixture.db, &mut git_fixture_mover()).await);
     assert_eq!(
         fixture.memories("pj-a"),
         vec!["From the checkout.", "From the plain folder."]
@@ -241,7 +248,8 @@ fn a_key_two_projects_claim_is_copied_to_both_and_logged() {
     let second = fixture.checkout("clone-two");
     fixture.memory(&golden_key(), "Both clones learned this.");
     let roots = vec![("pj-b".to_owned(), second), ("pj-a".to_owned(), first)];
-    let (report, log) = crate::test_log::logged(|| Mover::default().apply(&fixture.db, &roots, 5));
+    let (report, log) =
+        crate::test_log::logged(|| git_fixture_mover().apply(&fixture.db, &roots, 5));
     assert!(report.complete);
     assert!(
         log.contains(&format!(
@@ -286,7 +294,7 @@ fn a_folder_git_cannot_read_is_skipped_and_said_once() {
         ("pj-bad".to_owned(), broken.clone()),
         ("pj-ok".to_owned(), repo),
     ];
-    let mut mover = Mover::default();
+    let mut mover = git_fixture_mover();
     let (report, first) = crate::test_log::logged(|| mover.apply(&fixture.db, &roots, 5));
     let (_, second) = crate::test_log::logged(|| mover.apply(&fixture.db, &roots, 6));
     assert!(report.complete);
@@ -311,7 +319,7 @@ async fn a_rerun_moves_nothing() {
     // A key no folder gives keeps rounds going.
     fixture.memory("git:ffffffff", "Nobody's.");
     let client = entorhinal(answer(1, &[("pj-a", &[(&repo, "bound")])]));
-    let mut mover = Mover::default();
+    let mut mover = git_fixture_mover();
     settled(round(&client, &fixture.db, &mut mover).await);
     let logged = || {
         fixture.with(|conn| {
@@ -409,9 +417,9 @@ async fn rounds_retry_until_entorhinal_answers_then_wait_for_a_new_project_or_th
 #[tokio::test]
 async fn rounds_stop_once_no_legacy_rows_are_left() {
     let fixture = Fixture::new();
-    let repo = fixture.checkout("repo");
-    fixture.memory(&golden_key(), "The last legacy memory.");
-    let client = Arc::new(entorhinal(answer(1, &[("pj-a", &[(&repo, "bound")])])));
+    let folder = fixture.folder("plain");
+    fixture.memory(&key::directory_key(&folder), "The last legacy memory.");
+    let client = Arc::new(entorhinal(answer(1, &[("pj-a", &[(&folder, "bound")])])));
     let finished = tokio::time::timeout(
         Duration::from_secs(60),
         run(client.as_ref(), Arc::clone(&fixture.db), Arc::default()),
@@ -435,8 +443,9 @@ async fn rounds_stop_once_no_legacy_rows_are_left() {
 #[tokio::test]
 async fn an_install_wakes_the_legacy_mover_after_its_rounds_have_settled() {
     let fixture = Fixture::new();
-    let repo = fixture.checkout("repo");
-    let client = Arc::new(entorhinal(answer(1, &[("pj-a", &[(&repo, "bound")])])));
+    let folder = fixture.folder("plain");
+    let old_key = key::directory_key(&folder);
+    let client = Arc::new(entorhinal(answer(1, &[("pj-a", &[(&folder, "bound")])])));
     let wake = Arc::<Wake>::default();
     let log = crate::test_log::capture();
     let task = {
@@ -459,7 +468,7 @@ async fn an_install_wakes_the_legacy_mover_after_its_rounds_have_settled() {
         "dir:/unregistered",
         "An unclaimed key keeps the rounds running.",
     );
-    fixture.memory(&golden_key(), "A legacy row from a new install.");
+    fixture.memory(&old_key, "A legacy row from a new install.");
     wake.installed_legacy_rows();
     tokio::time::timeout(Duration::from_secs(5), async {
         while fixture.memories("pj-a").is_empty() {
@@ -479,7 +488,7 @@ async fn an_install_wakes_the_legacy_mover_after_its_rounds_have_settled() {
     .await
     .unwrap();
     fixture.memory(
-        &golden_key(),
+        &old_key,
         "Another install with the same registry generation.",
     );
     wake.installed_legacy_rows();
@@ -538,7 +547,7 @@ async fn a_move_into_a_project_wakes_it_once_with_a_higher_revision() {
     fixture.memory(&golden_key(), "Secret marker zebra.");
     fixture.note(&key::directory_key(&plain), "Ship after CI.");
     let roots = vec![("pj-git".to_owned(), repo), ("pj-dir".to_owned(), plain)];
-    let report = Mover::default().apply(&fixture.db, &roots, 5);
+    let report = git_fixture_mover().apply(&fixture.db, &roots, 5);
     assert!(report.complete);
     // The project that received memories is woken; the one that received
     // only a note is not.

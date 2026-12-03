@@ -158,6 +158,7 @@ import {
     mustMaterialize,
     type PreparedCompartmentInjection,
     prepareCompartmentInjection,
+    type RestoredBoundaryDiagnostic,
     rawTailAfterNewestCompartment,
     selectHiddenMessagesAtCompactionSeam,
 } from "./inject-compartments";
@@ -237,6 +238,7 @@ import {
     resolveOpenCodeProtectedTailBoundary,
 } from "./protected-tail-boundary";
 import { noteServedRecoveryForOverflowHint } from "./provider-overflow-notice";
+import { takeProviderRefusedInputTokens } from "./provider-refusal-count";
 import { noteTransformPassForExactOrdinalReads } from "./raw-exact-ordinal-read";
 import { prepareRawSessionOrdinals, readRawSessionMessages } from "./read-session-chunk";
 import { findLastAssistantModelFromOpenCodeDb } from "./read-session-db";
@@ -833,6 +835,10 @@ export interface TransformDeps {
      * derive its own permission.
      */
     onPassPermission?: (sessionId: string, prefixMutationPermitted: boolean) => void;
+    /** The covered row immediately before the host's restored raw window, for diagnostics only. */
+    restoredAfterSummaryBoundary?: (sessionId: string) => string | undefined;
+    /** Observe durable history publication without changing this pass's rewrite decision. */
+    onHistoryPublished?: (sessionId: string) => void;
     /** Stage host-owned row edits on shared permission; commit after dependent thinking omissions. */
     reclaimHostRows?: (
         sessionId: string,
@@ -1988,6 +1994,10 @@ export function createTransform(deps: TransformDeps) {
         // the live map. Reusing this value keeps cold/hot output identical and keeps
         // postprocess from making a divergent provider decision later in the pass.
         const resolvedProviderID = modelForBudget?.providerID;
+        const refusedInputTokens = takeProviderRefusedInputTokens(
+            sessionId,
+            modelForBudget ? `${modelForBudget.providerID}/${modelForBudget.modelID}` : undefined,
+        );
         activeThinkingTurn ||= hasActiveAnthropicThinkingTurn(
             messages,
             resolvedProviderID,
@@ -2185,6 +2195,7 @@ export function createTransform(deps: TransformDeps) {
                   messages,
                   usagePercentage: contextUsageEarly.percentage,
                   executeThresholdPercentage: effectiveExecuteThresholdPercentage,
+                  refusedInputTokens,
                   forceBandPressure: forceBandConfirmed({
                       percentage: contextUsageEarly.percentage,
                       fromEstimate: hostOverWindow,
@@ -2656,6 +2667,7 @@ export function createTransform(deps: TransformDeps) {
                     onCompartmentStatePublished: (sid) => {
                         deferredHistoryRefreshSessions.add(sid);
                         deferredMaterializationSessions.add(sid);
+                        deps.onHistoryPublished?.(sid);
                     },
                 },
                 undefined,
@@ -2954,6 +2966,10 @@ export function createTransform(deps: TransformDeps) {
         }
 
         let pendingCompartmentInjection: PreparedCompartmentInjection | null = null;
+        const restoredAfterId = deps.restoredAfterSummaryBoundary?.(sessionId);
+        const restoredBoundaryDiagnostic: RestoredBoundaryDiagnostic | undefined = restoredAfterId
+            ? { restoredAfterId, expectedAbsence: false }
+            : undefined;
         let rebuiltHistoryFromInitialPrepare = false;
         let hiddenMessagesAtCompactionSeam: MessageLike[] = [];
         let trimmedMessagesAtCompactionBoundary: MessageLike[] = [];
@@ -2982,6 +2998,7 @@ export function createTransform(deps: TransformDeps) {
                           boundary: sessionMeta.cachedM0TrimBoundaryId,
                           partial: sessionMeta.cachedM0TrimBoundaryPartial ?? true,
                       },
+                restoredBoundaryDiagnostic,
             );
             if (messagesBeforeInitialPrepare) {
                 const skippedVisibleMessages =
@@ -3509,6 +3526,7 @@ export function createTransform(deps: TransformDeps) {
             messages,
             coveredInstructions: coveredHostInstructions,
             pendingCompartmentInjection,
+            restoredBoundaryDiagnostic,
             fallbackModelId,
             projectPath: passProjectIdentity,
             projectIdentity: passProjectIdentity,
@@ -3543,6 +3561,7 @@ export function createTransform(deps: TransformDeps) {
             onCompartmentStatePublished: (sid) => {
                 deferredHistoryRefreshSessions.add(sid);
                 deferredMaterializationSessions.add(sid);
+                deps.onHistoryPublished?.(sid);
             },
         });
         pendingCompartmentInjection = compartmentPhase.pendingCompartmentInjection;
@@ -3983,6 +4002,7 @@ export function createTransform(deps: TransformDeps) {
                 ? readingEndsHold({
                       usagePercentage: contextUsage.percentage,
                       capPercentage: signedThinkingHold.capPercentage,
+                      refusedInputTokens,
                       forceBandPressure: forceBandConfirmed({
                           percentage: contextUsage.percentage,
                           fromEstimate: contextUsageFromEstimate,
@@ -4115,6 +4135,7 @@ export function createTransform(deps: TransformDeps) {
             },
             deferredHistoryWasPendingAtPassStart,
             compartmentInjectionRebuiltFromDb: pendingCompartmentInjection?.rebuiltFromDb === true,
+            expectedAbsentCompartmentBoundary: restoredBoundaryDiagnostic?.expectedAbsence,
             rebuiltHistoryFromInitialPrepare,
             historyRebuiltThisPass,
             canConsumeDeferredLate,
@@ -4139,6 +4160,7 @@ export function createTransform(deps: TransformDeps) {
             protectedCutoff,
             protectedCount: protectionWindow.status.protectedCount,
             emergencyCeilingTokens,
+            ...(refusedInputTokens === undefined ? {} : { refusedInputTokens }),
             pendingCompartmentInjection,
             prefixTrimSourceOrder,
             coveredHostInstructions,
@@ -4907,6 +4929,7 @@ export function createTransform(deps: TransformDeps) {
             throw new Error("Cannot persist the last-good untagged-message record");
         };
         reclaim?.markRetired();
+        reclaim?.settle?.();
         // The system date rides a bust, but on a prefix-bound model only one
         // that serves no signed thinking: every such block is bound to the
         // system prompt in front of it, whether the bust kept it (it edited

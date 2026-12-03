@@ -36,6 +36,11 @@ import {
     lkgContentDigest,
     noteEntry,
 } from "../hooks/magic-context/lkg-slot";
+import {
+    readOpenCodeRefusalMessage,
+    snapshotRefusalHistory,
+    withProviderRefusalPass,
+} from "../hooks/magic-context/provider-refusal-count";
 import { replayCommittedDrops } from "../hooks/magic-context/replay-committed-drops";
 import {
     beginServedRequest,
@@ -467,6 +472,7 @@ export function createMessagesTransformHandler(args: {
      * request after this wrapper returns and records it there.
      */
     recordServed?: boolean;
+    providerRefusalCounts?: import("./provider-refusal-v1").OpenCode1RefusalCounts;
 }): (input: Record<string, never>, output: MessagesTransformOutput) => Promise<MessageWithParts[]> {
     const run = async (input: Record<string, never>, output: MessagesTransformOutput) => {
         const sessionId = resolveSessionId(output);
@@ -777,12 +783,37 @@ export function createMessagesTransformHandler(args: {
         withSqliteTransformPass(async () => {
             const servedSessionId = args.recordServed === false ? null : resolveSessionId(output);
             if (servedSessionId) beginServedRequest(servedSessionId);
+            const refusalCounts = args.providerRefusalCounts;
+            const pass =
+                servedSessionId && refusalCounts
+                    ? refusalCounts.begin(servedSessionId, Date.now())
+                    : undefined;
+            // Snapshot the host's own messages before the pass: the transform then
+            // writes tags and placeholders into these same objects, and a later
+            // reference to them would show those edits of ours as a changed history.
+            if (pass)
+                pass.observeHistory(
+                    snapshotRefusalHistory(output.messages, readOpenCodeRefusalMessage),
+                );
             let returned = false;
             try {
-                const served = await servePass(input, output);
+                const served = await (servedSessionId && pass
+                    ? withProviderRefusalPass(servedSessionId, pass, () => servePass(input, output))
+                    : servePass(input, output));
                 returned = true;
+                if (pass) {
+                    try {
+                        refusalCounts?.captureMessages(pass, output.messages as MessageLike[]);
+                    } catch {
+                        // An incomplete measurement cannot affect the request.
+                    }
+                }
                 return served;
             } catch (error) {
+                // A pass that failed here prepared no count, so its snapshot can never
+                // be used; do not keep the host's history alive until the next pass.
+                if (pass && servedSessionId)
+                    refusalCounts?.discardPreparation(servedSessionId, pass);
                 // OpenCode hides hook errors. Notify at the boundary, after replay and
                 // compaction-off fallbacks have had their chance to serve the request.
                 if (

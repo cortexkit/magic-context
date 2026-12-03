@@ -1,0 +1,37 @@
+[
+  {
+    "mime": "image/png",
+    "note": "[media not shown: kind=image mime=image/png bytes=13452 sha256=0123456789ab reason=request_cap]",
+    "reason": "request_cap",
+    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "size": 13452
+  },
+  {
+    "mime": "application/pdf",
+    "note": "[media not shown: kind=document mime=application/pdf bytes=5000000 sha256=fedcba987654 reason=request_cap]",
+    "reason": "request_cap",
+    "sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+    "size": 5000000
+  },
+  {
+    "mime": "audio/wav",
+    "note": "[media not shown: kind=audio mime=audio/wav bytes=1024 sha256=abcdef012345 reason=request_cap]",
+    "reason": "request_cap",
+    "sha256": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+    "size": 1024
+  },
+  {
+    "mime": "image/jpeg",
+    "note": "[media not shown: kind=image mime=image/jpeg bytes=8000000 sha256=002233445566 reason=too_large]",
+    "reason": "too_large",
+    "sha256": "0022334455667788002233445566778800223344556677880022334455667788",
+    "size": 8000000
+  },
+  {
+    "mime": "video/mp4",
+    "note": "[media not shown: kind=video mime=video/mp4 bytes=76543 sha256=0011aabbccdd reason=modality]",
+    "reason": "modality",
+    "sha256": "0011aabbccddeeff0011aabbccddeeff0011aabbccddeeff0011aabbccddeeff",
+    "size": 76543
+  }
+]

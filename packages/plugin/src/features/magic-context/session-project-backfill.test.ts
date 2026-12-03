@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import type { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -158,30 +158,55 @@ describe("runSessionProjectBackfill", () => {
         expect(getStoredProjectPath(db, "ses-child")).toBe("git:child");
     });
 
-    it("skips dead-directory sessions and leaves them unmapped", async () => {
+    it("completes with home sessions left unmapped and never reads the source again", async () => {
+        const db = createDb();
+        const home = makeTempDir("session-project-backfill-home-");
+        __setProjectIdentityTestHooks({ homeDirectory: () => home });
+        let sourceCalls = 0;
+        const source = () => {
+            sourceCalls += 1;
+            return [{ sessionId: "ses-home", directory: home }];
+        };
+
+        const first = await runSessionProjectBackfill(db, source, { now: () => 1000 });
+        const completedState = _getSessionProjectBackfillState(db);
+        const second = await runSessionProjectBackfill(db, source, { now: () => 2000 });
+
+        expect(sourceCalls).toBe(1);
+        expect(first).toMatchObject({ status: "completed", skippedEmptyDirectories: 1 });
+        expect(completedState).toMatchObject({ status: "completed", lease_expires_at: null });
+        expect(second.status).toBe("already_completed");
+        expect(getStoredProjectPath(db, "ses-home")).toBeNull();
+    });
+
+    it("rechecks dead directories after 24 hours and maps a restored directory", async () => {
         const db = createDb();
         const liveDirectory = makeTempDir("session-project-backfill-live-");
         const deletedRoot = makeTempDir("session-project-backfill-dead-");
         rmSync(deletedRoot, { recursive: true, force: true });
         const deadDirectory = join(deletedRoot, "repo");
         let resolverCalls = 0;
-
-        const result = await runSessionProjectBackfill(
-            db,
-            [
+        let sourceCalls = 0;
+        let now = 2000;
+        const nextDay = now + 86_400_000;
+        const source = () => {
+            sourceCalls += 1;
+            return [
                 { sessionId: "ses-dead", directory: deadDirectory },
                 { sessionId: "ses-live", directory: liveDirectory },
-            ],
-            {
-                resolveIdentity: () => {
-                    resolverCalls += 1;
-                    return "git:live";
-                },
-                now: () => 2000,
+            ];
+        };
+        const options = {
+            resolveIdentity: () => {
+                resolverCalls += 1;
+                return "git:live";
             },
-        );
+            now: () => now,
+        };
 
-        expect(result.status).toBe("retry_pending");
+        const result = await runSessionProjectBackfill(db, source, options);
+
+        expect(result.status).toBe("completed");
         expect(result.unmappedSessions).toBe(2);
         expect(result.backfilledSessions).toBe(1);
         expect(result.skippedDeadDirectories).toBe(1);
@@ -189,6 +214,109 @@ describe("runSessionProjectBackfill", () => {
         expect(resolverCalls).toBe(1);
         expect(getStoredProjectPath(db, "ses-dead")).toBeNull();
         expect(getStoredProjectPath(db, "ses-live")).toBe("git:live");
+        expect(_getSessionProjectBackfillState(db)).toMatchObject({
+            status: "completed",
+            completed_at: now,
+            lease_expires_at: nextDay,
+        });
+
+        mkdirSync(deadDirectory, { recursive: true });
+        now = nextDay - 1;
+        expect((await runSessionProjectBackfill(db, source, options)).status).toBe(
+            "already_completed",
+        );
+        expect(sourceCalls).toBe(1);
+        expect(getStoredProjectPath(db, "ses-dead")).toBeNull();
+
+        now = nextDay;
+        expect(await runSessionProjectBackfill(db, source, options)).toMatchObject({
+            status: "completed",
+            alreadyMappedSessions: 1,
+            backfilledSessions: 1,
+        });
+        expect(sourceCalls).toBe(2);
+        expect(resolverCalls).toBe(2);
+        expect(getStoredProjectPath(db, "ses-dead")).toBe("git:live");
+        expect(_getSessionProjectBackfillState(db)).toMatchObject({
+            status: "completed",
+            lease_expires_at: null,
+        });
+    });
+
+    it("refuses a not-due recheck without a write lock or touching the source", async () => {
+        const db = createDb();
+        await runSessionProjectBackfill(db, []);
+        db.prepare("UPDATE session_project_backfill_state SET lease_expires_at = ?").run(2000);
+        const blocker = new Database(db.filename);
+        const source = new Proxy([], {
+            get() {
+                throw new Error("should not inspect a not-due source");
+            },
+        });
+        try {
+            blocker.exec("BEGIN IMMEDIATE");
+            expect((await runSessionProjectBackfill(db, source, { now: () => 1000 })).status).toBe(
+                "already_completed",
+            );
+        } finally {
+            if (blocker.inTransaction) blocker.exec("ROLLBACK");
+            blocker.close();
+        }
+    });
+
+    it("refuses a recheck another connection completed before the write transaction", async () => {
+        const db = createDb();
+        await runSessionProjectBackfill(db, []);
+        db.prepare("UPDATE session_project_backfill_state SET lease_expires_at = ?").run(1000);
+        const other = new Database(db.filename);
+        const exec = db.exec.bind(db);
+        const write = spyOn(db, "exec").mockImplementation((sql) => {
+            if (sql === "BEGIN IMMEDIATE") {
+                other
+                    .prepare("UPDATE session_project_backfill_state SET lease_expires_at = ?")
+                    .run(4000);
+            }
+            return exec(sql);
+        });
+        try {
+            const result = await runSessionProjectBackfill(db, [], { now: () => 2000 });
+            expect(result.status).toBe("already_completed");
+            expect(_getSessionProjectBackfillState(db)?.lease_expires_at).toBe(4000);
+        } finally {
+            write.mockRestore();
+            other.close();
+        }
+    });
+
+    it("writes a completed row the released plugin refuses even after the recheck is due", async () => {
+        const db = createDb();
+        const deadDirectory = join(makeTempDir("session-project-backfill-legacy-"), "absent");
+        await runSessionProjectBackfill(db, [{ sessionId: "ses-dead", directory: deadDirectory }], {
+            now: () => 2000,
+        });
+
+        // v0.49.93 acquireBackfillLease returns before inspecting the expiry for completed rows.
+        const current = db
+            .prepare(
+                `SELECT harness, status, holder_id, started_at, lease_expires_at, completed_at
+                 FROM session_project_backfill_state
+                 WHERE harness = ?`,
+            )
+            .get("opencode") as { status: string; lease_expires_at: number | null } | null;
+        const now = 90_000_000;
+        expect(current?.lease_expires_at).toBeLessThan(now);
+        const releasedDecision = () => {
+            if (current?.status === "completed") return "already_completed";
+            if (
+                current?.status === "running" &&
+                current.lease_expires_at !== null &&
+                current.lease_expires_at > now
+            ) {
+                return "blocked_by_lease";
+            }
+            return "acquired";
+        };
+        expect(releasedDecision()).toBe("already_completed");
     });
 
     it("is a no-op after the harness backfill is marked completed", async () => {
@@ -342,26 +470,38 @@ describe("runSessionProjectBackfill", () => {
         });
     });
 
-    it("skips empty directories", async () => {
+    it("completes without a recheck when sessions have no directory or project identity", async () => {
         const db = createDb();
+        const directory = makeTempDir("session-project-backfill-no-identity-");
+        const resolverCalls: string[] = [];
 
         const result = await runSessionProjectBackfill(
             db,
-            [{ sessionId: "ses-empty", directory: "" }],
+            [
+                { sessionId: "ses-empty", directory: "" },
+                { sessionId: "ses-no-identity", directory },
+            ],
             {
-                resolveIdentity: () => {
-                    throw new Error("resolveIdentity should not be called for empty directories");
+                resolveIdentity: (path) => {
+                    resolverCalls.push(path);
+                    return undefined;
                 },
                 now: () => 6000,
             },
         );
 
-        expect(result.status).toBe("retry_pending");
-        expect(result.unmappedSessions).toBe(1);
+        expect(result.status).toBe("completed");
+        expect(result.unmappedSessions).toBe(2);
         expect(result.backfilledSessions).toBe(0);
-        expect(result.skippedEmptyDirectories).toBe(1);
+        expect(result.skippedEmptyDirectories).toBe(2);
         expect(result.skippedDeadDirectories).toBe(0);
+        expect(resolverCalls).toEqual([directory]);
         expect(getStoredProjectPath(db, "ses-empty")).toBeNull();
+        expect(getStoredProjectPath(db, "ses-no-identity")).toBeNull();
+        expect(_getSessionProjectBackfillState(db)).toMatchObject({
+            status: "completed",
+            lease_expires_at: null,
+        });
     });
 
     it("yields and renews the lease during long runs", async () => {

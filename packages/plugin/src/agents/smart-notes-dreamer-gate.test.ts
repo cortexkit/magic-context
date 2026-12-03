@@ -22,6 +22,7 @@ import golden from "./smart-notes-dreamer-gate.golden.json";
 // gate; every config with a runnable dreamer must still render them exactly.
 
 const SMART_NOTE_TEXT = /surface_condition|smart.note|outside checker/i;
+const OC2_DREAMER_ONLY_DIGESTS = { ctx_memory_curate: "8d02fa49a68b4b20" };
 const oldXdg = process.env.XDG_DATA_HOME;
 let dir: string;
 let db: Database;
@@ -51,7 +52,7 @@ const render = (raw: Record<string, unknown>): Promise<ToolSurfaceDigests> => {
 
 test("ctx_* tool bytes match the pre-gate golden for every config with a runnable dreamer, and only ctx_note changes when the dreamer is off", async () => {
     const cases = gateCases();
-    const expected = (golden as { cases: Array<Omit<ToolSurfaceDigests, "text">> }).cases;
+    const expected = (golden as { cases: Array<Pick<ToolSurfaceDigests, "oc1" | "oc2">> }).cases;
     expect(cases).toHaveLength(GATE_CASE_COUNT);
     expect(expected).toHaveLength(GATE_CASE_COUNT);
 
@@ -64,6 +65,9 @@ test("ctx_* tool bytes match the pre-gate golden for every config with a runnabl
         const before = expected[index];
         if (!before) throw new Error(`golden has no case ${index}`);
         const label = `case ${index} ${JSON.stringify(raw)}`;
+        expect(got.oc2DreamerOnly, label).toEqual(
+            config.memory.enabled ? OC2_DREAMER_ONLY_DIGESTS : {},
+        );
         if (isDreamerRunnable(config)) {
             runnable++;
             expect({ label, oc1: got.oc1, oc2: got.oc2 }).toEqual({

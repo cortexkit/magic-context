@@ -115,19 +115,116 @@ impl Default for Settings {
 pub const DEFAULT_BUDGET_TOKENS: u64 = 20_000_000;
 
 /// Each kind's default schedule, the same as the 0.49 dreamer's, so a person
-/// who never set one sees the same times.
+/// who never set one sees the same times. A kind not listed has none.
+const DEFAULT_SCHEDULES: &[(&str, &str)] = &[
+    ("map-memories", "0 2 * * *"),
+    ("verify", "0 3 * * *"),
+    ("verify-broad", "0 4 * * 0"),
+    ("curate", "0 4 * * 0"),
+    ("curate-workspace", "0 4 * * 0"),
+    ("compress-cues", "0 4 * * *"),
+    ("classify-memories", "0 6 * * *"),
+    ("reflect-events", "0 5 * * *"),
+    ("review-user-memories", "0 3 * * *"),
+    ("promote-primers", "0 3 * * *"),
+    ("refresh-primers", "0 3 * * *"),
+    ("maintain-docs", "30 5 * * *"),
+];
+
+/// The default schedule of `kind`: empty for a kind without one.
 pub fn default_schedule(kind: &str) -> &'static str {
-    match kind {
-        "map-memories" => "0 2 * * *",
-        "verify" => "0 3 * * *",
-        "verify-broad" | "curate" | "curate-workspace" => "0 4 * * 0",
-        "compress-cues" => "0 4 * * *",
-        "classify-memories" => "0 6 * * *",
-        "reflect-events" => "0 5 * * *",
-        "review-user-memories" | "promote-primers" | "refresh-primers" => "0 3 * * *",
-        "maintain-docs" => "30 5 * * *",
-        _ => "",
-    }
+    DEFAULT_SCHEDULES
+        .iter()
+        .find(|(known, _)| *known == kind)
+        .map_or("", |(_, schedule)| schedule)
+}
+
+/// The kinds that have a default schedule.
+#[cfg(test)]
+pub(crate) fn scheduled_kinds() -> impl Iterator<Item = &'static str> {
+    DEFAULT_SCHEDULES.iter().map(|(kind, _)| *kind)
+}
+
+/// How the apps name each task kind to the person, in English: a short
+/// title and one sentence on what a run does. The module's own wording, so
+/// every app shows the same; the app read `dreamer.status` adds both to a
+/// task whose kind is listed here. A kind with a default schedule, or one
+/// the dreamer runs, must have an entry (a test checks both lists).
+const TASK_WORDS: &[(&str, &str, &str)] = &[
+    (
+        "map-memories",
+        "Map memories to files",
+        "Finds the files each memory is about, so a later check knows what to read.",
+    ),
+    (
+        "verify",
+        "Check recent memories",
+        "Reads the code behind memories that are new or whose files changed, and corrects or retires the ones that are no longer true.",
+    ),
+    (
+        "verify-broad",
+        "Check all memories",
+        "The weekly full check: every memory is read against the code, not only the recent ones.",
+    ),
+    (
+        "curate",
+        "Tidy memories",
+        "Merges memories that say the same thing and retires those a newer memory replaced.",
+    ),
+    (
+        "curate-workspace",
+        "Tidy workspace memories",
+        "The same tidy-up for the memories shared by every project of the workspace.",
+    ),
+    (
+        "lift-workspace",
+        "Share with the workspace",
+        "Moves a memory that holds for every project of the workspace to the workspace's memories.",
+    ),
+    (
+        "compress-cues",
+        "Shorten memory cues",
+        "Writes the short cue of each memory that the memory mural shows.",
+    ),
+    (
+        "classify-memories",
+        "Classify memories",
+        "Sets each new memory's kind and importance, which decide where it appears in the prompt.",
+    ),
+    (
+        "reflect-events",
+        "Learn from corrections",
+        "Reads the day's work for moments where the person corrected the agent, and proposes memories from them.",
+    ),
+    (
+        "review-user-memories",
+        "Review notes about the person",
+        "Checks what was noted about how the person works and keeps what recurs.",
+    ),
+    (
+        "promote-primers",
+        "Write primers",
+        "Turns a question that keeps coming up into a stored answer.",
+    ),
+    (
+        "refresh-primers",
+        "Refresh primers",
+        "Checks stored answers against the project and rewrites the ones that are out of date.",
+    ),
+    (
+        "maintain-docs",
+        "Maintain project documents",
+        "Proposes updates to the project's architecture and structure documents when the code has moved on.",
+    ),
+];
+
+/// The title and description the apps show for a task of `kind`; `None`
+/// for a kind without an entry.
+pub fn task_words(kind: &str) -> Option<(&'static str, &'static str)> {
+    TASK_WORDS
+        .iter()
+        .find(|(known, _, _)| *known == kind)
+        .map(|(_, title, description)| (*title, *description))
 }
 
 impl Settings {

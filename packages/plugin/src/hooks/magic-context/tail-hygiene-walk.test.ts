@@ -7,6 +7,10 @@ import { buildChannel1Reminder, decideChannel1 } from "./ctx-reduce-nudge";
 import * as formattingModule from "./read-session-formatting";
 import type { MessageLike } from "./tag-messages";
 import {
+    countReclaimableToolOutputs,
+    currentReclaimableToolOutputCount,
+} from "./tail-hygiene-output-count";
+import {
     assertTailHygieneContentUnchanged,
     assertTailHygieneContentUnchangedIfEnabled,
     effectiveTailHygiene,
@@ -57,11 +61,122 @@ function tag(
     };
 }
 
-function nativeTool(ownerId: string, callID: string, input: unknown, output: string): MessageLike {
+function nativeTool(
+    ownerId: string,
+    callID: string,
+    input: unknown,
+    output: string,
+    tool = "read",
+): MessageLike {
     return message(ownerId, "assistant", [
-        { type: "tool", callID, tool: "read", state: { input, output } },
+        { type: "tool", callID, tool, state: { input, output } },
     ]);
 }
+
+function reminderTail(
+    toolNames: string[],
+    output = "stamped",
+    input: unknown = { drop: "reminder-count" },
+) {
+    return {
+        messages: toolNames.map((name, index) =>
+            nativeTool(`reminder-owner-${index}`, `reminder-call-${index}`, input, output, name),
+        ),
+        tags: toolNames.map((name, index) =>
+            tag(index + 1, `reminder-call-${index}`, "tool", {
+                toolName: name,
+                toolOwnerMessageId: `reminder-owner-${index}`,
+            }),
+        ),
+        protectedTagNumbers: new Set<number>(),
+    };
+}
+
+describe("tail hygiene reminder output count", () => {
+    it("counts three ordinary outputs but not the five older ctx_reduce results", () => {
+        const tail = reminderTail(["read", "bash", "grep", ...Array<string>(8).fill("ctx_reduce")]);
+        const input = { ...tail, cacheBusting: true };
+        const measured = measureTailHygiene(input);
+        const baseline = refreshTailHygieneBaseline(input);
+        const replay = refreshTailHygieneBaseline({
+            ...input,
+            cacheBusting: false,
+            previous: baseline,
+        });
+
+        expect(
+            measured.parts.filter((part) => part.kind === "toolOutput" && part.uTokens > 0),
+        ).toHaveLength(8);
+        expect([
+            countReclaimableToolOutputs(measured.parts),
+            currentReclaimableToolOutputCount(baseline),
+            currentReclaimableToolOutputCount(replay),
+        ]).toEqual([3, 3, 3]);
+    });
+
+    it("uses generic reminder copy for zero outputs without changing the file-weighted band", () => {
+        const tokenizer = spyOn(formattingModule, "estimateTokens").mockImplementation(
+            (content) => {
+                if (content === "reclaimable file for the reminder") return 40_000;
+                if (content === "kept prose for the reminder") return 45_000;
+                return content === "stamp response for the reminder" ? 4 : 1;
+            },
+        );
+        try {
+            const input = reminderTail(
+                Array<string>(8).fill("ctx_reduce"),
+                "stamp response for the reminder",
+                { drop: "generic-reminder" },
+            );
+            input.messages.push(
+                fileMessage("reminder-file", "reclaimable file for the reminder"),
+                textMessage("reminder-prose", "kept prose for the reminder"),
+            );
+            input.tags.push(tag(9, "reminder-file:file0", "file"));
+            const baseline = refreshTailHygieneBaseline({ ...input, cacheBusting: true });
+            const decision = decideChannel1({
+                ...baseline,
+                hasRecentReduce: false,
+                lastNudgeLevel: "",
+                lastNudgeUndropped: 0,
+            });
+
+            expect(effectiveTailHygiene(baseline)).toEqual({ u: 40_025, t: 85_040 });
+            expect(decision).toMatchObject({ fire: true, band: "firm", level: "firm" });
+            expect(
+                buildChannel1Reminder(
+                    decision.level,
+                    decision.undroppedTokens,
+                    currentReclaimableToolOutputCount(baseline),
+                ),
+            ).toBe(
+                "\n\n<system-reminder>\nspent tool outputs (~40k tokens) are reclaimable. Make a ctx_reduce pass now over the outputs you've already used, then continue.\n</system-reminder>",
+            );
+        } finally {
+            tokenizer.mockRestore();
+        }
+    });
+
+    it("omits prefixed and mixed-case ctx_reduce outputs but not other ctx tools", () => {
+        const input = reminderTail([
+            "mcp_ctx_reduce",
+            "Ctx_Reduce",
+            "ctx_expand",
+            "ctx_reduce",
+            "ctx_reduce",
+            "ctx_reduce",
+        ]);
+        const measured = measureTailHygiene(input);
+        const eligibleOutputs = measured.parts.filter(
+            (part) => part.kind === "toolOutput" && part.uTokens > 0,
+        );
+
+        expect(eligibleOutputs.map((part) => part.tagNumber)).toEqual([1, 2, 3]);
+        expect(eligibleOutputs.map((part) => countReclaimableToolOutputs([part]))).toEqual([
+            0, 0, 1,
+        ]);
+    });
+});
 
 describe("tail hygiene single-walk instrument", () => {
     it("reproduces the live incident from rendered-tail coordinates", () => {

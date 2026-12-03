@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -76,6 +76,9 @@ function parsePackedFilename(stdout: string): string {
 
 const tempRoot = await mkdtemp(join(tmpdir(), "magic-context-tui-pack-"));
 const installRoot = join(tempRoot, "install");
+const retryInstall = join(pluginRoot, "../../scripts/ci/retry-install.py");
+// Both installs normally take about 1–2s; leave room for a cold registry fetch.
+const installBudget = ["--timeout", "60", "--reset", "node_modules", "--reset", "bun.lock", "--reset", "bun.lockb"];
 
 try {
     // CI already built and checked drift; pack exactly that output. Standalone
@@ -105,7 +108,10 @@ try {
             2,
         ),
     );
-    run("bun", ["install", "--production"], installRoot);
+    run("python3", [
+        retryInstall, "--label", "packed TUI dependencies", ...installBudget,
+        "--", "bun", "install", "--production",
+    ], installRoot);
 
     for (const dependency of ["@opentui/core", "@opentui/solid", "solid-js"]) {
         check(
@@ -120,13 +126,15 @@ try {
     const manifest = JSON.parse(await readFile(join(pluginRoot, "package.json"), "utf8")) as {
         devDependencies: Record<string, string>;
     };
-    run(
-        "bun",
-        ["add", "--dev", ...["@opentui/core", "@opentui/solid", "solid-js"].map(
+    // A killed `bun add` might have modified the manifest before finishing.
+    await copyFile(join(installRoot, "package.json"), join(installRoot, "package.json.before-add"));
+    run("python3", [
+        retryInstall, "--label", "TUI probe runtimes", ...installBudget,
+        "--", "bash", "-ec", 'cp package.json.before-add package.json; exec bun "$@"', "--",
+        "add", "--dev", ...["@opentui/core", "@opentui/solid", "solid-js"].map(
             (name) => `${name}@${manifest.devDependencies[name]}`,
-        )],
-        installRoot,
-    );
+        ),
+    ], installRoot);
 
     const installedPackageRoot = join(
         installRoot,

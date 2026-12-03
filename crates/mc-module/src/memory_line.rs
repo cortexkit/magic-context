@@ -41,13 +41,17 @@ impl Line {
     /// or git fails or runs out of time: the memory is then written without
     /// a line, which the verify tasks treat as the most careful case.
     pub fn of_folder(folder: &Path) -> Option<Self> {
+        Self::of_folder_with_timeout(folder, LINE_TIMEOUT)
+    }
+
+    fn of_folder_with_timeout(folder: &Path, timeout: Duration) -> Option<Self> {
         if !folder.is_dir() {
             return None;
         }
         let printed = crate::dreamer::checkout::run_git_within(
             folder,
             &["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"],
-            LINE_TIMEOUT,
+            timeout,
         )
         .ok()?;
         let mut lines = printed.lines().map(str::trim);

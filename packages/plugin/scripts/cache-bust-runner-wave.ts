@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { runnerIdleExpiry, type RunnerClassification, type RunnerMeterStep } from "./cache-bust-runner-classification";
+import { formatRunnerCacheChain, runnerCacheChainSchema } from "./cache-bust-runner-feed";
 
 export const ZERO_READ_WAVE_WINDOW_MS = 10 * 60_000;
 const ZERO_READ_WAVE_QUIET_MS = 15 * 60_000;
@@ -11,6 +12,7 @@ const memberSchema = z.object({
     at: time,
     written: time,
     previousStepAt: time,
+    cache_chain: runnerCacheChainSchema.optional(),
     // Present only when Astrocyte named an account change and the runner's
     // account facts differ between the two steps: the first 8 characters of
     // each hashed account ref.
@@ -69,6 +71,7 @@ export function observeRunnerWave(
     const after = current.facts?.account_ref;
     const member: RunnerWaveMember = {
         ...identity, at: current.at, written: current.write, previousStepAt: previous.at,
+        ...(current.cache_chain ? { cache_chain: current.cache_chain } : {}),
         ...(accountChange && before !== undefined && after !== undefined && before !== after
             ? { account: { from: before.slice(0, 8), to: after.slice(0, 8) } }
             : {}),
@@ -128,7 +131,7 @@ export function runnerWaveProvenAccounts(members: readonly RunnerWaveMember[]): 
 }
 
 export function runnerWaveMembersText(members: readonly RunnerWaveMember[]): string {
-    return members.map((member) => `session=${member.session}, time=${new Date(member.at).toISOString()}, written=${member.written}, previous step=${new Date(member.previousStepAt).toISOString()}`).join("; ");
+    return members.map((member) => `session=${member.session}, time=${new Date(member.at).toISOString()}, written=${member.written}, previous step=${new Date(member.previousStepAt).toISOString()}${formatRunnerCacheChain(member.cache_chain, true)}`).join("; ");
 }
 
 export function runnerWaveTotals(wave: RunnerZeroReadWave): { sessions: number; written: number } {

@@ -109,7 +109,8 @@ test("dashboard Rust backend runs locked tests with Linux dependencies and sibli
     expect(job.steps[0]!.uses).toBe("actions/checkout@v5");
     expect(job.steps.some((step) => step.uses === "./.github/actions/setup-bun")).toBe(true);
     expect(job.steps.some((step) => step.uses === "dtolnay/rust-toolchain@stable")).toBe(true);
-    const install = job.steps.findIndex((step) => step.run?.trim() === "bun install --frozen-lockfile");
+    const invocation = (step: Step) => step.run?.split("\n", 1)[0];
+    const install = job.steps.findIndex((step) => invocation(step) === "bash scripts/ci/install-workspace.sh --frozen-lockfile");
     const native = job.steps.findIndex((step) => step.run?.startsWith("bash scripts/ci/rust-dashboard-install-linux-dependencies.sh"));
     const tests = job.steps.findIndex((step) => step.run?.startsWith("bash scripts/ci/rust-dashboard-test.sh"));
     expect(install).toBeGreaterThan(-1);
@@ -118,11 +119,13 @@ test("dashboard Rust backend runs locked tests with Linux dependencies and sibli
     expect(job.steps[tests]!.run).toContain("cargo test --manifest-path packages/dashboard/src-tauri/Cargo.toml --locked");
     expect(job.steps[tests]!.if).toBeUndefined();
 
-    const packages = (job.steps[native]!.run!.match(/sudo apt-get install -y ([^\n]+)/)?.[1] ?? "").split(/\s+/).sort();
-    expect(packages).toEqual(["libappindicator3-dev", "librsvg2-dev", "libwebkit2gtk-4.1-dev", "patchelf"]);
     const dashboardRelease = await Bun.file(resolve(root, ".github/workflows/dashboard-release.yml")).text();
-    const releasePackages = dashboardRelease.match(/sudo apt-get install -y ([^\n]+)/)![1]!.split(/\s+/).filter((name) => name !== "xdg-utils").sort();
-    expect(packages).toEqual(releasePackages);
+    const aptSetup = "scripts/ci/rust-dashboard-install-linux-dependencies.sh";
+    expect(invocation(job.steps[native]!)).toBe(`bash ${aptSetup}`);
+    expect(dashboardRelease).toContain(`run: bash ${aptSetup} xdg-utils`);
+    const aptInstaller = await Bun.file(resolve(root, aptSetup)).text();
+    const basePackages = aptInstaller.match(/^packages=\((.*?) "\$@"\)$/m)?.[1]?.split(/\s+/).sort();
+    expect(basePackages).toEqual(["libappindicator3-dev", "librsvg2-dev", "libwebkit2gtk-4.1-dev", "patchelf"]);
 
     const cache = job.steps.find((step) => step.uses === "actions/cache@v4")!;
     expect(cache).toBeDefined();
@@ -384,8 +387,10 @@ test("Windows checks exactly one partition per test without recompiling library 
     expect(probes).toContain('"$nextest" nextest list --archive-file');
     expect(probes).toContain("windows_lib_remove_compilers");
     expect(probes).not.toContain("cargo test");
-    expect(probes.match(/^probe /gm)).toHaveLength(13);
+    expect(probes.match(/^probe /gm)).toHaveLength(12);
     expect(probes.match(/^probe .* --ignored$/gm)).toHaveLength(2);
+    // The durable crash-resume test runs in the library partitions under their nextest timeout.
+    expect(probes).not.toContain("move_in::tests::crash_resume_at_every_transaction_boundary");
     expect(timing).toContain("verify_windows_lib_archive");
     expect(timing).toContain('"$nextest" nextest run --locked -p mc-module --lib');
     expect(nonLib).toContain('--no-run --bin ck-mc "${integration_args[@]}"');

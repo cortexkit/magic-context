@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { connectionFileExists, SubcCallError, SubcClient } from "@cortexkit/subc-client";
 import { estimateTokens } from "../../../hooks/magic-context/read-session-formatting";
 import { getHarness } from "../../../shared/harness";
@@ -9,6 +10,9 @@ import type { EmbeddingProvider, EmbeddingPurpose } from "./embedding-provider";
 export const SYNAPSE_DEFAULT_MODEL = "gte-modernbert-base-f16";
 export const SYNAPSE_DEFAULT_QUERY_TIMEOUT_MS = 3_000;
 export const SYNAPSE_DEFAULT_BATCH_TIMEOUT_MS = 120_000;
+const SYNAPSE_DEFAULT_POLL_TIMEOUT_MS = 5 * 60_000;
+const SYNAPSE_INITIAL_POLL_DELAY_MS = 250;
+const SYNAPSE_MAX_POLL_DELAY_MS = 2_000;
 
 export type SynapseErrorCode =
     | "queue_full"
@@ -189,7 +193,35 @@ export interface SynapseEmbeddingProviderOptions {
     moduleId?: string;
     queryTimeoutMs?: number;
     batchTimeoutMs?: number;
+    pollTimeoutMs?: number;
+    pollClock?: {
+        now: () => number;
+        sleep: (ms: number, signal: AbortSignal) => Promise<void>;
+        timeoutSignal: (ms: number) => AbortSignal;
+    };
     clientFactory?: () => Promise<SynapseClientLike>;
+}
+
+type SynapseBatchItem = { id: string; text: string; contentSha256: string };
+type SynapsePollState = "queued" | "running" | "done" | "failed_transient" | "failed_permanent";
+type SynapsePollJob = {
+    id: string;
+    state: SynapsePollState | "unknown";
+    deadline: number;
+    signal: AbortSignal;
+    delayMs: number;
+    pagesRead: Set<number>;
+    rows: Map<string, Float32Array>;
+};
+
+function isPollState(state: unknown): state is SynapsePollState {
+    return (
+        state === "queued" ||
+        state === "running" ||
+        state === "done" ||
+        state === "failed_transient" ||
+        state === "failed_permanent"
+    );
 }
 
 export class SynapseEmbeddingError extends Error {
@@ -342,6 +374,20 @@ function embeddingFailureFor(error: SynapseEmbeddingError): EmbeddingFailure {
 
 function wait(ms: number): Promise<void> {
     return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function untilAborted<T>(request: Promise<T>, signal: AbortSignal): Promise<T> {
+    let onAbort: () => void = () => {};
+    const aborted = new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+        return await Promise.race([request, aborted]);
+    } finally {
+        signal.removeEventListener("abort", onAbort);
+    }
 }
 
 function sha256(value: string): string {
@@ -737,9 +783,9 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
      * the lane's separately advertised max_tokens before this method runs.
      */
     private nextPage(
-        items: readonly { id: string; text: string; contentSha256: string }[],
+        items: readonly SynapseBatchItem[],
         start: number,
-    ): readonly { id: string; text: string; contentSha256: string }[] {
+    ): readonly SynapseBatchItem[] {
         const hardEnd = Math.min(items.length, start + this.batchLimit);
         if (this.tokenBudget === null) return items.slice(start, hardEnd);
         let end = start;
@@ -891,7 +937,7 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
     }
 
     async embedItems(
-        items: readonly { id: string; text: string; contentSha256: string }[],
+        items: readonly SynapseBatchItem[],
         signal?: AbortSignal,
         purpose: EmbeddingPurpose = "passage",
     ): Promise<Map<string, Float32Array>> {
@@ -907,60 +953,52 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
             if (signal?.aborted || this.permanentFailure) break;
             const page = this.nextPage(eligibleItems, start);
             start += page.length;
+            let job: SynapsePollJob | undefined;
             try {
                 const requestKey = this.requestKey(page, purpose);
-                let body: unknown = {};
                 let restarted = false;
-                for (;;) {
-                    try {
-                        body = await this.callWithRetry(
-                            "embed.batch",
-                            this.batchRequest(page, requestKey, purpose),
-                            this.options.batchTimeoutMs ?? SYNAPSE_DEFAULT_BATCH_TIMEOUT_MS,
-                            true,
-                            signal,
-                        );
-                        const first = responseBody(body);
-                        const jobId = typeof first.job_id === "string" ? first.job_id : null;
-                        if (jobId) body = await this.pollBatch(jobId, requestKey, signal);
-                        break;
-                    } catch (error) {
-                        const classified = classifyError(error);
-                        if (classified.code !== "module_restarted" || restarted) throw classified;
-                        restarted = true;
+                try {
+                    for (;;) {
+                        try {
+                            const body = await this.callWithRetry(
+                                "embed.batch",
+                                this.batchRequest(page, requestKey, purpose),
+                                this.options.batchTimeoutMs ?? SYNAPSE_DEFAULT_BATCH_TIMEOUT_MS,
+                                true,
+                                signal,
+                                job,
+                            );
+                            const first = responseBody(body);
+                            if (typeof first.job_id === "string" && first.job_id) {
+                                job ??= this.startPoll(first.job_id, first.state, signal);
+                                job.id = first.job_id;
+                                await this.pollBatch(job, page);
+                            } else {
+                                this.acceptBatchRows(body, page, output);
+                            }
+                            break;
+                        } catch (error) {
+                            if (job && (signal?.aborted || this.pollRemainingMs(job) <= 0)) {
+                                if (!signal?.aborted) {
+                                    log(
+                                        `[magic-context] Synapse embed.result polling limit reached: job_id=${job.id} state=${job.state} pages_read=${job.pagesRead.size}`,
+                                    );
+                                }
+                                break;
+                            }
+                            const classified = classifyError(error);
+                            if (classified.code !== "module_restarted" || restarted)
+                                throw classified;
+                            restarted = true;
+                        }
                     }
-                }
-                const batchEnvelope = responseBody(body);
-                const disclosures = extractTruncationDisclosures(body);
-                for (const [index, item] of extractBatchItems(body).entries()) {
-                    const id = typeof item.id === "string" ? item.id : "";
-                    const vector = item.vector ?? item.embedding;
-                    if (
-                        !id ||
-                        !Array.isArray(vector) ||
-                        vector.some(
-                            (component) =>
-                                typeof component !== "number" || !Number.isFinite(component),
-                        )
-                    ) {
-                        throw new SynapseEmbeddingError(
-                            "schema_violation",
-                            "Synapse batch item is malformed",
-                        );
+                } finally {
+                    // Keep committed rows before recording any later job failure, but preserve
+                    // the cancellation contract by discarding the interrupted job's rows.
+                    if (!signal?.aborted && job?.rows.size) {
+                        for (const [id, vector] of job.rows) output.set(id, vector);
+                        this.recordSuccess();
                     }
-                    const expected = page.find((candidate) => candidate.id === id);
-                    if (!expected) {
-                        throw new SynapseEmbeddingError(
-                            "schema_violation",
-                            `Synapse returned unknown item ${id}`,
-                        );
-                    }
-                    const rowMetadata = validateWireRow(item, disclosures[index] ?? null, expected);
-                    const vectorArray = Float32Array.from(vector);
-                    this.validateResponse({ ...batchEnvelope, ...item }, vectorArray.length);
-                    embeddingRowMetadata.set(vectorArray, rowMetadata);
-                    output.set(id, vectorArray);
-                    this.recordSuccess();
                 }
             } catch (error) {
                 const classified = classifyError(error);
@@ -979,6 +1017,49 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
             }
         }
         return output;
+    }
+
+    private acceptBatchRows(
+        body: unknown,
+        requested: readonly SynapseBatchItem[],
+        output: Map<string, Float32Array>,
+        polling = false,
+    ): void {
+        const batchEnvelope = responseBody(body);
+        const disclosures = extractTruncationDisclosures(body);
+        for (const [index, item] of extractBatchItems(body).entries()) {
+            const id = typeof item.id === "string" ? item.id : "";
+            const vector = item.vector ?? item.embedding;
+            if (
+                !id ||
+                !Array.isArray(vector) ||
+                vector.some(
+                    (component) => typeof component !== "number" || !Number.isFinite(component),
+                )
+            ) {
+                throw new SynapseEmbeddingError(
+                    "schema_violation",
+                    "Synapse batch item is malformed",
+                );
+            }
+            const expected = requested.find((candidate) => candidate.id === id);
+            if (!expected) {
+                throw new SynapseEmbeddingError(
+                    "schema_violation",
+                    `Synapse returned unknown item ${id}`,
+                );
+            }
+            const rowMetadata = validateWireRow(item, disclosures[index] ?? null, expected);
+            this.validateResponse(
+                polling ? batchEnvelope : { ...batchEnvelope, ...item },
+                vector.length,
+            );
+            if (polling && output.has(id)) continue;
+            const vectorArray = Float32Array.from(vector);
+            embeddingRowMetadata.set(vectorArray, rowMetadata);
+            output.set(id, vectorArray);
+            if (!polling) this.recordSuccess();
+        }
     }
 
     async dispose(): Promise<void> {
@@ -1037,46 +1118,112 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
         });
     }
 
+    private startPoll(id: string, state: unknown, signal?: AbortSignal): SynapsePollJob {
+        const timeoutMs = this.options.pollTimeoutMs ?? SYNAPSE_DEFAULT_POLL_TIMEOUT_MS;
+        const timeout =
+            this.options.pollClock?.timeoutSignal(timeoutMs) ?? AbortSignal.timeout(timeoutMs);
+        return {
+            id,
+            state: isPollState(state) ? state : "unknown",
+            deadline: this.pollNow() + timeoutMs,
+            signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+            delayMs: SYNAPSE_INITIAL_POLL_DELAY_MS,
+            pagesRead: new Set(),
+            rows: new Map(),
+        };
+    }
+
+    private pollNow(): number {
+        return this.options.pollClock?.now() ?? performance.now();
+    }
+
+    private pollRemainingMs(job: SynapsePollJob): number {
+        return job.signal.aborted ? 0 : Math.ceil(job.deadline - this.pollNow());
+    }
+
+    private async pollWait(ms: number, signal: AbortSignal): Promise<void> {
+        const clock = this.options.pollClock;
+        if (clock) await clock.sleep(ms, signal);
+        else await sleep(ms, undefined, { signal });
+    }
+
     private async pollBatch(
-        jobId: string,
-        requestKey: string,
-        signal?: AbortSignal,
-    ): Promise<unknown> {
-        let cursor: unknown = null;
-        const allItems: Array<Record<string, unknown>> = [];
-        const allDisclosures: Array<Record<string, unknown> | null> = [];
+        job: SynapsePollJob,
+        requested: readonly SynapseBatchItem[],
+    ): Promise<void> {
+        // A restart replays pages from zero. Keep validated rows and the original deadline.
+        let page = 0;
         for (;;) {
-            if (signal?.aborted) return {};
-            const body = await this.callWithRetry(
-                "embed.result",
-                this.requestConstraints({
-                    job_id: jobId,
-                    cursor,
-                    request_key: requestKey,
-                }),
-                this.options.batchTimeoutMs ?? SYNAPSE_DEFAULT_BATCH_TIMEOUT_MS,
-                true,
-                signal,
-            );
-            const parsed = responseBody(body);
-            const items = extractBatchItems(body);
-            const disclosures = extractTruncationDisclosures(body);
-            allItems.push(...items);
-            allDisclosures.push(...items.map((_, index) => disclosures[index] ?? null));
-            const nextCursor = parsed.next_cursor ?? parsed.cursor;
-            const done =
-                parsed.done === true ||
-                parsed.complete === true ||
-                nextCursor === undefined ||
-                nextCursor === null;
-            if (done) {
-                return {
-                    ...parsed,
-                    vectors: allItems,
-                    truncation_disclosures: allDisclosures,
-                };
+            let body: unknown;
+            try {
+                body = await this.callWithRetry(
+                    "embed.result",
+                    { job_id: job.id, page },
+                    this.options.batchTimeoutMs ?? SYNAPSE_DEFAULT_BATCH_TIMEOUT_MS,
+                    true,
+                    job.signal,
+                    job,
+                );
+            } catch (error) {
+                if (readErrorCode(error) !== "invalid_request") throw error;
+                log(
+                    `[magic-context] Synapse embed.result stopped: job_id=${job.id} page=${page} code=invalid_request`,
+                );
+                return;
             }
-            cursor = nextCursor;
+            const parsed = responseBody(body);
+            const state = parsed.state;
+            const malformed = () =>
+                new SynapseEmbeddingError(
+                    "schema_violation",
+                    "Synapse embed.result returned a malformed page or status",
+                );
+            if (
+                !isPollState(state) ||
+                parsed.job_id !== job.id ||
+                typeof parsed.pages_available !== "number" ||
+                !Number.isInteger(parsed.pages_available) ||
+                parsed.pages_available < 0
+            )
+                throw malformed();
+            job.state = state;
+            if (Array.isArray(parsed.vectors)) {
+                const pageCount = parsed.page_count;
+                if (
+                    parsed.page !== page ||
+                    typeof pageCount !== "number" ||
+                    !Number.isInteger(pageCount) ||
+                    pageCount <= page ||
+                    parsed.pages_available <= page ||
+                    parsed.vectors.length === 0 ||
+                    parsed.vectors.some((row) => !asRecord(row))
+                )
+                    throw malformed();
+                this.acceptBatchRows(body, requested, job.rows, true);
+                job.pagesRead.add(page);
+                page += 1;
+                if (state === "done" && page === pageCount) return;
+                continue;
+            }
+            if (
+                parsed.vectors !== undefined ||
+                parsed.page !== undefined ||
+                parsed.page_count !== undefined ||
+                typeof parsed.request_key !== "string"
+            )
+                throw malformed();
+            if (state === "failed_transient" || state === "failed_permanent") {
+                const error = asRecord(parsed.error);
+                if (typeof error?.code !== "string" || typeof error.message !== "string") {
+                    throw malformed();
+                }
+                // Batch errors are classified by code, not the job's terminal state or class.
+                throw Object.assign(new Error(error.message), { code: error.code });
+            }
+            if (state !== "queued" && state !== "running") throw malformed();
+            const delay = Math.min(job.delayMs, this.pollRemainingMs(job));
+            if (delay > 0) await this.pollWait(delay, job.signal);
+            job.delayMs = Math.min(job.delayMs * 2, SYNAPSE_MAX_POLL_DELAY_MS);
         }
     }
 
@@ -1086,20 +1233,24 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
         timeoutMs: number,
         retryEmbeddings: boolean,
         signal?: AbortSignal,
+        job?: SynapsePollJob,
     ): Promise<T> {
         let attempt = 0;
         for (;;) {
             if (signal?.aborted)
                 throw new SynapseEmbeddingError("transport", "Synapse request aborted");
+            const remainingMs = job ? this.pollRemainingMs(job) : timeoutMs;
+            if (job && remainingMs <= 0)
+                throw new SynapseEmbeddingError("timeout", "Synapse polling limit reached");
             try {
                 if (!this.client)
                     throw new SynapseEmbeddingError("transport", "Synapse client is unavailable");
-                return await this.client.call<T>(
+                const request = this.client.call<T>(
                     this.options.moduleId ?? "synapse",
                     method,
                     params,
                     {
-                        timeoutMs,
+                        timeoutMs: Math.min(timeoutMs, remainingMs),
                         // Synapse registers exactly one provider role, ManagementSurface;
                         // every op (embed.*, models.list, jobs) is dispatched by the JSON
                         // method field over that single route.
@@ -1111,8 +1262,21 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
                         },
                     },
                 );
+                if (!job) return await request;
+                // Abandon only the local wait. The service owns the durable job.
+                const reply = await untilAborted(request, job.signal);
+                if (this.pollRemainingMs(job) <= 0)
+                    throw new SynapseEmbeddingError("timeout", "Synapse polling limit reached");
+                return reply;
             } catch (error) {
                 const classified = classifyError(error);
+                if (
+                    job &&
+                    (this.pollRemainingMs(job) <= 0 ||
+                        classified.code === "module_restarted" ||
+                        (method === "embed.result" && readErrorCode(error) === "invalid_request"))
+                )
+                    throw error;
                 if (classified.code === "idempotency_conflict") throw classified;
                 const outcomeUnknown =
                     error instanceof SubcCallError && error.kind === "outcome_unknown";
@@ -1120,7 +1284,9 @@ export class SynapseEmbeddingProvider implements EmbeddingProvider {
                 if (!retryable || attempt >= 3) throw classified;
                 const delay = classified.retryAfterMs ?? Math.min(2_000, 100 * 2 ** attempt);
                 attempt += 1;
-                await wait(delay);
+                if (job)
+                    await this.pollWait(Math.min(delay, this.pollRemainingMs(job)), job.signal);
+                else await wait(delay);
             }
         }
     }

@@ -5,7 +5,11 @@ import { isRustMarkerAdmissionFenced } from "../../features/magic-context/storag
 import { drainBackgroundBatches } from "../../shared/background-batch-drain";
 import { getHarness } from "../../shared/harness";
 import { sessionLog } from "../../shared/logger";
-import { type Database, withoutSqliteTransformPass } from "../../shared/sqlite";
+import {
+    assertTransformWrite,
+    type Database,
+    withoutSqliteTransformPass,
+} from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { clearLkgRecoveryFence, commitLkgWithRecoveryFence } from "./lkg-recovery-fence";
 import {
@@ -766,13 +770,16 @@ export function saveLkgSlotToDb(
         ownDirtyRevision?: string;
         requiredRevision?: string;
         cleanDigest?: string;
+        onCommitted?: () => void;
+        isLoadDeadline?: (error: unknown) => boolean;
     } = {},
 ): boolean {
+    const { isLoadDeadline, ...publicationFence } = fence;
     return commitLkgWithRecoveryFence({
         sessionId,
         slot,
-        ...fence,
-        load: () => loadPersistedLkgSlot(db, sessionId, true),
+        ...publicationFence,
+        load: () => loadPersistedLkgSlot(db, sessionId, true, false, isLoadDeadline),
         commit: () => persistLkgSlot(db, sessionId, slot, options),
     });
 }
@@ -810,6 +817,7 @@ export function loadPersistedLkgSlot(
     sessionId: string,
     forPublication = false,
     confirmDispatch = false,
+    isLoadDeadline?: (error: unknown) => boolean,
 ): LkgSlot | undefined {
     // Publication verifies the row just committed, even while a history cut is
     // fenced. Ordinary readers still cannot hydrate that row for replay.
@@ -825,6 +833,9 @@ export function loadPersistedLkgSlot(
         // snapshot even while another connection is saving this slot.
         ({ row, chunkRows } = db
             .transaction(() => {
+                // Deferred read snapshots do not use the foreground writer guard.
+                // Publication must still check the pass deadline after BEGIN and before SELECT.
+                if (isLoadDeadline) assertTransformWrite();
                 const slotRow = db
                     .prepare("SELECT * FROM lkg_slots WHERE session_id = ?")
                     .get(sessionId) as Record<string, unknown> | undefined;
@@ -846,6 +857,10 @@ export function loadPersistedLkgSlot(
             })
             .deferred());
     } catch (error) {
+        if (isLoadDeadline?.(error)) {
+            sessionLog(sessionId, "LKG snapshot durable load denied by outcome clock:", error);
+            throw error;
+        }
         sessionLog(sessionId, "LKG snapshot durable load failed:", error);
         return undefined;
     }

@@ -16,7 +16,11 @@ import {
 } from "./provider-visible-parts";
 import { estimateTokens } from "./read-session-formatting";
 import type { MessageLike } from "./tag-messages";
-import { rememberCurrentToolOutputCount } from "./tail-hygiene-output-count";
+import {
+    CTX_REDUCE_OUTPUT,
+    isCtxReduceTool,
+    rememberCurrentToolOutputCount,
+} from "./tail-hygiene-output-count";
 import { isSyntheticTodoPart } from "./todo-view";
 
 export interface TailHygieneDeltas {
@@ -37,6 +41,7 @@ export interface TailHygienePartMeasurement {
     protected: boolean;
     /** The agent already requested this drop; it remains in the rendered token total until the next cache-busting render applies it. */
     queuedForDrop: boolean;
+    [CTX_REDUCE_OUTPUT]?: boolean;
 }
 
 export interface TailHygieneMeasurement {
@@ -558,6 +563,11 @@ export function reclaimableTailTokens(part: {
         : 0;
 }
 
+function isCtxReduceResult(part: unknown, tag: TagEntry | undefined): boolean {
+    const name = isRecord(part) ? (part.type === "tool" ? part.tool : part.toolName) : null;
+    return isCtxReduceTool(typeof name === "string" ? name : (tag?.toolName ?? null));
+}
+
 function snapshot(args: {
     key: string;
     kind: TailHygienePartKind;
@@ -829,6 +839,8 @@ function measureWithReplay(
                             : undefined;
                 const protectedPart = tag ? attribution.protectedNumbers.has(tag.tagNumber) : false;
                 const queuedForDrop = tag ? pendingDropTagNumbers.has(tag.tagNumber) : false;
+                const ctxReduceOutput =
+                    prior.kind === "toolOutput" && isCtxReduceResult(message.parts[partIndex], tag);
                 const uTokens = reclaimableTailTokens({
                     kind: prior.kind,
                     tokens: prior.tokens,
@@ -841,6 +853,7 @@ function measureWithReplay(
                     prior.tagStatus === (tag?.status ?? null) &&
                     prior.protected === protectedPart &&
                     prior.queuedForDrop === queuedForDrop &&
+                    Boolean(prior[CTX_REDUCE_OUTPUT]) === ctxReduceOutput &&
                     prior.uTokens === uTokens
                         ? prior
                         : {
@@ -849,6 +862,9 @@ function measureWithReplay(
                               tagStatus: tag?.status ?? null,
                               protected: protectedPart,
                               queuedForDrop,
+                              ...(ctxReduceOutput || prior[CTX_REDUCE_OUTPUT]
+                                  ? { [CTX_REDUCE_OUTPUT]: ctxReduceOutput }
+                                  : {}),
                               uTokens,
                           };
                 parts.push(measured);
@@ -964,6 +980,7 @@ function measureWithReplay(
                             protectedNumbers: attribution.protectedNumbers,
                             pendingDropTagNumbers,
                         });
+                        if (isCtxReduceResult(part, tag)) measured[CTX_REDUCE_OUTPUT] = true;
                         parts.push(measured);
                         t += measured.tokens;
                         u += measured.uTokens;

@@ -3,7 +3,7 @@
 use std::{future::Future, time::Duration};
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
 use serde_json::json;
 use subc_client_rs::CallOptions;
 use subc_protocol::{BindIdentity, RouteTarget};
@@ -91,6 +91,66 @@ pub(crate) struct IdChange {
     pub new_id: String,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(super) enum Entry {
+    Project {
+        old_id: String,
+        new_id: String,
+    },
+    Agent {
+        old_id: String,
+        new_id: String,
+    },
+    AgentName {
+        agent_id: String,
+        old_name: String,
+        new_name: String,
+    },
+}
+
+impl Entry {
+    pub(super) fn into_id_change<E: de::Error>(self) -> Result<Option<IdChange>, E> {
+        let (kind, old_id, new_id) = match self {
+            Self::Project { old_id, new_id } => (Kind::Project, old_id, new_id),
+            Self::Agent { old_id, new_id } => (Kind::Agent, old_id, new_id),
+            Self::AgentName {
+                agent_id,
+                old_name,
+                new_name,
+            } => {
+                if agent_id.is_empty()
+                    || old_name.is_empty()
+                    || new_name.is_empty()
+                    || old_name == new_name
+                {
+                    return Err(E::custom("invalid agent name change"));
+                }
+                // A rename keeps the same id, so there is nothing to re-key.
+                return Ok(None);
+            }
+        };
+        Ok(Some(IdChange {
+            kind,
+            old_id,
+            new_id,
+        }))
+    }
+}
+
+fn status_changes<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Vec<IdChange>>, D::Error> {
+    Option::<Vec<Entry>>::deserialize(input)?
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter_map(|entry| entry.into_id_change().transpose())
+                .collect()
+        })
+        .transpose()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum JoinStatus {
     Inactive,
@@ -109,6 +169,7 @@ struct Status {
     state: State,
     hub_id: Option<String>,
     done_at_ms: Option<i64>,
+    #[serde(default, deserialize_with = "status_changes")]
     id_changes: Option<Vec<IdChange>>,
 }
 

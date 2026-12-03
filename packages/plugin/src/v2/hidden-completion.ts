@@ -1150,6 +1150,7 @@ export async function createV2HiddenCompletionExecutor(
                 throw new DreamTokenBudgetExceeded(run.child.id, budget.snapshot().spent);
             }
             let usageSeq = baseline;
+            let finishedSteps = 0;
             let budgetPoll: ReturnType<typeof setInterval> | undefined;
             let budgetReject!: (error: Error) => void;
             const budgetStopped = new Promise<never>((_resolve, reject) => {
@@ -1164,10 +1165,18 @@ export async function createV2HiddenCompletionExecutor(
                     if (!row.data.finish) break;
                     usageSeq = row.seq;
                     const tokens = row.data.tokens;
+                    const hasUsage = [
+                        tokens?.input,
+                        tokens?.output,
+                        tokens?.cache?.read,
+                        tokens?.cache?.write,
+                        tokens?.reasoning,
+                    ].some((value) => typeof value === "number" && Number.isFinite(value));
+                    const estimatedInput = attempt.requestTokenEstimates?.[finishedSteps++] ?? 0;
                     const decision = budget.charge(
-                        Math.max(0, tokens?.input ?? 0),
-                        Math.max(0, tokens?.cache?.read ?? 0),
-                        Math.max(0, tokens?.cache?.write ?? 0),
+                        hasUsage ? Math.max(0, tokens?.input ?? 0) : estimatedInput,
+                        hasUsage ? Math.max(0, tokens?.cache?.read ?? 0) : 0,
+                        hasUsage ? Math.max(0, tokens?.cache?.write ?? 0) : 0,
                         row.data.finish === "stop" &&
                             !(row.data.content ?? []).some((part) => part.type === "tool-call"),
                         false,

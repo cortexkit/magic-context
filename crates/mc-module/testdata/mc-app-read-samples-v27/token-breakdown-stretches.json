@@ -1,0 +1,493 @@
+{
+  "name": "token-breakdown-stretches",
+  "request": {
+    "method": "session_data.read",
+    "params": {
+      "section": "token_breakdown",
+      "session": {
+        "harness": "test",
+        "runner": "runner",
+        "session": "incremental"
+      }
+    }
+  },
+  "response": {
+    "result": {
+      "as_of_ms": 1700000000000,
+      "op": "session_data.read",
+      "row": {
+        "as_of": {
+          "at_ms": null,
+          "step_ref": null
+        },
+        "context_window": {
+          "source": "usage",
+          "tokens": 99000
+        },
+        "estimation_source": "counted",
+        "items": [
+          {
+            "item": "system_prompt",
+            "source": "estimate",
+            "tokens": null
+          },
+          {
+            "item": "tool_definitions",
+            "source": "estimate",
+            "tokens": null
+          },
+          {
+            "item": "memory",
+            "source": "counted",
+            "tokens": 0
+          },
+          {
+            "item": "project_docs",
+            "source": "counted",
+            "tokens": 0
+          },
+          {
+            "item": "user_profile",
+            "source": "counted",
+            "tokens": 0
+          },
+          {
+            "first_message": 1,
+            "form": 2,
+            "item": "stretch",
+            "last_message": 14,
+            "source": "counted",
+            "stretch_index": 1,
+            "tokens": 20
+          },
+          {
+            "compartment_id": "96",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 15
+          },
+          {
+            "compartment_id": "97",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "98",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "99",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "100",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "101",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "102",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "103",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "104",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "105",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "106",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "107",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "108",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "109",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "110",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "111",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "112",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "113",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "114",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "115",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "116",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "117",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "118",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "119",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "120",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "121",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "122",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "123",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "124",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "125",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "126",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "127",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "128",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "129",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "130",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "131",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "132",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "133",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "134",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "135",
+            "item": "summary",
+            "source": "counted",
+            "tier": 5,
+            "tokens": 5
+          },
+          {
+            "compartment_id": "136",
+            "item": "summary",
+            "source": "counted",
+            "tier": 4,
+            "tokens": 17
+          },
+          {
+            "compartment_id": "137",
+            "item": "summary",
+            "source": "counted",
+            "tier": 3,
+            "tokens": 18
+          },
+          {
+            "compartment_id": "138",
+            "item": "summary",
+            "source": "counted",
+            "tier": 3,
+            "tokens": 18
+          },
+          {
+            "compartment_id": "139",
+            "item": "summary",
+            "source": "counted",
+            "tier": 3,
+            "tokens": 18
+          },
+          {
+            "compartment_id": "140",
+            "item": "summary",
+            "source": "counted",
+            "tier": 2,
+            "tokens": 21
+          },
+          {
+            "compartment_id": "141",
+            "item": "summary",
+            "source": "counted",
+            "tier": 2,
+            "tokens": 21
+          },
+          {
+            "compartment_id": "142",
+            "item": "summary",
+            "source": "counted",
+            "tier": 2,
+            "tokens": 21
+          },
+          {
+            "compartment_id": "143",
+            "item": "summary",
+            "source": "counted",
+            "tier": 1,
+            "tokens": 26
+          },
+          {
+            "compartment_id": "144",
+            "item": "summary",
+            "source": "counted",
+            "tier": 1,
+            "tokens": 26
+          },
+          {
+            "compartment_id": "145",
+            "item": "summary",
+            "source": "counted",
+            "tier": 1,
+            "tokens": 18
+          }
+        ],
+        "last_user_message_in_history_raw": false,
+        "managed": {
+          "value": true
+        },
+        "parts": [
+          {
+            "estimate": true,
+            "part": "system_prompt",
+            "tokens": null
+          },
+          {
+            "estimate": true,
+            "part": "tool_definitions",
+            "tokens": null
+          },
+          {
+            "count": 0,
+            "estimate": false,
+            "part": "memory",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "project_docs",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "user_profile",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "history_summaries",
+            "tokens": 538
+          },
+          {
+            "estimate": false,
+            "part": "history_raw",
+            "tokens": 600
+          },
+          {
+            "estimate": false,
+            "part": "tool_calls_results",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "reasoning",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "last_user_message",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "user_messages",
+            "tokens": 0
+          },
+          {
+            "estimate": false,
+            "part": "notices",
+            "tokens": 0
+          }
+        ],
+        "total": {
+          "source": "estimate",
+          "tokens": 1138
+        },
+        "unattributed": 0
+      },
+      "schema": 1,
+      "section": "token_breakdown",
+      "state": "ready",
+      "version": "mca1:fa6c9ed993c10822311dd62d4bd4d957e9ebae84162aed497ba8ada0e6bf8179"
+    }
+  }
+}

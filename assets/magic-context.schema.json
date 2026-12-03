@@ -1227,20 +1227,6 @@
           "minimum": 0,
           "maximum": 1
         },
-        "prompt": {
-          "description": "Additional system prompt text",
-          "type": "string"
-        },
-        "tools": {
-          "description": "Tool enable/disable overrides",
-          "type": "object",
-          "propertyNames": {
-            "type": "string"
-          },
-          "additionalProperties": {
-            "type": "boolean"
-          }
-        },
         "disable": {
           "description": "Disable the dreamer: no scheduled or manual dream task runs. Also turns off smart notes (ctx_note drops surface_condition even with smart_notes.enabled true) and the historian's collection of user observations for review-user-memories. dreamer.inject_docs still applies.",
           "x-mc-live-reload": true,
@@ -1267,70 +1253,6 @@
         "maxSteps": {
           "description": "Maximum tool-call steps per invocation",
           "type": "number"
-        },
-        "permission": {
-          "description": "Per-tool permission overrides",
-          "type": "object",
-          "properties": {
-            "edit": {
-              "type": "string",
-              "enum": [
-                "ask",
-                "allow",
-                "deny"
-              ]
-            },
-            "bash": {
-              "anyOf": [
-                {
-                  "type": "string",
-                  "enum": [
-                    "ask",
-                    "allow",
-                    "deny"
-                  ]
-                },
-                {
-                  "type": "object",
-                  "propertyNames": {
-                    "type": "string"
-                  },
-                  "additionalProperties": {
-                    "type": "string",
-                    "enum": [
-                      "ask",
-                      "allow",
-                      "deny"
-                    ]
-                  }
-                }
-              ]
-            },
-            "webfetch": {
-              "type": "string",
-              "enum": [
-                "ask",
-                "allow",
-                "deny"
-              ]
-            },
-            "doom_loop": {
-              "type": "string",
-              "enum": [
-                "ask",
-                "allow",
-                "deny"
-              ]
-            },
-            "external_directory": {
-              "type": "string",
-              "enum": [
-                "ask",
-                "allow",
-                "deny"
-              ]
-            }
-          }
         },
         "maxTokens": {
           "description": "Maximum output tokens",
