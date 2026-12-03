@@ -453,7 +453,7 @@ test.skipIf(rootOnlyHost)(
 
 // The 2.4.x compatibility hosts exercise cascade removal and the two-process
 // holder creation race. The 2.3.0 guard above exercises root-only runs.
-const holderRepairHost = ["2.4.2", "2.4.3"].some(
+const holderRepairHost = ["2.4.2", "2.4.3", "2.4.4"].some(
 	(version) => version === process.env.MC_E2E_OPENCODE2_VERSION,
 );
 
