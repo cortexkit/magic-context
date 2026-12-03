@@ -166,6 +166,9 @@ use mc_module::store::Durable;
 #[cfg(test)]
 #[path = "../../src/move_in/thalamus_fixture_tests.rs"]
 mod thalamus_fixture;
+#[cfg(test)]
+#[path = "../../src/move_in/thalamus_reverse_fixture_tests.rs"]
+mod thalamus_reverse_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -183,6 +186,30 @@ mod tests {
         let before = bytes();
         let source = thalamus_fixture::source(&request);
         let target = &request.session;
+        rehearse(
+            dir.path(),
+            &format!("{}/{}", source.harness, source.session),
+            &format!("{}/{}", target.harness, target.session),
+            &list,
+        )
+        .unwrap();
+        assert!(bytes() == before, "the rehearsal modified its input copies");
+    }
+
+    #[test]
+    fn runner_move_rehearsal_accepts_the_thalamus_reverse_recording() {
+        let request: MoveRequest =
+            serde_json::from_reader(thalamus_reverse_fixture::RECORDING).unwrap();
+        let dir = thalamus_reverse_fixture::fixture(&request);
+        let list = dir.path().join("move.json");
+        std::fs::write(&list, thalamus_reverse_fixture::RECORDING).unwrap();
+        let bytes = || {
+            ["context.db", "sessions.db"].map(|name| std::fs::read(dir.path().join(name)).unwrap())
+        };
+        let before = bytes();
+        let source = thalamus_reverse_fixture::source(&request);
+        let target = &request.session;
+        // `rehearse` fails if its read-only first pass reports any obstacle.
         rehearse(
             dir.path(),
             &format!("{}/{}", source.harness, source.session),
