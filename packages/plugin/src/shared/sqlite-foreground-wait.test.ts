@@ -164,8 +164,10 @@ for (const refused of [false, true]) {
             },
             magicContext: {
                 "experimental.chat.messages.transform": async (_input, result) => {
-                    // Charge successful SQL on the accounting clock at native entry.
-                    // No real work is needed to distinguish execution from lock waiting.
+                    // This write succeeds without contention, and the stubbed
+                    // `performance.now` jumps forward when it enters SQLite, so it
+                    // looks slow. Time a statement spends executing must not be
+                    // charged to the lock-wait allowance; only waiting for a lock is.
                     db.prepare("INSERT INTO result VALUES ('uncontended')").run();
                     locker = await startGatedSqliteWriteLocker(path);
                     const write = () => db.prepare("INSERT INTO result VALUES ('managed')").run();
