@@ -110,8 +110,9 @@ test("dashboard Rust backend runs locked tests with Linux dependencies and sibli
     expect(job.steps.some((step) => step.uses === "./.github/actions/setup-bun")).toBe(true);
     expect(job.steps.some((step) => step.uses === "dtolnay/rust-toolchain@stable")).toBe(true);
     const invocation = (step: Step) => step.run?.split("\n", 1)[0];
+    const aptSetup = "scripts/ci/rust-dashboard-install-linux-dependencies.sh";
     const install = job.steps.findIndex((step) => invocation(step) === "bash scripts/ci/install-workspace.sh --frozen-lockfile");
-    const native = job.steps.findIndex((step) => step.run?.startsWith("bash scripts/ci/rust-dashboard-install-linux-dependencies.sh"));
+    const native = job.steps.findIndex((step) => invocation(step) === `bash ${aptSetup}`);
     const tests = job.steps.findIndex((step) => step.run?.startsWith("bash scripts/ci/rust-dashboard-test.sh"));
     expect(install).toBeGreaterThan(-1);
     expect(native).toBeGreaterThan(-1);
@@ -120,8 +121,6 @@ test("dashboard Rust backend runs locked tests with Linux dependencies and sibli
     expect(job.steps[tests]!.if).toBeUndefined();
 
     const dashboardRelease = await Bun.file(resolve(root, ".github/workflows/dashboard-release.yml")).text();
-    const aptSetup = "scripts/ci/rust-dashboard-install-linux-dependencies.sh";
-    expect(invocation(job.steps[native]!)).toBe(`bash ${aptSetup}`);
     expect(dashboardRelease).toContain(`run: bash ${aptSetup} xdg-utils`);
     const aptInstaller = await Bun.file(resolve(root, aptSetup)).text();
     const basePackages = aptInstaller.match(/^packages=\((.*?) "\$@"\)$/m)?.[1]?.split(/\s+/).sort();
