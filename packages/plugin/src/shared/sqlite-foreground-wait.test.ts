@@ -13,7 +13,8 @@ import {
     withPrivilegedWriter,
     withSqliteTransformPass,
 } from "./sqlite";
-import { type SqliteWriteLocker, startSqliteWriteLocker } from "./sqlite-write-locker-test-support";
+import { observeSqliteBusy } from "./sqlite-busy-test-support";
+import { startGatedSqliteWriteLocker } from "./sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "./test-temp-dir";
 
 function fixture() {
@@ -36,87 +37,117 @@ function fixture() {
     };
 }
 
-for (const holdMs of [1000, 2500]) {
-    test(holdMs === 1000
-        ? "a transform commits and serves managed output after a 1s in-pass writer lock"
-        : "a transform refuses a 2.5s in-pass writer lock without raw fallback and logs the real wait", async () => {
-        const { db, path, close } = fixture();
-        const sessionId = `foreground-wait-${holdMs}`;
-        const output = {
-            messages: [
-                {
-                    info: { id: "u", sessionID: sessionId, role: "user" },
-                    parts: [{ type: "text", text: "raw input must not be served on failure" }],
+for (const refused of [false, true]) {
+    test(
+        refused
+            ? "a transform refuses exhausted in-pass writer acquisition without raw fallback and logs the wait"
+            : "a transform commits and serves managed output after a contended in-pass writer releases",
+        async () => {
+            let now = 0;
+            let watched: unknown;
+            const probe = observeSqliteBusy(
+                (sql, method, connection) =>
+                    connection === watched && sql === "BEGIN IMMEDIATE" && method === "exec",
+                () => {
+                    now += refused ? 2000 : 1000;
                 },
-            ],
-        };
-        let locker: SqliteWriteLocker | undefined;
-        let refusals = 0;
-        let served = false;
-        let waitedMs = 0;
-        const diagnostics: string[] = [];
-        registerSqliteDiagnosticSink((line) => diagnostics.push(line));
-        const handler = createMessagesTransformHandler({
-            onRefusal: async (id) => {
-                expect(id).toBe(sessionId);
-                refusals++;
-            },
-            magicContext: {
-                "experimental.chat.messages.transform": async (_input, result) => {
-                    // Start the competing writer only once the transform callback begins;
-                    // otherwise the wrapper's yielding lock check would absorb the wait.
-                    locker = await startSqliteWriteLocker(path, holdMs);
-                    const started = performance.now();
-                    try {
-                        withPrivilegedWriter(db, () => {
-                            db.prepare("INSERT INTO result VALUES ('managed')").run();
-                        });
-                    } finally {
-                        waitedMs = performance.now() - started;
-                    }
-                    (result.messages[0].parts[0] as { text: string }).text = "managed output";
+            );
+            const { db, path, close } = fixture();
+            watched = db;
+            const sessionId = `foreground-wait-${refused}`;
+            const output = {
+                messages: [
+                    {
+                        info: { id: "u", sessionID: sessionId, role: "user" },
+                        parts: [{ type: "text", text: "raw input must not be served on failure" }],
+                    },
+                ],
+            };
+            let locker: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
+            let refusals = 0;
+            let served = false;
+            const clock = spyOn(performance, "now").mockImplementation(() => now);
+            const diagnostics: string[] = [];
+            registerSqliteDiagnosticSink((line) => diagnostics.push(line));
+            const handler = createMessagesTransformHandler({
+                onRefusal: async (id) => {
+                    expect(id).toBe(sessionId);
+                    refusals++;
                 },
-            },
-        });
-        try {
-            const pass = handler({}, output as Parameters<typeof handler>[1]).then((messages) => {
-                served = true;
-                return messages;
+                magicContext: {
+                    "experimental.chat.messages.transform": async (_input, result) => {
+                        // Start the competing writer only once the transform callback begins;
+                        // otherwise the wrapper's yielding lock check would absorb the wait.
+                        locker = await startGatedSqliteWriteLocker(path);
+                        const write = () =>
+                            withPrivilegedWriter(db, () => {
+                                db.prepare("INSERT INTO result VALUES ('managed')").run();
+                            });
+                        if (refused) write();
+                        else {
+                            expect(write).toThrow(SqliteAcquisitionBusyError);
+                            expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
+                            locker.release();
+                            expect(await locker.exited).toBe(0);
+                            write();
+                        }
+                        (result.messages[0].parts[0] as { text: string }).text = "managed output";
+                    },
+                },
             });
-            if (holdMs === 1000) {
-                await pass;
-                expect(served).toBe(true);
-                expect(refusals).toBe(0);
-                expect(output.messages[0].parts[0].text).toBe("managed output");
-                expect(db.prepare("SELECT * FROM result").all()).toEqual([{ value: "managed" }]);
-                expect(waitedMs).toBeGreaterThanOrEqual(900);
-            } else {
-                await expect(pass).rejects.toBeInstanceOf(StorageBusyRefusalError);
-                expect(served).toBe(false);
-                expect(refusals).toBe(1);
-                expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
-                expect(waitedMs).toBeGreaterThanOrEqual(1900);
-                expect(waitedMs).toBeLessThan(2400);
-                const busy = diagnostics.filter((line) => line.includes("outcome=busy"));
-                expect(busy).toHaveLength(1);
-                expect(busy[0]).toContain("lane=foreground");
-                const reportedMs = Number(/acquire_ms=(\d+)/.exec(busy[0])?.[1]);
-                expect(Math.abs(reportedMs - waitedMs)).toBeLessThan(100);
+            try {
+                const pass = handler({}, output as Parameters<typeof handler>[1]).then(
+                    (messages) => {
+                        served = true;
+                        return messages;
+                    },
+                );
+                if (!refused) {
+                    await pass;
+                    expect(served).toBe(true);
+                    expect(refusals).toBe(0);
+                    expect(output.messages[0].parts[0].text).toBe("managed output");
+                    expect(db.prepare("SELECT * FROM result").all()).toEqual([
+                        { value: "managed" },
+                    ]);
+                    expect(probe.timeouts).toEqual([2000, 1000]);
+                } else {
+                    await expect(pass).rejects.toBeInstanceOf(StorageBusyRefusalError);
+                    expect(served).toBe(false);
+                    expect(refusals).toBe(1);
+                    expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
+                    expect(probe.timeouts).toEqual([2000]);
+                    const busy = diagnostics.filter((line) => line.includes("outcome=busy"));
+                    expect(busy).toHaveLength(1);
+                    expect(busy[0]).toContain("lane=foreground");
+                    expect(busy[0]).toContain("acquire_ms=2000 attempts=1");
+                }
+                expect(db.inTransaction).toBe(false);
+                expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+            } finally {
+                registerSqliteDiagnosticSink(log);
+                clock.mockRestore();
+                locker?.release();
+                if (locker) expect(await locker.exited).toBe(0);
+                close();
+                probe.restore();
             }
-            expect(db.inTransaction).toBe(false);
-            expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
-        } finally {
-            registerSqliteDiagnosticSink(log);
-            if (locker) expect(await locker.exited).toBe(0);
-            close();
-        }
-    }, 30_000);
+        },
+    );
 }
 
-for (const holdMs of [1000, 2500]) {
-    test(`slow uncontended SQL preserves admission for a ${holdMs}ms autocommit lock`, async () => {
+for (const refused of [false, true]) {
+    test(`slow uncontended SQL preserves the autocommit budget before ${refused ? "refusal" : "success after release"}`, async () => {
+        let now = 0;
+        const probe = observeSqliteBusy(
+            (sql, method) => method === "run" && sql.startsWith("INSERT INTO result"),
+            () => {
+                now += 3000;
+            },
+        );
         const { db, path, close } = fixture();
-        let locker: SqliteWriteLocker | undefined;
+        let locker: Awaited<ReturnType<typeof startGatedSqliteWriteLocker>> | undefined;
+        const clock = spyOn(performance, "now").mockImplementation(() => now);
         let served = false;
         let refusals = 0;
         const output = {
@@ -133,21 +164,21 @@ for (const holdMs of [1000, 2500]) {
             },
             magicContext: {
                 "experimental.chat.messages.transform": async (_input, result) => {
-                    // Spend three seconds inside successful SQL, not between writes.
-                    // Recursive work keeps this independent of CPU speed and UDF APIs.
-                    const cte =
-                        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1000000)";
-                    const slowWrite = db.prepare(
-                        `${cte} INSERT INTO result SELECT sum(x) FROM n RETURNING value`,
-                    );
-                    const slowRead = db.prepare(`${cte} SELECT sum(x) FROM n`);
-                    const started = performance.now();
-                    do {
-                        slowWrite.all();
-                        slowRead.all();
-                    } while (performance.now() - started < 3000);
-                    locker = await startSqliteWriteLocker(path, holdMs);
-                    db.prepare("INSERT INTO result VALUES ('managed')").run();
+                    // Charge successful SQL on the accounting clock at native entry.
+                    // No real work is needed to distinguish execution from lock waiting.
+                    db.prepare("INSERT INTO result VALUES ('uncontended')").run();
+                    locker = await startGatedSqliteWriteLocker(path);
+                    const write = () => db.prepare("INSERT INTO result VALUES ('managed')").run();
+                    if (refused) write();
+                    else {
+                        expect(write).toThrow(SqliteAcquisitionBusyError);
+                        expect(db.prepare("SELECT * FROM result").all()).toEqual([
+                            { value: "uncontended" },
+                        ]);
+                        locker.release();
+                        expect(await locker.exited).toBe(0);
+                        write();
+                    }
                     (result.messages[0].parts[0] as { text: string }).text = "managed";
                 },
             },
@@ -156,7 +187,7 @@ for (const holdMs of [1000, 2500]) {
             const pass = handler({}, output as Parameters<typeof handler>[1]).then(() => {
                 served = true;
             });
-            if (holdMs === 1000) {
+            if (!refused) {
                 await pass;
                 expect(served).toBe(true);
                 expect(refusals).toBe(0);
@@ -167,17 +198,28 @@ for (const holdMs of [1000, 2500]) {
                 expect(refusals).toBe(1);
                 expect(output.messages[0].parts[0].text).toBe("raw");
             }
-            expect(
-                db.prepare("SELECT count(*) AS n FROM result WHERE value = 'managed'").get(),
-            ).toEqual({ n: holdMs === 1000 ? 1 : 0 });
+            expect(probe.timeouts).toEqual(refused ? [0, 0, 2000] : [0, 0, 2000, 0]);
+            expect(db.prepare("SELECT * FROM result ORDER BY rowid").all()).toEqual(
+                refused
+                    ? [{ value: "uncontended" }]
+                    : [{ value: "uncontended" }, { value: "managed" }],
+            );
+            expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
         } finally {
+            clock.mockRestore();
+            locker?.release();
             if (locker) expect(await locker.exited).toBe(0);
             close();
+            probe.restore();
         }
-    }, 30_000);
+    });
 }
 
 test("BUSY autocommit probes do not double-apply INSERT OR IGNORE, UPSERT or RETURNING", async () => {
+    let activeSql: string | undefined;
+    const probe = observeSqliteBusy(
+        (sql, method) => sql === activeSql && ["run", "get", "all"].includes(method),
+    );
     const { db, path, close } = fixture();
     db.exec(
         "CREATE TABLE counter(id INTEGER PRIMARY KEY, n INTEGER); INSERT INTO counter VALUES (1, 0)",
@@ -193,24 +235,24 @@ test("BUSY autocommit probes do not double-apply INSERT OR IGNORE, UPSERT or RET
     ] as const;
     try {
         for (const [sql, method] of forms) {
-            const blocker = new Database(path);
-            blocker.exec("BEGIN IMMEDIATE");
-            db.exec("PRAGMA busy_timeout=0");
+            activeSql = sql;
+            const statement = db.prepare(sql);
+            probe.timeouts.length = 0;
+            const locker = await startGatedSqliteWriteLocker(path);
             const before = db.prepare("SELECT * FROM counter ORDER BY id").all();
             try {
-                expect(() => db.prepare(sql)[method]()).toThrow("locked");
+                expect(() => withSqliteTransformPass(() => statement[method]())).toThrow(
+                    SqliteAcquisitionBusyError,
+                );
+                expect(probe.timeouts).toEqual([0, 2000]);
                 expect(db.prepare("SELECT * FROM counter ORDER BY id").all()).toEqual(before);
                 expect(db.inTransaction).toBe(false);
+                expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
             } finally {
-                blocker.exec("ROLLBACK");
-                blocker.close();
-            }
-            const locker = await startSqliteWriteLocker(path, 100);
-            try {
-                await withSqliteTransformPass(() => db.prepare(sql)[method]());
-            } finally {
+                locker.release();
                 expect(await locker.exited).toBe(0);
             }
+            await withSqliteTransformPass(() => statement[method]());
         }
         expect(db.prepare("SELECT * FROM counter ORDER BY id").all()).toEqual([
             { id: 1, n: 3 },
@@ -218,54 +260,50 @@ test("BUSY autocommit probes do not double-apply INSERT OR IGNORE, UPSERT or RET
         ]);
     } finally {
         close();
+        probe.restore();
     }
-}, 30_000);
+});
 
 test("many contended autocommit writes share at most two seconds of lock waiting", async () => {
+    let now = 0;
+    const probe = observeSqliteBusy(
+        (sql, method) => method === "run" && sql.includes("'one'"),
+        (timeout) => {
+            if (timeout !== 0) now += 400;
+        },
+    );
     const { db, path, close } = fixture();
-    const blocker = new Database(path);
-    blocker.exec("BEGIN IMMEDIATE");
-    const timeouts: number[] = [];
-    const nativeExec = db.exec.bind(db);
-    const exec = spyOn(db, "exec").mockImplementation((sql) => {
-        const timeout = /^PRAGMA busy_timeout=(\d+)$/.exec(sql);
-        if (timeout) timeouts.push(Number(timeout[1]));
-        return nativeExec(sql);
-    });
+    const locker = await startGatedSqliteWriteLocker(path);
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
     try {
-        await withSqliteTransformPass(() => {
-            // Use real BUSY failures but a controlled accounting clock: each
-            // retry costs 400ms regardless of runner scheduling. The deadline
-            // keeps the real waits short without hiding lease exhaustion.
+        await withSqliteTransformPass(async () => {
             guardSqliteTransformPass({ assert() {}, remainingMs: () => 10 });
-            let now = 0;
-            const clock = spyOn(performance, "now").mockImplementation(() => (now += 400));
-            try {
-                for (let i = 0; i < 8; i++) {
-                    expect(() => db.prepare("INSERT INTO result VALUES ('one')").run()).toThrow(
-                        SqliteAcquisitionBusyError,
-                    );
-                }
-            } finally {
-                clock.mockRestore();
+            for (let i = 0; i < 8; i++) {
+                expect(() => db.prepare("INSERT INTO result VALUES ('one')").run()).toThrow(
+                    SqliteAcquisitionBusyError,
+                );
             }
             // Five charged retries exhaust 2000ms. All later retries must have
             // zero timeout even though the deadline still offers another 10ms.
-            expect(timeouts).toEqual([
-                ...Array.from({ length: 5 }, () => [0, 10, 5000]).flat(),
-                ...Array.from({ length: 3 }, () => [0, 0, 5000]).flat(),
+            expect(probe.timeouts).toEqual([
+                ...Array.from({ length: 5 }, () => [0, 10]).flat(),
+                ...Array(6).fill(0),
             ]);
-            blocker.exec("ROLLBACK");
+            expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
+            expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+            locker.release();
+            expect(await locker.exited).toBe(0);
             db.prepare("INSERT INTO result VALUES ('uncontended')").run();
         });
         expect(db.prepare("SELECT * FROM result").all()).toEqual([{ value: "uncontended" }]);
     } finally {
-        exec.mockRestore();
-        if (blocker.inTransaction) blocker.exec("ROLLBACK");
-        blocker.close();
+        clock.mockRestore();
+        locker.release();
+        await locker.exited;
         close();
+        probe.restore();
     }
-}, 30_000);
+});
 
 test("an exec script charges its single attempt without a zero-wait probe", () => {
     const { db, path, close } = fixture();
@@ -328,39 +366,52 @@ test("an explicit transaction keeps its timeout and never probes or retries", ()
 });
 
 for (const mode of ["BEGIN", "autocommit"]) {
-    test(`foreground ${mode} wait is capped by the pass deadline`, () => {
+    test(`foreground ${mode} wait is capped by the pass deadline`, async () => {
+        const sql = "INSERT INTO result VALUES ('late')";
+        const probe = observeSqliteBusy((statement, method) =>
+            mode === "BEGIN"
+                ? method === "exec" && statement === "BEGIN IMMEDIATE"
+                : method === "run" && statement === sql,
+        );
         const { db, path, close } = fixture();
-        const blocker = new Database(path);
-        blocker.exec("BEGIN IMMEDIATE");
-        try {
-            const started = performance.now();
+        const locker = await startGatedSqliteWriteLocker(path);
+        const write = () => db.prepare(sql).run();
+        const attempt = () =>
             withSqliteTransformPass(() => {
                 guardSqliteTransformPass({ assert() {}, remainingMs: () => 100 });
-                expect(() => {
-                    if (mode === "BEGIN") withPrivilegedWriter(db, () => undefined);
-                    else db.prepare("INSERT INTO result VALUES ('late')").run();
-                }).toThrow(SqliteAcquisitionBusyError);
+                if (mode === "BEGIN") withPrivilegedWriter(db, write);
+                else write();
             });
-            expect(performance.now() - started).toBeGreaterThanOrEqual(75);
-            expect(performance.now() - started).toBeLessThan(700);
+        try {
+            expect(attempt).toThrow(SqliteAcquisitionBusyError);
+            expect(probe.timeouts).toEqual(mode === "BEGIN" ? [100] : [0, 100]);
             expect(db.prepare("SELECT * FROM result").all()).toEqual([]);
             expect(db.prepare("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+            locker.release();
+            expect(await locker.exited).toBe(0);
+            attempt();
+            expect(db.prepare("SELECT * FROM result").all()).toEqual([{ value: "late" }]);
         } finally {
-            blocker.exec("ROLLBACK");
-            blocker.close();
+            locker.release();
+            await locker.exited;
             close();
+            probe.restore();
         }
     });
 }
 
-test("an autocommit exec script never replays a committed prefix after BUSY", () => {
+test("an autocommit exec script never replays a committed prefix after BUSY", async () => {
+    const probe = observeSqliteBusy(
+        (sql, method) => method === "exec" && sql.includes("'blocked'"),
+    );
     const main = fixture();
     const auxiliary = fixture();
     const free = fixture();
+    main.db.prepare("ATTACH DATABASE ? AS aux").run(auxiliary.path);
+    main.db.prepare("ATTACH DATABASE ? AS free").run(free.path);
+    const locker = await startGatedSqliteWriteLocker(auxiliary.path);
+    const clock = spyOn(performance, "now").mockReturnValue(0);
     try {
-        main.db.prepare("ATTACH DATABASE ? AS aux").run(auxiliary.path);
-        main.db.prepare("ATTACH DATABASE ? AS free").run(free.path);
-        auxiliary.db.exec("BEGIN IMMEDIATE");
         withSqliteTransformPass(() => {
             guardSqliteTransformPass({ assert() {}, remainingMs: () => 100 });
             expect(() =>
@@ -379,14 +430,18 @@ test("an autocommit exec script never replays a committed prefix after BUSY", ()
                 ),
             ).toThrow(SqliteAcquisitionBusyError);
         });
+        expect(probe.timeouts).toEqual([100, 100, 100]);
         expect(main.db.prepare("SELECT * FROM main.result").all()).toEqual([{ value: "prefix" }]);
         expect(
             main.db.prepare("SELECT name FROM sqlite_schema WHERE name='applied_once'").all(),
         ).toHaveLength(1);
     } finally {
-        auxiliary.db.exec("ROLLBACK");
+        clock.mockRestore();
+        locker.release();
+        expect(await locker.exited).toBe(0);
         auxiliary.close();
         main.close();
         free.close();
+        probe.restore();
     }
 });
