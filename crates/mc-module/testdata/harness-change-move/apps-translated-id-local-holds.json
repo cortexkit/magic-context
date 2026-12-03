@@ -1,0 +1,971 @@
+{
+  "forward": {
+    "after_destination_setup": {
+      "destination": {
+        "context.head": {
+          "as_of": {
+            "applied": true,
+            "view": 1
+          },
+          "managed": true,
+          "messages": [
+            {
+              "bytes": 114,
+              "sections": [
+                {
+                  "bytes": 114,
+                  "index": 0,
+                  "items": [
+                    {
+                      "compartment_id": "1",
+                      "tier": 1,
+                      "tokens": 22
+                    }
+                  ],
+                  "kind": "history",
+                  "tokens": 34
+                }
+              ],
+              "slot": "baseline",
+              "tokens": 34
+            },
+            {
+              "bytes": 90,
+              "empty": true,
+              "placeholder": "<session-history-since>(no new content since last materialization)</session-history-since>",
+              "sections": [],
+              "slot": "delta",
+              "tokens": 21
+            }
+          ]
+        },
+        "context.states": {
+          "as_of_ms": 0,
+          "compartments": [
+            {
+              "compartment_id": "1",
+              "first_message_id": "msg00001",
+              "last_message_id": "msg00004",
+              "ordinal": 1
+            }
+          ],
+          "messages": [
+            {
+              "compartment_id": "1",
+              "dropped_parts": [],
+              "items": [],
+              "message_id": "msg00001",
+              "outside_reason": null,
+              "parts": {
+                "dropped": 0,
+                "stamped": 0,
+                "tagged": 0
+              },
+              "split": null,
+              "stamped_parts": [],
+              "state": "summarized"
+            },
+            {
+              "compartment_id": null,
+              "dropped_parts": [],
+              "items": [
+                {
+                  "kind": "text",
+                  "origin": {
+                    "kind": "person"
+                  },
+                  "part_ref": {
+                    "part_key": "msg00005:p0"
+                  },
+                  "source": "counted",
+                  "state": "live",
+                  "tokens": 6
+                }
+              ],
+              "message_id": "msg00005",
+              "outside_reason": null,
+              "parts": {
+                "dropped": 0,
+                "stamped": 0,
+                "tagged": 1
+              },
+              "split": null,
+              "stamped_parts": [],
+              "state": "raw"
+            }
+          ],
+          "moved_from_standalone": false,
+          "op": "context.states",
+          "schema": 1,
+          "state": "ready",
+          "version": "mca1:a841a97d81610da2931ec03df0bf87ba7f9efb98889d873e9e44761d400f773e"
+        },
+        "notes.page": {
+          "as_of_ms": 0,
+          "notes": [
+            {
+              "content": "Sample note",
+              "created_at": 1,
+              "id": 1,
+              "session": {
+                "harness": "claude-code",
+                "runner": "mock-runner",
+                "session": "app-target"
+              },
+              "status": "active",
+              "type": "session",
+              "updated_at": 1
+            }
+          ],
+          "op": "notes.page",
+          "schema": 1
+        }
+      },
+      "memories.get": {
+        "as_of_ms": 0,
+        "memory": {
+          "category": "swe:project-rules",
+          "content": "Sample memory",
+          "created_at": 1,
+          "first_seen_at": 1,
+          "history": [
+            {
+              "after": "Sample memory",
+              "at": 1,
+              "before": "Old sample memory",
+              "reason": "revised"
+            }
+          ],
+          "id": 1,
+          "last_seen_at": 1,
+          "level": "project",
+          "merged_from": [],
+          "owner": "git:synthetic-move",
+          "retrieval_count": 0,
+          "revision": 1,
+          "seen_count": 1,
+          "sensitive": false,
+          "shareable": false,
+          "source": {
+            "session": "app-target",
+            "type": "historian"
+          },
+          "status": "active",
+          "updated_at": 1
+        },
+        "op": "memories.get",
+        "schema": 1
+      },
+      "sessions.page": {
+        "as_of_ms": 0,
+        "op": "sessions.page",
+        "schema": 1,
+        "sessions": [
+          {
+            "last_activity_at": 1000000,
+            "preset": "head",
+            "session": {
+              "harness": "claude-code",
+              "runner": "mock-runner",
+              "session": "app-target"
+            }
+          }
+        ]
+      },
+      "source": {
+        "context.head": {
+          "code": "session_moved",
+          "detail": {
+            "moved_to": {
+              "harness": "claude-code",
+              "runner": "mock-runner",
+              "session": "app-target"
+            }
+          },
+          "message": "Chat mock/app-source moved to claude-code/app-target on this computer."
+        },
+        "context.states": {
+          "code": "session_moved",
+          "detail": {
+            "moved_to": {
+              "harness": "claude-code",
+              "runner": "mock-runner",
+              "session": "app-target"
+            }
+          },
+          "message": "Chat mock/app-source moved to claude-code/app-target on this computer."
+        },
+        "notes.page": {
+          "code": "session_moved",
+          "detail": {
+            "moved_to": {
+              "harness": "claude-code",
+              "runner": "mock-runner",
+              "session": "app-target"
+            }
+          },
+          "message": "Chat mock/app-source moved to claude-code/app-target on this computer."
+        }
+      }
+    },
+    "late_watch_refusal": {
+      "code": "session_moved",
+      "detail": {
+        "moved_to": {
+          "harness": "claude-code",
+          "runner": "mock-runner",
+          "session": "app-target"
+        }
+      },
+      "message": "Chat mock/app-source moved to claude-code/app-target on this computer."
+    },
+    "offline": {
+      "destination": {
+        "context.head": {
+          "code": "session_not_found",
+          "message": "No session matches the reference."
+        },
+        "context.states": {
+          "code": "session_not_found",
+          "message": "No session matches the reference."
+        },
+        "notes.page": {
+          "as_of_ms": 0,
+          "notes": [
+            {
+              "content": "Sample note",
+              "created_at": 1,
+              "id": 1,
+              "session": {
+                "harness": "claude-code",
+                "session": "app-target"
+              },
+              "status": "active",
+              "type": "session",
+              "updated_at": 1
+            }
+          ],
+          "op": "notes.page",
+          "schema": 1
+        }
+      },
+      "memories.get": {
+        "as_of_ms": 0,
+        "memory": {
+          "category": "swe:project-rules",
+          "content": "Sample memory",
+          "created_at": 1,
+          "first_seen_at": 1,
+          "history": [
+            {
+              "after": "Sample memory",
+              "at": 1,
+              "before": "Old sample memory",
+              "reason": "revised"
+            }
+          ],
+          "id": 1,
+          "last_seen_at": 1,
+          "level": "project",
+          "merged_from": [],
+          "owner": "git:synthetic-move",
+          "retrieval_count": 0,
+          "revision": 1,
+          "seen_count": 1,
+          "sensitive": false,
+          "shareable": false,
+          "source": {
+            "session": "app-target",
+            "type": "historian"
+          },
+          "status": "active",
+          "updated_at": 1
+        },
+        "op": "memories.get",
+        "schema": 1
+      },
+      "sessions.page": {
+        "as_of_ms": 0,
+        "op": "sessions.page",
+        "schema": 1,
+        "sessions": [
+          {
+            "last_activity_at": 1002000,
+            "preset": "head",
+            "session": {
+              "harness": "mock",
+              "runner": "mock-runner",
+              "session": "app-source"
+            }
+          }
+        ]
+      },
+      "source": {
+        "context.head": {
+          "as_of": {
+            "applied": true,
+            "at_ms": 1002000,
+            "step_ref": "msg00004",
+            "view": 1
+          },
+          "managed": true,
+          "messages": [
+            {
+              "bytes": 35,
+              "sections": [
+                {
+                  "bytes": 35,
+                  "index": 0,
+                  "items": [],
+                  "kind": "history",
+                  "tokens": 9
+                }
+              ],
+              "slot": "baseline",
+              "tokens": 9
+            },
+            {
+              "bytes": 90,
+              "empty": true,
+              "placeholder": "<session-history-since>(no new content since last materialization)</session-history-since>",
+              "sections": [],
+              "slot": "delta",
+              "tokens": 21
+            }
+          ]
+        },
+        "context.states": {
+          "as_of_ms": 0,
+          "compartments": [],
+          "messages": [
+            {
+              "compartment_id": null,
+              "dropped_parts": [],
+              "items": [
+                {
+                  "kind": "text",
+                  "origin": {
+                    "kind": "person"
+                  },
+                  "part_ref": {
+                    "part_key": "msg00001:p0"
+                  },
+                  "source": "counted",
+                  "state": "live",
+                  "tokens": 4
+                }
+              ],
+              "message_id": "msg00001",
+              "outside_reason": null,
+              "parts": {
+                "dropped": 0,
+                "stamped": 0,
+                "tagged": 1
+              },
+              "split": null,
+              "stamped_parts": [],
+              "state": "raw"
+            },
+            {
+              "compartment_id": null,
+              "dropped_parts": [],
+              "items": [],
+              "message_id": "msg00005",
+              "outside_reason": "not_indexed",
+              "parts": {
+                "dropped": 0,
+                "stamped": 0,
+                "tagged": 0
+              },
+              "split": null,
+              "stamped_parts": [],
+              "state": "outside"
+            }
+          ],
+          "moved_from_standalone": false,
+          "op": "context.states",
+          "schema": 1,
+          "state": "ready",
+          "version": "mca1:7983ad46c54a6484684d7667099ce2db17832a6b11d73d6d645ec887d192b444"
+        },
+        "notes.page": {
+          "as_of_ms": 0,
+          "notes": [],
+          "op": "notes.page",
+          "schema": 1
+        }
+      }
+    },
+    "watch_after_destination_setup": {
+      "cursor": "<watch cursor>",
+      "kind": "changes",
+      "op": "context.watch",
+      "schema": 1,
+      "sessions": [
+        {
+          "harness": "mock",
+          "runner": "mock-runner",
+          "session": "app-source"
+        }
+      ]
+    },
+    "watch_after_move": null,
+    "watch_at_subscribe": {
+      "cursor": "<watch cursor>",
+      "kind": "resync",
+      "op": "context.watch",
+      "schema": 1,
+      "sessions": [
+        {
+          "harness": "mock",
+          "runner": "mock-runner",
+          "session": "app-source"
+        }
+      ]
+    }
+  },
+  "reverse": {
+    "after_destination_setup": {
+      "destination": {
+        "context.head": {
+          "as_of": {
+            "applied": true,
+            "view": 1
+          },
+          "managed": true,
+          "messages": [
+            {
+              "bytes": 114,
+              "sections": [
+                {
+                  "bytes": 114,
+                  "index": 0,
+                  "items": [
+                    {
+                      "compartment_id": "1",
+                      "tier": 1,
+                      "tokens": 22
+                    }
+                  ],
+                  "kind": "history",
+                  "tokens": 34
+                }
+              ],
+              "slot": "baseline",
+              "tokens": 34
+            },
+            {
+              "bytes": 90,
+              "empty": true,
+              "placeholder": "<session-history-since>(no new content since last materialization)</session-history-since>",
+              "sections": [],
+              "slot": "delta",
+              "tokens": 21
+            }
+          ]
+        },
+        "context.states": {
+          "as_of_ms": 0,
+          "compartments": [
+            {
+              "compartment_id": "1",
+              "first_message_id": "msg00001",
+              "last_message_id": "msg00004",
+              "ordinal": 1
+            }
+          ],
+          "messages": [
+            {
+              "compartment_id": "1",
+              "dropped_parts": [],
+              "items": [],
+              "message_id": "msg00001",
+              "outside_reason": null,
+              "parts": {
+                "dropped": 0,
+                "stamped": 0,
+                "tagged": 0
+              },
+              "split": null,
+              "stamped_parts": [],
+              "state": "summarized"
+            },
+            {
+              "compartment_id": null,
+              "dropped_parts": [],
+              "items": [
+                {
+                  "kind": "text",
+                  "origin": {
+                    "kind": "person"
+                  },
+                  "part_ref": {
+                    "part_key": "msg00005:p0"
+                  },
+                  "source": "counted",
+                  "state": "live",
+                  "tokens": 6
+                }
+              ],
+              "message_id": "msg00005",
+              "outside_reason": null,
+              "parts": {
+                "dropped": 0,
+                "stamped": 0,
+                "tagged": 1
+              },
+              "split": null,
+              "stamped_parts": [],
+              "state": "raw"
+            }
+          ],
+          "moved_from_standalone": false,
+          "op": "context.states",
+          "schema": 1,
+          "state": "ready",
+          "version": "mca1:a841a97d81610da2931ec03df0bf87ba7f9efb98889d873e9e44761d400f773e"
+        },
+        "notes.page": {
+          "as_of_ms": 0,
+          "notes": [
+            {
+              "content": "Sample note",
+              "created_at": 1,
+              "id": 1,
+              "session": {
+                "harness": "opencode2",
+                "runner": "mock-runner",
+                "session": "app-return"
+              },
+              "status": "active",
+              "type": "session",
+              "updated_at": 1
+            }
+          ],
+          "op": "notes.page",
+          "schema": 1
+        }
+      },
+      "memories.get": {
+        "as_of_ms": 0,
+        "memory": {
+          "category": "swe:project-rules",
+          "content": "Sample memory",
+          "created_at": 1,
+          "first_seen_at": 1,
+          "history": [
+            {
+              "after": "Sample memory",
+              "at": 1,
+              "before": "Old sample memory",
+              "reason": "revised"
+            }
+          ],
+          "id": 1,
+          "last_seen_at": 1,
+          "level": "project",
+          "merged_from": [],
+          "owner": "git:synthetic-move",
+          "retrieval_count": 0,
+          "revision": 1,
+          "seen_count": 1,
+          "sensitive": false,
+          "shareable": false,
+          "source": {
+            "session": "app-return",
+            "type": "historian"
+          },
+          "status": "active",
+          "updated_at": 1
+        },
+        "op": "memories.get",
+        "schema": 1
+      },
+      "sessions.page": {
+        "as_of_ms": 0,
+        "op": "sessions.page",
+        "schema": 1,
+        "sessions": [
+          {
+            "last_activity_at": 1000000,
+            "preset": "head",
+            "session": {
+              "harness": "opencode2",
+              "runner": "mock-runner",
+              "session": "app-return"
+            }
+          }
+        ]
+      },
+      "source": {
+        "context.head": {
+          "code": "session_moved",
+          "detail": {
+            "moved_to": {
+              "harness": "opencode2",
+              "runner": "mock-runner",
+              "session": "app-return"
+            }
+          },
+          "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
+        },
+        "context.states": {
+          "code": "session_moved",
+          "detail": {
+            "moved_to": {
+              "harness": "opencode2",
+              "runner": "mock-runner",
+              "session": "app-return"
+            }
+          },
+          "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
+        },
+        "notes.page": {
+          "code": "session_moved",
+          "detail": {
+            "moved_to": {
+              "harness": "opencode2",
+              "runner": "mock-runner",
+              "session": "app-return"
+            }
+          },
+          "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
+        }
+      }
+    },
+    "after_restart": {
+      "destination": {
+        "context.head": {
+          "code": "head_not_ready",
+          "message": "The session has not set up with its runner since the module started."
+        },
+        "context.states": {
+          "code": "store_unavailable",
+          "message": "The session read projection is not ready."
+        },
+        "notes.page": {
+          "as_of_ms": 0,
+          "notes": [
+            {
+              "content": "Sample note",
+              "created_at": 1,
+              "id": 1,
+              "session": {
+                "harness": "opencode2",
+                "runner": "mock-runner",
+                "session": "app-return"
+              },
+              "status": "active",
+              "type": "session",
+              "updated_at": 1
+            }
+          ],
+          "op": "notes.page",
+          "schema": 1
+        }
+      },
+      "memories.get": {
+        "as_of_ms": 0,
+        "memory": {
+          "category": "swe:project-rules",
+          "content": "Sample memory",
+          "created_at": 1,
+          "first_seen_at": 1,
+          "history": [
+            {
+              "after": "Sample memory",
+              "at": 1,
+              "before": "Old sample memory",
+              "reason": "revised"
+            }
+          ],
+          "id": 1,
+          "last_seen_at": 1,
+          "level": "project",
+          "merged_from": [],
+          "owner": "git:synthetic-move",
+          "retrieval_count": 0,
+          "revision": 1,
+          "seen_count": 1,
+          "sensitive": false,
+          "shareable": false,
+          "source": {
+            "session": "app-return",
+            "type": "historian"
+          },
+          "status": "active",
+          "updated_at": 1
+        },
+        "op": "memories.get",
+        "schema": 1
+      },
+      "sessions.page": {
+        "as_of_ms": 0,
+        "op": "sessions.page",
+        "schema": 1,
+        "sessions": []
+      },
+      "source": {
+        "context.head": {
+          "code": "session_moved",
+          "detail": {
+            "moved_to": {
+              "harness": "opencode2",
+              "runner": "mock-runner",
+              "session": "app-return"
+            }
+          },
+          "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
+        },
+        "context.states": {
+          "code": "session_moved",
+          "detail": {
+            "moved_to": {
+              "harness": "opencode2",
+              "runner": "mock-runner",
+              "session": "app-return"
+            }
+          },
+          "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
+        },
+        "notes.page": {
+          "code": "session_moved",
+          "detail": {
+            "moved_to": {
+              "harness": "opencode2",
+              "runner": "mock-runner",
+              "session": "app-return"
+            }
+          },
+          "message": "Chat claude-code/app-target moved to opencode2/app-return on this computer."
+        }
+      }
+    },
+    "earliest_name_after_setup": {
+      "code": "session_moved",
+      "detail": {
+        "moved_to": {
+          "harness": "opencode2",
+          "runner": "mock-runner",
+          "session": "app-return"
+        }
+      },
+      "message": "Chat mock/app-source moved to opencode2/app-return on this computer."
+    },
+    "offline": {
+      "destination": {
+        "context.head": {
+          "code": "session_not_found",
+          "message": "No session matches the reference."
+        },
+        "context.states": {
+          "code": "session_not_found",
+          "message": "No session matches the reference."
+        },
+        "notes.page": {
+          "as_of_ms": 0,
+          "notes": [
+            {
+              "content": "Sample note",
+              "created_at": 1,
+              "id": 1,
+              "session": {
+                "harness": "opencode2",
+                "session": "app-return"
+              },
+              "status": "active",
+              "type": "session",
+              "updated_at": 1
+            }
+          ],
+          "op": "notes.page",
+          "schema": 1
+        }
+      },
+      "memories.get": {
+        "as_of_ms": 0,
+        "memory": {
+          "category": "swe:project-rules",
+          "content": "Sample memory",
+          "created_at": 1,
+          "first_seen_at": 1,
+          "history": [
+            {
+              "after": "Sample memory",
+              "at": 1,
+              "before": "Old sample memory",
+              "reason": "revised"
+            }
+          ],
+          "id": 1,
+          "last_seen_at": 1,
+          "level": "project",
+          "merged_from": [],
+          "owner": "git:synthetic-move",
+          "retrieval_count": 0,
+          "revision": 1,
+          "seen_count": 1,
+          "sensitive": false,
+          "shareable": false,
+          "source": {
+            "session": "app-return",
+            "type": "historian"
+          },
+          "status": "active",
+          "updated_at": 1
+        },
+        "op": "memories.get",
+        "schema": 1
+      },
+      "sessions.page": {
+        "as_of_ms": 0,
+        "op": "sessions.page",
+        "schema": 1,
+        "sessions": [
+          {
+            "last_activity_at": 1000000,
+            "preset": "head",
+            "session": {
+              "harness": "claude-code",
+              "runner": "mock-runner",
+              "session": "app-target"
+            }
+          }
+        ]
+      },
+      "source": {
+        "context.head": {
+          "as_of": {
+            "applied": true,
+            "view": 1
+          },
+          "managed": true,
+          "messages": [
+            {
+              "bytes": 114,
+              "sections": [
+                {
+                  "bytes": 114,
+                  "index": 0,
+                  "items": [
+                    {
+                      "compartment_id": "1",
+                      "tier": 1,
+                      "tokens": 22
+                    }
+                  ],
+                  "kind": "history",
+                  "tokens": 34
+                }
+              ],
+              "slot": "baseline",
+              "tokens": 34
+            },
+            {
+              "bytes": 90,
+              "empty": true,
+              "placeholder": "<session-history-since>(no new content since last materialization)</session-history-since>",
+              "sections": [],
+              "slot": "delta",
+              "tokens": 21
+            }
+          ]
+        },
+        "context.states": {
+          "as_of_ms": 0,
+          "compartments": [
+            {
+              "compartment_id": "1",
+              "first_message_id": "msg00001",
+              "last_message_id": "msg00004",
+              "ordinal": 1
+            }
+          ],
+          "messages": [
+            {
+              "compartment_id": "1",
+              "dropped_parts": [],
+              "items": [],
+              "message_id": "msg00001",
+              "outside_reason": null,
+              "parts": {
+                "dropped": 0,
+                "stamped": 0,
+                "tagged": 0
+              },
+              "split": null,
+              "stamped_parts": [],
+              "state": "summarized"
+            },
+            {
+              "compartment_id": null,
+              "dropped_parts": [],
+              "items": [
+                {
+                  "kind": "text",
+                  "origin": {
+                    "kind": "person"
+                  },
+                  "part_ref": {
+                    "part_key": "msg00005:p0"
+                  },
+                  "source": "counted",
+                  "state": "live",
+                  "tokens": 6
+                }
+              ],
+              "message_id": "msg00005",
+              "outside_reason": null,
+              "parts": {
+                "dropped": 0,
+                "stamped": 0,
+                "tagged": 1
+              },
+              "split": null,
+              "stamped_parts": [],
+              "state": "raw"
+            }
+          ],
+          "moved_from_standalone": false,
+          "op": "context.states",
+          "schema": 1,
+          "state": "ready",
+          "version": "mca1:a841a97d81610da2931ec03df0bf87ba7f9efb98889d873e9e44761d400f773e"
+        },
+        "notes.page": {
+          "as_of_ms": 0,
+          "notes": [],
+          "op": "notes.page",
+          "schema": 1
+        }
+      }
+    },
+    "watch_after_destination_setup": {
+      "cursor": "<watch cursor>",
+      "kind": "changes",
+      "op": "context.watch",
+      "schema": 1,
+      "sessions": [
+        {
+          "harness": "claude-code",
+          "runner": "mock-runner",
+          "session": "app-target"
+        }
+      ]
+    },
+    "watch_after_move": null,
+    "watch_at_subscribe": {
+      "cursor": "<watch cursor>",
+      "kind": "resync",
+      "op": "context.watch",
+      "schema": 1,
+      "sessions": [
+        {
+          "harness": "claude-code",
+          "runner": "mock-runner",
+          "session": "app-target"
+        }
+      ]
+    }
+  }
+}

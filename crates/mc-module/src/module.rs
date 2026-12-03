@@ -199,11 +199,10 @@ enum Job {
         at: oneshot::Sender<bool>,
         until: oneshot::Receiver<()>,
     },
-    /// The session was released to another machine by this cut, or its rows
-    /// were replaced with another machine's copy (`replaced`): drop the jobs
-    /// held during the move, with a log line, and stop the worker.
+    /// Drop the jobs held during a move and stop the worker. The `cut`
+    /// identifies a move in the agent-data journal, not a local move.
     Discard {
-        cut: String,
+        cut: Option<String>,
         replaced: bool,
     },
     /// A timer queues a checkpoint job without owning the session or writing to storage.
@@ -242,6 +241,24 @@ enum Job {
         until: u64,
         reply: oneshot::Sender<Result<run::lab::SessionInput, String>>,
     },
+}
+
+#[derive(Clone, Copy)]
+enum SessionDrop<'a> {
+    Released(&'a str),
+    Replaced(&'a str),
+    LocalMove,
+    Idle,
+}
+
+impl SessionDrop<'_> {
+    fn matches(self, other: &SessionRef, session: &SessionRef) -> bool {
+        if matches!(self, Self::LocalMove) {
+            other.harness == session.harness && other.session == session.session
+        } else {
+            other == session
+        }
+    }
 }
 
 /// How long a session's worker waits without a job before it frees the
@@ -337,6 +354,11 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         journal: Arc<crate::agent_data::Journal>,
         agent_data: bool,
     ) -> Self {
+        if let Some(db) = &db {
+            if let Err(error) = db.with_connection(|conn| journal.gate().load_local_moves(conn)) {
+                tracing::warn!(%error, "ck-mc: could not read local move fences at startup");
+            }
+        }
         let client = Arc::new(client);
         // Every embedding provider these settings resolve to calls Synapse
         // through this client, and the lane each one uses is chosen once for
@@ -642,21 +664,54 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// answer from the rows the install replaced.
     fn drop_session(&self, session: &SessionRef, cut: &str, replaced: bool) {
         let mut set_up = self.inner.set_up.lock().expect("setup sessions");
+        let cause = if replaced {
+            SessionDrop::Replaced(cut)
+        } else {
+            SessionDrop::Released(cut)
+        };
+        self.drop_session_locked(&mut set_up, session, cause);
+    }
+
+    fn drop_session_locked(
+        &self,
+        set_up: &mut HashMap<SessionRef, Option<String>>,
+        session: &SessionRef,
+        cause: SessionDrop<'_>,
+    ) {
         let mut workers = self.inner.workers.lock().expect("worker map");
-        // Everything the app reads show was built from the rows and views the
-        // move took away or replaced. Until the session's next Setup, a read
-        // of it is answered as for a session this process never saw.
-        self.inner.app_read.forget_session(session, replaced);
-        let slot = workers.remove(session);
-        Self::forget_setup(&self.inner, &mut set_up, session, replaced);
-        drop(workers);
-        drop(set_up);
-        // A quiet session has no worker: what it kept goes with its slot.
-        if let Some(Slot::Running(worker)) = slot {
-            let _ = worker.send(Job::Discard {
-                cut: cut.to_owned(),
-                replaced,
+        // The app projection was built from the rows and views the move
+        // took away or replaced. Do not let a later read reuse it.
+        use crate::app_read::ForgetScope;
+        let scope = match cause {
+            SessionDrop::LocalMove => ForgetScope::MovedAway,
+            SessionDrop::Replaced(_) => ForgetScope::SharedRows,
+            _ => ForgetScope::Runner,
+        };
+        self.inner.app_read.forget_session(session, scope);
+        Self::forget_setup(&self.inner, set_up, session, cause);
+        let cut = match cause {
+            SessionDrop::Released(cut) | SessionDrop::Replaced(cut) => Some(cut),
+            _ => None,
+        };
+        let discard = |slot: &Slot| {
+            // A quiet session has no worker: what it kept goes with its slot.
+            if let Slot::Running(worker) = slot {
+                let _ = worker.send(Job::Discard {
+                    cut: cut.map(str::to_owned),
+                    replaced: matches!(cause, SessionDrop::Replaced(_)),
+                });
+            }
+        };
+        if matches!(cause, SessionDrop::LocalMove) {
+            workers.retain(|key, slot| {
+                let drop = cause.matches(key, session);
+                if drop {
+                    discard(slot);
+                }
+                !drop
             });
+        } else if let Some(slot) = workers.remove(session) {
+            discard(&slot);
         }
     }
 
@@ -668,17 +723,20 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
         inner: &Inner<C>,
         set_up: &mut HashMap<SessionRef, Option<String>>,
         session: &SessionRef,
-        replaced: bool,
+        cause: SessionDrop<'_>,
     ) {
-        set_up.remove(session);
+        let mut folders = inner.session_folders.lock().expect("session folders");
+        if matches!(cause, SessionDrop::LocalMove) {
+            set_up.retain(|key, _| !cause.matches(key, session));
+            folders.retain(|key, _| !cause.matches(key, session));
+        } else {
+            set_up.remove(session);
+            folders.remove(session);
+        }
+        drop(folders);
         inner.setup_count.store(set_up.len(), Ordering::Relaxed);
-        inner
-            .session_folders
-            .lock()
-            .expect("session folders")
-            .remove(session);
         let mut projects = inner.session_projects.lock().expect("session projects");
-        if replaced {
+        if matches!(cause, SessionDrop::LocalMove | SessionDrop::Replaced(_)) {
             projects.retain(|key, _| {
                 !(key.harness == session.harness && key.session == session.session)
             });
@@ -804,16 +862,41 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
     /// `compaction.setup` for the session `route` is bound to. Answers at
     /// once; the session reads its transcript afterwards, on its worker.
     pub fn setup(&self, route: Route, request: SetupRequest) -> Result<SetupAnswer, ModuleError> {
-        self.admit(&route.session)?;
-        let features = preset::features(&request.preset)
-            .ok_or_else(|| ModuleError::UnknownPreset(request.preset.clone()))?;
-        self.inner.client.runner_setup(&route.session.runner);
+        use crate::agent_data::gate::SetupMoves;
+
+        let gate = self.inner.journal.gate();
+        gate.check_journal(&route.session)
+            .map_err(ModuleError::Gated)?;
+        // The worker reads the move fence too late to refuse Setup. Read
+        // the fence before taking the Setup lock or creating any live state.
+        let local = self.inner.db.as_ref().and_then(|db| {
+            match db.with_connection(|conn| SetupMoves::read(conn, &route.session)) {
+                Ok(moves) => Some(moves),
+                Err(error) => {
+                    tracing::warn!(
+                        session = %route.session.session,
+                        %error,
+                        "ck-mc: session: could not read its local move fence at Setup"
+                    );
+                    None
+                }
+            }
+        });
         // Record the epoch and queue Setup under the lock that checks and
         // queues runner notices and `compaction.ride` requests for a view.
         // The same lock protects forgetting Setup data when a session is
         // dropped or moved away, or its idle transcript and view expire.
         // Register the new project and folder under that lock too.
         let mut set_up = self.inner.set_up.lock().expect("setup sessions");
+        if let Some(local) = local {
+            for source in gate.learn_setup_moves(local) {
+                self.drop_session_locked(&mut set_up, &source, SessionDrop::LocalMove);
+            }
+        }
+        self.admit(&route.session)?;
+        let features = preset::features(&request.preset)
+            .ok_or_else(|| ModuleError::UnknownPreset(request.preset.clone()))?;
+        self.inner.client.runner_setup(&route.session.runner);
         if let Some(project) = &route.project {
             self.inner
                 .session_projects
@@ -1219,7 +1302,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
             keys.into_iter()
                 .map(|key| {
                     let slot = workers.remove(&key).expect("expired worker");
-                    Self::forget_setup(inner, &mut set_up, &key, false);
+                    Self::forget_setup(inner, &mut set_up, &key, SessionDrop::Idle);
                     (key, slot)
                 })
                 .collect::<Vec<_>>()
@@ -2280,20 +2363,22 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                         continue;
                     }
                     Job::Discard { cut, replaced } => {
-                        let what = if replaced {
-                            "had its rows replaced by an installed snapshot"
-                        } else {
-                            "was released from this machine"
-                        };
-                        tracing::info!(
-                            runner = %held_key.runner,
-                            harness = %held_key.harness,
-                            session = %held_key.session,
-                            state = %what,
-                            %cut,
-                            job_count = %held.len(),
-                            "ck-mc: session: discarding Setup, notice and summary jobs held during an agent-data cut"
-                        );
+                        if let Some(cut) = cut {
+                            let what = if replaced {
+                                "had its rows replaced by an installed snapshot"
+                            } else {
+                                "was released from this machine"
+                            };
+                            tracing::info!(
+                                runner = %held_key.runner,
+                                harness = %held_key.harness,
+                                session = %held_key.session,
+                                state = %what,
+                                %cut,
+                                job_count = %held.len(),
+                                "ck-mc: session: discarding Setup, notice and summary jobs held during an agent-data cut"
+                            );
+                        }
                         break;
                     }
                     Job::AppCheckpoint { flush } => {
@@ -3033,7 +3118,7 @@ fn give_up_place<'a, C: RunnerClient + Router + Send + Sync + 'static>(
                 inner,
                 set_up.as_deref_mut().expect("setup sessions"),
                 key,
-                false,
+                SessionDrop::Idle,
             );
         }
     }

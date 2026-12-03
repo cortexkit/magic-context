@@ -464,7 +464,7 @@ async fn quiet_review_large_head_parts() {
     sync(&app).await;
     // The replica's snapshot of the session, which a free releases.
     let before = live();
-    app.forget_session(&key, false);
+    app.forget_session(&key, crate::app_read::ForgetScope::Runner);
     sync(&app).await;
     let replica_bytes = before - live();
     let view = session.latest.clone().expect("the head's view");

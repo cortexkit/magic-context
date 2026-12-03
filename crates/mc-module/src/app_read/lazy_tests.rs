@@ -220,7 +220,7 @@ fn app_read_lazy_search_refuses_unloaded_cross_harness_collision() {
         "session_ambiguous"
     );
     assert!(!lazy.snapshots.contains_key(&other.key));
-    lazy.forget_session(&other.key, false);
+    lazy.forget_session(&other.key, ForgetScope::Runner);
     assert!(!lazy.cache.checkpoints.contains(&other.key));
     assert_eq!(
         lazy.read("context.search", &p).unwrap_err().code,
@@ -253,7 +253,7 @@ fn app_read_lazy_eviction_bounds_idle_payloads_and_pins_live_updates() {
         "dropped"
     );
     assert_eq!(lazy.cache.checkpoints.len(), 12);
-    lazy.forget_session(&snapshots[0].key, false);
+    lazy.forget_session(&snapshots[0].key, ForgetScope::Runner);
     assert!(lazy.cache.active.is_empty());
     assert!(lazy.snapshots.is_empty());
 }

@@ -202,30 +202,90 @@ fn persist_app_project(dir: &std::path::Path, session: &SessionRef) {
     ).unwrap();
 }
 
-fn remember_sample(mut value: Value, name: &str) {
+fn remember_sample(mut value: Value, path: &str) {
     // The watch cursor names this process's hub, not the session or move.
     for phase in ["forward", "reverse"] {
-        if value[phase]["watch_at_subscribe"]["cursor"].is_string() {
-            value[phase]["watch_at_subscribe"]["cursor"] = "<watch cursor>".into();
+        for event in ["watch_at_subscribe", "watch_after_destination_setup"] {
+            if value[phase][event]["cursor"].is_string() {
+                value[phase][event]["cursor"] = "<watch cursor>".into();
+            }
         }
     }
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/harness-change-move")
-        .join(name);
+        .join("testdata")
+        .join(path);
+    let body = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
     if std::env::var_os("MC_WRITE_MOVE_APP_SAMPLES").is_some() {
-        std::fs::write(
-            path,
-            format!("{}\n", serde_json::to_string_pretty(&value).unwrap()),
-        )
-        .unwrap();
+        std::fs::write(path, body).unwrap();
     } else {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(value, expected);
+        assert_eq!(body, std::fs::read_to_string(path).unwrap());
     }
 }
 
+async fn start_destination(
+    source: &InProcess,
+    mut config: SessionConfig,
+    moved: Moved,
+    total: u64,
+) -> Runner<InProcess> {
+    config.moved_in = Some(mc_mock_runner::runner::MovedIn {
+        messages: (1..=total)
+            .map(|i| {
+                (
+                    if i % 2 == 0 {
+                        Role::Assistant
+                    } else {
+                        Role::User
+                    },
+                    format!("Imported app message {i}."),
+                )
+            })
+            .collect(),
+        view: moved.view,
+    });
+    config.tag_checkpoint = moved.tag_checkpoint;
+    // Both names use the same live module. Starting a new module here would
+    // see the startup hold but could not notify the source's watchers.
+    let mut route = source.route.clone();
+    route.session = config.session.clone();
+    let provider = InProcess {
+        route,
+        module: Mutex::new(source.module()),
+        client: source.client.clone(),
+        settings: source.settings.clone(),
+        stores: source.stores.clone(),
+        pre_user: false,
+        restart_after_keep: Mutex::new(false),
+        reader_exits: Mutex::new(None),
+    };
+    let runner = Runner::start(config, provider).await.unwrap();
+    *runner.provider().client.host.lock().unwrap() = Some(runner.host().clone());
+    runner.provider().module().flush_app_snapshots().await;
+    runner
+}
+
+async fn one_move_notification(
+    watch: &mut mc_module::app_read::Subscription,
+    from: &SessionRef,
+) -> Value {
+    let event = tokio::time::timeout(std::time::Duration::from_secs(2), watch.recv())
+        .await
+        .expect("destination Setup did not invalidate the watch")
+        .unwrap()
+        .unwrap();
+    assert_eq!(event["kind"], "changes");
+    assert_eq!(event["sessions"], json!([from]));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(30), watch.recv())
+            .await
+            .is_err(),
+        "destination Setup sent a second source event"
+    );
+    event
+}
+
 #[tokio::test]
-async fn runner_move_app_reads_and_watches_record_the_retained_source() {
+async fn harness_change_move_app_reads_and_watches_record_the_moved_source() {
     for translated in [false, true] {
         let dir = scratch(if translated {
             "apps-translated-move"
@@ -252,7 +312,7 @@ async fn runner_move_app_reads_and_watches_record_the_retained_source() {
         serving.flush_app_snapshots().await;
         seed_app_rows(&dir);
         persist_app_project(&dir, &source_key);
-        let mut target_config = app_config("app-target", "claude-code");
+        let target_config = app_config("app-target", "claude-code");
         let target_key = target_config.session.clone();
         let total = if translated { 5 } else { 4 };
         let mut watch = serving
@@ -260,6 +320,16 @@ async fn runner_move_app_reads_and_watches_record_the_retained_source() {
             .await
             .unwrap();
         let subscribed = watch.recv().await.unwrap().unwrap();
+        let mut alias = source_key.clone();
+        alias.runner = "unseen-runner".into();
+        let mut multi_watch = serving
+            .app_watch(
+                "multi-session-app".into(),
+                json!({"sessions":[source_key,alias,target_key]}),
+            )
+            .await
+            .unwrap();
+        multi_watch.recv().await.unwrap().unwrap();
         let request = app_request(
             &source_key,
             &target_config,
@@ -274,27 +344,51 @@ async fn runner_move_app_reads_and_watches_record_the_retained_source() {
                 .is_err(),
             "offline move unexpectedly sent a watch event"
         );
-        target_config.moved_in = Some(mc_mock_runner::runner::MovedIn {
-            messages: (1..=total)
-                .map(|i| {
-                    (
-                        if i % 2 == 0 {
-                            Role::Assistant
-                        } else {
-                            Role::User
-                        },
-                        format!("Imported app message {i}."),
-                    )
-                })
-                .collect(),
-            view: moved.view,
-        });
-        target_config.tag_checkpoint = moved.tag_checkpoint;
-        let target = start_full(target_config, Settings::default(), Some(dir.clone())).await;
+        let target = start_destination(source.provider(), target_config, moved, total).await;
+        let forward_event = one_move_notification(&mut watch, &source_key).await;
+        let multi_event = multi_watch.recv().await.unwrap().unwrap();
+        assert_eq!(multi_event["kind"], "changes");
+        assert_eq!(multi_event["sessions"], json!([source_key, alias]));
+        // The next event may be for the destination's new projection, but
+        // neither alias of the old chat can be sent again.
+        if let Ok(Ok(Some(event))) =
+            tokio::time::timeout(std::time::Duration::from_millis(30), multi_watch.recv()).await
+        {
+            assert_eq!(event["sessions"], json!([target_key]));
+        }
         let serving_target = target.provider().module();
-        serving_target.flush_app_snapshots().await;
         persist_app_project(&dir, &target_key);
         let after_setup = app_surfaces(&serving_target, &source_key, &target_key, total).await;
+        for op in ["context.states", "context.head", "notes.page"] {
+            let refusal = &after_setup["source"][op];
+            assert_eq!(refusal["code"], "session_moved");
+            assert_eq!(refusal["detail"]["moved_to"], json!(target_key));
+        }
+        assert_eq!(
+            after_setup["sessions.page"]["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            after_setup["sessions.page"]["sessions"][0]["session"],
+            json!(target_key)
+        );
+        let watch_refusal = match serving_target
+            .app_watch("late-app".into(), json!({"sessions":[source_key]}))
+            .await
+        {
+            Ok(_) => panic!("a new watch was accepted for the moved chat"),
+            Err(error) => serde_json::to_value(error).unwrap(),
+        };
+        assert_eq!(watch_refusal, after_setup["source"]["context.states"]);
+        if translated {
+            remember_sample(
+                watch_refusal,
+                "mc-app-read-local-move-samples-v1/context-states-session-moved.json",
+            );
+        }
         let mut reverse_watch = serving_target
             .app_watch("synthetic-app".into(), json!({"sessions":[target_key]}))
             .await
@@ -307,7 +401,7 @@ async fn runner_move_app_reads_and_watches_record_the_retained_source() {
             app_rows(total, translated, false),
             total,
         );
-        run(&dir, &req);
+        let moved = run(&dir, &req);
         let reversed = app_surfaces(&serving_target, &target_key, &fresh.session, total).await;
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(30), reverse_watch.recv())
@@ -318,16 +412,115 @@ async fn runner_move_app_reads_and_watches_record_the_retained_source() {
         let reopened =
             InProcess::new_module(HostClient::default(), Settings::default(), Some(&dir));
         let restarted = app_surfaces(&reopened, &target_key, &fresh.session, total).await;
+        let fresh_key = fresh.session.clone();
+        let returning = start_destination(target.provider(), fresh, moved, total).await;
+        let reverse_event = one_move_notification(&mut reverse_watch, &target_key).await;
+        persist_app_project(&dir, &fresh_key);
+        let returning_module = returning.provider().module();
+        let reverse_after_setup =
+            app_surfaces(&returning_module, &target_key, &fresh_key, total).await;
+        let earlier = app_read(
+            &returning_module,
+            "context.states",
+            json!({"session":source_key,"message_ids":["msg00001"]}),
+        )
+        .await;
+        assert_eq!(earlier["detail"]["moved_to"], json!(fresh_key));
+        assert_eq!(
+            reverse_after_setup["source"]["context.states"]["detail"]["moved_to"],
+            json!(fresh_key)
+        );
+        assert_eq!(
+            reverse_after_setup["sessions.page"]["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         remember_sample(
             json!({
-                "forward": {"watch_at_subscribe":subscribed,"watch_after_move":null,"offline":offline,"after_destination_setup":after_setup},
-                "reverse": {"watch_at_subscribe":reverse_subscribed,"watch_after_move":null,"offline":reversed,"after_restart":restarted},
+                "forward": {"watch_at_subscribe":subscribed,"watch_after_move":null,"offline":offline,"after_destination_setup":after_setup,"watch_after_destination_setup":forward_event,"late_watch_refusal":after_setup["source"]["context.states"]},
+                "reverse": {"watch_at_subscribe":reverse_subscribed,"watch_after_move":null,"offline":reversed,"after_restart":restarted,"after_destination_setup":reverse_after_setup,"watch_after_destination_setup":reverse_event,"earliest_name_after_setup":earlier},
             }),
             if translated {
-                "apps-translated-id.json"
+                "harness-change-move/apps-translated-id-local-holds.json"
             } else {
-                "apps-same-id.json"
+                "harness-change-move/apps-same-id-local-holds.json"
             },
         );
+    }
+}
+
+#[tokio::test]
+async fn same_harness_and_session_runner_move_keeps_app_bytes() {
+    let dir = scratch("apps-runner-only-move");
+    let mut source = start_full(
+        app_config("app-source", "mock"),
+        Settings::default(),
+        Some(dir.clone()),
+    )
+    .await;
+    source
+        .play(&[
+            user("Start the chat."),
+            answer(),
+            user("Continue the chat."),
+            answer(),
+        ])
+        .await;
+    assert_clean(&source);
+    let from = source.provider().route.session.clone();
+    let serving = source.provider().module();
+    serving.flush_app_snapshots().await;
+    seed_app_rows(&dir);
+    persist_app_project(&dir, &from);
+    Connection::open(dir.join("context.db")).unwrap().execute(
+        "UPDATE compartments SET end_message=4,end_message_id='msg00004' WHERE session_id='app-source'",
+        [],
+    ).unwrap();
+
+    let mut target = app_config("app-source", "mock");
+    target.session.runner = "other-mock-runner".into();
+    let to = target.session.clone();
+    let request = serde_json::from_value(json!({
+        "session":to, "source_harness":from.harness, "source_session":from.session,
+        "preset":target.preset,"rules":target.rules,"model":target.model,
+        "context_window":target.context_window,"output_reserve":target.output_reserve,"now":target.start_ms,
+        "newest":{"mid":"msg00004","ordinal":4,"digest":"synthetic"},"before_newest":"msg00003",
+    })).unwrap();
+    let before = app_surfaces(&serving, &from, &to, 4).await;
+    let moved = run(&dir, &request);
+    let offline = app_surfaces(&serving, &from, &to, 4).await;
+    target.tag_checkpoint = moved.tag_checkpoint;
+    target.moved_in = Some(mc_mock_runner::runner::MovedIn {
+        messages: (1..=4)
+            .map(|i| {
+                (
+                    if i % 2 == 0 {
+                        Role::Assistant
+                    } else {
+                        Role::User
+                    },
+                    format!("Imported app message {i}."),
+                )
+            })
+            .collect(),
+        view: moved.view,
+    });
+    let target = start_full(target, Settings::default(), Some(dir.clone())).await;
+    target.provider().module().flush_app_snapshots().await;
+    persist_app_project(&dir, &to);
+    let after_setup = app_surfaces(&target.provider().module(), &from, &to, 4).await;
+    let reopened = InProcess::new_module(HostClient::default(), Settings::default(), Some(&dir));
+    let restarted = app_surfaces(&reopened, &from, &to, 4).await;
+    let body = format!("{}\n", serde_json::to_string_pretty(&json!({
+        "before":before,"offline":offline,"after_destination_setup":after_setup,"after_restart":restarted,
+    })).unwrap());
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/harness-change-move/apps-runner-only.json");
+    if std::env::var_os("MC_WRITE_MOVE_APP_SAMPLES").is_some() {
+        std::fs::write(path, body).unwrap();
+    } else {
+        assert_eq!(body.as_bytes(), std::fs::read(path).unwrap());
     }
 }
