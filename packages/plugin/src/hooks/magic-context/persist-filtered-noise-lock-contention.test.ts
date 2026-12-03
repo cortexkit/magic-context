@@ -1,6 +1,6 @@
 /// <reference types="bun-types" />
 
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,10 +9,14 @@ import {
     getCompartments,
 } from "../../features/magic-context/compartment-storage";
 import { runMigrations } from "../../features/magic-context/migrations";
-import { initializeDatabase, openDatabase } from "../../features/magic-context/storage-db";
+import {
+    BOOT_SQLITE_BUSY_TIMEOUT_MS,
+    initializeDatabase,
+    openDatabase,
+} from "../../features/magic-context/storage-db";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
-import { startSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
+import { startGatedSqliteWriteLocker } from "../../shared/sqlite-write-locker-test-support";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { persistFilteredNoise } from "./persist-filtered-noise";
 import { readSessionChunk, setRawMessageProvider } from "./read-session-chunk";
@@ -58,29 +62,72 @@ function persistNoiseHead(db: Database, sessionId: string): boolean {
     return persistFilteredNoise(db, sessionId, readSessionChunk(sessionId, 1000, 2, 3), 3);
 }
 
-describe("persistFilteredNoise write lock", () => {
-    it("waits outside a pass for a brief write lock without a partial append", async () => {
-        const directory = createTestTempDirFromPath(
-            join(tmpdir(), "persist-filtered-noise-lock-contention-"),
-        );
-        cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
-        const dbPath = join(directory, "context.db");
-        const db = openDatabase(dbPath);
-        if (!db) throw new Error("file-backed test database did not open");
-        cleanups.push(() => closeQuietly(db));
-        const sessionId = "ses_noise_lock";
-        seedSession(db, sessionId);
+function fileBackedSession(sessionId: string) {
+    const directory = createTestTempDirFromPath(
+        join(tmpdir(), "persist-filtered-noise-lock-contention-"),
+    );
+    cleanups.push(() => rmSync(directory, { recursive: true, force: true }));
+    const dbPath = join(directory, "context.db");
+    const db = openDatabase(dbPath);
+    if (!db) throw new Error("file-backed test database did not open");
+    cleanups.push(() => closeQuietly(db));
+    seedSession(db, sessionId);
+    return { db, dbPath };
+}
 
-        const locker = await startSqliteWriteLocker(dbPath, 800);
-        const startedAt = performance.now();
+describe("persistFilteredNoise write lock", () => {
+    it("inherits the outside-pass timeout and appends only after the holder commits", async () => {
+        const sessionId = "ses_noise_gated_lock";
+        const { db, dbPath } = fileBackedSession(sessionId);
+        const locker = await startGatedSqliteWriteLocker(dbPath);
+        const nativeExec = db.exec.bind(db);
+        const timeoutsAtBegin: number[] = [];
+        const exec = spyOn(db, "exec").mockImplementation((sql) => {
+            if (sql !== "BEGIN IMMEDIATE") return nativeExec(sql);
+            const { timeout } = db.prepare("PRAGMA busy_timeout").get() as { timeout: number };
+            timeoutsAtBegin.push(timeout);
+            // Observe the timeout the write inherited, then get a real BUSY result
+            // without spending that timeout on a holder that cannot release yet.
+            nativeExec("PRAGMA busy_timeout=0");
+            try {
+                return nativeExec(sql);
+            } finally {
+                nativeExec(`PRAGMA busy_timeout=${timeout}`);
+            }
+        });
         try {
-            expect(persistNoiseHead(db, sessionId)).toBe(true);
-            expect(performance.now() - startedAt).toBeGreaterThanOrEqual(700);
-            expect(getCompartments(db, sessionId)).toHaveLength(2);
+            expect(() => persistNoiseHead(db, sessionId)).toThrow(
+                expect.objectContaining({ code: "SQLITE_BUSY" }),
+            );
+            expect(timeoutsAtBegin).toEqual([BOOT_SQLITE_BUSY_TIMEOUT_MS]);
+            expect(getCompartments(db, sessionId).map((row) => row.endMessageId)).toEqual(["m1"]);
         } finally {
-            await locker.exited;
+            exec.mockRestore();
+            locker.release();
+            expect(await locker.exited).toBe(0);
         }
+        expect(persistNoiseHead(db, sessionId)).toBe(true);
         expect(getCompartments(db, sessionId).map((row) => row.endMessageId)).toEqual(["m1", "m2"]);
+    }, 20_000);
+
+    it("waits outside a pass for a brief write lock without a partial append", async () => {
+        const sessionId = "ses_noise_lock";
+        const { db, dbPath } = fileBackedSession(sessionId);
+        const locker = await startGatedSqliteWriteLocker(dbPath, 200);
+        try {
+            // Bun cannot observe the wait inside SQLite's busy handler. If the caller
+            // stalls, the holder may commit before it reaches SQLite. The gated test
+            // above proves contention; this call catches fail-fast writer admission
+            // when the process reaches SQLite while the holder is still active.
+            locker.release();
+            expect(persistNoiseHead(db, sessionId)).toBe(true);
+            expect(getCompartments(db, sessionId).map((row) => row.endMessageId)).toEqual([
+                "m1",
+                "m2",
+            ]);
+        } finally {
+            expect(await locker.exited).toBe(0);
+        }
     }, 20_000);
 
     describe("called inside a caller's transaction", () => {
