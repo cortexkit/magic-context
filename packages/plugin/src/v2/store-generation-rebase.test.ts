@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import { patchSessionMeta } from "../features/magic-context/__tests__/session-meta-fixture";
 
 import {
+    appendCompartments,
     getCompartments,
     getLastCompartmentEndMessage,
 } from "../features/magic-context/compartment-storage";
+import { readHistoryGapMark } from "../features/magic-context/history-gap-recovery";
 import {
     ensureMessagesIndexed,
     getLastIndexedOrdinal,
@@ -557,7 +559,80 @@ test("a saved compartment end excludes messages that were outside it before conv
     );
     // The boundary every range-recovery clamp reads follows the rebased row.
     expect(getLastCompartmentEndMessage(db, "ses_b")).toBe(4);
+    expect(compartment.endMessageId).toBe("msg_b_006_a2");
+    expect(selectRange(projection, compartment.startMessage, compartment.endMessage)).toContain(
+        "msg_b_006_a2",
+    );
+    expect(
+        db
+            .prepare(
+                "SELECT 1 FROM session_meta WHERE session_id = 'ses_b' AND json_type(deferred_execute_state, '$.historyGapRecovery') = 'object'",
+            )
+            .get() == null,
+    ).toBe(true);
 });
+
+for (const example of [
+    {
+        direction: "up",
+        session: "ses_a",
+        oldEnd: 4,
+        newEnd: 5,
+        first: "msg_a_001_u1",
+        last: "msg_a_004_a2",
+        rows: syntheticSplit,
+    },
+    {
+        direction: "down",
+        session: "ses_b",
+        oldEnd: 5,
+        newEnd: 4,
+        first: "msg_b_001_u1",
+        last: "msg_b_006_a2",
+        rows: compactionPair,
+    },
+] as const) {
+    test(`a pending history gap follows a coverage boundary shifting ${example.direction}`, () => {
+        ensureSession(example.session);
+        insertCompartment(example.session, {
+            sequence: 1,
+            start: 1,
+            end: example.oldEnd,
+            startMessageId: example.first,
+            endMessageId: example.last,
+        });
+        const pending = {
+            id: "pending-gap",
+            endOrdinal: example.oldEnd,
+            checkedAt: 42,
+            inspectedCount: 16,
+            admittedRuns: 1,
+            failureCountAtAdmission: 4,
+        };
+        db.prepare(
+            "UPDATE session_meta SET coordinate_generation = 'v1', deferred_execute_state = ? WHERE session_id = ?",
+        ).run(JSON.stringify({ historyGapRecovery: pending, unrelated: "keep" }), example.session);
+        expect(runRebase(example.session, "v2", v2Projection(example.rows)).status).toBe("rebased");
+        expect(compartmentOf(example.session, 1).endMessageId).toBe(example.last);
+        expect(getLastCompartmentEndMessage(db, example.session)).toBe(example.newEnd);
+        expect(readHistoryGapMark(db, example.session)).toEqual({
+            ...pending,
+            endOrdinal: example.newEnd,
+        });
+        if (example.direction === "down") {
+            appendCompartments(db, example.session, [
+                {
+                    sequence: 2,
+                    startMessage: 5,
+                    endMessage: 5,
+                    title: "Recovered",
+                    content: "Recovered",
+                },
+            ]);
+            expect(readHistoryGapMark(db, example.session)).toBeNull();
+        }
+    });
+}
 
 test("a queued reduction whose target merged is discarded and reported, never widened", () => {
     ensureSession("ses_c");
@@ -765,6 +840,13 @@ test("an endpoint no neighbour determines is marked unresolved, never guessed", 
     expect(dead.endMessage).toBe(3);
     expect(dead.content).toBe("summary text");
     expect(getLastCompartmentEndMessage(db, "ses_b")).toBe(-1);
+    expect(
+        db
+            .prepare(
+                "SELECT 1 FROM session_meta WHERE session_id = 'ses_b' AND json_type(deferred_execute_state, '$.historyGapRecovery') = 'object'",
+            )
+            .get(),
+    ).toBeNull();
 });
 
 test("an endpoint that comes back on the way home returns its compartment to ok", () => {

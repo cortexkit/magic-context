@@ -187,6 +187,7 @@ export interface StatusViewSource {
     };
     readonly hiddenVariantWarnings?: readonly string[];
     readonly projectBindingWarning?: string;
+    readonly checkpointInstructions?: { readonly rows: number; readonly tokens: number };
 }
 
 declare const checkedStatusViewSource: unique symbol;
@@ -205,6 +206,13 @@ export interface StatusViewOptions {
     readonly version: string;
     /** Clock used for the cache "last response"/"remaining" values. */
     readonly now?: number;
+}
+
+export function checkpointInstructionStatusText(estimate: {
+    rows: number;
+    tokens: number;
+}): string {
+    return `${estimate.rows.toLocaleString()} update ${estimate.rows === 1 ? "row" : "rows"} (about ${estimate.tokens.toLocaleString()} tokens) since the last checkpoint. /compact removes them.`;
 }
 
 /**
@@ -683,7 +691,22 @@ function statusSections(source: StatusViewSource, now: number): StatusSection[] 
             ],
         },
         { title: "Cache TTL", labelWidth: 14, rows: cacheRows(source, now) },
-        { title: "History Compression", labelWidth: 14, rows: historyRows(source, now) },
+        {
+            title: "History Compression",
+            labelWidth: 14,
+            rows: [
+                ...historyRows(source, now),
+                ...(source.checkpointInstructions?.tokens
+                    ? [
+                          {
+                              label: "Instructions",
+                              value: checkpointInstructionStatusText(source.checkpointInstructions),
+                              tone: "muted" as const,
+                          },
+                      ]
+                    : []),
+            ],
+        },
         ...(source.compartmentScores?.scores.length
             ? [
                   {

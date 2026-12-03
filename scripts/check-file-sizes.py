@@ -63,19 +63,19 @@ EXCEPTIONS: dict[str, tuple[int, str]] = {
     # These files take fixes from the 0.49 line, which keeps them whole. They are
     # split once the two lines are one, so that those fixes keep merging.
     "packages/pi-plugin/src/context-handler.ts": (
-        15_404,
+        15_957,
         "Grows only with fixes merged from the 0.49 line; split when the lines are one.",
     ),
     "packages/plugin/src/hooks/magic-context/inject-compartments.ts": (
-        5_523,
+        5_537,
         "Grows only with fixes merged from the 0.49 line; split when the lines are one.",
     ),
     "packages/plugin/src/hooks/magic-context/transform-postprocess-phase.ts": (
-        6_816,
+        6_826,
         "Grows only with fixes merged from the 0.49 line; split when the lines are one.",
     ),
     "packages/plugin/src/hooks/magic-context/transform.ts": (
-        5_509,
+        5_532,
         "Grows only with fixes merged from the 0.49 line; split when the lines are one.",
     ),
 }

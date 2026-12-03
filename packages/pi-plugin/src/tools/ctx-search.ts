@@ -212,20 +212,12 @@ export function createCtxSearchTool(
 			const gitCommitsEnabled =
 				snapshot?.gitCommitEnabled ?? deps.gitCommitsEnabled ?? false;
 
-			// Only search message history up to the last compartment boundary —
-			// anything after that (the live tail, including the current turn) is
-			// still in context and already visible to the agent. When NO compartment
-			// exists yet, the historian hasn't scrolled anything out of context, so
-			// the boundary is 0: every indexed message (ordinals are 1-based) is in
-			// the live tail and must be excluded. A negative sentinel here would mean
-			// "search everything" and leak the current prompt back to the agent — the
-			// exact opposite of the intent (issue #131).
-			const lastCompartmentEnd = getLastCompartmentEndMessage(
-				deps.db,
-				sessionId,
+			// Start the live tail at ordinal 1 if nothing has been summarized.
+			// Search only saved drops there, not the current prompt.
+			const messageOrdinalCutoff = Math.max(
+				0,
+				getLastCompartmentEndMessage(deps.db, sessionId),
 			);
-			const messageOrdinalCutoff =
-				lastCompartmentEnd >= 0 ? lastCompartmentEnd : 0;
 
 			// Hard-filter memories already rendered in <session-history>.
 			const visibleMemoryIds = getVisibleMemoryIds(deps.db, sessionId);
@@ -293,6 +285,7 @@ export function createCtxSearchTool(
 					},
 					isEmbeddingRuntimeEnabled: () => embeddingEnabled === true,
 					maxMessageOrdinal: messageOrdinalCutoff,
+					includeDroppedTailMessages: true,
 					gitCommitsEnabled,
 					sources: ownerUnavailable
 						? (

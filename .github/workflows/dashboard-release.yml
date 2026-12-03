@@ -129,14 +129,13 @@ jobs:
 
       - name: Install Linux dependencies
         if: contains(matrix.settings.host, 'ubuntu')
-        run: |
-          sudo apt-get update
-          # xdg-utils: the AppImage bundler copies xdg-open in for the opener plugin
-          # (help links open in the browser). The x64 image ships it; ARM64 does not.
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+        # xdg-utils: the AppImage bundler copies xdg-open in for the opener plugin
+        # (help links open in the browser). The x64 image ships it; ARM64 does not.
+        run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh xdg-utils
 
       - name: Install dependencies
-        run: bun install
+        shell: bash
+        run: bash scripts/ci/install-workspace.sh
 
       # macOS: import Apple certificate for code signing
       - name: Import Apple certificate
@@ -241,7 +240,10 @@ jobs:
               echo "::error::release $RELEASE_ID has no asset $name"
               exit 1
             fi
-            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/uploaded/$name"
+            download="$RUNNER_TEMP/uploaded/$name"
+            python3 scripts/ci/retry-install.py --label 'uploaded AppImage asset' --timeout 60 --reset "$download" -- \
+              bash -c 'gh api -H "Accept: application/octet-stream" "$1" > "$2"' _ \
+              "repos/$GITHUB_REPOSITORY/releases/assets/$id" "$download"
           done
           cmp "${images[0]}" "$RUNNER_TEMP/uploaded/$ASSET"
           cmp "${images[0]}.sig" "$RUNNER_TEMP/uploaded/$ASSET.sig"
@@ -282,7 +284,7 @@ jobs:
           bun-version: latest
 
       - name: Install dependencies
-        run: bun install
+        run: bash scripts/ci/install-workspace.sh
 
       # Build latest.json here from the release's installers and .sig files
       # rather than downloading the copy the build legs used to merge into. Each
@@ -377,7 +379,8 @@ jobs:
             url=$(jq -r --arg k "$key" '.platforms[$k].url' "$FILE")
             file="$RUNNER_TEMP/updater/$(basename "$url")"
             # linux-<arch> and linux-<arch>-appimage name the same file; fetch it once.
-            [[ -s "$file" ]] || curl -fsSL --retry 5 -o "$file" "$url"
+            [[ -s "$file" ]] || python3 scripts/ci/retry-install.py --label 'updater AppImage' --timeout 60 \
+              --reset "$file" -- curl -fsSL -o "$file" -- "$url"
             jq -r --arg k "$key" '.platforms[$k].signature' "$FILE" > "$RUNNER_TEMP/updater/$key.sig"
             echo "$key -> $url"
             bun scripts/dashboard-updater-verify.ts "$file" "$RUNNER_TEMP/updater/$key.sig"

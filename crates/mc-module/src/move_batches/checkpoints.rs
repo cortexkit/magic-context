@@ -2,6 +2,7 @@
 //! frames rather than elapsed COMMIT time or the WAL file's allocated length.
 
 use rusqlite::Connection;
+use std::time::Duration;
 
 #[cfg(test)]
 #[path = "checkpoint_tests.rs"]
@@ -9,6 +10,21 @@ mod tests;
 
 pub(super) const TARGET_PAGES: i64 = 16_000;
 pub(crate) const WRITE_WINDOW: std::time::Duration = std::time::Duration::from_millis(18);
+
+// One second with the SQLite write lock free gives queued writers time to
+// retry within their busy timeout. Waiting longer only delays the move.
+const MAX_WRITER_PAUSE: Duration = Duration::from_secs(1);
+
+fn pause_after_write(held: Duration) {
+    #[cfg(test)]
+    let held = crate::move_in::tests::writer::pause_hold(held);
+    let pause = held.clamp(Duration::from_millis(5), MAX_WRITER_PAUSE);
+    #[cfg(test)]
+    if crate::move_in::tests::writer::record_pause(pause) {
+        return;
+    }
+    std::thread::sleep(pause);
+}
 
 // Tests fix the grouping clock; production uses the measured lock hold time.
 #[cfg(not(test))]
@@ -142,10 +158,9 @@ impl<'a> Writer<'a> {
         if self.batches >= self.interval {
             self.checkpoint()?;
         }
-        // SQLite's ordinary busy handler backs off between retries. Yield a
-        // lock-free window at least as long as the write, so another host is
-        // not starved by immediate reacquisition of many short transactions.
-        std::thread::sleep(held.max(std::time::Duration::from_millis(5)));
+        // Give SQLite writers backing off between retries a chance to acquire
+        // the lock before the next batch.
+        pause_after_write(held);
         Ok((result, held))
     }
 

@@ -1469,6 +1469,33 @@ pub(crate) fn pin_retired_session_kind(result: &mut Value, frozen_sample: &std::
         .clone();
 }
 
+/// Takes out of a live `sessions.page` or `dreamer.status` reply the members
+/// the v27 samples added (each session row's `note_count`, each task's
+/// `title` and `description`), so it can be checked against a sample set
+/// tagged before them. Asserts each row carried its count, so a reply that
+/// lost the member can't pass as an old one. Other replies are left alone.
+#[cfg(test)]
+pub(crate) fn without_v27_members(method: &str, result: &mut Value) {
+    match method {
+        "sessions.page" => {
+            let rows = result.get_mut("sessions").and_then(Value::as_array_mut);
+            for row in rows.into_iter().flatten() {
+                let row = row.as_object_mut().unwrap();
+                assert!(row.remove("note_count").is_some(), "{row:?}");
+            }
+        }
+        "dreamer.status" => {
+            let tasks = result.get_mut("tasks").and_then(Value::as_array_mut);
+            for task in tasks.into_iter().flatten() {
+                let task = task.as_object_mut().unwrap();
+                task.remove("title");
+                task.remove("description");
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod lazy_tests;
 

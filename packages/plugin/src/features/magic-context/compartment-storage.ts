@@ -5,6 +5,11 @@ import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { deleteChunkEmbedBackoffForSession } from "./compartment-chunk-embedding";
 import { isCompartmentLeaseHeld } from "./compartment-lease";
 import { getIncrementDepthStatement } from "./compression-depth-storage";
+import {
+    clearPublishedHistoryGapMark,
+    readSummaryCoverage,
+    settleHistoryGapAfterReplacement,
+} from "./history-gap-recovery";
 import { isNoContentCompartment } from "./no-content-compartment";
 import { queueM0Mutation } from "./storage-m0-mutation-log";
 import { clearCachedM0M1 } from "./storage-meta-shared";
@@ -406,6 +411,7 @@ export function replaceAllCompartments(
 ): void {
     const now = Date.now();
     db.transaction(() => {
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         deleteChunkEmbedBackoffForSession(db, sessionId);
         const deleted = db.prepare("DELETE FROM compartments WHERE session_id = ?").run(sessionId);
         if (deleted.changes > 0) {
@@ -417,6 +423,12 @@ export function replaceAllCompartments(
         }
         invalidateAutoEmbedSession(sessionId);
         insertCompartmentRows(db, sessionId, compartments, now);
+        settleHistoryGapAfterReplacement(
+            db,
+            sessionId,
+            previousCoverage,
+            compartments.some((row) => !isNoContentCompartment(row)),
+        );
     }).immediate();
 }
 
@@ -434,6 +446,10 @@ export function appendCompartments(
     const now = Date.now();
     db.transaction(() => {
         insertCompartmentRows(db, sessionId, compartments, now);
+        // A no-content row leaves the mark for the trigger reader, which drops
+        // it without an inspection once the new boundary has passed the gap.
+        if (compartments.some((row) => !isNoContentCompartment(row)))
+            clearPublishedHistoryGapMark(db, sessionId);
     }).immediate();
 }
 
@@ -471,6 +487,7 @@ export function replaceAllCompartmentState(
 ): void {
     const now = Date.now();
     db.transaction(() => {
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         deleteChunkEmbedBackoffForSession(db, sessionId);
         const deleted = db.prepare("DELETE FROM compartments WHERE session_id = ?").run(sessionId);
         if (deleted.changes > 0) {
@@ -484,6 +501,12 @@ export function replaceAllCompartmentState(
         db.prepare("DELETE FROM session_facts WHERE session_id = ?").run(sessionId);
 
         insertCompartmentRows(db, sessionId, compartments, now);
+        settleHistoryGapAfterReplacement(
+            db,
+            sessionId,
+            previousCoverage,
+            compartments.some((row) => !isNoContentCompartment(row)),
+        );
         insertFactRows(db, sessionId, facts, now);
 
         clearCachedM0M1(db, sessionId);
@@ -510,6 +533,7 @@ export function replaceAllCompartmentStateAndBumpDepth(
             return false;
         }
 
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         deleteChunkEmbedBackoffForSession(db, sessionId);
         const deleted = db.prepare("DELETE FROM compartments WHERE session_id = ?").run(sessionId);
         if (deleted.changes > 0) {
@@ -523,6 +547,12 @@ export function replaceAllCompartmentStateAndBumpDepth(
         db.prepare("DELETE FROM session_facts WHERE session_id = ?").run(sessionId);
 
         insertCompartmentRows(db, sessionId, compartments, now);
+        settleHistoryGapAfterReplacement(
+            db,
+            sessionId,
+            previousCoverage,
+            compartments.some((row) => !isNoContentCompartment(row)),
+        );
         insertFactRows(db, sessionId, facts, now);
 
         clearCachedM0M1(db, sessionId);
@@ -714,6 +744,7 @@ export function promoteRecompStaging(
                 const staging = getRecompStaging(db, sessionId);
                 if (!staging || staging.compartments.length === 0) return null;
 
+                const previousCoverage = readSummaryCoverage(db, sessionId);
                 deleteChunkEmbedBackoffForSession(db, sessionId);
                 const deleted = db
                     .prepare("DELETE FROM compartments WHERE session_id = ?")
@@ -728,6 +759,12 @@ export function promoteRecompStaging(
                 invalidateAutoEmbedSession(sessionId);
                 db.prepare("DELETE FROM session_facts WHERE session_id = ?").run(sessionId);
                 insertCompartmentRows(db, sessionId, staging.compartments, now);
+                settleHistoryGapAfterReplacement(
+                    db,
+                    sessionId,
+                    previousCoverage,
+                    staging.compartments.some((row) => !isNoContentCompartment(row)),
+                );
                 insertFactRows(db, sessionId, staging.facts, now);
                 db.prepare("DELETE FROM recomp_compartments WHERE session_id = ?").run(sessionId);
                 db.prepare("DELETE FROM recomp_facts WHERE session_id = ?").run(sessionId);
@@ -754,6 +791,7 @@ export function promoteRecompStaging(
             return null;
         }
         // Replace real tables
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         deleteChunkEmbedBackoffForSession(db, sessionId);
         const deleted = db.prepare("DELETE FROM compartments WHERE session_id = ?").run(sessionId);
         if (deleted.changes > 0) {
@@ -767,6 +805,12 @@ export function promoteRecompStaging(
         db.prepare("DELETE FROM session_facts WHERE session_id = ?").run(sessionId);
 
         insertCompartmentRows(db, sessionId, staging.compartments, now);
+        settleHistoryGapAfterReplacement(
+            db,
+            sessionId,
+            previousCoverage,
+            staging.compartments.some((row) => !isNoContentCompartment(row)),
+        );
         insertFactRows(db, sessionId, staging.facts, now);
 
         // Clear staging

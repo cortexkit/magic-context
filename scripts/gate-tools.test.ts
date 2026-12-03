@@ -331,10 +331,17 @@ test("package-scoped Bun checks keep the storage-leak guard without scanning arc
             ]);
             return { code, text: stdout + stderr };
         };
-        const overlyBroad = await run(root);
+        // The guard is on: a run whose cwd holds the fixture fails on it.
+        const overlyBroad = await run(path);
         expect(overlyBroad.code).not.toBe(0);
         expect(overlyBroad.text).toContain("Test storage leaked into the package directory");
         expect(overlyBroad.text).toContain(fixture);
+        // From the repository root the fixture sits under the top-level
+        // `target/`, which holds build output and other tasks' scratch trees,
+        // so the preload's scan skips it and a root run passes.
+        const fromRoot = await run(root);
+        expect(fromRoot.code, fromRoot.text).toBe(0);
+        expect(fromRoot.text).toContain("1 pass");
         const scoped = await run(join(root, "packages/e2e-tests"));
         expect(scoped.code, scoped.text).toBe(0);
         expect(scoped.text).toContain("1 pass");

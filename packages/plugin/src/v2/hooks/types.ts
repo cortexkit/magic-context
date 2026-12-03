@@ -197,6 +197,7 @@ export interface V2Context {
                 model: { providerID: string; id: string };
                 kind: string;
                 response: Response;
+                request?: Request;
             }) => Promise<void>,
         ): Promise<unknown>;
         hook(
@@ -205,6 +206,7 @@ export interface V2Context {
                 sessionID: string;
                 kind: string;
                 request: Request;
+                model?: { providerID: string; id: string };
             }) => Promise<void>,
         ): Promise<unknown>;
         hook(

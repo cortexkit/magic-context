@@ -76,6 +76,7 @@ test("review: a HARD fold after deleting a compartment recovers the same raw his
         }));
         const reader = {
             close() {},
+            hostIdentity: () => "fixture-host",
             latestCompaction: () => undefined,
             rowStampsThrough: () => source,
             replayRowStamps: (_sid: string, through: number) =>
@@ -93,7 +94,7 @@ test("review: a HARD fold after deleting a compartment recovers the same raw his
         } as unknown as V2StoreReader;
         const storage = nativeFoldCache(cutDB);
         const replay = new NativeFoldReplay(storage, () => reader);
-        await replay.capture(served.draft, native);
+        await replay.capture(served.draft, native, reader.hostIdentity());
         const summary = await replay.baseline("s");
         expect(typeof summary).toBe("string");
         await replay.supply({ draft: context([]), reader, summary: summary! });
@@ -107,6 +108,7 @@ test("review: a HARD fold after deleting a compartment recovers the same raw his
                 data: { status: "completed", summary },
             },
             "p/m",
+            reader.hostIdentity(),
         );
         expect(restored).toBeDefined();
         // Compartment deletion is an existing HARD trigger, not permission

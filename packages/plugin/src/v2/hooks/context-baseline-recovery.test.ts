@@ -62,7 +62,11 @@ function deleteRow(f: Oc2ContextFixture, id: string) {
     f.raw.prepare("DELETE FROM session_message WHERE id = ?").run(id);
 }
 
-function withoutCoveredInstructions(f: Oc2ContextFixture, draft: SessionContext, through: number) {
+function coveredInstructionsLeftOut(
+    f: Oc2ContextFixture,
+    draft: SessionContext,
+    through: number,
+): SessionContext["messages"] {
     const texts = new Set(
         (
             f.raw
@@ -76,7 +80,52 @@ function withoutCoveredInstructions(f: Oc2ContextFixture, draft: SessionContext,
         (message) => !(message.role === "system" && texts.has(String(message.content[0]?.text))),
     );
     expect(messages.length).toBeLessThan(draft.messages.length);
-    return JSON.stringify({ system: draft.system, messages });
+    return messages;
+}
+
+type Served = Awaited<ReturnType<Oc2ContextFixture["pass"]>>;
+
+function withoutCoveredInstructions(f: Oc2ContextFixture, draft: SessionContext, through: number) {
+    return JSON.stringify({
+        system: draft.system,
+        messages: coveredInstructionsLeftOut(f, draft, through),
+    });
+}
+
+/**
+ * Re-admitting the native record after a managed-history request changes
+ * nothing on a request without permission to change the cached prompt: the
+ * summary-covered instruction rows that request carried stay, and no removal
+ * is logged. They leave on the next request with permission (here after an
+ * independent change of the host's system prompt), which differs from the
+ * managed-history request only by those rows; the request after it is the
+ * same again. Releases up to 0.49.96 removed them on the re-admission itself.
+ */
+async function coveredRowsWaitForPermission(
+    f: Oc2ContextFixture,
+    first: Served,
+    next: Served,
+    through: number,
+): Promise<Served> {
+    expect(next.bytes).toBe(first.bytes);
+    expect(next.logs).toContainEqual(expect.stringContaining("rewrite permission: allowed=false"));
+    expect(next.logs.join("\n")).not.toContain("was re-admitted");
+    expect(next.logs.join("\n")).not.toContain("served check:");
+    f.setSystem("An independent change of the host's system prompt.");
+    const permitted = await f.pass();
+    expect(permitted.logs).toContainEqual(
+        expect.stringContaining("rewrite permission: allowed=true"),
+    );
+    expect(JSON.stringify(permitted.draft.messages)).toBe(
+        JSON.stringify(coveredInstructionsLeftOut(f, first.draft, through)),
+    );
+    expect(permitted.draft.tools).toEqual(first.draft.tools);
+    const steady = await f.pass();
+    expect(steady.logs).toContainEqual(
+        expect.stringContaining("rewrite permission: allowed=false"),
+    );
+    expect(steady.bytes).toBe(permitted.bytes);
+    return permitted;
 }
 
 async function replaceNativeReceipt<T>(
@@ -236,13 +285,20 @@ for (const [origin, offset] of [
                 if (readmitted) {
                     expect(native).toHaveBeenCalledTimes(1);
                     expect(restoration).toHaveBeenCalledTimes(1);
-                    expect(next.bytes).toBe(withoutCoveredInstructions(f, first.draft, anchor.seq));
-                    expect(next.bytes).not.toBe(first.bytes);
                     const third = await f.pass();
                     expect(native).toHaveBeenCalledTimes(2);
                     expect(restoration).toHaveBeenCalledTimes(1);
                     expect(third.bytes).toBe(next.bytes);
                     expect(third.draft.tools).toEqual(next.draft.tools);
+                    if (reason === "deleted control and changed hidden history") {
+                        // The host changed the history in front of its
+                        // checkpoint, so the prefix is rebuilt anyway and the
+                        // covered rows leave on the re-admission itself.
+                        expect(next.bytes).toBe(
+                            withoutCoveredInstructions(f, first.draft, anchor.seq),
+                        );
+                        expect(next.bytes).not.toBe(first.bytes);
+                    } else await coveredRowsWaitForPermission(f, first, next, anchor.seq);
                 } else {
                     expect(native).not.toHaveBeenCalled();
                     expect(restoration).toHaveBeenCalledTimes(2);
@@ -395,14 +451,16 @@ test("an archived newest summary serves the same requests from the anchor or the
                 changed.mockRestore();
                 const next = await f.pass();
                 expect(native).toHaveBeenCalledTimes(1);
-                expect(next.bytes).toBe(
-                    withoutCoveredInstructions(f, first.draft, f.rows[13]!.seq),
-                );
-                expect(next.bytes).not.toBe(first.bytes);
                 const third = await f.pass();
                 expect(native).toHaveBeenCalledTimes(2);
                 expect(third.bytes).toBe(next.bytes);
-                return [first.bytes, next.bytes, third.bytes];
+                const permitted = await coveredRowsWaitForPermission(
+                    f,
+                    first,
+                    next,
+                    f.rows[13]!.seq,
+                );
+                return [first.bytes, next.bytes, third.bytes, permitted.bytes];
             } finally {
                 native.mockRestore();
                 changed.mockRestore();
@@ -416,14 +474,14 @@ test("an archived newest summary serves the same requests from the anchor or the
     expect(await serve(true)).toEqual(anchored);
 });
 
-test("a recovered null cached boundary logs one removal of covered instructions", async () => {
+test("a recovered null cached boundary keeps covered instructions on re-admission until a permitted request", async () => {
     const f = await oc2ContextFixture(64100, options);
     try {
         const old = f.rows[5]!;
         const newest = f.rows[13]!;
         f.compartment(5);
         await f.pass();
-        const cut = await f.nativeFold(3, 2, "", "manual");
+        await f.nativeFold(3, 2, "", "manual");
         f.compartment(13);
         deleteRow(f, old.id);
         clearCachedM0M1(f.db, f.session);
@@ -456,25 +514,19 @@ test("a recovered null cached boundary logs one removal of covered instructions"
         expect(first.logs.join("\n")).not.toContain("was re-admitted");
 
         const next = await f.pass();
-        expect(next.bytes).toBe(withoutCoveredInstructions(f, first.draft, newest.seq));
-        expect(next.bytes).not.toBe(first.bytes);
         expect(next.draft.tools).toEqual(first.draft.tools);
-        expect(next.logs.filter((line) => line.includes("was re-admitted"))).toEqual([
-            expect.stringContaining(
-                `the native record for checkpoint ${cut} was re-admitted; 1 covered instruction row is no longer sent, changing the cached prefix once`,
-            ),
-        ]);
         await f.restart();
         const third = await f.pass();
         expect(third.bytes).toBe(next.bytes);
         expect(third.draft.tools).toEqual(next.draft.tools);
         expect(third.logs.join("\n")).not.toContain("was re-admitted");
+        await coveredRowsWaitForPermission(f, first, next, newest.seq);
     } finally {
         await f.cleanup();
     }
 });
 
-test("a repair above the old native floor changes only covered instructions: managed, native, native; logging is independent", async () => {
+test("a repair above the old native floor keeps covered instructions until a permitted request: managed, native, native; logging is independent", async () => {
     const serve = async (diagnostic: "present" | "absent" | "different checkpoint") => {
         const f = await oc2ContextFixture(63020, options);
         const native = spyOn(NativeFoldReplay.prototype, "restore");
@@ -500,7 +552,7 @@ test("a repair above the old native floor changes only covered instructions: man
             const deleted = f.rows[17]!;
             f.compartment(5);
             await f.pass();
-            const cut = await f.nativeFold(3, 2, "", "manual");
+            await f.nativeFold(3, 2, "", "manual");
             const currentFloor = async () => {
                 const key = `native-fold/v3/${encodeURIComponent(f.session)}`;
                 const { payload } = (await f.hostStorage.get(key)) as { payload: string };
@@ -521,15 +573,6 @@ test("a repair above the old native floor changes only covered instructions: man
             const next = await f.pass();
             expect(native).toHaveBeenCalledTimes(1);
             expect(next.logs.join("\n")).toContain("rematerialized=false, reason=cache_hit");
-            expect(next.logs.filter((line) => line.includes("was re-admitted"))).toEqual(
-                diagnostic === "present"
-                    ? [
-                          `${f.session} v2 host fold: after history recovery, the native record for checkpoint ${cut} was re-admitted; 1 covered instruction row is no longer sent, changing the cached prefix once`,
-                      ]
-                    : [],
-            );
-            expect(next.bytes).toBe(withoutCoveredInstructions(f, first.draft, anchor.seq));
-            expect(next.bytes).not.toBe(first.bytes);
             expect(next.draft.tools).toEqual(first.draft.tools);
             const third = await f.pass();
             expect(native).toHaveBeenCalledTimes(2);
@@ -537,10 +580,11 @@ test("a repair above the old native floor changes only covered instructions: man
             expect(third.draft.tools).toEqual(next.draft.tools);
             expect(third.logs.join("\n")).not.toContain("was re-admitted");
             expect(markerReads).toBe(1);
+            const permitted = await coveredRowsWaitForPermission(f, first, next, anchor.seq);
             return JSON.stringify({
-                system: next.draft.system,
-                messages: next.draft.messages,
-                tools: next.draft.tools,
+                system: permitted.draft.system,
+                messages: permitted.draft.messages,
+                tools: permitted.draft.tools,
             });
         } finally {
             marker.mockRestore();

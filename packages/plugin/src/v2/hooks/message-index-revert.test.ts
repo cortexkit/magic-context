@@ -421,6 +421,13 @@ test.each([
         f.user("continue after the committed revert", 1_000);
         await f.pass();
         expect(getCompartments(f.db, f.session)).toEqual([]);
+        expect(
+            f.db
+                .prepare(
+                    "SELECT 1 FROM session_meta WHERE session_id = ? AND json_type(deferred_execute_state, '$.historyGapRecovery') = 'object'",
+                )
+                .get(f.session),
+        ).toBeTruthy();
     } finally {
         release();
         await f.cleanup();

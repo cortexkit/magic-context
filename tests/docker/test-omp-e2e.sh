@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 finished=0
+source "$(dirname -- "${BASH_SOURCE[0]}")/check-pi-tokenizer.sh"
 
 PASS=0
 FAIL=0
@@ -132,6 +133,7 @@ tail -20 /tmp/omp.log
 check "OMP turn exits successfully" "test \"$OMP_EXIT\" -eq 0"
 check "OMP emits a terminal agent_end protocol event" \
     "grep -qE '\"type\"[[:space:]]*:[[:space:]]*\"agent_end\"' /tmp/omp.log"
+check "exact tokenizer did not fall back" 'check_pi_tokenizer "$PLUGIN_LOG"'
 
 section "OMP subagent argv contract"
 # A discovered tool must not leak into the historian, even with discovery enabled.

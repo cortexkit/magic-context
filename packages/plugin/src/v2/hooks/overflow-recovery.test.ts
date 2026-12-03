@@ -79,12 +79,14 @@ function setup(compactionOff = false) {
     const hidden = new Set<string>();
     const usage: number[] = [];
     const notified: string[] = [];
+    const measured = mock((_sessionID: string, _modelKey: string) => {});
     const recovery = new V2OverflowRecovery({
         database: () => db,
         compactionOff,
         isHidden: (id) => hidden.has(id),
         onInputTokens: (_id, tokens) => usage.push(tokens),
         onOverflow: (id) => notified.push(id),
+        onProviderRefused: measured,
     });
     getOrCreateSessionMeta(db, "ses");
     db.exec("CREATE TEMP TABLE arm_count (value INTEGER); INSERT INTO arm_count VALUES (0)");
@@ -100,7 +102,7 @@ function setup(compactionOff = false) {
     const arms = () => (db.prepare("SELECT value FROM arm_count").get() as { value: number }).value;
     const begin = (assistantMessageID = "step", selected = model) =>
         recovery.begin({ sessionID: "ses", kind: "primary", model: selected, assistantMessageID });
-    return { db, recovery, hidden, usage, notified, state, arms, begin };
+    return { db, recovery, hidden, usage, notified, state, arms, begin, measured };
 }
 
 it("arms once across HTTP, step, execution and compatible session error observations", () => {
@@ -128,6 +130,41 @@ it("arms once across HTTP, step, execution and compatible session error observat
     f.recovery.observe({ sessionID: "ses", model, error });
     expect(f.arms()).toBe(2);
     expect(f.notified).toEqual(["ses", "ses"]);
+});
+
+it("keeps recovery off when an HTTP authentication failure only quotes a unitless LiteLLM refusal", () => {
+    const f = setup();
+    f.begin();
+    f.recovery.observe({
+        sessionID: "ses",
+        model,
+        status: 401,
+        error: '{"error":{"message":"input (485974 tokens) is longer than the model\'s context length (262144)"}}',
+    });
+    expect(f.arms()).toBe(0);
+    expect(f.notified).toEqual([]);
+    expect(f.measured).not.toHaveBeenCalled();
+});
+
+it("signals the measured fallback only for an unbound genuine provider size refusal", () => {
+    const f = setup();
+    const refused = {
+        sessionID: "ses",
+        model,
+        error: { code: "context_length_exceeded" },
+        status: 400,
+    };
+    f.begin();
+    f.recovery.observe({ ...refused, skipMeasured: true });
+    f.begin("unbound");
+    f.recovery.observe({ ...refused, status: 429 });
+    f.hidden.add("ses");
+    f.recovery.observe(refused);
+    f.hidden.delete("ses");
+    expect(f.measured).not.toHaveBeenCalled();
+    f.recovery.observe(refused);
+    expect(f.measured).toHaveBeenCalledTimes(1);
+    expect(f.measured).toHaveBeenCalledWith("ses", "openai/mock-model", undefined);
 });
 
 it.each([

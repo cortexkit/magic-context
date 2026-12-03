@@ -236,6 +236,34 @@ struct Fixture {
     client: Arc<Fake>,
 }
 
+#[tokio::test]
+async fn stop_session_does_not_cancel_the_chat_search_index() {
+    use crate::{module::Module, pass::Settings};
+
+    let f = Fixture::new(1);
+    let pause = Arc::new(tokio::sync::Semaphore::new(0));
+    *f.client.pause.lock().unwrap() = Some(pause.clone());
+    let worker = f.worker();
+    worker.mark(&f.key, f.client.mark(None));
+    f.client.started.notified().await;
+
+    let module = Module::new((*f.client).clone(), Settings::default(), None, None);
+    let key = cortexkit_role_tool_provider::stop_session::SessionKey::new(
+        &f.key.runner,
+        &f.key.harness,
+        &f.key.session,
+    );
+    assert!(module
+        .stop_session(key, "stop-index".into())
+        .await
+        .items
+        .is_empty());
+    *f.client.pause.lock().unwrap() = None;
+    pause.add_permits(1);
+    worker.idle(&f.key).await.unwrap();
+    f.assert_rows(1);
+}
+
 impl Fixture {
     fn new(count: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();

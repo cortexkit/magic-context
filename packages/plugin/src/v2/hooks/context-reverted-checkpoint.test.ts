@@ -1,10 +1,14 @@
 import { expect, spyOn, test } from "bun:test";
 import { appendCompartments } from "../../features/magic-context/compartment-storage";
 import { clearCachedM0M1 } from "../../features/magic-context/storage-meta-shared";
+import { getRawHistoryEligibility } from "../../hooks/magic-context/protected-tail-boundary";
+import { withRawMessageProvider } from "../../hooks/magic-context/read-session-chunk";
 import { NativeFoldReplay } from "../fold/native-replay";
 import type { AdmissionV3, CapturedReplayV3 } from "../fold/native-replay-v3";
+import { V2StoreReader } from "../store-reader";
 import { oc2ContextFixture } from "./__tests__/oc2-context.fixture";
 import { HEAD_IDS } from "./payload";
+import { createV2RawMessageProvider, createV2RawMessageReader } from "./store";
 import type { SessionContext } from "./types";
 
 async function revertedCheckpoint() {
@@ -156,6 +160,34 @@ test("an older checkpoint restores from the first stored row after every summary
         const first = await pass();
         expect(rawIDs(first.draft)).toEqual(stored(-1));
         expect(first.bytes).not.toContain("Review history");
+        expect(
+            f.db
+                .prepare(
+                    "SELECT 1 FROM session_meta WHERE session_id = ? AND json_type(deferred_execute_state, '$.historyGapRecovery') = 'object'",
+                )
+                .get(f.session) == null,
+        ).toBe(true);
+        const raw = new V2StoreReader(process.env.OPENCODE_DB!);
+        try {
+            const provider = createV2RawMessageProvider(
+                createV2RawMessageReader(
+                    () => raw,
+                    undefined,
+                    () => {},
+                ),
+                f.session,
+            );
+            withRawMessageProvider(f.session, provider, () => {
+                expect(getRawHistoryEligibility(f.db, f.session)).toEqual({
+                    lastCompartmentEnd: -1,
+                    offset: 1,
+                    rawMessageCount: stored(-1).length,
+                    hasRawBeyondLastCompartment: true,
+                });
+            });
+        } finally {
+            raw.close();
+        }
         const captured = (await f.hostStorage.get(`native-fold-state/v3/${f.session}`)) as {
             payload: string;
         };

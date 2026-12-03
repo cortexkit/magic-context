@@ -169,13 +169,11 @@ describe("Pi ctx_reduce tool", () => {
 			});
 
 			expect(isError).toBe(false);
-			expect(text).toBe(
-				"1 tag stamped. 1 was a ctx_reduce call; leave those alone, they are cleaned up automatically.",
-			);
+			expect(text).toBe("1 tag stamped.");
 			expect(getPendingOps(db, sessionId).map((op) => op.tagId)).toEqual([42]);
 			const selfOnly = await callDrop({ db, sessionId, drop: "41", floor: 0 });
 			expect(selfOnly.text).toBe(
-				"1 was a ctx_reduce call; leave those alone, they are cleaned up automatically.",
+				"Nothing stamped: ctx_reduce calls are cleaned up automatically.",
 			);
 		} finally {
 			closeQuietly(db);
@@ -215,9 +213,7 @@ describe("Pi ctx_reduce tool", () => {
 				floor: 0,
 				protectedTools: { custom: 1 },
 			});
-			expect(result.text).toBe(
-				"2 tags stamped. 1 was a ctx_reduce call; leave those alone, they are cleaned up automatically.",
-			);
+			expect(result.text).toBe("2 tags stamped.");
 			expect(
 				getPendingOps(db, sessionId)
 					.map((op) => op.tagId)

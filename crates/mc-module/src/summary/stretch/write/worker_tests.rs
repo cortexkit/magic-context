@@ -11,7 +11,7 @@ use cortexkit_role_compaction::{
     view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest},
 };
 use cortexkit_role_llm_runner::{
-    run::{FinalMessage, RunResult, RunResultRequest},
+    run::{FinalMessage, RunError, RunResult, RunResultRequest, RunStatus, RunStatusRequest},
     send::{SendReply, SendRequest},
 };
 use cortexkit_role_routing::{
@@ -19,7 +19,7 @@ use cortexkit_role_routing::{
     select::{RouteRef, RunnerRef, SelectAnswer, SelectRequest},
 };
 use std::path::PathBuf;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 const VALID: &str = "=== P1 ===\nEarlier changes and follow-up.\n=== P2 ===\nEarlier work and follow-up.\n=== P3 ===\nEarlier work.\n=== P4 ===\nWork.";
 
@@ -30,6 +30,15 @@ enum Turn {
     Ordinary,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum StretchRead {
+    Normal,
+    Failed,
+    FailedAfterStatus,
+    FailedFirstRoute,
+    AccountRefused,
+}
+
 #[derive(Clone)]
 struct MockRunner(Arc<Trace>);
 
@@ -38,9 +47,17 @@ struct Trace {
     offered: Mutex<Vec<(SessionRef, View)>>,
     sends: Mutex<Vec<(SessionRef, Turn, SendRequest)>>,
     next_decision: AtomicUsize,
+    route_tries: AtomicUsize,
+    hold_selection: AtomicBool,
+    selection_started: Notify,
+    selection_release: Semaphore,
+    report_started: Notify,
+    report_release: Semaphore,
     hold: Mutex<Option<Turn>>,
     release: Semaphore,
     invalid: AtomicBool,
+    stretch_read: Mutex<StretchRead>,
+    stretch_status_read: AtomicBool,
     over_first: bool,
     host_refused: AtomicBool,
     /// The context window every route reports.
@@ -55,9 +72,17 @@ impl MockRunner {
             offered: Mutex::default(),
             sends: Mutex::default(),
             next_decision: AtomicUsize::new(0),
+            route_tries: AtomicUsize::new(0),
+            hold_selection: AtomicBool::new(false),
+            selection_started: Notify::new(),
+            selection_release: Semaphore::new(0),
+            report_started: Notify::new(),
+            report_release: Semaphore::new(0),
             hold: Mutex::new(hold),
             release: Semaphore::new(0),
             invalid: AtomicBool::new(false),
+            stretch_read: Mutex::new(StretchRead::Normal),
+            stretch_status_read: AtomicBool::new(false),
             over_first: hold == Some(Turn::Shorten),
             host_refused: AtomicBool::new(false),
             window: std::sync::atomic::AtomicU64::new(400_000),
@@ -162,17 +187,32 @@ impl RunnerClient for MockRunner {
         } else {
             Turn::Ordinary
         };
+        let fallback = turn == Turn::Stretch
+            && *self.0.stretch_read.lock().unwrap() == StretchRead::FailedFirstRoute
+            && request.route_decision_id.as_deref() == Some("decision-1");
         self.0
             .sends
             .lock()
             .unwrap()
             .push((child.session.clone(), turn, request));
+        if turn == Turn::Stretch
+            && *self.0.stretch_read.lock().unwrap() == StretchRead::AccountRefused
+        {
+            return Err(ClientError::refused(
+                cortexkit_role_llm_runner::errors::ACCOUNT_LIMIT_EXHAUSTED,
+                "the selected account is at its limit",
+            ));
+        }
         if turn == Turn::Stretch && self.0.host_refused.load(Ordering::SeqCst) {
             return Ok(SendReply::new("not_delivered")
                 .with_reason(cortexkit_role_llm_runner::send::REASON_HOST_REFUSED));
         }
         let mut receipt = SendReply::new("active");
-        receipt.run_id = Some(format!("{turn:?}"));
+        receipt.run_id = Some(if fallback {
+            "StretchFallback".into()
+        } else {
+            format!("{turn:?}")
+        });
         Ok(receipt)
     }
 
@@ -182,11 +222,28 @@ impl RunnerClient for MockRunner {
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
         let turn = match request.run_id.as_str() {
-            "Stretch" => Turn::Stretch,
+            "Stretch" | "StretchFallback" => Turn::Stretch,
             "Shorten" => Turn::Shorten,
             "Ordinary" => Turn::Ordinary,
             _ => unreachable!(),
         };
+        if turn == Turn::Stretch {
+            let script = *self.0.stretch_read.lock().unwrap();
+            if script != StretchRead::Normal && request.run_id != "StretchFallback" {
+                if script == StretchRead::FailedAfterStatus
+                    && !self.0.stretch_status_read.load(Ordering::SeqCst)
+                {
+                    return Ok(RunResult::new(request.run_id, "active"));
+                }
+                return Ok(
+                    RunResult::new(request.run_id, "error").with_error(RunError::new(
+                        "permanent",
+                        "the stretch failed on its own",
+                        "provider_error",
+                    )),
+                );
+            }
+        }
         let hold = *self.0.hold.lock().unwrap() == Some(turn);
         if hold {
             self.0.release.acquire().await.unwrap().forget();
@@ -222,6 +279,15 @@ impl RunnerClient for MockRunner {
     async fn cancel_child_run(&self, _: &Child, _: &str) -> Result<bool, ClientError> {
         self.0.cleanup.fetch_add(1, Ordering::SeqCst);
         Ok(true)
+    }
+
+    async fn child_status(&self, _: &Child, _: RunStatusRequest) -> Result<RunStatus, ClientError> {
+        if *self.0.stretch_read.lock().unwrap() == StretchRead::FailedAfterStatus {
+            self.0.stretch_status_read.store(true, Ordering::SeqCst);
+            Ok(RunStatus::new("error"))
+        } else {
+            Err(ClientError::new("run.status unavailable"))
+        }
     }
 
     async fn retract_child_send(&self, _: &Child, _: &str) -> Result<bool, ClientError> {
@@ -263,18 +329,23 @@ impl Router for MockRunner {
         &self,
         request: SelectRequest,
     ) -> Result<SelectAnswer, crate::routing::RouteError> {
-        if request
+        self.0.route_tries.fetch_add(1, Ordering::SeqCst);
+        if self.0.hold_selection.load(Ordering::SeqCst) {
+            self.0.selection_started.notify_one();
+            self.0.selection_release.acquire().await.unwrap().forget();
+        }
+        let fallback = request
             .exclude
             .as_ref()
-            .is_some_and(|exclude| !exclude.is_empty())
-        {
+            .is_some_and(|exclude| !exclude.is_empty());
+        if fallback && *self.0.stretch_read.lock().unwrap() != StretchRead::FailedFirstRoute {
             return Err(crate::routing::RouteError {
                 code: "no_route".into(),
                 message: "no fallback".into(),
                 detail: None,
             });
         }
-        let route = RouteRef::new("test", "model");
+        let route = RouteRef::new("test", if fallback { "fallback" } else { "model" });
         let runner = RunnerRef::new(&request.runners.unwrap()[0], route.clone());
         let id = self.0.next_decision.fetch_add(1, Ordering::SeqCst);
         Ok(SelectAnswer::new(
@@ -287,7 +358,14 @@ impl Router for MockRunner {
             "mock",
         ))
     }
-    async fn report(&self, _: ReportRequest) {}
+    async fn report(&self, _: ReportRequest) {
+        let holds_report = *self.0.stretch_read.lock().unwrap() == StretchRead::AccountRefused
+            && self.0.route_tries.load(Ordering::SeqCst) == 1;
+        if holds_report {
+            self.0.report_started.notify_one();
+            self.0.report_release.acquire().await.unwrap().forget();
+        }
+    }
 }
 
 async fn spin_until(mut condition: impl FnMut() -> bool) {
@@ -648,6 +726,398 @@ async fn restart_abandons_both_accepted_turns_without_recording_an_attempt() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn stop_session_stretch_writer_and_its_rewrite_follow_deadline_bookkeeping() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    for turn in [Turn::Stretch, Turn::Shorten] {
+        for stop in [false, true] {
+            let f = Fixture::new(Some(turn));
+            let owner = key("runner", "stretches");
+            let module = f.module();
+            seed_history(module.inner.db.as_ref().unwrap(), &owner, 1);
+            setup(&module, &owner);
+            let sent = if turn == Turn::Stretch { 1 } else { 2 };
+            f.runner.wait_for(sent).await;
+            if stop {
+                let reply = module
+                    .stop_session(
+                        SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+                        "stop-stretch".into(),
+                    )
+                    .await;
+                assert_eq!(reply.items.len(), 1);
+                assert_eq!(reply.items[0].kind, "super_summary");
+                assert_eq!(
+                    reply.items[0].id.as_deref(),
+                    Some(if turn == Turn::Stretch {
+                        "Stretch"
+                    } else {
+                        "Shorten"
+                    })
+                );
+                assert_eq!(reply.items[0].outcome, "stopped");
+            } else {
+                tokio::time::advance(crate::summary::run::RUN_TIMEOUT).await;
+            }
+            spin_until(|| {
+                let row = &rows(&module, &owner)[0];
+                row.has_text() || row.next_attempt_at.is_some()
+            })
+            .await;
+            let row = rows(&module, &owner).remove(0);
+            assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                f.runner.0.route_tries.load(Ordering::SeqCst),
+                1,
+                "no new model is selected in this write after cancellation"
+            );
+            assert_eq!(f.runner.sends().len(), sent);
+            if turn == Turn::Stretch {
+                assert!(!row.has_text());
+                assert_eq!(row.attempts, 1);
+                assert!(row.next_attempt_at.unwrap() > module.inner.stretch_clock.now());
+            } else {
+                assert_eq!(
+                    row.forms[0], None,
+                    "keep only the in-limit forms from the first result"
+                );
+                assert!(row.forms[1..].iter().all(Option::is_some));
+                assert_eq!((row.attempts, row.next_attempt_at), (0, None));
+            }
+            if stop {
+                use rusqlite::OptionalExtension;
+                let db = module.inner.db.as_ref().unwrap();
+                let report = || {
+                    db.with_connection(|conn| {
+                    conn.query_row("SELECT status, failure_reason FROM historian_runs WHERE session_id = ?1 AND run_kind = 'stretch'", [&owner.session], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))).optional()
+                }).unwrap()
+                };
+                spin_until(|| report().is_some()).await;
+                let expected = if turn == Turn::Stretch {
+                    "stopped"
+                } else {
+                    "success"
+                };
+                assert_eq!(report(), Some((expected.into(), None)));
+                db.with_connection(|conn| {
+                    let aborted: i64 = conn.query_row("SELECT COUNT(*) FROM subagent_invocations WHERE session_id = ?1 AND status = 'aborted' AND error IS NULL", [&owner.session], |row| row.get(0))?;
+                    let failures: i64 = conn.query_row("SELECT COUNT(*) FROM subagent_invocations WHERE session_id = ?1 AND status IN ('failed', 'timed_out')", [&owner.session], |row| row.get(0))?;
+                    assert_eq!((aborted, failures), (1, 0));
+                    Ok::<(), rusqlite::Error>(())
+                }).unwrap();
+            }
+        }
+    }
+}
+
+fn stretch_outcome(db: &ContextDb, owner: &SessionRef) -> Option<(String, Option<String>)> {
+    use rusqlite::OptionalExtension;
+    db.with_connection(|conn| conn.query_row(
+        "SELECT status, failure_reason FROM historian_runs WHERE session_id = ?1 AND run_kind = 'stretch'",
+        [&owner.session], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_stretch_deadline_is_pinned_without_a_stop() {
+    for turn in [Turn::Stretch, Turn::Shorten] {
+        let capture = crate::test_log::capture();
+        let f = Fixture::new(Some(turn));
+        let owner = key("runner", "deadline-stretch");
+        let module = f.module();
+        let db = module.inner.db.as_ref().unwrap();
+        seed_history(db, &owner, 1);
+        setup(&module, &owner);
+        let first = turn == Turn::Stretch;
+        f.runner.wait_for(if first { 1 } else { 2 }).await;
+        tokio::time::advance(crate::summary::run::RUN_TIMEOUT).await;
+        spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+        let row = rows(&module, &owner).remove(0);
+        assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 1);
+        assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 1);
+        assert!(capture
+            .text()
+            .contains("a child run no longer has a reader; cancelled it"));
+        if first {
+            assert_eq!(row.attempts, 1);
+            assert_eq!(
+                row.next_attempt_at
+                    .map(|at| at - module.inner.stretch_clock.now()),
+                Some(300_000)
+            );
+            assert!(!row.has_text());
+            assert_eq!(
+                stretch_outcome(db, &owner),
+                Some(("failed".into(), Some("send_failed".into())))
+            );
+        } else {
+            assert_eq!((row.attempts, row.next_attempt_at), (0, None));
+            assert_eq!(
+                row.forms.each_ref().map(Option::is_some),
+                [false, true, true, true]
+            );
+            assert_eq!(stretch_outcome(db, &owner), Some(("success".into(), None)));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_stretch_failure_read_from_runner_keeps_its_label_and_log() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    for stop in [false, true] {
+        let capture = crate::test_log::capture();
+        let f = Fixture::new(None);
+        *f.runner.0.stretch_read.lock().unwrap() = if stop {
+            StretchRead::FailedAfterStatus
+        } else {
+            StretchRead::Failed
+        };
+        let module = f.module();
+        let owner = key("runner", "failing-stretch");
+        let db = module.inner.db.as_ref().unwrap();
+        seed_history(db, &owner, 1);
+        setup(&module, &owner);
+        f.runner.wait_for(1).await;
+        if stop {
+            let reply = module
+                .stop_session(
+                    SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+                    "stop-failing-stretch".into(),
+                )
+                .await;
+            assert_eq!(reply.items.len(), 1);
+            assert_eq!(reply.items[0].outcome, "already_finished");
+            assert_eq!(reply.items[0].id.as_deref(), Some("Stretch"));
+        }
+        spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+        assert_eq!(
+            stretch_outcome(db, &owner),
+            Some(("failed".into(), Some("send_failed".into())))
+        );
+        let invocation: (String, String) = db
+            .with_connection(|conn| {
+                conn.query_row(
+                    "SELECT status, error FROM subagent_invocations WHERE session_id = ?1",
+                    [&owner.session],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(invocation, ("failed".into(), "permanent".into()));
+        assert_eq!(rows(&module, &owner)[0].attempts, 1);
+        assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            f.runner.0.route_tries.load(Ordering::SeqCst),
+            if stop { 1 } else { 2 }
+        );
+        let log = capture.text();
+        assert!(
+            log.lines().any(|line| line
+                .contains("ck-mc: stretch model did not produce usable text")
+                && line.contains("send_failed")),
+            "{log}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_stretch_live_fallback_preserves_the_failed_first_route() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    let mut traces = Vec::new();
+    for stop in [false, true] {
+        let capture = crate::test_log::capture();
+        let f = Fixture::new(Some(Turn::Stretch));
+        *f.runner.0.stretch_read.lock().unwrap() = StretchRead::FailedFirstRoute;
+        let module = f.module();
+        let owner = key("runner", "stretch-fallback");
+        let db = module.inner.db.as_ref().unwrap();
+        seed_history(db, &owner, 1);
+        setup(&module, &owner);
+        f.runner.wait_for(2).await;
+
+        if stop {
+            let reply = module
+                .stop_session(
+                    SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+                    "stop-live-fallback".into(),
+                )
+                .await;
+            assert_eq!(reply.items.len(), 1);
+            assert_eq!(reply.items[0].kind, "super_summary");
+            assert_eq!(reply.items[0].id.as_deref(), Some("StretchFallback"));
+            assert_eq!(reply.items[0].outcome, "stopped");
+        } else {
+            f.runner.0.release.add_permits(1);
+        }
+
+        spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+        assert_eq!(
+            stretch_outcome(db, &owner),
+            Some((if stop { "stopped" } else { "success" }.into(), None)),
+        );
+        let row = rows(&module, &owner).remove(0);
+        assert_eq!(row.attempts, i64::from(stop));
+        assert_eq!(row.has_text(), !stop);
+        assert_eq!(
+            row.next_attempt_at
+                .map(|at| at - module.inner.stretch_clock.now()),
+            stop.then_some(300_000)
+        );
+        assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), usize::from(stop));
+        assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 2);
+        assert_eq!(f.runner.sends(), [Turn::Stretch, Turn::Stretch]);
+
+        let first = crate::summary::telemetry::first_invocation(db, &owner);
+        assert_eq!(first["task"], "stretch");
+        assert_eq!(first["provider_id"], "test");
+        assert_eq!(first["model_id"], "model");
+        assert_eq!(first["status"], "failed");
+        assert_eq!(first["error"], "permanent");
+        let log = capture.text();
+        let failure_lines: Vec<_> = log
+            .lines()
+            .filter(|line| line.contains("ck-mc: stretch model did not produce usable text"))
+            .collect();
+        assert_eq!(failure_lines.len(), 1, "{log}");
+        let line = failure_lines[0];
+        assert!(
+            line.contains("model=\"test/model\"") && line.contains("cause=\"send_failed\""),
+            "{line}"
+        );
+        traces.push((first, line.to_owned()));
+    }
+    assert_eq!(traces[0], traces[1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_g13_stretch_does_not_reselect_after_account_refusal() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    let f = Fixture::new(None);
+    *f.runner.0.stretch_read.lock().unwrap() = StretchRead::AccountRefused;
+    let module = f.module();
+    let owner = key("runner", "stretch-refused");
+    let db = module.inner.db.as_ref().unwrap();
+    seed_history(db, &owner, 1);
+    setup(&module, &owner);
+    f.runner.wait_for(1).await;
+    tokio::time::timeout(Duration::from_secs(1), f.runner.0.report_started.notified())
+        .await
+        .expect("the first route reported its refusal");
+    let reply = module
+        .stop_session(
+            SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+            "stop-refused".into(),
+        )
+        .await;
+    assert_eq!(reply.items.len(), 1);
+    assert_eq!(reply.items[0].kind, "super_summary");
+    assert!(reply.items[0].id.is_none());
+    assert_eq!(reply.items[0].outcome, "stopped");
+    f.runner.0.report_release.add_permits(1);
+    spin_until(|| stretch_outcome(db, &owner).is_some()).await;
+    assert_eq!(f.runner.sends(), [Turn::Stretch]);
+    assert_eq!(
+        f.runner.0.route_tries.load(Ordering::SeqCst),
+        1,
+        "the stopped write must not acquire another routing decision"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_module_tracks_the_live_ordinary_summary_only_for_its_chat() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    let f = Fixture::new(Some(Turn::Ordinary));
+    let module = f.module();
+    let owner = key("runner", "summarizes");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 0);
+    set_entries(&f.runner, 60, 30);
+    setup(&module, &owner);
+    notice(&module, &owner, 2, 80_000);
+    f.runner.wait_for(1).await;
+    assert_eq!(f.runner.sends(), [Turn::Ordinary]);
+    assert!(module
+        .stop_session(
+            SessionKey::new("runner", &owner.harness, "different"),
+            "same".into()
+        )
+        .await
+        .items
+        .is_empty());
+    let answer = module
+        .stop_session(
+            SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+            "same".into(),
+        )
+        .await;
+    assert_eq!(answer.items.len(), 1);
+    assert_eq!(answer.items[0].kind, "summary");
+    assert_eq!(answer.items[0].id.as_deref(), Some("Ordinary"));
+    assert_eq!(answer.items[0].outcome, "stopped");
+    module.idle_foreground(&owner).await.unwrap();
+    assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 1);
+    assert_eq!(f.runner.sends(), [Turn::Ordinary]);
+    assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 1);
+    module
+        .inner
+        .search
+        .as_ref()
+        .unwrap()
+        .historian_idle()
+        .await
+        .unwrap()
+        .unwrap();
+    let db = module.inner.db.as_ref().unwrap();
+    let (run_status, reason, child_status, child_error): (String, Option<String>, String, Option<String>) = db.with_connection(|conn| conn.query_row(
+        "SELECT r.status, r.failure_reason, i.status, i.error FROM historian_runs r JOIN subagent_invocations i ON i.id = r.subagent_invocation_id WHERE r.session_id = ?1",
+        [&owner.session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )).unwrap();
+    assert_eq!(
+        (
+            run_status.as_str(),
+            reason,
+            child_status.as_str(),
+            child_error.as_deref()
+        ),
+        ("stopped", None, "aborted", None)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_session_module_lists_summary_while_route_selection_is_waiting() {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
+    let f = Fixture::new(None);
+    f.runner.0.hold_selection.store(true, Ordering::SeqCst);
+    let module = f.module();
+    let owner = key("runner", "selecting");
+    seed_history(module.inner.db.as_ref().unwrap(), &owner, 0);
+    set_entries(&f.runner, 60, 30);
+    setup(&module, &owner);
+    notice(&module, &owner, 2, 80_000);
+    f.runner.0.selection_started.notified().await;
+    let reply = module
+        .stop_session(
+            SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+            "stop-selection".into(),
+        )
+        .await;
+    assert_eq!(reply.items.len(), 1);
+    assert_eq!(reply.items[0].kind, "summary");
+    assert_eq!(reply.items[0].outcome, "stopped");
+    assert!(reply.items[0].id.is_none());
+    f.runner.0.hold_selection.store(false, Ordering::SeqCst);
+    f.runner.0.selection_release.add_permits(1);
+    module.idle_foreground(&owner).await.unwrap();
+    assert_eq!(f.runner.0.route_tries.load(Ordering::SeqCst), 1);
+    assert!(f.runner.sends().is_empty());
+    assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_active_refused_write_waits_five_minutes_and_retries_oldest_first() {
     let f = Fixture::new(None);
     let module = f.module();
@@ -779,6 +1249,19 @@ async fn an_owner_refused_by_the_stored_key_checks_on_release_without_publicatio
 
 #[tokio::test]
 async fn a_move_parks_without_waiting_for_the_stretch_and_drops_its_result() {
+    frozen_stretch(false).await;
+}
+
+#[tokio::test]
+async fn stop_session_frozen_chat_does_not_change_its_abandoned_stretch() {
+    for stop in [false, true] {
+        frozen_stretch(stop).await;
+    }
+}
+
+async fn frozen_stretch(stop: bool) {
+    use cortexkit_role_tool_provider::stop_session::SessionKey;
+
     let f = Fixture::new(Some(Turn::Stretch));
     let module = f.module();
     let owner = SessionRef::new("thalamus-harness", "pi", "moving");
@@ -803,15 +1286,44 @@ async fn a_move_parks_without_waiting_for_the_stretch_and_drops_its_result() {
         .expect("the stretch does not make the move busy");
     let result: Value = serde_json::from_slice(&result).unwrap();
     assert_eq!(result["items"][0]["ref"], "moving");
-    assert!(module.inner.journal.gate().check(&owner).is_err());
-    f.runner.0.release.add_permits(1);
+    let gate = || module.inner.journal.gate().check(&owner).unwrap_err().code;
+    assert_eq!(gate(), "session_moving");
+    if stop {
+        let reply = module
+            .stop_session(
+                SessionKey::new(&owner.runner, &owner.harness, &owner.session),
+                "stop-frozen".into(),
+            )
+            .await;
+        assert!(reply.items.is_empty() && reply.more.is_none());
+        assert_eq!(gate(), "session_moving");
+    } else {
+        f.runner.0.release.add_permits(1);
+    }
     spin_until(|| !module.inner.stretch_queue.holds(&owner)).await;
     module.barrier(&owner).unwrap().await.unwrap();
     assert_eq!(f.runner.sends(), [Turn::Stretch]);
     assert_eq!(f.runner.0.cleanup.load(Ordering::SeqCst), 0);
     let saved = rows(&module, &owner);
     assert_eq!(saved.len(), 2);
-    assert!(saved.iter().all(|row| !row.has_text() && row.attempts == 0));
+    assert!(saved
+        .iter()
+        .all(|row| !row.has_text() && row.attempts == 0 && row.next_attempt_at.is_none()));
+    assert_eq!(module.historian_idle().await, Some(Ok(())));
+    assert_eq!(
+        stretch_outcome(db, &owner),
+        Some(("failed".into(), Some("stretch_abandoned".into())))
+    );
+    let invocations: i64 = db
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM subagent_invocations WHERE session_id = ?1",
+                [&owner.session],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(invocations, 0);
 }
 
 fn is_quiet(module: &Module<MockRunner>, owner: &SessionRef) -> bool {

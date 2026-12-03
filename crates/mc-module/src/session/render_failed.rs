@@ -23,14 +23,17 @@ impl State {
 
     pub(super) fn excludes(&self, op: &EditOp) -> bool {
         match op {
-            EditOp::Replace { mid, part, .. } => {
-                self.messages.contains(mid) || self.parts.contains(&(mid.clone(), part.clone()))
-            }
+            EditOp::Replace { mid, part, .. } => self.excludes_replacement(mid, part),
             EditOp::Drop { mid, .. } => self.messages.contains(mid),
             // A history cut can be required by a moved session. A coverage
             // mismatch repairs the index, never restores summarized history.
             _ => false,
         }
+    }
+
+    pub(super) fn excludes_replacement(&self, mid: &str, part: &str) -> bool {
+        self.messages.contains(mid)
+            || (!self.parts.is_empty() && self.parts.contains(&(mid.to_owned(), part.to_owned())))
     }
 
     pub(super) fn recovery(&self) -> (bool, Option<u64>) {

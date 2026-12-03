@@ -9,7 +9,13 @@ import {
     measureAgentSurface,
     measurePromptSurfaceText,
 } from "../../scripts/prompt-surface-measurement";
+import { buildHiddenAgentRegistrations } from "../agents/hidden-agent-registrations";
 import type { MagicContextPluginConfig } from "../config";
+import {
+    buildCuratePrompt,
+    CURATE_SYSTEM_PROMPT,
+    DREAMER_SYSTEM_PROMPT,
+} from "../features/magic-context/dreamer/task-prompts";
 import { closeDatabase, openDatabase } from "../features/magic-context/storage";
 import { resetCtxReduceRegisteredGloballyForTest } from "../hooks/magic-context/ctx-reduce-availability";
 import {
@@ -133,15 +139,17 @@ describe("createToolRegistry — memory gating", () => {
         );
     });
 
-    it("keeps the primary memory surface free of the dreamer-only list tool and action", () => {
+    it("keeps dreamer-only tools and fields off the primary memory surface", () => {
         isolateDb();
         const tools = buildRegistry({});
         expect(Object.keys(tools)).toContain("ctx_memory");
         expect(Object.keys(tools)).not.toContain("ctx_memory_list");
+        expect(Object.keys(tools)).not.toContain("ctx_memory_curate");
         expect(Object.keys(tools)).toContain("ctx_search");
         const memorySchema = tool.schema.toJSONSchema(
             tool.schema.object(tools.ctx_memory?.args ?? {}),
         ) as { properties?: { action?: { enum?: string[] } } };
+        expect(memorySchema.properties).not.toHaveProperty("superseded_by");
         expect(memorySchema.properties?.action?.enum).toEqual([
             "write",
             "update",
@@ -159,6 +167,59 @@ describe("createToolRegistry — memory gating", () => {
             tool.schema.object(tools.ctx_memory_list?.args ?? {}),
         ) as { properties?: Record<string, unknown> };
         expect(Object.keys(listSchema.properties ?? {}).sort()).toEqual(["category", "limit"]);
+    });
+
+    it("declares every argument in the Curate prompt examples on a tool the dreamer can see", () => {
+        isolateDb();
+        const tools = buildRegistry({}, undefined, undefined, true);
+        const dreamer = buildHiddenAgentRegistrations({
+            dreamerPrompt: DREAMER_SYSTEM_PROMPT,
+            historianPrompt: undefined,
+            historianRecompPrompt: undefined,
+            historianEditorPrompt: undefined,
+            historianDisallowed: [],
+        }).find((agent) => agent.id === "dreamer")!;
+        const taskPrompt = buildCuratePrompt({
+            projectPath: "/repo/project",
+            category: "ARCHITECTURE",
+            memories: [],
+        });
+        // The task prompt names the tool, including when a system example omits its name.
+        const defaultTool = /`(\w+)\(action=/.exec(taskPrompt)?.[1];
+        expect(defaultTool).toBeDefined();
+        const examples = [
+            ...`${CURATE_SYSTEM_PROMPT}\n${taskPrompt}`.matchAll(/`(?:(\w+)\()?(action=[^`]+)`/g),
+        ];
+        expect(examples.length).toBeGreaterThanOrEqual(4);
+        for (const [, namedTool, args] of examples) {
+            const name = namedTool ?? defaultTool!;
+            expect(dreamer.allowedTools).toContain(name);
+            const definition = tools[name];
+            expect(definition).toBeDefined();
+            const schema = tool.schema.toJSONSchema(tool.schema.object(definition!.args));
+            const namedArgs = [
+                ...args!.matchAll(/(?:^|,\s*)(\w+)=(?:"[^"]*"|\[[^\]]*\]|[^,)\s]+)/g),
+            ];
+            expect(namedArgs.length).toBeGreaterThan(0);
+            for (const [, arg] of namedArgs) expect(schema.properties).toHaveProperty(arg!);
+        }
+    });
+
+    it("keeps ctx_note on context.db when the retired transform mode is set", async () => {
+        isolateDb();
+        const tools = buildRegistry({ transform_mode: "rust" });
+
+        const result = await tools.ctx_note.execute(
+            { action: "write", content: "Notes remain on the OpenCode leg." },
+            { sessionID: "ses-note-rust", directory: process.cwd() },
+        );
+        const db = openDatabase();
+        const row = db
+            ?.prepare("SELECT content FROM notes WHERE session_id = ?")
+            .get("ses-note-rust") as { content: string } | undefined;
+
+        expect(result).toContain("Saved session note");
+        expect(row?.content).toBe("Notes remain on the OpenCode leg.");
     });
 
     it("omits ctx_memory when memory.enabled is false, but keeps ctx_search", () => {

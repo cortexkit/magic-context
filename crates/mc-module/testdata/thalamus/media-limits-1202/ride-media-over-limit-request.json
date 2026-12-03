@@ -1,0 +1,37 @@
+{
+  "method": "compaction.ride",
+  "params": {
+    "causes": [
+      "media_over_limit"
+    ],
+    "conditions": {
+      "context_window": 65536,
+      "model": {
+        "model": "new-model",
+        "provider": "example-provider"
+      },
+      "output_reserve": 4096,
+      "rules": {
+        "history_edit_cost": "suffix",
+        "media": {
+          "count": {
+            "max": 10
+          }
+        },
+        "signed_parts": "none"
+      }
+    },
+    "deadline_ms": 1500,
+    "media_over": [
+      {
+        "actual": 12,
+        "limit": "count",
+        "value": 10
+      },
+      {
+        "actual": 22000000,
+        "limit": "request_bytes"
+      }
+    ]
+  }
+}

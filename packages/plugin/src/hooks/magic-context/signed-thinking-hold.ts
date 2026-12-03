@@ -159,6 +159,7 @@ export function decideSignedThinkingHold(args: {
      * the emergency gate on Pi).
      */
     forceBandPressure: boolean;
+    refusedInputTokens?: number | undefined;
     estimateTextTokens: (text: string) => number;
 }): SignedThinkingHoldDecision {
     const capPercentage = args.executeThresholdPercentage + HOLD_CAP_POINTS;
@@ -192,6 +193,7 @@ export function decideSignedThinkingHold(args: {
         usagePercentage: args.usagePercentage,
         capPercentage,
         forceBandPressure: args.forceBandPressure,
+        refusedInputTokens: args.refusedInputTokens,
     });
     if (ended !== null)
         return { held: false, reason: ended, heavyStepsBack, heavyStepTokens, capPercentage };
@@ -216,7 +218,15 @@ export function readingEndsHold(args: {
     usagePercentage: number;
     capPercentage: number;
     forceBandPressure: boolean;
+    refusedInputTokens?: number | undefined;
 }): "above_cap" | "force_band" | null {
     if (!(args.usagePercentage < args.capPercentage)) return "above_cap";
-    return args.forceBandPressure ? "force_band" : null;
+    const refused = args.refusedInputTokens;
+    // A provider size refusal permits edits before kept thinking even when
+    // the last successful usage is low. Those edits invalidate the signatures
+    // on the thinking, so the hold must end before the rebuild.
+    return args.forceBandPressure ||
+        (refused !== undefined && Number.isFinite(refused) && refused > 0)
+        ? "force_band"
+        : null;
 }

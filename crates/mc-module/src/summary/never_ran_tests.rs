@@ -5,11 +5,12 @@ use super::*;
 use crate::client::ClientError;
 use cortexkit_role_compaction::read::{ReadPage, ReadRequest};
 use cortexkit_role_compaction::view::{AppliedViewAnswer, ApplyViewAnswer, ApplyViewRequest};
-use cortexkit_role_llm_runner::run::{FinalMessage, RunError};
+use cortexkit_role_llm_runner::run::{FinalMessage, RunError, RunStatus, RunStatusRequest};
 use cortexkit_role_llm_runner::send::{SendReply, REASON_HOST_REFUSED, REASON_WITHDRAWN};
 use cortexkit_role_routing::report::ReportRequest;
 use cortexkit_role_routing::select::{SelectAnswer, SelectRequest};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 pub(crate) struct Client {
@@ -21,11 +22,29 @@ pub(crate) struct Client {
     results: Mutex<VecDeque<RunResult>>,
     pub(crate) sends: Mutex<Vec<(Child, SendRequest)>>,
     pub(crate) reads: Mutex<Vec<String>>,
+    pub(crate) read_started: tokio::sync::Notify,
+    pub(crate) hold_result: bool,
+    pub(crate) terminal_error_at: Option<usize>,
+    pub(crate) terminal_error_after_status: bool,
+    status_read: AtomicBool,
+    pub(crate) result_release: tokio::sync::Notify,
+    pub(crate) hold_workspace: bool,
+    pub(crate) workspace_started: tokio::sync::Notify,
+    pub(crate) workspace_release: tokio::sync::Notify,
+    pub(crate) cancels: Mutex<Vec<String>>,
     reports: Mutex<Vec<Outcome>>,
     pub(crate) report_bodies: Mutex<Vec<Value>>,
 }
 
 impl Client {
+    pub(crate) fn with_entries(
+        mut self,
+        entries: Vec<cortexkit_role_compaction::read::Entry>,
+    ) -> Self {
+        self.base = self.base.with_entries(entries);
+        self
+    }
+
     pub(crate) fn new(replies: Vec<SendReply>, results: Vec<RunResult>) -> Self {
         assert!(!replies.is_empty());
         Self {
@@ -37,6 +56,16 @@ impl Client {
             results: Mutex::new(results.into()),
             sends: Mutex::new(Vec::new()),
             reads: Mutex::new(Vec::new()),
+            read_started: tokio::sync::Notify::new(),
+            hold_result: false,
+            terminal_error_at: None,
+            terminal_error_after_status: false,
+            status_read: AtomicBool::new(false),
+            result_release: tokio::sync::Notify::new(),
+            hold_workspace: false,
+            workspace_started: tokio::sync::Notify::new(),
+            workspace_release: tokio::sync::Notify::new(),
+            cancels: Mutex::new(Vec::new()),
             reports: Mutex::new(Vec::new()),
             report_bodies: Mutex::new(Vec::new()),
         }
@@ -44,6 +73,18 @@ impl Client {
 }
 
 impl RunnerClient for Client {
+    async fn entorhinal_call(
+        &self,
+        _: &SessionRef,
+        _: Vec<u8>,
+    ) -> Option<Result<Vec<u8>, crate::client::EntorhinalRefusal>> {
+        if self.hold_workspace {
+            self.workspace_started.notify_one();
+            self.workspace_release.notified().await;
+            return Some(Ok(br#"{"result":{"projects":[],"workspaces":[]}}"#.to_vec()));
+        }
+        None
+    }
     async fn child_cache_policy(&self, _: &Child) -> bool {
         true
     }
@@ -98,8 +139,18 @@ impl RunnerClient for Client {
             replies.pop_front().unwrap()
         })
     }
-    async fn cancel_child_run(&self, _: &Child, _: &str) -> Result<bool, ClientError> {
+    async fn cancel_child_run(&self, _: &Child, id: &str) -> Result<bool, ClientError> {
+        self.cancels.lock().unwrap().push(id.into());
         Ok(self.confirms_cancel)
+    }
+
+    async fn child_status(&self, _: &Child, _: RunStatusRequest) -> Result<RunStatus, ClientError> {
+        if self.terminal_error_at == Some(self.sends.lock().unwrap().len()) {
+            self.status_read.store(true, Ordering::SeqCst);
+            Ok(RunStatus::new(states::ERROR))
+        } else {
+            Err(ClientError::new("run.status unavailable"))
+        }
     }
     async fn report_child_usage(&self, request: ReportRequest) {
         self.report(request).await;
@@ -110,6 +161,22 @@ impl RunnerClient for Client {
         request: RunResultRequest,
     ) -> Result<RunResult, ClientError> {
         self.reads.lock().unwrap().push(request.run_id.clone());
+        self.read_started.notify_one();
+        if self.terminal_error_at == Some(self.sends.lock().unwrap().len()) {
+            if self.terminal_error_after_status && !self.status_read.load(Ordering::SeqCst) {
+                return Ok(RunResult::new(request.run_id, states::ACTIVE));
+            }
+            return Ok(
+                RunResult::new(request.run_id, states::ERROR).with_error(RunError::new(
+                    "permanent",
+                    "the child failed on its own",
+                    "provider_error",
+                )),
+            );
+        }
+        if self.hold_result {
+            self.result_release.notified().await;
+        }
         let result = {
             let mut results = self.results.lock().unwrap();
             if self.confirms_cancel && results.len() == 1 {

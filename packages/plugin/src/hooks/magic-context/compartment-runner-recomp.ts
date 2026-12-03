@@ -15,8 +15,13 @@ import {
     clearCompressionDepth,
     clearCompressionDepthRange,
 } from "../../features/magic-context/compression-depth-storage";
+import {
+    readSummaryCoverage,
+    settleHistoryGapAfterReplacement,
+} from "../../features/magic-context/history-gap-recovery";
 import { acknowledgeHistoryHealPublication } from "../../features/magic-context/history-heal-queue";
 import { resolveProjectIdentity } from "../../features/magic-context/memory/project-identity";
+import { isNoContentCompartment } from "../../features/magic-context/no-content-compartment";
 import { appendM0Mutation } from "../../features/magic-context/storage";
 import {
     recordHistorianRun,
@@ -193,6 +198,7 @@ function promoteRecompStaging(
             ? [...staging.compartments, ...carried.compartments]
             : staging.compartments;
 
+        const previousCoverage = readSummaryCoverage(db, sessionId);
         deleteChunkEmbedBackoffForSession(db, sessionId);
         db.prepare("DELETE FROM compartments WHERE session_id = ?").run(sessionId);
         // v2 faithful facts: recomp does NOT write session_facts. Facts are a
@@ -202,6 +208,12 @@ function promoteRecompStaging(
         // rows for hygiene and never re-insert.
         db.prepare("DELETE FROM session_facts WHERE session_id = ?").run(sessionId);
         insertRecompCompartmentRows(db, sessionId, compartments, now, carried?.rows ?? carriedRows);
+        settleHistoryGapAfterReplacement(
+            db,
+            sessionId,
+            previousCoverage,
+            staging.compartments.some((row) => !isNoContentCompartment(row)),
+        );
         appendM0Mutation(db, {
             sessionId,
             mutationType: "recomp_boundary_change",

@@ -47,6 +47,26 @@ pub(crate) enum WriteOutcome {
     FailedAttempt,
     /// No first send was confirmed delivered or showed model usage.
     NotAnAttempt,
+    /// Pace the next write as after a deadline, without recording a failure.
+    Stopped {
+        attempted: bool,
+    },
+}
+
+impl WriteOutcome {
+    pub(super) fn charge_attempt(&self) -> bool {
+        matches!(
+            self,
+            Self::FailedAttempt | Self::Stopped { attempted: true }
+        )
+    }
+
+    pub(crate) fn undelivered(&self) -> bool {
+        matches!(
+            self,
+            Self::NotAnAttempt | Self::Stopped { attempted: false }
+        )
+    }
 }
 
 pub(crate) struct FinishedWrite {
@@ -56,6 +76,22 @@ pub(crate) struct FinishedWrite {
 
 const INVALID_REPLY: &str = "invalid_stretch_reply";
 const UNUSABLE_FORMS: &str = "unusable_stretch_forms";
+
+enum Ending {
+    Preparing,
+    Failed(&'static str),
+    Stopped,
+}
+
+impl Ending {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::Preparing => "no_route",
+            Self::Failed(reason) => reason,
+            Self::Stopped => "stopped",
+        }
+    }
+}
 
 /// Ask the historian for one text. The caller picks the stretch and its
 /// input, checks that the write is not stale and stores the result; this
@@ -107,8 +143,14 @@ async fn write<C: RunnerClient + Router>(
     // stored backoff instead of retrying soon as an undelivered write.
     let mut over_window = false;
     let mut fits_a_route = false;
-    let mut reason = "no_route";
+    let mut ending = Ending::Preparing;
     while Instant::now() < deadline && (next.is_some() || selections_left > 0) {
+        if crate::stop_session::stopping() {
+            if matches!(ending, Ending::Preparing) {
+                ending = Ending::Stopped;
+            }
+            break;
+        }
         let select = reselect.exclusions(routing::summary_select(
             &job.owner.runner,
             child_harness,
@@ -120,7 +162,12 @@ async fn write<C: RunnerClient + Router>(
             selections_left -= 1;
             match timeout_at(deadline, client.select(select.clone())).await {
                 Ok(Ok(answer)) => answer,
-                Ok(Err(_)) | Err(_) => break,
+                Ok(Err(_)) | Err(_) => {
+                    if matches!(ending, Ending::Preparing) && crate::stop_session::stopping() {
+                        ending = Ending::Stopped;
+                    }
+                    break;
+                }
             }
         };
         let route = answer.route.route_key();
@@ -185,14 +232,30 @@ async fn write<C: RunnerClient + Router>(
                     &usage,
                 )
                 .await;
+                if let Failure::Stopped(error) = &failure {
+                    if !matches!(
+                        error.as_ref(),
+                        crate::summary::run::SummaryError::StoppedBeforeSend
+                    ) || matches!(ending, Ending::Preparing)
+                    {
+                        ending = Ending::Stopped;
+                    }
+                    break;
+                }
                 // Preserve a previous model failure if a subsequent decision
                 // did not reach a model at all.
                 let class = failure_class(&failure);
                 log_failure(job, &route, class, [None; 4]);
-                if !accepted_send
+                let reason = if !accepted_send
                     || matches!(&failure, Failure::Failed(_) | Failure::PaidThenWait { .. })
                 {
-                    reason = class;
+                    class
+                } else {
+                    ending.reason()
+                };
+                ending = Ending::Failed(reason);
+                if crate::stop_session::stopping() {
+                    break;
                 }
                 match failure {
                     Failure::NotSent(_) => tried.push(route),
@@ -211,13 +274,14 @@ async fn write<C: RunnerClient + Router>(
                         }
                     }
                     Failure::NeverRan(_) | Failure::HostRefused(_) | Failure::Uncertain(_) => break,
+                    Failure::Stopped(_) => unreachable!("handled above"),
                 }
                 continue;
             }
         };
         let (forms, over) =
             match reply::parse(&raw, job.stretch.first_message, job.stretch.last_message) {
-                Err(_) => (Err(INVALID_REPLY), [None; 4]),
+                Err(_) => (Err(Ending::Failed(INVALID_REPLY)), [None; 4]),
                 Ok(initial) => {
                     let over = initial.over_lengths();
                     let rewritten = if let Some(over) = initial.over_instruction() {
@@ -231,31 +295,41 @@ async fn write<C: RunnerClient + Router>(
                                 .saturating_add(window.counter.count(&raw)),
                         };
                         if continuation.admits(first.how.output_tokens, &instruction) {
-                            shorten(
-                                client,
-                                &child,
-                                &first.how,
-                                &instruction,
-                                &mut usage,
-                                telemetry,
+                            Some(
+                                shorten(
+                                    client,
+                                    &child,
+                                    &first.how,
+                                    &instruction,
+                                    &mut usage,
+                                    telemetry,
+                                )
+                                .await,
                             )
-                            .await
                         } else {
                             None
                         }
                     } else {
                         None
                     };
-                    (
-                        initial
-                            .finish(rewritten.as_deref())
-                            .map_err(|_| UNUSABLE_FORMS),
-                        over,
-                    )
+                    let text = rewritten
+                        .as_ref()
+                        .and_then(|result| result.as_ref().ok())
+                        .map(String::as_str);
+                    let forms = initial.finish(text).map_err(|_| {
+                        if matches!(rewritten, Some(Err(ref error)) if error.is_stopped()) {
+                            Ending::Stopped
+                        } else {
+                            Ending::Failed(UNUSABLE_FORMS)
+                        }
+                    });
+                    (forms, over)
                 }
             };
         let reported = if forms.is_ok() {
             Outcome::Completed
+        } else if matches!(&forms, Err(Ending::Stopped)) {
+            Outcome::Cancelled
         } else {
             Outcome::Failed
         };
@@ -278,19 +352,27 @@ async fn write<C: RunnerClient + Router>(
                     model: route,
                 });
             }
-            Err(class) => {
-                if let Some(record) = telemetry {
-                    record.stretch_reply_failed(&route, class, over);
+            Err(end) => {
+                if let Ending::Failed(class) = end {
+                    if let Some(record) = telemetry {
+                        record.stretch_reply_failed(&route, class, over);
+                    }
+                    log_failure(job, &route, class, over);
                 }
-                log_failure(job, &route, class, over);
-                reason = class;
+                ending = end;
                 tried.push(route);
             }
         }
     }
     let attempted = accepted_send || (over_window && !fits_a_route);
+    if matches!(ending, Ending::Stopped) {
+        if let Some(record) = telemetry {
+            record.stretch_stopped();
+        }
+        return WriteOutcome::Stopped { attempted };
+    }
     if let Some(record) = telemetry {
-        record.stretch_ended(attempted, reason);
+        record.stretch_ended(attempted, ending.reason());
     }
     if attempted {
         WriteOutcome::FailedAttempt
@@ -306,7 +388,7 @@ async fn shorten<C: RunnerClient>(
     prompt: &str,
     usage: &mut Vec<(String, StepUsage)>,
     telemetry: Option<&Record>,
-) -> Option<String> {
+) -> Result<String, CallError> {
     let send_id = format!("{}:shorten", child.session.session);
     let how = Model {
         continuation: true,
@@ -339,7 +421,7 @@ async fn shorten<C: RunnerClient>(
     if let Some(spent) = spent {
         usage.push((send_id, spent));
     }
-    result.ok()
+    result
 }
 
 fn failure_class(failure: &Failure) -> &'static str {
@@ -350,6 +432,7 @@ fn failure_class(failure: &Failure) -> &'static str {
         Failure::NeverRan(_) => "never_ran",
         Failure::HostRefused(_) => "host_refused",
         Failure::Uncertain(_) => "unconfirmed",
+        Failure::Stopped(_) => "stopped",
     }
 }
 

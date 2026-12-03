@@ -55,6 +55,18 @@ export type AuditReport = {
  * outside the range. The entry accepts the advisory only at the range it was
  * published with: if the range is ever widened, it could reach our own copy,
  * and the audit fails again. Remove the entry when OpenCode updates the pin.
+ *
+ * cross-spawn 7.0.0 to 7.0.6: command injection on Windows when it starts a
+ * batch file with attacker-controlled arguments (GHSA-ghv9-86vm-4v8m, rated
+ * critical, reported by npm's audit from 2026-12-01). `@opencode-ai/sdk` pins
+ * 7.0.6 and no published SDK depends on a fixed release, so every OpenCode
+ * install has this copy with or without Magic Context. The SDK uses it only in
+ * the functions that start an OpenCode server or TUI process; Magic Context
+ * calls none of them and never passes anything to a spawned command. It reaches
+ * the packed plugin two ways, directly through the SDK and through OpenCode's
+ * plugin package, so the entry lists both paths. Accepted only for this
+ * advisory at the range it was published with; remove the entry when the SDK
+ * depends on cross-spawn 7.1.0 or later.
  */
 export const ACCEPTED_ADVISORIES = [
     {
@@ -79,6 +91,15 @@ export const ACCEPTED_ADVISORIES = [
         advisories: ["https://github.com/advisories/GHSA-chp3-j5qr-2vfr"],
         advisoryRanges: [">=4.0.0-beta.0 <4.0.0-beta.103"],
         dependentPath: ["@opencode-ai/plugin"],
+    },
+    {
+        vulnerablePackage: "cross-spawn",
+        advisories: ["https://github.com/advisories/GHSA-ghv9-86vm-4v8m"],
+        advisoryRanges: [">=7.0.0 <7.1.0"],
+        dependentPath: ["@opencode-ai/sdk"],
+        // The plugin package depends on the SDK too, so the same copy is also
+        // reached one package further out.
+        alsoDependentPaths: [["@opencode-ai/sdk", "@opencode-ai/plugin"]],
     },
 ] as const;
 
@@ -131,12 +152,18 @@ export function classifyHighFindings(
         usedExceptions.add(entry.vulnerablePackage);
         if (ownAdvisories.length === via.length) acceptedNames.add(entry.vulnerablePackage);
         else ownAdvisoriesAccepted.add(entry.vulnerablePackage);
-        let previous: string = entry.vulnerablePackage;
-        for (const dependent of [...entry.dependentPath, rootPackage]) {
-            const allowed = allowedEdges.get(dependent) ?? new Set<string>();
-            allowed.add(previous);
-            allowedEdges.set(dependent, allowed);
-            previous = dependent;
+        const paths: readonly (readonly string[])[] = [
+            entry.dependentPath,
+            ...("alsoDependentPaths" in entry ? entry.alsoDependentPaths : []),
+        ];
+        for (const path of paths) {
+            let previous: string = entry.vulnerablePackage;
+            for (const dependent of [...path, rootPackage]) {
+                const allowed = allowedEdges.get(dependent) ?? new Set<string>();
+                allowed.add(previous);
+                allowedEdges.set(dependent, allowed);
+                previous = dependent;
+            }
         }
     }
     // A package can depend on both accepted chains. Resolve them together, but

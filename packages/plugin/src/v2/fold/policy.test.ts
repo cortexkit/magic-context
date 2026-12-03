@@ -10,6 +10,7 @@ afterEach(() => {
 });
 
 import type { V2StoreReader } from "../store-reader";
+import { HostFoldIdle } from "./idle";
 import { HostFoldPolicy } from "./policy";
 
 function fixture(rows = 1000) {
@@ -160,4 +161,54 @@ test("a turn starting during replay validation cancels the claim before queue di
     f.deps.canReplay = async () => true;
     await policy.idle("s", () => eligible);
     expect(f.calls).toHaveLength(1);
+});
+
+test("four idle publications do not nominate again until 1,000 more rows follow the checkpoint", async () => {
+    for (const [rows, expected] of [
+        [999, 0],
+        [1_000, 1],
+    ]) {
+        const f = fixture(rows);
+        const policy = new HostFoldPolicy(f.deps);
+        let current: Promise<void> | undefined;
+        const idle = new HostFoldIdle(
+            (sessionID, eligible) => (current = policy.idle(sessionID, eligible)),
+        );
+        for (let publication = 0; publication < 4; publication++) {
+            idle.active("s");
+            idle.idle("s", "never", 10_000 + publication * 250);
+            idle.published("s", () => false);
+            expect(f.calls).toHaveLength(publication ? expected : 0);
+            idle.published("s", () => true);
+            await current;
+            expect(f.calls).toHaveLength(expected);
+        }
+        idle.dispose();
+    }
+});
+
+test("a failed publication checkpoint cannot retry in the same idle period", async () => {
+    const f = fixture();
+    const policy = new HostFoldPolicy(f.deps);
+    let current: Promise<void> | undefined;
+    const idle = new HostFoldIdle(
+        (sessionID, eligible) => (current = policy.idle(sessionID, eligible)),
+    );
+    f.fail(true);
+    idle.idle("s", "never", 10_000);
+    idle.published("s", () => true);
+    await current;
+    expect(f.logs[0]).toContain("status=failed");
+    idle.idle("s", "never", 10_000);
+    idle.published("s", () => true);
+    await current;
+    expect(f.calls).toHaveLength(1);
+    f.fail(false);
+    idle.active("s");
+    idle.idle("s", "never", 11_000);
+    idle.published("s", () => true);
+    await current;
+    expect(f.calls).toHaveLength(2);
+    expect(f.logs[1]).toContain("status=completed");
+    idle.dispose();
 });

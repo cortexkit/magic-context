@@ -1,4 +1,6 @@
 import { log } from "../shared/logger";
+import { CTX_MEMORY_CURATE_TOOL_NAME } from "../tools/ctx-memory/constants";
+import { DREAMER_AGENT } from "./dreamer";
 
 /**
  * Permission rulesets for Magic Context's hidden subagents.
@@ -206,6 +208,36 @@ export function denyTaskRoutingToCallerAgents(
         };
     }
 
+    return result;
+}
+
+const OPENCODE1_BUILTIN_AGENT_IDS = [
+    ...BUILTIN_TASK_CALLER_IDS,
+    "general",
+    "explore",
+    "compaction",
+    "title",
+    "summary",
+] as const;
+
+/** OpenCode 1 appends agent rules after global rules, and the last match wins. */
+export function denyCurateToolToOtherAgents(
+    agentConfigs: Record<string, Record<string, unknown>>,
+): Record<string, Record<string, unknown>> {
+    const result = { ...agentConfigs };
+    for (const id of new Set([...Object.keys(agentConfigs), ...OPENCODE1_BUILTIN_AGENT_IDS])) {
+        if (id === DREAMER_AGENT) continue;
+        const agent = agentConfigs[id] ?? {};
+        const permission = agent.permission;
+        const rules: Record<string, unknown> = isPermissionAction(permission)
+            ? { "*": permission }
+            : isPermissionMap(permission)
+              ? { ...permission }
+              : {};
+        // Reinsert the exact key at the end so a wildcard cannot shadow it.
+        delete rules[CTX_MEMORY_CURATE_TOOL_NAME];
+        result[id] = { ...agent, permission: { ...rules, [CTX_MEMORY_CURATE_TOOL_NAME]: "deny" } };
+    }
     return result;
 }
 

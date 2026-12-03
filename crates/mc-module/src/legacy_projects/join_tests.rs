@@ -2,9 +2,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use rusqlite::{params, Connection};
+use serde_json::json;
 
 use super::{joins, pool, ContextDb};
-use crate::replica::join_history::{FinishedJoin, JoinHistoryReader};
+use crate::replica::join_history::{self, FinishedJoin, JoinHistoryReader};
 use crate::replica::join_status::{IdChange, Kind};
 
 const OLD: &str = "pj-0000000000000001";
@@ -440,6 +441,151 @@ async fn fleet_join_empty_or_unavailable_history_does_not_move_anything() {
             assert!(joins::recorded(conn).unwrap().is_empty());
         });
     }
+}
+
+fn wire_history(stamps: &[FinishedJoin], with_rename: bool) -> History {
+    let mut entries = serde_json::to_value(stamps).unwrap();
+    if with_rename {
+        entries[stamps.len() - 1]["id_changes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "kind": "agent_name", "agent_id": "agent-carried",
+                "old_name": "agent-carried", "new_name": "agent-renamed"
+            }));
+    }
+    let reply = json!({"result": {"incarnation": "run", "joins": entries}});
+    History(Mutex::new(join_history::decode(
+        &serde_json::to_vec(&reply).unwrap(),
+    )))
+}
+
+#[tokio::test]
+async fn fleet_join_name_only_matches_empty_changes_and_replays_the_same_stamp() {
+    let mut arrival = join();
+    arrival.seq += 1;
+    arrival.done_at_ms += 1;
+    arrival.id_changes.clear();
+
+    for with_rename in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap());
+        let first = join();
+        joins::apply(&db, &first).unwrap();
+        db.with_connection(|conn| {
+            memory(
+                conn,
+                "project",
+                OLD,
+                "Written by a session still using the old id",
+            );
+            memory(conn, "agent", "agent-carried", "Keep this agent's owner id");
+        });
+        let before = db.with_connection(|conn| conn.total_changes());
+        let stamps = [first, arrival.clone()];
+
+        assert!(joins::round(&wire_history(&stamps, with_rename), &db).await);
+        db.with_connection(|conn| {
+            assert_eq!(
+                conn.total_changes() - before,
+                1,
+                "only the arrival mark is written"
+            );
+            assert!(joins::applied(conn, &arrival).unwrap());
+            assert_eq!(joins::recorded(conn).unwrap(), stamps);
+        });
+
+        // A later poll with the same stamp checks for writes from old sessions,
+        // rather than recording a new arrival, even if the rename is absent now.
+        assert!(joins::round(&wire_history(&stamps, !with_rename), &db).await);
+        db.with_connection(|conn| {
+            assert_eq!(joins::recorded(conn).unwrap(), stamps);
+            assert_eq!(
+                count(
+                    conn,
+                    "SELECT count(*) FROM memories WHERE owner_id = ?1",
+                    NEW
+                ),
+                1
+            );
+            assert_eq!(
+                count(
+                    conn,
+                    "SELECT count(*) FROM memories WHERE owner_id = ?1",
+                    "agent-carried"
+                ),
+                1
+            );
+        });
+    }
+}
+
+#[tokio::test]
+async fn fleet_join_agent_name_leaves_the_store_bytes_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let seed = dir.path().join("seed.db");
+    let db = ContextDb::create_for_tests(&seed).unwrap();
+    db.with_connection(|conn| {
+        memory(conn, "project", OLD, "Keep the joiner's project edits");
+        memory(
+            conn,
+            "agent",
+            "agent-old",
+            "Move the agent's edits to its new id",
+        );
+        memory(
+            conn,
+            "agent",
+            "agent-carried",
+            "A name collision must not move this row",
+        );
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    });
+    drop(db);
+
+    let stamp = join();
+    let mut snapshots = Vec::new();
+    for with_rename in [false, true] {
+        let path = dir.path().join(format!("{with_rename}.db"));
+        std::fs::copy(&seed, &path).unwrap();
+        let db = Arc::new(ContextDb::open(&path).unwrap());
+        assert!(
+            joins::round(
+                &wire_history(std::slice::from_ref(&stamp), with_rename),
+                &db
+            )
+            .await
+        );
+        let snapshot = dir.path().join(format!("snapshot-{with_rename}.db"));
+        db.with_connection(|conn| {
+            assert!(joins::applied(conn, &stamp).unwrap());
+            for id in [NEW, "agent-new"] {
+                assert_eq!(
+                    count(
+                        conn,
+                        "SELECT count(*) FROM memories WHERE owner_id = ?1",
+                        id
+                    ),
+                    1
+                );
+            }
+            // The move timestamps its log and the outbox trigger timestamps
+            // its captures. Normalize those clocks before copying every table.
+            conn.execute_batch(
+                "UPDATE identity_merge_log SET merged_at = 0;
+                 UPDATE replica_outbox SET created_at = 0;",
+            )
+            .unwrap();
+            conn.execute("VACUUM INTO ?1", [snapshot.to_str().unwrap()])
+                .unwrap();
+        });
+        snapshots.push(std::fs::read(snapshot).unwrap());
+    }
+    assert!(
+        snapshots[0] == snapshots[1],
+        "an agent rename changed the store bytes"
+    );
 }
 
 #[test]

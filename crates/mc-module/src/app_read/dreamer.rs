@@ -3,7 +3,9 @@
 //!
 //! The dreamer's own tables hold what it did ([`crate::dreamer::store`]);
 //! the profile the engine resolved for the project, while this process has
-//! seen it, adds each task's kind and whether the profile enables it. Every
+//! seen it, adds each task's kind and whether the profile enables it. A task
+//! whose kind the module words also carries its title and description
+//! ([`crate::dreamer::engine::task_words`]). Every
 //! query is bound to the project: the schedule and lock primary keys, and the
 //! runs' owner index (`idx_dream_task_runs_owner`). A run's memory changes
 //! are found through the journal rows its history keys name
@@ -358,6 +360,13 @@ impl Replica {
                 "overdue": next_due_at.is_some_and(|due| due <= now),
                 "failures_in_a_row": failures,
             });
+            // The module's own words for the kind, when it has them.
+            if let Some((title, description)) =
+                kind.as_deref().and_then(crate::dreamer::engine::task_words)
+            {
+                row["title"] = json!(title);
+                row["description"] = json!(description);
+            }
             pages::put(&mut row, "kind", kind.map(Value::from));
             if switched_on {
                 row["schedule"] = schedule(&expression, zone.as_deref());

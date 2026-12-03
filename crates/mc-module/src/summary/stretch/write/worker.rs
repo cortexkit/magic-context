@@ -304,6 +304,7 @@ impl Worker {
                         let options = session.stretch_child_options(settings);
                         let db = Arc::clone(db);
                         let client = Arc::clone(&inner.client);
+                        let stop_sessions = Arc::clone(&inner.stop_sessions);
                         let telemetry = inner
                             .search
                             .as_ref()
@@ -324,7 +325,10 @@ impl Worker {
                             let child::FinishedWrite { outcome, record } = tokio::select! {
                                 biased;
                                 _ = live.changed() => return Event::Abandoned,
-                                outcome = child::run(client.as_ref(), &db, &request, telemetry) => outcome,
+                                outcome = stop_sessions.track(
+                                    &owner, crate::stop_session::Kind::SuperSummary, None,
+                                    child::run(client.as_ref(), &db, &request, telemetry),
+                                ) => outcome,
                             };
                             Event::Completed(Box::new(Completed {
                                 lease,
@@ -398,7 +402,7 @@ impl Worker {
                 // Release the session key and the module's write permit
                 // before asking for the next check.
                 drop((lease, permit));
-                if matches!(outcome, child::WriteOutcome::NotAnAttempt) {
+                if outcome.undelivered() {
                     self.undelivered = self.undelivered.saturating_add(1);
                 } else {
                     self.undelivered = 0;

@@ -11,6 +11,7 @@ use crate::context_db::ContextDb;
 use crate::dreamer::run::tests::{Client, Ends};
 
 mod facts_tests;
+mod findings_tests;
 mod guidance_tests;
 #[path = "history_tools_tests.rs"]
 mod history_tools;
@@ -19,6 +20,7 @@ mod related_tests;
 mod rerank_lab;
 mod round10_tests;
 mod second_look_tests;
+mod service_tier_tests;
 mod sidekick_catalog_tests;
 
 const SYSTEM: &str = include_str!("fixtures/PERSONA.md");

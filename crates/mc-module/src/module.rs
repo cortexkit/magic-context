@@ -122,6 +122,7 @@ struct Inner<C> {
     stretch_live: watch::Receiver<()>,
     /// The same work counted per session, for a move's `busy`.
     runs: Arc<crate::agent_data::busy::Runs>,
+    stop_sessions: Arc<crate::stop_session::Sessions>,
     /// The `agent-data` service, when this build serves moves.
     agent_data: crate::agent_data::Service,
     /// Each session's project, from its Setup route's scope.
@@ -290,6 +291,25 @@ struct Quiet {
 }
 
 impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
+    pub(crate) async fn stop_session(
+        &self,
+        key: cortexkit_role_tool_provider::stop_session::SessionKey,
+        request_id: String,
+    ) -> Arc<cortexkit_role_tool_provider::stop_session::StopSessionReply> {
+        self.inner
+            .stop_sessions
+            .stop(
+                SessionRef::new(key.principal, key.harness, key.session),
+                request_id,
+            )
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_sessions(&self) -> &Arc<crate::stop_session::Sessions> {
+        &self.inner.stop_sessions
+    }
+
     /// Drain opt-in context.db lock measurements for a scenario.
     #[cfg(feature = "context-db-timing")]
     pub fn take_context_lock_samples(&self) -> Vec<crate::context_db::timing::Sample> {
@@ -413,6 +433,7 @@ impl<C: RunnerClient + Router + Send + Sync + 'static> Module<C> {
                 stretch_clock: schedule::Clock::new(now_ms()),
                 stretch_live,
                 runs: Arc::default(),
+                stop_sessions: Arc::default(),
                 agent_data: crate::agent_data::Service::new(agent_data),
                 session_projects,
                 active_projects: Mutex::new(HashMap::new()),
@@ -3383,13 +3404,20 @@ fn start_summary<C: RunnerClient + Router + Send + Sync + 'static>(
                 request.trigger,
             )
         });
-        let result = run::run_tracked(
-            inner.client.as_ref(),
-            inner.db.as_deref(),
-            &request,
-            telemetry,
-        )
-        .await;
+        let result = inner
+            .stop_sessions
+            .track(
+                &request.session,
+                crate::stop_session::Kind::Summary,
+                None,
+                run::run_tracked(
+                    inner.client.as_ref(),
+                    inner.db.as_deref(),
+                    &request,
+                    telemetry,
+                ),
+            )
+            .await;
         if let Some(worker) = worker.upgrade() {
             let _ = worker.send(Job::SummaryFinished(Box::new(result), counted));
         }
@@ -3415,8 +3443,13 @@ fn start_turn_two<C: RunnerClient + Router + Send + Sync + 'static>(
     let counted = inner.runs.start(session);
     let inner = Arc::clone(inner);
     tokio::spawn(async move {
-        let outcome =
-            crate::summary::two_pass::turn_two::run(inner.client.as_ref(), &db, &job).await;
+        let outcome = crate::summary::two_pass::turn_two::run_tracked(
+            inner.client.as_ref(),
+            &db,
+            &job,
+            inner.stop_sessions.clone(),
+        )
+        .await;
         // Turn two reserves and settles the project's candidate facts and
         // writes its memories; one notice after it covers all of them.
         db.changed(crate::app_read::Change::project_memories(&job.project));

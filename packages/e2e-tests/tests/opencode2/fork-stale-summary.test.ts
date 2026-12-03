@@ -33,6 +33,7 @@ import {
 	spawnOpencode2,
 	waitForPluginActive,
 } from "../../src/opencode2-runner/spawn";
+import { repeatIfDayChanged } from "../../src/day-change";
 import { cleanupE2ETempDir, createE2ETempDir } from "../../src/temp-dir";
 
 const WINDOW = 60_000;
@@ -50,6 +51,9 @@ const MARKERS = [
 	"JULIET",
 ];
 const MISSING_RAW = ["Original-BRAVO", "Original-DELTA"];
+// A scenario takes a few seconds on CI's OpenCode 2 versions. A run repeated
+// after midnight takes about twice as long, still far inside this limit.
+const SCENARIO_TIMEOUT = 120_000;
 
 interface Summary {
 	sequence: number;
@@ -125,7 +129,7 @@ async function callStatusRpc(
 	return (await response.json()) as StatusDetail;
 }
 
-test.each([
+const SCENARIOS = [
 	"healthy and stale fork bytes",
 	"straddling summary keeps copied raw messages",
 	"rejected live coverage restores raw messages beyond stored ordinals",
@@ -134,7 +138,13 @@ test.each([
 	"converted gap remains valid in the fork and its descendant",
 	"an accepted gap still stops the prefix when its copied row differs",
 	"one-sided and neighbouring coverage protects the wire",
-] as const)("OpenCode 2: %s", async (scenario) => {
+] as const;
+
+/**
+ * Runs one scenario from scratch: its own throwaway root, host and sessions,
+ * all removed at the end, so a second run starts clean.
+ */
+async function runScenario(scenario: (typeof SCENARIOS)[number]) {
 	const fixture = isolation(createE2ETempDir("mc-issue-968-"));
 	const source = join(
 		required(fixture.env.XDG_DATA_HOME),
@@ -863,4 +873,15 @@ test.each([
 		await host?.stop();
 		cleanupE2ETempDir(fixture.root);
 	}
-}, 120_000);
+}
+
+// Every scenario first builds a 20-row parent, counted by rows that include
+// "system", and two scenarios compare the full request bytes of two forks.
+// OpenCode 2 stores a "Today's date is now" system row and sends it on the
+// first request of a new day, so midnight during a run shifts the parent's
+// rows or enters one compared request only. Such a run is repeated once.
+test.each([...SCENARIOS])(
+	"OpenCode 2: %s",
+	(scenario) => repeatIfDayChanged(() => runScenario(scenario)),
+	SCENARIO_TIMEOUT,
+);

@@ -122,7 +122,7 @@ windows-sys = { version = "=0.61.2", default-features = false, features = ["Win3
 
 [dev-dependencies]
 cortexkit-log-manifest = "=0.3.1"
-cortexkit-role-tool-provider-conformance = "=0.15.18"
+cortexkit-role-tool-provider-conformance = "=0.15.24"
 rusqlite = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["test-util"] }
 # The contract's published vectors, for the participant's own tests.

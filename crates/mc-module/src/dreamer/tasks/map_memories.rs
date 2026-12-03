@@ -526,6 +526,16 @@ impl Checkout {
         terms: &[String],
         extensions: &[String],
     ) -> Option<Vec<(String, String)>> {
+        self.search_with_limits(terms, extensions, SEARCH_TIMEOUT, SEARCH_MAX_OUTPUT)
+    }
+
+    fn search_with_limits(
+        &self,
+        terms: &[String],
+        extensions: &[String],
+        timeout: Duration,
+        max_output: usize,
+    ) -> Option<Vec<(String, String)>> {
         let mut args: Vec<String> = [
             "-c",
             "core.quotePath=false",
@@ -545,7 +555,7 @@ impl Checkout {
         args.push("--".into());
         args.extend(extensions.iter().map(|ext| format!("*.{ext}")));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let output = match run_git(&self.root, &args, SEARCH_TIMEOUT, SEARCH_MAX_OUTPUT) {
+        let output = match run_git(&self.root, &args, timeout, max_output) {
             Ok(output) => output,
             // `git grep` exits 1 when nothing matched.
             Err(GitError::Exit(1)) => Vec::new(),
@@ -593,6 +603,11 @@ fn run_git(
     timeout: Duration,
     max_output: usize,
 ) -> Result<Vec<u8>, GitError> {
+    // An exhausted budget must not depend on whether git can finish before
+    // its first status check.
+    if timeout.is_zero() {
+        return Err(GitError::TimedOut);
+    }
     let mut command = Command::new("git");
     command
         .args(args)

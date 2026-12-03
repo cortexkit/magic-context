@@ -208,7 +208,9 @@ impl Replica {
     }
 
     /// `sessions.page {project, harness?, preset?, cursor?, limit?}`: the
-    /// project's sessions the module compacts, newest activity first.
+    /// project's sessions the module compacts, newest activity first. Each
+    /// row carries `note_count`, the session's live notes
+    /// ([`Self::note_counts`]).
     pub(super) fn sessions_page(&mut self, p: &Map<String, Value>) -> Result<Value, Refusal> {
         let project = string(p, "project")?;
         let harness = pages::optional(p, "harness")?;
@@ -251,26 +253,128 @@ impl Replica {
                 .then_with(|| b.1.harness.cmp(&a.1.harness))
                 .then_with(|| b.1.session.cmp(&a.1.session))
         });
-        let mut page = Page::new(limit);
-        for (sort, key, preset, at) in rows {
-            let sort_key = vec![
+        let sort_key = |sort: i64, key: &SessionRef| {
+            vec![
                 Sql::Integer(sort),
                 Sql::Text(key.runner.clone()),
                 Sql::Text(key.harness.clone()),
                 Sql::Text(key.session.clone()),
-            ];
-            if let Some(after) = &after {
-                if !descending_after(&sort_key, after) {
-                    continue;
-                }
-            }
-            let mut row = json!({"session": key, "preset": preset});
+            ]
+        };
+        // The rows after the cursor, and one more that tells the page there
+        // is a next one. Their note counts are read before the page is
+        // filled, so each row is measured with its count; only a page cut
+        // short by the reply size limit (`REPLY_BUDGET`) shows fewer rows
+        // than were counted.
+        let candidates: Vec<_> = rows
+            .into_iter()
+            .filter(|(sort, key, _, _)| {
+                after
+                    .as_ref()
+                    .is_none_or(|after| descending_after(&sort_key(*sort, key), after))
+            })
+            .take(limit + 1)
+            .collect();
+        let shown: Vec<&SessionRef> = candidates
+            .iter()
+            .take(limit)
+            .map(|(_, key, _, _)| key)
+            .collect();
+        let counts = self.note_counts(project, &shown)?;
+        let mut page = Page::new(limit);
+        for (sort, key, preset, at) in candidates {
+            let note_count = counts
+                .get(&(key.harness.clone(), key.session.clone()))
+                .copied()
+                .unwrap_or(0);
+            let cursor_key = sort_key(sort, &key);
+            let mut row = json!({"session": key, "preset": preset, "note_count": note_count});
             pages::put(&mut row, "last_activity_at", at.map(Value::from));
-            if !page.push(row, sort_key)? {
+            if !page.push(row, cursor_key)? {
                 break;
             }
         }
         Ok(page.finish(&keyset, "sessions"))
+    }
+
+    /// The notes `notes.page` lists for `project` before any filter the
+    /// caller names, as a `WHERE` condition and its binds: the project's
+    /// notes, without the session notes of a session a move holds. Those
+    /// moved with their session, and the copy kept here only lets a move
+    /// back find them unchanged; a read naming that session is refused.
+    ///
+    /// `by_session` is for a read that names its sessions: it keeps SQLite
+    /// off the project index (`idx_notes_project_status`), so the read finds
+    /// the named sessions' notes through the session index
+    /// (`idx_notes_session_status`) instead of walking every note of the
+    /// project. Without table statistics SQLite would otherwise take the
+    /// project index for any read naming more than one session.
+    fn listed_notes(&self, project: &str, by_session: bool) -> (String, Vec<Sql>) {
+        let mut sql = String::from(if by_session {
+            "+project_path = ?"
+        } else {
+            "project_path = ?"
+        });
+        let mut binds: Vec<Sql> = vec![Sql::Text(project.into())];
+        let held = self
+            .apps
+            .attached
+            .as_ref()
+            .map(|attached| attached.gate.held_sessions());
+        match held {
+            None => {}
+            Some(None) => sql.push_str(" AND type IS NOT 'session'"),
+            Some(Some(held)) if held.is_empty() => {}
+            Some(Some(held)) => {
+                sql.push_str(
+                    " AND NOT (type = 'session' AND EXISTS (
+                         SELECT 1 FROM json_each(?) held
+                          WHERE json_extract(held.value, '$[0]') IN ('', notes.harness)
+                            AND json_extract(held.value, '$[1]') = notes.session_id))",
+                );
+                binds.push(Sql::Text(json!(held).to_string()));
+            }
+        }
+        (sql, binds)
+    }
+
+    /// How many live notes (any status but `dismissed`) `notes.page` lists
+    /// for each of `sessions` in `project` with `type: "session"`, keyed by
+    /// harness and id: notes are kept without the runner, so two runners of
+    /// one conversation share a count. One statement for the whole page, so
+    /// every count comes from one read of the store, found through the
+    /// session index for exactly these sessions. Smart notes belong to the
+    /// project, not to a session, and are not counted.
+    pub(super) fn note_counts(
+        &self,
+        project: &str,
+        sessions: &[&SessionRef],
+    ) -> Result<HashMap<(String, String), i64>, Refusal> {
+        if sessions.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let conn = self.context.as_ref().ok_or_else(pages::store_unavailable)?;
+        let ids: BTreeSet<&str> = sessions.iter().map(|key| key.session.as_str()).collect();
+        let (listed, mut binds) = self.listed_notes(project, true);
+        // `+type` keeps SQLite off the type index as `listed_notes` keeps it
+        // off the project index: every session note has this type.
+        let sql = format!(
+            "SELECT harness, session_id, COUNT(*) FROM notes
+              WHERE {listed} AND +type = 'session' AND status IS NOT 'dismissed'
+                AND session_id IN ({})
+              GROUP BY harness, session_id",
+            vec!["?"; ids.len()].join(", ")
+        );
+        binds.extend(ids.into_iter().map(|id| Sql::Text(id.into())));
+        conn.prepare(&sql)
+            .and_then(|mut statement| {
+                statement
+                    .query_map(rusqlite::params_from_iter(binds), |row| {
+                        Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
+                    })?
+                    .collect()
+            })
+            .map_err(pages::store_error)
     }
 
     /// The runner of the one session the module knows with this harness
@@ -316,12 +420,12 @@ impl Replica {
         let conn = self.context.as_ref().ok_or_else(pages::store_unavailable)?;
         // Every filter narrows the project's notes; the project index (or the
         // session index, when a session is named) finds them.
-        let mut sql = String::from(
+        let (listed, mut binds) = self.listed_notes(project, false);
+        let mut sql = format!(
             "SELECT id, type, status, content, created_at, updated_at, harness, session_id,
                     surface_condition, ready_reason
-               FROM notes WHERE project_path = ?",
+               FROM notes WHERE {listed}"
         );
-        let mut binds: Vec<Sql> = vec![Sql::Text(project.into())];
         if let Some(session) = &session {
             sql.push_str(" AND session_id = ? AND harness = ?");
             binds.push(Sql::Text(session.session.clone()));
@@ -334,28 +438,6 @@ impl Replica {
         if let Some(status) = status {
             sql.push_str(" AND status = ?");
             binds.push(Sql::Text(status.into()));
-        }
-        // A session note of a session a move holds is left out, as a read
-        // naming that session is refused: the session's notes moved with it,
-        // and the copy kept here only lets a move back find it unchanged.
-        let held = self
-            .apps
-            .attached
-            .as_ref()
-            .map(|attached| attached.gate.held_sessions());
-        match held {
-            None => {}
-            Some(None) => sql.push_str(" AND type IS NOT 'session'"),
-            Some(Some(held)) if held.is_empty() => {}
-            Some(Some(held)) => {
-                sql.push_str(
-                    " AND NOT (type = 'session' AND EXISTS (
-                         SELECT 1 FROM json_each(?) held
-                          WHERE json_extract(held.value, '$[0]') IN ('', notes.harness)
-                            AND json_extract(held.value, '$[1]') = notes.session_id))",
-                );
-                binds.push(Sql::Text(json!(held).to_string()));
-            }
         }
         if let Some(after) = after {
             sql.push_str(" AND (updated_at < ? OR (updated_at = ? AND id < ?))");

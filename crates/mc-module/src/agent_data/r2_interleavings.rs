@@ -1,8 +1,10 @@
 use super::*;
 use crate::agent_data::moved::{Install, NOT_MOVED};
 use std::future::{poll_fn, Future};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const PLAIN: &str = "f0e1d2c3b4a5968778695a4b3c2d1e0f";
 
@@ -41,8 +43,98 @@ async fn competitor(a: &Machine, which: &str) {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r2_g3_interleave_at_every_point() {
+struct ObservedCall {
+    plan: Arc<Plan>,
+    started: AtomicBool,
+    finished: AtomicBool,
+}
+
+impl ObservedCall {
+    fn new(plan: Arc<Plan>) -> Self {
+        Self {
+            plan,
+            started: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        }
+    }
+
+    async fn run<T>(&self, call: impl Future<Output = T>) -> T {
+        self.started.store(true, Ordering::Relaxed);
+        let reply = crash::PLAN.scope(Arc::clone(&self.plan), call).await;
+        self.finished.store(true, Ordering::Relaxed);
+        reply
+    }
+
+    fn progress(&self) -> String {
+        let state = if self.finished.load(Ordering::Relaxed) {
+            "finished"
+        } else if self.started.load(Ordering::Relaxed) {
+            "pending"
+        } else {
+            "not started"
+        };
+        let point = self.plan.last_point();
+        format!(
+            "{state}, last point: {}",
+            point.as_deref().unwrap_or("none available")
+        )
+    }
+}
+
+struct Interleaving {
+    phase: &'static str,
+    point: String,
+    occurrence: usize,
+    other: &'static str,
+    started: Instant,
+    original: ObservedCall,
+    competitor: ObservedCall,
+}
+
+impl Interleaving {
+    fn timed_out(&self, clock: &str) -> ! {
+        panic!(
+            "{} {} with {} timed out ({clock} clock, occurrence {}, real elapsed {:?}): original [{}]; competitor [{}]",
+            self.phase,
+            self.point,
+            self.other,
+            self.occurrence,
+            self.started.elapsed(),
+            self.original.progress(),
+            self.competitor.progress(),
+        )
+    }
+}
+
+type Started = (Arc<Interleaving>, mpsc::Receiver<()>);
+
+#[test]
+fn r2_g3_interleave_at_every_point() {
+    let (started, watchdog) = mpsc::channel::<Started>();
+    let worker = std::thread::spawn(move || {
+        // The virtual deadline catches async stalls without charging for
+        // disk speed. Tokio inhibits auto-advance during spawn_blocking work.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(interleave_at_every_point(started));
+    });
+    // Keep the real deadline off the runtime thread so a blocked store call
+    // cannot stop the watchdog or make it wait for runtime shutdown.
+    while let Ok((case, finished)) = watchdog.recv() {
+        let remaining = Duration::from_secs(5 * 60).saturating_sub(case.started.elapsed());
+        if finished.recv_timeout(remaining) == Err(mpsc::RecvTimeoutError::Timeout) {
+            case.timed_out("real");
+        }
+    }
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn interleave_at_every_point(started: mpsc::Sender<Started>) {
     let before_import = closed().await.into_image().await;
     let probe = before_import.machine();
     let plan = Plan::record();
@@ -78,8 +170,19 @@ async fn r2_g3_interleave_at_every_point() {
                 }
                 let a = image.machine();
                 let plan = Plan::at(point, occurrence, Mode::Pause);
+                let case = Arc::new(Interleaving {
+                    phase,
+                    point: point.clone(),
+                    occurrence,
+                    other,
+                    started: Instant::now(),
+                    original: ObservedCall::new(Arc::clone(&plan)),
+                    competitor: ObservedCall::new(Plan::observe()),
+                });
+                let (finished, completion) = mpsc::channel();
+                started.send((Arc::clone(&case), completion)).unwrap();
                 let reply = tokio::time::timeout(Duration::from_secs(30), async {
-                    let op = crash::PLAN.scope(Arc::clone(&plan), a.restore(phase, RESTORE, Some(ARCHIVED), &["s1"]));
+                    let op = case.original.run(a.restore(phase, RESTORE, Some(ARCHIVED), &["s1"]));
                     tokio::pin!(op);
                     let finished = tokio::select! {
                         biased;
@@ -89,7 +192,7 @@ async fn r2_g3_interleave_at_every_point() {
                             Some(reply)
                         }
                     };
-                    let next = competitor(&a, other);
+                    let next = case.competitor.run(competitor(&a, other));
                     tokio::pin!(next);
                     if other == "recover" && phase == "activate" {
                         // Poll recovery while the original call holds the cut.
@@ -106,7 +209,8 @@ async fn r2_g3_interleave_at_every_point() {
                     }
                 })
                 .await
-                .unwrap_or_else(|_| panic!("{phase} {point} with {other} timed out"));
+                .unwrap_or_else(|_| case.timed_out("virtual"));
+                drop(finished);
                 if phase == "import" && reply.is_ok() {
                     let _ = a
                         .restore("activate", RESTORE, Some(ARCHIVED), &["s1"])

@@ -65,7 +65,7 @@ test("review: another session evicting capture must not erase frozen effort cont
     const cache = nativeFoldCache(db, { maxSessionBytes: 16 * 1024 * 1024, maxSessions: 1 });
     const replay = new NativeFoldReplay(cache, () => reader, storage, { protocol: 3 });
     try {
-        await replay.capture(draft, [...raw, effort]);
+        await replay.capture(draft, [...raw, effort], reader.hostIdentity());
         expect(JSON.parse(cache.tail("s")!.data).replay.controls).toHaveLength(1);
         await cache.saveTail("other-session", "{}", []);
         expect(cache.tail("s")).toBeUndefined();
@@ -84,7 +84,10 @@ test("review: another session evicting capture must not erase frozen effort cont
             protocol: 3,
         });
         expect(await cold.admits("s", cut, reader)).toBe(true);
-        expect(await cold.restore("s", cut, "p/m")).toEqual([...raw, effort]);
+        expect(await cold.restore("s", cut, "p/m", reader.hostIdentity())).toEqual([
+            ...raw,
+            effort,
+        ]);
     } finally {
         db.close();
     }

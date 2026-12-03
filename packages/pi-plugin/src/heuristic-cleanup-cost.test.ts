@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
+import { getTagsBySession } from "@magic-context/core/features/magic-context/storage";
 import { getNativeReplayState } from "@magic-context/core/features/magic-context/storage-native-replay";
 import {
 	clearSessionMetaFixtureFault,
@@ -32,30 +33,55 @@ describe("heuristic cleanup cost", () => {
 		rmSync(fixture.root, { recursive: true, force: true });
 	}, 30_000);
 
-	it("preserves baseline served bytes, every tag row and the frozen replay envelope", () => {
+	it("preserves baseline served bytes and every tag row, and records removals only for the dropped calls", () => {
 		expect(fixture.result.droppedTools).toBe(48);
 		expect(fixture.result.droppedInjections).toBe(10);
 		expect(fixture.result.deduplicatedTools).toBe(0);
 		// Captured from the unoptimized implementation on this same synthetic
-		// fixture, not derived from the current algorithm's expected output.
+		// fixture, not derived from the current algorithm's expected output. The
+		// replay envelope was recaptured when measuring stopped recording
+		// removals for the 82 measured calls the drop keeps; it now holds the
+		// historic inputs plus a removal for each of the 48 dropped calls.
 		expect(fixture.hashes).toEqual({
 			wire: "dababe9fb0e5588781555ed7f6728e316572d12fc4edb9867b86fa16adb066b4",
 			tags: "cdbc566f2e0f69db95dfa9b78f45d7b8e49298bb31936497ee27515a3efff284",
 			replay:
-				"51977c05a45a936d134559ddf733eb3af8c09ee9c9a07e2dafb6e2bdd767b03c",
+				"c8704fba55ab40617196ff179633a234e7d147ce291c7acb4dd24c314a31dec5",
 		});
+		const recorded = Object.entries(
+			(
+				JSON.parse(fixture.replayDocument) as {
+					piNative: { toolInputs: Record<string, string> };
+				}
+			).piNative.toolInputs,
+		).flatMap(([id, input]) =>
+			input === NATIVE_TOOL_REMOVAL_MARKER ? [id] : [],
+		);
+		const dropped = (
+			JSON.parse(fixture.tagState) as {
+				type: string;
+				status: string;
+				messageId: string;
+			}[]
+		).flatMap((tag) =>
+			tag.type === "tool" && tag.status === "dropped" ? [tag.messageId] : [],
+		);
+		expect(recorded.sort()).toEqual(dropped.sort());
+		expect(recorded).toHaveLength(48);
 	});
 
-	it("merges native removal markers once before measuring 130 visible tool arcs", () => {
+	it("merges native removal markers once after measuring 130 visible tool arcs", () => {
 		expect(fixture.steps.nativeDocumentWrites?.calls).toBe(1);
 		expect(fixture.steps.measureReclaim?.calls).toBe(130);
 		expect(fixture.steps.dropTargets?.calls).toBe(48);
 		expect(fixture.autocommitDocumentWrites).toBe(0);
 		expect(fixture.nativeChunkWrites).toBeGreaterThan(0);
-		// Each of the 48 tool decisions commits before touching the transcript;
-		// native-marker preparation and injection cleanup each commit once.
-		// Cold snapshot reads add read-only transactions, not commits that persist decisions.
-		expect(fixture.transactions - fixture.readTransactions).toBe(50);
+		// Cleanup runs in one write transaction, as in the context handler. Each
+		// of the 48 tool decisions and the injection cleanup commit a savepoint
+		// before touching the transcript. The normalized native document adds one
+		// savepoint when the batch flushes its removal markers.
+		expect(fixture.transactions - fixture.readTransactions).toBe(1);
+		expect(fixture.savepoints).toBe(50);
 		// The full snapshot is shared with Channel-1 accounting. Heuristics do
 		// not re-read it for each tool or perform any per-drop tag query.
 		expect(fixture.steps.tagQueries?.calls).toBe(1);
@@ -100,7 +126,7 @@ describe("heuristic cleanup cost", () => {
 		}
 	});
 
-	it("wires bulk marker preparation into the Pi context execute pass", async () => {
+	it("records no removal in the Pi context execute pass for the calls the emergency drop measures but keeps", async () => {
 		const db = createTestDb();
 		const fake = createFakePi();
 		const sessionId = "cost-context-wiring";
@@ -108,6 +134,9 @@ describe("heuristic cleanup cost", () => {
 			nativeReplayState,
 			"preparePiToolRemovalMeasurements",
 		);
+		// Each measured call asks whether it could be removed; this shows the
+		// emergency measurement ran over all 22 calls on this pass.
+		const probe = spyOn(nativeReplayState, "probePiToolRemoval");
 		try {
 			registerPiContextHandler(fake.pi as never, {
 				db,
@@ -150,13 +179,23 @@ describe("heuristic cleanup cost", () => {
 					contextWindow: 100_000,
 				}),
 			} as never);
-			expect(prepare).toHaveBeenCalledTimes(1);
-			expect(prepare.mock.calls[0]?.[0].callIds).toEqual(
-				Array.from({ length: 22 }, (_, i) => `call-${i}`),
+			// The emergency drop measures all 22 calls here and drops none of them.
+			// Only a call the drop chooses records its removal.
+			expect(new Set(probe.mock.calls.map(([args]) => args.callId))).toEqual(
+				new Set(Array.from({ length: 22 }, (_, i) => `call-${i}`)),
 			);
-			expect(getNativeReplayState(db, sessionId).toolInputs.size).toBe(22);
+			expect(prepare).not.toHaveBeenCalled();
+			const dropped = getTagsBySession(db, sessionId)
+				.filter((tag) => tag.type === "tool" && tag.status === "dropped")
+				.map((tag) => tag.messageId)
+				.sort();
+			expect(dropped).toEqual([]);
+			expect(
+				[...getNativeReplayState(db, sessionId).toolInputs.keys()].sort(),
+			).toEqual(dropped);
 		} finally {
 			prepare.mockRestore();
+			probe.mockRestore();
 			clearContextHandlerSession(sessionId);
 			db.close();
 		}

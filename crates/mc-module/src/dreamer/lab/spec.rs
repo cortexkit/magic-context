@@ -3,7 +3,8 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use cortexkit_role_llm_runner::service_tier::{parse_request, ServiceTier};
+use serde::{Deserialize, Deserializer};
 
 const MAX_SPEC: usize = 1024 * 1024;
 const MAX_CONTEXT: usize = 2 * 1024 * 1024;
@@ -29,6 +30,9 @@ pub(super) struct Spec {
     /// workspace memories created later than its key, distinct from that
     /// memory's `twins` and `related` entries.
     pub newer: Option<BTreeMap<i64, Vec<i64>>>,
+    /// Ordered observations about other project or workspace memories, keyed
+    /// by judged memory id. Requires `twins`, which may be empty.
+    pub findings: Option<BTreeMap<i64, Vec<Finding>>>,
     pub history_sessions: Option<Vec<String>>,
     pub persona_dir: PathBuf,
     pub context_files: Vec<ContextFile>,
@@ -42,6 +46,8 @@ pub(super) struct Spec {
     pub rerank: bool,
     pub relevance_floor: Option<f64>,
     pub route: Option<Route>,
+    #[serde(default, deserialize_with = "service_tier")]
+    pub service_tier: Option<ServiceTier>,
     /// The most model steps the session takes. A spec leaves it out to run
     /// with no step limit: a session cut at a count has read for nothing,
     /// and a test must show what a session costs when it finishes.
@@ -50,6 +56,15 @@ pub(super) struct Spec {
     #[serde(default = "default_deadline_minutes")]
     pub deadline_minutes: u64,
     pub out_dir: PathBuf,
+}
+
+fn service_tier<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ServiceTier>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    parse_request(value.as_ref()).map_err(|_| {
+        serde::de::Error::custom("service_tier must be one of standard, fast, ultrafast")
+    })
 }
 
 /// The runner's plan needs a number, so this is one no session reaches.
@@ -77,6 +92,22 @@ pub(super) enum Tool {
     HistorySearch,
     HistoryRead,
     Submit,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Finding {
+    pub id: i64,
+    kind: serde_json::Value,
+    pub clause: String,
+}
+
+impl Finding {
+    pub(super) fn kind(&self) -> Option<&str> {
+        self.kind
+            .as_str()
+            .filter(|kind| matches!(*kind, "same" | "replaces" | "contradicts"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -178,6 +209,7 @@ impl Spec {
             }
         }
         spec.validate_newer(&judged)?;
+        spec.validate_findings(&judged)?;
         if spec.context_files.len() > 64 {
             return Err("context_files may contain at most 64 files".into());
         }
@@ -277,6 +309,48 @@ impl Spec {
                 {
                     return Err(format!(
                         "memory {id} lists memory {duplicate} in both {list} and newer"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_findings(&self, judged: &BTreeSet<i64>) -> Result<(), String> {
+        let Some(findings) = &self.findings else {
+            return Ok(());
+        };
+        if self.twins.is_none() {
+            return Err("findings requires twins".into());
+        }
+        for (parent, findings) in findings {
+            if !judged.contains(parent) {
+                return Err(format!("findings: memory {parent} is not in memory_ids"));
+            }
+            if findings.len() > 8 {
+                return Err(format!(
+                    "findings: memory {parent} lists {} findings (at most 8)",
+                    findings.len()
+                ));
+            }
+            let mut seen = BTreeSet::new();
+            for finding in findings {
+                let id = finding.id;
+                if id == *parent {
+                    return Err(format!("findings: memory {parent} cannot list itself"));
+                }
+                if !seen.insert(id) {
+                    return Err(format!("findings: memory {parent} lists memory {id} twice"));
+                }
+                if finding.kind().is_none() {
+                    return Err(format!(
+                        "findings: memory {parent} lists memory {id} with kind {}; expected same, replaces or contradicts",
+                        finding.kind
+                    ));
+                }
+                if finding.clause.trim().chars().count() > 200 {
+                    return Err(format!(
+                        "findings: memory {parent} lists memory {id} with a clause longer than 200 characters"
                     ));
                 }
             }
