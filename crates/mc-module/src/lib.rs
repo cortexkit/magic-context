@@ -149,6 +149,7 @@ mod thalamus_media_samples_tests;
 pub mod thread_protection;
 #[cfg(test)]
 mod thread_protection_tests;
+mod tls;
 pub mod tokens;
 mod tool_output;
 pub mod tool_timing;

@@ -104,6 +104,7 @@ impl Server {
     /// A JetStream context in the hub's domain, on a connection of its own
     /// that reconnects for as long as it is needed.
     async fn hub(&self) -> jetstream::Context {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let client = async_nats::ConnectOptions::new()
             .retry_on_initial_connect()
             .connect(self.url())
