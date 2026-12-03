@@ -309,7 +309,8 @@ interface ReaderConnection {
 
 function fileIdentity(path: string): string {
     const stat = statSync(path);
-    return `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
+    // A remount can change the device number without replacing the file.
+    return `${stat.ino}:${stat.birthtimeMs}`;
 }
 
 function openConfirmed(path: string, identity: string): Database | undefined {
@@ -529,7 +530,7 @@ export class V2StoreReader {
     }
 
     /** Identifies the database file as checked at connection open: the
-     * machine's host name, the resolved path, and the file's device, inode and
+     * machine's host name, the resolved path, and the file's inode and
      * creation time recorded when the connection was opened.
      * If OpenCode's database file is later replaced (for example a new file moved
      * over the same path), a connection opened earlier keeps reading the old file.

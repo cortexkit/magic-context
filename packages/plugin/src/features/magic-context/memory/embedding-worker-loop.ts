@@ -3,6 +3,12 @@ import type { LocalEmbeddingNativeMemoryStats } from "./embedding-local";
 
 /** Sent by the client to ask the worker to finish its current inference and exit. */
 export type EmbeddingWorkerStopRequest = { stop: true };
+/**
+ * Sent by the client when a caller gave up on request `cancel`. The worker skips
+ * that request if it has not started, and starts no further batch of it if it is
+ * running. It never stops the worker, and an id the worker does not hold is ignored.
+ */
+export type EmbeddingWorkerCancelRequest = { cancel: number };
 
 /**
  * Sent by the worker while it stops. `stopping` answers the stop request as soon
@@ -44,7 +50,7 @@ export interface EmbeddingWorkerPort {
 }
 
 export interface EmbeddingWorkerLoopOptions {
-    /** Texts per inference call; a stop request is honoured between calls. */
+    /** Texts per inference call; stopping and cancellation are honoured between calls. */
     batchSize: number;
     stats?: () => LocalEmbeddingNativeMemoryStats | undefined;
     /** Ends the worker once the model is released and `stopped` is posted. */
@@ -71,29 +77,36 @@ export function serveEmbeddingWorker(
     const now = options.now ?? (() => performance.now());
     // Transformers pipelines and output buffers cannot safely run concurrently.
     let queue = Promise.resolve();
+    const requests = new Map<number, boolean>();
     let stopping = false;
     let busySince: number | null = null;
 
     const refuse = (id: number) =>
         port.postMessage({ id, loaded: false, error: EMBEDDING_WORKER_STOPPING_ERROR });
 
+    // The caller has already rejected; the reply clears the client's dispatch record.
+    const acknowledgeCancel = (id: number) => port.postMessage({ id, loaded: false });
+
     const handle = async (request: { id: number; texts?: string[] }) => {
-        if (stopping) return refuse(request.id);
-        busySince = now();
+        const { id } = request;
+        const cancelled = () => requests.get(id) === true;
         try {
+            if (stopping) return refuse(id);
+            if (cancelled()) return acknowledgeCancel(id);
+            busySince = now();
             const loaded = await model.initialize();
             let vectors: (Float32Array | null)[] | undefined;
             if (loaded && request.texts) {
                 vectors = [];
-                // Bounded batches limit temporary model allocations and give a
-                // stop request a point at which no inference is running.
+                // Bounded batches limit temporary model allocations and give control
+                // messages a point at which no inference is running.
                 for (let offset = 0; offset < request.texts.length; offset += options.batchSize) {
-                    // Awaiting the previous batch only runs microtasks; a stop request
-                    // sent during it waits in the message queue. One macrotask turn
-                    // lets it be read before the next batch starts. A single-batch
-                    // request never pays for this.
+                    // Awaiting the previous batch only runs microtasks; stop and cancel
+                    // messages wait in the message queue. One macrotask turn lets them
+                    // be read before the next batch starts.
                     if (offset > 0) await new Promise<void>((resolve) => setImmediate(resolve));
                     if (stopping) throw new Error(EMBEDDING_WORKER_STOPPING_ERROR);
+                    if (cancelled()) return acknowledgeCancel(id);
                     vectors.push(
                         ...(await model.embedBatch(
                             request.texts.slice(offset, offset + options.batchSize),
@@ -101,9 +114,10 @@ export function serveEmbeddingWorker(
                     );
                 }
             }
+            if (cancelled()) return acknowledgeCancel(id);
             port.postMessage(
                 {
-                    id: request.id,
+                    id,
                     loaded,
                     vectors,
                     failure: model.getLastFailureReason(),
@@ -112,8 +126,10 @@ export function serveEmbeddingWorker(
                 vectors?.flatMap((vector) => (vector ? [vector.buffer as ArrayBuffer] : [])) ?? [],
             );
         } catch (error) {
-            port.postMessage({ id: request.id, loaded: false, error: String(error) });
+            if (cancelled()) return acknowledgeCancel(id);
+            port.postMessage({ id, loaded: false, error: String(error) });
         } finally {
+            requests.delete(id);
             busySince = null;
         }
     };
@@ -146,9 +162,15 @@ export function serveEmbeddingWorker(
             if (!stopping) void stop();
             return;
         }
+        const cancel = (message as Partial<EmbeddingWorkerCancelRequest>)?.cancel;
+        if (typeof cancel === "number") {
+            if (requests.has(cancel)) requests.set(cancel, true);
+            return;
+        }
         const request = message as { id: number; texts?: string[] };
         // A request that arrives after the stop request never starts.
         if (stopping) return refuse(request.id);
+        requests.set(request.id, false);
         queue = queue.then(() => handle(request));
     });
 }

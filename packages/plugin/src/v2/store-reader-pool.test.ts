@@ -255,6 +255,47 @@ test("two replacements during open fail acquisition without publishing a connect
     }
 });
 
+for (const field of ["dev", "ino", "birthtimeMs"] as const) {
+    test(`pooled and standalone readers agree after only ${field} changes`, () => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-reader-identity-"));
+        const path = join(root, "store.db");
+        fixture(path).close();
+        const pool = new V2StoreReaderPool();
+        const stat = fs.statSync;
+        const spy = spyOn(fs, "statSync");
+        try {
+            const first = pool.open(path);
+            const original = first.hostIdentity();
+            first.close();
+            const before = getV2StoreReaderDebugCounters().readersOpened;
+            spy.mockImplementation((...args) => {
+                const result = stat(...args);
+                if (args[0] === path && result && typeof result[field] === "number") {
+                    result[field] += 1;
+                }
+                return result;
+            });
+
+            const pooled = pool.open(path);
+            const pooledIdentity = pooled.hostIdentity();
+            pooled.close();
+            const poolOpens = getV2StoreReaderDebugCounters().readersOpened - before;
+
+            const standalone = new V2StoreReader(path);
+            const standaloneIdentity = standalone.hostIdentity();
+            standalone.close();
+
+            expect(pooledIdentity).toBe(standaloneIdentity);
+            expect(pooledIdentity === original).toBe(field === "dev");
+            expect(poolOpens).toBe(field === "dev" ? 0 : 1);
+        } finally {
+            spy.mockRestore();
+            pool.close();
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+}
+
 test("path stats: a pooled miss confirms twice, a hit checks once, and standalone confirms twice", () => {
     const root = createTestTempDirFromPath(join(tmpdir(), "mc-reader-stat-counts-"));
     const path = join(root, "store.db");

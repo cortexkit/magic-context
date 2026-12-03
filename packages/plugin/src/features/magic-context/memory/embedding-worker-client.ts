@@ -5,6 +5,7 @@ import { inRootAsyncContext } from "../../../shared/sqlite";
 import type { EmbeddingFailure } from "./embedding-failure";
 import type { LocalEmbeddingNativeMemoryStats } from "./embedding-local";
 import {
+    type EmbeddingWorkerCancelRequest,
     type EmbeddingWorkerStopRequest,
     isEmbeddingWorkerStopNotice,
 } from "./embedding-worker-loop";
@@ -61,8 +62,8 @@ type EmbeddingWorkerHandle = ChildProcess | Worker;
 type EmbeddingWorkerState = {
     /**
      * Requests sent to the worker that it has not answered yet, with their send
-     * time. A caller that gave up has left `pending`, but the worker still runs
-     * its request, so this, not `pending`, says whether the worker is busy.
+     * time. An aborted caller has left `pending`, but the worker may still be
+     * finishing its batch or waiting to acknowledge the cancellation.
      */
     dispatched: Map<number, number>;
     /** The worker's answer to a stop request, with the time it arrived here. */
@@ -329,6 +330,13 @@ export class EmbeddingWorkerClient {
                 this.pending.delete(id);
                 signal?.removeEventListener("abort", abort);
                 reject(new EmbeddingRequestAbortedError());
+                const request: EmbeddingWorkerCancelRequest = { cancel: id };
+                try {
+                    if (worker instanceof Worker) worker.postMessage(request);
+                    else if (worker.connected) worker.send(request, () => {});
+                } catch {
+                    // The caller has already settled; worker exit is handled separately.
+                }
                 if (this.pending.size === 0) {
                     worker.unref();
                     if (!(worker instanceof Worker)) worker.channel?.unref?.();
@@ -400,7 +408,7 @@ export class EmbeddingWorkerClient {
                 ? `pid ${process.pid}`
                 : `pid ${process.pid}, worker pid ${worker.pid ?? "unknown"}`;
         const startedAt = performance.now();
-        // Unanswered requests include those whose callers gave up: the worker still runs them.
+        // Unanswered requests may still be running even when their caller has aborted.
         const stopSince = busySince(state);
         // Keep the host's event loop alive while the worker finishes, on purpose:
         // a process that exits by itself while the worker is inside a native call

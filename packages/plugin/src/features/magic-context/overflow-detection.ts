@@ -404,6 +404,20 @@ export function isFable51ThinkingBindingModel(
     return /(?:^|[-_.])fable[-_.]?5[-_.]1(?:$|[-_.])/i.test(modelID);
 }
 
+// The colon in scheme:// belongs to the URL, not a field label.
+const PATH_LIKE_ERROR_RUN =
+    /^(?:(?![a-z][a-z\d+.-]*:\/\/)[a-z\d_.-]+[=:])?(?:[.~]?\\?\/|\.\.\/|\\\\|[a-z]:[\\/]|[a-z][a-z\d+.-]*:\/\/.)/i;
+
+function has413OverflowWord(message: string): boolean {
+    // Skip request-dump paths like raw-http-request=/logs/magic-context/request.json,
+    // but keep overflow words in compact JSON and prose like "context/prompt".
+    return message
+        .split(/[\s"'`,;()[\]{}<>]+/)
+        .some(
+            (run) => !PATH_LIKE_ERROR_RUN.test(run) && /(entity|payload|context|prompt)/i.test(run),
+        );
+}
+
 /**
  * Detect whether an error represents a provider-side context-overflow
  * rejection, and optionally extract the reported limit.
@@ -412,8 +426,7 @@ export function detectOverflow(error: unknown): OverflowDetection {
     const message = extractErrorMessage(error);
 
     // A 413 alone also covers non-context limits, such as image upload sizes.
-    const hasStatus413 =
-        /\b413\b/.test(message) && /(entity|payload|context|prompt)/i.test(message);
+    const hasStatus413 = /\b413\b/.test(message) && has413OverflowWord(message);
 
     const matched = OVERFLOW_PATTERNS.find((pattern) => pattern.test(message));
     if (!matched && !hasStatus413 && !hasColdRequestCode(error)) {

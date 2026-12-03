@@ -33,7 +33,7 @@ import {
     __setLocalEmbeddingPoolingForTests,
     preflightLocalEmbeddingPooling,
 } from "./memory/local-embedding-pooling";
-import { insertMemory } from "./memory/storage-memory";
+import { insertMemory, updateMemoryStatus } from "./memory/storage-memory";
 import {
     getStoredModelId,
     loadAllEmbeddings,
@@ -1097,6 +1097,40 @@ describe("project embedding registry", () => {
         expect(
             loadAllEmbeddings(db, projectIdentity, currentModelId(projectIdentity)).has(memory.id),
         ).toBe(true);
+    });
+
+    it("reports the same active and permanent memories that the embedder selects", async () => {
+        _setTestProviderFactoryForProject(() => new FakeEmbeddingProvider("model-a"));
+        const db = useTempDb();
+        const projectIdentity = "git:memory-coverage";
+        const [active, permanent, archived] = (["active", "permanent", "archived"] as const).map(
+            (status) =>
+                insertMemory(db, {
+                    projectPath: projectIdentity,
+                    category: "CONSTRAINTS",
+                    content: `A distinct ${status} memory.`,
+                }),
+        );
+        updateMemoryStatus(db, permanent.id, "permanent");
+        updateMemoryStatus(db, archived.id, "archived");
+        registerProjectEmbedding(
+            db,
+            projectIdentity,
+            localConfig("model-a"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/memory-coverage",
+        );
+        const coverage = () =>
+            getEmbeddingCoverageStatus(db, projectIdentity, "ses-coverage").memories;
+        const before = coverage();
+        const embedded = await embedUnembeddedMemoriesForProject(db, projectIdentity);
+
+        expect(embedded).toBe(2);
+        expect([
+            ...loadAllEmbeddings(db, projectIdentity, currentModelId(projectIdentity)).keys(),
+        ]).toEqual([active.id, permanent.id]);
+        expect(before).toEqual({ embedded: 0, total: embedded });
+        expect(coverage()).toEqual({ embedded, total: embedded });
     });
 
     it("skips stale sweep results when a memory changes before the batch save", async () => {

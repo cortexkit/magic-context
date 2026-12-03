@@ -479,6 +479,21 @@ export function turnOneOutcomeUnknown(
     );
 }
 
+/**
+ * True for the refusal a disposed plugin instance gives to a run it cancels
+ * (OpenCode 2 reloads the plugin on an update). It is a cancellation, not a
+ * failure of the model that was running.
+ */
+function isInstanceDisposal(
+    error: unknown,
+): error is HiddenCompletionRefusal & { code: "hidden_instance_disposed"; terminal: true } {
+    return (
+        error instanceof HiddenCompletionRefusal &&
+        error.terminal &&
+        error.code === "hidden_instance_disposed"
+    );
+}
+
 export async function runValidatedHistorianPass(args: {
     client: PluginContext["client"] | undefined;
     hiddenCompletionExecutor?: HiddenCompletionExecutor;
@@ -1127,6 +1142,7 @@ async function runHistorianPrompt(args: {
             } catch (error: unknown) {
                 hadUnsettledPrompt = true;
                 promptSettled = false;
+                if (isInstanceDisposal(error)) throw error;
                 const errorMsg = getErrorMessage(error);
                 shared.sessionLog(
                     parentSessionId,
@@ -1293,6 +1309,15 @@ async function runHistorianPrompt(args: {
             reportedProfile: profile ?? undefined,
         };
     } catch (modelError: unknown) {
+        if (isInstanceDisposal(modelError)) {
+            recordInvocation({ status: "aborted", error: modelError });
+            return {
+                ok: false,
+                error: modelError.message,
+                failureReason: modelError.code,
+                refusal: modelError,
+            };
+        }
         hiddenModelCooldowns.record(
             handle?.attemptedModel ?? toModelEntry(modelOverride)?.model,
             modelError,
@@ -1481,6 +1506,12 @@ async function runFallbackHistorianPass(args: {
                     error: fallbackRun.error ?? "Invalid turn one",
                     failureReason: "parse_failed",
                     reportedProfile: fallbackRun.reportedProfile,
+                };
+            if (fallbackRun.refusal?.terminal)
+                return {
+                    ok: false,
+                    error: fallbackRun.error ?? fallbackRun.refusal.message,
+                    failureReason: fallbackRun.failureReason ?? "provider_error",
                 };
             lastError = fallbackRun.error ?? lastError;
             lastFailureReason = fallbackRun.failureReason ?? "provider_error";

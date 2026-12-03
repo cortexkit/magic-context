@@ -15,6 +15,7 @@ import {
     scanRunnerFeed,
     type RunnerAlert,
     type RunnerHeads,
+    type RunnerMonitorState,
 } from "./cache-bust-runner-monitor";
 import {
     agentDeliverRequest,
@@ -663,6 +664,130 @@ test("historical rate break stays unreported until the next fresh sample wakes o
     await s.run();
     expect(s.alerts.filter((alert) => alert.class === "rate_break")).toHaveLength(1);
     expect(Object.values(s.state.rates)[0]!.episode).toBe(NOW - 1000);
+});
+
+function expiryPair(session: string, at: number, idle: number, read = 0): [RunnerFeedRow, RunnerFeedRow] {
+    const digests = { tools_digest: "tools-v1", system_digest: "system-v1" };
+    return [
+        { ...row(session, at - idle, 100_000, 0), ...digests, finished_at_ms: at - idle, cache_ttl_ms: HOUR },
+        { ...row(session, at, read, 100_000 - read), ...digests, started_at_ms: at, cause: "cache_expired" },
+    ];
+}
+
+const rateSamples = (state: RunnerMonitorState) => Object.values(state.rates)
+    .flatMap((rate) => Object.values(rate.buckets).flat());
+
+test("fully metered warm sends are not steps, baselines, or rate samples", async () => {
+    const at = NOW - 1000;
+    const [base, returned] = expiryPair("head", at, 6 * HOUR, 100_000);
+    const warmAt = at - 20 * MINUTE;
+    const warm = { ...row("head", warmAt, 350_000, 0), warm_up: true, finished_at_ms: warmAt };
+    const s = scan([base, warm, returned]);
+    await s.run();
+    expect((await s.run()).judged).toBe(1);
+    expect(Object.values(s.state.heads)[0]!.summary).toHaveLength(1);
+    expect(Object.values(s.state.heads)[0]!.summary[0]).toMatchObject({
+        step: returned.step_ref, healthy: true, idleGapMs: 6 * HOUR, previousTotal: 100_000,
+    });
+    expect(rateSamples(s.state)).toEqual([{ at, healthy: true }]);
+    const analysis = await analyzeRunnerFeed(source([base, warm, returned]), facts(), "head");
+    expect(analysis.map(({ row: item }) => item.step_ref)).toEqual([base.step_ref, returned.step_ref]);
+    expect(analysis[1]?.classification).toMatchObject({ healthy: true, idleGapMs: 6 * HOUR, previousTotal: 100_000 });
+});
+
+test("state keeps only the newest reading warm touch across scans and consumes it on the next step", async () => {
+    const at = NOW - 1000;
+    const [base, returned] = expiryPair("head", at, 6 * HOUR);
+    const old = scan([base]);
+    await old.run();
+    await old.run();
+    const saved = parseRunnerMonitorState(JSON.parse(JSON.stringify(old.state)));
+    const key = JSON.stringify([base.harness, base.session]);
+    expect(saved.heads[key]?.warmTouch).toBeUndefined();
+    const warm = (minutes: number, read = 100_000) => {
+        const when = at - minutes * MINUTE;
+        return { ...row("head", when, read, 0), warm_up: true, finished_at_ms: when, tools_digest: "tools-v1" };
+    };
+    const rows = [warm(200), warm(80), warm(15), warm(10, 0)];
+    const args = { ...old.args, state: saved, source: source(rows) };
+    await scanRunnerFeed(args);
+    expect((await scanRunnerFeed(args)).judged).toBe(0);
+    const restored = parseRunnerMonitorState(JSON.parse(JSON.stringify(saved)));
+    const head = restored.heads[key]!;
+    expect(head.warmTouch).toEqual({ finished_at_ms: at - 15 * MINUTE, cache_read: 100_000, tools_digest: "tools-v1" });
+    expect(head.last?.at).toBe(base.occurred_at_ms);
+    expect(Object.keys(head.seen)).toEqual([JSON.stringify([base.harness, base.step_ref])]);
+    expect(Object.keys(head.pending)).toHaveLength(0);
+    const next = { ...args, state: restored, source: source([{ ...returned, tools_digest: "tools-v2" }]) };
+    await scanRunnerFeed(next);
+    await scanRunnerFeed(next);
+    expect(head.summary[0]).toMatchObject({ class: "plan_changed", idleGapMs: 6 * HOUR });
+    expect(head.warmTouch).toBeUndefined();
+});
+
+test("an expiry with complete changed digests is still expiry but not a warming sample", async () => {
+    const at = NOW - 1000;
+    const idle = 348 * MINUTE;
+    const [base, returned] = expiryPair("head", at, idle);
+    const evidence = "cause=cache_expired (astrocyte); 20880000ms from the previous request's finish to this one's start exceeds its cache lifetime 3600000ms";
+    const cases = [
+        { rows: [base, { ...returned, system_digest: "system-v2" }], changed: "system digest" },
+        { rows: [base, { ...returned, tools_digest: "tools-v2" }], changed: "tools digest" },
+        { rows: [base, { ...returned, tools_digest: "tools-v2", system_digest: "system-v2" }], changed: "tools and system digests" },
+        { rows: [base, returned] },
+        { rows: [{ ...base, tools_digest: undefined }, { ...returned, system_digest: "system-v2" }] },
+    ];
+    for (const { rows, changed } of cases) {
+        const s = scan(rows);
+        await s.run();
+        await s.run();
+        const saved = parseRunnerMonitorState(JSON.parse(JSON.stringify(s.state)));
+        const observation = Object.values(saved.heads)[0]?.summary[0];
+        expect(observation?.class, changed ?? "not compared").toBe("expired");
+        expect(observation?.promptAlsoChanged).toBe(changed ? true : undefined);
+        expect(observation?.evidence).toBe(changed
+            ? `${evidence}; ${changed} also changed, so this request would have rewritten the cache even if a keep-warm send had kept it alive`
+            : evidence);
+        expect(rateSamples(saved)).toEqual(changed ? [] : [{ at, healthy: false, cold: { session: "head", idleMs: idle } }]);
+    }
+});
+
+for (const scenario of ["plan changes", "ambiguous expiry", "real expiry"]) {
+    test(`rate break fleet samples: ${scenario}`, async () => {
+        const ids = Array.from({ length: 19 }, (_, i) => `synthetic-fleet-${i}`);
+        const rows = ids.flatMap((id, i) => {
+            const historical = i < 10;
+            const at = historical ? NOW - 10 * HOUR + i * MINUTE : NOW - 20 * MINUTE + i * 1000;
+            const [base, returned] = expiryPair(id, at, 6 * HOUR, i < 9 || (i >= 10 && i < 14) ? 100_000 : 0);
+            if (i < 14 || i >= 18 || scenario === "real expiry") return [base, returned];
+            const changed = { ...returned, system_digest: "system-v2" };
+            if (scenario === "ambiguous expiry") return [base, changed];
+            const warmAt = at - 20 * MINUTE;
+            return [base, { ...row(id, warmAt, 100_000, 0), warm_up: true, finished_at_ms: warmAt }, changed];
+        });
+        const s = scan(rows, facts(ids));
+        await s.run();
+        await s.run();
+        const alert = s.alerts.find((notice) => notice.class === "rate_break");
+        expect(alert !== undefined, scenario).toBe(scenario === "real expiry");
+        expect(rateSamples(s.state).filter((sample) => sample.at > NOW - 3 * HOUR), scenario)
+            .toHaveLength(scenario === "real expiry" ? 9 : 5);
+        if (alert) expect(alert.detail).toContain("3h warm=4/9; previous 24h warm=9/10; cold returns (3h): synthetic-fleet-18 360.0 min, synthetic-fleet-17 360.0 min");
+    });
+}
+
+test("rate break lists at most eight cold sessions in newest-first order", async () => {
+    const ids = Array.from({ length: 20 }, (_, i) => `synthetic-return-${i}`);
+    const rows = ids.flatMap((id, i) => {
+        const at = i < 10 ? NOW - 10 * HOUR + i * MINUTE : i === 19 ? NOW - 1000 : NOW - HOUR + i * 1000;
+        return expiryPair(id, at, (120 + i) * MINUTE, i < 10 ? 100_000 : 0);
+    });
+    const s = scan(rows, facts(ids));
+    await s.run();
+    await s.run();
+    const alert = s.alerts.find((notice) => notice.class === "rate_break");
+    const expected = [19, 18, 17, 16, 15, 14, 13, 12].map((i) => `synthetic-return-${i} ${120 + i}.0 min`);
+    expect(alert?.detail.split("cold returns (3h): ")[1]).toBe(expected.join(", "));
 });
 
 test("cursor expiry restarts from retained feed, records a gap, and old rows build state without waking", async () => {

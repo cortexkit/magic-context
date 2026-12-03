@@ -17,9 +17,18 @@ function blockFor(ms: number): void {
 // call reports its texts to the parent and then blocks for 150 ms.
 // `exitDelayMs` delays the exit after the worker has posted `stopped`.
 const boundaryProbe = workerData.boundaryProbe === true;
+const cancellationProbe = workerData.cancellationProbe === true;
 const exitDelayMs = typeof workerData.exitDelayMs === "number" ? workerData.exitDelayMs : 0;
 if (parentPort) {
     const port = parentPort;
+    const release = cancellationProbe ? Promise.withResolvers<void>() : undefined;
+    let inferences = 0;
+    if (release) {
+        // Release the first batch only after the cancel has had a chance to cross the port.
+        port.on("message", (message) => {
+            if (message.texts?.[0] === "release") release.resolve();
+        });
+    }
     serveEmbeddingWorker(
         port,
         {
@@ -27,6 +36,11 @@ if (parentPort) {
             getLastFailureReason: () => null,
             dispose: async () => {},
             embedBatch: async (texts) => {
+                if (release) {
+                    const inference = ++inferences;
+                    if (texts[0] === "hold") await release.promise;
+                    return texts.map(() => new Float32Array([inference]));
+                }
                 if (boundaryProbe) {
                     port.postMessage({ probe: "batch", texts });
                     blockFor(150);

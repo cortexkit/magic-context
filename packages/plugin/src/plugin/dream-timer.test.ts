@@ -13,8 +13,14 @@ import {
     getDreamerTickFailure,
 } from "../features/magic-context/dreamer/tick-failure";
 import { insertMemory } from "../features/magic-context/memory/storage-memory";
+import {
+    _resetProjectEmbeddingRegistryForTests,
+    _setTestProviderFactoryForProject,
+    registerProjectEmbedding,
+} from "../features/magic-context/project-embedding-registry";
 import { recordSessionProjectIdentity } from "../features/magic-context/session-project-storage";
 import { markSessionCleanupPending, openDatabase } from "../features/magic-context/storage";
+import { setEmbeddingSessionBusy } from "../shared/embedding-activity";
 import { _resetHarnessForTesting, type HarnessId, setHarness } from "../shared/harness";
 import * as logger from "../shared/logger";
 import type { StatusDetail } from "../shared/rpc-types";
@@ -109,6 +115,116 @@ describe("dream-timer registration cleanup", () => {
             restore();
             timer.mockRestore();
             log.mockRestore();
+        }
+    });
+    test("logs changed memory embedding skips and resets after embedding or failure", async () => {
+        const db = openDatabase();
+        expect(db).toBeTruthy();
+        const directory = createTestTempDirFromPath(join(tmpdir(), "mc-dream-timer-embeddings-"));
+        const projectIdentity = "git:timer-memory-embedding";
+        let interval: (() => void) | undefined;
+        const timer = spyOn(globalThis, "setInterval").mockImplementation((callback) => {
+            interval = callback;
+            return { unref() {} } as unknown as ReturnType<typeof setInterval>;
+        });
+        const log = spyOn(logger, "log");
+        const restore = _setDreamTimerStagesForTests({
+            runMessageHistoryMaintenance: async () => {},
+        });
+        const addMemory = (content: string) =>
+            insertMemory(db, { projectPath: projectIdentity, category: "CONSTRAINTS", content });
+        async function tick(): Promise<string[]> {
+            log.mockClear();
+            expect(interval).toBeDefined();
+            interval?.();
+            await waitForMaintenanceTick();
+            return log.mock.calls
+                .map(([line]) => line)
+                .filter(
+                    (line) =>
+                        line.includes(projectIdentity) &&
+                        /memory embedding|proactively embedded/.test(line),
+                );
+        }
+        let cleanup: (() => void) | undefined;
+        try {
+            cleanup = await startDreamScheduleTimer({
+                directory,
+                projectIdentity,
+                harness: "pi",
+                memoryEnabled: true,
+                smartNotesEnabled: false,
+                ensureRegistered: async () => {},
+            });
+            const skipped = `[magic-context] proactive memory embedding skipped for project ${projectIdentity}:`;
+            expect(await tick()).toEqual([`${skipped} embedding disabled`]);
+            expect(await tick()).toEqual([]);
+
+            _setTestProviderFactoryForProject(() => null);
+            registerProjectEmbedding(
+                db,
+                projectIdentity,
+                { provider: "local", model: "timer-memory-model" },
+                { memoryEnabled: true, gitCommitEnabled: false },
+                directory,
+            );
+            expect(await tick()).toEqual([`${skipped} nothing missing`]);
+            expect(await tick()).toEqual([]);
+            setEmbeddingSessionBusy("another-session", true);
+            expect(await tick()).toEqual([`${skipped} a session is busy`]);
+            expect(await tick()).toEqual([]);
+            setEmbeddingSessionBusy("another-session", false);
+            expect(await tick()).toEqual([`${skipped} nothing missing`]);
+            expect(await tick()).toEqual([]);
+            setEmbeddingSessionBusy("another-session", true);
+            expect(await tick()).toEqual([`${skipped} a session is busy`]);
+            setEmbeddingSessionBusy("another-session", false);
+
+            addMemory("Embed the first memory.");
+            expect(await tick()).toEqual([`${skipped} provider unavailable (1 missing at check)`]);
+            expect(await tick()).toEqual([]);
+            addMemory("Embed the second memory.");
+            expect(await tick()).toEqual([`${skipped} provider unavailable (2 missing at check)`]);
+
+            let result: "fail" | "empty" | "success" = "empty";
+            _setTestProviderFactoryForProject(() => ({
+                modelId: "timer-memory-model",
+                initialize: async () => true,
+                embed: async () => new Float32Array([1]),
+                embedBatch: async (texts) => {
+                    if (result === "fail") throw new Error("test provider failure");
+                    return result === "empty" ? [] : texts.map(() => new Float32Array([1]));
+                },
+                dispose: async () => {},
+                isLoaded: () => true,
+            }));
+            const noVectors = `${skipped} no vectors saved (2 missing at check)`;
+            expect(await tick()).toEqual([noVectors]);
+            expect(await tick()).toEqual([]);
+            result = "fail";
+            expect(await tick()).toEqual([
+                `[magic-context] proactive memory embedding failed for project ${projectIdentity} (2 missing at check):`,
+            ]);
+            result = "empty";
+            expect(await tick()).toEqual([noVectors]);
+            result = "success";
+            const embedded = `[magic-context] proactively embedded 2 memories for project ${projectIdentity}`;
+            expect(await tick()).toEqual([embedded]);
+            addMemory("Embed a new third memory.");
+            addMemory("Embed a new fourth memory.");
+            result = "empty";
+            expect(await tick()).toEqual([noVectors]);
+            result = "success";
+            expect(await tick()).toEqual([embedded]);
+            expect(await tick()).toEqual([`${skipped} nothing missing`]);
+        } finally {
+            setEmbeddingSessionBusy("another-session", false);
+            cleanup?.();
+            restore();
+            timer.mockRestore();
+            log.mockRestore();
+            _resetProjectEmbeddingRegistryForTests();
+            rmSync(directory, { recursive: true, force: true });
         }
     });
     test("does not overlap maintenance ticks and releases the guard after completion", async () => {

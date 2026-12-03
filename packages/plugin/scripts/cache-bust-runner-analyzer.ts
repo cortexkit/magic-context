@@ -5,15 +5,15 @@ import {
     type RunnerMeterStep,
     type RunnerViewRewrite,
 } from "./cache-bust-runner-classification";
-import { classifyRunnerFeedStep } from "./cache-bust-runner-cause";
-import { runnerStepFacts, type RunnerFeedRow, type RunnerMeterSource } from "./cache-bust-runner-feed";
+import { classifyRunnerFeedStep, type RunnerFeedPromptChange } from "./cache-bust-runner-cause";
+import { newestRunnerWarmTouch, runnerStepFacts, type RunnerFeedRow, type RunnerMeterSource, type RunnerWarmTouch } from "./cache-bust-runner-feed";
 import type { RunnerHeads } from "./cache-bust-runner-monitor";
 import { emptyRunnerViewAttribution, type RunnerViewAttributionState } from "./cache-bust-runner-views";
 import { advanceRunnerWave, attributeRunnerWave, emptyRunnerWaveState, observeRunnerWave } from "./cache-bust-runner-wave";
 
 export interface RunnerFeedAnalysisRow {
     row: RunnerFeedRow;
-    classification?: RunnerClassification;
+    classification?: RunnerClassification & RunnerFeedPromptChange;
     note?: string;
 }
 
@@ -41,6 +41,7 @@ export async function analyzeRunnerFeed(
         after = page.next;
     } while (true);
     const previous = new Map<string, RunnerMeterStep>();
+    const warmTouches = new Map<string, RunnerWarmTouch>();
     const views = new Map<string, RunnerViewAttributionState>();
     const chains = new Map<string, { rewrites: RunnerViewRewrite[]; classes: RunnerClassification[] }>();
     const rows: RunnerFeedAnalysisRow[] = [];
@@ -49,6 +50,14 @@ export async function analyzeRunnerFeed(
     for (const row of [...latest.values()].sort((a, b) => a.occurred_at_ms - b.occurred_at_ms)) {
         if (row.occurred_at_ms > (options.until ?? Infinity)) continue;
         const selected = row.occurred_at_ms > (options.since ?? -Infinity);
+        const key = JSON.stringify([row.harness, row.session]);
+        const prior = previous.get(key);
+        const warmTouch = warmTouches.get(key);
+        if (row.warm_up) {
+            const newest = newestRunnerWarmTouch(row, prior?.model, warmTouch);
+            if (newest) warmTouches.set(key, newest);
+            continue;
+        }
         const note = !row.prompt
             ? "not a metered step (no positive prompt)"
             : row.provider !== "anthropic"
@@ -69,14 +78,13 @@ export async function analyzeRunnerFeed(
             prompt: row.prompt,
             ...(stepFacts ? { facts: stepFacts } : {}),
         };
-        const key = JSON.stringify([row.harness, row.session]);
-        const prior = previous.get(key);
+        warmTouches.delete(key);
         previous.set(key, step);
         const viewAttribution = views.get(key) ?? emptyRunnerViewAttribution();
         views.set(key, viewAttribution);
         // The watcher's rule, so both give a step the same class.
-        const classification: RunnerClassification | undefined = prior
-            ? classifyRunnerFeedStep(prior, step, heads.get(row.session)?.decisions ?? [], { viewAttribution }, row.cause).classification
+        const classification: RunnerFeedAnalysisRow["classification"] = prior
+            ? classifyRunnerFeedStep(prior, step, heads.get(row.session)?.decisions ?? [], { viewAttribution }, row.cause, warmTouch).classification
             : undefined;
         if (selected && prior && classification) {
             advanceRunnerWave(wave, step.at);

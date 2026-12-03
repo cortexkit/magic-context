@@ -6,4 +6,5 @@ mapfile -t files < "$RUNNER_TEMP/unit-files.txt"
 test "${#files[@]}" -gt 0
 printf '%s\n' "${files[@]}"
 if [[ "$UNIT_MODE" == assertions ]]; then export MAGIC_CONTEXT_DEBUG_ASSERTIONS=1; fi
-bun run --cwd packages/plugin test --reporter=junit --reporter-outfile "${UNIT_JUNIT_FILE:-$GITHUB_WORKSPACE/unit-junit.xml}" "${files[@]}"
+exec python3 scripts/ci/run-unit-shard.py --files "$RUNNER_TEMP/unit-files.txt" -- \
+  bun run --cwd packages/plugin test --reporter=junit --reporter-outfile "${UNIT_JUNIT_FILE:-$GITHUB_WORKSPACE/unit-junit.xml}" "${files[@]}"
