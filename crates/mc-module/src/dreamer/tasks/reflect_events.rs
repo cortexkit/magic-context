@@ -60,6 +60,7 @@ use crate::summary::fit::Window;
 
 pub(crate) mod learnings;
 
+use crate::dreamer::dropped::{Dropped, Kind};
 use learnings::{parse_learnings, text_refusal, Learning};
 
 /// The kind memory profiles name.
@@ -1064,7 +1065,7 @@ impl ReflectBatch {
     pub(crate) fn write(
         &self,
         tx: &Transaction<'_>,
-        entries: &[Result<Learning, String>],
+        entries: &[Result<Learning, Dropped>],
         child: &str,
         run: i64,
     ) -> rusqlite::Result<Written> {
@@ -1095,7 +1096,7 @@ impl ReflectBatch {
                     }
                 },
             };
-            if let Some(reason) = &refusal {
+            if let Some(reason) = refusal {
                 let what = match entry {
                     Ok(learning) => format!(
                         "learning {} ({} {}, {})",
@@ -1111,9 +1112,14 @@ impl ReflectBatch {
                     ),
                     Err(_) => format!("learning {}", number + 1),
                 };
-                written.applied.dropped.push(format!("{what}: {reason}"));
+                written.refusals.push(Some(reason.text().to_owned()));
+                written
+                    .applied
+                    .dropped
+                    .push(reason.map_text(|reason| format!("{what}: {reason}")));
+            } else {
+                written.refusals.push(None);
             }
-            written.refusals.push(refusal);
         }
         if self.last {
             write_watermark(tx, &self.project, &self.task, self.through)?;
@@ -1145,24 +1151,29 @@ impl ReflectBatch {
         tx: &Transaction<'_>,
         learning: &'a Learning,
         accepted: &HashSet<(bool, String)>,
-    ) -> rusqlite::Result<Result<Checked<'a>, String>> {
+    ) -> rusqlite::Result<Result<Checked<'a>, Dropped>> {
         let (observation, action) = match learning.route.as_str() {
             "memory" => (false, "write-memory"),
             "observation" => (true, "write-observation-candidate"),
-            "" => return Ok(Err("the learning names no route".into())),
+            "" => return Ok(Err(Kind::Unreadable.reason("the learning names no route"))),
             other => {
-                return Ok(Err(format!(
+                return Ok(Err(Kind::Unreadable.reason(format!(
                     "{other} is not a route (memory or observation)"
-                )))
+                ))))
             }
         };
         if !self.actions.iter().any(|allowed| allowed == action) {
-            return Ok(Err(format!(
+            return Ok(Err(Kind::NotCovered.reason(format!(
                 "the task's declaration does not allow {action}"
-            )));
+            ))));
         }
         let Some(category) = self.category(&learning.category, observation) else {
-            return Ok(Err(format!(
+            let kind = if learning.category.is_empty() {
+                Kind::Unreadable
+            } else {
+                Kind::NotCovered
+            };
+            return Ok(Err(kind.reason(format!(
                 "{} is not a {} category",
                 if learning.category.is_empty() {
                     "(none)"
@@ -1170,13 +1181,17 @@ impl ReflectBatch {
                     &learning.category
                 },
                 if observation { "user" } else { "project" }
-            )));
+            ))));
         };
         let mut cited = Vec::with_capacity(learning.events.len());
         for id in &learning.events {
             match self.shown.get(id) {
                 Some(shown) => cited.push(shown),
-                None => return Ok(Err(format!("e{id} is not an event of this message"))),
+                None => {
+                    return Ok(Err(
+                        Kind::Unreadable.reason(format!("e{id} is not an event of this message"))
+                    ))
+                }
             }
         }
         let days = cited
@@ -1185,19 +1200,19 @@ impl ReflectBatch {
             .collect::<HashSet<_>>()
             .len();
         if days < self.min_proof {
-            return Ok(Err(format!(
+            return Ok(Err(Kind::Unproven.reason(format!(
                 "the cited events come from {days} day(s), fewer than {}",
                 self.min_proof
-            )));
+            ))));
         }
         if !cited.iter().any(|shown| shown.new) {
-            return Ok(Err("no cited event is new".into()));
+            return Ok(Err(Kind::NothingToDo.reason("no cited event is new")));
         }
         let length = learning.text.encode_utf16().count();
         if length > MAX_CONTENT {
-            return Ok(Err(format!(
+            return Ok(Err(Kind::UnsuitableText.reason(format!(
                 "the text is longer than {MAX_CONTENT} characters ({length})"
-            )));
+            ))));
         }
         let sources: Vec<&str> = cited
             .iter()
@@ -1208,7 +1223,9 @@ impl ReflectBatch {
         }
         let hash = normalized_hash(&learning.text);
         if accepted.contains(&(observation, hash.clone())) {
-            return Ok(Err("it repeats an earlier learning of this list".into()));
+            return Ok(Err(
+                Kind::Duplicate.reason("it repeats an earlier learning of this list")
+            ));
         }
         let repeated = if observation {
             live_global_with_hash(tx, &hash)?
@@ -1221,7 +1238,9 @@ impl ReflectBatch {
             )?
         };
         if let Some(other) = repeated {
-            return Ok(Err(format!("it repeats live memory {other}")));
+            return Ok(Err(
+                Kind::Duplicate.reason(format!("it repeats live memory {other}"))
+            ));
         }
         Ok(Ok(Checked {
             learning,

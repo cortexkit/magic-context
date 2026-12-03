@@ -428,7 +428,7 @@ fn an_answer_becomes_the_pending_proposal_and_moves_the_watermark() {
     let applied = fixture.apply(&batch, &answer);
     assert_eq!((applied.proposed, applied.applied), (2, 1));
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["ARCHITECTURE.md remove ## Guard: the removed section holds a protected region"]
     );
     assert_eq!(fixture.commit_recorded(), Some(head.clone()));
@@ -542,10 +542,18 @@ fn documents_that_changed_while_the_run_read_them_propose_nothing_and_keep_the_w
     let applied = fixture.apply(&batch, &replacement());
     assert_eq!(applied.applied, 0);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["the documents changed while the run read them; nothing is proposed"]
     );
     assert_eq!(fixture.pending(), None);
+    fixture.db.with_connection(|conn| {
+        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+            conn,
+            KIND,
+            &applied,
+            &[Some("changed")],
+        );
+    });
     assert_eq!(fixture.commit_recorded(), recorded);
 }
 
@@ -577,7 +585,8 @@ fn a_new_edit_to_the_same_section_replaces_the_pending_edit() {
     assert!(applied
         .dropped
         .iter()
-        .any(|reason| reason.contains("pending proposal") && reason.contains("## Core")));
+        .any(|reason| reason.text().contains("pending proposal")
+            && reason.text().contains("## Core")));
 }
 
 #[test]

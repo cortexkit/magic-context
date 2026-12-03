@@ -701,9 +701,17 @@ fn a_change_that_fails_a_check_leaves_the_memory_as_it_is_and_says_why() {
         batch.write(&tx, &entries, "child", RUN).unwrap().applied
     });
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["PROJECT_RULES part 1, archive 5: memory 5 is protected"]
     );
+    store.db.with_connection(|conn| {
+        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+            conn,
+            KIND,
+            &applied,
+            &[Some("protected")],
+        );
+    });
 
     // A memory of the person that stops being live is no longer a valid
     // original.

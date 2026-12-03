@@ -66,7 +66,10 @@ impl Batch for FakeBatch {
         Ok(Applied {
             proposed: 2,
             applied: 1,
-            dropped: vec![format!("batch {} dropped one", self.0)],
+            dropped: vec![crate::dreamer::dropped::Dropped::unclassified(format!(
+                "batch {} dropped one",
+                self.0
+            ))],
         })
     }
 }

@@ -399,7 +399,7 @@ fn the_budgets_come_from_the_task_settings() {
     .unwrap();
     assert_eq!((budget.chars(60), budget.chars(59)), (120, 40));
     assert_eq!(
-        validate_cue(&"x".repeat(41), 59, 1, budget),
+        validate_cue(&"x".repeat(41), 59, 1, budget).map_err(|reason| reason.text().to_owned()),
         Err("over-budget 41>40".into())
     );
     assert!(Budget::of(&declaration(serde_json::json!({ "cue_chars_low": 0 }))).is_err());
@@ -589,7 +589,8 @@ const CUE_VECTORS: &[(&str, i64, i64, Option<&str>)] = &[
 fn the_cue_checks_match_the_archived_vectors() {
     for (cue, importance, id, expected) in CUE_VECTORS {
         assert_eq!(
-            validate_cue(cue, *importance, *id, Budget::default()),
+            validate_cue(cue, *importance, *id, Budget::default())
+                .map_err(|reason| reason.text().to_owned()),
             expected.map_or(Ok(()), |reason| Err(reason.to_owned())),
             "{cue:?} at importance {importance}"
         );
@@ -598,12 +599,12 @@ fn the_cue_checks_match_the_archived_vectors() {
     let budget = Budget::default();
     assert_eq!(validate_cue(&"x".repeat(90), 80, 1, budget), Ok(()));
     assert_eq!(
-        validate_cue(&"x".repeat(91), 80, 1, budget),
+        validate_cue(&"x".repeat(91), 80, 1, budget).map_err(|reason| reason.text().to_owned()),
         Err("over-budget 91>90".into())
     );
     assert_eq!(validate_cue(&"日".repeat(50), 50, 1, budget), Ok(()));
     assert_eq!(
-        validate_cue(&"日".repeat(51), 50, 1, budget),
+        validate_cue(&"日".repeat(51), 50, 1, budget).map_err(|reason| reason.text().to_owned()),
         Err("over-budget 51>50".into())
     );
 }
@@ -686,7 +687,8 @@ fn the_fallback_cue_keeps_safe_archived_vectors_without_inverting_prohibitions()
         assert_eq!(fallback, expected, "{:?}", memory.content);
         let importance = memory.importance.unwrap_or(50);
         assert_eq!(
-            validate_cue(&fallback, importance, memory.id, Budget::default()),
+            validate_cue(&fallback, importance, memory.id, Budget::default())
+                .map_err(|reason| reason.text().to_owned()),
             Ok(())
         );
     }
@@ -785,7 +787,8 @@ fn the_manifest_gate_matches_the_archived_vectors() {
     );
     for proposal in &proposals {
         assert_eq!(
-            validate_cue(&proposal.cue, 50, proposal.id, Budget::default()),
+            validate_cue(&proposal.cue, 50, proposal.id, Budget::default())
+                .map_err(|reason| reason.text().to_owned()),
             Ok(())
         );
     }
@@ -897,7 +900,7 @@ fn applying_drops_an_invalid_cue_and_writes_the_rest() {
     );
     assert_eq!(applied.applied, 1);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 2: cue refused (unbalanced-parens), rejection 1 of 3",
             "memory 3: cue refused (leaked-id), rejection 1 of 3",
@@ -927,7 +930,7 @@ fn applying_never_writes_a_cue_for_a_memory_changed_or_retired_since_the_batch_r
         .collect();
     let applied = store.apply(batch, &manifest(&entries));
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 2 changed after the batch read it",
             "memory 3 is no longer a live memory of the project",
@@ -935,6 +938,14 @@ fn applying_never_writes_a_cue_for_a_memory_changed_or_retired_since_the_batch_r
             "memory 5 is no longer a live memory of the project",
         ]
     );
+    store.db.with_connection(|conn| {
+        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+            conn,
+            KIND,
+            &applied,
+            &[Some("changed"), Some("gone"), Some("gone"), Some("gone")],
+        );
+    });
     // A new revision with the same text still takes the cue the text was
     // given.
     assert_eq!(applied.applied, 2);
@@ -963,8 +974,9 @@ fn the_third_refusal_for_the_same_text_writes_the_fallback_cue() {
     for count in 1..=2 {
         let applied = refuse();
         assert_eq!(applied.applied, 0);
+        assert_eq!(applied.dropped[0].kind(), Some(Kind::UnsuitableText));
         assert_eq!(
-            applied.dropped,
+            applied.dropped_texts(),
             [format!(
                 "memory 1: cue refused (over-budget 97>90), rejection {count} of 3"
             )]
@@ -978,8 +990,9 @@ fn the_third_refusal_for_the_same_text_writes_the_fallback_cue() {
     let applied = refuse();
     let fallback = ["x"; 45].join(" ");
     assert_eq!(applied.applied, 1);
+    assert_eq!(applied.dropped[0].kind(), Some(Kind::UnsuitableText));
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [format!("memory 1: cue refused (over-budget 97>90), rejection 3 of 3; wrote the fallback cue {fallback:?}")]
     );
     let (cue, stored_hash, _, rejections, revision, _) = store.stored(1);
@@ -1009,7 +1022,15 @@ fn a_prohibition_cannot_lose_its_polarity_when_the_cue_is_refused() {
     }]);
     for _ in 0..3 {
         let batch = store.batches().remove(0);
-        store.apply(&batch, &manifest(&[(1, "(leaks #1")]));
+        let applied = store.apply(&batch, &manifest(&[(1, "(leaks #1")]));
+        store.db.with_connection(|conn| {
+            crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+                conn,
+                KIND,
+                &applied,
+                &[Some("unsuitable_text")],
+            );
+        });
     }
     let (cue, _, _, _, _, _) = store.stored(1);
     assert!(cue.as_ref().is_none_or(|cue| cue == LAST_RESORT_CUE || cue.contains("⊘publish unfinished reviews")), "{cue:?}");

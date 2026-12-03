@@ -360,6 +360,48 @@ async fn describe_declares_every_owner_command_with_its_subject_kind_and_effect(
     assert_eq!(refused.code, wire::UNKNOWN_COMMAND);
 }
 
+/// The `dreamer_run_now` task choice names each task by the title its row
+/// shows in `dreamer.status`, so the two places cannot call one task by two
+/// names; the values stay the bare kinds the command takes.
+#[tokio::test]
+async fn dreamer_run_now_choices_use_the_dreamer_status_titles() {
+    let owner = Owner::new();
+    let described: wire::DescribeReply =
+        serde_json::from_value(owner.call("commands.describe", json!({})).await.unwrap()).unwrap();
+    let run_now = described
+        .commands
+        .iter()
+        .find(|command| command.id == "dreamer_run_now")
+        .unwrap();
+    let task = run_now.args.iter().find(|arg| arg.key == "task").unwrap();
+    let options = task.options.as_ref().unwrap();
+    let values: Vec<&str> = options.iter().map(|option| option.value.as_str()).collect();
+    assert_eq!(
+        values,
+        [
+            "classify-memories",
+            "compress-cues",
+            "curate",
+            "maintain-docs",
+            "map-memories",
+            "reflect-events",
+            "refresh-primers",
+            "verify",
+            "verify-broad"
+        ]
+    );
+    for option in options {
+        let (title, _) = crate::dreamer::engine::task_words(&option.value)
+            .unwrap_or_else(|| panic!("{} has no status title", option.value));
+        assert_eq!(option.label, title, "{}", option.value);
+    }
+    // A kind the status has no title for is spelled out from its name, so
+    // its label is never blank.
+    assert_eq!(
+        crate::user_commands::dreamer::task_title("future-task"),
+        "Future task"
+    );
+}
 #[tokio::test]
 async fn edit_records_a_person_history_entry_and_undo_restores_the_row() {
     let owner = Owner::new();
@@ -1211,10 +1253,28 @@ async fn dreamer_run_now_starts_a_counted_run_unless_the_lock_is_held() {
     assert_eq!(locked["available"], false);
     assert_eq!(locked["reason"], "locked");
     conn.execute("DELETE FROM dream_locks", []).unwrap();
+    // The preview names the task by the title `dreamer.status` shows for it.
+    let shorten = owner
+        .preview(
+            "dreamer_run_now",
+            project(),
+            json!({"task": "compress-cues"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        shorten["effect"],
+        "Runs the task \"Shorten memory cues\" for this project now; it counts as the task's scheduled run.",
+        "{shorten}"
+    );
     let (preview, answer) = owner
         .apply("dreamer_run_now", project(), args.clone(), "now-1")
         .await;
     assert_ne!(preview["version"], locked["version"]);
+    assert_eq!(
+        preview["effect"],
+        "Runs the task \"Classify memories\" for this project now; it counts as the task's scheduled run."
+    );
     assert_eq!(answer["outcome"], "started");
     let run = answer["facts"][0]["value"].as_f64().unwrap() as i64;
     // No memory needs classifying, so the run has nothing to do; it settles
@@ -1247,10 +1307,11 @@ async fn dreamer_run_now_starts_a_counted_run_unless_the_lock_is_held() {
 }
 
 /// The wire bodies apps can build against, from these handlers on a
-/// synthetic store. Regenerate with `MC_UPDATE_USER_COMMAND_SAMPLES=1`.
-#[tokio::test]
-async fn owner_commands_record_real_handler_samples() {
-    use sha2::{Digest, Sha256};
+/// synthetic store, as the bytes a sample file holds: every sample of
+/// `mc-user-commands-samples-v4`, recorded from the current code. The
+/// newest sample set records them; older sets keep the bytes they were
+/// tagged with.
+async fn real_handler_samples() -> BTreeMap<String, String> {
     let owner = Owner::new();
     let mut conn = owner.conn();
     let edit = memory(
@@ -1501,26 +1562,33 @@ async fn owner_commands_record_real_handler_samples() {
             .await
             .unwrap(),
     );
-    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V3_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("testdata/mc-user-commands-samples-v4")
-        });
+    samples
+        .into_iter()
+        .map(|(name, body)| {
+            let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
+            (name, bytes)
+        })
+        .collect()
+}
+
+/// Compare `samples` with the files in `dir` and its `SHA256SUMS`, which
+/// covers every sample. With `MC_UPDATE_USER_COMMAND_SAMPLES` set, first
+/// write the samples whose bytes differ and the sums.
+fn check_sample_dir(dir: &std::path::Path, samples: &BTreeMap<String, String>) {
+    use sha2::{Digest, Sha256};
     let update = std::env::var_os("MC_UPDATE_USER_COMMAND_SAMPLES").is_some();
     if update {
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir).unwrap();
     }
     let mut sums = String::new();
-    for (name, body) in &samples {
-        let bytes = format!("{}\n", serde_json::to_string_pretty(body).unwrap());
+    for (name, bytes) in samples {
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes.as_bytes())));
-        if update {
-            std::fs::write(dir.join(name), &bytes).unwrap();
+        if update && std::fs::read_to_string(dir.join(name)).ok().as_ref() != Some(bytes) {
+            std::fs::write(dir.join(name), bytes).unwrap();
         }
         assert_eq!(
             std::fs::read_to_string(dir.join(name)).unwrap_or_default(),
-            bytes,
+            *bytes,
             "{name}"
         );
     }
@@ -1900,27 +1968,10 @@ async fn a_restore_answer_still_counts_only_what_it_restored() {
     );
 }
 
-/// The tagged sample set `mc-user-commands-samples-v5`: every v4 sample,
-/// byte for byte, and two archive answers that name the memories they left
-/// as they are: a mixed batch, and one with more than the answer has room
-/// to name. Regenerate with `MC_UPDATE_USER_COMMAND_SAMPLES=1` (or set
-/// `MC_USER_COMMAND_SAMPLES_V5_DIR` to a writable folder).
-#[tokio::test]
-async fn owner_commands_record_v5_samples() {
-    use sha2::{Digest, Sha256};
-    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
-    let v4 = testdata.join("mc-user-commands-samples-v4");
-    let mut samples: BTreeMap<String, String> = std::fs::read_to_string(v4.join("SHA256SUMS"))
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let (_, name) = line.split_once("  ").unwrap();
-            (
-                name.to_owned(),
-                std::fs::read_to_string(v4.join(name)).unwrap(),
-            )
-        })
-        .collect();
+/// Two archive answers that name the memories they left as they are, as the
+/// bytes a sample file holds: a mixed batch, and one with more than the
+/// answer has room to name.
+async fn archive_left_alone_samples() -> BTreeMap<String, String> {
     let owner = Owner::new();
     let conn = owner.conn();
     let live = memory(
@@ -1976,38 +2027,71 @@ async fn owner_commands_record_v5_samples() {
             "sample-archive-capped",
         )
         .await;
+    let mut samples = BTreeMap::new();
     for (name, body) in [
         ("project-memory-archive-mixed-run.json", mixed),
         ("project-memory-archive-capped-run.json", capped),
     ] {
         contract_reply(&body);
         let bytes = format!("{}\n", serde_json::to_string_pretty(&body).unwrap());
-        assert!(samples.insert(name.into(), bytes).is_none(), "{name}");
+        samples.insert(name.to_owned(), bytes);
+    }
+    samples
+}
+
+/// The samples a tagged set holds, read back from its folder: every file
+/// its `SHA256SUMS` names, as recorded.
+fn recorded_samples(dir: &std::path::Path) -> BTreeMap<String, String> {
+    std::fs::read_to_string(dir.join("SHA256SUMS"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (_, name) = line.split_once("  ").unwrap();
+            (
+                name.to_owned(),
+                std::fs::read_to_string(dir.join(name)).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The tagged sample set `mc-user-commands-samples-v5`: every v4 sample,
+/// byte for byte, and the two archive answers that name the memories they
+/// left as they are. Regenerate with `MC_UPDATE_USER_COMMAND_SAMPLES=1` (or
+/// set `MC_USER_COMMAND_SAMPLES_V5_DIR` to a writable folder).
+#[tokio::test]
+async fn owner_commands_record_v5_samples() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = recorded_samples(&testdata.join("mc-user-commands-samples-v4"));
+    for (name, bytes) in archive_left_alone_samples().await {
+        assert!(samples.insert(name.clone(), bytes).is_none(), "{name}");
     }
     let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V5_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v5"));
-    let update = std::env::var_os("MC_UPDATE_USER_COMMAND_SAMPLES").is_some();
-    if update {
-        std::fs::create_dir_all(&dir).unwrap();
+    check_sample_dir(&dir, &samples);
+}
+
+/// The tagged sample set `mc-user-commands-samples-v6`, the newest: every
+/// sample, recorded from the current code. It holds the same files as v5;
+/// v5 keeps the bytes it was tagged with. Regenerate with
+/// `MC_UPDATE_USER_COMMAND_SAMPLES=1` (or set `MC_USER_COMMAND_SAMPLES_V6_DIR`
+/// to a writable folder).
+#[tokio::test]
+async fn owner_commands_record_v6_samples() {
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = real_handler_samples().await;
+    for (name, bytes) in archive_left_alone_samples().await {
+        assert!(samples.insert(name.clone(), bytes).is_none(), "{name}");
     }
-    let mut sums = String::new();
-    for (name, bytes) in &samples {
-        sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(bytes.as_bytes())));
-        if update && std::fs::read_to_string(dir.join(name)).ok().as_ref() != Some(bytes) {
-            std::fs::write(dir.join(name), bytes).unwrap();
-        }
-        assert_eq!(
-            std::fs::read_to_string(dir.join(name)).unwrap_or_default(),
-            *bytes,
-            "{name}"
-        );
-    }
-    if update {
-        std::fs::write(dir.join("SHA256SUMS"), &sums).unwrap();
-    }
+    let v5 = recorded_samples(&testdata.join("mc-user-commands-samples-v5"));
     assert_eq!(
-        std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap_or_default(),
-        sums
+        samples.keys().collect::<Vec<_>>(),
+        v5.keys().collect::<Vec<_>>(),
+        "a newer set keeps every sample of the one before"
     );
+    let dir = std::env::var_os("MC_USER_COMMAND_SAMPLES_V6_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| testdata.join("mc-user-commands-samples-v6"));
+    check_sample_dir(&dir, &samples);
 }

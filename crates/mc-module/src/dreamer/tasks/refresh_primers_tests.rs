@@ -317,24 +317,26 @@ fn the_stored_answer_stays_without_a_tool_result_or_an_answer_and_when_too_long(
         message: String::new(),
         allowed: true,
     };
-    let kept = |has_tool_result: bool, answer: &str, reason: &str| {
+    let kept = |has_tool_result: bool, answer: &str, reason: &str, kind: Kind| {
         let applied = store.write(&batch, answer, has_tool_result, 900);
         assert_eq!(
-            (applied.proposed, applied.applied, applied.dropped.clone()),
+            (applied.proposed, applied.applied, applied.dropped_texts()),
             (
                 1,
                 0,
                 vec![format!("primer 1: {reason}; the stored answer stays")]
             )
         );
+        assert_eq!(applied.dropped[0].kind(), Some(kind));
         assert_eq!(store.stored(1), ("It works.".into(), Some(200), 200));
     };
     kept(
         false,
         "It works differently now.",
         "the run returned no confirmed successful tool result",
+        Kind::Unproven,
     );
-    kept(true, "", "the answer is empty");
+    kept(true, "", "the answer is empty", Kind::UnsuitableText);
     let refused = RefreshBatch {
         allowed: false,
         primer: primer(1),
@@ -343,7 +345,7 @@ fn the_stored_answer_stays_without_a_tool_result_or_an_answer_and_when_too_long(
     };
     let applied = store.write(&refused, "It works differently now.", true, 900);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         vec![
             "primer 1: the task's declaration does not allow set-primer-answer; the stored answer stays"
                 .to_owned()
@@ -353,6 +355,7 @@ fn the_stored_answer_stays_without_a_tool_result_or_an_answer_and_when_too_long(
         true,
         &"x".repeat(MAX_ANSWER + 1),
         "the answer is longer than 20000 characters (20001)",
+        Kind::UnsuitableText,
     );
     let applied = store.write(&batch, "It works differently now.", true, 900);
     assert_eq!((applied.applied, applied.dropped.len()), (1, 0));
@@ -378,9 +381,17 @@ fn a_primer_changed_after_the_run_read_it_is_not_overwritten() {
     };
     let applied = store.write(&batch, "A new answer.", true, 900);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         vec!["primer 1: it changed after the run read it".to_owned()]
     );
+    store.db.with_connection(|conn| {
+        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+            conn,
+            KIND,
+            &applied,
+            &[Some("changed")],
+        );
+    });
     assert_eq!(store.stored(1).0, "It works.");
 }
 

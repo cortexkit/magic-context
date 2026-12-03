@@ -1138,7 +1138,7 @@ impl Replica {
             ],
             "memories.get" | "dreamer.run" => &["id"],
             "observations.page" => &["cursor", "limit"],
-            "facts.page" => &["project", "cursor", "limit"],
+            "facts.page" => &["project", "session", "cursor", "limit"],
             "dreamer.status" => &["project"],
             "dreamer.runs" => &["project", "task", "cursor", "limit"],
             "sessions.page" => &["project", "harness", "preset", "cursor", "limit"],
@@ -1502,6 +1502,27 @@ pub(crate) fn without_v27_members(method: &str, result: &mut Value) {
     }
 }
 
+/// Project live replies onto the historical samples' fields without changing
+/// their cursors, counts, or ordering.
+#[cfg(test)]
+pub(crate) fn without_fact_sessions_and_run_actions(method: &str, result: &mut Value) {
+    match method {
+        "facts.page" => {
+            for row in result["facts"].as_array_mut().unwrap() {
+                row.as_object_mut().unwrap().remove("session");
+            }
+        }
+        "dreamer.run" => {
+            assert!(result["run"]
+                .as_object_mut()
+                .unwrap()
+                .remove("changed_memories")
+                .is_some());
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod lazy_tests;
 
@@ -1512,7 +1533,7 @@ pub(crate) mod fixture_tests;
 mod memories_tests;
 
 #[cfg(test)]
-mod dreamer_tests;
+pub(crate) mod dreamer_tests;
 
 #[cfg(test)]
 mod sessions_tests;

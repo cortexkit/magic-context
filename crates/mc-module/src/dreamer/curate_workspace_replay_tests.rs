@@ -493,7 +493,11 @@ fn apply_batch(db: &ContextDb, out: &Path, index: usize, batch: &CurateBatch, ru
     match applied {
         Ok((texts, written)) => Outcome {
             refused: None,
-            entries: entries.into_iter().zip(written.refusals).collect(),
+            entries: entries
+                .into_iter()
+                .map(|entry| entry.map_err(|reason| reason.text().to_owned()))
+                .zip(written.refusals)
+                .collect(),
             texts,
         },
         Err(error) => refused(format!("applying the reply failed: {error}")),

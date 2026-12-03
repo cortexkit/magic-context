@@ -29,6 +29,7 @@ use rusqlite::{named_params, params, Connection, OptionalExtension, Transaction}
 use serde_json::Value;
 
 use super::LIVE_MEMORY;
+use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
 use crate::memory_writes::now_ms;
@@ -144,25 +145,20 @@ impl Budget {
 
 /// Why `cue` can't be a cue for memory `id` of `importance`, in 0.49's words,
 /// or `Ok` when it can. Each rule reads the cue alone.
-pub(crate) fn validate_cue(
-    cue: &str,
-    importance: i64,
-    id: i64,
-    budget: Budget,
-) -> Result<(), String> {
+fn validate_cue(cue: &str, importance: i64, id: i64, budget: Budget) -> Result<(), Dropped> {
     let cue = js_trim(cue);
     if cue.is_empty() {
-        return Err("empty".into());
+        return Err(Kind::UnsuitableText.reason("empty"));
     }
     let chars = budget.chars(importance);
     let length = cue.chars().count();
     if length > chars {
-        return Err(format!("over-budget {length}>{chars}"));
+        return Err(Kind::UnsuitableText.reason(format!("over-budget {length}>{chars}")));
     }
     // Other numbers are real content (pull requests, issues); only the id
     // the prompt showed next to this memory is a leak.
     if own_id(id).is_match(cue) {
-        return Err("leaked-id".into());
+        return Err(Kind::UnsuitableText.reason("leaked-id"));
     }
     let mut depth = 0_i64;
     for character in cue.chars() {
@@ -172,21 +168,21 @@ pub(crate) fn validate_cue(
             _ => {}
         }
         if depth < 0 {
-            return Err("unbalanced-parens".into());
+            return Err(Kind::UnsuitableText.reason("unbalanced-parens"));
         }
     }
     if depth != 0 {
-        return Err("unbalanced-parens".into());
+        return Err(Kind::UnsuitableText.reason("unbalanced-parens"));
     }
     // The mural draws a prohibition in red from its `⊘` marker, and the
     // parenthesized mechanism after the marker says why.
     let markers = cue.matches('⊘').count();
     let mechanisms = re(r"\([^()]+\)").find_iter(cue).count();
     if markers == 0 && prohibition().is_match(cue) {
-        return Err("prohibition-missing-marker".into());
+        return Err(Kind::LosesMeaning.reason("prohibition-missing-marker"));
     }
     if markers > mechanisms {
-        return Err("polarity-missing-mechanism".into());
+        return Err(Kind::LosesMeaning.reason("polarity-missing-mechanism"));
     }
     Ok(())
 }
@@ -570,24 +566,24 @@ impl CompressCuesBatch {
             };
             let Some(current) = current(tx, id, &self.project, now)?.filter(|current| current.live)
             else {
-                applied.dropped.push(format!(
+                applied.dropped.push(Kind::Gone.reason(format!(
                     "memory {id} is no longer a live memory of the project"
-                ));
+                )));
                 continue;
             };
             // A cue made from older text would describe a memory that no
             // longer says it.
             if content_hash(&current.content) != sent.hash {
-                applied
-                    .dropped
-                    .push(format!("memory {id} changed after the batch read it"));
+                applied.dropped.push(
+                    Kind::Changed.reason(format!("memory {id} changed after the batch read it")),
+                );
                 continue;
             }
             if current.cue.is_some() && current.cue_hash.as_deref() == Some(sent.hash.as_str()) {
                 if current.cue.as_deref() != Some(proposal.cue.as_str()) {
-                    applied.dropped.push(format!(
+                    applied.dropped.push(Kind::NothingToDo.reason(format!(
                         "memory {id} already has a cue for its current text"
-                    ));
+                    )));
                 }
                 continue;
             }
@@ -608,14 +604,14 @@ impl CompressCuesBatch {
                 let fallback = fallback_cue(sent, &proposal.cue, self.budget);
                 store_cue(tx, id, Some(&fallback), &sent.hash, 0, now)?;
                 applied.applied += 1;
-                applied.dropped.push(format!(
+                applied.dropped.push(reason.map_text(|reason| format!(
                     "memory {id}: cue refused ({reason}), rejection {rejections} of {REJECTION_LATCH}; wrote the fallback cue {fallback:?}"
-                ));
+                )));
             } else {
                 store_cue(tx, id, None, &sent.hash, rejections, now)?;
-                applied.dropped.push(format!(
+                applied.dropped.push(reason.map_text(|reason| format!(
                     "memory {id}: cue refused ({reason}), rejection {rejections} of {REJECTION_LATCH}"
-                ));
+                )));
             }
         }
         Ok(applied)

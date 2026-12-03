@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use crate::dreamer::dropped::{Dropped, Kind};
+
 /// One learning a reply proposes, as written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Learning {
@@ -77,7 +79,7 @@ fn list_body(text: &str) -> Result<&str, String> {
 }
 
 /// The cited ids of an `events` attribute: `e12,e40` (a bare `12` too).
-fn event_ids(listed: &str) -> Result<Vec<i64>, String> {
+fn event_ids(listed: &str) -> Result<Vec<i64>, Dropped> {
     let mut ids = Vec::new();
     for token in listed
         .split(|c: char| c == ',' || c.is_whitespace())
@@ -86,19 +88,19 @@ fn event_ids(listed: &str) -> Result<Vec<i64>, String> {
         let digits = token.strip_prefix(['e', 'E']).unwrap_or(token);
         let id: i64 = digits
             .parse()
-            .map_err(|_| format!("{token} is not an event id"))?;
+            .map_err(|_| Kind::Unreadable.reason(format!("{token} is not an event id")))?;
         if !ids.contains(&id) {
             ids.push(id);
         }
     }
     if ids.is_empty() {
-        return Err("the learning cites no events".into());
+        return Err(Kind::Unproven.reason("the learning cites no events"));
     }
     Ok(ids)
 }
 
 /// One `<learning>` element: the learning, or why it can't be read.
-fn learning(attributes: &str, inner: &str) -> Result<Learning, String> {
+fn learning(attributes: &str, inner: &str) -> Result<Learning, Dropped> {
     let mut found = std::collections::HashMap::new();
     for attribute in
         re(r#"([A-Za-z_][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).captures_iter(attributes)
@@ -114,7 +116,7 @@ fn learning(attributes: &str, inner: &str) -> Result<Learning, String> {
         .collect::<Vec<_>>()
         .join(" ");
     if text.is_empty() {
-        return Err("the learning has no text".into());
+        return Err(Kind::UnsuitableText.reason("the learning has no text"));
     }
     Ok(Learning {
         route: found
@@ -133,7 +135,7 @@ fn learning(attributes: &str, inner: &str) -> Result<Learning, String> {
 /// Read a reply's `<learnings>` list: each `<learning>` in order, as the
 /// learning or why it can't be read. A reply without a complete list is
 /// refused as a whole; an empty list is a valid answer.
-pub(crate) fn parse_learnings(text: &str) -> Result<Vec<Result<Learning, String>>, String> {
+pub(crate) fn parse_learnings(text: &str) -> Result<Vec<Result<Learning, Dropped>>, String> {
     let body = list_body(text)?;
     let open = re(r#"(?i)<learning\b((?:[^>"']|"[^"]*"|'[^']*')*)>"#);
     let close = re(r"(?i)</learning\s*>");
@@ -144,12 +146,12 @@ pub(crate) fn parse_learnings(text: &str) -> Result<Vec<Result<Learning, String>
         let attributes = tag.get(1).map_or("", |value| value.as_str());
         let after = &rest[whole.end()..];
         if attributes.trim_end().ends_with('/') {
-            found.push(Err("the learning has no text".into()));
+            found.push(Err(Kind::UnsuitableText.reason("the learning has no text")));
             rest = after;
             continue;
         }
         let Some(end) = close.find(after) else {
-            found.push(Err("a learning is not closed".into()));
+            found.push(Err(Kind::Unreadable.reason("a learning is not closed")));
             break;
         };
         found.push(learning(attributes, &after[..end.start()]));
@@ -244,21 +246,27 @@ pub(crate) fn copies_a_run(text: &str, sources: &[&str]) -> bool {
 
 /// Why `text` can't be written as a learning resting on `sources` (the text
 /// of the events it cites), or `None` when it passes every text check.
-pub(crate) fn text_refusal(text: &str, sources: &[&str]) -> Option<String> {
+pub(super) fn text_refusal(text: &str, sources: &[&str]) -> Option<Dropped> {
     if let Some(mark) = quotation_mark(text) {
-        return Some(format!("the text holds a quotation mark ({mark})"));
+        return Some(
+            Kind::UnsuitableText.reason(format!("the text holds a quotation mark ({mark})")),
+        );
     }
     if let Some(date) = date_pattern().find(text) {
-        return Some(format!("the text holds a date ({})", date.as_str()));
+        return Some(
+            Kind::UnsuitableText.reason(format!("the text holds a date ({})", date.as_str())),
+        );
     }
     if let Some(phrase) = frustration_pattern().find(text) {
-        return Some(format!(
+        return Some(Kind::UnsuitableText.reason(format!(
             "the text keeps a frustration phrase ({})",
             phrase.as_str()
-        ));
+        )));
     }
     if copies_a_run(text, sources) {
-        return Some("the text copies a run of words from the events it cites".into());
+        return Some(
+            Kind::UnsuitableText.reason("the text copies a run of words from the events it cites"),
+        );
     }
     None
 }

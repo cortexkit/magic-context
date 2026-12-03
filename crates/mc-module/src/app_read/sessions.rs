@@ -82,7 +82,7 @@ impl Apps {
     /// Whether a list may show session `key`: no move holds it. Every
     /// runner of a session shares its rows, so a hold under any runner of
     /// its harness and id leaves it out.
-    fn served(&self, key: &SessionRef) -> bool {
+    pub(super) fn served(&self, key: &SessionRef) -> bool {
         self.attached.as_ref().is_none_or(|attached| {
             attached
                 .gate

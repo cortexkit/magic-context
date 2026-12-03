@@ -19,6 +19,47 @@ const COLUMNS: &str = "m.id, m.content, m.category, m.level, m.owner_id,
     m.updated_at, m.expires_at, m.revision, m.mural_cue, m.merged_from,
     m.superseded_by_memory_id";
 
+// The published first turn names the harness that produced the facts. A
+// second turn can handle facts from other chats, so it cannot name their source.
+const FACT_HARNESS: &str = "SELECT CASE WHEN count(DISTINCT s.harness) = 1 THEN min(s.harness) END
+    FROM memory_stage_attempts s
+    WHERE s.project_path = p.project_path AND s.publication_id = p.publication_id
+      AND s.session_id = p.source_session_id AND s.stage = 'turn_one' AND s.state = 'published'";
+
+pub(super) fn facts_sql(filtered: bool) -> String {
+    let waiting = "f.state IN ('retryable', 'in_flight', 'decided_pending')";
+    if filtered {
+        // Find the chat's publications first, then seek their waiting facts
+        // using all four columns of the backlog index. Letting SQLite drive
+        // from the facts instead can walk the project's entire queue.
+        format!(
+            "WITH matched AS MATERIALIZED (
+                 SELECT p.publication_id, p.source_session_id, ({FACT_HARNESS}) AS harness
+                   FROM memory_publications p WHERE p.project_path = ?1 AND p.source_session_id = ?4
+             )
+             SELECT f.id, f.content, f.category, f.state, f.fact_attempts, f.reason,
+                    p.source_session_id, p.harness
+               FROM matched p CROSS JOIN memory_pending_facts f INDEXED BY idx_memory_pending_backlog
+              WHERE p.harness = ?5 AND f.project_path = ?1 AND {waiting}
+                AND f.publication_id = p.publication_id AND f.id > ?2
+              ORDER BY f.id LIMIT ?3"
+        )
+    } else {
+        // Look up origins only for the rows the project-wide page selected.
+        // A missing publication or first turn must not hide an existing fact.
+        format!(
+            "SELECT f.id, f.content, f.category, f.state, f.fact_attempts, f.reason,
+                    p.source_session_id, ({FACT_HARNESS})
+               FROM (SELECT * FROM memory_pending_facts f
+                      WHERE f.project_path = ?1 AND {waiting} AND f.id > ?2
+                      ORDER BY f.id LIMIT ?3) f
+               LEFT JOIN memory_publications p ON p.publication_id = f.publication_id
+                                               AND p.project_path = f.project_path
+              ORDER BY f.id"
+        )
+    }
+}
+
 /// One memory as the pages show it, and the key it sorts under.
 fn memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Value, Vec<Sql>)> {
     let id: i64 = row.get(0)?;
@@ -466,58 +507,96 @@ impl Replica {
         Ok(page.finish(&keyset, "observations"))
     }
 
-    /// `facts.page {project, cursor?, limit?}`: the project's candidate facts
-    /// still waiting for the summarizer's second turn, in queue order.
+    /// `facts.page {project, session?, cursor?, limit?}`: the project's
+    /// candidate facts still waiting for the summarizer's second turn, in
+    /// queue order. A fact names its chat only when the origin is known.
     pub(super) fn facts_page(&self, p: &Map<String, Value>) -> Result<Value, Refusal> {
         let project = string(p, "project")?;
-        if !self.apps.knows(project) {
-            return Err(pages::project_unknown());
-        }
+        let sessions = &self
+            .apps
+            .projects
+            .get(project)
+            .ok_or_else(pages::project_unknown)?
+            .sessions;
+        let session = p
+            .get("session")
+            .filter(|value| !value.is_null())
+            .map(super::session)
+            .transpose()?;
         let limit = pages::limit(p, 200)?;
-        let keyset = Keyset::new("facts.page", &json!([project]));
-        let after = keyset.after(p, "i")?;
+        let filters = match &session {
+            Some(session) => json!([project, session]),
+            // Older unfiltered cursors must still name this queue.
+            None => json!([project]),
+        };
+        let keyset = Keyset::new("facts.page", &filters);
+        let after = match keyset.after(p, "i")?.as_deref() {
+            Some([Sql::Integer(id)]) => *id,
+            _ => 0,
+        };
+        let mut binds = vec![
+            Sql::Text(project.into()),
+            Sql::Integer(after),
+            Sql::Integer(limit as i64 + 1),
+        ];
+        let mut page = Page::new(limit);
+        // The publish record names the harness and id, not the current
+        // runner. Its sender can still be the old runner after a move.
+        let mut origins = HashMap::new();
+        for key in sessions {
+            if !key.session.is_empty() && !key.harness.is_empty() && !key.runner.is_empty() {
+                origins
+                    .entry((key.harness.as_str(), key.session.as_str()))
+                    .and_modify(|origin| *origin = None)
+                    .or_insert(Some(key));
+            }
+        }
+        let origin = |harness: &str, id: &str| {
+            origins
+                .get(&(harness, id))
+                .copied()
+                .flatten()
+                .filter(|key| self.apps.served(key))
+        };
+        if let Some(session) = &session {
+            if origin(&session.harness, &session.session) != Some(session) {
+                return Ok(page.finish(&keyset, "facts"));
+            }
+            binds.extend([
+                Sql::Text(session.session.clone()),
+                Sql::Text(session.harness.clone()),
+            ]);
+        }
         let conn = self.context()?;
-        // Applied and covered facts have left the queue; the other states
-        // still wait for a decision.
-        let rows: Vec<(i64, String, String, String, i64, Option<String>)> = conn
-            .prepare(
-                "SELECT id, content, category, state, fact_attempts, reason
-                   FROM memory_pending_facts
-                  WHERE project_path = ?1 AND state IN ('retryable', 'in_flight', 'decided_pending')
-                    AND id > ?2
-                  ORDER BY id LIMIT ?3",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_map(
-                        params![
-                            project,
-                            after
-                                .and_then(|after| match after[0] {
-                                    Sql::Integer(id) => Some(id),
-                                    _ => None,
-                                })
-                                .unwrap_or(0),
-                            limit as i64 + 1
-                        ],
-                        |row| {
-                            Ok((
-                                row.get(0)?,
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                row.get(4)?,
-                                row.get(5)?,
-                            ))
-                        },
-                    )?
-                    .collect()
+        let mut statement = conn
+            .prepare(&facts_sql(session.is_some()))
+            .map_err(pages::store_error)?;
+        let rows = statement
+            .query_map(rusqlite::params_from_iter(binds), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                ))
             })
             .map_err(pages::store_error)?;
-        let mut page = Page::new(limit);
-        for (id, content, category, state, attempts, reason) in rows {
+        for result in rows {
+            let (id, content, category, state, attempts, reason, source, harness) =
+                result.map_err(pages::store_error)?;
             let mut row = json!({"id": id, "content": content, "category": category, "state": state, "attempts": attempts});
             pages::put(&mut row, "reason", reason.map(Value::from));
+            if let Some(key) = harness
+                .as_deref()
+                .zip(source.as_deref())
+                .and_then(|(harness, source)| origin(harness, source))
+            {
+                row["session"] = json!(key);
+            }
             if !page.push(row, vec![Sql::Integer(id)])? {
                 break;
             }

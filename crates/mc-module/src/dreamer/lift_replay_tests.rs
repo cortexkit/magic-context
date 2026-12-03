@@ -539,7 +539,12 @@ fn lift_apply_report() {
     for (index, outcome) in outcomes.iter().enumerate() {
         if let Some(placed) = &outcome.placed {
             moved.extend(placed.moved.iter().map(|(id, reason)| (index, *id, reason)));
-            refused.extend(placed.refused.iter().map(|(id, why)| (index, *id, why)));
+            refused.extend(
+                placed
+                    .refused
+                    .iter()
+                    .map(|(id, why)| (index, *id, why.text())),
+            );
         }
     }
     let applied_batches = outcomes

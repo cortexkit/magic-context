@@ -87,9 +87,15 @@ fn review_1201_bad_lab_spec_names_the_requested_command() {
     }
 }
 
-/// A task kind as a person reads it: `classify-memories` is "Classify
-/// memories".
-fn task_label(kind: &str) -> String {
+/// A task kind as a person reads it: the title the app read `dreamer.status`
+/// shows on the task's row (`compress-cues` is "Shorten memory cues"), so a
+/// person who picks a task to run finds it under the name they already know.
+/// A kind without a title is spelled out from its name instead
+/// (`some-kind` is "Some kind"), so a label is never blank.
+pub(crate) fn task_title(kind: &str) -> String {
+    if let Some((title, _)) = crate::dreamer::engine::task_words(kind) {
+        return title.to_owned();
+    }
     let words = kind.replace('-', " ");
     let mut chars = words.chars();
     chars
@@ -181,8 +187,8 @@ where
     };
     let mut preview = Preview::new(version, true);
     preview.effect = Some(format!(
-        "Runs {} for this project now; it counts as the task's scheduled run.",
-        task_label(&kind)
+        "Runs the task \"{}\" for this project now; it counts as the task's scheduled run.",
+        task_title(&kind)
     ));
     preview.facts = Some(vec![count(
         "Failures in a row",

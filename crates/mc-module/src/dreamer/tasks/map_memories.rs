@@ -60,6 +60,7 @@ use super::classify::{attribute, body, describe_shape, re};
 use super::directive::directive_shaped_rule;
 use super::LIVE_MEMORY;
 use crate::dreamer::branches::main_checkout;
+use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::run::{StepCap, TaskInput, TaskReply};
 use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
 use crate::memory_profile::Profile;
@@ -1173,17 +1174,17 @@ impl MapBatch {
         &self,
         proposal: &Mapping,
         seen: &Seen,
-        dropped: &mut Vec<String>,
+        dropped: &mut Vec<Dropped>,
     ) -> (Vec<String>, &'static str) {
         let id = proposal.id;
         if proposal.independent {
             return (Vec::new(), MAPPER);
         }
         if directive_shaped_rule(&seen.category, &seen.content) {
-            dropped.push(format!(
+            dropped.push(Kind::NotCovered.reason(format!(
                 "memory {id}: a directive-shaped project rule names files to act on, not code that backs it; recorded as file-independent ({REJECTED}) instead of {}",
                 proposal.files.join(", ")
-            ));
+            )));
             return (Vec::new(), REJECTED);
         }
         let mut files: Vec<String> = Vec::new();
@@ -1194,13 +1195,15 @@ impl MapBatch {
                         files.push(path);
                     }
                 }
-                Err(why) => dropped.push(format!("memory {id}: {file} {why}")),
+                Err(why) => {
+                    dropped.push(Kind::Unproven.reason(format!("memory {id}: {file} {why}")))
+                }
             }
         }
         if files.is_empty() {
-            dropped.push(format!(
+            dropped.push(Kind::Unproven.reason(format!(
                 "memory {id}: none of its files passed the checks; recorded as file-independent ({REJECTED})"
-            ));
+            )));
             return (Vec::new(), REJECTED);
         }
         files.sort();
@@ -1232,9 +1235,9 @@ impl MapBatch {
         for proposal in proposals {
             let id = proposal.id;
             let Some(seen) = self.read.iter().find(|memory| memory.id == id) else {
-                applied
-                    .dropped
-                    .push(format!("memory {id} is not one this batch sent"));
+                applied.dropped.push(
+                    Kind::Unreadable.reason(format!("memory {id} is not one this batch sent")),
+                );
                 continue;
             };
             let current: Option<(bool, i64)> = tx
@@ -1248,16 +1251,16 @@ impl MapBatch {
             match current {
                 Some((true, revision)) if revision == seen.revision => {}
                 Some((true, revision)) => {
-                    applied.dropped.push(format!(
+                    applied.dropped.push(Kind::Changed.reason(format!(
                         "memory {id} changed after the batch read it (revision {}, now {revision})",
                         seen.revision
-                    ));
+                    )));
                     continue;
                 }
                 _ => {
-                    applied.dropped.push(format!(
+                    applied.dropped.push(Kind::Gone.reason(format!(
                         "memory {id} is no longer a live memory of the project"
-                    ));
+                    )));
                     continue;
                 }
             }

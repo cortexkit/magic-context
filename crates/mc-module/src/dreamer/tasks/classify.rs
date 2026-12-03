@@ -27,6 +27,7 @@ use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::json;
 
+use crate::dreamer::dropped::Kind;
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
 use crate::memory_writes::{
@@ -531,9 +532,9 @@ impl ClassifyBatch {
             };
             let Some(current) = current(tx, id, &self.project)?.filter(|current| current.live)
             else {
-                applied.dropped.push(format!(
+                applied.dropped.push(Kind::Gone.reason(format!(
                     "memory {id} is no longer a live memory of the project"
-                ));
+                )));
                 continue;
             };
             let was = &current.values;
@@ -553,17 +554,17 @@ impl ClassifyBatch {
                 continue;
             }
             if current.revision != read_revision {
-                applied.dropped.push(format!(
+                applied.dropped.push(Kind::Changed.reason(format!(
                     "memory {id} changed after the batch read it (revision {read_revision}, now {})",
                     current.revision
-                ));
+                )));
                 continue;
             }
             if changed {
                 let Some(snapshot) = history_snapshot(tx, id)? else {
-                    applied.dropped.push(format!(
+                    applied.dropped.push(Kind::NoUndo.reason(format!(
                         "memory {id} holds a row the undo history can't record"
-                    ));
+                    )));
                     continue;
                 };
                 // Clause evidence is kept per revision. The text stays the

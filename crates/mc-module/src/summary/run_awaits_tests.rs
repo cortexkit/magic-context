@@ -757,6 +757,7 @@ async fn summary_model_retry_honors_the_structured_run_floor() {
 #[tokio::test(start_paused = true)]
 async fn run_awaits_caller_transient_retry_honors_next_and_existing_backoff() {
     for floor_ms in [0, 10_000] {
+        let planned = std::time::Instant::now();
         let client = Runner::ended(transient(Some((now_ms() + floor_ms) as u64)));
         let mut completed = RunResult::new("r1", states::COMPLETED);
         completed.final_message = Some(cortexkit_role_llm_runner::run::FinalMessage {
@@ -772,9 +773,17 @@ async fn run_awaits_caller_transient_retry_honors_next_and_existing_backoff() {
         assert_eq!(text, "summary");
         let elapsed = tokio::time::Instant::now() - started;
         if floor_ms == 0 {
-            assert!((Duration::from_secs(2)..Duration::from_secs(3)).contains(&elapsed));
+            // The first backoff is 2 s plus up to a full second of jitter, so
+            // exactly 3 s is a legal wait and the range includes it.
+            assert!((Duration::from_secs(2)..=Duration::from_secs(3)).contains(&elapsed));
         } else {
-            assert!((Duration::from_millis(9_900)..=Duration::from_secs(10)).contains(&elapsed));
+            // The floor is a wall-clock time, so the wait is the 10 s less the
+            // real time that passed before the retry was planned. Measure that
+            // time instead of assuming the machine is fast; 2 ms cover the two
+            // readings' rounding to whole milliseconds.
+            let least = Duration::from_secs(10)
+                .saturating_sub(planned.elapsed() + Duration::from_millis(2));
+            assert!((least..=Duration::from_secs(10)).contains(&elapsed));
         }
         assert_eq!(*client.sends.lock().unwrap(), 2);
     }

@@ -639,7 +639,8 @@ fn apply_replies(args: &ApplyArgs) -> Value {
                 let refusal = match batch.decide(&tx, verdict).expect("read the store copy") {
                     Decided::Refused(reason) | Decided::Declined(_, reason) => {
                         let prefix = format!("memory {}: ", verdict.id);
-                        Some(reason.strip_prefix(&prefix).unwrap_or(&reason).to_owned())
+                        let text = reason.text();
+                        Some(text.strip_prefix(&prefix).unwrap_or(text).to_owned())
                     }
                     Decided::Skipped(_, why) => Some(why),
                     Decided::Write(..) if verdict.decision == Decision::Skip => {

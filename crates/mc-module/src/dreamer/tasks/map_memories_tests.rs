@@ -933,7 +933,7 @@ fn applying_drops_an_id_the_batch_never_sent_or_a_memory_changed_since_it_was_re
     assert_eq!(applied.proposed, 5);
     assert_eq!(applied.applied, 1);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 1 changed after the batch read it (revision 1, now 2)",
             "memory 2 is no longer a live memory of the project",
@@ -982,7 +982,7 @@ fn a_file_must_be_tracked_present_and_inside_the_checkout() {
     );
     assert_eq!(applied.applied, 2);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 1: src/scratch.rs is not a file git tracks in the checkout",
             "memory 1: src/escape.rs leads outside the checkout once its links are resolved",
@@ -1046,7 +1046,7 @@ fn a_directive_shaped_project_rule_never_maps_to_files() {
     for id in 1..=4 {
         assert_eq!(store.mapped(id), [mapped("", REJECTED)], "memory {id}");
         assert_eq!(
-            applied[id as usize - 1].dropped,
+            applied[id as usize - 1].dropped_texts(),
             [format!(
                 "memory {id}: a directive-shaped project rule names files to act on, not code that backs it; recorded as file-independent (host_rejected_fallback) instead of src/view.rs"
             )]
@@ -1274,7 +1274,20 @@ async fn a_due_run_maps_each_memory_in_a_child_of_its_own_through_the_engine() {
 
     let (outcome, proposed, applied, dropped) = &ran.run;
     assert_eq!((outcome.as_str(), *proposed, *applied), ("applied", 3, 2));
-    assert_eq!(dropped, &json!(["memory 9 is not one this batch sent"]));
+    assert_eq!(
+        dropped,
+        &json!([{"kind":"unreadable","text":"memory 9 is not one this batch sent"}])
+    );
+    ran.db.with_connection(|conn| {
+        let run = conn
+            .query_row("SELECT id FROM dream_task_runs", [], |row| row.get(0))
+            .unwrap();
+        crate::app_read::dreamer_tests::assert_stored_run_dropped_kinds(
+            conn,
+            run,
+            &[Some("unreadable")],
+        );
+    });
     let sends = ran.client.sends.lock().unwrap();
     assert_eq!(
         sends
@@ -1549,7 +1562,7 @@ fn a_run_from_a_worktree_maps_to_files_the_main_checkouts_last_commit_holds() {
         6,
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 1: src/staged.rs is not in the checkout's last commit",
             "memory 1: src/wip.rs is not a file git tracks in the checkout",

@@ -285,7 +285,7 @@ pub(super) fn declarations() -> Vec<Command> {
     task.options = Some(
         task_kinds()
             .into_iter()
-            .map(|kind| ChoiceOption::new(kind, label_of(&kind.replace('-', "_"))))
+            .map(|kind| ChoiceOption::new(kind, super::dreamer::task_title(kind)))
             .collect(),
     );
     commands.push(command(
