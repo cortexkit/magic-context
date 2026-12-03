@@ -427,6 +427,29 @@ fn second_finisher_returns_the_first_finishers_late_rows() {
 }
 
 #[test]
+fn a_second_mover_can_replace_in_progress_staging_before_the_first_starts() {
+    let fixture=Fixture::new();
+    fixture.context().execute_batch("INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at)
+      SELECT 'other-source',harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,created_at FROM compartments WHERE session_id='oc-synthetic'").unwrap();
+    let context=fixture.path("context.db");
+    let state=fixture.path("sessions.db");
+    crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| *hook=Some(Box::new(move || {
+        let db=ContextDb::open_for_move(&context).unwrap();
+        let store=Store::open_for_move(&state).unwrap();
+        let mut second=request(FORWARD);
+        second.source_session=Some("other-source".into());
+        move_in(db,&store,&crate::pass::Settings::default().into(),&second).unwrap();
+    })));
+    let refused=fixture.run(&request(FORWARD)).unwrap_err();
+    assert!(refused.starts_with("move_plan_changed:"),"{refused}");
+    let conn=fixture.context();
+    assert!(crate::move_batches::record(&conn,&fence_key("opencode2",SOURCE)).unwrap().is_none());
+    let original:i64=conn.query_row("SELECT count(*) FROM compartments WHERE session_id=?1",[SOURCE],|row| row.get(0)).unwrap();
+    assert_eq!(original,2);
+    assert_eq!(fixture.fence("claude-code","cc-synthetic")["source_session"],"other-source");
+}
+
+#[test]
 fn first_write_verifies_the_saved_batch_contents() {
     let fixture = Fixture::new();
     let path = fixture.path("context.db");
