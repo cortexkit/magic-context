@@ -846,14 +846,17 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 async fn run_bounded_binary(program: &str, args: &[&str]) -> Option<String> {
     let mut command = tokio::process::Command::new(program);
     command.args(args).no_window().kill_on_drop(true);
-    run_bounded_command(command).await
+    run_bounded_command(command, PROBE_TIMEOUT)
+        .await
+        .map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
 }
 
-async fn run_bounded_command(mut command: tokio::process::Command) -> Option<String> {
-    match tokio::time::timeout(PROBE_TIMEOUT, command.output()).await {
-        Ok(Ok(output)) if output.status.success() => {
-            Some(String::from_utf8_lossy(&output.stdout).to_string())
-        }
+async fn run_bounded_command(
+    mut command: tokio::process::Command,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    match tokio::time::timeout(timeout, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => Some(output.stdout),
         _ => None,
     }
 }
@@ -885,7 +888,12 @@ async fn run_in_login_shell(
     command: String,
     cwd: Option<PathBuf>,
 ) -> Option<String> {
-    run_bounded_command(login_shell_command(&shell, &command, cwd.as_deref())).await
+    run_bounded_command(
+        login_shell_command(&shell, &command, cwd.as_deref()),
+        PROBE_TIMEOUT,
+    )
+    .await
+    .map(|stdout| String::from_utf8_lossy(&stdout).into_owned())
 }
 
 #[cfg(unix)]
@@ -1009,9 +1017,12 @@ async fn opencode_cli_available() -> bool {
         return false;
     };
     for bin in opencode_cli_candidates() {
-        if run_bounded_command(opencode_probe_command(&bin, &["--version"], &cwd))
-            .await
-            .is_some()
+        if run_bounded_command(
+            opencode_probe_command(&bin, &["--version"], &cwd),
+            PROBE_TIMEOUT,
+        )
+        .await
+        .is_some()
         {
             return true;
         }
@@ -1019,9 +1030,12 @@ async fn opencode_cli_available() -> bool {
 
     if cfg!(target_os = "windows") {
         if let Some(bin) = resolve_via_where("opencode").await {
-            if run_bounded_command(opencode_probe_command(&bin, &["--version"], &cwd))
-                .await
-                .is_some()
+            if run_bounded_command(
+                opencode_probe_command(&bin, &["--version"], &cwd),
+                PROBE_TIMEOUT,
+            )
+            .await
+            .is_some()
             {
                 return true;
             }
@@ -1099,6 +1113,36 @@ fn parse_opencode_catalog(text: &str) -> OpencodeCatalog {
     catalog
 }
 
+fn parse_opencode_v2_catalog(text: &str) -> Option<OpencodeCatalog> {
+    let payload: serde_json::Value = serde_json::from_str(text).ok()?;
+    let rows = payload.get("data").unwrap_or(&payload).as_array()?;
+    let mut catalog = OpencodeCatalog::default();
+    for row in rows {
+        let (Some(provider), Some(id)) = (row["providerID"].as_str(), row["id"].as_str()) else {
+            continue;
+        };
+        if provider.contains('/') {
+            continue;
+        }
+        let Some(model) = catalog_model_id(&format!("{provider}/{id}")) else {
+            continue;
+        };
+        if let Some(variants) = row["variants"].as_array() {
+            let mut ids: Vec<_> = variants
+                .iter()
+                .filter_map(|variant| variant["id"].as_str().map(str::to_owned))
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            catalog.variants.insert(model.clone(), ids);
+        }
+        catalog.models.push(model);
+    }
+    catalog.models.sort_unstable();
+    catalog.models.dedup();
+    (!catalog.models.is_empty()).then_some(catalog)
+}
+
 fn catalog_model_id(value: &str) -> Option<String> {
     let value = value.trim().trim_matches(',');
     let (provider, model) = value.split_once('/')?;
@@ -1125,6 +1169,58 @@ pub fn parse_opencode_models_output(text: &str) -> Vec<String> {
 // Loading providers and plugins on a cold OpenCode 2 startup can take much longer
 // than the short probe used for install-state detection.
 const MODEL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+const OPENCODE_V2_MODEL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+// Keep the version rules the same as in `packages/plugin/src/shared/opencode-db-path.ts`.
+fn is_opencode_v2(version: &str) -> bool {
+    version.split_whitespace().any(|word| {
+        let word = word.trim_start_matches('v');
+        word.starts_with("0.0.0-beta-") || word.starts_with("0.0.0-dev-")
+    }) || version
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|part| !part.is_empty())
+        .and_then(|part| part.parse::<u32>().ok())
+        .is_some_and(|major| major >= 2)
+}
+
+async fn read_opencode_v2_catalog(command: tokio::process::Command) -> Option<OpencodeCatalog> {
+    let stdout = run_bounded_command(command, OPENCODE_V2_MODEL_PROBE_TIMEOUT).await?;
+    parse_opencode_v2_catalog(std::str::from_utf8(&stdout).ok()?)
+}
+
+async fn probe_opencode_v2_catalog(bin: &str, cwd: &Path) -> Option<OpencodeCatalog> {
+    let version = run_bounded_command(
+        opencode_probe_command(bin, &["--version"], cwd),
+        PROBE_TIMEOUT,
+    )
+    .await?;
+    if !is_opencode_v2(&String::from_utf8_lossy(&version)) {
+        return None;
+    }
+    let directory = format!("directory={}", cwd.to_str()?);
+    let args = ["api", "model.list", "--param", &directory];
+    read_opencode_v2_catalog(opencode_probe_command(bin, &args, cwd)).await
+}
+
+#[cfg(unix)]
+async fn probe_login_shell_opencode_v2_catalog(cwd: &Path) -> Option<OpencodeCatalog> {
+    let shell = std::env::var("SHELL").ok()?;
+    let version = run_bounded_command(
+        login_shell_command(&shell, "opencode --version", Some(cwd)),
+        PROBE_TIMEOUT,
+    )
+    .await?;
+    if !is_opencode_v2(&String::from_utf8_lossy(&version)) {
+        return None;
+    }
+    let mut command = login_shell_command(
+        &shell,
+        r#"opencode api model.list --param "directory=$MC_OPENCODE_PROBE_DIR""#,
+        Some(cwd),
+    );
+    command.env("MC_OPENCODE_PROBE_DIR", cwd.to_str()?);
+    read_opencode_v2_catalog(command).await
+}
 
 async fn probe_opencode_catalog(
     bin: &str,
@@ -1156,6 +1252,18 @@ async fn probe_opencode_catalog(
                 Ok(catalog)
             }
         }
+    }
+}
+
+async fn probe_opencode_model_candidate(bin: &str, cwd: &Path) -> Result<OpencodeCatalog, String> {
+    if let Some(catalog) = probe_opencode_v2_catalog(bin, cwd).await {
+        return Ok(catalog);
+    }
+    // Older/newer hosts may not expose verbose model metadata. IDs remain usable.
+    match probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, true, cwd).await {
+        Ok(catalog) => Ok(catalog),
+        Err(error) if error.contains("timed out") || error.contains("Couldn't run") => Err(error),
+        Err(_) => probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, false, cwd).await,
     }
 }
 
@@ -1198,15 +1306,7 @@ async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, St
     // start background work only on a tool call (rather than at plugin load) are
     // not triggered by a model listing.
     for bin in &candidates {
-        // Older/newer hosts may not expose verbose model metadata. IDs remain usable.
-        let catalog = match probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, true, &cwd).await {
-            Ok(catalog) => Ok(catalog),
-            Err(error) if error.contains("timed out") || error.contains("Couldn't run") => {
-                Err(error)
-            }
-            Err(_) => probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, false, &cwd).await,
-        };
-        match catalog {
+        match probe_opencode_model_candidate(bin, &cwd).await {
             Ok(models) => return Ok(models),
             Err(err) if !err.contains("Couldn't run OpenCode models:") => failure = Some(err),
             Err(_) => {}
@@ -1215,6 +1315,9 @@ async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, St
 
     if cfg!(target_os = "windows") {
         if let Some(bin) = resolve_via_where("opencode").await {
+            if let Some(catalog) = probe_opencode_v2_catalog(&bin, &cwd).await {
+                return Ok(catalog);
+            }
             if let Ok(models) = probe_opencode_catalog(&bin, MODEL_PROBE_TIMEOUT, false, &cwd).await
             {
                 return Ok(models);
@@ -1224,6 +1327,10 @@ async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, St
 
     // Login-shell fallback for version-manager (mise/nvm/fnm) installs the
     // hardcoded candidates can't enumerate — see run_via_login_shell.
+    #[cfg(unix)]
+    if let Some(catalog) = probe_login_shell_opencode_v2_catalog(&cwd).await {
+        return Ok(catalog);
+    }
     if let Some(text) = run_via_login_shell("opencode models".to_string(), Some(cwd)).await {
         let models = parse_opencode_models_output(&text);
         if !models.is_empty() {
@@ -2308,6 +2415,109 @@ mod tests {
         .unwrap();
         assert_eq!(catalog.models, vec!["mock/model"]);
         assert_eq!(catalog.variants["mock/model"], vec!["operator-defined"]);
+    }
+
+    #[cfg(unix)]
+    async fn discover_with_catalog_stub(
+        version: &str,
+        api_reply: &str,
+        verbose_reply: &str,
+    ) -> (super::OpencodeCatalog, String) {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("catalog working dir");
+        std::fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        let script = format!(
+            r#"#!/bin/sh
+case "$1:$2" in
+  --version:) printf '%s\n' '{version}' ;;
+  api:model.list)
+    printf '%s\n' api >> calls
+    [ "$#" -eq 4 ] && [ "$3" = '--param' ] && [ "$4" = "directory=$(pwd -P)" ] || exit 2
+    {api_reply}
+    ;;
+  models:--verbose)
+    printf '%s\n' verbose >> calls
+    {verbose_reply}
+    ;;
+  models:)
+    printf '%s\n' plain >> calls
+    printf '%s\n' anthropic/claude-opus-5-5
+    ;;
+  *) exit 2 ;;
+esac
+"#
+        );
+        let bin = crate::test_bin::write_test_executable("opencode", &script, "");
+        let catalog = super::probe_opencode_model_candidate(bin.to_str().unwrap(), &cwd)
+            .await
+            .unwrap();
+        let calls = std::fs::read_to_string(cwd.join("calls")).unwrap();
+        (catalog, calls)
+    }
+
+    #[cfg(unix)]
+    const OPENCODE_2_VERBOSE_ERROR: &str =
+        "printf '%s\\n' 'Unrecognized flag: --verbose in command opencode models' >&2; exit 1";
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_v2_reads_recorded_model_list_variants() {
+        let reply =
+            include_str!("../../../cli/src/commands/fixtures/opencode-2.0.12-model-list.json");
+        let (catalog, calls) = discover_with_catalog_stub(
+            "opencode v2.0.12",
+            &format!("cat <<'JSON'\n{reply}\nJSON"),
+            OPENCODE_2_VERBOSE_ERROR,
+        )
+        .await;
+        let model = "anthropic/claude-opus-5-5";
+        assert_eq!(catalog.models, [model]);
+        assert_eq!(
+            catalog.variants.get(model).map(Vec::as_slice),
+            Some(
+                ["high", "low", "max", "medium", "xhigh"]
+                    .map(String::from)
+                    .as_slice()
+            )
+        );
+        assert_eq!(calls, "api\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_v1_keeps_the_verbose_probe() {
+        let (catalog, calls) = discover_with_catalog_stub(
+            "1.14.41",
+            "exit 1",
+            r#"printf '%s\n' 'anthropic/claude-opus-5-5' '{"variants":{"high":{},"low":{}}}'"#,
+        )
+        .await;
+        assert_eq!(catalog.models, vec!["anthropic/claude-opus-5-5"]);
+        assert_eq!(
+            catalog.variants["anthropic/claude-opus-5-5"],
+            ["high", "low"]
+        );
+        assert_eq!(calls, "verbose\n");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_v2_falls_back_to_plain_models() {
+        for (version, reply) in [
+            ("opencode v2.2.5", "exit 1"),
+            (
+                "opencode v0.0.0-beta-19234",
+                "printf '%s\\n' '{\"data\":[]}'",
+            ),
+            ("opencode v0.0.0-dev-19234", "printf '%s\\n' 'not JSON'"),
+        ] {
+            let (catalog, calls) =
+                discover_with_catalog_stub(version, reply, OPENCODE_2_VERBOSE_ERROR).await;
+            assert_eq!(catalog.models, vec!["anthropic/claude-opus-5-5"]);
+            assert!(catalog.variants.is_empty());
+            assert_eq!(calls, "api\nverbose\nplain\n");
+        }
     }
 
     #[test]
