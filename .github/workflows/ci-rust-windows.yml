@@ -55,6 +55,8 @@ jobs:
       - &windows-bash-image
         name: Identify Git Bash and MSYS executables
         shell: pwsh
+        # Image diagnostics must not stop test execution, even if the probe cannot start.
+        continue-on-error: true
         timeout-minutes: 1
         run: ./scripts/ci/rust-windows-bash.ps1
       - &windows-rust-install

@@ -354,7 +354,9 @@ test("Windows archive-only consumers have no network tool install steps", () => 
     for (const [id, job] of Object.entries(windows.jobs)) {
         const probes = job.steps.filter((step) => step.run === bashProbe);
         expect(probes).toHaveLength(id === "rust-windows-lib-summary" ? 0 : 1);
-        if (probes.length) expect(probes[0]).toMatchObject({ name: "Identify Git Bash and MSYS executables", shell: "pwsh" });
+        if (probes.length) expect(probes[0]).toMatchObject({
+            name: "Identify Git Bash and MSYS executables", shell: "pwsh", "continue-on-error": true, "timeout-minutes": 1,
+        });
     }
     expect(Object.entries(windows.jobs).flatMap(([id, job]) => job.steps
         .filter((step) => step.uses?.startsWith("taiki-e/install-action@"))
