@@ -7,6 +7,7 @@ import type { EmbeddingConfig } from "../../config/schema/magic-context";
 import { formatEmbedStatusText } from "../../hooks/magic-context/format-embed-status";
 import { getMagicContextStorageDir } from "../../shared/data-path";
 import { setEmbeddingSessionBusy } from "../../shared/embedding-activity";
+import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { createCtxSearchTools } from "../../tools/ctx-search/tools";
@@ -2393,6 +2394,51 @@ describe("project embedding registry", () => {
             expect(scans).toHaveLength(3);
         } finally {
             restore();
+        }
+    });
+
+    it("opens the store and repairs misfiled chunks when temp trigger creation fails", () => {
+        const error = new Error("cannot create temp triggers during store open");
+        const originalExec = Database.prototype.exec;
+        const exec = spyOn(Database.prototype, "exec").mockImplementation(function (
+            this: Database,
+            sql: string,
+        ) {
+            if (sql.includes("CREATE TEMP TRIGGER IF NOT EXISTS mc_chunk_scope_binding_bi")) {
+                throw error;
+            }
+            return originalExec.call(this, sql);
+        });
+        const warn = spyOn(logger, "log").mockImplementation(() => {});
+        const repairWarnings = () =>
+            warn.mock.calls.filter(([message]) =>
+                message.includes("chunk scope repair revision unreadable"),
+            );
+        try {
+            const db = useTempDb()!;
+            expect(repairWarnings()).toEqual([[expect.any(String), error]]);
+            const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+            recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+            seedRepairChunk(db, compartmentId, "git:wrong");
+            const { scans, restore } = countRepairScans(db);
+            try {
+                expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                    true,
+                );
+                registerForRepair(db);
+                expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                    false,
+                );
+                registerForRepair(db);
+                registerForRepair(db);
+                expect(scans).toHaveLength(3);
+                expect(repairWarnings()).toEqual([[expect.any(String), error]]);
+            } finally {
+                restore();
+            }
+        } finally {
+            warn.mockRestore();
+            exec.mockRestore();
         }
     });
 

@@ -1,7 +1,10 @@
 import { expect, spyOn, test } from "bun:test";
 import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
-import { readChunkScopeRepairRevision } from "./chunk-scope-repair-revision";
+import {
+    readChunkScopeRepairRevision,
+    tryInstallChunkScopeRepairTriggers,
+} from "./chunk-scope-repair-revision";
 
 test("an unreadable chunk scope revision returns null and warns once per handle", () => {
     const warn = spyOn(logger, "log").mockImplementation(() => {});
@@ -43,5 +46,41 @@ test("an unreadable chunk scope revision returns null and warns once per handle"
         );
     } finally {
         warn.mockRestore();
+    }
+});
+
+test("failed eager and lazy trigger installs share one warning and can retry later", () => {
+    const db = new Database(":memory:");
+    db.exec(`CREATE TABLE schema_migrations_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE session_projects (session_id TEXT, harness TEXT, project_path TEXT);
+        CREATE TABLE compartment_chunk_embeddings (session_id TEXT, harness TEXT, project_path TEXT);`);
+    const originalExec = db.exec.bind(db);
+    const error = new Error("cannot create temp triggers");
+    const warn = spyOn(logger, "log").mockImplementation(() => {});
+    let attempts = 0;
+    const exec = spyOn(db, "exec").mockImplementation((sql: string) => {
+        if (sql.includes("CREATE TEMP TRIGGER IF NOT EXISTS mc_chunk_scope_binding_bi")) {
+            if (++attempts <= 2) throw error;
+        }
+        return originalExec(sql);
+    });
+    try {
+        tryInstallChunkScopeRepairTriggers(db);
+        expect(attempts).toBe(1);
+        expect(readChunkScopeRepairRevision(db)).toBeNull();
+        expect(attempts).toBe(2);
+        expect(warn.mock.calls).toEqual([
+            [expect.stringContaining("chunk scope repair revision unreadable"), error],
+        ]);
+
+        expect(readChunkScopeRepairRevision(db)).not.toBeNull();
+        expect(attempts).toBe(3);
+        expect(
+            db.prepare("SELECT name FROM sqlite_temp_schema WHERE type = 'trigger'").all(),
+        ).toHaveLength(4);
+    } finally {
+        exec.mockRestore();
+        warn.mockRestore();
+        db.close();
     }
 });

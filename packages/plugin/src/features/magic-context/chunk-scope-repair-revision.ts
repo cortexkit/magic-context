@@ -42,6 +42,24 @@ export function installChunkScopeRepairTriggers(db: Database): void {
     installedAtSchema.set(db, schema_version);
 }
 
+/** Prepare a writable handle without making the repair memo a condition of opening it. */
+export function tryInstallChunkScopeRepairTriggers(db: Database): void {
+    try {
+        installChunkScopeRepairTriggers(db);
+    } catch (error) {
+        forgetAndWarn(db, error);
+    }
+}
+
+function forgetAndWarn(db: Database, error: unknown): void {
+    // Let the next registration try again rather than trusting a partial installation.
+    revisions.delete(db);
+    installedAtSchema.delete(db);
+    if (warned.has(db)) return;
+    warned.add(db);
+    log("[magic-context] chunk scope repair revision unreadable; checking without the memo", error);
+}
+
 export interface ChunkScopeRepairRevision {
     binding: string | null;
     rows: string | null;
@@ -56,15 +74,7 @@ export function readChunkScopeRepairRevision(db: Database): ChunkScopeRepairRevi
         return readRevision(db);
     } catch (error) {
         // A missing or unreadable revision cannot prove that repair is complete.
-        revisions.delete(db);
-        installedAtSchema.delete(db);
-        if (!warned.has(db)) {
-            warned.add(db);
-            log(
-                "[magic-context] chunk scope repair revision unreadable; checking without the memo",
-                error,
-            );
-        }
+        forgetAndWarn(db, error);
         return null;
     }
 }
