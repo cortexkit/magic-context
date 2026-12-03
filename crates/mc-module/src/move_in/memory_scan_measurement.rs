@@ -1,0 +1,247 @@
+//! End-to-end lock measurement for a guarded runner move beside unrelated memory.
+
+use super::*;
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use serde_json::json;
+use std::collections::BTreeMap;
+
+const MESSAGES: i64 = 30_000;
+const MAIN_TABLES: &[(&str, i64)] = &[
+    ("memories", 52_337),
+    ("memory_fact_blocks", 19_337),
+    ("memory_stage_attempts", 12_232),
+    ("memory_publications", 7_158),
+    ("memory_check_attempts", 17),
+    ("memory_observations", 5),
+    ("memory_classification_items", 0),
+    ("memory_tool_proposals", 0),
+    ("migration_pending", 0),
+];
+
+#[derive(Default)]
+struct Profile {
+    phase: String,
+    reads: BTreeMap<(String, &'static str, String), (usize, Duration)>,
+}
+
+thread_local! {
+    static PROFILE: RefCell<Option<Profile>> = const { RefCell::new(None) };
+}
+
+pub(super) fn set_write_phase(phase: &str) {
+    PROFILE.with_borrow_mut(|profile| {
+        if let Some(profile) = profile {
+            profile.phase.clear();
+            profile.phase.push_str(phase);
+        }
+    });
+}
+
+fn profile_read(event: TraceEvent<'_>) {
+    let TraceEvent::Profile(stmt, duration) = event else {
+        return;
+    };
+    let sql = stmt.sql();
+    if !sql.starts_with("SELECT ") {
+        return;
+    }
+    PROFILE.with_borrow_mut(|profile| {
+        let Some(profile) = profile else { return };
+        if !matches!(
+            profile.phase.as_str(),
+            "outside-write" | "stage/ready" | "fence"
+        ) {
+            return;
+        }
+        for &(table, _) in MAIN_TABLES {
+            if sql
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == table)
+            {
+                let query = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                let (calls, elapsed) = profile
+                    .reads
+                    .entry((profile.phase.clone(), table, query))
+                    .or_default();
+                *calls += 1;
+                *elapsed += duration;
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "30,000-message runner move beside up to 910,860 unrelated memory rows"]
+fn runner_move_memory_scan_lock_measurement() {
+    for scale in [0, 1, 10] {
+        // An unrelated commit during staging forces the start transaction
+        // to repeat the fingerprint read from planning.
+        for unrelated_commit in [false, true] {
+            run_measurement(scale, unrelated_commit);
+        }
+    }
+}
+
+fn run_measurement(scale: i64, unrelated_commit: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let context = dir.path().join("context.db");
+    ContextDb::create_for_tests(&context).unwrap();
+    let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+    let mut conn = Connection::open(&context).unwrap();
+    let tx = conn.transaction().unwrap();
+    seed_transcript(&tx);
+    seed_memory(&tx, scale);
+    tx.commit().unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    assert_population(&conn, scale);
+    drop(conn);
+
+    let db = ContextDb::open_for_move(&context).unwrap();
+    db.with_connection(|conn| {
+        conn.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(profile_read))
+            .unwrap()
+    });
+    if unrelated_commit {
+        let path = context.clone();
+        crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|slot| {
+            *slot = Some(Box::new(move || {
+                Connection::open(path).unwrap().execute("INSERT INTO notes(session_id,harness,content,created_at,updated_at) VALUES ('other-chat','opencode2','Unrelated write',1,1)", []).unwrap();
+            }));
+        });
+    }
+    let request = runner_request();
+    samples();
+    PROFILE.with_borrow_mut(|slot| {
+        *slot = Some(Profile {
+            phase: "outside-write".into(),
+            ..Profile::default()
+        })
+    });
+    let started = Instant::now();
+    let moved = move_in(
+        db,
+        &store,
+        &crate::pass::Settings::default().into(),
+        &request,
+    )
+    .unwrap();
+    let wall = started.elapsed();
+    let profiled = PROFILE.with_borrow_mut(Option::take).unwrap();
+    assert!(!moved.source_advanced && moved.late_source_rows.is_empty());
+    let held = samples();
+    let hold = |wanted| {
+        let mut matches = held.iter().filter(|(phase, _)| phase == wanted);
+        let duration = matches.next().unwrap().1;
+        assert!(
+            matches.next().is_none(),
+            "expected one transaction for {wanted}"
+        );
+        duration
+    };
+    let start = hold("stage/ready");
+    let final_hold = hold("fence");
+    eprintln!("MEMORY_SCAN scale={scale} unrelated_commit={unrelated_commit} start={start:?} final={final_hold:?} wall={wall:?}");
+    for ((phase, table, sql), (calls, elapsed)) in profiled.reads {
+        eprintln!("MEMORY_SQL scale={scale} unrelated_commit={unrelated_commit} phase={phase} table={table} calls={calls} elapsed={elapsed:?} {sql}");
+    }
+    assert_population(&Connection::open(context).unwrap(), scale);
+}
+
+fn runner_request() -> MoveRequest {
+    let messages: Vec<_> = (1..=MESSAGES).map(|n| json!({"source_entry":n,"source_mid":format!("s{n}"),"entry":n,"mid":format!("d{n}")})).collect();
+    serde_json::from_value(json!({
+        "session":{"runner":"timing-runner","harness":"claude-code","session":"moved-chat"},
+        "source_harness":"opencode2","source_session":"moving-chat","source_runner_entries":true,
+        "preset":"head","model":{"provider":"test","model":"model"},
+        "context_window":100_000,"output_reserve":1_000,"now":10,
+        "rules":{"signed_parts":"none","history_edit_cost":"suffix"},
+        "newest":{"ordinal":MESSAGES,"mid":format!("d{MESSAGES}"),"digest":"synthetic"},
+        "messages":messages,
+    }))
+    .unwrap()
+}
+
+fn seed_transcript(tx: &Connection) {
+    for sequence in 1..=MESSAGES / 100 {
+        let last = sequence * 100;
+        let first = last - 99;
+        tx.execute(
+            "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,p2,created_at)
+             VALUES ('moving-chat','opencode2',?1,?2,?3,?4,?5,'Summary',?6,?6,?6,1)",
+            params![sequence, first, last, format!("s{first}"), format!("s{last}"), "summary body ".repeat(40)],
+        ).unwrap();
+    }
+    let mut source = tx.prepare("INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
+        VALUES ('moving-chat','opencode2',?1,?2,'digest','hash','user',1)").unwrap();
+    let mut fts = tx
+        .prepare(
+            "INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content)
+        VALUES ('moving-chat',?1,?2,'user',?3)",
+        )
+        .unwrap();
+    let mut map = tx.prepare("INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms)
+        VALUES ('moving-chat',?1,?2,1)").unwrap();
+    let normal = "ordinary words in a realistic chat message about code and tests ".repeat(8);
+    let large = "a large tool output line with paths and numbers 12345 ".repeat(900);
+    for n in 1..=MESSAGES {
+        let mid = format!("s{n}");
+        source.execute(params![mid, n]).unwrap();
+        fts.execute(params![mid, n, if n % 500 == 0 { &large } else { &normal }])
+            .unwrap();
+        map.execute(params![n, tx.last_insert_rowid()]).unwrap();
+    }
+    tx.execute_batch("INSERT OR REPLACE INTO message_fts_rowid_map_backfill_state(id,watermark_rowid,completed) VALUES (1,0,1)").unwrap();
+}
+
+fn seed_memory(tx: &Connection, scale: i64) {
+    if scale == 0 {
+        return;
+    }
+    let count = |table| {
+        MAIN_TABLES
+            .iter()
+            .find(|&&(name, _)| name == table)
+            .unwrap()
+            .1
+            * scale
+    };
+    let publications = count("memory_publications");
+    let memory = "Release notes must include the behavior that changes and the checks that ran. Keep the migration explicit and do not silently rewrite user settings. For slow paths, measure latency under representative load and report both warm and cold results.";
+    let fact = "I checked the parser against the request traces. The lexer preserves offsets for escaped delimiters, and the fixture now covers both empty input and a truncated token. We still need the same check in the background indexer because it consumes a different representation.";
+    let populate = |table, insert: &str, body: &str| {
+        let sql = format!("WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < ?1) {insert}");
+        tx.execute(&sql, params![count(table), body, publications])
+            .unwrap_or_else(|error| panic!("{table}: {error}"));
+    };
+    populate("memory_publications",
+        "INSERT INTO memory_publications(publication_id,project_path,source_session_id,commit_order,committed_at)
+         SELECT 'pub-'||i,'other-project-'||(i%1031),'other-chat-'||(i%2047),i,1 FROM seq WHERE ?2='' AND ?3>0", "");
+    populate("memories",
+        "INSERT INTO memories(level,owner_id,category,origin_category,content,normalized_hash,source_session_id,first_seen_at,created_at,updated_at,last_seen_at)
+         SELECT 'project','other-project-'||(i%1031),'swe:architecture','ARCHITECTURE',?2||' Evidence row '||i,'memory-'||i,'other-chat-'||(i%2047),1,1,1,1 FROM seq WHERE ?3>0",memory);
+    populate("memory_fact_blocks",
+        "INSERT INTO memory_fact_blocks(publication_id,source_session_id,start_ordinal,end_ordinal,role,parts_json,joined_text)
+         SELECT 'pub-'||((i-1)%?3+1),'other-chat-'||(((i-1)%?3+1)%2047),(i-1)/?3+1,(i-1)/?3+1,'user',json_array(?2||' Evidence '||i),?2||' Evidence '||i FROM seq",fact);
+    populate("memory_stage_attempts",
+        "INSERT INTO memory_stage_attempts(stage_key,project_path,publication_id,run_attempt,stage,session_id,harness,carrier,state,request_json,started_at)
+         SELECT 'stage-'||i,'other-project-'||(((i-1)%?3+1)%1031),'pub-'||((i-1)%?3+1),(i-1)/?3+1,'memory','other-chat-'||(((i-1)%?3+1)%2047),
+                'opencode2','linked','accepted',json_object('history',?2,'sequence',i),1 FROM seq",fact);
+    populate("memory_check_attempts",
+        "INSERT INTO memory_check_attempts(check_key,decision_key,session_id,harness,kind,operand_ids_json,input_hash,request_profile_hash,request_json,state,started_at)
+         SELECT 'check-'||i,'decision-'||i,'other-chat-'||i,'opencode2','similarity',json_array(i),'hash-'||i,'profile',json_object('evidence',?2),'finished',1 FROM seq WHERE ?3>0",fact);
+    populate("memory_observations",
+        "INSERT INTO memory_observations(content,session_id,project_id,source_start_ordinal,source_end_ordinal,created_at)
+         SELECT ?2||' Observation '||i,'other-chat-'||i,'other-project-'||i,1,2,1 FROM seq WHERE ?3>0",memory);
+}
+
+fn assert_population(conn: &Connection, scale: i64) {
+    for &(table, sample) in MAIN_TABLES {
+        let count: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, sample * scale, "{table}");
+    }
+}

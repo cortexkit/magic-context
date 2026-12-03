@@ -22,6 +22,9 @@ mod compat_tests;
 #[path = "review_probe_tests.rs"]
 mod review_probe_tests;
 
+#[path = "memory_scan_measurement.rs"]
+mod memory_scan_measurement;
+
 pub(crate) type CheckpointSample = (Duration, i64, i64, i64, i64);
 
 thread_local! {
@@ -104,6 +107,7 @@ pub(crate) struct Measure(String, Instant);
 impl Measure {
     pub(crate) fn new(label: &str) -> Self {
         writer::label(label);
+        memory_scan_measurement::set_write_phase(label);
         VERBOSE.with_borrow_mut(|state| {
             if let Some((phase, started)) = state {
                 if phase != label {
@@ -123,6 +127,7 @@ impl Measure {
 impl Drop for Measure {
     fn drop(&mut self) {
         SAMPLES.with_borrow_mut(|samples| samples.push((self.0.clone(), self.1.elapsed())));
+        memory_scan_measurement::set_write_phase("outside-write");
     }
 }
 
