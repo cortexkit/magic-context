@@ -15,8 +15,10 @@ const UNKNOWN_GRACE: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 struct Auth {
-    nats_refused: bool,
+    nats_refused_at: Option<Instant>,
     sign_error: Option<CredentialError>,
+    sign_reported: bool,
+    signed: bool,
 }
 
 /// A retired socket can still report errors. NATS refusal belongs to that
@@ -59,7 +61,11 @@ impl LocalLease {
     }
 
     pub(super) fn record_nats_refusal(&self) {
-        self.auth.lock().unwrap().nats_refused = true;
+        self.auth
+            .lock()
+            .unwrap()
+            .nats_refused_at
+            .get_or_insert_with(Instant::now);
     }
 
     pub(super) fn record_sign(&self, error: Option<CredentialError>) {
@@ -74,7 +80,10 @@ impl LocalLease {
                 *slot = Some(refusal.clone());
             }
         }
-        self.auth.lock().unwrap().sign_error = error;
+        let mut auth = self.auth.lock().unwrap();
+        auth.signed = error.is_none();
+        auth.sign_reported = false;
+        auth.sign_error = error;
     }
 
     pub(super) fn auth_failed(&self) -> bool {
@@ -112,8 +121,37 @@ impl LocalLease {
             .or_else(|| self.auth.lock().unwrap().sign_error.clone())
     }
 
+    fn new_sign_error(&self) -> Option<CredentialError> {
+        if let Some(refusal) = self.key_refusal.lock().unwrap().clone() {
+            return Some(refusal);
+        }
+        let mut auth = self.auth.lock().unwrap();
+        if auth.sign_reported {
+            return None;
+        }
+        auth.sign_reported = true;
+        auth.sign_error.clone()
+    }
+
+    pub(super) fn nats_refused_at(&self) -> Option<Instant> {
+        self.auth.lock().unwrap().nats_refused_at
+    }
+
+    pub(super) fn key_refused(&self) -> bool {
+        self.key_refusal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(refusal_class)
+            == Some(RefusalClass::Fresh)
+    }
+
     fn nats_refused(&self) -> bool {
-        self.auth.lock().unwrap().nats_refused
+        self.nats_refused_at().is_some()
+    }
+
+    fn signed(&self) -> bool {
+        self.auth.lock().unwrap().signed
     }
 }
 
@@ -123,17 +161,79 @@ enum Issue {
     Unclassified(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CredentialCall {
+    Sign,
+    Renew,
+    Issue,
+}
+
+struct TerminalRetry {
+    error: CredentialError,
+    call: CredentialCall,
+    retry_at: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SocketStatus {
+    Usable,
+    Down(Option<Instant>),
+}
+
+struct Outage {
+    since: Instant,
+    /// The latest answer about the key, if it is unclassified. Known
+    /// answers clear this; transport errors leave it alone.
+    unknown: Option<String>,
+}
+
+struct RetryPause {
+    error: String,
+    retry_at: Instant,
+    next_pause: Duration,
+}
+
+impl RetryPause {
+    fn after(error: String, previous: Option<&Self>) -> Self {
+        let delay = previous.map_or(FIRST_ISSUE_PAUSE, |pause| pause.next_pause);
+        Self {
+            error,
+            retry_at: Instant::now() + delay,
+            next_pause: (delay * 2).min(MAX_ISSUE_PAUSE),
+        }
+    }
+}
+
+fn keep_or_error<T>(status: SocketStatus, error: String) -> Result<Option<T>, String> {
+    match status {
+        SocketStatus::Usable => Ok(None),
+        SocketStatus::Down(_) => Err(error),
+    }
+}
+
+fn warn_kept_socket(step: &'static str, code: &str) {
+    tracing::warn!(
+        step,
+        code,
+        "ck-mc: bus: credential maintenance failed; keeping the working connection"
+    );
+}
+
 /// One owner serializes both the credential calls and the dial. Keep the
 /// current key even when no socket can be installed. Once replacement is
-/// required, only the issue RPC runs until it succeeds or is terminally refused.
+/// required, only the issue RPC runs until it succeeds. A terminal refusal
+/// slows the refused call down so a later grant can take effect in-process.
 #[derive(Default)]
 pub(super) struct LeaseOwner {
     lease: Option<Arc<LocalLease>>,
     issue: Option<Issue>,
     next_issue: Option<Instant>,
     issue_pause: Duration,
-    unknown_since: Option<Instant>,
-    terminal: Option<CredentialError>,
+    outage: Option<Outage>,
+    next_fallback: Option<Instant>,
+    renew_pause: Option<RetryPause>,
+    dial_pause: Option<RetryPause>,
+    terminal: Option<TerminalRetry>,
 }
 
 impl LeaseOwner {
@@ -141,12 +241,31 @@ impl LeaseOwner {
         &mut self,
         provider: impl Future<Output = Result<Arc<dyn CredentialProvider>, String>>,
         dial: impl Fn(Arc<LocalLease>) -> F,
-    ) -> Result<T, String> {
-        if let Some(error) = &self.terminal {
-            return Err(error.code().into());
+        socket: impl Fn() -> SocketStatus,
+    ) -> Result<Option<T>, String> {
+        let status = socket();
+        self.sample(status);
+        if matches!(self.issue, Some(Issue::Unclassified(_))) && status == SocketStatus::Usable {
+            self.issue = None;
+            return Ok(None);
         }
+        let retry = match self.terminal_retry() {
+            Ok(retry) => retry,
+            Err(error) => return keep_or_error(socket(), error),
+        };
         if self.lease.is_none() {
             self.issue.get_or_insert(Issue::Startup);
+        }
+        if self.issue.is_none() && !self.lease.as_ref().is_some_and(|lease| lease.key_refused()) {
+            if let Some(pause) = &self.dial_pause {
+                if Instant::now() < pause.retry_at {
+                    let error = pause.error.clone();
+                    self.consider_fallback();
+                    if self.issue.is_none() {
+                        return keep_or_error(socket(), error);
+                    }
+                }
+            }
         }
         if self.issue.is_some() {
             self.check_issue_pause()?;
@@ -155,13 +274,24 @@ impl LeaseOwner {
             Some(lease) => lease.route.clone(),
             None => provider.await?,
         };
+        let mut issued = false;
         loop {
             let next = if self.issue.is_some() {
-                self.issue_key(&route).await?
+                if matches!(self.issue, Some(Issue::Unclassified(_)))
+                    && socket() == SocketStatus::Usable
+                {
+                    self.sample(SocketStatus::Usable);
+                    self.issue = None;
+                    return Ok(None);
+                }
+                let new = self.issue_key(&route).await?;
+                issued = true;
+                new
             } else {
                 let previous = self.lease.as_ref().unwrap().clone();
-                match self.next_lease(&previous).await {
-                    Ok(next) => next,
+                match self.next_lease(&previous, retry, &socket).await {
+                    Ok(Some(next)) => next,
+                    Ok(None) => return Ok(None),
                     Err(_) if self.issue.is_some() => continue,
                     Err(error) => return Err(error),
                 }
@@ -169,22 +299,39 @@ impl LeaseOwner {
             // Save a successful issue or renewal before attempting the dial.
             // Neither a dial failure nor cancellation loses the credential.
             self.lease = Some(next.clone());
-            match dial(next.clone()).await {
+            let result = dial(next.clone()).await;
+            if retry == Some(CredentialCall::Sign) && (next.signed() || result.is_ok()) {
+                self.recovered();
+            }
+            match result {
                 Ok(connected) => {
-                    self.unknown_since = None;
+                    self.outage = None;
+                    self.dial_pause = None;
                     self.issue_pause = Duration::ZERO;
                     self.next_issue = None;
-                    return Ok(connected);
+                    return Ok(Some(connected));
                 }
                 Err(error) => {
-                    if let Some(refusal) = next.sign_error() {
-                        self.observe(&refusal);
-                    } else if next.nats_refused() && next.renewed {
-                        self.unclassified("nats_refused_renewed_credential");
-                    } else if !next.nats_refused() {
-                        self.unknown_since = None;
+                    let status = socket();
+                    self.sample(status);
+                    let refusal = next.new_sign_error();
+                    if let Some(refusal) = &refusal {
+                        self.observe(refusal, CredentialCall::Sign);
+                    } else if self.terminal.is_none() && next.nats_refused() && next.renewed {
+                        self.answer(Some("nats_refused_renewed_credential"));
                     }
+                    self.consider_fallback();
                     if self.issue.is_none() || self.terminal.is_some() {
+                        let keep = status == SocketStatus::Usable && !issued;
+                        self.dial_pause =
+                            Some(RetryPause::after(error.clone(), self.dial_pause.as_ref()));
+                        if keep {
+                            warn_kept_socket(
+                                if refusal.is_some() { "sign" } else { "dial" },
+                                &error,
+                            );
+                            return Ok(None);
+                        }
                         return Err(error);
                     }
                 }
@@ -192,58 +339,129 @@ impl LeaseOwner {
         }
     }
 
-    async fn next_lease(&mut self, lease: &LocalLease) -> Result<Arc<LocalLease>, String> {
-        if let Some(error) = lease.sign_error() {
-            match refusal_class(&error) {
-                Some(RefusalClass::Fresh | RefusalClass::Terminal) => {
-                    self.observe(&error);
-                    return Err(error.code().into());
-                }
-                None => {
-                    self.unknown_since.get_or_insert_with(Instant::now);
-                }
-                _ => {}
+    async fn next_lease(
+        &mut self,
+        lease: &LocalLease,
+        retry: Option<CredentialCall>,
+        socket: &impl Fn() -> SocketStatus,
+    ) -> Result<Option<Arc<LocalLease>>, String> {
+        if let Some(error) = retry.is_none().then(|| lease.new_sign_error()).flatten() {
+            self.observe(&error, CredentialCall::Sign);
+            if self.issue.is_some() {
+                return Err(error.code().into());
+            }
+            if self.terminal.is_some() {
+                return keep_or_error(socket(), error.code().into());
             }
         }
         let mut credential = lease.credential.lock().unwrap().clone();
-        let renew = lease.nats_refused() || lease.needs_renewal();
+        let renew = match retry {
+            Some(CredentialCall::Renew) => true,
+            // A sign needs a dial, and NATS cannot use an expired JWT.
+            Some(CredentialCall::Sign) => credential.exp <= now_ms() / 1000,
+            Some(CredentialCall::Issue) => unreachable!("an issue retry has a pending issue"),
+            None => lease.nats_refused() || lease.needs_renewal(),
+        };
         if renew {
-            match lease.route.renewal(&credential).await {
-                Ok(renewal) => credential.apply(renewal)?,
+            if let Some(pause) = &self.renew_pause {
+                if Instant::now() < pause.retry_at {
+                    let error = pause.error.clone();
+                    self.consider_fallback();
+                    return if self.issue.is_some() {
+                        Err(error)
+                    } else {
+                        keep_or_error(socket(), error)
+                    };
+                }
+            }
+            let result = lease.route.renewal(&credential).await.and_then(|renewal| {
+                credential
+                    .apply(renewal)
+                    .and_then(|()| credential.validate())
+                    .map_err(CredentialError::Invalid)
+            });
+            let status = socket();
+            self.sample(status);
+            match result {
+                Ok(()) => {
+                    self.renew_pause = None;
+                    self.answer(None);
+                    if retry == Some(CredentialCall::Renew) {
+                        self.recovered();
+                    }
+                }
                 Err(error) => {
-                    self.observe(&error);
-                    if matches!(
-                        refusal_class(&error),
-                        Some(RefusalClass::Fresh | RefusalClass::Terminal)
-                    ) {
+                    self.observe(&error, CredentialCall::Renew);
+                    self.consider_fallback();
+                    let class = refusal_class(&error);
+                    if matches!(class, Some(RefusalClass::Fresh | RefusalClass::Terminal)) {
                         lease.record_sign(Some(error.clone()));
                     }
-                    return Err(error.code().into());
+                    if class != Some(RefusalClass::Terminal) {
+                        self.renew_pause = Some(RetryPause::after(
+                            error.code().into(),
+                            self.renew_pause.as_ref(),
+                        ));
+                    } else {
+                        self.renew_pause = None;
+                    }
+                    if self.issue.is_some() {
+                        return Err(error.code().into());
+                    }
+                    if status == SocketStatus::Usable {
+                        warn_kept_socket("renew", error.code());
+                    }
+                    return keep_or_error(status, error.code().into());
                 }
             }
         }
-        Ok(LocalLease::new(
+        Ok(Some(LocalLease::new(
             lease.route.clone(),
             credential,
             renew,
-            lease.key_refusal.clone(),
-        ))
+            // Only the owner can retry after a terminal refusal. Older
+            // sockets cannot start another signing attempt.
+            if retry.is_some() {
+                Arc::default()
+            } else {
+                lease.key_refusal.clone()
+            },
+        )))
     }
 
-    fn observe(&mut self, error: &CredentialError) {
+    fn observe(&mut self, error: &CredentialError, call: CredentialCall) {
         match refusal_class(error) {
             Some(RefusalClass::Fresh) => {
                 self.issue = Some(Issue::Refusal);
-                self.unknown_since = None;
+                self.answer(None);
+                if let Some(terminal) = &mut self.terminal {
+                    terminal.call = CredentialCall::Issue;
+                }
             }
-            Some(RefusalClass::Terminal) => self.stop(error),
-            Some(RefusalClass::Retry | RefusalClass::Transport) => self.unknown_since = None,
-            None => self.unclassified(error.code()),
+            Some(RefusalClass::Terminal) => self.defer_terminal(error, call),
+            Some(RefusalClass::Retry) => self.answer(None),
+            Some(RefusalClass::Transport) => {}
+            None if self.terminal.is_none() => self.answer(Some(error.code())),
+            None => {}
         }
     }
 
-    fn stop(&mut self, error: &CredentialError) {
-        if self.terminal.as_ref() != Some(error) {
+    fn terminal_retry(&mut self) -> Result<Option<CredentialCall>, String> {
+        let Some(terminal) = &mut self.terminal else {
+            return Ok(None);
+        };
+        let now = Instant::now();
+        if now < terminal.retry_at {
+            return Err(terminal.error.code().into());
+        }
+        // Reserve the next retry before I/O, even if a caller cancels or the
+        // dial fails before reaching ck-bus at all.
+        terminal.retry_at = now + MAX_ISSUE_PAUSE;
+        Ok(Some(terminal.call))
+    }
+
+    fn defer_terminal(&mut self, error: &CredentialError, call: CredentialCall) {
+        if self.terminal.as_ref().map(|terminal| &terminal.error) != Some(error) {
             tracing::error!(
                 code = error.code(),
                 "ck-mc: bus: credential maintenance refused"
@@ -252,13 +470,63 @@ impl LeaseOwner {
         if let Some(lease) = &self.lease {
             lease.record_sign(Some(error.clone()));
         }
-        self.terminal = Some(error.clone());
+        let retry_at = Instant::now() + MAX_ISSUE_PAUSE;
+        if call == CredentialCall::Issue {
+            self.next_issue = Some(retry_at);
+        }
+        self.answer(None);
+        self.terminal = Some(TerminalRetry {
+            error: error.clone(),
+            call,
+            retry_at,
+        });
     }
 
-    fn unclassified(&mut self, reason: &str) {
-        let since = self.unknown_since.get_or_insert_with(Instant::now);
-        if since.elapsed() >= UNKNOWN_GRACE {
-            self.issue = Some(Issue::Unclassified(reason.into()));
+    fn recovered(&mut self) {
+        if self.terminal.take().is_some() {
+            tracing::info!("ck-mc: bus: credential works again");
+        }
+    }
+
+    fn sample(&mut self, status: SocketStatus) {
+        match status {
+            SocketStatus::Usable => self.outage = None,
+            SocketStatus::Down(since) => {
+                if self
+                    .outage
+                    .as_ref()
+                    .is_none_or(|old| since.is_some_and(|start| start > old.since))
+                {
+                    self.outage = Some(Outage {
+                        since: since.unwrap_or_else(Instant::now),
+                        unknown: None,
+                    });
+                }
+            }
+        }
+    }
+
+    fn answer(&mut self, unknown: Option<&str>) {
+        if let Some(outage) = &mut self.outage {
+            outage.unknown = unknown.map(str::to_owned);
+        }
+    }
+
+    fn consider_fallback(&mut self) {
+        if self.terminal.is_some()
+            || self.issue.is_some()
+            || self.next_fallback.is_some_and(|at| Instant::now() < at)
+        {
+            return;
+        }
+        if let Some(outage) = &self.outage {
+            if let Some(reason) = outage
+                .unknown
+                .as_ref()
+                .filter(|_| outage.since.elapsed() >= UNKNOWN_GRACE)
+            {
+                self.issue = Some(Issue::Unclassified(reason.clone()));
+            }
         }
     }
 
@@ -277,9 +545,11 @@ impl LeaseOwner {
         let now = Instant::now();
         let pause = self.issue_pause.max(FIRST_ISSUE_PAUSE);
         self.issue_pause = (pause * 2).min(MAX_ISSUE_PAUSE);
-        if let Some(Issue::Unclassified(reason)) = &self.issue {
+        if let Some(Issue::Unclassified(reason)) =
+            self.issue.as_ref().filter(|_| self.terminal.is_none())
+        {
             tracing::warn!(%reason, "ck-mc: bus: issuing a fresh credential after an unresolved outage");
-            self.unknown_since = Some(now);
+            self.next_fallback = Some(now + UNKNOWN_GRACE);
             self.next_issue = Some(now + UNKNOWN_GRACE);
         } else {
             self.next_issue = Some(now + pause);
@@ -287,6 +557,10 @@ impl LeaseOwner {
         match route.issue().await {
             Ok(credential) => {
                 self.issue = None;
+                self.renew_pause = None;
+                self.dial_pause = None;
+                self.answer(None);
+                self.recovered();
                 Ok(LocalLease::new(
                     route.clone(),
                     credential,
@@ -296,7 +570,7 @@ impl LeaseOwner {
             }
             Err(error) => {
                 if refusal_class(&error) == Some(RefusalClass::Terminal) {
-                    self.stop(&error);
+                    self.defer_terminal(&error, CredentialCall::Issue);
                 }
                 Err(error.code().into())
             }

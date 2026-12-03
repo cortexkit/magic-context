@@ -504,6 +504,7 @@ async fn a_new_session_ends_marker_backoff_without_waiting_for_the_timer() {
 
     test_bus.kv.put(KEY, marker(2)).await.unwrap();
     test_bus.down.store(false, Ordering::Relaxed);
+    // Call the test-only bus.forget to simulate a lost socket, then let another user reopen it.
     bus.forget(bus.generation()).await;
     let resumed = tokio::time::Instant::now();
     drop(bus.session().await.unwrap());

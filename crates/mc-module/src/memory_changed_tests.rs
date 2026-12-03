@@ -194,6 +194,21 @@ async fn an_owner_whose_memories_did_not_change_is_not_woken() {
 }
 
 #[tokio::test]
+async fn a_failed_memory_wake_keeps_the_session_for_the_next_commit() {
+    let test_bus = TestBus::new();
+    let (_dir, db, wakes, mut publisher) = watched(&test_bus);
+    agent_save(&db, "pj-a", "Open the session.");
+    assert_eq!(publisher.round(&db, wakes.take()).await.len(), 1);
+    test_bus.down.store(true, Ordering::Relaxed);
+    agent_save(&db, "pj-a", "This wake cannot publish.");
+    assert!(publisher.round(&db, wakes.take()).await.is_empty());
+    test_bus.down.store(false, Ordering::Relaxed);
+    agent_save(&db, "pj-a", "The next wake uses the same session.");
+    assert_eq!(publisher.round(&db, wakes.take()).await.len(), 1);
+    assert_eq!(test_bus.opened.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn with_the_bus_down_writes_succeed_and_nothing_is_published() {
     let test_bus = TestBus::new();
     test_bus.down.store(true, Ordering::Relaxed);

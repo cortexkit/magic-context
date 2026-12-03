@@ -78,7 +78,7 @@ mod lease;
 mod reachability;
 #[path = "bus_retirement.rs"]
 mod retirement;
-use lease::{LeaseOwner, LocalLease};
+use lease::{LeaseOwner, LocalLease, SocketStatus};
 
 /// The module ck-bus runs as.
 const CKBUS: &str = "ckbus";
@@ -164,7 +164,7 @@ impl Credential {
         if renew.credential_public != self.credential_public
             || renew.spawn_generation != self.spawn_generation
             || renew.credential_epoch != self.credential_epoch
-            || renew.exp < self.exp
+            || renew.exp <= self.exp
         {
             return Err("ckbus renewal identity or expiry mismatch".into());
         }
@@ -261,7 +261,7 @@ fn refusal_class(error: &CredentialError) -> Option<RefusalClass> {
             _ => None,
         },
         CredentialError::Transport(_) => Some(Transport),
-        CredentialError::Invalid(_) => Some(Retry),
+        CredentialError::Invalid(_) => None,
     }
 }
 
@@ -455,43 +455,35 @@ async fn connect_with_signer(
             if lease.auth_failed() {
                 return Err(async_nats::AuthError::new("bus_nonce_not_attempted"));
             }
-            for attempt in 0..=3 {
-                match lease.route.sign(&key, &nonce).await {
-                    Ok(signature) => {
-                        lease.record_sign(None);
-                        let mut auth = async_nats::Auth::new();
-                        auth.jwt = Some(jwt.to_string());
-                        auth.signature = Some(signature);
-                        return Ok(auth);
+            // Retry failed signing through the lease owner, not inside the
+            // auth callback where all connection backoff would be bypassed.
+            match lease.route.sign(&key, &nonce).await {
+                Ok(signature) => {
+                    lease.record_sign(None);
+                    let mut auth = async_nats::Auth::new();
+                    auth.jwt = Some(jwt.to_string());
+                    auth.signature = Some(signature);
+                    Ok(auth)
+                }
+                Err(error) => {
+                    // async-nats logs AuthError text itself. Leave the named
+                    // terminal error to the lease owner's once-only diagnostic.
+                    let code = if refusal_class(&error) == Some(RefusalClass::Terminal) {
+                        "bus_nonce_refused"
+                    } else {
+                        error.code()
                     }
-                    Err(error) => {
-                        let class = refusal_class(&error);
-                        let retry =
-                            matches!(class, Some(RefusalClass::Retry | RefusalClass::Transport));
-                        // async-nats logs AuthError text itself. Leave the named
-                        // terminal error to the lease owner's once-only diagnostic.
-                        let code = if class == Some(RefusalClass::Terminal) {
-                            "bus_nonce_refused"
-                        } else {
-                            error.code()
-                        }
-                        .to_owned();
-                        lease.record_sign(Some(error));
-                        if !retry || attempt == 3 {
-                            return Err(async_nats::AuthError::new(code));
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
+                    .to_owned();
+                    lease.record_sign(Some(error));
+                    Err(async_nats::AuthError::new(code))
                 }
             }
-            unreachable!("an auth attempt returns a signature or its last error")
         }
     })
     // Let async-nats reconnect once. If its connection handler stops, Bus
     // opens a replacement socket; only ck-bus decides whether it needs a new key.
     .max_reconnects(1)
     .ignore_discovered_servers()
-    // Four nonce-sign calls can each take two seconds, plus retry spacing.
     .connection_timeout(Duration::from_secs(10));
     let observed = lease.clone();
     let connection = NatsConnection::connect_observed(
@@ -864,7 +856,38 @@ impl RegisterBucket {
 #[allow(clippy::double_must_use)]
 pub(crate) trait SessionFactory: Send + Sync {
     async fn open(&self) -> Result<BusSession, String>;
-    async fn replace(&self, session: &mut BusSession) -> Result<(), String>;
+    /// False means credential maintenance kept the still-usable socket.
+    async fn replace(&self, session: &mut BusSession, probe: SocketProbe) -> Result<bool, String>;
+}
+
+pub(crate) struct SocketProbe {
+    connection: Option<NatsConnection>,
+    lease: Option<Arc<LocalLease>>,
+    reachability: reachability::Reachability,
+}
+
+impl SocketProbe {
+    fn status(&self) -> SocketStatus {
+        let refused = self
+            .lease
+            .as_ref()
+            .and_then(|lease| lease.nats_refused_at());
+        if refused.is_none()
+            && !self.lease.as_ref().is_some_and(|lease| lease.key_refused())
+            && self.connection.as_ref().is_some_and(|connection| {
+                connection.client().connection_state() == async_nats::connection::State::Connected
+                    && *connection.connection_state().borrow() != NatsConnectionState::Closed
+            })
+        {
+            return SocketStatus::Usable;
+        }
+        SocketStatus::Down(
+            refused
+                .into_iter()
+                .chain(self.reachability.outage_since())
+                .min(),
+        )
+    }
 }
 
 /// Local session ownership is independent of the installed socket.
@@ -902,26 +925,50 @@ impl ProductionSessions {
     async fn open_with(
         &self,
         provider: impl Future<Output = Result<Arc<dyn CredentialProvider>, String>> + Send + 'static,
-    ) -> Result<BusSession, String> {
+        probe: Option<SocketProbe>,
+    ) -> Result<Option<BusSession>, String> {
         let cached = self.lease.clone();
         self.runtime
-            .run(async move { cached.lock().await.open(provider, build_session).await })
+            .run(async move {
+                cached
+                    .lock()
+                    .await
+                    .open(provider, build_session, || {
+                        probe
+                            .as_ref()
+                            .map_or(SocketStatus::Down(None), SocketProbe::status)
+                    })
+                    .await
+            })
             .await
             .map_err(|error| format!("bus session open interrupted: {error}"))?
+    }
+
+    async fn open_ckbus(&self, probe: Option<SocketProbe>) -> Result<Option<BusSession>, String> {
+        let path = self.path.clone();
+        self.open_with(
+            async move { Ok(Arc::new(CredentialRoute::connect(&path).await?) as _) },
+            probe,
+        )
+        .await
     }
 }
 
 #[async_trait]
 impl SessionFactory for ProductionSessions {
     async fn open(&self) -> Result<BusSession, String> {
-        let path = self.path.clone();
-        self.open_with(async move { Ok(Arc::new(CredentialRoute::connect(&path).await?) as _) })
-            .await
+        Ok(self
+            .open_ckbus(None)
+            .await?
+            .expect("no installed socket to keep"))
     }
 
-    async fn replace(&self, session: &mut BusSession) -> Result<(), String> {
-        *session = self.open().await?;
-        Ok(())
+    async fn replace(&self, session: &mut BusSession, probe: SocketProbe) -> Result<bool, String> {
+        let Some(next) = self.open_ckbus(Some(probe)).await? else {
+            return Ok(false);
+        };
+        *session = next;
+        Ok(true)
     }
 }
 
@@ -1056,13 +1103,23 @@ impl Bus {
                     if auth_failed || closed || renew || self.current.borrow().is_none() {
                         handoff = !auth_failed && !closed;
                         replaced = retirement_of(active);
-                        // Renewal can return a different key if ck-bus refuses the old one.
+                        // Only a fresh issue can change the key; renewal preserves it.
                         let previous = active.lease.clone();
-                        self.factory.replace(active).await?;
-                        if let (Some(previous), Some(current)) = (previous, &active.lease) {
-                            handoff &= previous.same_key(current);
+                        let probe = SocketProbe {
+                            connection: active.connection.clone(),
+                            lease: previous.clone(),
+                            reachability: self.reachability.clone(),
+                        };
+                        if self.factory.replace(active, probe).await? {
+                            if let (Some(previous), Some(current)) = (previous, &active.lease) {
+                                handoff &= previous.same_key(current);
+                            }
+                            connected = true;
+                        } else {
+                            // A failed handoff did not replace the usable socket.
+                            replaced = None;
+                            connected = self.current.borrow().is_none();
                         }
-                        connected = true;
                     }
                 }
             }

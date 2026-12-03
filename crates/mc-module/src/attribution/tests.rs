@@ -379,6 +379,11 @@ async fn an_unsent_fact_goes_out_on_a_later_round() {
     let sent = test_bus.payloads.lock().unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].2, rows(&db)[0].1.as_bytes());
+    assert_eq!(
+        test_bus.opened.load(Ordering::Relaxed),
+        1,
+        "unacknowledged publishes did not replace the session"
+    );
 }
 
 #[tokio::test]

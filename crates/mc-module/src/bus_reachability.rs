@@ -8,6 +8,7 @@ const DEGRADE_AFTER: Duration = Duration::from_secs(60);
 
 /// The health hook can sample the installed connection without taking the
 /// session lock, which publishers and renewal may hold across network I/O.
+#[derive(Clone)]
 pub(super) struct Reachability(Arc<Mutex<State>>);
 
 struct State {
@@ -95,6 +96,12 @@ impl Reachability {
                 .since
                 .is_some_and(|since| since.elapsed() >= DEGRADE_AFTER),
         )
+    }
+
+    pub(super) fn outage_since(&self) -> Option<Instant> {
+        let mut state = self.0.lock().unwrap();
+        state.sample();
+        state.since
     }
 
     #[cfg(test)]

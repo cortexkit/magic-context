@@ -409,8 +409,12 @@ impl SessionFactory for Sessions {
         ))
     }
 
-    async fn replace(&self, _session: &mut BusSession) -> Result<(), String> {
-        Ok(())
+    async fn replace(
+        &self,
+        _session: &mut BusSession,
+        _probe: SocketProbe,
+    ) -> Result<bool, String> {
+        Ok(true)
     }
 }
 
@@ -734,8 +738,12 @@ impl SessionFactory for TestSessions {
         )
     }
 
-    async fn replace(&self, _session: &mut BusSession) -> Result<(), String> {
-        Ok(())
+    async fn replace(
+        &self,
+        _session: &mut BusSession,
+        _probe: SocketProbe,
+    ) -> Result<bool, String> {
+        Ok(true)
     }
 }
 

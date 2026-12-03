@@ -105,6 +105,8 @@ struct CkbusScript {
     renewals: VecDeque<CredentialError>,
     signs: VecDeque<CredentialError>,
     calls: Vec<(&'static str, tokio::time::Instant)>,
+    nonlater_renewal: bool,
+    change_renewal_epoch: bool,
 }
 
 impl LocalCredential {
@@ -152,13 +154,18 @@ impl CredentialProvider for LocalCredential {
 
     async fn renewal(&self, credential: &Credential) -> Result<Renewal, CredentialError> {
         self.record("renew")?;
+        let script = self.script.lock().unwrap();
         Ok(Renewal {
             jwt: "fresh-fixture-token".to_owned().into(),
-            exp: now_ms() / 1000 + 900,
+            exp: if script.nonlater_renewal {
+                credential.exp
+            } else {
+                (now_ms() / 1000 + 900).max(credential.exp + 1)
+            },
             credential_public: credential.credential_public.clone(),
             user_jwt_id: "renewed".into(),
             spawn_generation: credential.spawn_generation,
-            credential_epoch: credential.credential_epoch,
+            credential_epoch: credential.credential_epoch + u64::from(script.change_renewal_epoch),
         })
     }
 }
@@ -182,18 +189,30 @@ struct LocalSessions {
 impl SessionFactory for LocalSessions {
     async fn open(&self) -> Result<BusSession, String> {
         let provider = self.provider.clone();
-        self.production.open_with(async move { Ok(provider) }).await
+        Ok(self
+            .production
+            .open_with(async move { Ok(provider) }, None)
+            .await?
+            .unwrap())
     }
 
-    async fn replace(&self, session: &mut BusSession) -> Result<(), String> {
-        *session = self.open().await?;
+    async fn replace(&self, session: &mut BusSession, probe: SocketProbe) -> Result<bool, String> {
+        let provider = self.provider.clone();
+        let Some(next) = self
+            .production
+            .open_with(async move { Ok(provider) }, Some(probe))
+            .await?
+        else {
+            return Ok(false);
+        };
+        *session = next;
         if let Some(gate) = &self.stall_next_snapshot {
             session.registers = Arc::new(GatedRegisters {
                 registers: NatsRegisters(session.connection.as_ref().unwrap().clone()),
                 gate: gate.clone(),
             });
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -295,12 +314,17 @@ async fn ready(lease: Arc<LocalLease>) -> Result<Arc<LocalLease>, String> {
 }
 
 async fn signing_dial(lease: Arc<LocalLease>) -> Result<Arc<LocalLease>, String> {
-    let key = lease.credential.lock().unwrap().credential_public.clone();
+    let key = {
+        let credential = lease.credential.lock().unwrap();
+        credential.validate()?;
+        credential.credential_public.clone()
+    };
     if let Err(error) = lease.route.sign(&key, b"fixture").await {
         lease.record_sign(Some(error));
         return Err(lease.dial_error());
     }
-    ready(lease).await
+    lease.record_sign(None);
+    Ok(lease)
 }
 
 async fn refusing_dial(lease: Arc<LocalLease>) -> Result<Arc<LocalLease>, String> {
@@ -308,17 +332,252 @@ async fn refusing_dial(lease: Arc<LocalLease>) -> Result<Arc<LocalLease>, String
     Err(lease.dial_error())
 }
 
+async fn unavailable_dial(_: Arc<LocalLease>) -> Result<Arc<LocalLease>, String> {
+    Err("nats_connect_failed".into())
+}
+
 async fn open_owner<F: Future<Output = Result<Arc<LocalLease>, String>>>(
     owner: &mut LeaseOwner,
     provider: &Arc<LocalCredential>,
     dial: impl Fn(Arc<LocalLease>) -> F,
 ) -> Result<Arc<LocalLease>, String> {
+    Ok(
+        open_owner_at(owner, provider, dial, || SocketStatus::Down(None))
+            .await?
+            .unwrap(),
+    )
+}
+
+async fn open_owner_at<F: Future<Output = Result<Arc<LocalLease>, String>>>(
+    owner: &mut LeaseOwner,
+    provider: &Arc<LocalCredential>,
+    dial: impl Fn(Arc<LocalLease>) -> F,
+    socket: impl Fn() -> SocketStatus,
+) -> Result<Option<Arc<LocalLease>>, String> {
     let route = provider.clone() as Arc<dyn CredentialProvider>;
-    owner.open(async move { Ok(route) }, dial).await
+    owner.open(async move { Ok(route) }, dial, socket).await
 }
 
 fn ended(result: Result<Arc<LocalLease>, String>) -> String {
     result.err().expect("the fixture refuses this attempt")
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_renews_are_paced_for_all_callers_on_a_working_socket() {
+    let log = crate::test_log::capture();
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .extend(std::iter::repeat_n(answer("ckbus_not_ready"), 160));
+    let start = tokio::time::Instant::now();
+    for _ in 0..=150 {
+        assert!(
+            open_owner_at(&mut owner, &provider, ready, || SocketStatus::Usable)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+    }
+    let script = provider.script.lock().unwrap();
+    let renew_attempts: Vec<_> = script
+        .calls
+        .iter()
+        .skip(1)
+        .map(|(call, at)| {
+            assert_eq!(*call, "renew");
+            (*at - start).as_secs()
+        })
+        .collect();
+    assert_eq!(renew_attempts, [0, 6, 16, 36, 76, 136, 196, 256]);
+    assert_eq!(
+        log.count("credential maintenance failed; keeping the working connection"),
+        renew_attempts.len()
+    );
+    assert_eq!(provider.issues.load(Ordering::SeqCst), 1);
+}
+
+#[derive(Clone, Copy)]
+enum UnclassifiedRenewal {
+    UnknownCode,
+    NonlaterExpiry,
+    WrongEpoch,
+    MalformedReply,
+}
+
+async fn unclassified_renewal_after_socket_loss(failure: UnclassifiedRenewal) {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    {
+        let mut script = provider.script.lock().unwrap();
+        match failure {
+            UnclassifiedRenewal::UnknownCode => script
+                .renewals
+                .extend(std::iter::repeat_n(answer("ckbus_new_reason"), 20)),
+            UnclassifiedRenewal::NonlaterExpiry => script.nonlater_renewal = true,
+            UnclassifiedRenewal::WrongEpoch => script.change_renewal_epoch = true,
+            UnclassifiedRenewal::MalformedReply => script.renewals.extend(std::iter::repeat_n(
+                CredentialError::Invalid("ckbus_invalid_renewal".into()),
+                20,
+            )),
+        }
+    }
+    for _ in 0..6 {
+        assert!(
+            open_owner_at(&mut owner, &provider, ready, || SocketStatus::Usable)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            provider.issues.load(Ordering::SeqCst),
+            1,
+            "never rotate a working key"
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+    }
+    let closed = tokio::time::Instant::now();
+    let down = || SocketStatus::Down(Some(closed));
+    assert!(open_owner_at(&mut owner, &provider, ready, down)
+        .await
+        .is_err());
+    tokio::time::advance(Duration::from_secs(119)).await;
+    assert!(open_owner_at(&mut owner, &provider, ready, down)
+        .await
+        .is_err());
+    assert_eq!(provider.issues.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(open_owner_at(&mut owner, &provider, ready, down)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(provider.issues.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_renewals_cannot_rotate_a_working_key_and_outage_starts_on_close() {
+    unclassified_renewal_after_socket_loss(UnclassifiedRenewal::UnknownCode).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn unusable_renewal_body_is_unclassified_only_in_a_real_outage() {
+    unclassified_renewal_after_socket_loss(UnclassifiedRenewal::NonlaterExpiry).await;
+    unclassified_renewal_after_socket_loss(UnclassifiedRenewal::WrongEpoch).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_renewal_reply_is_unclassified_only_in_a_real_outage() {
+    unclassified_renewal_after_socket_loss(UnclassifiedRenewal::MalformedReply).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_timeouts_preserve_outage_age_and_the_latest_key_answer() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    assert!(open_owner(&mut owner, &provider, ready).await.is_ok());
+    let unknown = answer("ckbus_new_reason");
+    let timeout = CredentialError::Transport("timeout".into());
+    provider.script.lock().unwrap().signs.extend([
+        unknown.clone(),
+        timeout.clone(),
+        unknown,
+        timeout,
+    ]);
+    for seconds in [0, 30, 60, 90, 120] {
+        let result = open_owner(&mut owner, &provider, signing_dial).await;
+        if seconds < 120 {
+            assert!(result.is_err());
+            assert_eq!(provider.issues.load(Ordering::SeqCst), 1);
+            tokio::time::advance(Duration::from_secs(30)).await;
+        } else {
+            assert!(result.is_ok());
+            assert_eq!(provider.issues.load(Ordering::SeqCst), 2);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_renewal_answers_do_not_restart_the_outage_grace() {
+    // Both intervening outcomes leave the outage clock running. The retry
+    // code suppresses fallback until the unknown answer at the deadline.
+    for interim in [
+        CredentialError::Transport("timeout".into()),
+        answer("ckbus_not_ready"),
+    ] {
+        let provider = credentials();
+        let mut owner = LeaseOwner::default();
+        let old = open_owner(&mut owner, &provider, ready).await.unwrap();
+        old.record_nats_refusal();
+        let unknown = answer("ckbus_new_reason");
+        provider
+            .script
+            .lock()
+            .unwrap()
+            .renewals
+            .extend([unknown.clone(), interim, unknown]);
+        for _ in 0..2 {
+            assert!(open_owner(&mut owner, &provider, ready).await.is_err());
+            assert_eq!(provider.issues.load(Ordering::SeqCst), 1);
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert!(open_owner(&mut owner, &provider, ready).await.is_ok());
+        assert_eq!(provider.issues.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_without_a_key_answer_never_issues_again() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    assert!(open_owner(&mut owner, &provider, ready).await.is_ok());
+    for _ in 0..=20 {
+        assert_eq!(
+            ended(open_owner(&mut owner, &provider, unavailable_dial).await),
+            "nats_connect_failed"
+        );
+        assert_eq!(provider.issues.load(Ordering::SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(30)).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_known_retry_answer_suppresses_fallback_until_an_unknown_answer_arrives() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.record_nats_refusal();
+    provider.script.lock().unwrap().renewals.extend([
+        answer("ckbus_new_reason"),
+        answer("ckbus_new_reason"),
+        answer("ckbus_new_reason"),
+        answer("ckbus_not_ready"),
+        answer("ckbus_new_reason"),
+    ]);
+    for (delta, expected) in [
+        (0, "ckbus_new_reason"),
+        (30, "ckbus_new_reason"),
+        (30, "ckbus_new_reason"),
+        (30, "ckbus_not_ready"),
+        (30, "ckbus_not_ready"),
+    ] {
+        tokio::time::advance(Duration::from_secs(delta)).await;
+        assert_eq!(
+            ended(open_owner(&mut owner, &provider, ready).await),
+            expected
+        );
+        assert_eq!(provider.issues.load(Ordering::SeqCst), 1);
+    }
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(open_owner(&mut owner, &provider, ready).await.is_ok());
+    assert_eq!(provider.issues.load(Ordering::SeqCst), 2);
 }
 
 const FRESH_CODES: [&str; 3] = [
@@ -440,12 +699,12 @@ async fn retryable_signing_and_transport_failures_do_not_issue_and_sign_again() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn terminal_renewal_refusal_stops_calls_and_logs_once() {
+async fn terminal_renewal_refusal_never_issues_and_logs_once() {
     terminal_refusal("renew").await;
 }
 
 #[tokio::test(start_paused = true)]
-async fn terminal_signing_refusal_stops_calls_and_logs_once() {
+async fn terminal_signing_refusal_never_issues_and_logs_once() {
     terminal_refusal("sign").await;
 }
 
@@ -463,9 +722,19 @@ async fn terminal_refusal(call: &str) {
         let refusal = answer(code);
         if call == "renew" {
             first.record_nats_refusal();
-            provider.script.lock().unwrap().renewals.push_back(refusal);
+            provider
+                .script
+                .lock()
+                .unwrap()
+                .renewals
+                .extend(std::iter::repeat_n(refusal, 3));
         } else {
-            provider.script.lock().unwrap().signs.push_back(refusal);
+            provider
+                .script
+                .lock()
+                .unwrap()
+                .signs
+                .extend(std::iter::repeat_n(refusal, 3));
         }
         for _ in 0..3 {
             assert_eq!(
@@ -474,7 +743,7 @@ async fn terminal_refusal(call: &str) {
             );
             tokio::time::advance(Duration::from_secs(120)).await;
         }
-        assert_eq!(provider.calls(), ["issue", call]);
+        assert_eq!(provider.calls(), ["issue", call, call, call]);
         assert_eq!(
             log.count("credential maintenance refused"),
             1,
@@ -482,6 +751,174 @@ async fn terminal_refusal(call: &str) {
             log.text()
         );
         assert!(log.text().contains(code));
+        assert_eq!(log.count("credential works again"), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_renewal_retries_at_sixty_seconds_and_recovers_the_same_key() {
+    let log = crate::test_log::capture();
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let first = open_owner(&mut owner, &provider, signing_dial)
+        .await
+        .unwrap();
+    first.record_nats_refusal();
+    let code = "ckbus_grant_refused";
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .push_back(answer(code));
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, signing_dial).await),
+        code
+    );
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, signing_dial).await),
+        code
+    );
+    assert_eq!(provider.calls(), ["issue", "sign", "renew"]);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let recovered = open_owner(&mut owner, &provider, signing_dial)
+        .await
+        .unwrap();
+    assert!(recovered.same_key(&first));
+    assert!(
+        open_owner(&mut owner, &provider, ready).await.is_ok(),
+        "a success clears the terminal state"
+    );
+    assert_eq!(
+        provider.calls(),
+        ["issue", "sign", "renew", "renew", "sign"]
+    );
+    assert_eq!(
+        log.count("credential maintenance refused"),
+        1,
+        "{}",
+        log.text()
+    );
+    assert_eq!(log.count("credential works again"), 1, "{}", log.text());
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_startup_issue_retries_at_sixty_seconds_and_connects() {
+    let log = crate::test_log::capture();
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let code = "ckbus_grant_refused";
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .issues
+        .push_back(answer(code));
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, signing_dial).await),
+        code
+    );
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, signing_dial).await),
+        code
+    );
+    assert_eq!(provider.calls(), ["issue"]);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(open_owner(&mut owner, &provider, signing_dial)
+        .await
+        .is_ok());
+    assert_eq!(provider.calls(), ["issue", "issue", "sign"]);
+    assert!(
+        open_owner(&mut owner, &provider, ready).await.is_ok(),
+        "a success clears the terminal state"
+    );
+    assert_eq!(
+        log.count("credential maintenance refused"),
+        1,
+        "{}",
+        log.text()
+    );
+    assert_eq!(log.count("credential works again"), 1, "{}", log.text());
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_signing_retry_renews_a_jwt_that_expired_during_the_pause() {
+    for renew_refused in [false, true] {
+        let log = crate::test_log::capture();
+        let provider = credentials();
+        let mut owner = LeaseOwner::default();
+        let first = open_owner(&mut owner, &provider, signing_dial)
+            .await
+            .unwrap();
+        let sign_code = "ckbus_grant_refused";
+        let renew_code = "ckbus_bad_request";
+        provider
+            .script
+            .lock()
+            .unwrap()
+            .signs
+            .push_back(answer(sign_code));
+        let refused_lease = Mutex::new(None);
+        let refused = open_owner(&mut owner, &provider, |lease| {
+            *refused_lease.lock().unwrap() = Some(lease.clone());
+            signing_dial(lease)
+        })
+        .await;
+        assert_eq!(ended(refused), sign_code);
+        let refused = refused_lease.into_inner().unwrap().unwrap();
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert_eq!(
+            ended(open_owner(&mut owner, &provider, signing_dial).await),
+            sign_code
+        );
+        assert_eq!(provider.calls(), ["issue", "sign", "sign"]);
+        // The retry clock is monotonic. Simulate the cached JWT crossing its
+        // wall-clock expiry while the terminal sign refusal is pending.
+        refused.credential.lock().unwrap().exp = now_ms() / 1000 - 1;
+        if renew_refused {
+            provider
+                .script
+                .lock()
+                .unwrap()
+                .renewals
+                .push_back(answer(renew_code));
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let result = open_owner(&mut owner, &provider, signing_dial).await;
+        let recovered = if renew_refused {
+            assert_eq!(ended(result), renew_code);
+            tokio::time::advance(Duration::from_secs(59)).await;
+            assert_eq!(
+                ended(open_owner(&mut owner, &provider, signing_dial).await),
+                renew_code
+            );
+            assert_eq!(provider.calls(), ["issue", "sign", "sign", "renew"]);
+            // Even if wall time moves back, the due call is now renew, not sign.
+            refused.credential.lock().unwrap().exp = now_ms() / 1000 + 500;
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let recovered = open_owner(&mut owner, &provider, signing_dial)
+                .await
+                .unwrap();
+            assert_eq!(
+                provider.calls(),
+                ["issue", "sign", "sign", "renew", "renew", "sign"]
+            );
+            recovered
+        } else {
+            let recovered = result.unwrap();
+            assert_eq!(provider.calls(), ["issue", "sign", "sign", "renew", "sign"]);
+            recovered
+        };
+        assert!(recovered.same_key(&first));
+        assert_eq!(
+            log.count("credential maintenance refused"),
+            if renew_refused { 2 } else { 1 },
+            "{}",
+            log.text()
+        );
+        assert_eq!(log.count("credential works again"), 1, "{}", log.text());
     }
 }
 
@@ -534,6 +971,63 @@ async fn generation_mismatch_retries_only_issue_at_owner_deadlines() {
         .filter_map(|(call, at)| (*call == "issue").then_some((*at - start).as_secs()))
         .collect();
     assert_eq!(attempts, [0, 5, 15]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn issue_retry_pause_caps_at_sixty_seconds_and_resets_after_success() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let mismatch = answer("ckbus_generation_not_live");
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .issues
+        .extend(std::iter::repeat_n(mismatch.clone(), 6));
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, ready).await),
+        mismatch.code()
+    );
+    let mut recovered = None;
+    for (index, seconds) in [5, 10, 20, 40, 60, 60].into_iter().enumerate() {
+        tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+        assert_eq!(
+            ended(open_owner(&mut owner, &provider, ready).await),
+            "ckbus_issue_backoff"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let result = open_owner(&mut owner, &provider, ready).await;
+        if index == 5 {
+            recovered = Some(result.unwrap());
+        } else {
+            assert_eq!(ended(result), mismatch.code());
+        }
+    }
+    recovered.unwrap().record_nats_refusal();
+    {
+        let mut script = provider.script.lock().unwrap();
+        script.renewals.push_back(mismatch.clone());
+        script.issues.push_back(mismatch.clone());
+    }
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, ready).await),
+        mismatch.code()
+    );
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, ready).await),
+        "ckbus_issue_backoff"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(open_owner(&mut owner, &provider, ready).await.is_ok());
+    let script = provider.script.lock().unwrap();
+    let attempts: Vec<_> = script
+        .calls
+        .iter()
+        .filter_map(|(call, at)| (*call == "issue").then_some((*at - start).as_secs()))
+        .collect();
+    assert_eq!(attempts, [0, 5, 15, 35, 75, 135, 195, 195, 200]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -593,7 +1087,7 @@ async fn nats_repeatedly_refusing_a_renewed_jwt_waits_two_minutes_between_issues
             .iter()
             .filter(|&&call| call == "renew")
             .count(),
-        5
+        3
     );
     assert_eq!(log.count("reason=nats_refused_renewed_credential"), 2);
 }
@@ -656,6 +1150,9 @@ async fn nats_authorization_refused_at_connect_renews_instead_of_issuing() {
         bus.session().await.err().as_deref(),
         Some("nats_credential_refused")
     );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
     assert!(bus.session().await.is_ok());
     assert_eq!(provider.calls(), ["issue", "sign", "renew", "sign"]);
     proxy.abort();
@@ -859,21 +1356,75 @@ async fn bus_health_ignores_a_planned_handoff_and_the_old_socket_close() {
 }
 
 #[tokio::test]
-async fn bus_health_starts_an_outage_on_failed_handoff() {
+async fn a_failed_replacement_dial_keeps_a_working_socket_and_health() {
     let Some(server) = LocalNats::start().await else {
         return;
     };
-    let bus = local_bus(server.addr);
+    let (bus, provider) = counted_local_bus(server.addr, server.addr, None, false);
     let (_dir, handler) = health_fixture(&bus);
     drop(bus.session().await.unwrap());
+    let installed = *bus.generations().borrow();
+    let log = crate::test_log::capture();
     // Port zero cannot be a listening endpoint, so this dial cannot succeed.
     enter_renewal_window(&bus, ([127, 0, 0, 1], 0).into()).await;
-    assert!(bus.session().await.is_err());
+    assert!(bus.session().await.is_ok());
+    assert!(bus.session().await.is_ok());
+    assert_eq!(*bus.generations().borrow(), installed);
+    assert_eq!(provider.calls(), ["issue", "sign", "renew"]);
+    assert_eq!(
+        log.count("credential maintenance failed; keeping the working connection"),
+        1
+    );
+    assert!(log.text().contains("step=\"dial\""));
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(59)).await;
-    assert_bus_health(&handler, false, false).await;
+    assert_bus_health(&handler, true, false).await;
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert_bus_health(&handler, false, true).await;
+    assert_bus_health(&handler, true, false).await;
+    assert_eq!(bus.reachability.recorded_outage_start(), None);
+}
+
+#[tokio::test]
+async fn malformed_sign_on_replacement_keeps_the_old_socket_and_paces_the_retry() {
+    a_sign_failure_keeps_the_socket_and_is_retried_by_the_owner(CredentialError::Invalid(
+        "ckbus_invalid_signature".into(),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn sign_transport_failure_is_not_retried_inside_the_dial() {
+    a_sign_failure_keeps_the_socket_and_is_retried_by_the_owner(CredentialError::Transport(
+        "timeout".into(),
+    ))
+    .await;
+}
+
+async fn a_sign_failure_keeps_the_socket_and_is_retried_by_the_owner(error: CredentialError) {
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let (bus, provider) = counted_local_bus(server.addr, server.addr, None, false);
+    drop(bus.session().await.unwrap());
+    let installed = *bus.generations().borrow();
+    enter_renewal_window(&bus, server.addr).await;
+    provider.script.lock().unwrap().signs.push_back(error);
+    let log = crate::test_log::capture();
+    assert!(bus.session().await.is_ok());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(bus.session().await.is_ok());
+    assert_eq!(*bus.generations().borrow(), installed);
+    assert_eq!(provider.calls(), ["issue", "sign", "renew", "sign"]);
+    assert_eq!(
+        log.count("credential maintenance failed; keeping the working connection"),
+        1
+    );
+    assert!(log.text().contains("step=\"sign\""));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    assert_eq!(bus.session_with_generation().await.unwrap().1, 2);
+    assert_eq!(provider.calls(), ["issue", "sign", "renew", "sign", "sign"]);
 }
 
 #[tokio::test]
@@ -1101,11 +1652,19 @@ async fn renewal_retires_the_connection_held_by_a_marker_watch() {
         .unwrap();
     marker_event(&mut events).await;
     marker_event(&mut epochs).await;
-    assert_eq!(log.count("ck-mc: entorhinal changes:"), 0, "{}", log.text());
+    for outage in [
+        "no watch on the registry marker",
+        "no watch on a marker",
+        "marker task ended",
+    ] {
+        assert_eq!(log.count(outage), 0, "{}", log.text());
+    }
 }
 
+// The hub is separate by construction: replica/live.rs opens its own SDK
+// HubClient, using the local Bus only to look up this computer's box id.
 #[tokio::test]
-async fn credential_refusals_are_plane_local_and_every_subscription_moves() {
+async fn after_ckbus_restart_all_local_subscriptions_reopen_on_one_new_key() {
     use crate::entorhinal_changes::{spawn_marker, WatchState, BUCKET, KEY, OWNER};
     let Some(server) = LocalNats::start().await else {
         return;
@@ -1154,11 +1713,6 @@ async fn credential_refusals_are_plane_local_and_every_subscription_moves() {
     let mut reader = bind_reader(&bus).await;
     assert_eq!(reader.binding.generation, 1);
     assert_eq!(source.issues.load(Ordering::SeqCst), 1);
-    let hub = crate::replica::live_tests::TestHubPlane::start();
-    tokio::time::timeout(NATS_IO, hub.followed(1))
-        .await
-        .unwrap();
-    assert_eq!(hub.fresh_requests(), 1);
     let (mut watch, client) = {
         let session = bus.session().await.unwrap();
         (
@@ -1204,7 +1758,10 @@ async fn credential_refusals_are_plane_local_and_every_subscription_moves() {
             () = std::future::ready(()) => {}
         }
         finish_retry.send(()).unwrap();
-        proxy_task.await.unwrap();
+        tokio::time::timeout(NATS_IO, proxy_task)
+            .await
+            .expect("the refused reconnect ended")
+            .unwrap();
         assert!(tokio::time::timeout(NATS_IO, client.flush())
             .await
             .expect("the exhausted handler rejects commands")
@@ -1241,24 +1798,139 @@ async fn credential_refusals_are_plane_local_and_every_subscription_moves() {
         !source.calls().contains(&"renew"),
         "nonce-sign already proved that ck-bus lost the key"
     );
-    assert_eq!(
-        hub.fresh_requests(),
-        1,
-        "local refusal did not reopen the hub"
-    );
+}
 
-    hub.refuse();
-    tokio::time::timeout(NATS_IO, hub.followed(2))
-        .await
-        .unwrap();
-    assert_eq!(hub.fresh_requests(), 2);
-    assert_eq!(
-        source.issues.load(Ordering::SeqCst),
-        2,
-        "hub refusal did not issue locally"
-    );
+#[tokio::test]
+async fn reconnect_exhaustion_without_refusal_rebinds_watches_and_reader_on_the_same_key() {
+    use crate::entorhinal_changes::{spawn_marker, WatchState, KEY};
+    use run_ends::Cursor as _;
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let bucket = registry_bucket(&server).await;
+    bucket.put(KEY, b"one".as_slice().into()).await.unwrap();
+    let jetstream = run_end_stream(&server).await;
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = proxy.local_addr().unwrap();
+    let server_addr = server.addr;
+    let (cut, trigger) = oneshot::channel::<()>();
+    let task = tokio::spawn(async move {
+        let (mut client, _) = proxy.accept().await.unwrap();
+        let mut nats = TcpStream::connect(server_addr).await.unwrap();
+        tokio::select! {
+            result = tokio::io::copy_bidirectional(&mut client, &mut nats) => panic!("first socket closed early: {result:?}"),
+            _ = trigger => {}
+        }
+        drop(client);
+        drop(nats);
+        // The native reconnect runs out of attempts without an auth answer.
+        let (native_retry, _) = proxy.accept().await.unwrap();
+        drop(native_retry);
+        let (mut replacement, _) = proxy.accept().await.unwrap();
+        let mut nats = TcpStream::connect(server_addr).await.unwrap();
+        let _ = tokio::io::copy_bidirectional(&mut replacement, &mut nats).await;
+    });
+    let (bus, provider) = counted_local_bus(addr, addr, None, false);
+    let (change, mut events) = mpsc::unbounded_channel();
+    let state = Arc::new(WatchState::default());
+    let _marker = spawn_marker(bus.clone(), state.clone(), KEY, move || {
+        change.send(()).unwrap()
+    });
+    marker_event(&mut events).await;
+    let mut reader = bind_reader(&bus).await;
+    assert_eq!(reader.binding.generation, 1);
+    let mut first = reader.binding.connection.connection_state();
+    cut.send(()).unwrap();
+    closed(&mut first).await;
+    bucket.put(KEY, b"two".as_slice().into()).await.unwrap();
+    marker_event(&mut events).await; // No other caller opens before the watch recovers.
+    assert!(state.is_up());
     assert_eq!(bus.generation(), 2);
-    hub.stop().await;
+    publish_run_end(&jetstream, "after-close").await;
+    assert_eq!(
+        reader.next().await.unwrap().unwrap().id.as_deref(),
+        Some("after-close")
+    );
+    reader.ack().await.unwrap();
+    assert_eq!(reader.binding.generation, 2);
+    assert_eq!(provider.calls(), ["issue", "sign", "sign"]);
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+}
+
+#[tokio::test]
+async fn attribution_commit_wakes_cannot_speed_up_owner_retries_during_an_outage() {
+    use crate::attribution::{Attribution, Purpose};
+    use cortexkit_role_compaction::read::SessionRef;
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let (bus, provider) = counted_local_bus(server.addr, server.addr, None, false);
+    let connection = bus
+        .session()
+        .await
+        .unwrap()
+        .connection
+        .as_ref()
+        .unwrap()
+        .clone();
+    let mut socket = connection.connection_state();
+    connection.close(Duration::from_secs(1)).await.unwrap();
+    closed(&mut socket).await;
+    enter_renewal_window(&bus, server.addr).await;
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .extend(std::iter::repeat_n(
+            CredentialError::Transport("timeout".into()),
+            31,
+        ));
+    let dir = tempfile::tempdir().unwrap();
+    let db = ContextDb::create_for_tests(&dir.path().join("context.db")).unwrap();
+    let wake = Arc::new(tokio::sync::Notify::new());
+    db.wake_on_attribution_facts(wake.clone());
+    let purpose = Purpose::summary(&SessionRef::new("broca", "pi", "ses_head"), None, None);
+    let attribution = Attribution {
+        db: &db,
+        purpose: &purpose,
+    };
+    let publisher = AttributionEvents::over(bus);
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    // Take every commit wake and run its publish round, without relying on
+    // the scheduler to coalesce wakes or slow down the producer.
+    for i in 0..=30 {
+        attribution.record(&SessionRef::new(
+            "broca",
+            "pi",
+            format!("ses_head:mc-summary:{i}"),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("the committed fact woke the publisher");
+        publisher.publish(&db).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+    }
+    let script = provider.script.lock().unwrap();
+    let renew_attempts: Vec<_> = script
+        .calls
+        .iter()
+        .skip(2)
+        .map(|(call, at)| {
+            assert_eq!(*call, "renew");
+            (*at - start).as_secs()
+        })
+        .collect();
+    assert_eq!(renew_attempts, [0, 6, 16, 36]);
+    assert_eq!(provider.issues.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        db.with_connection(|conn| attribution::unpublished(conn, 50))
+            .unwrap()
+            .len(),
+        31
+    );
 }
 
 async fn run_end_stream(server: &LocalNats) -> async_nats::jetstream::Context {
@@ -1317,6 +1989,132 @@ async fn bind_reader(bus: &Arc<Bus>) -> RunEndCursor {
         bus: bus.clone(),
         binding: bind_run_ends(bus).await.unwrap(),
     }
+}
+
+struct CountedRegisters(NatsRegisters, Arc<AtomicU64>);
+
+#[async_trait]
+impl Registers for CountedRegisters {
+    async fn watch(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Box<dyn RegisterWatch>, RegisterFailure> {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.watch(bucket, key).await
+    }
+}
+
+#[tokio::test]
+async fn failed_renewal_keeps_three_watches_the_run_reader_and_publisher_working() {
+    use crate::entorhinal_changes::{spawn_marker, WatchState, KEY};
+    use run_ends::Cursor as _;
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let bucket = registry_bucket(&server).await;
+    let jetstream = run_end_stream(&server).await;
+    let stream = jetstream
+        .get_stream(&account().streams().event)
+        .await
+        .unwrap();
+    let mut config = stream.cached_info().config.clone();
+    config.subjects.push(format!(
+        "ck.{}.event.{}.docs_proposal.v1",
+        account().account(),
+        crate::MODULE_ID
+    ));
+    jetstream.update_stream(config).await.unwrap();
+    let (bus, provider) = counted_local_bus(server.addr, server.addr, None, false);
+    let (_dir, handler) = health_fixture(&bus);
+    let opens = Arc::new(AtomicU64::new(0));
+    drop(bus.session().await.unwrap());
+    let client = {
+        let mut slot = bus.session.lock().await;
+        let active = slot.as_mut().unwrap();
+        let client = active.connection.as_ref().unwrap().clone();
+        active.registers = Arc::new(CountedRegisters(
+            NatsRegisters(client.clone()),
+            opens.clone(),
+        ));
+        client
+    };
+    let generation = bus.generations().borrow().unwrap();
+    let keys = [KEY, "fleet_epoch", "hub_registry"];
+    let mut markers = Vec::new();
+    for key in keys {
+        bucket.put(key, b"one".as_slice().into()).await.unwrap();
+        let (ready, mut events) = mpsc::unbounded_channel();
+        let state = Arc::new(WatchState::default());
+        let task = spawn_marker(bus.clone(), state.clone(), key, move || {
+            ready.send(()).unwrap()
+        });
+        marker_event(&mut events).await;
+        markers.push((key, state, events, task));
+    }
+    let mut reader = bind_reader(&bus).await;
+    assert_eq!(reader.binding.generation, generation.id);
+    let log = crate::test_log::capture();
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .extend(std::iter::repeat_n(answer("ckbus_not_ready"), 4));
+    enter_renewal_window(&bus, server.addr).await;
+    assert_eq!(
+        bus.session_with_generation().await.unwrap().1,
+        generation.id
+    );
+    for (key, state, events, _) in &mut markers {
+        bucket.put(*key, b"two".as_slice().into()).await.unwrap();
+        marker_event(events).await;
+        assert!(state.is_up(), "marker {key} stayed up");
+    }
+    for id in ["after-renewal-refusal", "still-pulling"] {
+        publish_run_end(&jetstream, id).await;
+        assert_eq!(
+            reader.next().await.unwrap().unwrap().id.as_deref(),
+            Some(id)
+        );
+        reader.ack().await.unwrap();
+    }
+    let (proposal, id) = proposed();
+    DocsNotices::over(bus.clone()).publish(&proposal.db).await;
+    assert!(proposal.proposal(id).published_at.is_some());
+    assert_eq!(reader.binding.generation, generation.id);
+    assert_eq!(
+        *bus.generations().borrow(),
+        Some(generation),
+        "generation and continuity unchanged"
+    );
+    assert_eq!(opens.load(Ordering::SeqCst), 3, "no marker reopened");
+    assert_eq!(log.count("ck-mc: entorhinal changes:"), 0, "{}", log.text());
+    assert_eq!(
+        log.count("credential maintenance failed; keeping the working connection"),
+        1,
+        "{}",
+        log.text()
+    );
+    assert_eq!(provider.calls(), ["issue", "sign", "renew"]);
+    assert_bus_health(&handler, true, false).await;
+    assert_eq!(bus.reachability.recorded_outage_start(), None);
+
+    drop(markers);
+    let mut state = client.connection_state();
+    client.close(Duration::from_secs(1)).await.unwrap();
+    closed(&mut state).await;
+    assert_eq!(
+        bus.session().await.err().as_deref(),
+        Some("ckbus_not_ready")
+    );
+    assert_eq!(
+        provider.calls(),
+        ["issue", "sign", "renew"],
+        "inside the renewal pause"
+    );
+    assert_bus_health(&handler, false, false).await;
+    assert!(bus.reachability.recorded_outage_start().is_some());
 }
 
 #[tokio::test]

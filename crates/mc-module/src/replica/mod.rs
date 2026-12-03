@@ -113,7 +113,7 @@ mod join_tests;
 #[cfg(test)]
 mod join_unreadable_tests;
 #[cfg(test)]
-pub(crate) mod live_tests;
+mod live_tests;
 #[cfg(test)]
 mod nats_tests;
 #[cfg(test)]
