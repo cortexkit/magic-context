@@ -3328,6 +3328,7 @@ const TEMPLATE_DATA = [
 "pi_identity_fold_guards:\x01\x020s",
 "the request now goes to \x01\x020m",
 "cachedBoundaryEarlyTrim",
+"ck-mc: app read refused",
 "default-pressure-parity",
 "equivalence-unavailable",
 "executeThresholdClamped",
