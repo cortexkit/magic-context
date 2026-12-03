@@ -156,8 +156,12 @@ struct CkbusScript {
 }
 
 impl LocalCredential {
-    /// Keep the owner's ordinary retry pauses independent of real NATS I/O.
+    /// Keep the owner's retry pauses independent of real NATS I/O.
     fn freeze_pauses(&self) {
+        self.sync_pauses();
+    }
+
+    fn sync_pauses(&self) {
         *self.pause_clock.lock().unwrap() = Some(tokio::time::Instant::now());
     }
 
@@ -951,6 +955,9 @@ async fn terminal_sign_retry_is_not_skipped_by_the_dial_pause() {
             continue;
         }
         tokio::time::advance(tick.saturating_duration_since(tokio::time::Instant::now())).await;
+        // The simulated three-second dial also advances Tokio's clock. Mirror
+        // its current value without advancing the real NATS server's timers.
+        provider.sync_pauses();
         let _ = open_owner(&mut owner, &provider, |_| async {
             attempts.lock().unwrap().push(start.elapsed().as_secs());
             tokio::time::advance(Duration::from_secs(3)).await;
@@ -2365,6 +2372,7 @@ async fn replacing_a_socket_after_terminal_renewal_keeps_same_key_continuity() {
     let bucket = registry_bucket(&server).await;
     bucket.put(KEY, b"one".as_slice().into()).await.unwrap();
     let (bus, provider) = counted_local_bus(server.addr, server.addr, None, false);
+    provider.freeze_pauses();
     let (changed, mut events) = mpsc::unbounded_channel();
     let state = Arc::new(WatchState::default());
     let _marker = spawn_marker(bus.clone(), state.clone(), KEY, move || {
@@ -2385,9 +2393,7 @@ async fn replacing_a_socket_after_terminal_renewal_keeps_same_key_continuity() {
     // Simulate the auth callback recording a refusal before the socket
     // observer publishes its close; the key is still renewed, not replaced.
     lease.record_nats_refusal();
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(60)).await;
-    tokio::time::resume();
+    provider.advance_pauses(Duration::from_secs(60));
     let (recovered, generation) = bus.session_with_generation().await.unwrap();
     assert!(recovered.lease.as_ref().unwrap().same_key(&lease));
     drop(recovered);

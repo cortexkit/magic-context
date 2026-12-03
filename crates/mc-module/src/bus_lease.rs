@@ -517,9 +517,10 @@ impl LeaseOwner {
             Some(RefusalClass::Fresh) => {
                 self.issue = Some(Issue::Refusal);
                 self.answer(None);
+                let now = self.pause_now();
                 if let Some(terminal) = &mut self.terminal {
                     terminal.call = CredentialCall::Issue;
-                    terminal.retry_at = Instant::now();
+                    terminal.retry_at = now;
                 }
             }
             Some(RefusalClass::Terminal) => self.defer_terminal(error, call),
@@ -534,7 +535,7 @@ impl LeaseOwner {
         let Some(terminal) = &self.terminal else {
             return Ok(None);
         };
-        let now = Instant::now();
+        let now = self.pause_now();
         if now < terminal.retry_at {
             return Err(terminal.error.code().into());
         }
@@ -544,8 +545,9 @@ impl LeaseOwner {
     fn reserve_terminal_attempt(&mut self) {
         // A terminal deadline is reserved immediately before real work, not
         // when a caller merely finds the retry due.
+        let retry_at = self.pause_now() + MAX_ISSUE_PAUSE;
         if let Some(terminal) = &mut self.terminal {
-            terminal.retry_at = Instant::now() + MAX_ISSUE_PAUSE;
+            terminal.retry_at = retry_at;
         }
     }
 
@@ -558,7 +560,7 @@ impl LeaseOwner {
         }
         // A terminal answer governs the owner's retry, not whether the held
         // key is allowed to try signing a socket reconnect.
-        let retry_at = Instant::now() + MAX_ISSUE_PAUSE;
+        let retry_at = self.pause_now() + MAX_ISSUE_PAUSE;
         if call == CredentialCall::Issue {
             self.next_issue = Some(retry_at);
         }
