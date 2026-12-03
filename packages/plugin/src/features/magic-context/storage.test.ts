@@ -105,9 +105,12 @@ function seedAutoSearchHintDecisions(
     sessionId: string,
     entries: readonly AutoSearchHintDecision[],
 ): void {
-    db.prepare(
-        "INSERT INTO session_meta (session_id, auto_search_hint_decisions) VALUES (?, ?)",
-    ).run(sessionId, stableStringify(entries));
+    // The list is not a column of the session row in every store layout; the
+    // fixture helper writes it wherever this layout keeps it.
+    seedSessionMeta(db, {
+        session_id: sessionId,
+        auto_search_hint_decisions: stableStringify(entries),
+    });
 }
 
 describe("magic-context storage", () => {
@@ -432,7 +435,8 @@ describe("magic-context storage", () => {
             for (const entry of entries)
                 expect(appendAutoSearchHintDecision(db, "appended", entry).ok).toBe(true);
             const readStored = db.prepare(
-                "SELECT auto_search_hint_decisions FROM session_meta WHERE session_id = ?",
+                `SELECT ${sessionMetaCollectionSelect("auto_search_hint_decisions", "decisions", db)}
+                   FROM session_meta WHERE session_id = ?`,
             );
             expect(readStored.get("seeded")).toEqual(readStored.get("appended"));
         } finally {
