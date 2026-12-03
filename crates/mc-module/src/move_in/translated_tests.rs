@@ -83,9 +83,9 @@ impl Fixture {
         })
     }
 
-    fn copy(&self) -> Self {
+    fn from_bytes(bytes: &[Vec<u8>; 2]) -> Self {
         let copied = Self(tempfile::tempdir().unwrap());
-        for (file, bytes) in ["context.db", "sessions.db"].into_iter().zip(self.bytes()) {
+        for (file, bytes) in ["context.db", "sessions.db"].into_iter().zip(bytes) {
             std::fs::write(copied.path(file), bytes).unwrap();
         }
         copied
@@ -1045,71 +1045,98 @@ fn runner_move_does_not_change_any_row_of_other_or_similarly_named_chats() {
     }
 }
 
-#[test]
-fn runner_move_resumes_each_forward_and_reverse_write_boundary() {
+fn assert_runner_move_resumes_write_boundaries(reverse: bool, shard: usize) {
+    const SHARDS: usize = 2;
+    let total = if reverse { 61 } else { 67 };
+    let start = total * shard / SHARDS;
+    let end = total * (shard + 1) / SHARDS;
+    let boundaries = start..end;
     let _clock = writer::fixed_clock(writer::Clock::Stop, 1);
-    for reverse in [false, true] {
-        let start = || {
-            let fixture = Fixture::new();
-            fixture.carry_rows();
-            fixture.colliding_blocks("tool", false);
-            fixture.score();
-            fixture.stretch(1, 1, 1, 2, true);
-            fixture.stretch(2, 2, 3, 6, false);
-            if reverse {
-                fixture.run(&request(FORWARD)).unwrap();
-            }
-            fixture
-        };
-        let req = request(if reverse { REVERSE } else { FORWARD });
-        let seed = start();
-        let uncut = seed.copy();
-        let reply = serde_json::to_value(uncut.run(&req).unwrap()).unwrap();
-        let end = images(&uncut);
-        let mut tested = 0;
-        for boundary in 0..256 {
-            let fixture = seed.copy();
-            CRASH_AFTER.with_borrow_mut(|crash| *crash = Some(boundary));
-            let result = fixture.run(&req);
-            CRASH_AFTER.with_borrow_mut(|crash| *crash = None);
-            match result {
-                Ok(_) => break,
-                Err(error) => assert_eq!(
-                    error, "simulated process exit after commit",
-                    "boundary {boundary}"
-                ),
-            }
-            let resumed = fixture.run(&req);
-            let key = fence_key(&req.session.harness, &req.session.session);
-            let fenced = crate::move_batches::record(&fixture.context(), &key).unwrap();
-            assert!(fenced.is_some(), "boundary {boundary}, retry: {resumed:?}");
-            let moved = resumed.unwrap_or_else(|error| panic!("boundary {boundary}: {error}"));
-            assert_eq!(serde_json::to_value(moved).unwrap(), reply);
-            for (db, rows) in images(&fixture).iter().enumerate() {
-                for ((table, actual), (expected_table, expected)) in rows.iter().zip(&end[db]) {
-                    assert_eq!(table, expected_table);
+    let seed = Fixture::new();
+    seed.carry_rows();
+    seed.colliding_blocks("tool", false);
+    seed.score();
+    seed.stretch(1, 1, 1, 2, true);
+    seed.stretch(2, 2, 3, 6, false);
+    if reverse {
+        seed.run(&request(FORWARD)).unwrap();
+    }
+    let req = request(if reverse { REVERSE } else { FORWARD });
+    // Checkpoint the seed once. Every independent run starts from the same
+    // two database files, with no sidecars or connections shared across runs.
+    let bytes = seed.bytes();
+    let uncut = Fixture::from_bytes(&bytes);
+
+    // The crash countdown is zero-based: if another write boundary is
+    // added the uncut run will crash, and if one is removed it won't reach
+    // zero. Either way the ranges must be resized before the tests pass.
+    CRASH_AFTER.with_borrow_mut(|crash| *crash = Some(total));
+    let reply = uncut.run(&req);
+    let remaining = CRASH_AFTER.with_borrow_mut(Option::take);
+    assert_eq!(
+        remaining, Some(0),
+        "reverse={reverse}: the reference move must have exactly {total} write boundaries; result: {reply:?}"
+    );
+    let reply = serde_json::to_value(reply.unwrap()).unwrap();
+    let expected_images = images(&uncut);
+
+    for boundary in boundaries.clone() {
+        let fixture = Fixture::from_bytes(&bytes);
+        CRASH_AFTER.with_borrow_mut(|crash| *crash = Some(boundary));
+        let result = fixture.run(&req);
+        CRASH_AFTER.with_borrow_mut(|crash| *crash = None);
+        assert_eq!(
+            result.unwrap_err(),
+            "simulated process exit after commit",
+            "boundary {boundary}"
+        );
+        let resumed = fixture.run(&req);
+        let key = fence_key(&req.session.harness, &req.session.session);
+        let fenced = crate::move_batches::record(&fixture.context(), &key).unwrap();
+        assert!(fenced.is_some(), "boundary {boundary}, retry: {resumed:?}");
+        let moved = resumed.unwrap_or_else(|error| panic!("boundary {boundary}: {error}"));
+        assert_eq!(serde_json::to_value(moved).unwrap(), reply);
+        for (db, rows) in images(&fixture).iter().enumerate() {
+            for ((table, actual), (expected_table, expected)) in
+                rows.iter().zip(&expected_images[db])
+            {
+                assert_eq!(table, expected_table);
+                assert_eq!(
+                    actual.len(),
+                    expected.len(),
+                    "{table}: reverse={reverse} boundary={boundary}"
+                );
+                for (actual, expected) in actual.iter().zip(expected) {
                     assert_eq!(
-                        actual.len(),
-                        expected.len(),
+                        actual, expected,
                         "{table}: reverse={reverse} boundary={boundary}"
                     );
-                    for (actual, expected) in actual.iter().zip(expected) {
-                        assert_eq!(
-                            actual, expected,
-                            "{table}: reverse={reverse} boundary={boundary}"
-                        );
-                    }
                 }
-                assert_eq!(rows.len(), end[db].len());
             }
-            tested += 1;
+            assert_eq!(rows.len(), expected_images[db].len());
         }
-        assert!(
-            (15..256).contains(&tested),
-            "reverse={reverse} boundaries={tested}"
-        );
-        eprintln!("reverse={reverse}: resumed at all {tested} write boundaries");
     }
+    eprintln!("reverse={reverse}: resumed at write boundaries {boundaries:?} of {total}");
+}
+
+#[test]
+fn runner_move_resumes_forward_write_boundaries_1() {
+    assert_runner_move_resumes_write_boundaries(false, 0);
+}
+
+#[test]
+fn runner_move_resumes_forward_write_boundaries_2() {
+    assert_runner_move_resumes_write_boundaries(false, 1);
+}
+
+#[test]
+fn runner_move_resumes_reverse_write_boundaries_1() {
+    assert_runner_move_resumes_write_boundaries(true, 0);
+}
+
+#[test]
+fn runner_move_resumes_reverse_write_boundaries_2() {
+    assert_runner_move_resumes_write_boundaries(true, 1);
 }
 
 #[test]
