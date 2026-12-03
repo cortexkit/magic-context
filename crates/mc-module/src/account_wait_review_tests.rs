@@ -10,6 +10,8 @@ use cortexkit_role_compaction::read::StepUsage;
 use cortexkit_role_llm_runner::run::RunError;
 use serde_json::json;
 
+#[path = "summary/account_wait_samples_tests.rs"]
+mod account_wait_samples_tests;
 #[path = "session/summary_lift_tests.rs"]
 mod summary_lift_tests;
 
