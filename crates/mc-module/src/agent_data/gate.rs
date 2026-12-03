@@ -202,7 +202,12 @@ impl Index {
         true
     }
 
-    fn local_refusal(&self, harness: &str, session: &str) -> Result<(), Gated> {
+    fn local_refusal(
+        &self,
+        harness: &str,
+        session: &str,
+        was_deleted: impl Fn(&str) -> bool,
+    ) -> Result<(), Gated> {
         let key = fence_key(harness, session);
         let moving = |to: &SessionRef| {
             Gated {
@@ -219,6 +224,7 @@ impl Index {
             _ => return Ok(()),
         };
         let mut next = next;
+        let mut destination_deleted = false;
         for _ in 0..16 {
             match self.local.get(next) {
                 Some(LocalMove::In(to)) => {
@@ -235,15 +241,22 @@ impl Index {
                 }
                 Some(LocalMove::Away { next: later, .. }) => next = later,
                 Some(LocalMove::Moving { to }) => return Err(moving(to)),
-                None => break,
+                None => {
+                    destination_deleted = chat_name(next).is_some_and(|(_, id)| was_deleted(id));
+                    break;
+                }
             }
         }
         if !warned.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                %harness,
-                %session,
-                "ck-mc: session: local move chain is broken or exceeds 16 hops; its destination is unknown"
-            );
+            if destination_deleted {
+                tracing::info!(%harness, %session, "ck-mc: session: the chat this name moved to has been deleted");
+            } else {
+                tracing::warn!(
+                    %harness,
+                    %session,
+                    "ck-mc: session: local move chain is broken or exceeds 16 hops; its destination is unknown"
+                );
+            }
         }
         Err(Gated {
             code: SESSION_MOVED,
@@ -553,7 +566,9 @@ impl Gate {
             })
         }) else {
             return if local {
-                index.local_refusal(harness, session)
+                index.local_refusal(harness, session, |id| {
+                    self.retired(id) == Some(Retired::Deleted)
+                })
             } else {
                 Ok(())
             };

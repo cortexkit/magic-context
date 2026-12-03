@@ -63,6 +63,32 @@ fn local_move_chain_answers_with_the_last_chat() {
 }
 
 #[test]
+fn a_retired_local_destination_is_not_reported_as_a_broken_chain() {
+    let db = fixture();
+    let (source, destination) = (chat(0), chat(1));
+    // The destination's fence is gone after the retire, but the outgoing
+    // fence at the old name is still present on restart.
+    saved(&db, &source, &source, &destination);
+    let gate = Gate::default();
+    gate.load_local_moves(&db).unwrap();
+    gate.hold_retired(&destination.session, Retired::Deleted);
+    let (_, logs) = crate::test_log::logged(|| {
+        for _ in 0..2 {
+            let refusal = gate.check(&source).unwrap_err();
+            assert_eq!(refusal.code, SESSION_MOVED);
+            assert_eq!(refusal.detail, Some(json!({})));
+        }
+    });
+    assert_eq!(
+        logs.matches("the chat this name moved to has been deleted")
+            .count(),
+        1,
+        "{logs}"
+    );
+    assert!(!logs.contains("local move chain is broken"), "{logs}");
+}
+
+#[test]
 fn local_move_chain_limit_and_broken_pair_still_refuse() {
     for (hops, terminal) in [(16, true), (17, true), (1, false)] {
         let mut db = fixture();
