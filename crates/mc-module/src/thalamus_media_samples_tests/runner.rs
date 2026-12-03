@@ -69,34 +69,7 @@ async fn run_results_stop_the_child_wait_without_a_transient_retry() {
             0,
             "{harness}"
         );
-        let client = TerminalRunner {
-            result,
-            sent: AtomicBool::new(false),
-            read: AtomicBool::new(false),
-        };
-        let child = Child {
-            session: SessionRef::new("thalamus-harness", harness, "summary-child"),
-            project_root: None,
-        };
-        let how = Model {
-            model: &ModelRef::new("provider", "model"),
-            decision_id: "decision",
-            output_tokens: 1000,
-            system: "system",
-            deadline: tokio::time::Instant::now() + RUN_TIMEOUT,
-            continuation: false,
-            creates_child: true,
-            keep_child: false,
-            cache_ttl: Ttl::None,
-            send: SendKind::Dream,
-            plan: None,
-            attribution: None,
-        };
-        let Err(error) =
-            send_and_wait_stepped(&client, &child, "send", "prompt", &how, &mut None).await
-        else {
-            panic!("{harness}: a refused run cannot complete");
-        };
+        let error = child_wait_error(result, harness).await;
         assert!(
             matches!(error, SummaryError::RunFailed(_)),
             "{harness}: {error:?}"
@@ -108,6 +81,40 @@ async fn run_results_stop_the_child_wait_without_a_transient_retry() {
         );
         assert_eq!(error.retry_delay(0), None, "{harness}");
     }
+}
+
+/// Feeds one ended run into the real child-run wait and returns how the wait
+/// ended. A run that ended in an error can only end the wait with an error.
+pub(super) async fn child_wait_error(result: RunResult, harness: &str) -> SummaryError {
+    let client = TerminalRunner {
+        result,
+        sent: AtomicBool::new(false),
+        read: AtomicBool::new(false),
+    };
+    let child = Child {
+        session: SessionRef::new("thalamus-harness", harness, "summary-child"),
+        project_root: None,
+    };
+    let how = Model {
+        model: &ModelRef::new("provider", "model"),
+        decision_id: "decision",
+        output_tokens: 1000,
+        system: "system",
+        deadline: tokio::time::Instant::now() + RUN_TIMEOUT,
+        continuation: false,
+        creates_child: true,
+        keep_child: false,
+        cache_ttl: Ttl::None,
+        send: SendKind::Dream,
+        plan: None,
+        attribution: None,
+    };
+    let Err(error) =
+        send_and_wait_stepped(&client, &child, "send", "prompt", &how, &mut None).await
+    else {
+        panic!("{harness}: a refused run cannot complete");
+    };
+    error
 }
 
 #[test]

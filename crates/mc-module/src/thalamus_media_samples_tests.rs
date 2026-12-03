@@ -1,10 +1,12 @@
-//! Thalamus samples checked with the readers used by ck-mc, or the contract
-//! crate's types for shapes ck-mc does not receive.
+//! Runner samples for media limits (Thalamus's, and Model Runner's run
+//! error) checked with the readers used by ck-mc, or the contract crate's
+//! types for shapes ck-mc does not receive.
 
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+mod broca;
 mod compaction;
 mod runner;
 
