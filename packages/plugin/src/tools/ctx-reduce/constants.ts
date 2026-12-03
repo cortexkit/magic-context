@@ -6,14 +6,16 @@ Keep: the user's own messages (never stamp one for its directive), a notice that
 Look at each tag before stamping it; never blanket-stamp a range like "1-50". Many small targeted stamps beat one sweep. \`drop\` accepts "3-5", "1,2,9", "1-5,8,12-15".`;
 
 export function formatCtxReduceReply(stampedCount: number, selfStampCount = 0): string {
+    // When at least one tag was stamped, report only the count. A request names
+    // tags with ranges like "3-5,8", and such a range usually includes the tags
+    // of earlier ctx_reduce calls too, so repeating the self-call note on every
+    // success is noise. When nothing was stamped but the request named ctx_reduce
+    // calls, say so explicitly: those calls need no retry because they are
+    // cleaned up automatically.
     if (stampedCount > 0) {
         return `${stampedCount} tag${stampedCount === 1 ? "" : "s"} stamped.`;
     }
     if (selfStampCount > 0) {
-        // Ranges usually name earlier ctx_reduce calls alongside real work, so
-        // repeating the cleanup note on every stamped reply would be noise. A
-        // call that names only such calls stamps nothing, and then the note is
-        // the whole reply, so the model learns that retrying is pointless.
         return "Nothing stamped: ctx_reduce calls are cleaned up automatically.";
     }
     return "";
