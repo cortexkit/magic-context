@@ -346,48 +346,44 @@ fn review4_message_indexer_makes_zero_retire_sql_writes_when_nobody_is_retired()
     );
 }
 
+#[derive(Clone, Default)]
+struct IdleRunner;
+impl RunnerClient for IdleRunner {
+    async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
+        Ok(ReadPage::new(vec![], Head::new()))
+    }
+    async fn apply_view(
+        &self,
+        _: &SessionRef,
+        _: ApplyViewRequest,
+    ) -> Result<ApplyViewAnswer, ClientError> {
+        Ok(ApplyViewAnswer::Accepted)
+    }
+    async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
+        Ok(AppliedViewAnswer::default())
+    }
+    async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
+        Err(ClientError::new("unused"))
+    }
+    async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
+        Err(ClientError::new("unused"))
+    }
+    async fn child_result(&self, _: &Child, _: RunResultRequest) -> Result<RunResult, ClientError> {
+        Err(ClientError::new("unused"))
+    }
+}
+impl Router for IdleRunner {
+    async fn select(&self, _: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
+        unreachable!()
+    }
+    async fn report(&self, _: ReportRequest) {}
+}
+
 /// Probe 10: the two app reads that list observations and facts leave out
 /// a chat from the moment its delete is decided, while its rows are still
 /// there to read.
 #[tokio::test]
 async fn review4_chat_being_deleted_is_left_out_of_observations_page_and_facts_page() {
-    #[derive(Clone, Default)]
-    struct IdleRunner;
-    impl RunnerClient for IdleRunner {
-        async fn read(&self, _: &SessionRef, _: ReadRequest) -> Result<ReadPage, ClientError> {
-            Ok(ReadPage::new(vec![], Head::new()))
-        }
-        async fn apply_view(
-            &self,
-            _: &SessionRef,
-            _: ApplyViewRequest,
-        ) -> Result<ApplyViewAnswer, ClientError> {
-            Ok(ApplyViewAnswer::Accepted)
-        }
-        async fn applied_view(&self, _: &SessionRef) -> Result<AppliedViewAnswer, ClientError> {
-            Ok(AppliedViewAnswer::default())
-        }
-        async fn send(&self, _: &SessionRef, _: SendRequest) -> Result<SendReply, ClientError> {
-            Err(ClientError::new("unused"))
-        }
-        async fn send_child(&self, _: &Child, _: SendRequest) -> Result<SendReply, ClientError> {
-            Err(ClientError::new("unused"))
-        }
-        async fn child_result(
-            &self,
-            _: &Child,
-            _: RunResultRequest,
-        ) -> Result<RunResult, ClientError> {
-            Err(ClientError::new("unused"))
-        }
-    }
-    impl Router for IdleRunner {
-        async fn select(&self, _: SelectRequest) -> Result<SelectAnswer, routing::RouteError> {
-            unreachable!()
-        }
-        async fn report(&self, _: ReportRequest) {}
-    }
-
     const OBS_SECRET: &str = "zqdeleting_obs_secretzq";
     const FACT_SECRET: &str = "zqdeleting_fact_secretzq";
 
@@ -463,6 +459,91 @@ async fn review4_chat_being_deleted_is_left_out_of_observations_page_and_facts_p
         !obs.contains(OBS_SECRET) && !facts.contains(FACT_SECRET),
         "app reads exposed a deleting chat's observations/facts: obs={obs}, facts={facts}"
     );
+}
+
+#[tokio::test]
+async fn facts_page_stops_serving_a_previously_visible_chat_when_retire_holds_it() {
+    const FACT: &str = "A waiting fact from the chat being retired";
+
+    let dir = tempfile::tempdir().unwrap();
+    let ctx_path = dir.path().join("context.db");
+    let db = ContextDb::create_for_tests(&ctx_path).unwrap();
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO memory_publications (publication_id, project_path, source_session_id)
+             VALUES ('pub-held', ?1, ?2)",
+            params![PROJECT, GONE],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory_stage_attempts (stage_key, project_path, publication_id, run_attempt,
+                 stage, session_id, harness, carrier, state, request_json, started_at)
+             VALUES ('turn-one-held', ?1, 'pub-held', 1, 'turn_one', ?2, ?3, ?4, 'published', '{}', 10)",
+            params![PROJECT, GONE, HARNESS, RUNNER],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory_pending_facts (project_path, publication_id, fact_index, category, content, state)
+             VALUES (?1, 'pub-held', 0, 'naming', ?2, 'retryable')",
+            params![PROJECT, FACT],
+        )
+        .unwrap();
+    });
+
+    let module = Module::new(
+        IdleRunner,
+        Settings::default(),
+        Some(ContextDb::open(&ctx_path).unwrap()),
+        Some(Store::open(&dir.path().join("sessions.db")).unwrap()),
+    );
+    let key = SessionRef::new(RUNNER, HARNESS, GONE);
+    module
+        .setup(
+            Route {
+                session: key.clone(),
+                project: Some(Project {
+                    id: PROJECT.into(),
+                    root: "/work/proj".into(),
+                }),
+                workdir: Some("/work/proj".into()),
+                agent_id: Some(AGENT.into()),
+            },
+            SetupRequest::new(
+                "head",
+                ModelRef::new("anthropic", "claude-opus-5-5"),
+                200_000,
+                16_000,
+                ProviderRules::new(SignedParts::None, EditCost::Suffix),
+                vec![],
+                1,
+            ),
+        )
+        .unwrap();
+    // Exercise the replica directly: Module::app_request refuses a named
+    // held chat before it reaches the replica's facts page.
+    let app = module.app_read();
+    let params = json!({"project": PROJECT, "session": key});
+    let before = app.read("facts.page", params.clone()).await.unwrap();
+    let facts = before["facts"].as_array().unwrap();
+    assert_eq!(facts.len(), 1);
+    assert_eq!(facts[0]["content"], FACT);
+    assert_eq!(facts[0]["session"], json!(key));
+
+    // Load the delete decision into the gate without deleting any fact rows.
+    db.with_connection(|conn| assert!(rows::begin_delete(conn, GONE, AGENT, 20).unwrap()));
+    assert_eq!(module.hold_closed_chats().unwrap(), 1);
+
+    let chat = app.read("facts.page", params).await.unwrap();
+    assert_eq!(
+        chat["facts"],
+        json!([]),
+        "the app served facts for a held chat"
+    );
+    let project = app
+        .read("facts.page", json!({"project": PROJECT}))
+        .await
+        .unwrap();
+    assert_eq!(project["facts"], json!([]));
 }
 
 /// The live agent's chat [`GONE`] on a store that also holds another chat,

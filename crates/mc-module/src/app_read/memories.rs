@@ -581,15 +581,11 @@ impl Replica {
                 .flatten()
                 .filter(|key| self.apps.served(key))
         };
-        // Applied and covered facts have left the queue; the other states
-        // still wait for a decision. A fact taken from a chat a retire holds
-        // is left out from the moment its delete is decided, before the
-        // delete has removed it.
-        let retired = self.retired_sessions();
+        // A one-chat page needs no SQL exclusion: `origin` goes through
+        // `Apps::served`, whose gate refuses held chats. The project-wide
+        // page reads the queue by project and must exclude held chats in SQL.
         let query = if let Some(session) = &session {
-            if origin(&session.harness, &session.session) != Some(session)
-                || retired.contains(&session.session)
-            {
+            if origin(&session.harness, &session.session) != Some(session) {
                 return Ok(page.finish(&keyset, "facts"));
             }
             binds.extend([
@@ -597,11 +593,14 @@ impl Replica {
                 Sql::Text(session.harness.clone()),
             ]);
             facts_sql(true)
-        } else if !retired.is_empty() {
-            binds.push(Sql::Text(json!(retired).to_string()));
-            facts_sql_for(false, true)
         } else {
-            facts_sql(false)
+            let retired = self.retired_sessions();
+            if retired.is_empty() {
+                facts_sql(false)
+            } else {
+                binds.push(Sql::Text(json!(retired).to_string()));
+                facts_sql_for(false, true)
+            }
         };
         let conn = self.context()?;
         let mut statement = conn.prepare(&query).map_err(pages::store_error)?;
