@@ -2695,6 +2695,44 @@ describe("project embedding registry", () => {
         expect(providers[0]?.isLoaded()).toBe(false);
     });
 
+    it("keeps completed shadow backfill coverage when only the epoch changes", async () => {
+        const db = useTempDb();
+        const project = "git:shadow-backfill-epoch";
+        const { config, requests, advanceEpoch } = installSynapseEpochFixture();
+        const primary = registerProjectEmbedding(
+            db,
+            project,
+            localConfig("model-primary"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/repo",
+        );
+        const { id } = insertMemory(db, {
+            projectPath: project,
+            category: "CONSTRAINTS",
+            content: "memory with a primary vector",
+        });
+        saveEmbedding(db, id, new Float32Array([0, 1]), primary.modelId);
+
+        const first = registerProjectShadowEmbedding(db, project, config(1), "/repo")!;
+        await flushShadowEmbeddingBacklog(project);
+        expect(requests).toEqual([{ method: "embed.batch", requiredEpoch: 1 }]);
+        expect(loadAllEmbeddings(db, project, first.modelId).get(id)?.embedding).toEqual(
+            new Float32Array([1, 1]),
+        );
+
+        advanceEpoch();
+        const second = registerProjectShadowEmbedding(db, project, config(2), "/repo");
+        await flushShadowEmbeddingBacklog(project);
+
+        expect(getShadowEmbeddingMeasurementCohort(project)?.epoch).toBe(2);
+        expect(requests).toEqual([{ method: "embed.batch", requiredEpoch: 1 }]);
+        expect(second).toMatchObject({ modelId: first.modelId, chunkModelId: first.chunkModelId });
+        expect(getShadowBackfillRemaining(db, project)).toEqual({ memory: 0, commit: 0, chunk: 0 });
+        expect(loadAllEmbeddings(db, project, first.modelId).get(id)?.embedding).toEqual(
+            new Float32Array([1, 1]),
+        );
+    });
+
     it("getShadowBackfillStopReason returns drained after a successful shadow backfill", async () => {
         _setTestProviderFactoryForProject(
             (config) =>
