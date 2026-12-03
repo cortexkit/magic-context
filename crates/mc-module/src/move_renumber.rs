@@ -2148,12 +2148,11 @@ impl Rewrite<'_> {
 
     // Messages the indexer skipped as too large are keyed by message id.
     fn search_skips(&self, translated: Option<(&str, &str)>) -> Step {
+        let (low, high) = crate::move_batches::search_skip_bounds(self.session);
         let skips: Vec<(String, String)> = self
             .conn
-            .prepare(
-                "SELECT key, value FROM schema_migrations_meta WHERE key LIKE 'message_index_skip:%'",
-            )?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .prepare(crate::move_batches::SEARCH_SKIP_ROWS)?
+            .query_map(params![low, high], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         self.plan.phase("renumber/message_index_skip");
         let mut inserts = Vec::new();

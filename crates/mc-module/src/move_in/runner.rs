@@ -801,6 +801,7 @@ fn plan_rekey(
     record: &Value,
 ) -> Result<(), String> {
     let first_stale_stretch = record.get("first_stale_stretch").and_then(Value::as_i64);
+    snapshot::check_link_publications(conn, source)?;
     check_destination(
         conn,
         (from, source),
@@ -962,9 +963,10 @@ fn check_indirect_destination(
     {
         return Err("target_exists: rescore_items already holds a destination key".into());
     }
+    let (low, high) = move_batches::search_skip_bounds(target);
     let skipped: Vec<String> = conn
-        .prepare("SELECT key FROM schema_migrations_meta WHERE key LIKE 'message_index_skip:%'")
-        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .prepare(move_batches::SEARCH_SKIP_ROWS)
+        .and_then(|mut s| s.query_map(params![low, high], |r| r.get(0))?.collect())
         .map_err(|e| e.to_string())?;
     for key in skipped {
         if let Some(Ok(Value::Array(names))) = key

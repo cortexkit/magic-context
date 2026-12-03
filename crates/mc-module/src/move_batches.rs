@@ -158,6 +158,16 @@ pub(crate) fn search_source_rows(
         .query_map(params![session, harness], SearchRow::read)?.collect()
 }
 
+pub(crate) const SEARCH_SKIP_ROWS: &str = "SELECT key,value FROM schema_migrations_meta
+    WHERE key>=?1 AND key<?2 ORDER BY key";
+
+pub(crate) fn search_skip_bounds(session: &str) -> (String, String) {
+    let prefix = format!("message_index_skip:[{}", serde_json::json!(session));
+    // The comma terminates the first array member. Its byte successor gives
+    // the exclusive end of the range regardless of the session's contents.
+    (format!("{prefix},"), format!("{prefix}-"))
+}
+
 pub(crate) fn session_tables(conn: &Connection) -> Result<Vec<String>, String> {
     conn.prepare(
         "SELECT m.name FROM sqlite_master m WHERE m.type='table'

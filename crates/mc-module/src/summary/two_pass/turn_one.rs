@@ -397,3 +397,58 @@ pub fn commit(
     }
     Ok(committed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::summary::validate::FactSourceRange;
+
+    #[test]
+    fn fact_links_never_borrow_a_block_from_another_publication() {
+        let mut conn = crate::context_db::ContextDb::fresh_in_memory();
+        let tx = conn.transaction().unwrap();
+        for id in ["first", "second"] {
+            tx.execute("INSERT INTO memory_publications(publication_id,project_path,source_session_id) VALUES (?1,'project','session')", [id]).unwrap();
+            let publication = Publication {
+                send: Send {
+                    publication_id: id.into(),
+                    run_attempt: 1,
+                    stage_key: id.into(),
+                    chunk: (1, 3),
+                },
+                project: "project".into(),
+                session: "session".into(),
+                blocks: vec![PrintedBlock {
+                    role: "U".into(),
+                    start: 2,
+                    end: 2,
+                    parts: vec![id.into()],
+                    text_end: 0,
+                }],
+                candidates: vec![FactCandidate {
+                    category: "architecture".into(),
+                    content: "An anchored fact".into(),
+                    origin_compartment_index: Some(1),
+                    source_ranges: vec![FactSourceRange { start: 2, end: 2 }],
+                }],
+            };
+            assert_eq!(
+                commit(&tx, &publication, &[], &[(1, 3)], 1)
+                    .unwrap()
+                    .anchored,
+                1
+            );
+        }
+        let pairs = tx.prepare("SELECT f.publication_id,b.publication_id FROM memory_fact_block_links l
+            JOIN memory_pending_facts f ON f.id=l.fact_id JOIN memory_fact_blocks b ON b.id=l.block_id ORDER BY f.publication_id")
+            .unwrap().query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(
+            pairs,
+            [
+                ("first".into(), "first".into()),
+                ("second".into(), "second".into())
+            ],
+            "the mover finds links through the block's own publication"
+        );
+    }
+}

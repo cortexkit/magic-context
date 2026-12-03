@@ -61,11 +61,13 @@ fn profile_read(event: TraceEvent<'_>) {
         }
         for table in MAIN_TABLES.iter().map(|&(table, _)| table).chain([
             "message_history_fts",
+            "memory_fact_block_links",
+            "rescore_items",
             "schema_migrations_meta",
             "compartment_score_selections",
             "compartment_score_revisions",
         ]) {
-            if table == "schema_migrations_meta" && !sql.contains("message_index_skip:") {
+            if table == "schema_migrations_meta" && sql != crate::move_batches::SEARCH_SKIP_ROWS {
                 continue;
             }
             if sql
@@ -103,13 +105,39 @@ fn runner_move_memory_scan_lock_measurement() {
             // An unrelated commit during staging forces the start
             // transaction to repeat the fingerprint read from planning.
             for unrelated_commit in [false, true] {
-                run_measurement(&base, other_search, scale, unrelated_commit, 0);
+                run_measurement(&base, other_search, scale, unrelated_commit, 0, (0, 0, 0));
             }
         }
         if other_search > 0 {
             for scored_summaries in [300, 1300] {
-                run_measurement(&base, other_search, 10, true, scored_summaries);
+                run_measurement(&base, other_search, 10, true, scored_summaries, (0, 0, 0));
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "30,000-message runner moves beside unrelated links, markers and rescoring rows"]
+fn runner_move_indirect_lock_measurement() {
+    let seed = tempfile::tempdir().unwrap();
+    let base = seed.path().join("context.db");
+    ContextDb::create_for_tests(&base).unwrap();
+    let mut conn = Connection::open(&base).unwrap();
+    let tx = conn.transaction().unwrap();
+    seed_transcript(&tx);
+    tx.commit().unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    drop(conn);
+    for (scale, indirect) in [
+        (1, (0, 0, 0)),
+        (10, (0, 0, 0)),
+        (10, (222_000, 131_000, 0)),
+        (10, (222_000, 131_000, 200_000)),
+    ] {
+        for sample in 1..=5 {
+            eprintln!("INDIRECT_SAMPLE scale={scale} (links,markers,rescore_items)={indirect:?} sample={sample}");
+            run_measurement(&base, 0, scale, true, 0, indirect);
         }
     }
 }
@@ -120,14 +148,21 @@ fn run_measurement(
     scale: i64,
     unrelated_commit: bool,
     scored_summaries: i64,
+    indirect: (i64, i64, i64),
 ) {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("context.db");
     std::fs::copy(base, &context).unwrap();
     let store = Store::open(&dir.path().join("sessions.db")).unwrap();
     let mut conn = Connection::open(&context).unwrap();
+    if indirect.2 != 0 {
+        // Seed the worst-case count of old rescoring items without creating
+        // the jobs and snapshots that the measured queries never read.
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    }
     let tx = conn.transaction().unwrap();
     seed_memory(&tx, scale);
+    seed_indirect(&tx, indirect);
     if scored_summaries > 0 {
         seed_scores(&tx, scored_summaries);
     }
@@ -241,6 +276,40 @@ fn run_measurement(
         })
         .unwrap();
     assert_eq!(message_rows, other_search + MESSAGES);
+}
+
+fn seed_indirect(tx: &Connection, (links, skips, items): (i64, i64, i64)) {
+    const SEQ: &str =
+        "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<?1)";
+    if links != 0 {
+        let blocks: i64 = tx
+            .query_row("SELECT count(*) FROM memory_fact_blocks", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        tx.execute(&format!("{SEQ}
+            INSERT INTO memory_pending_facts(id,project_path,publication_id,fact_index,category,content)
+            SELECT i,'other-project',b.publication_id,i,'architecture','Unrelated fact'
+            FROM seq JOIN memory_fact_blocks b ON b.id=(i-1)%?2+1"), params![links, blocks]).unwrap();
+        tx.execute(
+            &format!(
+                "{SEQ}
+            INSERT INTO memory_fact_block_links(fact_id,block_id) SELECT i,(i-1)%?2+1 FROM seq"
+            ),
+            params![links, blocks],
+        )
+        .unwrap();
+    }
+    if skips != 0 {
+        tx.execute(&format!("{SEQ}
+            INSERT INTO schema_migrations_meta(key,value)
+            SELECT 'message_index_skip:'||json_array('other-chat-'||i,'m-'||i),json_object('ordinal',i) FROM seq"), [skips]).unwrap();
+    }
+    if items != 0 {
+        tx.execute(&format!("{SEQ}
+            INSERT INTO rescore_items(id,job_id,target_session_id,compartment_id,source_identity,state)
+            SELECT 'item-'||i,'job-'||(i%50),'other-chat-'||(i%2047),i,'src','completed' FROM seq"), [items]).unwrap();
+    }
 }
 
 fn runner_request() -> MoveRequest {
