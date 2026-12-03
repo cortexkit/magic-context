@@ -74,6 +74,22 @@ fn kept_session_still_checks_saved_search_positions_against_the_list() {
 }
 
 #[test]
+fn review4_kept_session_refuses_unlisted_id_changes() {
+    let fixture = Fixture::new();
+    fixture.carry_rows();
+    let mut req = kept_session(same_id());
+    let messages = req.messages.as_mut().unwrap();
+    // Neither position starts or ends a summary. Only the search index
+    // knows the stored message ids that the list silently changed.
+    messages[3].mid = "cc-4".into();
+    messages[4].mid = "cc-5".into();
+    fixture.refuses_unchanged(
+        &req,
+        "session_id_kept: stored message id differs at position",
+    );
+}
+
+#[test]
 fn harness_only_keeps_search_and_map_rowids_including_a_late_replacement() {
     use cortexkit_role_compaction::{
         part::{Part, PartBody},

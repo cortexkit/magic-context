@@ -151,29 +151,44 @@ impl<'a> RunnerMove<'a> {
         Ok(marker)
     }
 
-    fn check_shared_search_key(&self) -> Result<(), String> {
+    fn check_shared_search_key(&self, conn: &Connection) -> Result<(), String> {
         let target = &self.request.session;
         if self.source == target.harness || self.session_id != target.session {
             return Ok(());
         }
-        let unchanged = self
-            .request
-            .messages
-            .iter()
-            .flatten()
-            .enumerate()
-            .all(|(i, row)| {
-                let entry = Some(i as u64 + 1);
-                row.entry == entry
-                    && row.source_entry == Some(entry)
-                    && !row.added
-                    && row.merged_into.is_none()
-                    && row.source_mid.as_ref().is_none_or(|mid| mid == &row.mid)
-            });
-        if unchanged {
-            return Ok(());
+        let messages = self.request.messages.as_deref().unwrap_or_default();
+        let unchanged = messages.iter().enumerate().all(|(i, row)| {
+            let entry = Some(i as u64 + 1);
+            row.entry == entry
+                && row.source_entry == Some(entry)
+                && !row.added
+                && row.merged_into.is_none()
+                && row.source_mid.as_ref().is_none_or(|mid| mid == &row.mid)
+        });
+        if !unchanged {
+            return Err("session_id_kept: keeping the session id requires the same message ids at the same positions, with no added, omitted, or merged rows; use a new session id".into());
         }
-        Err("session_id_kept: keeping the session id requires the same message ids at the same positions, with no added, omitted, or merged rows; use a new session id".into())
+        // The index can be sparse. Compare every stored id at positions the
+        // list claims to preserve, and let the ordinal checks handle extras.
+        let mut statement = conn
+            .prepare(
+                "SELECT message_ordinal,message_id FROM message_history_source
+             WHERE session_id=?1 AND harness=?2 AND message_ordinal BETWEEN 1 AND ?3",
+            )
+            .map_err(|error| error.to_string())?;
+        let stored = statement
+            .query_map(
+                params![self.session_id, self.source, messages.len() as i64],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        for row in stored {
+            let (ordinal, mid) = row.map_err(|error| error.to_string())?;
+            if messages[ordinal as usize - 1].mid != mid {
+                return Err(format!("session_id_kept: stored message id differs at position {ordinal}; use a new session id"));
+            }
+        }
+        Ok(())
     }
 
     fn prepare(
@@ -219,7 +234,7 @@ impl<'a> RunnerMove<'a> {
         let old_progress =
             move_batches::record(conn, progress_key)?.filter(|record| record["state"] != "staging");
         if old_progress.is_none() {
-            self.check_shared_search_key()?;
+            self.check_shared_search_key(conn)?;
         }
         let numbering =
             Numbering::runner_for_move(messages, &request.newest, request.changes_name())?;
@@ -471,7 +486,7 @@ fn run(
             marker["prepared"] = serde_json::to_value(&view).map_err(|error| error.to_string())?;
             let source_marker = marker.to_string();
             db.with_connection(|conn| plan.stage_guarded(conn,&movement.progress_key,record.clone(),&|tx| {
-                movement.check_shared_search_key()?;
+                movement.check_shared_search_key(tx)?;
                 stamp.revalidate(tx,(source,session_id))?;
                 if check_fences(tx,from_fence,to_fence,source,session_id,&target.runner)? != previous {
                     return Err("move_source_changed: the source fence changed while the move plan was staged".into());
