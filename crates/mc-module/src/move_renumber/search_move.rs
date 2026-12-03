@@ -76,13 +76,13 @@ impl Rewrite<'_> {
                 )?;
                 joined.insert(entry, (crate::search::messages::content_hash(&text), role));
                 self.plan.execute(
-                    "UPDATE message_history_fts SET session_id=?1,message_ordinal=?2,message_id=?3,content=?4 WHERE rowid=?5",
-                    params![session, entry as i64, mid, text, survivor],
+                    "UPDATE message_history_fts SET session_id=?1,message_ordinal=?2,message_id=?3,content=?4 WHERE rowid=?5 AND session_id=?6",
+                    params![session, entry as i64, mid, text, survivor,self.session],
                 )?;
             } else {
                 self.plan.execute(
-                    "UPDATE message_history_fts SET session_id=?1, message_ordinal=?2, message_id=?3 WHERE rowid=?4",
-                    params![session, entry as i64, mid, survivor],
+                    "UPDATE message_history_fts SET session_id=?1, message_ordinal=?2, message_id=?3 WHERE rowid=?4 AND session_id=?5",
+                    params![session, entry as i64, mid, survivor,self.session],
                 )?;
             }
             survivors.insert(entry, survivor);
@@ -91,8 +91,8 @@ impl Rewrite<'_> {
         for (id, _) in rows {
             if !kept.contains(&id) {
                 self.plan.execute(
-                    "DELETE FROM message_history_fts WHERE rowid=?1",
-                    params![id],
+                    "DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2",
+                    params![id, self.session],
                 )?;
             }
         }
@@ -101,33 +101,38 @@ impl Rewrite<'_> {
         self.plan.phase("renumber/message_fts_rowid_map/delete");
         // Delete only the source session's maps. In particular a dangling
         // map is not evidence that the FTS row belongs to this session.
-        let ids: Vec<i64> = self
+        let ids: Vec<(i64,i64)> = self
             .conn
-            .prepare("SELECT rowid FROM message_fts_rowid_map WHERE session_id=?1 ORDER BY rowid")?
-            .query_map([self.session], |row| row.get(0))?
+            .prepare("SELECT rowid,fts_rowid FROM message_fts_rowid_map WHERE session_id=?1 ORDER BY rowid")?
+            .query_map([self.session], |row| Ok((row.get(0)?,row.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        for id in ids {
+        for (id, fts_rowid) in ids {
+            // If the old worker replaced a pointer, leave its new row
+            // reachable for the final old-session cleanup.
             self.plan.execute(
-                "DELETE FROM message_fts_rowid_map WHERE rowid=?1",
-                params![id],
+                "DELETE FROM message_fts_rowid_map WHERE rowid=?1 AND session_id=?2 AND fts_rowid=?3",
+                params![id,self.session,fts_rowid],
             )?;
         }
         self.plan.phase("renumber/message_fts_rowid_map/insert");
-        for (entry, id) in survivors {
+        for (&entry, &id) in &survivors {
             let time = mapped.get(&id).copied().flatten();
             self.plan.note_moved_time(entry as i64, time);
             self.plan.execute(
-                "INSERT INTO message_fts_rowid_map (session_id,message_ordinal,fts_rowid,message_time_ms) VALUES (?1,?2,?3,?4)",
+                "INSERT INTO message_fts_rowid_map (session_id,message_ordinal,fts_rowid,message_time_ms)
+                 SELECT ?1,?2,?3,?4 WHERE EXISTS (
+                     SELECT 1 FROM message_history_fts WHERE rowid=?3 AND session_id=?1)",
                 params![session, entry as i64, id, time],
             )?;
         }
-        self.translated_search_source((harness, session), joined)?;
+        self.translated_search_source((harness, session), &survivors, joined)?;
         self.search_skips(Some((harness, session)))
     }
 
     fn translated_search_source(
         &self,
         (harness, session): (&str, &str),
+        survivors: &BTreeMap<u64, i64>,
         mut joined: BTreeMap<u64, (String, String)>,
     ) -> Step {
         let sources = move_batches::search_source_rows(self.conn, self.harness, self.session)?;
@@ -150,8 +155,8 @@ impl Rewrite<'_> {
         for (id, _) in &sources {
             if !ids.contains(id) {
                 self.plan.execute(
-                    "DELETE FROM message_history_source WHERE rowid=?1",
-                    params![id],
+                    "DELETE FROM message_history_source WHERE rowid=?1 AND session_id=?2 AND harness=?3",
+                    params![id,self.session,self.harness],
                 )?;
             }
         }
@@ -189,8 +194,8 @@ impl Rewrite<'_> {
             for (&entry, &(_, _, id, mid)) in &kept {
                 if self.numbering.destination_mid(entry as i64) != Some(mid) {
                     self.plan.execute(
-                        "UPDATE message_history_source SET message_id=?1 WHERE rowid=?2",
-                        params![format!("{prefix}{id}"), id],
+                        "UPDATE message_history_source SET message_id=?1 WHERE rowid=?2 AND session_id=?3 AND harness=?4",
+                        params![format!("{prefix}{id}"), id,self.session,self.harness],
                     )?;
                 }
             }
@@ -199,29 +204,40 @@ impl Rewrite<'_> {
         let mut count = kept.len();
         for (entry, (merged, _, id, _)) in kept {
             let mid = self.numbering.destination_mid(entry as i64);
+            let fts_rowid = survivors.get(&entry);
+            // If a planned search row did not make it to the destination,
+            // do not carry a matching source digest that would make Setup's
+            // reconcile think the entry already has searchable text.
             // Combined text has no runner digest. An empty version forces
             // reconciliation to replace it, instead of appending to it.
             if let Some((hash, role)) = joined.remove(&entry) {
                 self.plan.execute(
-                    "UPDATE message_history_source SET session_id=?1,harness=?2,message_id=?3,message_ordinal=?4,source_version='',normalized_content_hash=?5,role=?6 WHERE rowid=?7",
-                    params![session, harness, mid, entry as i64, hash, role, id],
+                    "UPDATE message_history_source SET session_id=?1,harness=?2,message_id=?3,message_ordinal=?4,source_version='',normalized_content_hash=?5,role=?6
+                     WHERE rowid=?7 AND session_id=?8 AND harness=?9
+                     AND (?10 IS NULL OR EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?10 AND session_id=?1))",
+                    params![session, harness, mid, entry as i64, hash, role, id,self.session,self.harness,fts_rowid],
                 )?;
             } else if merged {
                 self.plan.execute(
-                    "UPDATE message_history_source SET session_id=?1,harness=?2,message_id=?3,message_ordinal=?4,source_version='' WHERE rowid=?5",
-                    params![session, harness, mid, entry as i64, id],
+                    "UPDATE message_history_source SET session_id=?1,harness=?2,message_id=?3,message_ordinal=?4,source_version=''
+                     WHERE rowid=?5 AND session_id=?6 AND harness=?7
+                     AND (?8 IS NULL OR EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?8 AND session_id=?1))",
+                    params![session, harness, mid, entry as i64, id,self.session,self.harness,fts_rowid],
                 )?;
             } else {
                 self.plan.execute(
-                    "UPDATE message_history_source SET session_id=?1,harness=?2,message_id=?3,message_ordinal=?4 WHERE rowid=?5",
-                    params![session, harness, mid, entry as i64, id],
+                    "UPDATE message_history_source SET session_id=?1,harness=?2,message_id=?3,message_ordinal=?4
+                     WHERE rowid=?5 AND session_id=?6 AND harness=?7
+                     AND (?8 IS NULL OR EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?8 AND session_id=?1))",
+                    params![session, harness, mid, entry as i64, id,self.session,self.harness,fts_rowid],
                 )?;
             }
         }
         for (entry, (hash, role)) in joined {
             self.plan.execute(
-                "INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at) VALUES (?1,?2,?3,?4,'',?5,?6,0)",
-                params![session, harness, self.numbering.destination_mid(entry as i64), entry as i64, hash, role],
+                "INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
+                 SELECT ?1,?2,?3,?4,'',?5,?6,0 WHERE EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?7 AND session_id=?1)",
+                params![session, harness, self.numbering.destination_mid(entry as i64), entry as i64, hash, role,survivors.get(&entry)],
             )?;
             count += 1;
         }

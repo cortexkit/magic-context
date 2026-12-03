@@ -73,8 +73,8 @@ impl Rewrite<'_> {
                     params![other.id],
                 )?;
                 self.plan.execute(
-                    "DELETE FROM memory_fact_blocks WHERE id=?1",
-                    params![other.id],
+                    "DELETE FROM memory_fact_blocks WHERE id=?1 AND source_session_id=?2",
+                    params![other.id, self.session],
                 )?;
                 self.increment("consolidated_blocks", 1);
                 consolidated = true;
@@ -82,11 +82,11 @@ impl Rewrite<'_> {
             if consolidated {
                 let parts = serde_json::to_string(&kept.parts).expect("fact parts serialize");
                 self.plan.execute(
-                    "UPDATE memory_fact_blocks SET parts_json=?1,joined_text=?2 WHERE id=?3",
+                    "UPDATE memory_fact_blocks SET parts_json=?1,joined_text=?2 WHERE id=?3 AND source_session_id=?4",
                     params![
                         parts,
                         crate::summary::two_pass::join_evidence_parts(&kept.parts),
-                        kept.id
+                        kept.id,self.session
                     ],
                 )?;
             }
@@ -95,17 +95,18 @@ impl Rewrite<'_> {
             }
         }
         const UPDATE: &str =
-            "UPDATE memory_fact_blocks SET start_ordinal=?1,end_ordinal=?2 WHERE id=?3";
+            "UPDATE memory_fact_blocks SET start_ordinal=?1,end_ordinal=?2 WHERE id=?3 AND source_session_id=?4";
         self.plan.phase("renumber/memory_fact_blocks/park");
         for &(id, _) in &survivors {
             self.plan.execute(
                 UPDATE,
-                params![PARKED_ORDINAL + id, PARKED_ORDINAL + id, id],
+                params![PARKED_ORDINAL + id, PARKED_ORDINAL + id, id, self.session],
             )?;
         }
         self.plan.phase("renumber/memory_fact_blocks/place");
         for (id, (start, end)) in survivors {
-            self.plan.execute(UPDATE, params![start, end, id])?;
+            self.plan
+                .execute(UPDATE, params![start, end, id, self.session])?;
         }
         Ok(())
     }

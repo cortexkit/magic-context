@@ -794,13 +794,13 @@ fn plan_rekey(
         for id in rows {
             if harness {
                 plan.execute(
-                    &format!("UPDATE {quoted} SET {column}=?1,harness=?2 WHERE rowid=?3"),
-                    params![target, to, id],
+                    &format!("UPDATE {quoted} SET {column}=?1,harness=?2 WHERE rowid=?3 AND {column}=?4 AND harness=?5"),
+                    params![target, to, id, source, from],
                 )
             } else {
                 plan.execute(
-                    &format!("UPDATE {quoted} SET {column}=?1 WHERE rowid=?2"),
-                    params![target, id],
+                    &format!("UPDATE {quoted} SET {column}=?1 WHERE rowid=?2 AND {column}=?3"),
+                    params![target, id, source],
                 )
             }
             .map_err(|e| e.to_string())?;
@@ -938,8 +938,8 @@ fn plan_scores(conn: &Connection, plan: &Plan, source: &str, target: &str) -> Re
     plan.phase("rekey/compartment_score_selections/delete");
     for row in &selections {
         plan.execute(
-            "DELETE FROM compartment_score_selections WHERE rowid=?1",
-            params![row[0]],
+            "DELETE FROM compartment_score_selections WHERE rowid=?1 AND session_id=?2",
+            params![row[0], source],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -950,8 +950,8 @@ fn plan_scores(conn: &Connection, plan: &Plan, source: &str, target: &str) -> Re
     plan.phase("rekey/compartment_score_revisions");
     for id in revisions {
         plan.execute(
-            "UPDATE compartment_score_revisions SET session_id=?1 WHERE id=?2",
-            params![target, id],
+            "UPDATE compartment_score_revisions SET session_id=?1 WHERE id=?2 AND session_id=?3",
+            params![target, id, source],
         )
         .map_err(|e| e.to_string())?;
     }

@@ -3,6 +3,9 @@ use super::*;
 #[path = "kept_session_tests.rs"]
 mod kept_session_tests;
 
+#[path = "search_move_race_tests.rs"]
+mod search_move_race_tests;
+
 fn report(fixture: &Fixture, request: &MoveRequest) -> crate::move_renumber::RunnerMoveObstacles {
     crate::move_in::inspect_runner_list(
         &ContextDb::open_for_move(&fixture.path("context.db")).unwrap(),

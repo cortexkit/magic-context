@@ -1365,7 +1365,7 @@ impl Rewrite<'_> {
                 .or_else(|| self.numbering.merged.get(&ordinal).copied())
                 .map_or_else(|| self.numbering.position(ordinal), |entry| entry as i64);
             if mapped != ordinal {
-                self.plan.execute("UPDATE memory_classification_items SET save_ordinal=?1 WHERE enqueue_sequence=?2", params![mapped,id])?;
+                self.plan.execute("UPDATE memory_classification_items SET save_ordinal=?1 WHERE enqueue_sequence=?2 AND source_session_id=?3", params![mapped,id,self.session])?;
             }
         }
         Ok(())
@@ -1463,8 +1463,8 @@ impl Rewrite<'_> {
                 .expect("summary endpoints are an array")
                 .push(serde_json::json!([sequence, first_id, last_id]));
             self.plan.execute(
-                "UPDATE compartments SET start_message = ?1, end_message = ?2, start_message_id = ?3, end_message_id = ?4 WHERE id = ?5",
-                params![first, last, first_id, last_id, id],
+                 "UPDATE compartments SET start_message = ?1, end_message = ?2, start_message_id = ?3, end_message_id = ?4 WHERE id = ?5 AND session_id=?6 AND harness=?7",
+                params![first, last, first_id, last_id, id, self.session, self.harness],
             )?;
         }
         if let Some(newest) = self.numbering.translated_newest {
@@ -1603,15 +1603,25 @@ impl Rewrite<'_> {
         // The final ranges are unique, but writing them one row at a time can
         // land a row on a range another row hasn't left yet, so every moving
         // row first parks on a range no ordinal reaches.
-        let update = format!("UPDATE {table} SET {start} = ?1, {end} = ?2 WHERE id = ?3");
+        let scope = filter.replace("?2", "?5").replace("?1", "?4");
+        let sql = format!("UPDATE {table} SET {start} = ?1, {end} = ?2 WHERE id = ?3 AND {scope}");
+        let update = |first, last, id| {
+            if filter.contains("?2") {
+                self.plan
+                    .execute(&sql, params![first, last, id, self.session, self.harness])
+            } else {
+                self.plan
+                    .execute(&sql, params![first, last, id, self.session])
+            }
+        };
         self.plan.phase(&format!("renumber/{table}/park"));
         for (id, _, _) in &moves {
             let parked = PARKED_ORDINAL + id;
-            self.plan.execute(&update, params![parked, parked, id])?;
+            update(parked, parked, *id)?;
         }
         self.plan.phase(&format!("renumber/{table}/place"));
         for (id, first, last) in moves {
-            self.plan.execute(&update, params![first, last, id])?;
+            update(first, last, id)?;
         }
         Ok(())
     }
@@ -1681,8 +1691,8 @@ impl Rewrite<'_> {
             }
             self.plan.execute(
                 "UPDATE primer_candidates SET session_id=?1, harness=?2, source_compartment_start=?3,
-                        source_compartment_end=?4, source_start_message_id=?5, source_end_message_id=?6 WHERE id=?7",
-                params![session, harness, new.0, new.1, first_id, last_id, id],
+                         source_compartment_end=?4, source_start_message_id=?5, source_end_message_id=?6 WHERE id=?7 AND session_id=?8 AND harness=?9",
+                 params![session, harness, new.0, new.1, first_id, last_id, id, self.session, self.harness],
             )?;
         }
         Ok(())
@@ -1782,7 +1792,7 @@ impl Rewrite<'_> {
             }
             if changed {
                 self.plan
-                    .execute(&kind.update(), params![list.to_string(), id])?;
+                    .execute(&kind.update(), params![list.to_string(), id, text])?;
             }
         }
         Ok(())
@@ -1804,8 +1814,8 @@ impl Rewrite<'_> {
             .collect::<Result<_, _>>()?;
         for (id, _, _) in &rows {
             self.plan.execute(
-                "DELETE FROM compression_depth WHERE rowid = ?1",
-                params![id],
+                "DELETE FROM compression_depth WHERE rowid = ?1 AND session_id=?2 AND harness=?3",
+                params![id, self.session, self.harness],
             )?;
         }
         self.plan.phase("renumber/compression_depth/insert");
@@ -1848,8 +1858,8 @@ impl Rewrite<'_> {
         for (id, anchor) in notes {
             self.check_position("note anchor", anchor)?;
             self.plan.execute(
-                "UPDATE notes SET anchor_ordinal = ?1 WHERE id = ?2",
-                params![self.numbering.position(anchor), id],
+                "UPDATE notes SET anchor_ordinal = ?1 WHERE id = ?2 AND session_id=?3 AND harness=?4",
+                params![self.numbering.position(anchor), id,self.session,self.harness],
             )?;
         }
         let progress: Option<(i64, i64)> = self
@@ -1975,7 +1985,12 @@ impl Rewrite<'_> {
                 && sources
                     .iter()
                     .any(|mid| self.numbering.entry_of(mid).flatten().is_none()));
-            if self.numbering.maps_message_ids() || leftovers != 0 || removes_rows {
+            // Write the destination FTS owner before attaching any new
+            // map entry. This order matters even when the message IDs agree.
+            let changes_owner = self.session != target.1
+                && !(rows.is_empty() && mapped.is_empty() && sources.is_empty());
+            if changes_owner || self.numbering.maps_message_ids() || leftovers != 0 || removes_rows
+            {
                 self.stats.borrow_mut()["direct_search_rekey"] = true.into();
                 return self.translated_search(target, rows, mapped);
             }
@@ -2026,8 +2041,8 @@ impl Rewrite<'_> {
                     params![entry as i64, rowid],
                 )?,
                 None => self.plan.execute(
-                    "DELETE FROM message_history_fts WHERE rowid = ?1",
-                    params![rowid],
+                    "DELETE FROM message_history_fts WHERE rowid = ?1 AND session_id = ?2",
+                    params![rowid, self.session],
                 )?,
             };
         }
@@ -2046,10 +2061,10 @@ impl Rewrite<'_> {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
             })?
             .collect::<Result<_, _>>()?;
-        for (id, _, _, _) in &mapped {
+        for (id, rowid, _, _) in &mapped {
             self.plan.execute(
-                "DELETE FROM message_fts_rowid_map WHERE rowid = ?1",
-                params![id],
+                "DELETE FROM message_fts_rowid_map WHERE rowid = ?1 AND session_id = ?2 AND fts_rowid = ?3",
+                params![id,self.session,rowid],
             )?;
         }
         self.plan.phase("renumber/message_fts_rowid_map/insert");
@@ -2254,10 +2269,10 @@ impl Provenance {
         match self {
             Provenance::UserMemories => "UPDATE memories
                 SET metadata_json = json_set(metadata_json, '$.source_candidate_provenance', ?1)
-                WHERE id = ?2"
+                WHERE id = ?2 AND level = 'global' AND json_extract(metadata_json, '$.source_candidate_provenance') = ?3"
                 .into(),
             Provenance::Primers => {
-                "UPDATE primers SET source_candidate_provenance = ?1 WHERE id = ?2".into()
+                "UPDATE primers SET source_candidate_provenance = ?1 WHERE id = ?2 AND source_candidate_provenance = ?3".into()
             }
         }
     }
