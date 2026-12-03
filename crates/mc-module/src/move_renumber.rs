@@ -69,7 +69,7 @@
 //! admission log). The move's fence retires the plugin on the session, and
 //! the module does not read them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod fact_move;
 mod search_move;
@@ -996,6 +996,47 @@ impl Numbering {
             .map_or(0, |entry| entry as i64)
     }
 
+    pub(crate) fn stage_search_progress(
+        &self,
+        conn: &Connection,
+        plan: &crate::move_batches::Plan,
+        (from, source): (&str, &str),
+        (to, target): (&str, &str),
+    ) -> rusqlite::Result<()> {
+        let progress = conn.query_row(
+            "SELECT last_indexed_ordinal,dirty_floor_ordinal FROM message_history_index WHERE session_id=?1 AND harness=?2",
+            params![source, from], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ).optional()?;
+        if progress.is_some() {
+            plan.phase("rekey/message_history_index");
+        }
+        let (last, dirty) = progress.unwrap_or_default();
+        let positions = self
+            .source_ordinals
+            .iter()
+            .flatten()
+            .filter_map(|(&ordinal, &index)| {
+                self.by_plugin[index].through.map(|entry| (ordinal, entry))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let positions = serde_json::to_string(&positions).expect("message positions serialize");
+        // Change owner in the transaction that samples the live progress.
+        // After this write, any new watermark under the old name belongs to
+        // the search rows the final cleanup removes. Zero means no dirty floor.
+        plan.execute(
+            "UPDATE message_history_index SET session_id=?1,harness=?2,
+              last_indexed_ordinal=CASE WHEN last_indexed_ordinal < ?5 THEN COALESCE((
+                      SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=last_indexed_ordinal), 0)
+                  ELSE ?6 END,
+              dirty_floor_ordinal=CASE WHEN dirty_floor_ordinal>0 AND (?7=0 OR dirty_floor_ordinal<?7) THEN COALESCE((
+                      SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=dirty_floor_ordinal), 0)
+                  ELSE ?8 END
+              WHERE session_id=?3 AND harness=?4",
+            params![target, to, source, from, last, self.position(last), dirty, self.position(dirty), positions],
+        )?;
+        Ok(())
+    }
+
     /// The entry of message `mid`: `Some(None)` for a marker row, none for a
     /// message not on the active path.
     fn entry_of(&self, mid: &str) -> Option<Option<u64>> {
@@ -1879,6 +1920,11 @@ impl Rewrite<'_> {
         if let Some((last, dirty)) = progress {
             self.check_position("search progress", last)?;
             self.check_position("search dirty floor", dirty)?;
+            if self.numbering.translates_ids() && self.destination.is_some() {
+                // Runner moves either carry progress with its owner or keep
+                // one shared progress row when the search key stays the same.
+                return Ok(());
+            }
             self.plan.phase("renumber/message_history_index");
             self.plan.execute(
                 "UPDATE message_history_index SET last_indexed_ordinal = ?1, dirty_floor_ordinal = ?2

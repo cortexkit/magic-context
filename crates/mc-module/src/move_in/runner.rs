@@ -800,6 +800,7 @@ fn plan_rekey(
             table.as_str(),
             "compression_depth" | "message_fts_rowid_map"
         ) || TRIGGER_METADATA.contains(&table.as_str())
+            || (source != target && table == "message_history_index")
             || (move_scores
                 && matches!(
                     table.as_str(),
@@ -904,6 +905,9 @@ fn plan_rekey(
             SELECT column_name FROM session_meta_collection_revisions WHERE session_id=?2)", params![target,source]).map_err(|error| error.to_string())?;
             plan.execute("UPDATE session_meta_collection_revisions SET session_id=?1 WHERE session_id=?2", params![target,source]).map_err(|error| error.to_string())?;
         }
+        numbering
+            .stage_search_progress(conn, plan, (from, source), (to, target))
+            .map_err(|error| error.to_string())?;
     } else {
         plan.execute(
             "UPDATE session_meta SET harness=?1 WHERE session_id=?2",

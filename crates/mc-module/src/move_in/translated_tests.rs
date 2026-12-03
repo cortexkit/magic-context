@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 mod guarded_tests;
 #[path = "row_identity_tests.rs"]
 mod row_identity_tests;
+#[path = "search_progress_tests.rs"]
+mod search_progress_tests;
 
 #[path = "thalamus_fixture_tests.rs"]
 mod thalamus_fixture;
