@@ -217,7 +217,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             Err(error) => {
                 tracing::warn!(%error, "ck-mc: retire: reading what the store holds for retired agents' chats failed; nothing is decided this round");
                 if grouped.waiting || (caught_up && !grouped.chats.is_empty()) {
-                    self.schedule(started, true);
+                    self.schedule(true);
                 }
                 return;
             }
@@ -317,7 +317,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             })
             .await;
         }
-        self.schedule(started, waiting);
+        self.schedule(waiting);
     }
 
     /// An unknown read: every sighting is forgotten, and each chat that had
@@ -406,29 +406,11 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         }
     }
 
-    /// Keep a younger sighting's deadline. A chat that was already due when
-    /// the read started waits another minute if it is still undecided.
-    fn schedule(self: &Arc<Self>, started: tokio::time::Instant, waiting: bool) {
-        let now = tokio::time::Instant::now();
-        let retry = now + self.repeat_after;
-        let earliest = self
-            .sightings
-            .lock()
-            .expect("retire sightings")
-            .values()
-            .map(|sighting| {
-                let due = sighting.ended + self.repeat_after;
-                if due <= started {
-                    retry
-                } else {
-                    // The minute can expire during the read; that chat has
-                    // not had its due check yet, so wake as soon as possible.
-                    due.max(now)
-                }
-            })
-            .min();
-        if let Some(due) = earliest.or(waiting.then_some(retry)) {
-            self.wake_at(due);
+    /// Pace list reads by round, not by each chat's sighting. Otherwise
+    /// staggered sightings can keep the list being read without a pause.
+    fn schedule(self: &Arc<Self>, waiting: bool) {
+        if waiting || !self.sightings.lock().expect("retire sightings").is_empty() {
+            self.wake_at(tokio::time::Instant::now() + self.repeat_after);
         }
     }
 

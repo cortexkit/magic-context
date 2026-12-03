@@ -507,6 +507,84 @@ async fn plan_epoch_change_releases_the_second_batch_and_tail() {
         .await;
 }
 
+async fn later_batch_waits_for_the_next_timer_round(fail_write: bool) {
+    let round = Round::new(
+        DECISION_CHATS + 1,
+        &(0..=DECISION_CHATS).collect::<Vec<_>>(),
+    );
+    let retire = round.retire();
+    retire.check().await;
+    let first = tokio::time::Instant::now();
+    assert_eq!(*retire.timer.lock().unwrap(), Some(first + REPEAT_AFTER));
+    let last = &round.chats[DECISION_CHATS];
+    if fail_write {
+        round
+            .host
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER fail_second_batch BEFORE INSERT ON retire_chats
+             WHEN NEW.session = '{last}' AND NEW.state = 'deleting'
+             BEGIN SELECT RAISE(ABORT, 'second batch failed'); END;"
+            ))
+            .unwrap();
+    } else {
+        let first = round.chats[0].clone();
+        *round.host.after_write.lock().unwrap() = Some(Box::new(move |host| {
+            if state(&host.conn.lock().unwrap(), &first).as_deref() == Some("deleting") {
+                *host.imports.lock().unwrap() = Imports::Busy;
+            }
+        }));
+    }
+
+    retire.wake.notified().await;
+    retire.step().await;
+    assert_eq!(tokio::time::Instant::now(), first + REPEAT_AFTER);
+    assert_eq!(retire.source.reads(), 2);
+    assert_eq!(
+        *retire.timer.lock().unwrap(),
+        Some(first + 2 * REPEAT_AFTER)
+    );
+    assert!(retire.sightings.lock().unwrap().contains_key(last));
+    assert_eq!(round.host.gate.retired(last), None);
+    {
+        let conn = round.host.conn.lock().unwrap();
+        assert_eq!(state(&conn, last), None);
+        assert!(has_tag(&conn, last));
+        for chat in &round.chats[..DECISION_CHATS] {
+            assert_eq!(state(&conn, chat).as_deref(), Some("deleted"));
+        }
+        if fail_write {
+            conn.execute_batch("DROP TRIGGER temp.fail_second_batch")
+                .unwrap();
+        }
+    }
+    *round.host.after_write.lock().unwrap() = None;
+    *round.host.imports.lock().unwrap() = Imports::Read(Vec::new());
+
+    retire.wake.notified().await;
+    retire.step().await;
+    assert_eq!(tokio::time::Instant::now(), first + 2 * REPEAT_AFTER);
+    assert_eq!(retire.source.reads(), 3);
+    assert_eq!(
+        state(&round.host.conn.lock().unwrap(), last).as_deref(),
+        Some("deleted")
+    );
+    assert!(retire.sightings.lock().unwrap().is_empty());
+    assert_eq!(*retire.timer.lock().unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_later_batch_retries_on_the_next_timer_round() {
+    later_batch_waits_for_the_next_timer_round(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_journal_before_a_later_batch_retries_on_the_next_timer_round() {
+    later_batch_waits_for_the_next_timer_round(false).await;
+}
+
 #[tokio::test]
 async fn another_writer_waits_for_one_batch_not_the_round() {
     let round = Round::new(DECISION_CHATS + 1, &[]);

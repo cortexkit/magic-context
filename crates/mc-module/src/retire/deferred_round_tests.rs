@@ -39,8 +39,10 @@ async fn next_round(retire: &Arc<FixtureRetire>) {
 /// fails instead of keeping virtual time from advancing indefinitely.
 async fn ten_minutes_of_deferrals(retire: &Arc<FixtureRetire>) {
     retire.check().await;
+    let first = Instant::now();
     next_round(retire).await; // The first due decision, one minute after the first read.
     let start = Instant::now();
+    assert_eq!(start, first + REPEAT_AFTER);
     let horizon = start + 10 * REPEAT_AFTER;
     let mut rounds = Vec::new();
     while scheduled(retire).is_some_and(|due| due <= horizon) && rounds.len() < 40 {
@@ -58,6 +60,7 @@ async fn ten_minutes_of_deferrals(retire: &Arc<FixtureRetire>) {
         Instant::now() - start,
     );
     assert_eq!(retire.source.reads(), 12);
+    assert_eq!(scheduled(retire), Some(horizon + REPEAT_AFTER));
 }
 
 #[tokio::test(start_paused = true)]
@@ -100,7 +103,7 @@ async fn a_busy_move_journal_retries_each_minute() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_younger_sighting_keeps_its_deadline_beside_a_deferred_chat() {
+async fn a_younger_sighting_waits_for_the_next_cadence_beside_a_deferred_chat() {
     let (_dir, retire) = fixture();
     retire.host.frozen.lock().unwrap().insert(GONE.into());
     retire.check().await;
@@ -117,13 +120,15 @@ async fn a_younger_sighting_keeps_its_deadline_beside_a_deferred_chat() {
     retire.check().await;
     assert_eq!(scheduled(&retire), Some(first + REPEAT_AFTER));
     next_round(&retire).await;
-    let younger_due = first + REPEAT_AFTER + REPEAT_AFTER / 2;
-    assert_eq!(scheduled(&retire), Some(younger_due));
+    assert_eq!(Instant::now(), first + REPEAT_AFTER);
+    let next = first + 2 * REPEAT_AFTER;
+    assert_eq!(scheduled(&retire), Some(next));
     assert_eq!(chat_state(&retire, OTHER), None);
     next_round(&retire).await;
-    assert_eq!(Instant::now(), younger_due);
+    assert_eq!(Instant::now(), next);
     assert_eq!(chat_state(&retire, OTHER).as_deref(), Some("deleted"));
     assert_eq!(chat_state(&retire, GONE), None);
+    assert_eq!(scheduled(&retire), Some(next + REPEAT_AFTER));
 }
 
 #[tokio::test(start_paused = true)]
@@ -181,10 +186,15 @@ async fn nothing_waiting_does_not_schedule_a_round() {
     assert_eq!(scheduled(&retire), None);
 }
 
-async fn assert_due_chat_retries(retire: &Arc<FixtureRetire>, keeps_sighting: bool) {
+async fn assert_chat_retries(retire: &Arc<FixtureRetire>, keeps_sighting: bool) {
+    let due = Instant::now() + REPEAT_AFTER;
+    let reads = retire.source.reads();
     next_round(retire).await;
-    assert_eq!(scheduled(retire), Some(Instant::now() + REPEAT_AFTER));
+    assert_eq!(Instant::now(), due);
+    assert_eq!(retire.source.reads(), reads + 1);
+    assert_eq!(scheduled(retire), Some(due + REPEAT_AFTER));
     assert_eq!(chat_state(retire, GONE), None);
+    assert_eq!(retire.host.gate.retired(GONE), None);
     assert_eq!(
         retire.sightings.lock().unwrap().contains_key(GONE),
         keeps_sighting
@@ -196,7 +206,9 @@ async fn a_move_prepare_refusing_the_retire_hold_retries_a_minute_later() {
     let (_dir, retire) = fixture();
     retire.check().await;
     let _prepare = retire.host.gate.claim_for_move(GONE).unwrap();
-    assert_due_chat_retries(&retire, true).await;
+    for _ in 0..10 {
+        assert_chat_retries(&retire, true).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -208,14 +220,18 @@ async fn an_unavailable_journal_at_either_read_keeps_a_due_retry() {
     ] {
         let (_dir, retire) = fixture();
         retire.check().await;
-        if after_look {
-            *retire.host.after_holders.lock().unwrap() = Some(Box::new(move |host| {
-                *host.imports.lock().unwrap() = problem;
-            }));
-        } else {
-            *retire.host.imports.lock().unwrap() = problem;
+        for _ in 0..10 {
+            let problem = problem.clone();
+            if after_look {
+                *retire.host.imports.lock().unwrap() = Imports::Read(Vec::new());
+                *retire.host.after_holders.lock().unwrap() = Some(Box::new(move |host| {
+                    *host.imports.lock().unwrap() = problem;
+                }));
+            } else {
+                *retire.host.imports.lock().unwrap() = problem;
+            }
+            assert_chat_retries(&retire, true).await;
         }
-        assert_due_chat_retries(&retire, true).await;
     }
 }
 
@@ -237,8 +253,10 @@ async fn a_failed_store_read_keeps_the_due_sighting_and_retries() {
         // schema remains in place for the other reads.
         retire.host.conn.lock().unwrap().execute_batch(sql).unwrap();
         let log = crate::test_log::capture();
-        assert_due_chat_retries(&retire, true).await;
-        assert_eq!(log.count(warning), 1);
+        for _ in 0..10 {
+            assert_chat_retries(&retire, true).await;
+        }
+        assert_eq!(log.count(warning), 10);
     }
 }
 
@@ -248,7 +266,7 @@ async fn a_failed_holder_read_retries_without_changing_which_sighting_is_kept() 
         let (dir, retire) = fixture();
         retire.check().await;
         let path = dir.path().join("sessions.db");
-        let unreadable_holder = move || {
+        let unreadable_holder = |path| {
             // SQLite stores the blob, but a holder read cannot decode its
             // runner as a string.
             rusqlite::Connection::open(path).unwrap().execute(
@@ -256,20 +274,33 @@ async fn a_failed_holder_read_retries_without_changing_which_sighting_is_kept() 
                 [HARNESS, GONE],
             ).unwrap();
         };
-        if after_look {
-            *retire.host.after_holders.lock().unwrap() =
-                Some(Box::new(move |_| unreadable_holder()));
-        } else {
-            unreadable_holder();
-        }
         let log = crate::test_log::capture();
-        assert_due_chat_retries(&retire, after_look).await;
+        if !after_look {
+            unreadable_holder(path.clone());
+        }
+        for attempt in 0..10 {
+            if after_look {
+                rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM memory_contexts WHERE runner = X'FE' AND session = ?1",
+                        [GONE],
+                    )
+                    .unwrap();
+                let path = path.clone();
+                *retire.host.after_holders.lock().unwrap() =
+                    Some(Box::new(move |_| unreadable_holder(path)));
+            }
+            // A failed look forgets the sighting; the next read sights the
+            // chat again without looking for holders until it is due.
+            assert_chat_retries(&retire, after_look || attempt % 2 == 1).await;
+        }
         let warning = if after_look {
             "the session store could not be read before a decision"
         } else {
             "the holders of a retired agent's chat could not be read"
         };
-        assert_eq!(log.count(warning), 1);
+        assert_eq!(log.count(warning), if after_look { 10 } else { 5 });
     }
 }
 
@@ -277,10 +308,12 @@ async fn a_failed_holder_read_retries_without_changing_which_sighting_is_kept() 
 async fn a_plan_write_deferring_the_first_batch_keeps_a_due_retry() {
     let (_dir, retire) = fixture();
     retire.check().await;
-    *retire.host.after_holders.lock().unwrap() = Some(Box::new(|host| {
-        rows::bump_plan_epoch(&host.conn.lock().unwrap()).unwrap();
-    }));
-    assert_due_chat_retries(&retire, true).await;
+    for _ in 0..10 {
+        *retire.host.after_holders.lock().unwrap() = Some(Box::new(|host| {
+            rows::bump_plan_epoch(&host.conn.lock().unwrap()).unwrap();
+        }));
+        assert_chat_retries(&retire, true).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

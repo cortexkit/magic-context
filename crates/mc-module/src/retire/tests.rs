@@ -1,6 +1,8 @@
 //! Tests of the retire: the delete, the record a Setup writes, and what
 //! the retire touches around them.
 
+#[path = "cadence_tests.rs"]
+mod cadence_tests;
 #[path = "closed_tests.rs"]
 mod closed_tests;
 #[path = "decision_batch_tests.rs"]
