@@ -1,0 +1,136 @@
+use super::*;
+
+fn kept_session(mut req: MoveRequest) -> MoveRequest {
+    req.session.session = SOURCE.into();
+    req
+}
+
+#[test]
+fn review3_control_same_session_translated_move_refuses() {
+    let fixture = Fixture::new();
+    fixture.carry_rows();
+    let req = request(include_str!(
+        "../../testdata/harness-change-move/refuse-kept-session.json"
+    ));
+    fixture.refuses_unchanged(&req, "session_id_kept:");
+}
+
+#[test]
+fn review3_g3_late_reindex_in_a_same_session_move_refuses_before_staging() {
+    let fixture = Fixture::new();
+    fixture.carry_rows();
+    CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/start"));
+    fixture.refuses_unchanged(&kept_session(request(FORWARD)), "session_id_kept:");
+    assert_eq!(
+        CRASH_PHASE.with_borrow_mut(Option::take),
+        Some("stage/start")
+    );
+}
+
+#[test]
+fn kept_session_refuses_omitted_added_merged_or_reordered_rows() {
+    for kind in [
+        "omitted",
+        "added",
+        "merged",
+        "changed ordinal",
+        "changed id",
+    ] {
+        let fixture = Fixture::new();
+        let mut req = kept_session(same_id());
+        let rows = req.messages.as_mut().unwrap();
+        match kind {
+            "omitted" => rows[0].entry = None,
+            "added" => rows.insert(
+                1,
+                serde_json::from_value(
+                    json!({"entry":2,"source_entry":null,"mid":"results","added":true}),
+                )
+                .unwrap(),
+            ),
+            "merged" => {
+                rows[1].entry = None;
+                rows[1].merged_into = Some(1);
+            }
+            "changed ordinal" => rows[1].source_entry = Some(Some(3)),
+            "changed id" => {
+                rows[1].source_mid = Some("oc-2".into());
+                rows[1].mid = "different".into();
+            }
+            _ => unreachable!(),
+        }
+        fixture.refuses_unchanged(&req, "session_id_kept:");
+    }
+}
+
+#[test]
+fn harness_only_keeps_search_and_map_rowids_including_a_late_replacement() {
+    use cortexkit_role_compaction::{
+        part::{Part, PartBody},
+        read::{Entry, Role},
+    };
+    for late in [false, true] {
+        let fixture = Fixture::new();
+        let mut conn = fixture.context();
+        let entry = |text: &str| {
+            Entry::new(
+                6,
+                "oc-6",
+                Role::Assistant,
+                3,
+                vec![Part::new(
+                    "part",
+                    PartBody::Text {
+                        text: text.to_owned().into(),
+                    },
+                )],
+            )
+        };
+        conn.execute("INSERT INTO message_history_index(session_id,harness,last_indexed_ordinal,updated_at) VALUES (?1,'opencode2',5,1)",[SOURCE]).unwrap();
+        crate::search::messages::index(
+            &mut conn,
+            "opencode2",
+            SOURCE,
+            &[entry("old indexed answer")],
+        )
+        .unwrap();
+        crate::search::messages::index(
+            &mut conn,
+            "opencode2",
+            "another-chat",
+            &[Entry::new(
+                1,
+                "other-message",
+                Role::User,
+                4,
+                vec![Part::new(
+                    "part",
+                    PartBody::Text {
+                        text: "unrelated search text".into(),
+                    },
+                )],
+            )],
+        )
+        .unwrap();
+        let req = kept_session(same_id());
+        if late {
+            CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("renumber/compartments"));
+            assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
+            crate::search::messages::index(
+                &mut conn,
+                "opencode2",
+                SOURCE,
+                &[entry("late indexed answer")],
+            )
+            .unwrap();
+        }
+        let image = |conn: &Connection| {
+            ["message_history_fts", "message_fts_rowid_map"]
+                .map(|table| rows(conn, &format!("SELECT rowid,* FROM {table}"), &[]))
+        };
+        let before = image(&conn);
+        let moved = fixture.run(&req).unwrap();
+        assert_eq!(image(&conn), before);
+        assert!(moved.late_source_rows.is_empty() && !moved.source_advanced);
+    }
+}

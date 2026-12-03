@@ -1893,6 +1893,23 @@ impl Rewrite<'_> {
     /// the active path go. Ids remain authoritative even when a source row's
     /// ordinal is stale or a missing Pi message's slot was only estimated.
     fn search_index(&self) -> Step {
+        if self.numbering.translates_ids()
+            && self
+                .destination
+                .is_some_and(|(_, session)| session == self.session)
+        {
+            // A harness-only move has the same search positions under the
+            // same session key. Leave the shared FTS and map rows in place
+            // while the old worker may still replace them. The generic
+            // owner rewrite handles the tables that do carry a harness.
+            let mut stmt = self.conn.prepare("SELECT message_ordinal,message_time_ms FROM message_fts_rowid_map WHERE session_id=?1")?;
+            let rows = stmt.query_map([self.session], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            for row in rows {
+                let (ordinal, time) = row?;
+                self.plan.note_moved_time(ordinal, time);
+            }
+            return Ok(());
+        }
         if self.numbering.source_ordinals.is_some() {
             // Runner coordinates are authoritative, unlike stale plugin index
             // positions. Refuse missing source ordinals before staging any writes.

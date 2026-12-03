@@ -138,6 +138,31 @@ impl<'a> RunnerMove<'a> {
         Ok(marker)
     }
 
+    fn check_shared_search_key(&self) -> Result<(), String> {
+        let target = &self.request.session;
+        if self.source == target.harness || self.session_id != target.session {
+            return Ok(());
+        }
+        let unchanged = self
+            .request
+            .messages
+            .iter()
+            .flatten()
+            .enumerate()
+            .all(|(i, row)| {
+                let entry = Some(i as u64 + 1);
+                row.entry == entry
+                    && row.source_entry == Some(entry)
+                    && !row.added
+                    && row.merged_into.is_none()
+                    && row.source_mid.as_ref().is_none_or(|mid| mid == &row.mid)
+            });
+        if unchanged {
+            return Ok(());
+        }
+        Err("session_id_kept: keeping the session id requires the same message ids at the same positions, with no added, omitted, or merged rows; use a new session id".into())
+    }
+
     fn prepare(
         &self,
         conn: &Connection,
@@ -177,6 +202,11 @@ impl<'a> RunnerMove<'a> {
         }
         preset::features(&request.preset)
             .ok_or_else(|| format!("unknown preset `{}`", request.preset))?;
+        let old_progress =
+            move_batches::record(conn, progress_key)?.filter(|record| record["state"] != "staging");
+        if old_progress.is_none() {
+            self.check_shared_search_key()?;
+        }
         let numbering =
             Numbering::runner_for_move(messages, &request.newest, request.changes_name())?;
         if numbering.translates_ids() && !request.changes_name() {
@@ -195,9 +225,7 @@ impl<'a> RunnerMove<'a> {
             progress_key,
             [(&target.harness, &target.session), (source, session_id)],
         )?;
-        if let Some(record) =
-            move_batches::record(conn, progress_key)?.filter(|record| record["state"] != "staging")
-        {
+        if let Some(record) = old_progress {
             if record["checksum"] != numbering.checksum() || record["target"] != json!(target) {
                 return Err("renumber_conflict: source runner already has a move with a different transcript or destination".into());
             }
@@ -406,6 +434,7 @@ fn run(
             marker["prepared"] = serde_json::to_value(&view).map_err(|error| error.to_string())?;
             let source_marker = marker.to_string();
             db.with_connection(|conn| plan.stage_guarded(conn,&movement.progress_key,record.clone(),&|tx| {
+                movement.check_shared_search_key()?;
                 stamp.revalidate(tx,(source,session_id))?;
                 if check_fences(tx,from_fence,to_fence,source,session_id,&target.runner)? != previous {
                     return Err("move_source_changed: the source fence changed while the move plan was staged".into());
