@@ -244,6 +244,23 @@ async fn generic_marker_open_failures_retry_every_watch_on_the_same_session() {
     }
 }
 
+#[test]
+fn marker_warning_caps_underlying_error_text_at_two_hundred_characters() {
+    let log = crate::test_log::capture();
+    let reason = format!("{}end-of-server-description", "é".repeat(188));
+    let expected = format!("error_text=\"unavailable: {}\"", "é".repeat(187));
+    WatchState::default().down(&RegisterFailure {
+        code: "nats_watch_failed".into(),
+        detail: Some((
+            "watch_setup",
+            cortexkit_bus_trait::BusError::unavailable(reason),
+        )),
+    });
+    let text = log.text();
+    assert!(text.contains(&expected), "{text}");
+    assert!(!text.contains("end-of-server-description"), "{text}");
+}
+
 #[tokio::test(start_paused = true)]
 async fn without_the_bus_nothing_is_read_again_until_the_watch_comes_back_and_catches_up() {
     let test_bus = TestBus::new();

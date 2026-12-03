@@ -144,7 +144,8 @@ impl WatchState {
             let detail = why.detail.as_ref();
             let step = detail.map(|(step, _)| *step);
             let error_kind = detail.map(|(_, error)| RegisterFailure::kind(error));
-            let error_text = detail.map(|(_, error)| error.to_string());
+            let error_text =
+                detail.map(|(_, error)| error.to_string().chars().take(200).collect::<String>());
             match self.effect {
                 None => tracing::warn!(
                     reason = %why.code,

@@ -466,22 +466,54 @@ fn a_credential_never_shows_its_secrets() {
 }
 
 #[test]
-fn only_trusted_ckbus_refusal_codes_leave_the_module() {
+fn only_identifier_codes_and_never_ckbus_messages_leave_the_module() {
     assert_eq!(
         credential_result(
             json!({"error": {"code": "ckbus_credential_revoked", "message": "jwt=abc"}})
         )
-        .unwrap_err(),
+        .unwrap_err()
+        .code(),
         "ckbus_credential_revoked"
     );
     assert_eq!(
-        credential_result(json!({"error": {"code": "jwt=abc"}})).unwrap_err(),
+        credential_result(json!({"error": {"code": "jwt=abc"}}))
+            .unwrap_err()
+            .code(),
         "ckbus_refused"
     );
     assert_eq!(
         credential_result(json!({"result": {"a": 1}})).unwrap(),
         json!({"a": 1})
     );
+    for code in ["future-ckbus_code2026", "naming-constructor-absent"] {
+        assert_eq!(
+            credential_result(json!({"error":{"code":code}}))
+                .unwrap_err()
+                .code(),
+            code
+        );
+    }
+    for code in ["A".to_owned(), "".to_owned(), "a".repeat(65)] {
+        assert_eq!(
+            credential_result(json!({"error":{"code":code}}))
+                .unwrap_err()
+                .code(),
+            "ckbus_refused"
+        );
+    }
+}
+
+#[test]
+fn daemon_route_death_is_not_a_ckbus_key_refusal() {
+    let error = CredentialError::call(CallError::RouteDead(Box::new(
+        subc_protocol::ErrorBody::new("ckbus_credential_revoked", "credential=SECRET"),
+    )));
+    assert_eq!(error.code(), "ckbus_credential_revoked");
+    assert!(matches!(
+        refusal_class(&error),
+        Some(RefusalClass::Transport)
+    ));
+    assert!(!format!("{error:?}").contains("SECRET"));
 }
 
 /// One notice the test bus's stream took: subject, message id, digest,
