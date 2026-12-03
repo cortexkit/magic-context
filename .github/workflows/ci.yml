@@ -221,6 +221,10 @@ jobs:
         run: bash scripts/ci/unit-plugin-run-whole-file-plugin-shard.sh "${{ matrix.shard }}"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
+        # The test report is for people reading a failed run. No job downloads it,
+        # and the step before has already decided the job's result, so a failed
+        # upload to GitHub's storage must not turn a passed shard red.
+        continue-on-error: true
         with:
           name: unit-plugin-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
           path: unit-junit.xml
@@ -270,6 +274,10 @@ jobs:
         run: bash scripts/ci/unit-pi-plugin-run-whole-file-pi-shard.sh "${{ matrix.shard }}"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
+        # The test report is for people reading a failed run. No job downloads it,
+        # and the step before has already decided the job's result, so a failed
+        # upload to GitHub's storage must not turn a passed shard red.
+        continue-on-error: true
         with:
           name: unit-pi-plugin-${{ matrix.mode }}-${{ matrix.shard }}-${{ github.run_attempt }}
           path: unit-junit.xml
@@ -794,6 +802,10 @@ jobs:
         run: bash scripts/ci/rust-mc-module-lib-check-every-selected-test-executed.sh "${{ matrix.shard }}"
       - uses: actions/upload-artifact@v4
         if: ${{ !cancelled() }}
+        # The test report is for people reading a failed run. No job downloads it,
+        # and the step before has already decided the job's result, so a failed
+        # upload to GitHub's storage must not turn a passed shard red.
+        continue-on-error: true
         with:
           name: rust-lib-results-${{ matrix.shard }}
           path: target/nextest/ci/junit.xml
