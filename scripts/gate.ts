@@ -47,6 +47,8 @@ const localActions = new Set([
     "dtolnay/rust-toolchain@stable",
     "taiki-e/install-action@v2",
     "actions/cache@v4",
+    "actions/cache/restore@v4",
+    "actions/cache/save@v4",
     "actions/upload-artifact@v4",
     restoreDists,
     "./.github/actions/wait-ci-artifact",

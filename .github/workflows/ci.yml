@@ -752,22 +752,38 @@ jobs:
             ~/.cargo/git
             packages/dashboard/src-tauri/target
           key: ${{ runner.os }}-dashboard-cargo-${{ hashFiles('packages/dashboard/src-tauri/Cargo.lock') }}
-      - name: Inspect Ubuntu runner APT sources
-        run: |
-          if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
-            printf 'ImageOS=%s ImageVersion=%s\n' "${ImageOS:-unset}" "${ImageVersion:-unset}"
-            shopt -s nullglob
-            for path in /etc/apt/apt-mirrors.txt /etc/apt/sources.list /etc/apt/sources.list.d/*.{list,sources}; do
-              if [[ -f "$path" ]]; then
-                printf '\n--- %s ---\n' "$path"
-                cat "$path"
-              fi
-            done
-            namei -l "$RUNNER_TEMP"
-            getent passwd _apt
-          fi
+      # A slow Ubuntu mirror once exhausted three attempts while downloading dashboard packages.
+      - name: Prepare dashboard APT cache
+        id: dashboard-apt-cache
+        continue-on-error: true
+        run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh --prepare-cache
+      - name: Restore dashboard APT archives
+        if: steps.dashboard-apt-cache.outputs.prefix != ''
+        uses: actions/cache/restore@v4
+        # A cache service failure only costs another package download.
+        continue-on-error: true
+        with:
+          path: ${{ steps.dashboard-apt-cache.outputs.path }}
+          key: ${{ steps.dashboard-apt-cache.outputs.prefix }}lookup
+          restore-keys: |
+            ${{ steps.dashboard-apt-cache.outputs.prefix }}
+            ${{ steps.dashboard-apt-cache.outputs.image }}
+            ${{ steps.dashboard-apt-cache.outputs.runner }}
       - name: Install dashboard Linux dependencies
         run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh
+      - name: Derive dashboard APT cache save key
+        id: dashboard-apt-save
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: bash scripts/ci/rust-dashboard-install-linux-dependencies.sh --save-cache-key
+      - name: Save dashboard APT archives
+        if: ${{ !cancelled() && steps.dashboard-apt-save.outputs.key != '' }}
+        uses: actions/cache/save@v4
+        # Keep packages that finished even if others failed; an upload error must not fail the job.
+        continue-on-error: true
+        with:
+          path: ${{ steps.dashboard-apt-cache.outputs.path }}
+          key: ${{ steps.dashboard-apt-save.outputs.key }}
       # Backend tests create schema fixtures through the sibling TypeScript packages.
       - name: Install dependencies
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile

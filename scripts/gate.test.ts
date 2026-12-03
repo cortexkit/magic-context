@@ -149,6 +149,20 @@ test("failure condition is still refused on local run and dist restore steps", (
     }
 });
 
+test("dashboard archive cache actions are skipped without dropping the local install", () => {
+    const steps = workflow.jobs["rust-dashboard"]!.steps;
+    const cache = steps.filter((step) => step.uses?.startsWith("actions/cache/"));
+    expect(cache.map((step) => step.uses)).toEqual([
+        "actions/cache/restore@v4",
+        "actions/cache/save@v4",
+    ]);
+    for (const failed of [false, true]) {
+        expect(cache.every((step) => !shouldRunStep(step, {}, failed, false))).toBe(true);
+    }
+    const install = steps.find((step) => step.name === "Install dashboard Linux dependencies")!;
+    expect(shouldRunStep(install, {}, false, false)).toBe(true);
+});
+
 test("every non-transport CI check is runnable locally and shared scripts have no Actions expressions", async () => {
     const files = new Set<string>();
     for (const lane of lanes(workflow.jobs)) {
