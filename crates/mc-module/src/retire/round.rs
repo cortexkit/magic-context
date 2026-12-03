@@ -170,8 +170,14 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             self.retry_list();
         }
         let grouped = group(chats, || self.host.imports());
-        // An unresolved move ref cannot tell us whether the list stopped
-        // naming a chat. Keep its log suppression until we know.
+        // A failed store read cannot make this list count as a sighting.
+        // Forget chats the list no longer names, or all chats if it is behind.
+        self.sightings
+            .lock()
+            .expect("retire sightings")
+            .retain(|session, _| caught_up && grouped.chats.contains_key(session));
+        // If the journal could not resolve a move's reference to a chat id,
+        // the list may still name that chat. Keep its log suppression until we know.
         if !grouped.waiting
             && !grouped
                 .refs
@@ -295,12 +301,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         if !due.is_empty() {
             waiting |= self.delete_round(due).await;
         }
-        // A chat the list no longer names is forgotten: its sighting, and
-        // its record of being left stored.
-        self.sightings
-            .lock()
-            .expect("retire sightings")
-            .retain(|session, _| grouped.chats.contains_key(session));
+        // Remove the stored reasons for chats the list no longer names.
         let gone: Vec<String> = stored
             .left_stored
             .into_iter()

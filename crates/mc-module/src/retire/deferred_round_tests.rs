@@ -326,3 +326,78 @@ async fn an_unsettled_list_keeps_its_backoff_if_the_store_read_fails() {
         Some(first + crate::retire::LIST_RETRY[1])
     );
 }
+
+async fn assert_failed_store_read_does_not_bridge_sightings(caught_up: bool) {
+    let (_dir, retire) = fixture();
+    let chat = opened(AGENT, AGENT, HARNESS, GONE);
+    retire.check().await;
+    let first = Instant::now();
+    assert!(retire.sightings.lock().unwrap().contains_key(GONE));
+
+    tokio::time::advance(REPEAT_AFTER / 2).await;
+    let intervening = if caught_up {
+        Vec::new()
+    } else {
+        vec![chat.clone()]
+    };
+    *retire.source.script.lock().unwrap() =
+        [complete(intervening, caught_up), complete(vec![chat], true)].into();
+    // The writer's temporary view makes the round's store read fail even
+    // when the list is empty; it doesn't affect the list itself.
+    retire
+        .host
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch("CREATE TEMP VIEW retire_chats AS SELECT * FROM missing_table")
+        .unwrap();
+    let log = crate::test_log::capture();
+    retire.check().await;
+    assert_eq!(
+        log.count("reading what the store holds for retired agents' chats failed"),
+        1
+    );
+    let forgotten = !retire.sightings.lock().unwrap().contains_key(GONE);
+    retire
+        .host
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP VIEW temp.retire_chats")
+        .unwrap();
+
+    // The first timer still stands. The third read is late enough to use
+    // the original sighting, but must wait for a fourth read to confirm it.
+    next_round(&retire).await;
+    assert_eq!(Instant::now(), first + REPEAT_AFTER);
+    assert_eq!(retire.source.reads(), 3);
+    assert_eq!(
+        chat_state(&retire, GONE),
+        None,
+        "the third read used a stale sighting"
+    );
+    assert!(
+        forgotten,
+        "the store failure prevented forgetting the sighting"
+    );
+    assert_eq!(retire.sightings.lock().unwrap()[GONE].ended, Instant::now());
+
+    let fourth = first + 2 * REPEAT_AFTER;
+    assert_eq!(scheduled(&retire), Some(fourth));
+    next_round(&retire).await;
+    assert_eq!(Instant::now(), fourth);
+    assert_eq!(retire.source.reads(), 4);
+    assert_eq!(chat_state(&retire, GONE).as_deref(), Some("deleted"));
+    assert!(retire.sightings.lock().unwrap().is_empty());
+    assert_eq!(scheduled(&retire), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unlisting_read_breaks_the_pair_even_if_the_store_read_fails() {
+    assert_failed_store_read_does_not_bridge_sightings(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_that_is_not_caught_up_breaks_the_pair_even_if_the_store_read_fails() {
+    assert_failed_store_read_does_not_bridge_sightings(false).await;
+}
