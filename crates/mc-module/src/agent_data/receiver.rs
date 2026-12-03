@@ -267,9 +267,22 @@ pub(crate) async fn import<H: Host>(
     let source_cut = source_cut.map(str::to_owned);
     let folder = cut_folder(&db, cut);
     let cut = cut.to_owned();
+    let gate = std::sync::Arc::clone(host.journal().gate());
     Ok(Done {
         reply,
         edit: Box::new(move |contents, active| {
+            // A retire that set its hold on one of these chats while this
+            // import read and staged it is refused here, under the journal
+            // lock, before anything is recorded; the order with the retire's
+            // look is written at `Journal::under_lock`. The files staged for
+            // the cut go, as for any refused import.
+            let retired = staged
+                .iter()
+                .find_map(|(one, _)| retired_refusal_in(&gate, &key(one)));
+            if let Some(refusal) = retired {
+                let _ = std::fs::remove_dir_all(&folder);
+                return Err(refusal);
+            }
             // Staging reads snapshots from Engram and can overlap other
             // cuts. Check every ref under the journal lock before claiming any.
             let checked = staged.iter().try_for_each(|(one, _)| {
@@ -1083,13 +1096,30 @@ async fn prepare_install<H: Host>(
     let source = super::service::restore_source(record);
     let source = source.as_ref().map(|cut| cut.as_str());
     for one in staged {
-        let snapshot = staged_snapshot(db, cut, record, one)?;
         let session = key(one);
-        let r = Ref::new(&one.ref_kind, &one.reference);
-        // A retire may have closed the chat id since the import.
+        // A retire may have closed the chat id since the import. Its staged
+        // snapshot, the chat's text, can never be installed here, so it goes
+        // now: the driver holds a move whose activate was refused for an
+        // operator and sends no abort. Checked before the staged file is
+        // read, so a repeat of the request gets the same refusal.
         if let Some(refusal) = retired_refusal(host, &session) {
+            if host
+                .journal()
+                .gate()
+                .retired(&session.session)
+                .is_some_and(|state| {
+                    matches!(
+                        state,
+                        super::gate::Retired::Deleting | super::gate::Retired::Deleted
+                    )
+                })
+            {
+                let _ = std::fs::remove_file(staged_file(db, cut, &one.session_ref));
+            }
             return Err(refusal);
         }
+        let snapshot = staged_snapshot(db, cut, record, one)?;
+        let r = Ref::new(&one.ref_kind, &one.reference);
         if host.historian_running(&session) {
             return Err(busy_refusal(
                 &r,
@@ -1374,8 +1404,14 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str, record: &Cut) -> Result<
 /// (`unavailable`); once its data is being deleted or deleted, the chat id is
 /// closed on this computer and the move fails.
 fn retired_refusal<H: Host>(host: &H, session: &SessionRef) -> Option<ErrorBody> {
+    retired_refusal_in(host.journal().gate(), session)
+}
+
+/// [`retired_refusal`] by the Gate alone, for a check inside a journal
+/// edit, which has no host.
+fn retired_refusal_in(gate: &super::gate::Gate, session: &SessionRef) -> Option<ErrorBody> {
     use super::gate::Retired;
-    match host.journal().gate().retired(&session.session)? {
+    match gate.retired(&session.session)? {
         Retired::Deciding => Some(unavailable(format!(
             "{} is held while a retire of its agent decides about it; import again later",
             label(session)

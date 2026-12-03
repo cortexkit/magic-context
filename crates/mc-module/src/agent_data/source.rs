@@ -604,6 +604,7 @@ pub fn sweep(context_db: &Path, journal: &Journal) {
     };
     for folder in folders.flatten() {
         let cut = folder.file_name().to_string_lossy().into_owned();
+        remove_closed_staged(context_db, &contents, &cut);
         let held = contents.sessions.iter().any(|entry| {
             entry
                 .moving
@@ -628,6 +629,50 @@ pub fn sweep(context_db: &Path, journal: &Journal) {
                     "ck-mc: the files of an ended agent-data cut could not be deleted; they can be deleted by hand"
                 ),
             }
+        }
+    }
+}
+
+/// Remove the staged snapshot of every chat of `cut` that a retire closed
+/// (being deleted, deleted or parked) while the journal still records it
+/// staged. Such a file is the chat's text and can never be installed here.
+/// The import's edit and the retire's look are ordered so that this never
+/// happens (`Journal::under_lock`); finding one means that order was
+/// broken, so it is logged as an error naming the cut.
+fn remove_closed_staged(context_db: &Path, contents: &Contents, cut: &str) {
+    let Some(record) = contents.cuts.get(cut) else {
+        return;
+    };
+    let staged: Vec<&super::journal::Prepared> = record
+        .imported
+        .iter()
+        .filter(|one| {
+            contents
+                .session(&one.runner, &one.harness, &one.session)
+                .and_then(|entry| entry.moving.as_ref())
+                .is_some_and(|moving| moving.cut == cut && moving.state == MovingState::Staged)
+        })
+        .collect();
+    if staged.is_empty() {
+        return;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        context_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return;
+    };
+    for one in staged {
+        if !crate::retire::rows::closed_chat(&conn, &one.session).unwrap_or(false) {
+            continue;
+        }
+        let file = super::receiver::staged_file(context_db, cut, &one.session_ref);
+        if std::fs::remove_file(&file).is_ok() {
+            tracing::error!(
+                cut = %cut,
+                session = %one.session,
+                "ck-mc: a staged snapshot of a chat a retire closed was left by an agent-data cut; it is removed, and the order between the retire and the import was broken"
+            );
         }
     }
 }

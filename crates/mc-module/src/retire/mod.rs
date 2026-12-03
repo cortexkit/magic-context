@@ -805,11 +805,15 @@ impl Host for ModuleHost {
 
     fn frozen(&self, session: &str) -> bool {
         // A chat already released to another computer is no longer served
-        // here and its leftover rows go; any other move hold keeps it.
-        match self.gate.check_moves_session(session) {
-            Ok(()) => false,
-            Err(gated) => gated.code != crate::agent_data::gate::SESSION_MOVED,
-        }
+        // here and its leftover rows go; any other move hold keeps it. The
+        // look runs under the move journal's lock, after this retire's hold
+        // was set: the order with an import is written at
+        // `Journal::under_lock`.
+        self.journal
+            .under_lock(|| match self.gate.check_moves_session(session) {
+                Ok(()) => false,
+                Err(gated) => gated.code != crate::agent_data::gate::SESSION_MOVED,
+            })
     }
 
     fn hold_deciding(&self, session: &str) -> bool {

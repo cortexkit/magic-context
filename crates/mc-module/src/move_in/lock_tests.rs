@@ -562,3 +562,39 @@ fn a_move_in_over_a_chat_a_retire_is_deleting_is_taken_back() {
         .unwrap();
     assert_eq!(fences, 0);
 }
+
+/// The retire's bookkeeping in every plan transaction (a guard check that
+/// reads `retire_chats` per guarded chat, a counter row bumped, a key per
+/// chat while the plan is unfinished, a member in the progress record), on
+/// a 30,000-message move with 200,000 unrelated search rows: wall time,
+/// write transactions and the longest write-lock hold, with and without
+/// it, six times each in turn.
+#[test]
+#[ignore = "30,000-message move measured with and without the retire's bookkeeping"]
+fn retire_bookkeeping_cost_on_a_thirty_thousand_message_move() {
+    for on in [true, false].repeat(6) {
+        crate::move_batches::set_retire_bookkeeping(on);
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = fixture(&dir.path().join("context.db"), 30_000, 200_000);
+        drop(db);
+        samples();
+        let started = Instant::now();
+        run(dir.path(), &request(30_000)).unwrap();
+        let wall = started.elapsed();
+        let holds = samples();
+        let longest = holds
+            .iter()
+            .map(|(_, elapsed)| *elapsed)
+            .max()
+            .unwrap_or_default();
+        let total: Duration = holds.iter().map(|(_, elapsed)| *elapsed).sum();
+        eprintln!(
+            "RETIRE_BOOKKEEPING on={on} wall={:.3}s write_transactions={} held_total={:.1}ms longest_hold={:.3}ms",
+            wall.as_secs_f64(),
+            holds.len(),
+            total.as_secs_f64() * 1000.0,
+            longest.as_secs_f64() * 1000.0
+        );
+    }
+    crate::move_batches::set_retire_bookkeeping(true);
+}

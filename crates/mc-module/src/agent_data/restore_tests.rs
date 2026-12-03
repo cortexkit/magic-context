@@ -8,6 +8,8 @@ use super::*;
 
 #[path = "r2_cross.rs"]
 mod cross_tests;
+#[path = "retire_restore_tests.rs"]
+mod retire_restore;
 use crate::agent_data::formats::{self, TestShapes};
 use crate::context_db::SCHEMA_VERSION;
 

@@ -196,6 +196,30 @@ pub(crate) struct Plan {
 /// ([`Plan::guard`]).
 const GUARD: &str = "retire_guard";
 
+#[cfg(test)]
+thread_local! {
+    /// A measurement's switch to run plans without the retire's
+    /// bookkeeping, to compare its cost: no guard check, no plan named, no
+    /// counter bumped, no `retire_guard` member.
+    static WITHOUT_RETIRE_BOOKKEEPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run this thread's plans with (`true`) or without the retire's
+/// bookkeeping, for a cost measurement.
+#[cfg(test)]
+pub(crate) fn set_retire_bookkeeping(on: bool) {
+    WITHOUT_RETIRE_BOOKKEEPING.with(|off| off.set(!on));
+}
+
+/// Whether plans keep the retire's bookkeeping; always in the product.
+fn retire_bookkeeping() -> bool {
+    #[cfg(test)]
+    if WITHOUT_RETIRE_BOOKKEEPING.with(std::cell::Cell::get) {
+        return false;
+    }
+    true
+}
+
 /// Refuse to go on when a retire has closed one of the plan's chat ids, and
 /// tell a retire that a plan is at work: a plan re-keys rows of a chat id
 /// (out of it or into it), and a retire deletes everything under an id. If
@@ -205,6 +229,9 @@ const GUARD: &str = "retire_guard";
 /// transaction, which refuses while an unfinished plan names the id
 /// ([`crate::retire::rows::unfinished_plans`]).
 fn guard_check(tx: &Connection, guarded: &[String]) -> Result<(), String> {
+    if !retire_bookkeeping() {
+        return Ok(());
+    }
     for session in guarded {
         if crate::retire::rows::closed_chat(tx, session).map_err(|e| e.to_string())? {
             return Err(format!(
@@ -292,7 +319,9 @@ impl Plan {
         let batches = self.batches.into_inner();
         let guarded = self.guarded.into_inner();
         let total = batches.len();
-        record[GUARD] = guarded.clone().into();
+        if retire_bookkeeping() {
+            record[GUARD] = guarded.clone().into();
+        }
         record["state"] = "staging".into();
         record["batches"] = batches.len().into();
         record["next"] = 0.into();
@@ -301,7 +330,9 @@ impl Plan {
         let mut writer = checkpoints::Writer::new(conn)?;
         writer.transaction("stage/start", |tx| {
             guard_check(tx, &guarded)?;
-            crate::retire::rows::name_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+            if retire_bookkeeping() {
+                crate::retire::rows::name_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+            }
             save(tx, key, &record)
         })?;
         let mut source = batches.into_iter().enumerate();
@@ -451,8 +482,10 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
     }
     progress["state"] = "done".into();
     writer.transaction("finish", |tx| {
-        crate::retire::rows::unname_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
-        crate::retire::rows::bump_plan_epoch(tx).map_err(|e| e.to_string())?;
+        if retire_bookkeeping() {
+            crate::retire::rows::unname_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+            crate::retire::rows::bump_plan_epoch(tx).map_err(|e| e.to_string())?;
+        }
         save(tx, key, &progress)
     })?;
     writer.finish()?;

@@ -16,7 +16,6 @@ use std::process::ExitCode;
 
 use std::sync::Arc;
 
-use mc_module::agent_data::Journal;
 use mc_module::child_scopes::ChildScopes;
 use mc_module::config::{Config, Loader};
 use mc_module::context_db::ContextDb;
@@ -364,21 +363,6 @@ fn lab_run() -> Result<String, String> {
     })
 }
 
-/// Settle the retire's fence before anything writes; an error stops the
-/// module before it serves.
-fn settle_retire_fence(db: &ContextDb) -> Result<(), Box<dyn Error + Send + Sync>> {
-    match db.settle_retire_fence() {
-        Ok(fence) => {
-            tracing::debug!(?fence, "ck-mc: retire: fence settled at start");
-            Ok(())
-        }
-        Err(error) => {
-            tracing::error!(%error, "ck-mc: retire: the fence could not be settled at start; the module does not serve");
-            Err(format!("the retire's fence could not be settled at start: {error}").into())
-        }
-    }
-}
-
 async fn serve(
     dreamer: &tokio::runtime::Handle,
     started: tokio::time::Instant,
@@ -412,30 +396,11 @@ async fn serve(
         settings.managed(&data_dir)
     };
     let db = open_context_db(&context_path).map_err(CliPathRefusal)?;
-    // Before anything writes: the fence of an earlier process's retire goes
-    // once no delete is unfinished, and is made complete while one is. A
-    // fence that can't be settled may leave a chat being deleted open to
-    // writes, so the module does not serve.
-    settle_retire_fence(&db)?;
     let store = Store::open(&sessions_path).map_err(CliPathRefusal)?;
-    if let Err(error) = db.mark_stretch_rewrites(mc_module::summary::account_wait::now_ms()) {
-        tracing::error!(
-            %error,
-            "ck-mc: existing history texts were not marked for rewriting; module continues, rewriting is off until the next start"
-        );
-    }
     // Moves are enforced in every build: the journal is read before any
     // session is served, so a session a move holds is refused from the
     // first request on. Serving new moves is a separate switch.
     let agent_data = mc_module::agent_data::switch_from_environment();
-    let journal = Arc::new(Journal::load(mc_module::agent_data::journal::path(
-        &context_path,
-    )));
-    journal.log_held(agent_data);
-    mc_module::agent_data::source::sweep(&context_path, &journal);
-    if let Some(data_dir) = context_path.parent() {
-        let _ = mc_module::engram_catalog::write_catalog_at_startup(data_dir);
-    }
     let child_scopes = Arc::new(ChildScopes::new(module_id.clone()));
     let client = SubcRunnerClient::new(connection_file.clone(), Arc::clone(&child_scopes))
         .on_current_runtime();
@@ -450,20 +415,29 @@ async fn serve(
     )));
     #[cfg(not(feature = "managed-settings"))]
     let settings = Loader::from_environment();
-    let module = Module::with_journal(
-        client,
-        Config::Files(settings.with_vault(Arc::clone(&vault))),
-        Some(db),
-        Some(store),
-        journal,
-        agent_data,
-    );
-    // Chat ids a retire closed are refused from the first request on. An
-    // unread list may name any chat, so the module does not serve without it.
-    if let Err(error) = module.hold_closed_chats() {
-        tracing::error!(%error, "ck-mc: retire: the module does not serve");
-        return Err(error.into());
-    }
+    // The retire's fence, the move journal, the sweep of ended cuts and the
+    // chats a retire closed, in the order the tests' restart uses too
+    // ([`mc_module::start::start`]); an error there stops the module before
+    // it serves.
+    let module = mc_module::start::start(db, &context_path, agent_data, |db, journal| {
+        if let Err(error) = db.mark_stretch_rewrites(mc_module::summary::account_wait::now_ms()) {
+            tracing::error!(
+                %error,
+                "ck-mc: existing history texts were not marked for rewriting; module continues, rewriting is off until the next start"
+            );
+        }
+        if let Some(data_dir) = context_path.parent() {
+            let _ = mc_module::engram_catalog::write_catalog_at_startup(data_dir);
+        }
+        Module::with_journal(
+            client,
+            Config::Files(settings.with_vault(Arc::clone(&vault))),
+            Some(db),
+            Some(store),
+            journal,
+            agent_data,
+        )
+    })?;
     // Share one bus connection: ck-bus revokes the module's old credential
     // whenever it issues a new credential. The dreamer announces docs proposals,
     // memory changes wake other modules, Entorhinal sends change markers, and
@@ -755,7 +729,7 @@ mod tests {
         }
     }
     use super::CliPathRefusal;
-    use super::{settle_retire_fence, ContextDb};
+    use super::{ContextDb, Module, SubcRunnerClient};
 
     /// Every way into `ck-mc` that does not serve is named here; anything
     /// else reaches `serve`, which takes the serving lock before it opens
@@ -833,8 +807,8 @@ mod tests {
 
     /// A store with a chat being deleted whose fence lost a trigger, while
     /// another program holds its write lock: the fence can't be restored, so
-    /// the module stops before it serves rather than run with a chat open to
-    /// writes.
+    /// the start stops before it builds the module, rather than serve with a
+    /// chat open to writes.
     #[test]
     fn the_module_does_not_serve_when_the_retire_fence_cannot_be_settled() {
         let dir = tempfile::tempdir().unwrap();
@@ -847,13 +821,21 @@ mod tests {
                      VALUES ('ses_retired', 'agent-1', 'deleting', 1);",
             )
             .unwrap();
-        let db = ContextDb::open(&path).unwrap();
         // The first settle restores the fence.
-        settle_retire_fence(&db).unwrap();
+        ContextDb::open(&path)
+            .unwrap()
+            .settle_retire_fence()
+            .unwrap();
         blocker
             .execute_batch("DROP TRIGGER retire_fence_tags; BEGIN IMMEDIATE;")
             .unwrap();
-        let error = settle_retire_fence(&db).unwrap_err().to_string();
+        let started = mc_module::start::start(
+            ContextDb::open(&path).unwrap(),
+            &path,
+            false,
+            |_, _| -> Module<SubcRunnerClient> { unreachable!("the module is never built") },
+        );
+        let error = started.err().expect("the start is refused");
         assert!(error.contains("could not be settled"), "{error}");
         blocker.execute_batch("ROLLBACK").unwrap();
     }

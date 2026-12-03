@@ -503,6 +503,27 @@ impl Journal {
         )
     }
 
+    /// Run `look` while holding the journal lock, so the Gate's move holds
+    /// it reads are the journal's as last made durable, and no change is
+    /// half made.
+    ///
+    /// This is one half of the order between a retire and a move that
+    /// would stage a chat (a restore's `import`, a move-in). The retire
+    /// first sets its hold on the chat id in the Gate, then looks whether a
+    /// move holds the chat through this lock
+    /// ([`crate::retire::ModuleHost`]'s `frozen`). The import's journal
+    /// edit runs under the same lock and, before it records the chat
+    /// staged, checks the retire's hold (`receiver::import`). So either the
+    /// edit ran first, and the retire's look sees the move and the retire
+    /// waits for a later round; or the hold was set first, and the edit
+    /// refuses, removes the file it staged and records nothing. Lock order:
+    /// this lock first, then the Gate's own locks; nothing takes this lock
+    /// while it holds a Gate lock.
+    pub fn under_lock<R>(&self, look: impl FnOnce() -> R) -> R {
+        let _held = self.contents.lock().expect("agent-data journal");
+        look()
+    }
+
     /// Make one change durable, then update the gate to match. The lock is
     /// held from reading the current contents until the gate is updated, so
     /// two changes never lose each other, whichever cuts they touch. If the

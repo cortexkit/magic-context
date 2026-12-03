@@ -143,6 +143,8 @@ pub mod search;
 pub mod serving_lock;
 pub mod session;
 mod spoken;
+/// What a module process does, in order, before it serves.
+pub mod start;
 pub mod store;
 mod store_text;
 pub mod summary;
