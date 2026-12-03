@@ -38,9 +38,14 @@ import { getSubagentInvocations } from "../storage-subagent-invocations";
 import { acquireLease } from "./lease";
 import { DreamerProviderOutputFailureError } from "./provider-output-failure";
 import { getDreamRuns } from "./storage-dream-runs";
-import { getTaskScheduleState, seedTaskScheduleState } from "./storage-task-schedule";
+import {
+    getSkippedDreamTasks,
+    getTaskScheduleState,
+    seedTaskScheduleState,
+} from "./storage-task-schedule";
 import { createDreamTaskExecutor } from "./task-executor";
 import { getDreamTaskBacklog } from "./task-gates";
+import { runManualDream } from "./task-scheduler";
 import {
     applyVerifyManifest,
     computeVerifyBatchSliceMs,
@@ -295,27 +300,32 @@ describe.each(["verify", "verify-broad"] as const)("%s checkout admission", (tas
                 client: successfulVerifyClient(() => prompts++) as never,
                 openOpenCodeDb: () => null,
             });
-            const outcome = await executor(
-                { task, schedule: "0 3 * * *", timeoutMinutes: 10, model: "test/model" },
-                { db, projectIdentity: projectPath, holderId: "checkout-holder", leaseKey: task },
-            );
+            const outcome = await runManualDream({
+                db,
+                projectIdentity: projectPath,
+                executor,
+                task,
+                tasks: [{ task, schedule: "0 3 * * *", timeoutMinutes: 10, model: "test/model" }],
+            });
             const [record] = getDreamRuns(db, projectPath);
             expect(record).toBeDefined();
             const [summary] = JSON.parse(record!.tasks_json);
             expect(summary.name).toBe(task);
             expect(getMemoryById(db, memory.id)).toMatchObject({ content, status: "active" });
             if (reason) {
-                expect(outcome.status).toBe("skipped");
-                expect(summary).toMatchObject({
-                    status: "skipped",
-                    skipReason: expect.stringMatching(reason),
-                });
+                expect(outcome.ran).toEqual([]);
+                expect(summary.status).toBe("skipped");
+                expect(summary.skipReason).toMatch(reason);
+                expect(getSkippedDreamTasks(db, projectPath)).toEqual([
+                    `${task}: ${summary.skipReason}`,
+                ]);
+                expect(getTaskScheduleState(db, projectPath, task)?.lastBroadRunAt).toBeNull();
                 expect(record!.memory_changes_json).toBeNull();
                 expect(parentLookups).toBe(0);
                 expect(prompts).toBe(0);
                 expect(getMemoryVerifications(db, [memory.id]).get(memory.id)?.verifiedAt).toBe(0);
             } else {
-                expect(outcome).toMatchObject({ status: "completed" });
+                expect(outcome.ran).toEqual([task]);
                 expect(summary.status).toBe("completed");
                 expect(summary.skipReason).toBeUndefined();
                 expect(prompts).toBe(1);

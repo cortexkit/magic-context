@@ -169,7 +169,11 @@ export function statusTextFor(status: StatusDetailResult): string {
         historianRunning: status.extras.historianRunning,
         lastTransformError: status.extras.lastTransformError,
     });
-    return notice ? `${notice}\n${text}` : text;
+    return [
+        ...(notice ? [notice] : []),
+        text,
+        ...(status.source.dreamerSkipped ?? []).map((reason) => `Dreamer skipped: ${reason}`),
+    ].join("\n");
 }
 
 function currentSessionID(context: V2TuiContext): string | null {

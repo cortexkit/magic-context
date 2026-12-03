@@ -150,6 +150,7 @@ import type {
 } from "./task-scheduler";
 import { DreamTokenBudgetExceeded } from "./token-budget";
 import { runVerify, VERIFY_RUN_TOKEN_BUDGET } from "./verify";
+import { verifyCheckoutSkipReason } from "./verify-checkout";
 
 export interface DreamTaskExecutorDeps {
     client?: PluginContext["client"];
@@ -649,7 +650,11 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 ...(refused === undefined ? {} : { refused: Math.max(0, refused) }),
             });
         };
-        reportProgress(0);
+        const checkoutSkipReason =
+            config.task === "verify" || config.task === "verify-broad"
+                ? await verifyCheckoutSkipReason(deps.sessionDirectory)
+                : undefined;
+        if (!checkoutSkipReason) reportProgress(0);
         const incompleteMessage = (remaining: number): string => {
             const processed = processedDreamTaskItems(backlogAtStart.pending, remaining);
             return `${config.task} incomplete: ${remaining} remain (was ${backlogAtStart.pending} at run start; processed ${processed} this run)`;
@@ -657,6 +662,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
         const migrationRequired = projectNeedsSingleStoreMigration(db, projectIdentity);
         let moduleRoute: Awaited<ReturnType<typeof resolveDreamerModuleRoute>>;
         if (
+            !checkoutSkipReason &&
             !migrationRequired &&
             !config.modelChainUnavailable &&
             (config.task === "curate" ||
@@ -681,7 +687,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
             }
         }
         const parent =
-            migrationRequired || config.modelChainUnavailable
+            checkoutSkipReason || migrationRequired || config.modelChainUnavailable
                 ? deps.parentSessionId
                 : await resolveParentSessionId(deadline);
         if (!leaseOwnershipMatches(db, holderId, leaseAcquisition.generation, leaseKey)) {
@@ -851,6 +857,7 @@ export function createDreamTaskExecutor(deps: DreamTaskExecutorDeps): TaskExecut
                 recordRun("skipped", reason);
                 return { status: "skipped", detail: reason };
             };
+            if (checkoutSkipReason) return skip(checkoutSkipReason);
             if (config.modelChainUnavailable)
                 return skip("Pi model chain is empty (no configured model resolves in Pi)");
             if (migrationRequired) return skip(renderSingleStoreMigrationRequiredRefusal());
