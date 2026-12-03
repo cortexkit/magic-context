@@ -304,8 +304,9 @@ async fn samples_v19() {
         let request = json!({"method": method, "params": params});
         let mut response = reply(&handler, &caller, &request).await;
         pin_as_of(&mut response);
-        // v19 predates the session rows' note counts and the tasks' words.
+        // Keep the historical fields when checking the live desktop replies.
         crate::app_read::without_v27_members(method, &mut response["result"]);
+        crate::app_read::without_dreamer_included(method, &mut response["result"]);
         crate::app_read::without_fact_sessions_and_run_actions(method, &mut response["result"]);
         let name = format!("fed-app-{}", method.replace(['.', '_'], "-"));
         if method == "context.states" {

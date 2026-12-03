@@ -326,7 +326,9 @@ impl Replica {
         };
         let mut reply = json!({"project": project, "config_source": "user"});
         if let Some(attached) = &self.apps.attached {
-            reply["enabled"] = json!(attached.config.dreamer().is_some());
+            let (enabled, included) = attached.config.dreamer_status(project);
+            reply["enabled"] = json!(enabled);
+            reply["included"] = json!(included);
         }
         let lock: Option<(String, i64, i64)> = conn
             .query_row(

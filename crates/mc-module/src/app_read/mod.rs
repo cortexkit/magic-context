@@ -1491,6 +1491,14 @@ pub(crate) fn without_v27_members(method: &str, result: &mut Value) {
     }
 }
 
+/// The older status samples predate the project-list member.
+#[cfg(test)]
+pub(crate) fn without_dreamer_included(method: &str, result: &mut Value) {
+    if method == "dreamer.status" {
+        result.as_object_mut().unwrap().remove("included");
+    }
+}
+
 /// Project live replies onto the historical samples' fields without changing
 /// their cursors, counts, or ordering.
 #[cfg(test)]
