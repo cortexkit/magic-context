@@ -34,20 +34,39 @@ fn trigger_sql() -> &'static str {
     })
 }
 
-pub(crate) fn install(conn: &Connection) -> rusqlite::Result<()> {
-    let present: bool = conn.query_row(
+fn applies(conn: &Connection) -> rusqlite::Result<bool> {
+    if conn.is_readonly("main")? {
+        return Ok(false);
+    }
+    conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name = 'schema_migrations_meta' AND type = 'table')",
         [], |row| row.get(0),
-    )?;
-    if present {
-        conn.execute_batch(trigger_sql())?;
+    )
+}
+
+fn enable(conn: &Connection) {
+    conn.execute_batch(trigger_sql())
+        .expect("installing the test metadata write guard");
+}
+
+/// Called only after the open and schema validation have succeeded.
+pub(crate) fn install(conn: &Connection) {
+    if applies(conn).expect("checking the test metadata write guard on a validated store") {
+        enable(conn);
     }
-    Ok(())
+}
+
+/// SQLite can open a file without reading its schema. If that first read
+/// fails, leave it to the caller's own query to report the database error.
+pub(crate) fn install_after_lazy_open(conn: &Connection) {
+    if let Ok(true) = applies(conn) {
+        enable(conn);
+    }
 }
 
 pub(crate) fn open(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
-    install(&conn)?;
+    install_after_lazy_open(&conn);
     Ok(conn)
 }
 
@@ -67,7 +86,8 @@ pub(crate) fn insert_unclassified_fixture(
             "INSERT INTO schema_migrations_meta (key, value) VALUES (?1, ?2)",
             params![key, value],
         )?;
-        install(conn)
+        install(conn);
+        Ok(())
     })();
     if result.is_err() {
         conn.execute_batch("ROLLBACK TO fixture_unclassified_metadata")?;

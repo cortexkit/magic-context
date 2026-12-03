@@ -146,7 +146,7 @@ pub(crate) type LateWrite = Box<dyn FnMut(&Connection) + Send>;
 
 impl TestHost {
     pub(crate) fn new(conn: Connection, dir: &std::path::Path) -> Self {
-        crate::retire::metadata::test_guard::install(&conn).unwrap();
+        crate::retire::metadata::test_guard::install_after_lazy_open(&conn);
         Self {
             conn: Arc::new(Mutex::new(conn)),
             store: Arc::new(Store::open(&dir.join("sessions.db")).unwrap()),

@@ -66,10 +66,7 @@ mod creation_tests;
 fn initialize_fresh_schema(connection: &mut Connection, schema: &str) -> rusqlite::Result<()> {
     let transaction = connection.transaction()?;
     transaction.execute_batch(schema)?;
-    transaction.commit()?;
-    #[cfg(test)]
-    crate::retire::metadata::test_guard::install(connection)?;
-    Ok(())
+    transaction.commit()
 }
 
 #[cfg(test)]
@@ -397,9 +394,6 @@ impl ContextDb {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(|error| format!("context.db {}: {error}", path.display()))?;
-        #[cfg(test)]
-        crate::retire::metadata::test_guard::install(&connection)
-            .map_err(|error| error.to_string())?;
         // context.db is shared with every host running the plugin, which
         // takes short write locks on most passes. Wait briefly for one, as
         // the plugin's own transform writes do, so an ordinary collision
@@ -498,6 +492,8 @@ impl ContextDb {
                 timing::Timing::install(&mut connection).map_err(|error| error.to_string())?;
             (connection, timing)
         };
+        #[cfg(test)]
+        crate::retire::metadata::test_guard::install(&connection);
         Ok(Self {
             path: path.to_owned(),
             connection: Mutex::new(connection),
@@ -520,7 +516,9 @@ impl ContextDb {
     /// with the module's migrations applied, as a migrated store has it.
     #[cfg(test)]
     pub(crate) fn fresh_in_memory() -> Connection {
-        Self::in_memory_connection().expect("in-memory store")
+        let connection = Self::in_memory_connection().expect("in-memory store");
+        crate::retire::metadata::test_guard::install(&connection);
+        connection
     }
 
     fn in_memory_connection() -> Result<Connection, String> {

@@ -240,6 +240,100 @@ fn shared_context_openers_reject_an_unclassified_key_at_the_write() {
 }
 
 #[test]
+fn shared_context_openers_preserve_their_errors_before_installing_the_guard() {
+    use crate::context_db::ContextDb;
+    use std::{fs, path::Path};
+
+    fn open_errors(path: &Path) -> [Option<String>; 6] {
+        [
+            ContextDb::open(path).err(),
+            ContextDb::open_background(path).err(),
+            ContextDb::open_for_move(path).err(),
+            crate::agent_data::source::connect(path).err(),
+            super::test_guard::open(path)
+                .err()
+                .map(|error| error.to_string()),
+            ContextDb::create_for_tests(path).err(),
+        ]
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let corrupt = dir.path().join("context.db");
+    fs::write(&corrupt, b"not a database").unwrap();
+    // The raw fixture connection opens lazily. Its caller, not the guard,
+    // gets SQLite's error when it first tries to read the database.
+    let native = "file is not a database";
+    let corrupt_error = format!("context.db {}: {native}", corrupt.display());
+    assert_eq!(
+        open_errors(&corrupt),
+        [
+            Some(corrupt_error.clone()),
+            Some(corrupt_error.clone()),
+            Some(corrupt_error),
+            Some(native.into()),
+            None,
+            Some(format!("{} already exists", corrupt.display())),
+        ]
+    );
+    let raw = super::test_guard::open(&corrupt).unwrap();
+    assert_eq!(
+        raw.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap_err()
+            .to_string(),
+        native
+    );
+
+    let old = dir.path().join("old-context.db");
+    Connection::open(&old)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE schema_migrations(version INTEGER NOT NULL);
+         INSERT INTO schema_migrations VALUES (1);
+         CREATE TABLE schema_migrations_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )
+        .unwrap();
+    assert_eq!(open_errors(&old), [
+        Some(format!("context.db {}: schema version 1 is older than the last Magic Context plugin's (95); open it once with Magic Context 0.49, then start ck-mc again", old.display())),
+        Some(format!("context.db {} is at schema version 1; this ck-mc reads version 114", old.display())),
+        Some(format!("move_store_version_mismatch: context.db {} is at schema version 1; required 114; start the module once on this build before moving", old.display())),
+        None, None, Some(format!("{} already exists", old.display())),
+    ]);
+
+    let read_only = dir.path().join("read-only-context.db");
+    drop(ContextDb::create_for_tests(&read_only).unwrap());
+    // SQLite's URI enforces read-only even for a test process that can
+    // write through file permissions. A fixture create still needs to write.
+    let mut uri = reqwest::Url::from_file_path(&read_only).unwrap();
+    uri.set_query(Some("mode=ro"));
+    let read_only = Path::new(uri.as_str());
+    assert_eq!(
+        open_errors(read_only),
+        [
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("fresh schema: attempt to write a readonly database".into())
+        ]
+    );
+    for conn in [
+        super::test_guard::open(read_only).unwrap(),
+        crate::agent_data::source::connect(read_only).unwrap(),
+    ] {
+        assert!(conn.is_readonly("main").unwrap());
+        let error = conn
+            .execute(
+                "INSERT INTO schema_migrations_meta VALUES ('not-writable:probe', '1')",
+                [],
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "attempt to write a readonly database");
+    }
+}
+
+#[test]
 fn shared_raw_context_fixtures_use_the_guarded_opener() {
     use crate::embedded_text_tests::source_text;
     use std::path::Path;
