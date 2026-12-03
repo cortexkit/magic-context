@@ -10,11 +10,12 @@ use std::cell::RefCell;
 mod snapshot;
 
 #[cfg(test)]
-type BeforeFinalFence = Box<dyn FnOnce()>;
+type MoveHook = Box<dyn FnOnce()>;
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static BEFORE_FINAL_FENCE: RefCell<Option<BeforeFinalFence>> = const { RefCell::new(None) };
+    pub(super) static BEFORE_FINAL_FENCE: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
+    pub(super) static BETWEEN_RESUME_READS: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
 }
 
 const PROGRESS_PREFIX: &str = "mode3_runner_move:";
@@ -30,7 +31,11 @@ pub(super) fn progress_key(harness: &str, session: &str) -> String {
 
 enum Prepared {
     Reply(Moved),
-    Resume(Value, Option<Value>),
+    Resume {
+        record: Value,
+        previous: Option<Value>,
+        guarded: bool,
+    },
     Start(Plan, Value, Option<Value>, Option<Box<snapshot::Preview>>),
 }
 
@@ -203,10 +208,11 @@ impl<'a> RunnerMove<'a> {
                 return Err("renumber_conflict: source runner already has a move with a different transcript or destination".into());
             }
             move_batches::validate_runner_resume(conn, progress_key, &record)?;
-            return Ok(Prepared::Resume(
+            return Ok(Prepared::Resume {
                 record,
-                marker.get("previous_move").cloned(),
-            ));
+                previous: marker.get("previous_move").cloned(),
+                guarded: true,
+            });
         }
         preset::features(&request.preset)
             .ok_or_else(|| format!("unknown preset `{}`", request.preset))?;
@@ -248,7 +254,11 @@ impl<'a> RunnerMove<'a> {
             serde_json::from_value::<Option<(u64, String)>>(record["cut"].clone())
                 .map_err(|error| format!("move_progress_invalid: saved cut: {error}"))?;
             move_batches::validate_runner_resume(conn, progress_key, &record)?;
-            return Ok(Prepared::Resume(record, previous_move));
+            return Ok(Prepared::Resume {
+                record,
+                previous: previous_move,
+                guarded: false,
+            });
         }
         if store
             .has_rows(target)
@@ -335,7 +345,7 @@ pub(super) fn inspect(
                 }
             }
         }
-        Ok(Prepared::Resume(record, _)) => {
+        Ok(Prepared::Resume { record, .. }) => {
             report.unmapped_search_rows = record["unmapped_search_rows"].as_u64().unwrap_or(0);
             report.fallback_ranges = record["fallback_ranges"].as_u64().unwrap_or(0);
             report.consolidated_blocks = record["consolidated_blocks"].as_u64().unwrap_or(0);
@@ -412,8 +422,16 @@ fn run(
     })?;
     let (progress, previous_move, prepared_view) = match prepared {
         Prepared::Reply(reply) => return Ok(reply),
-        Prepared::Resume(record, previous) => {
-            let view = db.with_connection(|conn| {
+        Prepared::Resume {
+            record,
+            previous,
+            guarded,
+        } => {
+            #[cfg(test)]
+            if let Some(hook) = BETWEEN_RESUME_READS.with_borrow_mut(Option::take) {
+                hook();
+            }
+            let (finished, view) = db.with_connection(|conn| {
                 let view = movement
                     .moving(conn)?
                     .map(|mut fence| {
@@ -421,9 +439,20 @@ fn run(
                             .map_err(|error| format!("move_progress_invalid: saved view: {error}"))
                     })
                     .transpose()?;
+                if guarded && view.is_none() {
+                    // Another mover finished between the two reads. The
+                    // destination can already be live; never save over it.
+                    let reply = movement.finished_reply(conn, store)?.ok_or(
+                        "move_reply_unavailable: the moving record disappeared before resume",
+                    )?;
+                    return Ok((Some(reply), None));
+                }
                 move_batches::resume(conn, &movement.progress_key)?;
-                Ok::<_, String>(view)
+                Ok::<_, String>((None, view))
             })?;
+            if let Some(reply) = finished {
+                return Ok(reply);
+            }
             (record, previous, view)
         }
         Prepared::Start(plan, record, previous, Some(preview)) => {
@@ -476,8 +505,7 @@ fn run(
     } = match prepared_view {
         Some(prepared) => prepared,
         None => {
-            // Same-name moves retain the old write plan and output. This
-            // also resumes an applying plan staged by a previous build.
+            // Same-name moves retain the original unguarded write path.
             let snapshot::SessionInputs {
                 mut session,
                 settings,
