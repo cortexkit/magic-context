@@ -44,6 +44,10 @@ impl LateSource {
                 .or_default() += count;
         }
     }
+
+    pub(super) fn record_search_advance(&mut self, advanced: bool) {
+        self.advanced |= advanced;
+    }
 }
 
 pub(super) fn clean_late_source(
@@ -149,11 +153,12 @@ pub(super) fn clean_late_source(
         }
     }
     if source != target.session {
+        let (low, high) = move_batches::search_skip_bounds(source);
         let mut stmt = conn
-            .prepare("SELECT key FROM schema_migrations_meta WHERE key LIKE 'message_index_skip:%'")
+            .prepare(move_batches::SEARCH_SKIP_ROWS)
             .map_err(sql_error)?;
         let keys = stmt
-            .query_map([], |row| row.get::<_, String>(0))
+            .query_map(params![low, high], |row| row.get::<_, String>(0))
             .map_err(sql_error)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(sql_error)?;
@@ -393,6 +398,7 @@ pub(super) struct SourceStamp {
     version: i64,
     digest: [u8; 32],
     owners: Vec<Ownership>,
+    linked_blocks: LinkedBlocks,
 }
 
 impl SourceStamp {
@@ -478,11 +484,13 @@ impl SourceStamp {
                 scan,
             });
         }
-        indirect_fingerprint(&mut hash, conn, source.1)?;
+        let linked_blocks = LinkedBlocks::read(conn, source.1)?;
+        indirect_fingerprint(&mut hash, conn, source.1, &linked_blocks)?;
         Ok(Self {
             version,
             digest: hash.finalize().into(),
             owners,
+            linked_blocks,
         })
     }
 
@@ -528,7 +536,7 @@ impl SourceStamp {
                 append(&mut hash, conn, sql, params![source.1, source.0])?;
             }
         }
-        indirect_fingerprint(&mut hash, conn, source.1)?;
+        indirect_fingerprint(&mut hash, conn, source.1, &self.linked_blocks)?;
         if <[u8; 32]>::from(hash.finalize()) != self.digest {
             return Err(changed());
         }
@@ -577,8 +585,77 @@ fn primary_order(conn: &Connection, table: &str) -> Result<String, String> {
         .join(","))
 }
 
-fn indirect_fingerprint(hash: &mut Sha256, conn: &Connection, session: &str) -> Result<(), String> {
-    append(hash,conn,"SELECT key,value FROM schema_migrations_meta WHERE key LIKE 'message_index_skip:%' AND instr(key,?1)>0 ORDER BY key", [session])?;
+struct LinkedBlocks {
+    ids: String,
+    high: RowidTail,
+}
+
+impl LinkedBlocks {
+    fn read(conn: &Connection, session: &str) -> Result<Self, String> {
+        let ids = conn
+            .prepare("SELECT id FROM memory_fact_blocks WHERE source_session_id=?1 ORDER BY id")
+            .and_then(|mut s| {
+                s.query_map([session], |row| row.get::<_, i64>(0))?
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .map_err(sql_error)?;
+        let high = conn
+            .query_row("SELECT max(id) FROM memory_fact_blocks", [], |row| {
+                row.get(0)
+            })
+            .map_err(sql_error)?;
+        Ok(Self {
+            ids: serde_json::to_string(&ids).expect("block ids serialize"),
+            high: RowidTail(high),
+        })
+    }
+
+    fn query(&self) -> String {
+        let tail = self.high.filter();
+        // The link key starts with fact_id. Seek the publication's facts
+        // first, then seek their links to this block by both key columns.
+        format!("SELECT l.fact_id,l.block_id FROM memory_fact_blocks b
+            CROSS JOIN memory_pending_facts f ON f.publication_id=b.publication_id
+            CROSS JOIN memory_fact_block_links l ON l.fact_id=f.id AND l.block_id=b.id
+            WHERE b.id IN (SELECT value FROM json_each(?1)
+                           UNION ALL SELECT id FROM memory_fact_blocks WHERE source_session_id=?2{tail})
+            AND b.source_session_id=?2 ORDER BY l.fact_id,l.block_id")
+    }
+}
+
+pub(super) fn check_link_publications(conn: &Connection, session: &str) -> Result<(), String> {
+    // Planning may scan links. The start transaction can seek them only
+    // through the facts of each block's publication, which the historian
+    // writes together with the evidence blocks.
+    let crosses: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM memory_fact_block_links l
+          JOIN memory_fact_blocks b ON b.id=l.block_id
+          JOIN memory_pending_facts f ON f.id=l.fact_id
+          WHERE b.source_session_id=?1 AND f.publication_id!=b.publication_id)",
+            [session],
+            |row| row.get(0),
+        )
+        .map_err(sql_error)?;
+    if crosses {
+        return Err("fact_link_crosses_publications: the source has a fact-block link to a different publication".into());
+    }
+    Ok(())
+}
+
+fn indirect_fingerprint(
+    hash: &mut Sha256,
+    conn: &Connection,
+    session: &str,
+    blocks: &LinkedBlocks,
+) -> Result<(), String> {
+    let (low, high) = move_batches::search_skip_bounds(session);
+    append(
+        hash,
+        conn,
+        move_batches::SEARCH_SKIP_ROWS,
+        params![low, high],
+    )?;
     append(hash,conn,"SELECT id,source_candidate_provenance FROM primers WHERE instr(source_candidate_provenance,?1)>0 ORDER BY id",[session])?;
     append(hash,conn,"SELECT id,metadata_json FROM memories WHERE level='global' AND instr(metadata_json,?1)>0 ORDER BY id",[session])?;
     append(
@@ -587,7 +664,12 @@ fn indirect_fingerprint(hash: &mut Sha256, conn: &Connection, session: &str) -> 
         "SELECT * FROM rescore_items WHERE target_session_id=?1 AND state='pending' ORDER BY id",
         [session],
     )?;
-    append(hash,conn,"SELECT l.fact_id,l.block_id FROM memory_fact_blocks b JOIN memory_fact_block_links l ON l.block_id=b.id WHERE b.source_session_id=?1 ORDER BY l.fact_id,l.block_id",[session])
+    append(
+        hash,
+        conn,
+        &blocks.query(),
+        params![blocks.ids, session, blocks.high.bound()],
+    )
 }
 
 fn append(
@@ -640,4 +722,93 @@ fn read_rows(
         Ok(())
     };
     run().map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod indirect_query_tests {
+    use super::*;
+
+    fn explain(conn: &Connection, sql: &str, values: impl rusqlite::Params) -> Vec<String> {
+        conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(values, |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn fact_link_fingerprint_seeks_facts_and_links_and_includes_new_blocks() {
+        let conn = ContextDb::fresh_in_memory();
+        conn.execute_batch("INSERT INTO memory_publications(publication_id,project_path,source_session_id) VALUES
+            ('ours','project','chat'),('theirs','project','other-chat');
+            INSERT INTO memory_fact_blocks(publication_id,source_session_id,start_ordinal,end_ordinal,role,parts_json,joined_text)
+            VALUES ('ours','chat',1,1,'user','[]','first');").unwrap();
+        let planned = LinkedBlocks::read(&conn, "chat").unwrap();
+        conn.execute_batch("INSERT INTO memory_fact_blocks(publication_id,source_session_id,start_ordinal,end_ordinal,role,parts_json,joined_text)
+            VALUES ('ours','chat',2,2,'user','[]','new'),('theirs','other-chat',2,2,'user','[]','other');
+            INSERT INTO memory_pending_facts(project_path,publication_id,fact_index,category,content)
+            VALUES ('project','ours',1,'architecture','one'),('project','theirs',1,'architecture','two');
+            INSERT INTO memory_fact_block_links(fact_id,block_id) VALUES (1,1),(1,2),(2,3);").unwrap();
+        let sql = planned.query();
+        let links = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map(params![planned.ids, "chat", planned.high.bound()], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(links, [(1, 1), (1, 2)]);
+        let plan = explain(
+            &conn,
+            &sql,
+            params![planned.ids, "chat", planned.high.bound()],
+        );
+        eprintln!("Fact-block link plan: {plan:?}");
+        assert!(plan.iter().any(|line| line.starts_with("SEARCH f USING") && line.contains("publication_id=?")), "{plan:?}");
+        assert!(
+            plan.iter().any(|line| line.starts_with("SEARCH l USING")
+                && line.contains("fact_id=? AND block_id=?")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn skip_markers_seek_an_exact_key_range_for_the_escaped_session() {
+        let conn = ContextDb::fresh_in_memory();
+        let session = "chat\"_%\\中";
+        let key = |id: &str| format!("message_index_skip:{}", serde_json::json!([id, "m"]));
+        for owner in [
+            session,
+            &format!("{session}-suffix"),
+            &format!("prefix-{session}"),
+        ] {
+            conn.execute(
+                "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,'{}')",
+                [key(owner)],
+            )
+            .unwrap();
+        }
+        let (low, high) = move_batches::search_skip_bounds(session);
+        let sql = move_batches::SEARCH_SKIP_ROWS;
+        let keys = conn
+            .prepare(sql)
+            .unwrap()
+            .query_map(params![low, high], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(keys, [key(session)]);
+        let plan = explain(&conn, sql, params![low, high]);
+        eprintln!("Skip-marker plan: {plan:?}");
+        assert!(
+            plan.iter().any(
+                |line| line.starts_with("SEARCH schema_migrations_meta USING")
+                    && line.contains("key>? AND key<?")
+            ),
+            "{plan:?}"
+        );
+    }
 }

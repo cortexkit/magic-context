@@ -59,6 +59,16 @@ pub(crate) fn message_rows(
     conn: &Connection,
     session: &str,
 ) -> rusqlite::Result<Vec<(i64, String)>> {
+    Ok(message_rows_with_positions(conn, session)?
+        .into_iter()
+        .map(|row| (row.id, row.mid))
+        .collect())
+}
+
+pub(crate) fn message_rows_with_positions(
+    conn: &Connection,
+    session: &str,
+) -> rusqlite::Result<Vec<SearchRow>> {
     let mapped = conn
         .query_row(
             "SELECT completed FROM message_fts_rowid_map_backfill_state WHERE id=1",
@@ -72,21 +82,19 @@ pub(crate) fn message_rows(
         let mut cursor = i64::MIN;
         let mut relation = ">=";
         loop {
-            let rows: Vec<(i64, String)> = conn
+            let rows: Vec<SearchRow> = conn
                 .prepare(&format!(
-                    "SELECT f.rowid, f.message_id FROM message_fts_rowid_map m
+                    "SELECT f.rowid, f.message_id, f.message_ordinal FROM message_fts_rowid_map m
                 JOIN message_history_fts f ON f.rowid=m.fts_rowid
                 WHERE m.session_id=?1 AND f.session_id=?1 AND m.fts_rowid {relation} ?2
                 ORDER BY m.fts_rowid LIMIT {DISCOVERY_ROWS}"
                 ))?
-                .query_map(params![session, cursor], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?
+                .query_map(params![session, cursor], SearchRow::read)?
                 .collect::<Result<_, _>>()?;
             if rows.is_empty() {
                 break;
             }
-            cursor = rows.last().unwrap().0;
+            cursor = rows.last().unwrap().id;
             relation = ">";
             found.extend(rows);
         }
@@ -96,32 +104,48 @@ pub(crate) fn message_rows(
     let mut cursor = i64::MIN;
     let mut relation = ">=";
     loop {
-        let rows: Vec<(i64, String, String)> = conn.prepare(&format!(
-            "SELECT rowid, session_id, message_id FROM message_history_fts WHERE rowid {relation} ?1 ORDER BY rowid LIMIT {DISCOVERY_ROWS}"))?
-            .query_map(params![cursor], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?.collect::<Result<_,_>>()?;
+        let rows: Vec<(SearchRow, String)> = conn.prepare(&format!(
+            "SELECT rowid, message_id, message_ordinal, session_id FROM message_history_fts WHERE rowid {relation} ?1 ORDER BY rowid LIMIT {DISCOVERY_ROWS}"))?
+            .query_map(params![cursor], |row| Ok((SearchRow::read(row)?,row.get(3)?)))?.collect::<Result<_,_>>()?;
         if rows.is_empty() {
             break;
         }
-        cursor = rows.last().unwrap().0;
+        cursor = rows.last().unwrap().0.id;
         relation = ">";
         found.extend(
             rows.into_iter()
-                .filter(|(_, owner, _)| owner == session)
-                .map(|(id, _, mid)| (id, mid)),
+                .filter(|(_, owner)| owner == session)
+                .map(|(row, _)| row),
         );
     }
     Ok(found)
+}
+
+pub(crate) struct SearchRow {
+    pub(crate) id: i64,
+    pub(crate) mid: String,
+    pub(crate) ordinal: i64,
+}
+
+impl SearchRow {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            mid: row.get(1)?,
+            ordinal: row.get(2)?,
+        })
+    }
 }
 
 /// Include rows displaced from the rowid map by an index replacement.
 pub(crate) fn all_message_rows(
     conn: &Connection,
     session: &str,
-) -> rusqlite::Result<Vec<(i64, String)>> {
+) -> rusqlite::Result<Vec<SearchRow>> {
     conn.prepare(
-        "SELECT rowid, message_id FROM message_history_fts WHERE session_id=?1 ORDER BY rowid",
+        "SELECT rowid, message_id, message_ordinal FROM message_history_fts WHERE session_id=?1 ORDER BY rowid",
     )?
-    .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .query_map([session], SearchRow::read)?
     .collect()
 }
 
@@ -129,9 +153,19 @@ pub(crate) fn search_source_rows(
     conn: &Connection,
     harness: &str,
     session: &str,
-) -> rusqlite::Result<Vec<(i64, String)>> {
-    conn.prepare("SELECT rowid, message_id FROM message_history_source WHERE session_id = ?1 AND harness = ?2")?
-        .query_map(params![session, harness], |row| Ok((row.get(0)?, row.get(1)?)))?.collect()
+) -> rusqlite::Result<Vec<SearchRow>> {
+    conn.prepare("SELECT rowid, message_id, message_ordinal FROM message_history_source WHERE session_id = ?1 AND harness = ?2")?
+        .query_map(params![session, harness], SearchRow::read)?.collect()
+}
+
+pub(crate) const SEARCH_SKIP_ROWS: &str = "SELECT key,value FROM schema_migrations_meta
+    WHERE key>=?1 AND key<?2 ORDER BY key";
+
+pub(crate) fn search_skip_bounds(session: &str) -> (String, String) {
+    let prefix = format!("message_index_skip:[{}", serde_json::json!(session));
+    // The comma terminates the first array member. Its byte successor gives
+    // the exclusive end of the range regardless of the session's contents.
+    (format!("{prefix},"), format!("{prefix}-"))
 }
 
 pub(crate) fn session_tables(conn: &Connection) -> Result<Vec<String>, String> {
@@ -623,7 +657,7 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
                         continue;
                     }
                     if fts::is_ordinal_update(&write.sql) {
-                        write.sql = ordinal_update.into();
+                        write.sql = fts::replay_ordinal_update(&write.sql, ordinal_update).into();
                     }
                     let args = write.args.into_iter().map(|value| match value {
                         Value::Null => rusqlite::types::Value::Null,
@@ -631,9 +665,15 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
                         Value::String(s) => rusqlite::types::Value::Text(s),
                         _ => unreachable!("plan values are text, integer or null"),
                     });
-                    tx.prepare_cached(&write.sql)
+                    let matched = tx
+                        .prepare_cached(&write.sql)
                         .and_then(|mut s| s.execute(params_from_iter(args)))
                         .map_err(|e| e.to_string())?;
+                    if matched == 0 && search_phase(&phase) {
+                        // Keep the observation with the replay cursor, so a
+                        // retry cannot lose it after committing this batch.
+                        progress["source_advanced"] = true.into();
+                    }
                 }
                 tx.execute(
                     "DELETE FROM schema_migrations_meta WHERE key=?1",
@@ -652,6 +692,24 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
     writer.transaction("finish", |tx| save(tx, key, &progress))?;
     writer.finish()?;
     Ok(true)
+}
+
+fn search_phase(phase: &str) -> bool {
+    // Generic owner-only updates on a shared search key can miss a rowid
+    // replaced by the indexer, without changing any shared search content.
+    [
+        "renumber/message_history_fts",
+        "renumber/message_history_source",
+        "renumber/message_fts_rowid_map",
+        "renumber/message_index_skip",
+    ]
+    .iter()
+    .any(|prefix| {
+        phase == *prefix
+            || phase
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.starts_with('/'))
+    })
 }
 
 fn read_batch(conn: &Connection, key: &str, index: usize) -> Result<Batch, String> {

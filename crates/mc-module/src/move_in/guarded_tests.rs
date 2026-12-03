@@ -660,7 +660,7 @@ fn shared_search_key_keeps_a_late_row_when_only_the_harness_changes() {
 }
 
 #[test]
-fn a_plan_started_by_an_older_build_resumes_without_a_provisional_record() {
+fn a_plan_from_this_build_resumes_after_its_provisional_records_are_removed() {
     for phase in ["stage/ready", "finish"] {
         let fixture = Fixture::new();
         fixture.carry_rows();
@@ -670,6 +670,8 @@ fn a_plan_started_by_an_older_build_resumes_without_a_provisional_record() {
         CRASH_PHASE.with_borrow_mut(|crash| *crash = Some(phase));
         assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
         let conn = fixture.context();
+        // Exercise the unguarded resume path with the executable plan this
+        // build just staged, not a plan serialized by a different build.
         conn.execute(
             "DELETE FROM schema_migrations_meta WHERE key IN (?1,?2)",
             params![

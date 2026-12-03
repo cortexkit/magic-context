@@ -69,7 +69,7 @@
 //! admission log). The move's fence retires the plugin on the session, and
 //! the module does not read them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod fact_move;
 mod search_move;
@@ -996,6 +996,47 @@ impl Numbering {
             .map_or(0, |entry| entry as i64)
     }
 
+    pub(crate) fn stage_search_progress(
+        &self,
+        conn: &Connection,
+        plan: &crate::move_batches::Plan,
+        (from, source): (&str, &str),
+        (to, target): (&str, &str),
+    ) -> rusqlite::Result<()> {
+        let progress = conn.query_row(
+            "SELECT last_indexed_ordinal,dirty_floor_ordinal FROM message_history_index WHERE session_id=?1 AND harness=?2",
+            params![source, from], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ).optional()?;
+        if progress.is_some() {
+            plan.phase("rekey/message_history_index");
+        }
+        let (last, dirty) = progress.unwrap_or_default();
+        let positions = self
+            .source_ordinals
+            .iter()
+            .flatten()
+            .filter_map(|(&ordinal, &index)| {
+                self.by_plugin[index].through.map(|entry| (ordinal, entry))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let positions = serde_json::to_string(&positions).expect("message positions serialize");
+        // Change owner in the transaction that samples the live progress.
+        // After this write, any new watermark under the old name belongs to
+        // the search rows the final cleanup removes. Zero means no dirty floor.
+        plan.execute(
+            "UPDATE message_history_index SET session_id=?1,harness=?2,
+              last_indexed_ordinal=CASE WHEN last_indexed_ordinal < ?5 THEN COALESCE((
+                      SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=last_indexed_ordinal), 0)
+                  ELSE ?6 END,
+              dirty_floor_ordinal=CASE WHEN dirty_floor_ordinal>0 AND (?7=0 OR dirty_floor_ordinal<?7) THEN COALESCE((
+                      SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=dirty_floor_ordinal), 0)
+                  ELSE ?8 END
+              WHERE session_id=?3 AND harness=?4",
+            params![target, to, source, from, last, self.position(last), dirty, self.position(dirty), positions],
+        )?;
+        Ok(())
+    }
+
     /// The entry of message `mid`: `Some(None)` for a marker row, none for a
     /// message not on the active path.
     fn entry_of(&self, mid: &str) -> Option<Option<u64>> {
@@ -1491,7 +1532,7 @@ impl Rewrite<'_> {
 
     fn stretches(&self) -> Step {
         use crate::summary::stretch::{
-            fingerprint, stale_suffix, stretches, summaries, writer_input, DELETE_STRETCH_SUFFIX,
+            fingerprint, stale_suffix, stretches, summaries, writer_input,
         };
 
         let rows = stretches(self.conn, self.harness, self.session)?;
@@ -1507,13 +1548,16 @@ impl Rewrite<'_> {
         )?;
         let stale = stale_suffix(&rows, &members);
         if let Some(first) = stale.first() {
-            // Use the writer's suffix guard, but stage its deletion so that
-            // it commits with the move's cursor and can be retried safely.
             self.plan.phase("renumber/history_stretches/discard");
-            self.plan.execute(
-                DELETE_STRETCH_SUFFIX,
-                params![self.session, self.harness, first.stretch_index],
-            )?;
+            // A writer may have rebuilt a stale stretch at the same index
+            // since discovery. Delete only the stale inputs we saw.
+            for stretch in stale {
+                self.plan.execute(
+                    "DELETE FROM history_stretches WHERE session_id=?1 AND harness=?2 AND stretch_index=?3
+                     AND first_sequence=?4 AND last_sequence=?5 AND first_message=?6 AND last_message=?7 AND input_fingerprint=?8",
+                    params![self.session, self.harness, stretch.stretch_index, stretch.first_sequence, stretch.last_sequence, stretch.first_message, stretch.last_message, stretch.input_fingerprint],
+                )?;
+            }
             let mut stats = self.stats.borrow_mut();
             stats["removed_stale_stretches"] = stale.len().into();
             stats["first_stale_stretch"] = first.stretch_index.into();
@@ -1557,8 +1601,10 @@ impl Rewrite<'_> {
             if changed {
                 self.plan.execute(
                     "UPDATE history_stretches SET first_message=?1,last_message=?2,input_fingerprint=?3
-                        WHERE session_id=?4 AND harness=?5 AND stretch_index=?6",
-                    params![first, last, fingerprint(&writer_input(&mapped_members)), self.session, self.harness, id],
+                         WHERE session_id=?4 AND harness=?5 AND stretch_index=?6
+                         AND first_sequence=?7 AND last_sequence=?8 AND first_message=?9 AND last_message=?10 AND input_fingerprint=?11",
+                     params![first, last, fingerprint(&writer_input(&mapped_members)), self.session, self.harness, id,
+                         stretch.first_sequence, stretch.last_sequence, old_first, old_last, stretch.input_fingerprint],
                 )?;
             }
         }
@@ -1812,10 +1858,10 @@ impl Rewrite<'_> {
                 Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?
             .collect::<Result<_, _>>()?;
-        for (id, _, _) in &rows {
+        for (id, ordinal, depth) in &rows {
             self.plan.execute(
-                "DELETE FROM compression_depth WHERE rowid = ?1 AND session_id=?2 AND harness=?3",
-                params![id, self.session, self.harness],
+                "DELETE FROM compression_depth WHERE rowid=?1 AND session_id=?2 AND harness=?3 AND message_ordinal=?4 AND depth=?5",
+                params![id, self.session, self.harness, ordinal, depth],
             )?;
         }
         self.plan.phase("renumber/compression_depth/insert");
@@ -1874,6 +1920,11 @@ impl Rewrite<'_> {
         if let Some((last, dirty)) = progress {
             self.check_position("search progress", last)?;
             self.check_position("search dirty floor", dirty)?;
+            if self.numbering.translates_ids() && self.destination.is_some() {
+                // Runner moves either carry progress with its owner or keep
+                // one shared progress row when the search key stays the same.
+                return Ok(());
+            }
             self.plan.phase("renumber/message_history_index");
             self.plan.execute(
                 "UPDATE message_history_index SET last_indexed_ordinal = ?1, dirty_floor_ordinal = ?2
@@ -1944,21 +1995,11 @@ impl Rewrite<'_> {
             return Ok(());
         }
         self.plan.phase("renumber/message_history_source");
-        let sources: Vec<String> = if self.numbering.translates_ids() {
-            crate::move_batches::search_source_rows(self.conn, self.harness, self.session)?
-                .into_iter()
-                .map(|(_, mid)| mid)
-                .collect()
-        } else {
-            self.conn.prepare(
-                "SELECT message_id FROM message_history_source WHERE session_id = ?1 AND harness = ?2",
-            )?
-            .query_map(params![self.session, self.harness], |row| row.get(0))?
-            .collect::<Result<_, _>>()?
-        };
+        let sources =
+            crate::move_batches::search_source_rows(self.conn, self.harness, self.session)?;
         self.stats.borrow_mut()["source_rows"] = sources
             .iter()
-            .filter(|mid| self.numbering.entry_of(mid).flatten().is_some())
+            .filter(|row| self.numbering.entry_of(&row.mid).flatten().is_some())
             .count()
             .into();
         // Move the owner and id together so a new id can equal some other
@@ -1969,22 +2010,22 @@ impl Rewrite<'_> {
             let mapped = self.search_map()?;
             let leftovers = rows
                 .iter()
-                .filter(|(id, _)| !mapped.contains_key(id))
+                .filter(|row| !mapped.contains_key(&row.id))
                 .count();
             if leftovers != 0 {
                 self.stats.borrow_mut()["unmapped_search_rows"] = leftovers.into();
             }
             let mut entries = HashSet::new();
-            let removes_rows = rows.iter().any(|(_, mid)| {
+            let removes_rows = rows.iter().any(|row| {
                 !self
                     .numbering
-                    .entry_of(mid)
+                    .entry_of(&row.mid)
                     .flatten()
                     .is_some_and(|entry| entries.insert(entry))
             }) || (self.session == target.1
                 && sources
                     .iter()
-                    .any(|mid| self.numbering.entry_of(mid).flatten().is_none()));
+                    .any(|row| self.numbering.entry_of(&row.mid).flatten().is_none()));
             // Write the destination FTS owner before attaching any new
             // map entry. This order matters even when the message IDs agree.
             let changes_owner = self.session != target.1
@@ -1995,21 +2036,21 @@ impl Rewrite<'_> {
                 return self.translated_search(target, rows, mapped);
             }
         }
-        for mid in sources {
+        for crate::move_batches::SearchRow { mid, ordinal, .. } in sources {
             match self.numbering.entry_of(&mid).flatten() {
                 Some(entry) => self.plan.execute(
                     "UPDATE message_history_source SET message_ordinal = ?1
-                     WHERE session_id = ?2 AND message_id = ?3",
-                    params![entry as i64, self.session, mid],
+                      WHERE session_id=?2 AND message_id=?3 AND harness=?4 AND message_ordinal=?5",
+                     params![entry as i64, self.session, mid, self.harness, ordinal],
                 )?,
                 None => self.plan.execute(
-                    "DELETE FROM message_history_source WHERE session_id = ?1 AND message_id = ?2",
-                    params![self.session, mid],
+                     "DELETE FROM message_history_source WHERE session_id=?1 AND message_id=?2 AND harness=?3 AND message_ordinal=?4",
+                     params![self.session, mid, self.harness, ordinal],
                 )?,
             };
         }
         self.plan.phase("renumber/message_history_fts");
-        let rows = crate::move_batches::message_rows(self.conn, self.session)?;
+        let rows = crate::move_batches::message_rows_with_positions(self.conn, self.session)?;
         let ordinal_update = crate::move_batches::ordinal_update(self.conn)?;
         // A message can hold two search rows: an old indexer filed a row
         // under the id of the message after it (seen on a real head). The map
@@ -2018,15 +2059,20 @@ impl Rewrite<'_> {
         // the move doesn't keep. The count the end of the move checks is the
         // rows that stay.
         let mut newest: HashMap<u64, i64> = HashMap::new();
-        for (rowid, mid) in &rows {
-            if let Some(entry) = self.numbering.entry_of(mid).flatten() {
-                let kept = newest.entry(entry).or_insert(*rowid);
-                *kept = (*kept).max(*rowid);
+        for row in &rows {
+            if let Some(entry) = self.numbering.entry_of(&row.mid).flatten() {
+                let kept = newest.entry(entry).or_insert(row.id);
+                *kept = (*kept).max(row.id);
             }
         }
         self.stats.borrow_mut()["search_rows"] = newest.len().into();
         let mut done = HashSet::new();
-        for (rowid, mid) in rows {
+        for crate::move_batches::SearchRow {
+            id: rowid,
+            mid,
+            ordinal,
+        } in rows
+        {
             if !done.insert(rowid) {
                 continue;
             }
@@ -2038,33 +2084,40 @@ impl Rewrite<'_> {
                     // No token count or ranking depends on this metadata;
                     // a different FTS layout uses its public UPDATE instead.
                     ordinal_update,
-                    params![entry as i64, rowid],
+                     params![entry as i64, rowid, self.session, mid, ordinal],
                 )?,
                 None => self.plan.execute(
-                    "DELETE FROM message_history_fts WHERE rowid = ?1 AND session_id = ?2",
-                    params![rowid, self.session],
+                     "DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2 AND message_id=?3 AND message_ordinal=?4",
+                     params![rowid, self.session, mid, ordinal],
                 )?,
             };
         }
         // The rowid map points each message number at its search row; it
         // follows the rows it points at.
         self.plan.phase("renumber/message_fts_rowid_map/delete");
-        let mapped: Vec<(i64, i64, Option<i64>, Option<String>)> = self
+        type MapRow = (i64, i64, Option<i64>, Option<String>, i64);
+        let mapped: Vec<MapRow> = self
             .conn
             .prepare(
-                "SELECT m.rowid, m.fts_rowid, m.message_time_ms, f.message_id
+                "SELECT m.rowid, m.fts_rowid, m.message_time_ms, f.message_id, m.message_ordinal
                  FROM message_fts_rowid_map m
                  LEFT JOIN message_history_fts f ON f.rowid = m.fts_rowid
                  WHERE m.session_id = ?1",
             )?
             .query_map(params![self.session], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?
             .collect::<Result<_, _>>()?;
-        for (id, rowid, _, _) in &mapped {
+        for (id, rowid, _, _, ordinal) in &mapped {
             self.plan.execute(
-                "DELETE FROM message_fts_rowid_map WHERE rowid = ?1 AND session_id = ?2 AND fts_rowid = ?3",
-                params![id,self.session,rowid],
+                 "DELETE FROM message_fts_rowid_map WHERE rowid=?1 AND session_id=?2 AND fts_rowid=?3 AND message_ordinal=?4",
+                 params![id, self.session, rowid, ordinal],
             )?;
         }
         self.plan.phase("renumber/message_fts_rowid_map/insert");
@@ -2072,7 +2125,7 @@ impl Rewrite<'_> {
         // move deletes is still here: only the row kept for each entry gets a
         // map row.
         let mut kept = HashSet::new();
-        for (_, rowid, time, mid) in mapped {
+        for (_, rowid, time, mid, _) in mapped {
             let entry = mid
                 .as_deref()
                 .and_then(|mid| self.numbering.entry_of(mid).flatten())
@@ -2084,8 +2137,9 @@ impl Rewrite<'_> {
                 self.plan.note_moved_time(ordinal, time);
                 self.plan.execute(
                     "INSERT INTO message_fts_rowid_map (session_id, message_ordinal, fts_rowid, message_time_ms)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![self.destination.map_or(self.session, |(_, session)| session), ordinal, rowid, time],
+                      SELECT ?1,?2,?3,?4 WHERE EXISTS (
+                          SELECT 1 FROM message_history_fts WHERE rowid=?3 AND session_id=?5 AND message_ordinal=?2 AND message_id=?6)",
+                     params![self.destination.map_or(self.session, |(_, session)| session), ordinal, rowid, time, self.session, mid],
                 )?;
             }
         }
@@ -2094,12 +2148,11 @@ impl Rewrite<'_> {
 
     // Messages the indexer skipped as too large are keyed by message id.
     fn search_skips(&self, translated: Option<(&str, &str)>) -> Step {
+        let (low, high) = crate::move_batches::search_skip_bounds(self.session);
         let skips: Vec<(String, String)> = self
             .conn
-            .prepare(
-                "SELECT key, value FROM schema_migrations_meta WHERE key LIKE 'message_index_skip:%'",
-            )?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .prepare(crate::move_batches::SEARCH_SKIP_ROWS)?
+            .query_map(params![low, high], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         self.plan.phase("renumber/message_index_skip");
         let mut inserts = Vec::new();
@@ -2145,23 +2198,23 @@ impl Rewrite<'_> {
                             self.obstacle("invalid_search_skip", 1, Failure(format!("invalid_search_skip: multiple source markers map to {target_key}")))?;
                             continue;
                         }
-                        self.plan.execute(
-                            "DELETE FROM schema_migrations_meta WHERE key=?1",
-                            params![key],
-                        )?;
-                        let value = record.to_string();
+                        let new_value = record.to_string();
                         if translated.is_some_and(|(_, session)| session == self.session) {
-                            inserts.push((target_key, value));
+                            self.plan.execute(
+                                "DELETE FROM schema_migrations_meta WHERE key=?1 AND value=?2",
+                                params![key, value],
+                            )?;
+                            inserts.push((target_key, new_value));
                         } else {
                             self.plan.execute(
-                                "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
-                                params![target_key, value],
+                                "UPDATE schema_migrations_meta SET key=?1,value=?2 WHERE key=?3 AND value=?4",
+                                params![target_key, new_value, key, value],
                             )?;
                         }
                     } else {
                         self.plan.execute(
-                            "UPDATE schema_migrations_meta SET value = ?1 WHERE key = ?2",
-                            params![record.to_string(), key],
+                            "UPDATE schema_migrations_meta SET value=?1 WHERE key=?2 AND value=?3",
+                            params![record.to_string(), key, value],
                         )?;
                     }
                 }
@@ -2184,24 +2237,24 @@ impl Rewrite<'_> {
                         )?;
                         continue;
                     }
-                    self.plan.execute(
-                        "DELETE FROM schema_migrations_meta WHERE key=?1",
-                        params![key],
-                    )?;
                     if translated.is_some_and(|(_, session)| session == self.session) {
+                        self.plan.execute(
+                            "DELETE FROM schema_migrations_meta WHERE key=?1 AND value=?2",
+                            params![key, value],
+                        )?;
                         inserts.push((target_key, value));
                     } else {
                         self.plan.execute(
-                            "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2)",
-                            params![target_key, value],
+                            "UPDATE schema_migrations_meta SET key=?1 WHERE key=?2 AND value=?3",
+                            params![target_key, key, value],
                         )?;
                     }
                 }
                 (Some(_), _) => {}
                 (None, _) => {
                     self.plan.execute(
-                        "DELETE FROM schema_migrations_meta WHERE key = ?1",
-                        params![key],
+                        "DELETE FROM schema_migrations_meta WHERE key=?1 AND value=?2",
+                        params![key, value],
                     )?;
                 }
             }

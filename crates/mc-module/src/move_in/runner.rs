@@ -10,11 +10,12 @@ use std::cell::RefCell;
 mod snapshot;
 
 #[cfg(test)]
-type BeforeFinalFence = Box<dyn FnOnce()>;
+type MoveHook = Box<dyn FnOnce()>;
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static BEFORE_FINAL_FENCE: RefCell<Option<BeforeFinalFence>> = const { RefCell::new(None) };
+    pub(super) static BEFORE_FINAL_FENCE: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
+    pub(super) static BETWEEN_RESUME_READS: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
 }
 
 const PROGRESS_PREFIX: &str = "mode3_runner_move:";
@@ -30,7 +31,11 @@ pub(super) fn progress_key(harness: &str, session: &str) -> String {
 
 enum Prepared {
     Reply(Moved),
-    Resume(Value, Option<Value>),
+    Resume {
+        record: Value,
+        previous: Option<Value>,
+        guarded: bool,
+    },
     Start(Plan, Value, Option<Value>, Option<Box<snapshot::Preview>>),
 }
 
@@ -146,29 +151,44 @@ impl<'a> RunnerMove<'a> {
         Ok(marker)
     }
 
-    fn check_shared_search_key(&self) -> Result<(), String> {
+    fn check_shared_search_key(&self, conn: &Connection) -> Result<(), String> {
         let target = &self.request.session;
         if self.source == target.harness || self.session_id != target.session {
             return Ok(());
         }
-        let unchanged = self
-            .request
-            .messages
-            .iter()
-            .flatten()
-            .enumerate()
-            .all(|(i, row)| {
-                let entry = Some(i as u64 + 1);
-                row.entry == entry
-                    && row.source_entry == Some(entry)
-                    && !row.added
-                    && row.merged_into.is_none()
-                    && row.source_mid.as_ref().is_none_or(|mid| mid == &row.mid)
-            });
-        if unchanged {
-            return Ok(());
+        let messages = self.request.messages.as_deref().unwrap_or_default();
+        let unchanged = messages.iter().enumerate().all(|(i, row)| {
+            let entry = Some(i as u64 + 1);
+            row.entry == entry
+                && row.source_entry == Some(entry)
+                && !row.added
+                && row.merged_into.is_none()
+                && row.source_mid.as_ref().is_none_or(|mid| mid == &row.mid)
+        });
+        if !unchanged {
+            return Err("session_id_kept: keeping the session id requires the same message ids at the same positions, with no added, omitted, or merged rows; use a new session id".into());
         }
-        Err("session_id_kept: keeping the session id requires the same message ids at the same positions, with no added, omitted, or merged rows; use a new session id".into())
+        // The index can be sparse. Compare every stored id at positions the
+        // list claims to preserve, and let the ordinal checks handle extras.
+        let mut statement = conn
+            .prepare(
+                "SELECT message_ordinal,message_id FROM message_history_source
+             WHERE session_id=?1 AND harness=?2 AND message_ordinal BETWEEN 1 AND ?3",
+            )
+            .map_err(|error| error.to_string())?;
+        let stored = statement
+            .query_map(
+                params![self.session_id, self.source, messages.len() as i64],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(|error| error.to_string())?;
+        for row in stored {
+            let (ordinal, mid) = row.map_err(|error| error.to_string())?;
+            if messages[ordinal as usize - 1].mid != mid {
+                return Err(format!("session_id_kept: stored message id differs at position {ordinal}; use a new session id"));
+            }
+        }
+        Ok(())
     }
 
     fn prepare(
@@ -203,17 +223,18 @@ impl<'a> RunnerMove<'a> {
                 return Err("renumber_conflict: source runner already has a move with a different transcript or destination".into());
             }
             move_batches::validate_runner_resume(conn, progress_key, &record)?;
-            return Ok(Prepared::Resume(
+            return Ok(Prepared::Resume {
                 record,
-                marker.get("previous_move").cloned(),
-            ));
+                previous: marker.get("previous_move").cloned(),
+                guarded: true,
+            });
         }
         preset::features(&request.preset)
             .ok_or_else(|| format!("unknown preset `{}`", request.preset))?;
         let old_progress =
             move_batches::record(conn, progress_key)?.filter(|record| record["state"] != "staging");
         if old_progress.is_none() {
-            self.check_shared_search_key()?;
+            self.check_shared_search_key(conn)?;
         }
         let numbering =
             Numbering::runner_for_move(messages, &request.newest, request.changes_name())?;
@@ -248,7 +269,11 @@ impl<'a> RunnerMove<'a> {
             serde_json::from_value::<Option<(u64, String)>>(record["cut"].clone())
                 .map_err(|error| format!("move_progress_invalid: saved cut: {error}"))?;
             move_batches::validate_runner_resume(conn, progress_key, &record)?;
-            return Ok(Prepared::Resume(record, previous_move));
+            return Ok(Prepared::Resume {
+                record,
+                previous: previous_move,
+                guarded: false,
+            });
         }
         if store
             .has_rows(target)
@@ -335,7 +360,7 @@ pub(super) fn inspect(
                 }
             }
         }
-        Ok(Prepared::Resume(record, _)) => {
+        Ok(Prepared::Resume { record, .. }) => {
             report.unmapped_search_rows = record["unmapped_search_rows"].as_u64().unwrap_or(0);
             report.fallback_ranges = record["fallback_ranges"].as_u64().unwrap_or(0);
             report.consolidated_blocks = record["consolidated_blocks"].as_u64().unwrap_or(0);
@@ -412,8 +437,16 @@ fn run(
     })?;
     let (progress, previous_move, prepared_view) = match prepared {
         Prepared::Reply(reply) => return Ok(reply),
-        Prepared::Resume(record, previous) => {
-            let view = db.with_connection(|conn| {
+        Prepared::Resume {
+            record,
+            previous,
+            guarded,
+        } => {
+            #[cfg(test)]
+            if let Some(hook) = BETWEEN_RESUME_READS.with_borrow_mut(Option::take) {
+                hook();
+            }
+            let (finished, view) = db.with_connection(|conn| {
                 let view = movement
                     .moving(conn)?
                     .map(|mut fence| {
@@ -421,9 +454,20 @@ fn run(
                             .map_err(|error| format!("move_progress_invalid: saved view: {error}"))
                     })
                     .transpose()?;
+                if guarded && view.is_none() {
+                    // Another mover finished between the two reads. The
+                    // destination can already be live; never save over it.
+                    let reply = movement.finished_reply(conn, store)?.ok_or(
+                        "move_reply_unavailable: the moving record disappeared before resume",
+                    )?;
+                    return Ok((Some(reply), None));
+                }
                 move_batches::resume(conn, &movement.progress_key)?;
-                Ok::<_, String>(view)
+                Ok::<_, String>((None, view))
             })?;
+            if let Some(reply) = finished {
+                return Ok(reply);
+            }
             (record, previous, view)
         }
         Prepared::Start(plan, record, previous, Some(preview)) => {
@@ -442,7 +486,7 @@ fn run(
             marker["prepared"] = serde_json::to_value(&view).map_err(|error| error.to_string())?;
             let source_marker = marker.to_string();
             db.with_connection(|conn| plan.stage_guarded(conn,&movement.progress_key,record.clone(),&|tx| {
-                movement.check_shared_search_key()?;
+                movement.check_shared_search_key(tx)?;
                 stamp.revalidate(tx,(source,session_id))?;
                 if check_fences(tx,from_fence,to_fence,source,session_id,&target.runner)? != previous {
                     return Err("move_source_changed: the source fence changed while the move plan was staged".into());
@@ -476,8 +520,7 @@ fn run(
     } = match prepared_view {
         Some(prepared) => prepared,
         None => {
-            // Same-name moves retain the old write plan and output. This
-            // also resumes an applying plan staged by a previous build.
+            // Same-name moves retain the original unguarded write path.
             let snapshot::SessionInputs {
                 mut session,
                 settings,
@@ -600,6 +643,11 @@ fn run(
                 let mut late =
                     snapshot::clean_late_source(tx, (source, session_id), target, request)?;
                 let current = move_batches::record(tx, &movement.progress_key)?;
+                late.record_search_advance(
+                    current
+                        .as_ref()
+                        .is_some_and(|record| record["source_advanced"] == true),
+                );
                 late.record_carried_scores(
                     current
                         .as_ref()
@@ -768,6 +816,7 @@ fn plan_rekey(
     record: &Value,
 ) -> Result<(), String> {
     let first_stale_stretch = record.get("first_stale_stretch").and_then(Value::as_i64);
+    snapshot::check_link_publications(conn, source)?;
     check_destination(
         conn,
         (from, source),
@@ -795,6 +844,7 @@ fn plan_rekey(
             table.as_str(),
             "compression_depth" | "message_fts_rowid_map"
         ) || TRIGGER_METADATA.contains(&table.as_str())
+            || (source != target && table == "message_history_index")
             || (move_scores
                 && matches!(
                     table.as_str(),
@@ -899,6 +949,9 @@ fn plan_rekey(
             SELECT column_name FROM session_meta_collection_revisions WHERE session_id=?2)", params![target,source]).map_err(|error| error.to_string())?;
             plan.execute("UPDATE session_meta_collection_revisions SET session_id=?1 WHERE session_id=?2", params![target,source]).map_err(|error| error.to_string())?;
         }
+        numbering
+            .stage_search_progress(conn, plan, (from, source), (to, target))
+            .map_err(|error| error.to_string())?;
     } else {
         plan.execute(
             "UPDATE session_meta SET harness=?1 WHERE session_id=?2",
@@ -925,9 +978,10 @@ fn check_indirect_destination(
     {
         return Err("target_exists: rescore_items already holds a destination key".into());
     }
+    let (low, high) = move_batches::search_skip_bounds(target);
     let skipped: Vec<String> = conn
-        .prepare("SELECT key FROM schema_migrations_meta WHERE key LIKE 'message_index_skip:%'")
-        .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
+        .prepare(move_batches::SEARCH_SKIP_ROWS)
+        .and_then(|mut s| s.query_map(params![low, high], |r| r.get(0))?.collect())
         .map_err(|e| e.to_string())?;
     for key in skipped {
         if let Some(Ok(Value::Array(names))) = key
@@ -1118,7 +1172,7 @@ fn verify_source(
     let rows = if translated {
         move_batches::all_message_rows
     } else {
-        move_batches::message_rows
+        move_batches::message_rows_with_positions
     };
     let found = rows(conn, target).map_err(|e| e.to_string())?.len() as u64;
     if progress["search_rows"]
