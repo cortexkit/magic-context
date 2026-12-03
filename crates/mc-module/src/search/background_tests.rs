@@ -63,6 +63,40 @@ impl Fake {
     }
 }
 
+pub(crate) async fn index_moved_window(
+    conn: &mut Connection,
+    key: &SessionRef,
+    window: Vec<Entry>,
+    has_archive: bool,
+) -> (Result<bool, String>, usize) {
+    let first = window[0].ordinal;
+    let archive = if has_archive {
+        entries(first - 1, "archived")
+    } else {
+        Vec::new()
+    };
+    let client = Fake {
+        entries: Arc::new(Mutex::new(
+            archive.into_iter().chain(window.iter().cloned()).collect(),
+        )),
+        ..Fake::default()
+    };
+    let mut mark = client.mark(None);
+    mark.base = first;
+    mark.entries = Arc::new(window);
+    mark.reconcile = Some(first);
+    let result = index_batch(
+        &client,
+        conn,
+        &super::super::messages::IndexGeneration::default(),
+        key,
+        &mut mark,
+        &mut Activity::default(),
+    )
+    .await;
+    (result, client.reads.load(Ordering::SeqCst))
+}
+
 impl RunnerClient for Fake {
     async fn read(&self, key: &SessionRef, request: ReadRequest) -> Result<ReadPage, ClientError> {
         assert!(

@@ -628,3 +628,6 @@ fn truncate_chunk(
 #[cfg(test)]
 #[path = "background_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::index_moved_window;

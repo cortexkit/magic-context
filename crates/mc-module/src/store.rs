@@ -873,26 +873,33 @@ impl Store {
     }
 
     pub fn save(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
-        self.save_with_wait(key, state, None)
+        self.save_state(key, state, None).map(|_| ())
     }
 
-    pub(crate) fn save_for_move(&self, key: &SessionRef, state: &Durable) -> Result<(), String> {
-        self.save_with_wait(key, state, Some(Duration::from_secs(5)))
+    /// False means the stored row no longer carries this move's receipt.
+    /// Neither the saved state nor its text references changed.
+    pub(crate) fn save_for_move(&self, key: &SessionRef, state: &Durable) -> Result<bool, String> {
+        let receipt = state
+            .move_reply
+            .as_ref()
+            .expect("name-changing moves save a receipt");
+        self.save_state(key, state, Some(&receipt.checksum))
     }
 
-    fn save_with_wait(
+    fn save_state(
         &self,
         key: &SessionRef,
         state: &Durable,
-        wait: Option<Duration>,
-    ) -> Result<(), String> {
+        move_checksum: Option<&str>,
+    ) -> Result<bool, String> {
         let _timing = crate::notice_cost_timing::span("store.save");
         let mut saved = self.last_saved.lock().expect("last saved session state");
-        if saved
-            .as_ref()
-            .is_some_and(|(old_key, old)| old_key == key && old == state)
+        if move_checksum.is_none()
+            && saved
+                .as_ref()
+                .is_some_and(|(old_key, old)| old_key == key && old == state)
         {
-            return Ok(());
+            return Ok(true);
         }
         let mut cached = self.text_cache.lock().expect("store text cache");
         let mut next_cache = cached.clone();
@@ -910,19 +917,32 @@ impl Store {
             crate::store_text::encode(state, &mut next_cache)
         };
         let mut connection = self.lock();
-        if let Some(wait) = wait {
+        if move_checksum.is_some() {
             connection
-                .busy_timeout(wait)
+                .busy_timeout(Duration::from_secs(5))
                 .map_err(|error| error.to_string())?;
         }
         // A deferred transaction can first read the text refs and then
         // fail to upgrade that snapshot without honoring SQLite's busy wait.
-        let transaction = if wait.is_some() {
+        let transaction = if move_checksum.is_some() {
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         } else {
             connection.transaction()
         }
         .map_err(|error| error.to_string())?;
+        if let Some(checksum) = move_checksum {
+            // Setup may replace the receipt after a mover sees the chat is
+            // still moving, including while it waits for this write lock.
+            let owns_row = transaction.query_row(
+                "SELECT CASE WHEN json_valid(state) THEN json_extract(state,'$.move_reply.checksum') IS ?4 ELSE 0 END
+                 FROM sessions WHERE runner=?1 AND harness=?2 AND session=?3",
+                params![key.runner, key.harness, key.session, checksum],
+                |row| row.get::<_, bool>(0),
+            ).optional().map_err(|error| error.to_string())?;
+            if owns_row == Some(false) {
+                return Ok(false);
+            }
+        }
         for (id, text) in texts {
             transaction
                 .execute(
@@ -982,7 +1002,7 @@ impl Store {
             *saved = Some((key.clone(), state.clone()));
             *cached = next_cache;
         }
-        result
+        result.map(|_| true)
     }
 
     /// A version-three writer for the migration's step-through fixture. State

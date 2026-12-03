@@ -26,8 +26,12 @@ fn progress(conn: &Connection, session: &str) -> (i64, i64, i64) {
     ).unwrap()
 }
 
-#[test]
-fn late_search_rewind_and_dirty_floor_follow_the_move() {
+fn setup_window() -> Vec<Entry> {
+    vec![entry(6, "cc-d.2"), entry(7, "cc-new")]
+}
+
+#[tokio::test]
+async fn late_search_rewind_and_dirty_floor_follow_the_move() {
     use crate::search::messages::{forget_from, index};
     let fixture = Fixture::new();
     let req = request(FORWARD);
@@ -45,12 +49,100 @@ fn late_search_rewind_and_dirty_floor_follow_the_move() {
     )
     .unwrap();
 
-    fixture.run(&req).unwrap();
+    assert!(fixture.run(&req).unwrap().source_advanced);
     let (last, dirty, _) = progress(&conn, &req.session.session);
-    // The added result entry belongs to source ordinal 2. Source ordinal 3
-    // starts after it, at destination ordinal 4.
-    assert_eq!(last, 3, "the planned watermark overwrote the late rewind");
-    assert_eq!(dirty, 4, "the late dirty floor was lost");
+    assert_eq!(last, 5, "the rewind must stop at the destination's cut");
+    assert_eq!(dirty, 6, "the late dirty floor must start after the cut");
+    let (result, reads) = crate::search::background::index_moved_window(
+        &mut conn,
+        &req.session,
+        setup_window(),
+        false,
+    )
+    .await;
+    assert!(!result.unwrap());
+    assert_eq!(reads, 0, "Setup must not depend on reading below the cut");
+    assert_eq!(progress(&conn, &req.session.session).0, 7);
+}
+
+#[test]
+fn closing_r29_rewind_below_the_cut_then_the_destination_window() {
+    use crate::search::messages::{forget_from, index, watermark};
+    let fixture = Fixture::new();
+    let req = request(FORWARD);
+    let mut conn = fixture.context();
+    let source = (1..=6)
+        .map(|o| entry(o, &format!("oc-{o}")))
+        .collect::<Vec<_>>();
+    index(&mut conn, "opencode2", SOURCE, &source).unwrap();
+    CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
+    assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
+    forget_from(&mut conn, "opencode2", SOURCE, 3).unwrap();
+    let reply = fixture.run(&req).unwrap();
+    let target = &req.session.session;
+    assert!(reply.source_advanced);
+    assert_eq!(fixture.fence(&req.session.harness, target)["cut"], "cc-d");
+    index(&mut conn, &req.session.harness, target, &setup_window()).unwrap();
+    assert_eq!(
+        watermark(&conn, target).unwrap(),
+        7,
+        "the destination must index its Setup window without the missing entries below the cut"
+    );
+}
+
+#[test]
+fn a_late_dirty_floor_after_the_cut_and_a_planned_earlier_floor_are_preserved() {
+    use crate::search::messages::index;
+    for (planned, live, expected) in [(0, 6, 6), (3, 2, 4)] {
+        let fixture = Fixture::new();
+        let req = request(FORWARD);
+        let mut conn = fixture.context();
+        let source = (1..=6)
+            .map(|o| entry(o, &format!("oc-{o}")))
+            .collect::<Vec<_>>();
+        index(&mut conn, "opencode2", SOURCE, &source).unwrap();
+        let set_floor = |conn: &Connection, floor: i64| {
+            conn.execute(
+                "UPDATE message_history_index SET dirty_floor_ordinal=?1 WHERE session_id=?2",
+                params![floor, SOURCE],
+            )
+            .unwrap();
+        };
+        set_floor(&conn, planned);
+        CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
+        assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
+        set_floor(&conn, live);
+        fixture.run(&req).unwrap();
+        assert_eq!(
+            progress(&conn, &req.session.session).1,
+            expected,
+            "planned floor {planned}, live floor {live}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_planned_gap_below_the_cut_still_catches_up_when_the_runner_serves_it() {
+    use crate::search::messages::{index, watermark};
+    let fixture = Fixture::new();
+    let req = request(FORWARD);
+    let mut conn = fixture.context();
+    let source = (1..=2)
+        .map(|o| entry(o, &format!("oc-{o}")))
+        .collect::<Vec<_>>();
+    index(&mut conn, "opencode2", SOURCE, &source).unwrap();
+    fixture.run(&req).unwrap();
+    assert_eq!(watermark(&conn, &req.session.session).unwrap(), 3);
+    let (result, reads) = crate::search::background::index_moved_window(
+        &mut conn,
+        &req.session,
+        setup_window(),
+        true,
+    )
+    .await;
+    assert!(!result.unwrap());
+    assert_eq!(reads, 1);
+    assert_eq!(watermark(&conn, &req.session.session).unwrap(), 7);
 }
 
 #[test]
@@ -107,8 +199,55 @@ fn a_dirty_floor_can_create_the_first_progress_row_after_planning() {
     CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
     assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
     conn.execute("INSERT INTO message_history_index(session_id,harness,last_indexed_ordinal,dirty_floor_ordinal,updated_at) VALUES (?1,'opencode2',0,3,1)", [SOURCE]).unwrap();
-    fixture.run(&req).unwrap();
-    assert_eq!(progress(&conn, &req.session.session), (0, 4, 1));
+    let reply = fixture.run(&req).unwrap();
+    assert_eq!(progress(&conn, &req.session.session), (0, 6, 1));
+    assert!(
+        !reply.source_advanced,
+        "no planned search-content write missed"
+    );
+}
+
+#[tokio::test]
+async fn a_chat_first_indexed_during_the_move_reindexes_without_reporting_advancement() {
+    use crate::search::messages::{index, watermark};
+    let fixture = Fixture::new();
+    let req = request(FORWARD);
+    let mut conn = fixture.context();
+    CRASH_PHASE.with_borrow_mut(|phase| *phase = Some("stage/ready"));
+    assert!(fixture.run(&req).unwrap_err().starts_with(MOVE_INCOMPLETE));
+    let source = (1..=6)
+        .map(|o| entry(o, &format!("oc-{o}")))
+        .collect::<Vec<_>>();
+    index(&mut conn, "opencode2", SOURCE, &source).unwrap();
+    assert_eq!(watermark(&conn, SOURCE).unwrap(), 6);
+    let reply = fixture.run(&req).unwrap();
+    assert!(!reply.source_advanced && reply.late_source_rows.is_empty());
+    for table in [
+        "message_history_fts",
+        "message_fts_rowid_map",
+        "message_history_source",
+    ] {
+        assert!(
+            rows(
+                &conn,
+                &format!("SELECT rowid FROM {table} WHERE session_id=?1"),
+                &[&SOURCE]
+            )
+            .is_empty(),
+            "late source rows remain in {table}"
+        );
+    }
+    assert_eq!(watermark(&conn, &req.session.session).unwrap(), 0);
+    let (result, reads) = crate::search::background::index_moved_window(
+        &mut conn,
+        &req.session,
+        setup_window(),
+        true,
+    )
+    .await;
+    assert!(!result.unwrap());
+    assert_eq!(reads, 1);
+    assert_eq!(watermark(&conn, &req.session.session).unwrap(), 7);
 }
 
 #[test]

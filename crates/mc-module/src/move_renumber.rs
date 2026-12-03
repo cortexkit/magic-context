@@ -1002,6 +1002,7 @@ impl Numbering {
         plan: &crate::move_batches::Plan,
         (from, source): (&str, &str),
         (to, target): (&str, &str),
+        cut: i64,
     ) -> rusqlite::Result<()> {
         let progress = conn.query_row(
             "SELECT last_indexed_ordinal,dirty_floor_ordinal FROM message_history_index WHERE session_id=?1 AND harness=?2",
@@ -1023,16 +1024,20 @@ impl Numbering {
         // Change owner in the transaction that samples the live progress.
         // After this write, any new watermark under the old name belongs to
         // the search rows the final cleanup removes. Zero means no dirty floor.
+        // The destination may load only the messages after the history cut.
+        // Invalidation deletes from its floor onward, so raising that floor
+        // to the first visible entry keeps already-carried search text below it.
         plan.execute(
             "UPDATE message_history_index SET session_id=?1,harness=?2,
-              last_indexed_ordinal=CASE WHEN last_indexed_ordinal < ?5 THEN COALESCE((
-                      SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=last_indexed_ordinal), 0)
+              last_indexed_ordinal=CASE WHEN last_indexed_ordinal < ?5 THEN MIN(?6, MAX(?10, COALESCE((
+                      SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=last_indexed_ordinal), 0)))
                   ELSE ?6 END,
-              dirty_floor_ordinal=CASE WHEN dirty_floor_ordinal>0 AND (?7=0 OR dirty_floor_ordinal<?7) THEN COALESCE((
-                      SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=dirty_floor_ordinal), 0)
+              dirty_floor_ordinal=CASE WHEN dirty_floor_ordinal>0 AND (?7=0 OR dirty_floor_ordinal<?7) THEN MIN(
+                      CASE WHEN ?7=0 THEN 9223372036854775807 ELSE ?8 END,
+                      MAX(?11, COALESCE((SELECT max(value) FROM json_each(?9) WHERE CAST(key AS INTEGER)<=dirty_floor_ordinal), 0)))
                   ELSE ?8 END
               WHERE session_id=?3 AND harness=?4",
-            params![target, to, source, from, last, self.position(last), dirty, self.position(dirty), positions],
+            params![target, to, source, from, last, self.position(last), dirty, self.position(dirty), positions, cut, cut + 1],
         )?;
         Ok(())
     }
@@ -1599,13 +1604,16 @@ impl Rewrite<'_> {
                 (member.start_message, member.end_message) = mapped;
             }
             if changed {
+                let mapped_fingerprint = fingerprint(&writer_input(&mapped_members));
                 self.plan.execute(
                     "UPDATE history_stretches SET first_message=?1,last_message=?2,input_fingerprint=?3
                          WHERE session_id=?4 AND harness=?5 AND stretch_index=?6
                          AND first_sequence=?7 AND last_sequence=?8 AND first_message=?9 AND last_message=?10 AND input_fingerprint=?11",
-                     params![first, last, fingerprint(&writer_input(&mapped_members)), self.session, self.harness, id,
+                     params![first, last, mapped_fingerprint, self.session, self.harness, id,
                          stretch.first_sequence, stretch.last_sequence, old_first, old_last, stretch.input_fingerprint],
                 )?;
+                self.plan
+                    .note_stretch_coordinates(id, first, last, mapped_fingerprint);
             }
         }
         Ok(())

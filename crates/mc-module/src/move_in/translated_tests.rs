@@ -13,6 +13,8 @@ mod resume_race_tests;
 mod row_identity_tests;
 #[path = "search_progress_tests.rs"]
 mod search_progress_tests;
+#[path = "stretch_rekey_tests.rs"]
+mod stretch_rekey_tests;
 
 #[path = "thalamus_fixture_tests.rs"]
 mod thalamus_fixture;
