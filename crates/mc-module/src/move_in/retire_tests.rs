@@ -99,6 +99,7 @@ fn retire_waits_for_both_names_at_every_started_move_boundary() {
         match result {
             Err(error) if error.starts_with(MOVE_INCOMPLETE) => {
                 held += 1;
+                assert_eq!(retire_rows::plan_epoch(&conn).unwrap(), 1);
                 let progress = crate::move_batches::record(&conn, &plan).unwrap().unwrap();
                 after_finish += usize::from(progress["state"] == "done");
                 for id in [SOURCE, DESTINATION] {
@@ -119,6 +120,7 @@ fn retire_waits_for_both_names_at_every_started_move_boundary() {
                 "{error}"
             ),
             Ok(_) => {
+                assert_eq!(retire_rows::plan_epoch(&conn).unwrap(), 2);
                 for id in [SOURCE, DESTINATION] {
                     assert_eq!(decide(&mut conn, id), Done::Deleted);
                     assert!(retire_rows::unfinished_plans(&conn, id).unwrap().is_empty());

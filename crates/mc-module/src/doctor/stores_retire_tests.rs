@@ -14,13 +14,19 @@ fn wrong_owner_and_old_move_records_are_left_and_counted_without_naming_chat_ids
     let id = "private-retired-id";
     let wrong = crate::move_in::fence_key("pi", id);
     let old = crate::move_in::fence_key("opencode", id);
-    for (key, value) in [
+    let wrong_legacy = crate::move_in::fence_key("opencode2", id);
+    let cases = [
         (
             &wrong,
             r#"{"version":3,"state":"moved","harness":"pi","session":"private-other-id"}"#,
         ),
         (&old, r#"{"version":2,"state":"moved"}"#),
-    ] {
+        (
+            &wrong_legacy,
+            r#"{"version":2,"state":"relocating","harness":"opencode2","session":"private-other-id","old_summary_part_data":"legacy text"}"#,
+        ),
+    ];
+    for (key, value) in cases {
         conn.execute(
             "INSERT INTO schema_migrations_meta VALUES (?1, ?2)",
             rusqlite::params![key, value],
@@ -33,20 +39,87 @@ fn wrong_owner_and_old_move_records_are_left_and_counted_without_naming_chat_ids
     )
     .unwrap();
     assert_eq!(removed.rows, 0);
+    for (key, value) in cases {
+        let kept: String = conn
+            .query_row(
+                "SELECT value FROM schema_migrations_meta WHERE key=?1",
+                [key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, value);
+    }
     let mut findings = Vec::new();
     super::retire_left_stored(&conn, &[], &mut findings).unwrap();
     assert_eq!(findings.len(), 1);
     let text = format!("{:?}", findings[0]);
     assert!(text.contains("retire.unowned_move_records"), "{text}");
     assert!(text.contains("mode3_move"), "{text}");
+    assert!(
+        text.contains("legacy_fences_may_hold_summary_text"),
+        "{text}"
+    );
     assert!(!text.contains("private-"), "{text}");
     assert_eq!(
         crate::retire::move_records::MoveRecords::read(&conn)
             .unwrap()
             .unowned()
             .collect::<Vec<_>>(),
-        [("mode3_move:", 2)]
+        [("mode3_move:", 3)]
     );
+}
+
+#[test]
+fn unknown_metadata_is_left_and_reported_without_holding_the_chat() {
+    use crate::retire::deciding::{mark, ToMark};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    let id = "private-retired-id";
+    let unknown = format!("future_family:{id}");
+    conn.execute(
+        "INSERT INTO schema_migrations_meta VALUES (?1,'unknown data')",
+        [&unknown],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO schema_migrations_meta VALUES (?1,'ignored data')",
+        [format!("retrospective_activity:{id}")],
+    )
+    .unwrap();
+    let decided = mark(
+        &mut conn,
+        vec![ToMark {
+            session: id.into(),
+            agent: "agent-one".into(),
+            named: Default::default(),
+            holders: vec![],
+        }],
+        &[],
+        None,
+        1,
+    )
+    .unwrap();
+    assert_eq!(decided, [(id.to_owned(), crate::retire::Done::Deleted)]);
+    crate::retire::delete::delete_session(
+        &mut conn,
+        crate::retire::tests::fixture_tests::everything("pi", id),
+    )
+    .unwrap();
+    let val: String = conn
+        .query_row(
+            "SELECT value FROM schema_migrations_meta WHERE key=?1",
+            [&unknown],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(val, "unknown data");
+    let mut findings = Vec::new();
+    super::retire_left_stored(&conn, &[], &mut findings).unwrap();
+    let text = format!("{findings:?}");
+    assert!(text.contains("retire.unknown_metadata_families"), "{text}");
+    assert!(text.contains("future_family"), "{text}");
+    assert!(!text.contains(id), "{text}");
 }
 
 #[test]

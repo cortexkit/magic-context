@@ -47,6 +47,8 @@ mod lock_bound_tests;
 mod marker_tests;
 #[path = "member_tests.rs"]
 mod member_tests;
+#[path = "metadata_cost_tests.rs"]
+mod metadata_cost_tests;
 #[path = "move_records_tests.rs"]
 mod move_records_tests;
 #[path = "mover_guard_tests.rs"]
