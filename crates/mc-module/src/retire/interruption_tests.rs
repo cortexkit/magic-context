@@ -75,8 +75,14 @@ fn normalize(map: &mut BTreeMap<String, Vec<String>>) {
     }
 }
 
-#[tokio::test]
-async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
+/// The commits of the retire below, pinned
+/// ([`super::index_option_tests::assert_cut_count`]).
+const RETIRE_CUTS: usize = 105;
+
+/// A retire cut at a commit of `context.db` and restarted ends in the
+/// store an uninterrupted retire leaves: the cuts of one shard
+/// ([`super::index_option_tests::shard_cuts`]).
+async fn retire_cut_shard(shard: usize) {
     // A fixed clock for the write loop: batches grow by their bound alone,
     // so the run that counts the commits and every cut run make the same
     // commits, however fast the machine is. With the real clock a slower
@@ -122,13 +128,19 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
         total > 5,
         "the fixture must cross many commits, got {total}"
     );
+    super::index_option_tests::assert_cut_count(
+        "a_retire_cut_at_every_commit_restarts_to_the_same_completed_store",
+        total,
+        RETIRE_CUTS,
+    );
     let mut expected = dump(&reference_host.conn.lock().unwrap());
     normalize(&mut expected);
     drop(reference_host);
 
-    eprintln!("Retire interruption: {total} context.db commit boundaries");
+    let cuts = super::index_option_tests::shard_cuts(RETIRE_CUTS, shard);
+    eprintln!("Retire interruption: {total} context.db commit boundaries, cuts {cuts:?}");
     let mut spent = super::index_option_tests::CutTimes::default();
-    for cut in 1..=total {
+    for cut in cuts.clone() {
         let at = std::time::Instant::now();
         let dir = root.path().join(format!("cut-{cut}"));
         copy_fixture(&base, &dir);
@@ -199,7 +211,22 @@ async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store() {
         assert_eq!(actual, expected, "cut {cut}/{total}");
         spent.compare += at.elapsed();
     }
-    spent.print("interruption_tests", total);
+    spent.print("interruption_tests", cuts.len());
+}
+
+#[tokio::test]
+async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store_1() {
+    retire_cut_shard(1).await;
+}
+
+#[tokio::test]
+async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store_2() {
+    retire_cut_shard(2).await;
+}
+
+#[tokio::test]
+async fn a_retire_cut_at_every_commit_restarts_to_the_same_completed_store_3() {
+    retire_cut_shard(3).await;
 }
 
 /// The explicit boundary after the last context.db commit and before the

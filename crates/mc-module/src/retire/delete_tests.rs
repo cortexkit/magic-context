@@ -210,10 +210,14 @@ fn a_delete_removes_the_chat_under_every_harness() {
     assert_eq!(kept_after, kept_before);
 }
 
+/// The cuts of [`interrupted_delete_shard`]'s delete, pinned
+/// ([`super::index_option_tests::assert_cut_count`]).
+const INTERRUPTED_DELETE_CUTS: usize = 107;
+
 /// A delete cut off after any of its write transactions, then run again,
-/// ends in exactly the state one uninterrupted run leaves.
-#[test]
-fn an_interrupted_delete_resumes_to_the_same_end_state() {
+/// ends in exactly the state one uninterrupted run leaves: the cuts of one
+/// shard ([`super::index_option_tests::shard_cuts`]).
+fn interrupted_delete_shard(shard: usize) {
     // A fixed clock for the write loop, so every run makes the same commits.
     let _clock = crate::move_in::tests::writer::fixed_clock(
         crate::move_in::tests::writer::Clock::Continue,
@@ -232,9 +236,14 @@ fn an_interrupted_delete_resumes_to_the_same_end_state() {
         (removed.transactions, dump(&conn))
     };
     let (transactions, expected) = total;
-    assert!(transactions > 5, "{transactions}");
+    super::index_option_tests::assert_cut_count(
+        "an_interrupted_delete_resumes_to_the_same_end_state",
+        transactions - 1,
+        INTERRUPTED_DELETE_CUTS,
+    );
+    let cuts = super::index_option_tests::shard_cuts(INTERRUPTED_DELETE_CUTS, shard);
     let mut spent = super::index_option_tests::CutTimes::default();
-    for cut in 1..transactions {
+    for cut in cuts.clone() {
         let at = std::time::Instant::now();
         let copy = tempfile::tempdir().unwrap();
         std::fs::copy(&seeded_path, copy.path().join("context.db")).unwrap();
@@ -284,7 +293,22 @@ fn an_interrupted_delete_resumes_to_the_same_end_state() {
         assert_eq!(after, expected, "cut after {cut} of {transactions}");
         spent.compare += at.elapsed();
     }
-    spent.print("delete_tests", transactions - 1);
+    spent.print("delete_tests", cuts.len());
+}
+
+#[test]
+fn an_interrupted_delete_resumes_to_the_same_end_state_1() {
+    interrupted_delete_shard(1);
+}
+
+#[test]
+fn an_interrupted_delete_resumes_to_the_same_end_state_2() {
+    interrupted_delete_shard(2);
+}
+
+#[test]
+fn an_interrupted_delete_resumes_to_the_same_end_state_3() {
+    interrupted_delete_shard(3);
 }
 
 #[test]
