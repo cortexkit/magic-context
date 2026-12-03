@@ -10,7 +10,13 @@ sudo python3 scripts/ci/retry-install.py --label 'APT index update' --timeout 90
 # and the file fetched again, instead of sitting until the attempt's limit:
 # three attempts once ended with 6 MB of 84 MB still missing because each
 # waited out its two minutes on one stalled file.
-sudo python3 scripts/ci/retry-install.py --label 'APT dashboard packages' --timeout 120 -- \
+#
+# The attempt's own limit is seven minutes because a slow mirror is not a
+# stalled one: the runner's mirror has delivered about 160 kB/s, at which the
+# 84 MB take nine minutes and one 26 MB package alone takes more than two.
+# APT keeps partial files, so a second attempt continues where the first
+# stopped. A dead mirror still ends early, through APT's 20-second timeout.
+sudo python3 scripts/ci/retry-install.py --label 'APT dashboard packages' --timeout 420 -- \
   apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=5 \
   install -y --download-only "${packages[@]}"
 sudo apt-get install -y --no-download "${packages[@]}"
