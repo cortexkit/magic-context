@@ -247,7 +247,7 @@ interface ShadowQueueItem {
 const shadowRegistrations = new Map<string, ShadowEmbeddingRegistration>();
 const shadowQueue: ShadowQueueItem[] = [];
 let shadowWorker: Promise<void> | null = null;
-// A slow provider can hold the worker while primary writes continue.
+// A slow provider can hold the worker. Keep at most 4,096 waiting IDs (64 entries of 64 IDs).
 const SHADOW_MAX_QUEUED_ENTRIES = 64;
 const SHADOW_MAX_ITEMS_PER_TICK = 64;
 const SHADOW_MAX_BYTES_PER_TICK = 512 * 1024;
@@ -1709,7 +1709,7 @@ export function enqueueShadowEmbeddingItems(
     if (shadowQueue.length >= SHADOW_MAX_QUEUED_ENTRIES || ids.length > SHADOW_MAX_ITEMS_PER_TICK) {
         const db = dbForShadowQueue.get(projectIdentity);
         const primary = projectRegistrations.get(projectIdentity);
-        if (!db || !primary || untrustedLoadProjects.has(projectIdentity)) return;
+        if (!db || !primary) return;
         if (scope === "memory" && !primary.features.memoryEnabled) return;
         if (shadowModelIdForScope(primary, scope) === "off") return;
         const pending = pendingShadowBackfills.get(projectIdentity) ?? new Set<ShadowScope>();
@@ -2081,6 +2081,7 @@ function maybeArmShadowBackfill(
     }
     if (pending.size === 0) return;
     pendingShadowBackfills.set(projectIdentity, pending);
+    // Run backfill after the queue drains to prevent a second request for the same rows.
     startShadowWorker();
 }
 

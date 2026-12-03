@@ -201,7 +201,7 @@ describe("shadow embedding historical backfill", () => {
         }
     }
 
-    it("caps the waiting shadow queue and scans overflow in a stalled scope", async () => {
+    async function expectOverflowRecovered(latchUntrusted: boolean): Promise<void> {
         const db = useTempDb();
         const stalled = "git:shadow-overflow-stalled";
         const busy = "git:shadow-overflow-busy";
@@ -240,6 +240,7 @@ describe("shadow embedding historical backfill", () => {
         }
         await flushShadowEmbeddingBacklog();
         expect(listShadowBackfillStalls(db, stalled)).toMatchObject([{ scope: "memory" }]);
+        if (latchUntrusted) markProjectLoadUntrusted(stalled);
         const deferred = Array.from(loadAllEmbeddings(db, stalled, primaryModelId(stalled)).keys());
         recover = true;
         now += 60 * 60 * 1000;
@@ -267,6 +268,75 @@ describe("shadow embedding historical backfill", () => {
         expect(countShadowMemoryRows(db, busy, shadowModelId(busy))).toBe(65);
         expect(countShadowMemoryRows(db, stalled, shadowModelId(stalled))).toBe(2);
         expect(listShadowBackfillStalls(db, stalled)).toEqual([]);
+    }
+
+    it("caps the waiting shadow queue and scans overflow in a stalled scope", async () => {
+        await expectOverflowRecovered(false);
+    });
+
+    it("recovers overflow for a registered shadow lane after an untrusted load", async () => {
+        await expectOverflowRecovered(true);
+    });
+
+    it("finds overflow in a pending scope without resetting its backfill progress", async () => {
+        const db = useTempDb();
+        const project = "git:shadow-overflow-pending";
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const recoveredBatches: string[][] = [];
+        useFakeProviders(async (_config, texts) => {
+            if (texts.includes("historical memory 0")) {
+                started.resolve();
+                await release.promise;
+            }
+            if (texts.some((text) => text.startsWith("overflow memory"))) {
+                recoveredBatches.push(texts);
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("model-primary"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/tmp/shadow-overflow-pending",
+        );
+        seedPrimaryMemories(db, project, 1);
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-overflow-pending"),
+            "/tmp/shadow-overflow-pending",
+        );
+
+        try {
+            await started.promise;
+            const overflow: string[] = [];
+            for (let i = 0; i < 66; i++) {
+                const memory = insertMemory(db, {
+                    projectPath: project,
+                    category: "CONSTRAINTS",
+                    content: i < 64 ? `queued memory ${i}` : `overflow memory ${i}`,
+                });
+                saveEmbedding(db, memory.id, new Float32Array([1, 1]), primaryModelId(project));
+                const id = String(memory.id);
+                if (i < 64) enqueueShadowEmbeddingItems(project, "memory", [id]);
+                else overflow.push(id);
+            }
+            const writeCount = db.prepare("SELECT total_changes() AS count");
+            const beforeOverflow = writeCount.get();
+            for (const id of overflow) enqueueShadowEmbeddingItems(project, "memory", [id]);
+            expect(writeCount.get()).toEqual(beforeOverflow);
+        } finally {
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+        }
+
+        expect(recoveredBatches.map((batch) => [...batch].sort())).toEqual([
+            ["overflow memory 64", "overflow memory 65"],
+        ]);
+        expect(countShadowMemoryRows(db, project, shadowModelId(project))).toBe(67);
+        expect(listShadowBackfillStalls(db, project)).toEqual([]);
     });
 
     it("takes a first item over the byte budget and recovers all IDs of a batch over the row limit", async () => {
