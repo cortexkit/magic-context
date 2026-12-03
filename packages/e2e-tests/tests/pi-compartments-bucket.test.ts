@@ -26,7 +26,7 @@ import { estimateTokens } from "../../plugin/src/hooks/magic-context/read-sessio
 import { buildMockHistorianPayload, findHistorianOrdinalRange } from "../src/mock-historian";
 import type { MockUsage } from "../src/mock-provider/server";
 import { PiTestHarness } from "../src/pi-harness";
-import { PI_PACKAGE_JSON } from "../src/pi-runner/spawn";
+import { expectedPiHostVersion, PI_PACKAGE_JSON } from "../src/pi-runner/spawn";
 
 const HISTORIAN_SYSTEM_MARKER = "the hippocampus of a long-running coding agent";
 const COMPARTMENT_TITLE = "Inspected runtime sources before implementing the plan";
@@ -68,9 +68,8 @@ afterAll(async () => {
 });
 
 it("counts compartments served in m[1] in the Compartments bucket", async () => {
-    // The Pi host lane pins this behavior on the newest supported Pi release.
     const hostVersion = (JSON.parse(readFileSync(PI_PACKAGE_JSON, "utf8")) as { version: string }).version;
-    expect(hostVersion).toBe("0.87.1");
+    expect(hostVersion).toBe(expectedPiHostVersion());
 
     for (let i = 0; i < SOURCE_FILES; i += 1) {
         writeFileSync(join(h.workdir, `src-${i}.txt`), h.ballast(1_200));

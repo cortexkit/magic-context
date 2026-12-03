@@ -501,8 +501,14 @@ jobs:
         run: bash scripts/ci/e2e-host-opencode-run-pinned-degraded-pass.sh
 
   e2e-host-pi:
-    name: E2E (Pi, host behavior)
+    name: E2E (Pi ${{ matrix.version }}, host behavior)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [0.87.1, 1.8.0]
+    env:
+      MC_E2E_PI_VERSION: ${{ matrix.version }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
@@ -511,9 +517,8 @@ jobs:
         with:
           bun-version: latest
 
-      # Pi tests resolve the Pi binary via createRequire against
-      # @earendil-works/pi-coding-agent, which is a workspace dep of
-      # packages/pi-plugin. `bun install` brings it in.
+      # The host resolver selects the exact matrix version from the
+      # pi-plugin workspace aliases installed by Bun.
       - name: Install workspace deps
         run: bash scripts/ci/install-workspace.sh --frozen-lockfile
 
