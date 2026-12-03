@@ -420,6 +420,300 @@ async fn terminal_issue_after_rule_five_then_usable_socket_does_not_panic() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn fresh_renewal_answer_issues_at_once_with_a_usable_socket() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .push_back(answer("ckbus_credential_superseded"));
+    assert!(matches!(
+        open_owner_at(&mut owner, &provider, ready, || SocketStatus::Usable).await,
+        Ok(Some(_))
+    ));
+    assert_eq!(provider.calls(), ["issue", "renew", "issue"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_rule_five_issue_in_backoff_keeps_a_usable_socket() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    {
+        let mut script = provider.script.lock().unwrap();
+        script
+            .renewals
+            .extend(std::iter::repeat_n(answer("ckbus_new_reason"), 2));
+        script
+            .issues
+            .push_back(CredentialError::Transport("timeout".into()));
+    }
+    let since = tokio::time::Instant::now();
+    let down = || SocketStatus::Down(Some(since));
+    assert!(open_owner_at(&mut owner, &provider, ready, down)
+        .await
+        .is_err());
+    tokio::time::advance(Duration::from_secs(120)).await;
+    assert_eq!(
+        open_owner_at(&mut owner, &provider, ready, down)
+            .await
+            .err()
+            .as_deref(),
+        Some("timeout")
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(matches!(
+        open_owner_at(&mut owner, &provider, ready, || SocketStatus::Usable).await,
+        Ok(None)
+    ));
+    assert_eq!(provider.calls(), ["issue", "renew", "renew", "issue"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn socket_reconnecting_during_the_fallback_step_keeps_its_key() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .extend(std::iter::repeat_n(answer("ckbus_new_reason"), 2));
+    let since = tokio::time::Instant::now();
+    let down = || SocketStatus::Down(Some(since));
+    assert!(open_owner_at(&mut owner, &provider, ready, down)
+        .await
+        .is_err());
+    tokio::time::advance(Duration::from_secs(120)).await;
+    // The socket's own connection task runs independently of the lease
+    // owner. It can reconnect after the post-renewal sample but before issue.
+    let observations = std::cell::Cell::new(0);
+    let reconnect = || {
+        let previous = observations.get();
+        observations.set(previous + 1);
+        if previous < 2 {
+            down()
+        } else {
+            SocketStatus::Usable
+        }
+    };
+    assert!(matches!(
+        open_owner_at(&mut owner, &provider, ready, reconnect).await,
+        Ok(None)
+    ));
+    assert_eq!(provider.calls(), ["issue", "renew", "renew"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_later_outage_restarts_the_rule_five_clock() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .extend(std::iter::repeat_n(answer("ckbus_new_reason"), 3));
+    let first = tokio::time::Instant::now();
+    assert!(
+        open_owner_at(&mut owner, &provider, ready, || SocketStatus::Down(Some(
+            first
+        )))
+        .await
+        .is_err()
+    );
+    tokio::time::advance(Duration::from_secs(100)).await;
+    // A reconnect followed by a drop starts a new outage even if no caller
+    // asked for a lease in between.
+    let second = tokio::time::Instant::now();
+    let down = || SocketStatus::Down(Some(second));
+    assert!(open_owner_at(&mut owner, &provider, ready, down)
+        .await
+        .is_err());
+    tokio::time::advance(Duration::from_secs(25)).await;
+    assert!(open_owner_at(&mut owner, &provider, ready, down)
+        .await
+        .is_err());
+    assert_eq!(provider.issues.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_answer_then_only_authless_dial_failures_issues_at_two_minutes() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    open_owner(&mut owner, &provider, ready).await.unwrap();
+    let code = "ckbus_new_reason";
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .signs
+        .push_back(answer(code));
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, signing_dial).await),
+        code
+    );
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(open_owner(&mut owner, &provider, unavailable_dial)
+            .await
+            .is_err());
+        assert_eq!(provider.issues.load(Ordering::SeqCst), 1);
+    }
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(open_owner(&mut owner, &provider, unavailable_dial)
+        .await
+        .is_err());
+    assert_eq!(provider.issues.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_signature_in_an_outage_reaches_rule_five() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    open_owner(&mut owner, &provider, signing_dial)
+        .await
+        .unwrap();
+    let code = "ckbus signature must be 64 bytes";
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .signs
+        .extend(std::iter::repeat_n(
+            CredentialError::Invalid(code.into()),
+            3,
+        ));
+    for (delta, count) in [(0, 1), (119, 1), (1, 2)] {
+        tokio::time::advance(Duration::from_secs(delta)).await;
+        assert_eq!(
+            ended(open_owner(&mut owner, &provider, signing_dial).await),
+            code
+        );
+        assert_eq!(provider.issues.load(Ordering::SeqCst), count);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn renew_pause_resets_after_a_successful_renewal() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    let not_ready = answer("ckbus_not_ready");
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .extend(std::iter::repeat_n(not_ready.clone(), 5));
+    let usable = || SocketStatus::Usable;
+    for seconds in [0, 5, 10, 20, 40] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        assert!(matches!(
+            open_owner_at(&mut owner, &provider, ready, usable).await,
+            Ok(None)
+        ));
+    }
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let renewed = open_owner_at(&mut owner, &provider, ready, usable)
+        .await
+        .unwrap()
+        .expect("renewal succeeded");
+    renewed.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .push_back(not_ready);
+    let before = provider.calls().len();
+    assert!(matches!(
+        open_owner_at(&mut owner, &provider, ready, usable).await,
+        Ok(None)
+    ));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(matches!(
+        open_owner_at(&mut owner, &provider, ready, usable).await,
+        Ok(Some(_))
+    ));
+    assert_eq!(provider.calls()[before..], ["renew", "renew"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dial_pause_resets_after_a_successful_dial() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    open_owner(&mut owner, &provider, ready).await.unwrap();
+    for seconds in [0, 5, 10, 20, 40] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        assert_eq!(
+            ended(open_owner(&mut owner, &provider, unavailable_dial).await),
+            "nats_connect_failed"
+        );
+    }
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(open_owner(&mut owner, &provider, ready).await.is_ok());
+    let dials = std::cell::Cell::new(0);
+    for seconds in [0, 5] {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        assert!(open_owner(&mut owner, &provider, |lease| {
+            dials.set(dials.get() + 1);
+            unavailable_dial(lease)
+        })
+        .await
+        .is_err());
+    }
+    assert_eq!(dials.get(), 2);
+}
+
+#[tokio::test]
+async fn failed_renewal_does_not_retire_the_working_socket() {
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let (bus, provider) = counted_local_bus(server.addr, server.addr, None, false);
+    drop(bus.session().await.unwrap());
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .push_back(answer("ckbus_not_ready"));
+    enter_renewal_window(&bus, server.addr).await;
+    let connection = bus
+        .session()
+        .await
+        .unwrap()
+        .connection
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert_eq!(provider.calls(), ["issue", "sign", "renew"]);
+    // Shutdown closes every parked connection immediately. A working
+    // connection must not be on that list in the first place.
+    bus.close_retiring().await;
+    assert_ne!(
+        *connection.connection_state().borrow(),
+        NatsConnectionState::Closed,
+        "the working socket was parked for retirement"
+    );
+    tokio::time::timeout(NATS_IO, connection.client().flush())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_renews_are_paced_for_all_callers_on_a_working_socket() {
     let log = crate::test_log::capture();
     let provider = credentials();
