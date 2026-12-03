@@ -586,7 +586,7 @@ impl Replica {
         // is left out from the moment its delete is decided, before the
         // delete has removed it.
         let retired = self.retired_sessions();
-        if let Some(session) = &session {
+        let query = if let Some(session) = &session {
             if origin(&session.harness, &session.session) != Some(session)
                 || retired.contains(&session.session)
             {
@@ -596,16 +596,15 @@ impl Replica {
                 Sql::Text(session.session.clone()),
                 Sql::Text(session.harness.clone()),
             ]);
+            facts_sql(true)
         } else if !retired.is_empty() {
             binds.push(Sql::Text(json!(retired).to_string()));
-        }
+            facts_sql_for(false, true)
+        } else {
+            facts_sql(false)
+        };
         let conn = self.context()?;
-        let mut statement = conn
-            .prepare(&facts_sql_for(
-                session.is_some(),
-                session.is_none() && !retired.is_empty(),
-            ))
-            .map_err(pages::store_error)?;
+        let mut statement = conn.prepare(&query).map_err(pages::store_error)?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(binds), |row| {
                 Ok((
