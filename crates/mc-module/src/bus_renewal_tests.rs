@@ -142,6 +142,7 @@ struct LocalCredential {
     issues: AtomicU64,
     pause_issue: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
     script: Mutex<CkbusScript>,
+    pause_clock: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
 #[derive(Default)]
@@ -155,6 +156,20 @@ struct CkbusScript {
 }
 
 impl LocalCredential {
+    /// Keep the owner's ordinary retry pauses independent of real NATS I/O.
+    fn freeze_pauses(&self) {
+        *self.pause_clock.lock().unwrap() = Some(tokio::time::Instant::now());
+    }
+
+    fn advance_pauses(&self, duration: Duration) {
+        *self
+            .pause_clock
+            .lock()
+            .unwrap()
+            .as_mut()
+            .expect("frozen pause clock") += duration;
+    }
+
     fn calls(&self) -> Vec<&'static str> {
         self.script
             .lock()
@@ -320,11 +335,16 @@ fn counted_local_bus(
         issues: 0.into(),
         pause_issue: pause_issue.then(Default::default),
         script: Mutex::default(),
+        pause_clock: Arc::default(),
     });
+    let mut production = ProductionSessions::new(std::path::PathBuf::new());
+    production.lease = Arc::new(tokio::sync::Mutex::new(LeaseOwner::with_test_pause_clock(
+        provider.pause_clock.clone(),
+    )));
     let bus = Arc::new(Bus::with_factory(Arc::new(LocalSessions {
         provider: provider.clone(),
         stall_next_snapshot,
-        production: ProductionSessions::new(std::path::PathBuf::new()),
+        production,
     })));
     (bus, provider)
 }
@@ -906,7 +926,10 @@ async fn failed_renewal_does_not_retire_the_working_socket() {
 #[tokio::test(start_paused = true)]
 async fn terminal_sign_retry_is_not_skipped_by_the_dial_pause() {
     let provider = credentials();
-    let mut owner = LeaseOwner::default();
+    // Keep an ordinary dial pause pending throughout the test. The due
+    // terminal retry cannot use that pause as a second gate.
+    provider.freeze_pauses();
+    let mut owner = LeaseOwner::with_test_pause_clock(provider.pause_clock.clone());
     open_owner(&mut owner, &provider, signing_dial)
         .await
         .unwrap();
@@ -2049,6 +2072,7 @@ async fn a_failed_replacement_dial_keeps_a_working_socket_and_health() {
         return;
     };
     let (bus, provider) = counted_local_bus(server.addr, server.addr, None, false);
+    provider.freeze_pauses();
     let (_dir, handler) = health_fixture(&bus);
     drop(bus.session().await.unwrap());
     let installed = *bus.generations().borrow();
@@ -2093,14 +2117,14 @@ async fn a_sign_failure_keeps_the_socket_and_is_retried_by_the_owner(error: Cred
         return;
     };
     let (bus, provider) = counted_local_bus(server.addr, server.addr, None, false);
+    provider.freeze_pauses();
     drop(bus.session().await.unwrap());
     let installed = *bus.generations().borrow();
     enter_renewal_window(&bus, server.addr).await;
     provider.script.lock().unwrap().signs.push_back(error);
     let log = crate::test_log::capture();
     assert!(bus.session().await.is_ok());
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(4)).await;
+    provider.advance_pauses(Duration::from_secs(4));
     assert!(bus.session().await.is_ok());
     assert_eq!(*bus.generations().borrow(), installed);
     assert_eq!(provider.calls(), ["issue", "sign", "renew", "sign"]);
@@ -2109,8 +2133,7 @@ async fn a_sign_failure_keeps_the_socket_and_is_retried_by_the_owner(error: Cred
         1
     );
     assert!(log.text().contains("step=\"sign\""));
-    tokio::time::advance(Duration::from_secs(1)).await;
-    tokio::time::resume();
+    provider.advance_pauses(Duration::from_secs(1));
     assert_eq!(bus.session_with_generation().await.unwrap().1, 2);
     assert_eq!(provider.calls(), ["issue", "sign", "renew", "sign", "sign"]);
 }
@@ -2737,7 +2760,7 @@ async fn reconnect_exhaustion_without_refusal_rebinds_watches_and_reader_on_the_
 }
 
 #[tokio::test]
-async fn attribution_commit_wakes_cannot_speed_up_owner_retries_during_an_outage() {
+async fn periodic_attribution_commit_wakes_obey_owner_backoff_during_an_outage() {
     use crate::attribution::{Attribution, Purpose};
     use cortexkit_role_compaction::read::SessionRef;
     let Some(server) = LocalNats::start().await else {
@@ -2884,7 +2907,7 @@ impl Registers for CountedRegisters {
 }
 
 #[tokio::test]
-async fn failed_renewal_keeps_three_watches_the_run_reader_and_publisher_working() {
+async fn failed_renewal_keeps_three_watches_the_run_reader_and_docs_publisher_working() {
     use crate::entorhinal_changes::{spawn_marker, WatchState, KEY};
     use run_ends::Cursor as _;
     let Some(server) = LocalNats::start().await else {
@@ -2904,6 +2927,7 @@ async fn failed_renewal_keeps_three_watches_the_run_reader_and_publisher_working
     ));
     jetstream.update_stream(config).await.unwrap();
     let (bus, provider) = counted_local_bus(server.addr, server.addr, None, false);
+    provider.freeze_pauses();
     let (_dir, handler) = health_fixture(&bus);
     let opens = Arc::new(AtomicU64::new(0));
     drop(bus.session().await.unwrap());

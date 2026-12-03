@@ -217,7 +217,7 @@ struct RetryPause {
 impl RetryPause {
     /// Reserve the next attempt before I/O. A caller that stops waiting
     /// cannot remove the backoff for the call it already started.
-    fn reserve(slot: &mut Option<Self>, pending: &str) {
+    fn reserve(slot: &mut Option<Self>, pending: &str, now: Instant) {
         let previous = slot.take();
         let delay = previous
             .as_ref()
@@ -225,7 +225,7 @@ impl RetryPause {
         let error = previous.map_or_else(|| pending.to_owned(), |pause| pause.error);
         *slot = Some(Self {
             error,
-            retry_at: Instant::now() + delay,
+            retry_at: now + delay,
             next_pause: (delay * 2).min(MAX_ISSUE_PAUSE),
         });
     }
@@ -261,9 +261,31 @@ pub(super) struct LeaseOwner {
     renew_pause: Option<RetryPause>,
     dial_pause: Option<RetryPause>,
     terminal: Option<TerminalRetry>,
+    #[cfg(test)]
+    pause_clock: Option<Arc<Mutex<Option<Instant>>>>,
 }
 
 impl LeaseOwner {
+    #[cfg(test)]
+    pub(super) fn with_test_pause_clock(clock: Arc<Mutex<Option<Instant>>>) -> Self {
+        Self {
+            pause_clock: Some(clock),
+            ..Self::default()
+        }
+    }
+
+    fn pause_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self
+            .pause_clock
+            .as_ref()
+            .and_then(|clock| *clock.lock().unwrap())
+        {
+            return now;
+        }
+        Instant::now()
+    }
+
     pub(super) async fn open<T, F: Future<Output = Result<T, String>>>(
         &mut self,
         provider: impl Future<Output = Result<Arc<dyn CredentialProvider>, String>>,
@@ -304,7 +326,7 @@ impl LeaseOwner {
             && !self.lease.as_ref().is_some_and(|lease| lease.key_refused())
         {
             if let Some(pause) = &self.dial_pause {
-                if Instant::now() < pause.retry_at {
+                if self.pause_now() < pause.retry_at {
                     let error = pause.error.clone();
                     self.consider_fallback();
                     if self.issue.is_none() {
@@ -357,7 +379,8 @@ impl LeaseOwner {
             if retry == Some(CredentialCall::Sign) && self.terminal.is_some() {
                 self.reserve_terminal_attempt();
             } else {
-                RetryPause::reserve(&mut self.dial_pause, "nats_connect_backoff");
+                let now = self.pause_now();
+                RetryPause::reserve(&mut self.dial_pause, "nats_connect_backoff", now);
             }
             let result = dial(next.clone()).await;
             if retry == Some(CredentialCall::Sign) && (next.signed() || result.is_ok()) {
@@ -427,7 +450,7 @@ impl LeaseOwner {
         };
         if renew {
             if let Some(pause) = self.renew_pause.as_ref().filter(|_| retry.is_none()) {
-                if Instant::now() < pause.retry_at {
+                if self.pause_now() < pause.retry_at {
                     let error = pause.error.clone();
                     self.consider_fallback();
                     return if self.issue.is_some() {
@@ -440,7 +463,8 @@ impl LeaseOwner {
             if retry.is_some() {
                 self.reserve_terminal_attempt();
             } else {
-                RetryPause::reserve(&mut self.renew_pause, "ckbus_renew_backoff");
+                let now = self.pause_now();
+                RetryPause::reserve(&mut self.renew_pause, "ckbus_renew_backoff", now);
             }
             let result = lease.route.renewal(&credential).await.and_then(|renewal| {
                 credential
