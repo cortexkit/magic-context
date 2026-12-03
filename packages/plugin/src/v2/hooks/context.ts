@@ -2303,6 +2303,7 @@ async function setupContext(
     };
     cleanup.abortUsage = () => {
         usageController.abort();
+        hiddenModelActivity.dispose();
         httpRefusalCounts.dispose();
     };
     const usageDone = (async () => {

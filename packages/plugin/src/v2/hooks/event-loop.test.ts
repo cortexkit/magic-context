@@ -31,8 +31,9 @@ import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-di
 import { getWorkerShutdownStats } from "../../shared/worker-shutdown";
 import { HostFoldIdle } from "../fold/idle";
 import { NativeFoldReplay } from "../fold/native-replay";
+import { HiddenModelActivity } from "../hidden-model-activity";
 import { V2MessageTimesCache } from "../message-times";
-import { registerContext } from "./context";
+import { registerContext, USAGE_EVENT_TYPES } from "./context";
 import * as storageGate from "./storage-gate";
 import type { SessionContext, V2Context } from "./types";
 
@@ -143,6 +144,7 @@ async function fixture(
     let hook: ((draft: SessionContext) => Promise<void>) | undefined;
     const starts: number[] = [];
     const signals: AbortSignal[] = [];
+    const filters: (readonly string[] | undefined)[] = [];
     let duties: Awaited<ReturnType<typeof registerContext>>;
     const start = async () => {
         duties = await registerContext({
@@ -159,9 +161,10 @@ async function fixture(
             },
             storage: { get: async () => undefined, set: storageSet },
             event: {
-                subscribe: ({ signal }: { signal: AbortSignal }) => {
+                subscribe: ({ signal, types }: Parameters<V2Context["event"]["subscribe"]>[0]) => {
                     starts.push(Date.now());
                     signals.push(signal);
+                    filters.push(types);
                     return stream(signal, starts.length);
                 },
             },
@@ -206,6 +209,7 @@ async function fixture(
         hostDb,
         starts,
         signals,
+        filters,
         start,
         log,
         sessionLog,
@@ -235,6 +239,36 @@ async function fixture(
         },
     };
 }
+
+test("v2 usage passes its complete event filter to the host subscription", async () => {
+    const f = await fixture(async function* (signal) {
+        yield succeeded;
+        await aborted(signal);
+    });
+    try {
+        await f.start();
+        expect(f.filters).toEqual([USAGE_EVENT_TYPES]);
+    } finally {
+        await f.cleanup();
+    }
+});
+
+test("v2 context shutdown disposes hidden output activity alongside usage", async () => {
+    const disposed = spyOn(HiddenModelActivity.prototype, "dispose");
+    const f = await fixture(async function* (signal) {
+        yield succeeded;
+        await aborted(signal);
+    });
+    try {
+        await f.start();
+        await f.dispose();
+        expect(f.signals[0]?.aborted).toBe(true);
+        expect(disposed).toHaveBeenCalledTimes(1);
+    } finally {
+        disposed.mockRestore();
+        await f.cleanup();
+    }
+});
 
 test("v2 step lifecycle events invalidate the affected message's times", async () => {
     const cleared = spyOn(V2MessageTimesCache.prototype, "deleteMessage");

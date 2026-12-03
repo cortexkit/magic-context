@@ -33,16 +33,21 @@ export class HiddenModelActivity {
     private readonly watchers = new Map<string, () => void>();
     private controller?: AbortController;
     private loggedFailure = false;
+    private disposed = false;
 
     constructor(private readonly event: V2Context["event"]) {}
 
     watch(sessionID: string, onOutput: () => void): () => void {
+        if (this.disposed) return () => {};
         this.watchers.set(sessionID, onOutput);
         if (!this.controller) {
             this.controller = new AbortController();
+            const { signal } = this.controller;
             // Pull in this call stack, before the caller can send the prompt.
             // OpenCode's first next() registers the Bus subscriber synchronously.
-            void this.consume(this.controller.signal).catch((error: unknown) => this.warn(error));
+            void this.consume(signal).catch((error: unknown) => {
+                if (!signal.aborted) this.warn(error);
+            });
         }
         return () => {
             if (this.watchers.get(sessionID) === onOutput) this.watchers.delete(sessionID);
@@ -51,6 +56,13 @@ export class HiddenModelActivity {
                 this.controller = undefined;
             }
         };
+    }
+
+    dispose(): void {
+        this.disposed = true;
+        this.watchers.clear();
+        this.controller?.abort();
+        this.controller = undefined;
     }
 
     private warn(error?: unknown): void {
