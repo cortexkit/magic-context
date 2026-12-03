@@ -116,12 +116,15 @@ fn migration_114_upgrades_a_populated_113_store_and_keeps_every_row() {
     db.with_connection(|conn| {
         assert_eq!(live_schema_version(conn).unwrap(), 114);
         assert!(has_table(conn));
-        let after = rows(conn);
+        // As sets: 220,000 rows compared pairwise in vectors took minutes on
+        // a slow machine.
+        let before: std::collections::BTreeSet<String> = before.iter().cloned().collect();
+        let after: std::collections::BTreeSet<String> = rows(conn).into_iter().collect();
         // Every earlier row is unchanged; the history gains migration 114.
-        let added: Vec<&String> = after.iter().filter(|row| !before.contains(row)).collect();
+        let added: Vec<&String> = after.difference(&before).collect();
         assert_eq!(added.len(), 1, "{added:?}");
         assert!(added[0].starts_with("[\"m\",114,"), "{added:?}");
-        assert!(before.iter().all(|row| after.contains(row)));
+        assert!(before.is_subset(&after));
     });
 }
 
