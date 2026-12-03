@@ -115,8 +115,11 @@ const DEFAULT_SEEDS: usize = 3;
 /// How many code names of one memory the literal search looks for.
 const NAMES_PER_MEMORY: usize = 3;
 /// How long the literal search may take, and how much it may print, before
-/// its result is ignored.
-const SEARCH_TIMEOUT: Duration = Duration::from_secs(2);
+/// its result is ignored. Tests get a long time limit: starting git can take
+/// seconds on a loaded test machine, and a test that expects the search's
+/// evidence must not lose it to the clock. The limit itself is tested through
+/// `search_with_limits`.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 120 } else { 2 });
 const SEARCH_MAX_OUTPUT: usize = 256 * 1024;
 /// How long listing the checkout's tracked files may take, and how much it
 /// may print.

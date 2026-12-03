@@ -18,6 +18,8 @@ pub(crate) mod summaries {
     pub(crate) const EPOCH_HOLD: &str = include_str!("health-summary/epoch-hold.txt");
     #[cfg(any(feature = "memory-replica", test))]
     pub(crate) const HUB_HOLD: &str = include_str!("health-summary/hub-hold.txt");
+    #[cfg(any(feature = "memory-replica", test))]
+    pub(crate) const REPLICA_FAILURE: &str = include_str!("health-summary/replica-failure.txt");
     #[cfg(any(feature = "managed-settings", test))]
     pub(crate) const DEFAULT_SETTINGS: &str = include_str!("health-summary/default-settings.txt");
     #[cfg(any(feature = "memory-replica", test))]
@@ -39,6 +41,12 @@ enum Reason {
     EpochHold(u64),
     #[cfg(any(feature = "memory-replica", test))]
     HubHold,
+    #[cfg(any(feature = "memory-replica", test))]
+    ReplicaFailure {
+        kind: &'static str,
+        error: String,
+        age_seconds: u64,
+    },
     #[cfg(any(feature = "managed-settings", test))]
     DefaultSettings,
     #[cfg(any(feature = "memory-replica", test))]
@@ -60,6 +68,8 @@ impl Reason {
             Self::EpochHold(_) => summaries::EPOCH_HOLD,
             #[cfg(any(feature = "memory-replica", test))]
             Self::HubHold => summaries::HUB_HOLD,
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::ReplicaFailure { .. } => summaries::REPLICA_FAILURE,
             #[cfg(any(feature = "managed-settings", test))]
             Self::DefaultSettings => summaries::DEFAULT_SETTINGS,
             #[cfg(any(feature = "memory-replica", test))]
@@ -89,6 +99,15 @@ impl fmt::Display for Reason {
             Self::HubHold => {
                 out.write_str("replica memory sharing held for the hub state for over an hour")
             }
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::ReplicaFailure {
+                kind,
+                error,
+                age_seconds,
+            } => write!(
+                out,
+                "replica memory sharing has failed for over an hour ({kind}, {age_seconds} s): {error}"
+            ),
             #[cfg(any(feature = "managed-settings", test))]
             Self::DefaultSettings => {
                 out.write_str("running default settings until they are approved")
@@ -159,8 +178,11 @@ impl Health {
         });
         #[cfg(feature = "memory-replica")]
         {
-            metrics["replica"] = replica(self.replica.as_deref(), &mut reasons);
+            let health = self.replica.as_deref();
+            metrics["replica"] = replica(health, &mut reasons);
             metrics["replica_unsent_count"] = metrics["replica"]["unsent_count"].clone();
+            metrics["replica_failing_seconds"] =
+                json!(replica_failing_seconds(health, &mut reasons));
             metrics["replica_epoch_holds"] = metrics["replica"]["epoch_holds"]["count"].clone();
             let auth_rejects = metrics["replica"]["auth_reject_count"].clone();
             let show_auth_rejects = auth_rejects.as_u64().unwrap_or_default() > 0;
@@ -227,6 +249,26 @@ fn outcome(reasons: &[Reason]) -> (HealthStatus, Option<String>, Option<String>)
 }
 
 #[cfg(feature = "memory-replica")]
+fn replica_failing_seconds(
+    health: Option<&crate::replica::health::Health>,
+    reasons: &mut Vec<Reason>,
+) -> u64 {
+    const FAILURE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+    let Some(failure) = health.and_then(crate::replica::health::Health::failure) else {
+        return 0;
+    };
+    let age = failure.since.elapsed();
+    if age > FAILURE_LIMIT {
+        reasons.push(Reason::ReplicaFailure {
+            kind: failure.kind,
+            error: failure.error,
+            age_seconds: age.as_secs(),
+        });
+    }
+    age.as_secs()
+}
+
+#[cfg(feature = "memory-replica")]
 fn replica(
     health: Option<&crate::replica::health::Health>,
     reasons: &mut Vec<Reason>,
@@ -264,7 +306,6 @@ fn replica(
     if hub_hold.is_some_and(|age| age > std::time::Duration::from_millis(HOLD_LIMIT_MS as u64)) {
         reasons.push(Reason::HubHold);
     }
-
     json!({
         "enabled": health.is_some(),
         "sample_age_seconds": age,

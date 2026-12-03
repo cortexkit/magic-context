@@ -9,6 +9,7 @@ import {
 } from "../../shared/auto-search-lifecycle";
 import { Database } from "../../shared/sqlite";
 import { closeQuietly } from "../../shared/sqlite-helpers";
+import { stableStringify } from "../../shared/stable-json";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import { patchSessionMeta, seedSessionMeta } from "./__tests__/session-meta-fixture";
 import { acquireCompartmentLease, isCompartmentLeaseHeld } from "./compartment-lease";
@@ -20,6 +21,7 @@ import {
 } from "./compartment-storage";
 import { runMigrations } from "./migrations";
 import {
+    type AutoSearchHintDecision,
     addNote,
     appendAutoSearchHintDecision,
     appendNoteNudgeAnchor,
@@ -96,6 +98,19 @@ function makeMemoryDatabase(): Database {
     initializeDatabase(db);
     runMigrations(db);
     return db;
+}
+
+function seedAutoSearchHintDecisions(
+    db: Database,
+    sessionId: string,
+    entries: readonly AutoSearchHintDecision[],
+): void {
+    // The list is not a column of the session row in every store layout; the
+    // fixture helper writes it wherever this layout keeps it.
+    seedSessionMeta(db, {
+        session_id: sessionId,
+        auto_search_hint_decisions: stableStringify(entries),
+    });
 }
 
 describe("magic-context storage", () => {
@@ -409,6 +424,26 @@ describe("magic-context storage", () => {
         }
     });
 
+    it("direct auto-search decision seeding matches the bytes stored by appends", () => {
+        const db = makeMemoryDatabase();
+        try {
+            const entries: AutoSearchHintDecision[] = [
+                { messageId: "hint", decision: "hint", text: "cached hint" },
+                { messageId: "omission", decision: "no-hint", reason: "empty" },
+            ];
+            seedAutoSearchHintDecisions(db, "seeded", entries);
+            for (const entry of entries)
+                expect(appendAutoSearchHintDecision(db, "appended", entry).ok).toBe(true);
+            const readStored = db.prepare(
+                `SELECT ${sessionMetaCollectionSelect("auto_search_hint_decisions", "decisions", db)}
+                   FROM session_meta WHERE session_id = ?`,
+            );
+            expect(readStored.get("seeded")).toEqual(readStored.get("appended"));
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
     it("busting cleanup caps only hidden omissions and preserves visible decisions", () => {
         const db = makeMemoryDatabase();
         const sessionId = "ses-hidden-omission-cap";
@@ -428,14 +463,21 @@ describe("magic-context storage", () => {
                 decision: "hint" as const,
                 text: "restorable hint",
             };
-            for (const entry of [visibleHint, visibleOmission, hiddenHint])
-                appendAutoSearchHintDecision(db, sessionId, entry);
-            for (let index = 0; index < 2500; index++)
-                appendAutoSearchHintDecision(db, sessionId, {
+            // Each append rewrites the entire list. Seed it once to exercise retirement.
+            const hiddenOmissions = Array.from(
+                { length: 2500 },
+                (_, index): AutoSearchHintDecision => ({
                     messageId: `hidden-${index}`,
                     decision: "no-hint",
                     reason: index % 2 ? "timeout" : "empty",
-                });
+                }),
+            );
+            seedAutoSearchHintDecisions(db, sessionId, [
+                visibleHint,
+                visibleOmission,
+                hiddenHint,
+                ...hiddenOmissions,
+            ]);
             expect(
                 flushAutoSearchHintDecisionRetirement(
                     db,

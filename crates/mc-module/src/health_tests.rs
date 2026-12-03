@@ -5,7 +5,7 @@ use crate::replica::sharing::State;
 use sha2::{Digest, Sha256};
 use subc_control::{ClientControlRequest, ClientControlResponse, SupervisorHealthStatus};
 
-fn reasons_by_priority() -> [Reason; 10] {
+fn reasons_by_priority() -> [Reason; 11] {
     [
         Reason::ContextDb,
         Reason::SessionsDb,
@@ -14,6 +14,11 @@ fn reasons_by_priority() -> [Reason; 10] {
         Reason::BusUnreachable,
         Reason::EpochHold(73),
         Reason::HubHold,
+        Reason::ReplicaFailure {
+            kind: "round",
+            error: "{operator detail}".to_owned(),
+            age_seconds: 3601,
+        },
         Reason::DefaultSettings,
         Reason::SnapshotStale,
         Reason::SnapshotUnavailable("replica health snapshot unavailable"),

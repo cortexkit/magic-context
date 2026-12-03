@@ -111,6 +111,16 @@ impl Fixture {
         replica
     }
 
+    pub(super) fn replica_with_user_config(&self, user: Value) -> Replica {
+        let path = self.dir.path().join("user.json");
+        std::fs::write(&path, serde_json::to_vec(&user).unwrap()).unwrap();
+        let mut replica = self.replica();
+        replica.apps.attached.as_mut().unwrap().config = Arc::new(crate::config::Config::Files(
+            crate::config::Loader::with_user_path(path),
+        ));
+        replica
+    }
+
     pub fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         drop(

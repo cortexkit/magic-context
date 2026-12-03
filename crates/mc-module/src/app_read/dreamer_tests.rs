@@ -134,6 +134,69 @@ fn status_shows_the_lock_each_task_and_its_last_run() {
     );
 }
 
+fn empty_project_status(replica: &mut Replica) -> Value {
+    let status = replica
+        .read("dreamer.status", &json!({"project": EMPTY}))
+        .unwrap();
+    assert_eq!(status["tasks"], json!([]));
+    status
+}
+
+#[test]
+fn status_project_inclusion_defaults_to_every_project() {
+    let fixture = Fixture::new();
+    for mut replica in [
+        fixture.replica(),
+        fixture.replica_with_user_config(json!({})),
+    ] {
+        let status = empty_project_status(&mut replica);
+        assert_eq!(status["enabled"], true);
+        assert_eq!(status["included"], true);
+    }
+}
+
+#[test]
+fn status_project_inclusion_lists_a_project_without_schedules() {
+    let fixture = Fixture::new();
+    let mut replica = fixture.replica_with_user_config(json!({"dreamer":{"projects":[EMPTY]}}));
+    let status = empty_project_status(&mut replica);
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["included"], true);
+}
+
+#[test]
+fn status_project_inclusion_excludes_an_unlisted_project() {
+    let fixture = Fixture::new();
+    let mut replica = fixture.replica_with_user_config(json!({"dreamer":{"projects":[PROJECT]}}));
+    let status = empty_project_status(&mut replica);
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["included"], false);
+}
+
+#[test]
+fn status_project_inclusion_is_absent_without_attached_settings() {
+    let fixture = Fixture::new();
+    let mut replica = fixture.replica();
+    let attachment = replica.apps.attached.take();
+    let status = empty_project_status(&mut replica);
+    assert!(status.get("enabled").is_none());
+    assert!(status.get("included").is_none());
+    replica.apps.attached = attachment;
+    assert_eq!(empty_project_status(&mut replica)["included"], true);
+}
+
+#[test]
+fn status_project_inclusion_still_reads_the_list_when_disabled() {
+    let fixture = Fixture::new();
+    for (listed, expected) in [(EMPTY, true), (PROJECT, false)] {
+        let mut replica = fixture
+            .replica_with_user_config(json!({"dreamer":{"disable":true,"projects":[listed]}}));
+        let status = empty_project_status(&mut replica);
+        assert_eq!(status["enabled"], false);
+        assert_eq!(status["included"], expected);
+    }
+}
+
 #[test]
 fn a_task_of_a_kind_the_module_does_not_word_has_no_title_or_description() {
     let fixture = Fixture::new();

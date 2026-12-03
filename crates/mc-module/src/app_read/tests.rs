@@ -1239,6 +1239,7 @@ fn samples_v27() {
         result["as_of_ms"] = json!(1_700_000_000_000_u64);
         // An app pinned to v26 reads the new body: without the new members
         // it is the v26 body.
+        super::without_dreamer_included(&method, &mut result);
         let mut prior = result.clone();
         super::without_v27_members(&method, &mut prior);
         assert_eq!(prior, sample["response"]["result"], "{name}");
@@ -1383,6 +1384,104 @@ fn samples_v29() {
     }
     assert_eq!(changed, ["dreamer-run.json", "fed-app-dreamer-run.json"]);
     check_tagged_samples(&testdata, "v29", samples);
+}
+
+#[test]
+fn samples_v30() {
+    use super::fixture_tests::{Fixture, EMPTY, PROJECT};
+
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v29"));
+    let fixture = Fixture::new();
+    let mut replica = fixture.replica();
+    let encode = |sample: &Value| {
+        format!("{}\n", serde_json::to_string_pretty(sample).unwrap()).into_bytes()
+    };
+    let mut changed = Vec::new();
+    for (name, bytes) in &mut samples {
+        let mut sample: Value = serde_json::from_slice(bytes).unwrap();
+        if sample["request"]["method"] != "dreamer.status"
+            || sample["response"].get("error").is_some()
+        {
+            continue;
+        }
+        let result = sample_dreamer_status(&mut replica, &sample["request"]["params"]);
+        let mut prior = result.clone();
+        assert_eq!(
+            prior.as_object_mut().unwrap().remove("included"),
+            Some(json!(true)),
+            "{name}"
+        );
+        sample["response"]["result"] = prior;
+        assert_eq!(
+            encode(&sample),
+            *bytes,
+            "only included may change in {name}"
+        );
+        sample["response"]["result"] = result;
+        *bytes = encode(&sample);
+        changed.push(name.clone());
+    }
+    assert_eq!(
+        changed,
+        [
+            "dreamer-status-empty.json",
+            "dreamer-status-forms.json",
+            "dreamer-status.json",
+            "fed-app-dreamer-status.json",
+        ]
+    );
+    for (name, listed, included) in [
+        ("dreamer-status-excluded", PROJECT, false),
+        ("dreamer-status-included-unscheduled", EMPTY, true),
+    ] {
+        let params = json!({"project": EMPTY});
+        let mut replica =
+            fixture.replica_with_user_config(json!({"dreamer":{"projects":[listed]}}));
+        let result = sample_dreamer_status(&mut replica, &params);
+        assert_eq!(result["enabled"], true, "{name}");
+        assert_eq!(result["included"], included, "{name}");
+        assert_eq!(result["tasks"], json!([]), "{name}");
+        let sample = json!({"name":name,"request":{"method":"dreamer.status","params":params},"response":{"result":result}});
+        assert!(samples
+            .insert(format!("{name}.json"), encode(&sample))
+            .is_none());
+    }
+    check_tagged_samples(&testdata, "v30", samples);
+}
+
+fn sample_dreamer_status(replica: &mut Replica, params: &Value) -> Value {
+    let mut result = replica.read("dreamer.status", params).unwrap();
+    result["as_of_ms"] = json!(super::fixture_tests::T);
+    result
+}
+
+fn check_dreamer_status_sample(name: &str, listed: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("testdata/mc-app-read-samples-v30")
+        .join(format!("{name}.json"));
+    let sample: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(sample["request"]["method"], "dreamer.status");
+    let fixture = super::fixture_tests::Fixture::new();
+    let mut replica = fixture.replica_with_user_config(json!({"dreamer":{"projects":[listed]}}));
+    assert_eq!(
+        sample_dreamer_status(&mut replica, &sample["request"]["params"]),
+        sample["response"]["result"],
+        "live status differs from {name}"
+    );
+}
+
+#[test]
+fn dreamer_status_sample_excluded_matches_live_output() {
+    check_dreamer_status_sample("dreamer-status-excluded", super::fixture_tests::PROJECT);
+}
+
+#[test]
+fn dreamer_status_sample_included_unscheduled_matches_live_output() {
+    check_dreamer_status_sample(
+        "dreamer-status-included-unscheduled",
+        super::fixture_tests::EMPTY,
+    );
 }
 
 fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {

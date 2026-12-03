@@ -1,4 +1,4 @@
-//! A store sample for the daemon's memory-only health hook.
+//! Replica state for the daemon's memory-only health hook.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -16,7 +16,15 @@ use super::hub_gate::HubGate;
 pub(crate) struct Health {
     pub(crate) started: Instant,
     sample: Mutex<Option<Sample>>,
+    failure: Mutex<Option<Failure>>,
     gate: Arc<HubGate>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Failure {
+    pub(crate) since: Instant,
+    pub(crate) kind: &'static str,
+    pub(crate) error: String,
 }
 
 #[derive(Clone)]
@@ -51,8 +59,20 @@ impl Health {
         Self {
             started: Instant::now(),
             sample: Mutex::new(None),
+            failure: Mutex::new(None),
             gate,
         }
+    }
+
+    pub(super) fn set_failure(&self, failure: Option<Failure>) {
+        *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = failure;
+    }
+
+    pub(crate) fn failure(&self) -> Option<Failure> {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub(crate) fn hub_hold_age(&self) -> Option<Duration> {

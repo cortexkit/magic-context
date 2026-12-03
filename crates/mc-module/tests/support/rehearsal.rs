@@ -277,21 +277,26 @@ fn print_report(report: &Report) {
     }
 }
 
-async fn app_read(stack: &Stack, session: &SessionRef) {
+pub(super) async fn app_read(stack: &Stack, session: &SessionRef) {
     let consumer = SubcConsumer::connect(&stack.connection_file, ConsumerOptions::default())
         .await
         .expect("app connection");
+    let target = RouteTarget::InternalService {
+        module_id: PROVIDER.into(),
+        service_id: "mc-app-read".into(),
+    };
     for section in ["meta", "token_breakdown"] {
         let started = Instant::now();
-        let reply = consumer.call(
-            RouteTarget::InternalService {
-                module_id: PROVIDER.into(),
-                service_id: "mc-app-read".into(),
-            },
-            BindIdentity::new("rehearsal-app", "operator"),
-            serde_json::to_vec(&json!({"method":"session_data.read", "params":{"session":session, "section":section}})).unwrap(),
-            CallOptions { timeout: Duration::from_secs(60), ..CallOptions::default() },
-        ).await.expect("session_data.read must answer over the app-read route");
+        let reply = call_app_read(
+            &consumer,
+            target.clone(),
+            OPERATOR_APP_HARNESS,
+            session,
+            section,
+            START_TIMEOUT,
+        )
+        .await
+        .expect("session_data.read must answer over the stamped app-read route");
         measure(
             &format!("app_read_{section}_ms"),
             started.elapsed().as_secs_f64() * 1_000.0,
@@ -303,6 +308,7 @@ async fn app_read(stack: &Stack, session: &SessionRef) {
             &value["result"]["state"],
         );
     }
+    assert_unstamped_app_read_refused(&consumer, target, session).await;
 }
 
 #[test]
