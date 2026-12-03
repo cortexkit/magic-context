@@ -75,6 +75,8 @@ Back up and restore the two together. If `sessions.db` names summaries that `con
 
 `ck-mc move-in` reads a JSON request on standard input. For a runner-to-runner move, set `source_runner_entries: true`, give the destination `session` (runner, harness, session id), and name the old key with `source_harness` and `source_session`. Hold both chats against writes until the move finishes. Other chats can keep running. A translated move requires a different, unused harness/session key and opens both stores at their current schema versions without migrating them. A refusal may still leave a new `sessions.db.lock` file.
 
+Give the destination's `preset` (`head`, `worker`, or `reader`) and `model` (an object with string `provider` and `model` members, and optional string `variant` and `service_tier`). `context_window` and `output_reserve` are unsigned token counts; `now` is unsigned milliseconds since the Unix epoch. Set `rules` to the destination provider's rules, with two string members: `history_edit_cost` (`suffix` re-reads from the first edit, `full_resend` re-reads the whole prompt) and `signed_parts` (`none` adds no constraint, `bound` requires the rendered history before a kept signed or encrypted part to stay unchanged).
+
 The `messages` array is in transcript order. Each row has:
 
 | Field | Meaning |
@@ -86,7 +88,9 @@ The `messages` array is in transcript order. Each row has:
 | `added` | `true` for a destination-only entry owned by the preceding numbered source row, such as a tool-results entry. Set `source_entry` to `null` and omit `source_mid`. |
 | `merged_into` | Optional on a numbered source row with `entry: null`. Names the numbered, non-added destination entry carrying its text. A row without this field and without a destination entry is left out. |
 
-`newest` names the last numbered destination entry. Optional top-level `tag_floor` is the highest tag number the source runner exported. The reply returns a versioned `view` with its checksum and a `tag_checkpoint` at least as large as `tag_floor`; the destination runner installs both. Sample requests, including forward and reverse translations and a refusal, are in `crates/mc-module/testdata/harness-change-move/`.
+`newest` names the last numbered destination entry: its unsigned, JSON-safe `ordinal`, its message id `mid` (a string), and its `digest` (a string from the runner). Optional top-level `tag_floor` is the highest tag number the source runner exported. Sample requests, including forward and reverse translations and a refusal, are in `crates/mc-module/testdata/harness-change-move/`.
+
+The reply returns a versioned `view` with its checksum and a `tag_checkpoint` at least as large as `tag_floor`; the destination runner installs both. A runner-to-runner reply also includes `source_state_kept: true`: the source's saved state remains available for rollback, but the destination does not reuse the source's edits.
 
 A move is translated if the harness/session key changes or any row has `source_mid`. When it is translated, every destination entry before `newest` must fall inside a mapped summary range. The mover refuses an uncovered entry rather than hide an unsummarized message. It cuts through at most the predecessor of `newest`; the caller must ensure that the newest message does not contain tool results for calls the cut would hide. The previous runner's edits to individual message parts, such as dropped tool output or replaced text, are not carried.
 
