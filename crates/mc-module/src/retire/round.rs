@@ -17,10 +17,11 @@
 //! 5. Both stores are ones this build fully knows ([`super::decide`]),
 //!    checked again in the transaction that marks the chat `deleting`.
 //!
-//! A read that fails any of these for a chat forgets its first sighting, and
-//! the chat is recorded as left stored with the first reason found. A chat
-//! the list no longer names is forgotten. An unknown read forgets every
-//! sighting. The module never deletes a chat the list does not name, and
+//! An unknown or not-caught-up list forgets every sighting. A complete list
+//! also forgets each chat it omits or lists with another holder, even if the
+//! store cannot be read. With a successful store read, the round also forgets
+//! sightings that fail the store-dependent checks and records why a chat was
+//! left stored. The module never deletes a chat the list does not name, and
 //! Entorhinal's incarnation is never compared.
 //! The round holds every due chat before reading its holders, decides them
 //! in bounded transactions, and then deletes only the chats marked closed.
@@ -52,6 +53,10 @@ pub(crate) const LIST_UNKNOWN: &str = "list_unknown";
 pub(crate) const NOTHING_STORED_HERE: &str = "nothing_stored_here";
 pub(crate) const JOURNAL_UNREADABLE: &str = "journal_unreadable";
 
+fn held_by_another(entries: &[RetiredChat]) -> bool {
+    entries.iter().any(|entry| !entry.also_held_by.is_empty())
+}
+
 /// The first condition a chat's entries in one read fail, if any: point 2
 /// (`caught_up`), point 3 (another agent holds the chat id) and point 4
 /// (a record of who started it names another agent). `records` are the
@@ -64,7 +69,7 @@ pub(crate) fn judge(
     if !caught_up {
         return Some(NOT_CAUGHT_UP);
     }
-    if entries.iter().any(|entry| !entry.also_held_by.is_empty()) {
+    if held_by_another(entries) {
         return Some(HELD_BY_ANOTHER);
     }
     let named = named(entries);
@@ -170,12 +175,18 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             self.retry_list();
         }
         let grouped = group(chats, || self.host.imports());
-        // A failed store read cannot make this list count as a sighting.
-        // Forget chats the list no longer names, or all chats if it is behind.
+        // Forget sightings rejected by the list before reading the store,
+        // so a failed store read cannot preserve a sighting this list ended.
         self.sightings
             .lock()
             .expect("retire sightings")
-            .retain(|session, _| caught_up && grouped.chats.contains_key(session));
+            .retain(|session, _| {
+                caught_up
+                    && grouped
+                        .chats
+                        .get(session)
+                        .is_some_and(|entries| !held_by_another(entries))
+            });
         // If the journal could not resolve a move's reference to a chat id,
         // the list may still name that chat. Keep its log suppression until we know.
         if !grouped.waiting

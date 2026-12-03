@@ -5,8 +5,10 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use super::fixture_tests::{store, AGENT, GONE, HARNESS, OTHER};
-use super::support_tests::{complete, opened, unopened, Listed, TestHost};
+use super::support_tests::{complete, held_by, opened, unopened, Listed, TestHost};
 use crate::agent_data::journal::Imports;
+use crate::retire::listing::Listing;
+use crate::retire::round::HELD_BY_ANOTHER;
 use crate::retire::{rows, Retire, REPEAT_AFTER};
 
 type FixtureRetire = Retire<Arc<Listed>, Arc<TestHost>>;
@@ -360,7 +362,8 @@ async fn an_unsettled_list_keeps_its_backoff_if_the_store_read_fails() {
     );
 }
 
-async fn assert_failed_store_read_does_not_bridge_sightings(caught_up: bool) {
+/// With no expected reason, force the intervening round's store read to fail.
+async fn assert_intervening_read_breaks_pair(intervening: Listing, reason: Option<&str>) {
     let (_dir, retire) = fixture();
     let chat = opened(AGENT, AGENT, HARNESS, GONE);
     retire.check().await;
@@ -368,36 +371,38 @@ async fn assert_failed_store_read_does_not_bridge_sightings(caught_up: bool) {
     assert!(retire.sightings.lock().unwrap().contains_key(GONE));
 
     tokio::time::advance(REPEAT_AFTER / 2).await;
-    let intervening = if caught_up {
-        Vec::new()
-    } else {
-        vec![chat.clone()]
-    };
-    *retire.source.script.lock().unwrap() =
-        [complete(intervening, caught_up), complete(vec![chat], true)].into();
-    // The writer's temporary view makes the round's store read fail even
-    // when the list is empty; it doesn't affect the list itself.
-    retire
-        .host
-        .conn
-        .lock()
-        .unwrap()
-        .execute_batch("CREATE TEMP VIEW retire_chats AS SELECT * FROM missing_table")
-        .unwrap();
+    *retire.source.script.lock().unwrap() = [intervening, complete(vec![chat], true)].into();
+    if reason.is_none() {
+        // The temporary view breaks the store read even with an empty list.
+        retire
+            .host
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("CREATE TEMP VIEW retire_chats AS SELECT * FROM missing_table")
+            .unwrap();
+    }
     let log = crate::test_log::capture();
     retire.check().await;
-    assert_eq!(
-        log.count("reading what the store holds for retired agents' chats failed"),
-        1
-    );
     let forgotten = !retire.sightings.lock().unwrap().contains_key(GONE);
-    retire
-        .host
-        .conn
-        .lock()
-        .unwrap()
-        .execute_batch("DROP VIEW temp.retire_chats")
-        .unwrap();
+    let failures = log.count("reading what the store holds for retired agents' chats failed");
+    {
+        let conn = retire.host.conn.lock().unwrap();
+        if let Some(reason) = reason {
+            assert_eq!(failures, 0);
+            let stored: (String, String) = conn
+                .query_row(
+                    "SELECT state, reason FROM retire_chats WHERE session = ?1",
+                    [GONE],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(stored, ("left_stored".into(), reason.into()));
+        } else {
+            assert_eq!(failures, 1);
+            conn.execute_batch("DROP VIEW temp.retire_chats").unwrap();
+        }
+    }
 
     // The first timer still stands. The third read is late enough to use
     // the original sighting, but must wait for a fourth read to confirm it.
@@ -409,10 +414,7 @@ async fn assert_failed_store_read_does_not_bridge_sightings(caught_up: bool) {
         None,
         "the third read used a stale sighting"
     );
-    assert!(
-        forgotten,
-        "the store failure prevented forgetting the sighting"
-    );
+    assert!(forgotten, "the intervening read did not end the sighting");
     assert_eq!(retire.sightings.lock().unwrap()[GONE].ended, Instant::now());
 
     let fourth = first + 2 * REPEAT_AFTER;
@@ -427,10 +429,26 @@ async fn assert_failed_store_read_does_not_bridge_sightings(caught_up: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn an_unlisting_read_breaks_the_pair_even_if_the_store_read_fails() {
-    assert_failed_store_read_does_not_bridge_sightings(true).await;
+    assert_intervening_read_breaks_pair(complete(Vec::new(), true), None).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_list_that_is_not_caught_up_breaks_the_pair_even_if_the_store_read_fails() {
-    assert_failed_store_read_does_not_bridge_sightings(false).await;
+    let chat = opened(AGENT, AGENT, HARNESS, GONE);
+    assert_intervening_read_breaks_pair(complete(vec![chat], false), None).await;
+}
+
+fn list_with_another_holder() -> Listing {
+    let chat = opened(AGENT, AGENT, HARNESS, GONE);
+    complete(vec![held_by(chat, "agent-live", "other-harness")], true)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_with_another_holder_breaks_the_pair_even_if_the_store_read_fails() {
+    assert_intervening_read_breaks_pair(list_with_another_holder(), None).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_list_with_another_holder_breaks_the_pair_and_records_why_with_a_working_store() {
+    assert_intervening_read_breaks_pair(list_with_another_holder(), Some(HELD_BY_ANOTHER)).await;
 }
