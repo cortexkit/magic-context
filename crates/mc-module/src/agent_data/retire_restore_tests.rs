@@ -129,13 +129,12 @@ async fn an_import_past_its_retire_check_is_refused_when_the_retire_holds_first(
         assert_closed_refusal(&imported.unwrap_err());
         assert_eq!(a.moving("s1"), None, "{point}: nothing is recorded staged");
         assert!(
-            a.module
+            !a.module
                 .journal()
                 .contents()
                 .unwrap()
                 .cuts
-                .get(RESTORE)
-                .is_none(),
+                .contains_key(RESTORE),
             "{point}: the refused import records no cut"
         );
         assert_eq!(cut_files(&a), Vec::new(), "{point}");
@@ -417,4 +416,161 @@ async fn a_half_finished_install_names_its_chat_to_a_retire_and_checks_it_closed
         .unwrap_err();
     assert!(resumed.message.contains("session_retired"), "{resumed:?}");
     assert_eq!(chat_rows(&a, "s1"), rows);
+}
+
+/// A retire's decision made past this process's Gate (as by another
+/// process: the store records the chat closed, the Gate holds nothing).
+fn decide_past_the_gate(machine: &Machine) -> Vec<(String, Done)> {
+    crate::retire::deciding::mark(
+        &mut machine.conn(),
+        vec![crate::retire::deciding::ToMark {
+            session: "s1".into(),
+            agent: AGENT.into(),
+            named: BTreeSet::from([AGENT.to_owned()]),
+            holders: Vec::new(),
+        }],
+        &[],
+        None,
+        crate::retire::now_ms(),
+    )
+    .unwrap()
+}
+
+/// Whether the store names an unfinished plan for chat `s1`.
+fn plan_named(machine: &Machine) -> bool {
+    !crate::retire::rows::unfinished_plans(&machine.conn(), "s1")
+        .unwrap()
+        .is_empty()
+}
+
+/// The store records the chat closed while this process's Gate does not
+/// hold it. The store decides: `activate` answers the retired refusal (not a
+/// retry), removes the staged snapshot before it answers, and leaves the
+/// chat staged; the abort that follows is accepted and leaves no plan
+/// named, and a restart in the real order leaves nothing.
+#[tokio::test]
+async fn an_activate_of_a_chat_the_store_records_closed_is_refused_for_good() {
+    let a = archived_stamped().await;
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_eq!(
+        decide_past_the_gate(&a),
+        vec![("s1".to_owned(), Done::Deleted)]
+    );
+    assert_eq!(a.module.journal().gate().retired("s1"), None);
+    let refused = a
+        .restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    assert_closed_refusal(&refused);
+    assert_eq!(a.moving("s1"), Some((RESTORE.into(), MovingState::Staged)));
+    assert!(
+        !cut_files(&a).iter().any(|(_, text)| *text),
+        "{:?}",
+        cut_files(&a)
+    );
+    assert!(!plan_named(&a));
+    a.restore("abort", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert!(!plan_named(&a));
+    let a = a.restart().await;
+    assert_eq!(cut_files(&a), Vec::new());
+}
+
+/// A retire's decision past the Gate that lands after activate read the
+/// chat's rows for its undo image and before its claim: the claim, one
+/// transaction with its check, finds the chat closed and refuses for good;
+/// the staged snapshot and the undo image go before the answer, the chat
+/// stays staged, and the abort that follows is accepted.
+#[tokio::test]
+async fn a_decision_before_activates_claim_is_refused_with_its_files_removed() {
+    let a = archived_stamped().await;
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    let plan = Plan::at("activate undo image written", 0, Mode::Pause);
+    let (activated, marked) = tokio::join!(
+        crash::PLAN.scope(
+            Arc::clone(&plan),
+            a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        ),
+        async {
+            plan.reached().await;
+            let marked = decide_past_the_gate(&a);
+            plan.go_on();
+            marked
+        }
+    );
+    assert_eq!(marked, vec![("s1".to_owned(), Done::Deleted)]);
+    assert_closed_refusal(&activated.unwrap_err());
+    assert_eq!(a.moving("s1"), Some((RESTORE.into(), MovingState::Staged)));
+    assert!(
+        !cut_files(&a).iter().any(|(_, text)| *text),
+        "{:?}",
+        cut_files(&a)
+    );
+    assert!(!plan_named(&a));
+    a.restore("abort", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    assert_eq!(cut_files(&a), Vec::new());
+}
+
+/// A retire's decision past the Gate that lands right after activate's
+/// claim (here, once the install is recorded and before its plan is
+/// staged): the decision sees the install as an unfinished plan and leaves
+/// the chat stored; the install finishes, and a later round deletes the
+/// chat.
+#[tokio::test]
+async fn a_decision_right_after_activates_claim_sees_the_install_and_leaves_the_chat() {
+    let a = archived_stamped().await;
+    a.restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap();
+    let plan = Plan::at("activate installing", 0, Mode::Pause);
+    let (activated, marked) = tokio::join!(
+        crash::PLAN.scope(
+            Arc::clone(&plan),
+            a.restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
+        ),
+        async {
+            plan.reached().await;
+            let marked = decide_past_the_gate(&a);
+            plan.go_on();
+            marked
+        }
+    );
+    assert_eq!(
+        marked,
+        vec![(
+            "s1".to_owned(),
+            Done::LeftStored(crate::retire::deciding::MOVE_UNFINISHED)
+        )]
+    );
+    activated.unwrap();
+    assert!(chat_rows(&a, "s1") > 0);
+    assert!(!plan_named(&a), "the finished install is no longer named");
+    assert_eq!(retire(&a, "s1").await, Done::Deleted);
+    assert_eq!(chat_rows(&a, "s1"), 0);
+    assert_eq!(cut_files(&a), Vec::new());
+}
+
+/// An import of a chat the store records closed while this process's Gate
+/// does not hold it gets the same refusal, and nothing is staged.
+#[tokio::test]
+async fn an_import_of_a_chat_the_store_records_closed_is_refused() {
+    let a = archived_stamped().await;
+    assert_eq!(
+        decide_past_the_gate(&a),
+        vec![("s1".to_owned(), Done::Deleted)]
+    );
+    let refused = a
+        .restore("import", RESTORE, Some(ARCHIVED), &["s1"])
+        .await
+        .unwrap_err();
+    assert_closed_refusal(&refused);
+    assert_eq!(a.moving("s1"), None);
+    assert_eq!(cut_files(&a), Vec::new());
 }

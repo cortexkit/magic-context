@@ -279,6 +279,13 @@ pub(crate) async fn import<H: Host>(
             let retired = staged
                 .iter()
                 .find_map(|(one, _)| retired_refusal_in(&gate, &key(one)));
+            // The store's record decides where it and the Gate disagree (a
+            // retire decided past this process's Gate): a keyed read per
+            // chat, under the journal lock.
+            let retired = match retired {
+                Some(refusal) => Some(refusal),
+                None => closed_in_store(&db, staged.iter().map(|(one, _)| key(one))),
+            };
             if let Some(refusal) = retired {
                 let _ = std::fs::remove_dir_all(&folder);
                 return Err(refusal);
@@ -1114,10 +1121,15 @@ async fn prepare_install<H: Host>(
                     )
                 })
             {
-                let _ = std::fs::remove_file(staged_file(db, cut, &one.session_ref));
+                remove_staged(db, cut, one);
             }
             return Err(refusal);
         }
+        // The store's record of the chats a retire closed is the durable
+        // one; the Gate is this process's copy of it. They disagree only
+        // when a retire decided past this process's Gate (another process,
+        // or the record alone), and then the store decides: see the undo
+        // image and the claim below.
         let snapshot = staged_snapshot(db, cut, record, one)?;
         let r = Ref::new(&one.ref_kind, &one.reference);
         if host.historian_running(&session) {
@@ -1159,7 +1171,19 @@ async fn prepare_install<H: Host>(
             continue;
         }
         let owner = session.clone();
-        let rows = blocking(db, move |conn| snapshot::read(conn, &owner)).await?;
+        // A chat the store records closed by a retire is refused for good
+        // here, as at the claim below; its rows are not read into an image.
+        let rows = blocking(db, move |conn| {
+            if crate::retire::rows::closed_chat(conn, &owner.session).map_err(|e| e.to_string())? {
+                return Ok(None);
+            }
+            snapshot::read(conn, &owner).map(Some)
+        })
+        .await?;
+        let Some(rows) = rows else {
+            remove_staged(db, cut, one);
+            return Err(closed_refusal(&session));
+        };
         let image = canonical(&json!({
             "format": UNDO_FORMAT,
             "cut": cut,
@@ -1180,6 +1204,33 @@ async fn prepare_install<H: Host>(
         })?;
         crash::point("activate undo image written").await;
         images.insert(one.session_ref.clone(), snapshot::sha256_hex(&image));
+    }
+    // The claim: activate's first write to the store, in one transaction
+    // with the check that no chat of the cut is closed by a retire
+    // ([`install::claim`]). A decision committed before it is refused here
+    // for good; one committed after it sees the install as an unfinished
+    // plan and leaves the chat stored. A refused chat's staged snapshot and
+    // undo image are its rows and can never be installed here, so they go
+    // now: the driver holds a refused activate for a person and sends no
+    // abort.
+    let claims: Vec<(String, String)> = staged
+        .iter()
+        .map(|one| {
+            (
+                one.session.clone(),
+                install::key(cut, &one.harness, &one.session),
+            )
+        })
+        .collect();
+    let closed = blocking(db, move |conn| install::claim(conn, &claims)).await?;
+    if let Some(closed) = closed {
+        let one = staged
+            .iter()
+            .find(|one| one.session == closed)
+            .expect("the claim names a chat of the cut");
+        remove_staged(db, cut, one);
+        let _ = std::fs::remove_file(undo_file(db, cut, &one.session_ref));
+        return Err(closed_refusal(&key(one)));
     }
     // 4. One journal write: every ref is being installed. From here on the
     // install is finished, never undone.
@@ -1365,6 +1416,25 @@ pub(crate) async fn abort<H: Host>(host: &H, cut: &str, record: &Cut) -> Result<
     let mut after = Vec::new();
     if let Some(db) = &db {
         after.push(After::Remove(cut_folder(db, cut)));
+        // An activate that was refused after it claimed the chat (see
+        // `install::claim`) left the install named as an unfinished plan;
+        // the install will not run, so it is no longer named.
+        let keys: Vec<(String, String)> = staged
+            .iter()
+            .map(|session| {
+                (
+                    session.session.clone(),
+                    install::key(cut, &session.harness, &session.session),
+                )
+            })
+            .collect();
+        if !keys.is_empty() {
+            blocking(db, move |conn| {
+                keys.iter()
+                    .try_for_each(|(session, plan)| install::unclaim(conn, session, plan))
+            })
+            .await?;
+        }
     }
     for session in &staged {
         tracing::info!(
@@ -1416,13 +1486,56 @@ fn retired_refusal_in(gate: &super::gate::Gate, session: &SessionRef) -> Option<
             "{} is held while a retire of its agent decides about it; import again later",
             label(session)
         ))),
-        Retired::Deleting | Retired::Deleted => Some(ErrorBody::with_participant_failed_detail(
-            ParticipantFailedDetail::new("retired: the chat id is closed on this computer"),
-            format!(
-                "{} belonged to a retired agent whose data was deleted on this computer; it cannot be moved here",
-                label(session)
-            ),
-        )),
+        Retired::Deleting | Retired::Deleted => Some(closed_refusal(session)),
+    }
+}
+
+/// The refusal for the first of `sessions` the store records as closed by a
+/// retire, or for a store that cannot be read.
+fn closed_in_store(db: &Path, mut sessions: impl Iterator<Item = SessionRef>) -> Option<ErrorBody> {
+    let conn = match rusqlite::Connection::open_with_flags(
+        db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(conn) => conn,
+        Err(error) => return Some(unavailable(format!("context.db: {error}"))),
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    sessions.find_map(
+        |session| match crate::retire::rows::closed_chat(&conn, &session.session) {
+            Ok(false) => None,
+            Ok(true) => Some(closed_refusal(&session)),
+            Err(error) => Some(unavailable(format!("context.db: {error}"))),
+        },
+    )
+}
+
+/// The refusal of a move or restore into chat id `session`, which a retire
+/// closed on this computer: its data is being deleted or deleted.
+fn closed_refusal(session: &SessionRef) -> ErrorBody {
+    ErrorBody::with_participant_failed_detail(
+        ParticipantFailedDetail::new("retired: the chat id is closed on this computer"),
+        format!(
+            "{} belonged to a retired agent whose data was deleted on this computer; it cannot be moved here",
+            label(session)
+        ),
+    )
+}
+
+/// Remove the staged snapshot of `one` under `cut`, refused because a
+/// retire closed its chat. A removal that fails is logged and left to the
+/// next start's sweep; the answer is the same either way.
+fn remove_staged(db: &Path, cut: &str, one: &Prepared) {
+    let file = staged_file(db, cut, &one.session_ref);
+    match std::fs::remove_file(&file) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => tracing::warn!(
+            cut = %cut,
+            session = %one.session,
+            %error,
+            "ck-mc: the staged snapshot of a chat a retire closed could not be removed; the next start removes it"
+        ),
     }
 }
 

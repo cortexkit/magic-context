@@ -30,6 +30,41 @@ pub fn key(cut: &str, harness: &str, session: &str) -> String {
     format!("agent_data_install:{}", json!([cut, harness, session]))
 }
 
+/// Claim the chats of an install for it, in one transaction with the
+/// store's write lock: each `(chat id, plan key)` of `claims`. When a
+/// retire has closed one of the chats, nothing is written and that chat id
+/// is returned; else each install is named as an unfinished plan of its
+/// chat. This is activate's first write to the store, so the check and the
+/// claim cannot be split by a retire's decision: a decision committed
+/// before it is seen here, and one committed after it sees an unfinished
+/// plan and leaves the chat stored. The plan's own staging names it again
+/// and its end unnames it.
+pub(super) fn claim(
+    conn: &mut Connection,
+    claims: &[(String, String)],
+) -> Result<Option<String>, String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
+    for (session, _) in claims {
+        if crate::retire::rows::closed_chat(&tx, session).map_err(|e| e.to_string())? {
+            return Ok(Some(session.clone()));
+        }
+    }
+    for (session, plan_key) in claims {
+        crate::retire::rows::name_plan(&tx, std::slice::from_ref(session), plan_key)
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(None)
+}
+
+/// Undo [`claim`] for an install that will not run: an abort of its cut.
+pub(super) fn unclaim(conn: &Connection, session: &str, plan_key: &str) -> Result<(), String> {
+    crate::retire::rows::unname_plan(conn, &[session.to_owned()], plan_key)
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
     /// Also used on a first install, where there is no closed copy to discard.

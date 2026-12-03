@@ -214,9 +214,8 @@ pub(crate) fn set_retire_bookkeeping(on: bool) {
 /// Whether plans keep the retire's bookkeeping; always in the product.
 fn retire_bookkeeping() -> bool {
     #[cfg(test)]
-    if WITHOUT_RETIRE_BOOKKEEPING.with(std::cell::Cell::get) {
-        return false;
-    }
+    return !WITHOUT_RETIRE_BOOKKEEPING.with(std::cell::Cell::get);
+    #[cfg(not(test))]
     true
 }
 
