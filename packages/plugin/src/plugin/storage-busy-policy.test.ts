@@ -1,7 +1,7 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { openDatabase } from "../features/magic-context/storage-db";
 import { saveLkgSlotToDb } from "../hooks/magic-context/lkg-persist";
-import { captureLkgSlot } from "../hooks/magic-context/lkg-replay";
+import * as lkg from "../hooks/magic-context/lkg-replay";
 import { getSlot, resetLkgSlotsForTest } from "../hooks/magic-context/lkg-slot";
 import { STORAGE_BUSY_MESSAGE } from "../hooks/magic-context/storage-busy-refusal";
 import type { MessageLike } from "../hooks/magic-context/transform-operations";
@@ -42,7 +42,7 @@ for (const host of ["OpenCode 1", "OpenCode 2"]) {
         const managed = structuredClone(input);
         (managed[0].parts[0] as { text: string }).text = "managed summary";
         expect(
-            captureLkgSlot({
+            lkg.captureLkgSlot({
                 sessionId: `busy-${host}`,
                 input,
                 output: managed,
@@ -64,7 +64,14 @@ for (const host of ["OpenCode 1", "OpenCode 2"]) {
                 },
             },
         });
-        await handler({}, output as Output);
+        const replay = spyOn(lkg, "replayLkg");
+        try {
+            await handler({}, output as Output);
+            expect(replay).toHaveBeenCalledTimes(1);
+            expect(replay.mock.calls[0]?.[0]).not.toHaveProperty("onStage");
+        } finally {
+            replay.mockRestore();
+        }
         expect(bytes()).toContain("managed summary");
         expect(bytes()).not.toContain("old history");
     });

@@ -45,7 +45,8 @@ it("restores an unset variable without stringifying undefined", () => {
 
 it("attributes a root leak to its file after cleanup and protects the next file", () => {
     const root = createE2ETempDir("mc-e2e-per-file-guard-");
-    const files = ["a-restored.test.ts", "b-leak.test.ts", "c-next.test.ts"];
+    // A `./` prefix names each file exactly; a bare name is a path filter.
+    const files = ["./a-restored.test.ts", "./b-leak.test.ts", "./c-next.test.ts"];
     try {
         writeFileSync(join(root, files[0]!), `
 import { afterAll, test } from "bun:test";

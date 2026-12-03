@@ -6,7 +6,14 @@ import { inRootAsyncContext } from "../../shared/sqlite";
 import { createWorkerShutdown, type WorkerShutdown } from "../../shared/worker-shutdown";
 
 type ArchiveRead =
-    | { kind: "archive"; start: number; end: number; tokenBudget: number; archiveOnly: boolean }
+    | {
+          kind: "archive";
+          start: number;
+          end: number;
+          tokenBudget: number;
+          archiveOnly: boolean;
+          liveTailAfter?: number;
+      }
     | { kind: "tag"; tag: number }
     | { kind: "message"; message: number; tokenBudget: number }
     | {
@@ -15,6 +22,7 @@ type ArchiveRead =
           end: number;
           tokenBudget: number;
           expandTools?: ToolExpansionMap;
+          liveTailAfter?: number;
       };
 
 interface Request {
@@ -233,6 +241,7 @@ export async function serveV2ArchiveReads(
                     read.tokenBudget,
                     read.kind === "archive" && read.archiveOnly,
                     () => reader.ordinalMapForRange(request.sessionId, start, end),
+                    read.kind === "message" ? undefined : read.liveTailAfter,
                 );
                 if (text === null && read.kind === "message") {
                     text = renderMessageByOrdinal(request.sessionId, read.message, attachments);

@@ -944,21 +944,96 @@ describe("OpenAICompatibleEmbeddingProvider response ordering", () => {
         expect(vectors.map((vector) => (vector ? Array.from(vector) : null))).toEqual([[0], [1]]);
     });
 
-    test("refuses a response whose indexes cannot be trusted", async () => {
-        for (const data of [
-            [
+    test("accepts a Gemini batch with index zero omitted", async () => {
+        respondWith([
+            { embedding: [0] },
+            { index: 1, embedding: [1] },
+            { index: 2, embedding: [2] },
+        ]);
+
+        const vectors = await provider().embedBatch(["zero", "one", "two"]);
+
+        expect(vectors.map((vector) => (vector ? Array.from(vector) : null))).toEqual([
+            [0],
+            [1],
+            [2],
+        ]);
+    });
+
+    test.each([
+        {
+            name: "three inputs",
+            texts: ["zero", "one", "two"],
+            data: [{ index: 2, embedding: [2] }, { embedding: [0] }, { index: 1, embedding: [1] }],
+            expected: [[0], [1], [2]],
+        },
+        {
+            name: "two inputs",
+            texts: ["zero", "one"],
+            data: [{ index: 1, embedding: [1] }, { embedding: [0] }],
+            expected: [[0], [1]],
+        },
+    ])("places an out-of-order untagged vector at index zero ($name)", async ({
+        texts,
+        data,
+        expected,
+    }) => {
+        respondWith(data);
+
+        const vectors = await provider().embedBatch(texts);
+
+        expect(vectors.map((vector) => (vector ? Array.from(vector) : null))).toEqual(expected);
+    });
+
+    test.each([
+        {
+            name: "duplicate explicit zero",
+            data: [
                 { index: 0, embedding: [0] },
                 { index: 0, embedding: [1] },
             ],
-            [
+        },
+        {
+            name: "out-of-range index",
+            data: [
                 { index: 0, embedding: [0] },
                 { index: 5, embedding: [1] },
             ],
-            [{ index: 1, embedding: [1] }, { embedding: [0] }],
-        ]) {
-            respondWith(data);
-            expect(await provider().embedBatch(["zero", "one"])).toEqual([null, null]);
-        }
+        },
+        {
+            name: "two omitted indexes beside a tagged vector",
+            data: [{ embedding: [0] }, { index: 1, embedding: [1] }, { embedding: [2] }],
+        },
+        {
+            name: "an omitted index beside explicit zero",
+            data: [{ embedding: [0] }, { index: 0, embedding: [1] }],
+        },
+        {
+            name: "a fractional index beside an omitted index",
+            data: [{ embedding: [0] }, { index: 1.5, embedding: [1] }],
+        },
+        {
+            name: "an out-of-range index beside an omitted index",
+            data: [{ embedding: [0] }, { index: 2, embedding: [1] }],
+        },
+        {
+            name: "null is not an omitted index",
+            data: [
+                { index: null, embedding: [0] },
+                { index: 1, embedding: [1] },
+            ],
+        },
+    ])("refuses a response whose indexes cannot be trusted ($name)", async ({ data }) => {
+        respondWith(data);
+
+        const instance = provider();
+        const texts = data.map((_, index) => `input ${index}`);
+        expect(await instance.embedBatch(texts)).toEqual(texts.map(() => null));
+        expect(instance.getLastFailureReason()).toEqual({
+            class: "invalid_envelope",
+            reason: "response data[].index values were missing, duplicated or out of range",
+            retryable: false,
+        });
     });
 });
 

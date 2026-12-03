@@ -170,14 +170,43 @@ function sameCalibration(
 function persistNamespace(
     db: Database,
     sessionId: string,
+    observedState: string | null | undefined,
     root: Record<string, unknown>,
     namespace: CalibrationStateNamespace,
 ): void {
-    root[CALIBRATION_STATE_KEY] = namespace;
-    db.prepare("UPDATE session_meta SET deferred_execute_state = ? WHERE session_id = ?").run(
-        JSON.stringify(root),
-        sessionId,
-    );
+    // Keep the historical JSON.stringify form for an unchanged document. When
+    // another writer changed it, patch the live document instead of replaying
+    // the snapshot: other namespaces may have been added or cleared.
+    const observed = observedState ?? null;
+    try {
+        const update = db
+            .prepare(`UPDATE session_meta SET deferred_execute_state = json_set(
+        CASE
+            WHEN deferred_execute_state IS ? THEN ?
+            WHEN json_type(deferred_execute_state) = 'object' THEN deferred_execute_state
+            ELSE '{}'
+        END, '$.${CALIBRATION_STATE_KEY}', json(?))
+        WHERE session_id = ? AND (deferred_execute_state IS ? OR json_valid(deferred_execute_state))`)
+            .run(observed, JSON.stringify(root), JSON.stringify(namespace), sessionId, observed);
+        if (update.changes > 0) return;
+    } catch (error) {
+        if (!(error instanceof Error) || !/malformed JSON/i.test(error.message)) throw error;
+    }
+    // JavaScript can read legacy documents that exceed SQLite's nesting limit.
+    // If SQLite cannot patch the snapshot or the row changed to unparseable
+    // JSON, reread under a writer lock before serializing the root as before.
+    db.transaction(() => {
+        const current = db
+            .prepare("SELECT deferred_execute_state FROM session_meta WHERE session_id = ?")
+            .get(sessionId) as SessionCalibrationRow | undefined;
+        if (!current) return;
+        const latestRoot = parseStateRoot(current.deferred_execute_state);
+        latestRoot[CALIBRATION_STATE_KEY] = namespace;
+        db.prepare("UPDATE session_meta SET deferred_execute_state = ? WHERE session_id = ?").run(
+            JSON.stringify(latestRoot),
+            sessionId,
+        );
+    }).immediate();
 }
 
 /**
@@ -202,7 +231,10 @@ export function sessionDecisionCalibration(
     const candidate = freezeCalibration(calibrationForModelKey(key));
     if (!namespace.active || !sameCalibration(namespace.active, candidate)) {
         const previousRevision = namespace.active?.revision ?? "unfrozen";
-        persistNamespace(db, sessionId, root, { ...namespace, active: candidate });
+        persistNamespace(db, sessionId, row?.deferred_execute_state, root, {
+            ...namespace,
+            active: candidate,
+        });
         if (namespace.active) {
             pass.onAdopt?.(
                 `calibration revision ${previousRevision} → ${candidate.revision} adopted (bust=${pass.bustReason ?? "unknown"})`,
@@ -270,7 +302,7 @@ export function transitionSessionHygieneUnits(
             db.prepare(
                 "UPDATE session_meta SET last_nudge_undropped = COALESCE(?, last_nudge_undropped), last_nudge_level = COALESCE(?, last_nudge_level) WHERE session_id = ?",
             ).run(lastNudge, nudgeLevel ? JSON.stringify(nudgeLevel) : null, sessionId);
-            persistNamespace(db, sessionId, root, {
+            persistNamespace(db, sessionId, row?.deferred_execute_state, root, {
                 ...namespace,
                 hygieneUnitsVersion: HYGIENE_PROVIDER_UNITS_VERSION,
             });

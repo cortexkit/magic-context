@@ -6,6 +6,7 @@ import { closeDatabase } from "../../../plugin/src/features/magic-context/storag
 import { Database } from "../../../plugin/src/shared/sqlite";
 import { V2StoreReader } from "../../../plugin/src/v2/store-reader";
 import type { MockProvider } from "../../src/mock-provider/server";
+import { repeatIfDayChanged } from "../../src/day-change";
 import { stageNoiseTailFixture } from "../../src/recomp-noise-fixture";
 import { sessionMetaFieldSelect } from "../../src/session-meta-fields";
 import {
@@ -91,9 +92,10 @@ async function waitFor<T>(read: () => T, done: (value: T) => boolean, label: str
 }
 
 /** The plugin buffers its log; poll until a line appears. */
-async function waitForLog(path: string, needle: string | RegExp): Promise<string> {
+/** Waits for `needle` in the log text written after offset `from`, and returns that text. */
+async function waitForLog(path: string, needle: string | RegExp, from = 0): Promise<string> {
     return waitFor(
-        () => (existsSync(path) ? readFileSync(path, "utf8") : ""),
+        () => (existsSync(path) ? readFileSync(path, "utf8").slice(from) : ""),
         (text) => (typeof needle === "string" ? text.includes(needle) : needle.test(text)),
         `log line ${needle}`,
     );
@@ -319,52 +321,76 @@ test("a stopped recomp preserves the next request after a manual checkpoint, the
                 db.close();
             }
         }
-        await restart(scenario);
-        inventory();
-        const control = await capture();
-        await scenario.host.stopHost();
-        closeDatabase();
-        for (const path of files) {
-            for (const suffix of ["-wal", "-shm"]) rmSync(`${path}${suffix}`, { force: true });
-            copyFileSync(`${path}.control`, path);
-        }
-        await restart(scenario);
-        inventory();
-        const original = publishedHistory();
-        expect(original.checkpoint.length).toBeGreaterThan(0);
-        expect(compartments(scenario.host, sessionId).at(-1)!.endMessage).toBeGreaterThan(18);
+        const restoreSaved = () => {
+            closeDatabase();
+            for (const path of files) {
+                for (const suffix of ["-wal", "-shm"]) rmSync(`${path}${suffix}`, { force: true });
+                copyFileSync(`${path}.control`, path);
+            }
+        };
+        // OpenCode 2 adds a "Today's date is now" message to the first request of a
+        // new calendar day, so the control and the paused replay compare only when
+        // both ran on one day. Each run starts its host from the saved stores, so a
+        // repeat is a clean run.
+        let hostRunning = false;
+        const { control, after, original, transcript, logStart } = await repeatIfDayChanged(
+            async () => {
+                if (hostRunning) await scenario.host.stopHost();
+                mode = "build";
+                seen.length = 0;
+                stagedEnd = 0;
+                restoreSaved();
+                await restart(scenario);
+                hostRunning = true;
+                inventory();
+                const control = await capture();
+                await scenario.host.stopHost();
+                restoreSaved();
+                await restart(scenario);
+                inventory();
+                const original = publishedHistory();
+                expect(original.checkpoint.length).toBeGreaterThan(0);
+                expect(compartments(scenario.host, sessionId).at(-1)!.endMessage).toBeGreaterThan(
+                    18,
+                );
 
-        mode = "stop";
-        await scenario.client.session.command({
-            sessionID: sessionId,
-            name: "ctx-recomp",
-            text: "",
-        });
-        const stopped = await waitForLog(logPath, "recomp finished");
-        const stoppedLine = stopped.split("\n").find((line) => line.includes("recomp finished"));
-        console.log(stoppedLine);
-        expect(stoppedLine).toContain(
-            "recomp finished (published=false): ## Magic Recomp — Paused",
-        );
-        expect(stagedEnd).toBeGreaterThan(0);
-        expect(stoppedLine).toContain(
-            `Your current history is unchanged. Run /ctx-recomp again to continue from message ${stagedEnd + 1}.`,
-        );
-        expect(publishedHistory()).toEqual(original);
-        expect(seen).toContain(stagedEnd + 1);
-        expect(
-            readRows(
-                store,
-                "SELECT end_message FROM recomp_compartments WHERE session_id = ?",
-                sessionId,
-            ),
-        ).toEqual([{ end_message: stagedEnd }]);
+                mode = "stop";
+                const stopFrom = existsSync(logPath) ? readFileSync(logPath, "utf8").length : 0;
+                await scenario.client.session.command({
+                    sessionID: sessionId,
+                    name: "ctx-recomp",
+                    text: "",
+                });
+                const stopped = await waitForLog(logPath, "recomp finished", stopFrom);
+                const stoppedLine = stopped
+                    .split("\n")
+                    .find((line) => line.includes("recomp finished"));
+                console.log(stoppedLine);
+                expect(stoppedLine).toContain(
+                    "recomp finished (published=false): ## Magic Recomp — Paused",
+                );
+                expect(stagedEnd).toBeGreaterThan(0);
+                expect(stoppedLine).toContain(
+                    `Your current history is unchanged. Run /ctx-recomp again to continue from message ${stagedEnd + 1}.`,
+                );
+                expect(publishedHistory()).toEqual(original);
+                expect(seen).toContain(stagedEnd + 1);
+                expect(
+                    readRows(
+                        store,
+                        "SELECT end_message FROM recomp_compartments WHERE session_id = ?",
+                        sessionId,
+                    ),
+                ).toEqual([{ end_message: stagedEnd }]);
 
-        const reader = new V2StoreReader(hostedDb);
-        const transcript = reader.range(sessionId, -1, reader.latestSequence(sessionId));
-        reader.close();
-        const logStart = readFileSync(logPath, "utf8").length;
-        const after = await capture();
+                const reader = new V2StoreReader(hostedDb);
+                const transcript = reader.range(sessionId, -1, reader.latestSequence(sessionId));
+                reader.close();
+                const logStart = readFileSync(logPath, "utf8").length;
+                const after = await capture();
+                return { control, after, original, transcript, logStart };
+            },
+        );
         expect(after.rawBody).toBe(control.rawBody!);
         const wire = JSON.stringify(after.body.input ?? after.body.messages);
         const summaryRows = original.compartments.filter((row) => wire.includes(String(row.title)));

@@ -30,6 +30,7 @@ import {
 import {
     type PreparedCompartmentInjection,
     prepareCompartmentInjection,
+    type RestoredBoundaryDiagnostic,
 } from "./inject-compartments";
 import {
     getRawHistoryEligibility,
@@ -157,6 +158,7 @@ interface RunCompartmentPhaseArgs {
     userObservationsRequested?: boolean;
     /** When true, inject wall-clock dates on compartments in <session-history>. */
     experimentalTemporalAwareness?: boolean;
+    restoredBoundaryDiagnostic?: RestoredBoundaryDiagnostic;
     /** When true, run a second editor pass after historian to clean U: lines. */
     historianTwoPass?: boolean;
     /** `historian.turn_two`: the memory-lifecycle off switch. Absent means "on". */
@@ -457,6 +459,8 @@ async function runCompartmentPhaseImpl(args: RunCompartmentPhaseArgs): Promise<{
             args.projectPath,
             args.injectionBudgetTokens,
             args.experimentalTemporalAwareness,
+            undefined,
+            args.restoredBoundaryDiagnostic,
         );
         if (historyReprepareShouldBust) {
             rebuiltHistoryThisPass = true;

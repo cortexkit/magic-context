@@ -1,4 +1,5 @@
 const REMOVED_AGENT_CONFIG_KEY = "sidekick";
+const REMOVED_DREAMER_KEYS = ["prompt", "tools", "permission"] as const;
 
 export const REMOVED_AGENT_CONFIG_WARNING = `The "${REMOVED_AGENT_CONFIG_KEY}" configuration was removed and is ignored.`;
 
@@ -7,7 +8,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Remove the retired agent block before profile resolution or schema parsing.
+ * Remove retired agent settings before profile resolution or schema parsing.
  * The same warning array may be shared across user and project layers so one
  * load reports the removal once while preserving every unrelated setting.
  */
@@ -39,6 +40,18 @@ export function stripRemovedAgentConfig(
 
     if (removed && !warnings.includes(REMOVED_AGENT_CONFIG_WARNING)) {
         warnings.push(REMOVED_AGENT_CONFIG_WARNING);
+    }
+
+    if (isPlainObject(patched.dreamer)) {
+        const dreamer = { ...patched.dreamer };
+        for (const key of REMOVED_DREAMER_KEYS) {
+            if (!Object.hasOwn(dreamer, key)) continue;
+            delete dreamer[key];
+            removed = true;
+            const warning = `dreamer.${key} has no effect; remove it from your settings.`;
+            if (!warnings.includes(warning)) warnings.push(warning);
+        }
+        patched.dreamer = dreamer;
     }
 
     return removed ? patched : rawConfig;

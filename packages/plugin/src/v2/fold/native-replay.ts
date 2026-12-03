@@ -2,6 +2,8 @@ import { getLastCompartmentEndMessageId } from "../../features/magic-context/com
 import { getOrCreateSessionMeta } from "../../features/magic-context/storage";
 import { readSessionMeta } from "../../features/magic-context/storage-meta-session";
 import { sessionRenderCacheValueSql } from "../../features/magic-context/storage-session-cache";
+import { loadPersistedLkgSlot } from "../../hooks/magic-context/lkg-persist";
+import { getSlot } from "../../hooks/magic-context/lkg-slot";
 import { HEAD_IDS } from "../hooks/payload";
 import type { SessionContext, V2Context, V2Message } from "../hooks/types";
 import {
@@ -12,7 +14,14 @@ import {
 } from "../store-reader";
 import { supersededInstructionIDs } from "./code-mode-catalog";
 import { rememberHostMedia } from "./host-media";
-import { retiredLiveInstructionIDs } from "./instruction-supersession";
+import {
+    type InstructionsLeftOut,
+    instructionsLeftOut,
+    mergeInstructionsLeftOut,
+    raisesInstructionsLeftOut,
+    recordInstructionsLeftOut,
+    retiredLiveInstructionIDs,
+} from "./instruction-supersession";
 import type { NativeFoldCache, NativeRowRecord } from "./memory-cache";
 import { encodeNative, NativeReplayUnavailable, reviveNative } from "./native-codec";
 import {
@@ -163,6 +172,34 @@ interface FloorCoverage {
     after: number;
 }
 
+interface LegacyPassInstructions {
+    leftOut?: InstructionsLeftOut;
+    restoreCoveredThrough?: number;
+    stageRetirement?: () => void;
+}
+
+/**
+ * The instruction rows `record` leaves out of the request when it is a record
+ * without the covered-row coordinate, as 0.49.95 and 0.49.96 wrote every
+ * record. Served natively, such a record hides every system row through its
+ * floor and the rows it retires; through the managed-history fallback, only
+ * the rows it retires. Undefined for a record with the coordinate, and for a
+ * floor before the first row, which hides nothing.
+ */
+function legacyLeftOut(
+    record: AdmissionV3,
+): Record<"native" | "fallback", InstructionsLeftOut> | undefined {
+    const replay = record.replay;
+    if (replay.reclaimCoveredInstructionsThrough !== undefined || replay.floor.after < 0)
+        return undefined;
+    const through = replay.retiredInstructionThrough ?? -1;
+    const ids = [...(replay.retiredInstructionIDs ?? [])];
+    return {
+        native: { through: Math.max(replay.floor.after, through), ids },
+        fallback: { through, ids },
+    };
+}
+
 /** A disposable per-session row cache. The host owns the session history and
  * every edit and revert to it; this cache only holds copies. Host events
  * invalidate the copies of hidden rows, and visible rows are replaced from each
@@ -190,8 +227,16 @@ export class NativeFoldReplay {
     };
     private readonly loaded = new Map<string, number>();
     private readonly sources = new Map<string, string>();
+    // The host database file the session's in-memory capture state (tail,
+    // retained replay, rows, row stamps) was read from. A backup restored over
+    // the host's path while the session is warm must not let that state stand
+    // in for the new file, so every reader compares against it first. Memory
+    // only: eviction and forget clear it with the state it describes.
+    private readonly memorySources = new Map<string, string>();
     private readonly staleHeads = new Set<string>();
     private readonly unprovenControls = new Set<string>();
+    private readonly reportedCaptureReplacements = new Set<string>();
+    private readonly reportedForeignRefreshes = new Set<string>();
     private readonly editedAdmissions = new Map<
         string,
         {
@@ -207,6 +252,15 @@ export class NativeFoldReplay {
             started: number;
         }
     >();
+    // The checkpoint record admits() or replayAdmission() read for a pass,
+    // with that pass's reader; see passRecord.
+    private readonly passRecords = new Map<
+        string,
+        { reader: V2StoreReader; record: AdmissionV3 | undefined }
+    >();
+    // What a pass leaves out because of a record without the covered-row
+    // coordinate, recorded only once the pass is sent (commitPassLeftOut).
+    private readonly passLeftOut = new Map<string, InstructionsLeftOut>();
     constructor(
         readonly storage: NativeFoldCache,
         private readonly openReader: (sessionID: string) => V2StoreReader,
@@ -215,6 +269,7 @@ export class NativeFoldReplay {
             protocol?: 2 | 3;
             log?: (sessionID: string, line: string) => void;
             rendersHistory?: (sessionID: string) => boolean;
+            deferCoveredInstructionRetirement?: () => boolean;
             servesHostCheckpoint?: (sessionID: string, checkpointID: string) => boolean;
             onUncoveredFloor?: (
                 sessionID: string,
@@ -233,12 +288,13 @@ export class NativeFoldReplay {
         this.storage.accountReplay(sessionID, bytes);
     }
 
-    async observeSource(sessionID: string, reader: V2StoreReader): Promise<void> {
+    async observeSource(sessionID: string, reader: V2StoreReader): Promise<string> {
         const source = reader.hostIdentity();
         const prior = this.sources.get(sessionID);
         if (prior && prior !== source) await this.forget(sessionID);
         this.sources.set(sessionID, source);
         this.account(sessionID);
+        return source;
     }
     onEvent(event: { type?: string; data?: { sessionID?: string; to?: string } }): void {
         const sessionID = event.data?.sessionID;
@@ -272,6 +328,225 @@ export class NativeFoldReplay {
     async instructionRetirement(sessionID: string, reader: V2StoreReader) {
         if (!reader.latestCompaction(sessionID)) return instructionRetirement();
         return instructionRetirement(await this.floorState(sessionID, reader));
+    }
+
+    async coveredInstructionReclaimBoundary(
+        sessionID: string,
+        cut: StoreRow<"compaction">,
+        reader: V2StoreReader,
+    ): Promise<number | undefined> {
+        if (!this.options.deferCoveredInstructionRetirement?.()) return undefined;
+        const admission = await this.passRecord(sessionID, reader);
+        if (
+            admission?.proof.admissionID !== cut.id ||
+            admission.proof.sourceDigest !== foldDigest(reader.hostIdentity()) ||
+            admission.proof.summaryDigest !== foldDigest(cut.data.summary ?? "") ||
+            admission.replay.reclaimCoveredInstructionsThrough === undefined
+        )
+            return undefined;
+        const coverage = this.historyCoverage(sessionID, reader);
+        return coverage &&
+            this.floorCovered(sessionID, admission.replay.floor, coverage, admission.replay)
+            ? admission.replay.reclaimCoveredInstructionsThrough
+            : undefined;
+    }
+
+    /** The instruction rows the record admitted for this pass retires. */
+    async admittedInstructionRetirement(sessionID: string, reader: V2StoreReader) {
+        return instructionRetirement((await this.passRecord(sessionID, reader))?.replay);
+    }
+
+    /**
+     * The instruction rows this pass's request must leave out because a
+     * checkpoint record without the covered-row coordinate left them out,
+     * for the path that served the pass (`native`: the record was admitted
+     * and replayed; `fallback`: the request was rebuilt from managed history).
+     *
+     * A native admission can hide more rows than the last sent request did.
+     * Restore those rows when the saved request shows it carried them. The
+     * usual instruction reclaim can then retire them if this pass may rewrite
+     * the prefix. Without evidence, use the path the old release would take.
+     * What this pass adds is recorded by commitPassLeftOut once it is sent.
+     */
+    async leftOutForPass(
+        sessionID: string,
+        cut: StoreRow<"compaction">,
+        reader: V2StoreReader,
+        served: "native" | "fallback",
+    ): Promise<LegacyPassInstructions> {
+        const stored = instructionsLeftOut(this.storage.db, sessionID);
+        const record = await this.passRecord(sessionID, reader);
+        if (
+            !record ||
+            record.proof.sourceDigest !== foldDigest(reader.hostIdentity()) ||
+            (stored && served === "fallback")
+        )
+            return { leftOut: stored };
+        const legacy = legacyLeftOut(record);
+        if (!legacy || !raisesInstructionsLeftOut(stored, legacy.native))
+            return { leftOut: stored };
+
+        const path = this.legacyPath(sessionID, record, cut, reader, served);
+        const value = mergeInstructionsLeftOut(stored, legacy[path]);
+        if (raisesInstructionsLeftOut(stored, legacy[path])) this.passLeftOut.set(sessionID, value);
+        if (served !== "native" || path !== "fallback") return { leftOut: value };
+
+        return {
+            leftOut: value,
+            restoreCoveredThrough: record.replay.floor.after,
+            stageRetirement: () =>
+                this.passLeftOut.set(sessionID, mergeInstructionsLeftOut(value, legacy.native)),
+        };
+    }
+
+    /**
+     * The path the old release's next request would have taken over `record`
+     * in the state this code sees, if the saved request cannot tell us what
+     * was sent. The old release served a record natively only while it named the
+     * latest completed checkpoint and its proof held (the same checks admits()
+     * makes); otherwise it rebuilt the request from managed history, which
+     * sends the summary-covered rows. A saved request takes precedence in
+     * either direction: the admission could have failed or recovered since
+     * that request was sent.
+     */
+    private legacyPath(
+        sessionID: string,
+        record: AdmissionV3,
+        cut: StoreRow<"compaction"> | undefined,
+        reader: V2StoreReader,
+        served?: "native" | "fallback",
+    ): "native" | "fallback" {
+        const carried = this.savedRequestCarriedCovered(sessionID, record, reader);
+        if (carried !== undefined) return carried ? "fallback" : "native";
+        if (
+            served === "native" ||
+            (served === undefined && cut && this.oldReleaseAdmits(sessionID, record, cut, reader))
+        )
+            return "native";
+        return "fallback";
+    }
+
+    /** Whether the old release would have replayed `record` natively for `cut`. */
+    private oldReleaseAdmits(
+        sessionID: string,
+        record: AdmissionV3,
+        cut: StoreRow<"compaction">,
+        reader: V2StoreReader,
+    ): boolean {
+        return (
+            isLocalCheckpoint(cut) &&
+            record.proof.admissionID === cut.id &&
+            record.proof.sourceDigest === foldDigest(reader.hostIdentity()) &&
+            record.proof.summaryDigest === foldDigest(cut.data.summary ?? "") &&
+            validFloor(reader, sessionID, record.replay.floor) &&
+            this.floorCovered(
+                sessionID,
+                record.replay.floor,
+                this.historyCoverage(sessionID, reader),
+                record.replay,
+            ) &&
+            record.proof.historyDigest ===
+                historyDigest(reader, sessionID, cut.seq - 1, record.replay.floor.after)
+        );
+    }
+
+    /**
+     * Whether the last request saved for the session carried system rows at
+     * or before the floor of `record`: true or false when it can tell,
+     * undefined when it cannot. A saved request names system rows only by
+     * position, so it counts them: before its first conversation row, a
+     * request served natively holds exactly the system rows between the floor
+     * and that row that the record does not retire; one rebuilt from managed
+     * history also holds the covered rows in front of them. A saved request
+     * whose first conversation row is not after the floor predates the record.
+     */
+    private savedRequestCarriedCovered(
+        sessionID: string,
+        record: AdmissionV3,
+        reader: V2StoreReader,
+    ): boolean | undefined {
+        let slot: ReturnType<typeof getSlot>;
+        try {
+            slot = getSlot(sessionID) ?? loadPersistedLkgSlot(this.storage.db, sessionID);
+        } catch {
+            return undefined;
+        }
+        if (!slot) return undefined;
+        const first = slot.inputIdSeq.findIndex((id) => !id.startsWith("\0"));
+        if (
+            first < 0 ||
+            !slot.inputIdSeq.slice(0, first).every((id) => id.startsWith("\0mc-system:"))
+        )
+            return undefined;
+        const firstID = slot.inputIdSeq[first];
+        const seq = firstID === undefined ? undefined : reader.sequenceForId(sessionID, firstID);
+        const floor = record.replay.floor.after;
+        if (seq === undefined || seq <= floor) return undefined;
+        const retired = instructionRetirement(record.replay);
+        const between = reader
+            .instructionRowsThrough(sessionID, seq - 1)
+            .filter((row) => row.seq > floor && !retired(row)).length;
+        if (first === between) return false;
+        return first > between ? true : undefined;
+    }
+
+    /** Records what this sent pass left out because of an old checkpoint record. */
+    commitPassLeftOut(sessionID: string): boolean {
+        const value = this.passLeftOut.get(sessionID);
+        this.passLeftOut.delete(sessionID);
+        return !value || recordInstructionsLeftOut(this.storage.db, sessionID, value);
+    }
+
+    cancelPassLeftOut(sessionID: string): void {
+        this.passLeftOut.delete(sessionID);
+        this.passRecords.delete(sessionID);
+    }
+
+    /**
+     * The record admits() or replayAdmission() read with this pass's reader.
+     * The readers above use it so that working out the covered rows costs no
+     * host storage read of its own; a record this instance writes afterwards
+     * drops it. Another pass (another reader) reads the record again.
+     */
+    private async passRecord(
+        sessionID: string,
+        reader: V2StoreReader,
+    ): Promise<AdmissionV3 | undefined> {
+        const seen = this.passRecords.get(sessionID);
+        if (seen?.reader === reader) return seen.record;
+        const record = await this.readV3(sessionID);
+        this.passRecords.set(sessionID, { reader, record });
+        return record;
+    }
+
+    /**
+     * Before a record of this release replaces `previous`, a record without
+     * the covered-row coordinate, remember what `previous` leaves out of the
+     * request, unless a sent request already recorded it: what a pass in
+     * progress worked out, or else what the old release's next request would
+     * have left out (see `legacyPath`). False when it cannot be remembered;
+     * the caller then keeps `previous`, whose rows the next pass can still
+     * work out from it.
+     */
+    private rememberLegacyLeftOut(
+        sessionID: string,
+        previous: AdmissionV3 | undefined,
+        reader: V2StoreReader,
+    ): boolean {
+        if (!previous || previous.proof.sourceDigest !== foldDigest(reader.hostIdentity()))
+            return true;
+        if (instructionsLeftOut(this.storage.db, sessionID)) return true;
+        const leftOut =
+            this.passLeftOut.get(sessionID) ??
+            legacyLeftOut(previous)?.[
+                this.legacyPath(sessionID, previous, reader.latestCompaction(sessionID), reader)
+            ];
+        if (!leftOut) return true;
+        try {
+            return recordInstructionsLeftOut(this.storage.db, sessionID, leftOut);
+        } catch {
+            return false;
+        }
     }
 
     /** A deliberate host compaction rebuilds history but must keep unsummarized conversation. */
@@ -311,10 +586,15 @@ export class NativeFoldReplay {
             )
                 retiredInstructionIDs.push(instruction.id);
         }
+        const retiredThrough = this.options.deferCoveredInstructionRetirement?.()
+            ? previous?.retiredInstructionThrough
+            : floor.after;
         return {
             floor,
             controls: previous?.controls ?? [],
-            ...(floor.after >= 0 ? { retiredInstructionThrough: floor.after } : {}),
+            ...(retiredThrough !== undefined && retiredThrough >= 0
+                ? { retiredInstructionThrough: retiredThrough }
+                : {}),
             retiredInstructionIDs,
         };
     }
@@ -327,6 +607,21 @@ export class NativeFoldReplay {
         try {
             this.options.log?.(sessionID, `v3 host fold: ${reason}`);
         } catch {}
+    }
+    private reportOnce(sessionID: string, reported: Set<string>, message: string): void {
+        if (reported.has(sessionID)) return;
+        reported.add(sessionID);
+        const sessionLog = this.options.log;
+        try {
+            sessionLog?.(sessionID, message);
+        } catch {}
+    }
+    private reportCaptureReplacement(sessionID: string): void {
+        this.reportOnce(
+            sessionID,
+            this.reportedCaptureReplacements,
+            "v3 host fold: capture skipped: host database file changed between readers",
+        );
     }
     private historyCoverage(sessionID: string, reader: V2StoreReader): FloorCoverage | undefined {
         if (!this.options.rendersHistory?.(sessionID)) return undefined;
@@ -371,6 +666,10 @@ export class NativeFoldReplay {
         served?: SessionContext,
         preferCapture = false,
     ): Promise<ReplayStateV3 | undefined> {
+        const source = reader.hostIdentity();
+        // Every caller passes the reader it will act on; memory read from
+        // another file is dropped before it can supply a floor or controls.
+        await this.fenceMemory(sessionID, source);
         const coverage = this.historyCoverage(sessionID, reader);
         const retained = this.tail(sessionID)?.replay;
         const controlsKnown = (replay: ReplayStateV3) =>
@@ -390,7 +689,7 @@ export class NativeFoldReplay {
         const saved = await this.readV3(sessionID);
         const durable =
             saved &&
-            saved.proof.sourceDigest === foldDigest(reader.hostIdentity()) &&
+            saved.proof.sourceDigest === foldDigest(source) &&
             (!cut || saved.proof.admissionID === cut.id) &&
             controlsKnown(saved.replay) &&
             validFloor(reader, sessionID, saved.replay.floor) &&
@@ -503,11 +802,12 @@ export class NativeFoldReplay {
         sessionID: string,
         replay: ReplayStateV3,
         reader: V2StoreReader,
+        sourceDigest: string,
     ): Promise<void> {
         const value: CapturedReplayV3 = {
             version: 3,
             sessionID,
-            sourceDigest: foldDigest(reader.hostIdentity()),
+            sourceDigest,
             through: reader.latestSequence(sessionID),
             replay,
         };
@@ -557,7 +857,9 @@ export class NativeFoldReplay {
         replay: ReplayStateV3,
         model: string,
         sourceSeq: number,
+        source: string,
     ): Promise<void> {
+        await this.fenceMemory(sessionID, source);
         const tail = this.tail(sessionID) ?? { model, sourceSeq };
         await this.storage.saveTail(sessionID, JSON.stringify({ ...tail, replay }), []);
         if (!this.storage.tail(sessionID))
@@ -566,6 +868,37 @@ export class NativeFoldReplay {
                 JSON.stringify({ model, sourceSeq, replay }),
                 [],
             );
+        // Record last: a save that pushes the session over its byte budget
+        // evicts it, and eviction forgets the recorded file with the state.
+        this.memorySources.set(sessionID, source);
+    }
+    /** Drop the session's in-memory capture state when it came from a different
+     * host database file than `source`, or when the file it came from is not
+     * known (an eviction between a write and its record). Both are lookups in
+     * memory with no I/O, so a file that is never exchanged pays nothing. */
+    private async fenceMemory(sessionID: string, source: string): Promise<void> {
+        const recorded = this.memorySources.get(sessionID);
+        if (recorded === source) return;
+        if (
+            recorded === undefined &&
+            !this.storage.holdsState(sessionID) &&
+            !this.metadata.has(sessionID)
+        )
+            return;
+        await this.discardCapture(sessionID);
+        this.reportCaptureReplacement(sessionID);
+    }
+    private async discardCapture(sessionID: string): Promise<void> {
+        if (this.stampMRU?.sessionID === sessionID) this.stampMRU = undefined;
+        const source = this.sources.get(sessionID);
+        const forgotten = this.storage.forget(sessionID);
+        // Keep the prior observation so the next managed pass can still detect
+        // the replacement and invalidate any older durable state as usual.
+        if (source !== undefined) {
+            this.sources.set(sessionID, source);
+            this.account(sessionID);
+        }
+        await forgotten;
     }
     async canFold(sessionID: string, reader: V2StoreReader): Promise<boolean> {
         if (this.options.protocol !== 3) {
@@ -725,6 +1058,7 @@ export class NativeFoldReplay {
             replay,
             `${draft.model.providerID}/${draft.model.id}`,
             cut.seq - 1,
+            reader.hostIdentity(),
         );
         return true;
     }
@@ -735,8 +1069,19 @@ export class NativeFoldReplay {
         // These rows were read earlier; a reader is opened only if one of them holds a
         // blob-backed attachment whose payload must be read from the host's store.
         let reader: V2StoreReader | undefined;
+        const open = () => {
+            const opened = this.openReader(sessionID);
+            // The rows came from the file the upgrade was staged on; a payload
+            // from another file must not be joined to them. This fails the
+            // upgrade input for this pass, as a failed blob read does.
+            if (foldDigest(opened.hostIdentity()) !== pending.value.proof.sourceDigest) {
+                opened.close();
+                throw new NativeReplayUnavailable("Host database file changed during upgrade");
+            }
+            return opened;
+        };
         const blobs = {
-            mediaBlob: (hash: string) => (reader ??= this.openReader(sessionID)).mediaBlob(hash),
+            mediaBlob: (hash: string) => (reader ??= open()).mediaBlob(hash),
         };
         try {
             return pending.rows
@@ -759,6 +1104,18 @@ export class NativeFoldReplay {
         const pending = this.legacyUpgrades.get(sessionID);
         const admissions = this.admissions;
         if (!pending || !admissions) return false;
+        // There is no reader here: the pending proof names the file the upgrade
+        // was staged from, so retained memory from any other file, or from a
+        // file no longer known, is dropped.
+        const recorded = this.memorySources.get(sessionID);
+        if (
+            recorded === undefined
+                ? this.storage.holdsState(sessionID) || this.metadata.has(sessionID)
+                : foldDigest(recorded) !== pending.value.proof.sourceDigest
+        ) {
+            await this.discardCapture(sessionID);
+            this.reportCaptureReplacement(sessionID);
+        }
         const replay = this.tail(sessionID)?.replay ?? pending.value.replay;
         if (replay.blocked) return false;
         const value: AdmissionV3 = {
@@ -772,6 +1129,7 @@ export class NativeFoldReplay {
             },
         };
         const payload = encodeAdmissionV3(value);
+        this.passRecords.delete(sessionID);
         await admissions.set(this.admissionKey(sessionID), {
             payload,
             digest: foldDigest(payload),
@@ -802,26 +1160,47 @@ export class NativeFoldReplay {
         return { row, rendered, submitted: row.data.summary ?? "" };
     }
 
-    async checkpointCovered(sessionID: string, checkpointID: string): Promise<void> {
+    async checkpointCovered(
+        sessionID: string,
+        checkpointID: string,
+        sourceIdentity: string,
+    ): Promise<void> {
         const admissions = this.admissions;
         if (!admissions) return;
+        // The tail read below must come from the same file as the pass's draft.
+        await this.fenceMemory(sessionID, sourceIdentity);
         const pending = this.legacyUpgrades.get(sessionID);
-        const value = (await this.readV3(sessionID)) ?? pending?.value;
+        // An admission saved from another host database file (a backup restored
+        // over the path, on an owner that never saw the old file) must not seed
+        // this file's replay tail. Treat it as absent, as the other admission
+        // readers do by comparing its source digest with the current file.
+        const sourceDigest = foldDigest(sourceIdentity);
+        const saved = await this.readV3(sessionID);
+        const value = saved?.proof.sourceDigest === sourceDigest ? saved : pending?.value;
         if (
-            value?.replay.floor.kind !== "host-checkpoint" ||
+            value?.proof.sourceDigest !== sourceDigest ||
+            value.replay.floor.kind !== "host-checkpoint" ||
             value.replay.floor.id !== checkpointID ||
             value.replay.withoutRecentContext
         )
             return;
         value.replay.withoutRecentContext = true;
         const payload = encodeAdmissionV3(value);
+        this.passRecords.delete(sessionID);
         if (!pending)
             await admissions.set(this.admissionKey(sessionID), {
                 payload,
                 digest: foldDigest(payload),
             });
         const tail = this.tail(sessionID);
-        if (tail) await this.retainReplay(sessionID, value.replay, tail.model, tail.sourceSeq);
+        if (tail)
+            await this.retainReplay(
+                sessionID,
+                value.replay,
+                tail.model,
+                tail.sourceSeq,
+                sourceIdentity,
+            );
     }
     private async removeAdmission(key: string): Promise<void> {
         if (this.admissions?.remove) await this.admissions.remove(key);
@@ -836,11 +1215,12 @@ export class NativeFoldReplay {
         reader: V2StoreReader,
     ): Promise<boolean> {
         if (this.options.protocol === 3) {
-            const saved = await this.readV3(sessionID);
+            const saved = await this.passRecord(sessionID, reader);
             if (!saved || !isLocalCheckpoint(cut) || cut.session_id !== sessionID) return false;
             const proof = saved.proof;
+            const source = reader.hostIdentity();
             if (
-                proof.sourceDigest !== foldDigest(reader.hostIdentity()) ||
+                proof.sourceDigest !== foldDigest(source) ||
                 proof.admissionID !== cut.id ||
                 proof.summaryDigest !== foldDigest(cut.data.summary ?? "")
             ) {
@@ -882,6 +1262,7 @@ export class NativeFoldReplay {
                     replay,
                     this.tail(sessionID)?.model ?? "",
                     cut.seq - 1,
+                    source,
                 );
                 return false;
             }
@@ -899,6 +1280,7 @@ export class NativeFoldReplay {
                 saved.replay,
                 this.tail(sessionID)?.model ?? "",
                 cut.seq - 1,
+                source,
             );
             if (
                 proof.historyDigest !==
@@ -912,6 +1294,7 @@ export class NativeFoldReplay {
                     saved.replay,
                     this.tail(sessionID)?.model ?? "",
                     cut.seq - 1,
+                    source,
                 );
                 return false;
             }
@@ -952,6 +1335,7 @@ export class NativeFoldReplay {
             if (snapshot.historyDigest !== historyDigest(reader, sessionID, cut.seq - 1)) {
                 this.staleHeads.add(sessionID);
                 this.invalidate(sessionID);
+                this.passRecords.delete(sessionID);
                 await this.removeAdmission(this.admissionKey(sessionID));
                 return false;
             }
@@ -980,6 +1364,8 @@ export class NativeFoldReplay {
         if (JSON.stringify(current) !== JSON.stringify(pending.original)) return false;
         const reader = this.openReader(sessionID);
         try {
+            // A retained replay from another file must not replace the pending one.
+            await this.fenceMemory(sessionID, reader.hostIdentity());
             const cut = reader.latestCompaction(sessionID);
             const proof = pending.original.proof;
             const replay = this.tail(sessionID)?.replay ?? pending.replay;
@@ -1009,6 +1395,7 @@ export class NativeFoldReplay {
                 },
             };
             const payload = encodeAdmissionV3(value);
+            this.passRecords.delete(sessionID);
             await admissions.set(this.admissionKey(sessionID), {
                 payload,
                 digest: foldDigest(payload),
@@ -1033,7 +1420,7 @@ export class NativeFoldReplay {
         reader: V2StoreReader,
     ): Promise<"native" | "legacy" | undefined> {
         if (this.options.protocol === 3) {
-            const saved = await this.readV3(sessionID);
+            const saved = await this.passRecord(sessionID, reader);
             if (!saved) return "legacy";
             if (saved.proof.admissionID !== cut.id) return "legacy";
             return saved.proof.sourceDigest === foldDigest(reader.hostIdentity()) &&
@@ -1330,6 +1717,8 @@ export class NativeFoldReplay {
     async capture(
         draft: SessionContext,
         native: readonly V2Message[],
+        /** `hostIdentity()` of the reader the draft was built from, taken while it was open. */
+        draftSourceIdentity: string,
         boundary?: { id: string; summary: string },
         restoredFirstRow?: string,
     ): Promise<void> {
@@ -1337,11 +1726,31 @@ export class NativeFoldReplay {
         // cannot undo that transform or turn a usable request into an interruption.
         const release = this.storage.hold(draft.sessionID);
         let replay: ReplayStateV3 | undefined;
+        let capturedIdentity: string | undefined;
         let sourceSeq = -1;
         try {
             rememberHostMedia(native);
             const reader = this.openReader(draft.sessionID);
             try {
+                capturedIdentity = reader.hostIdentity();
+                // The saved record takes its reasoning controls from the draft and
+                // their row coordinates from this reader. The draft was read through
+                // the context pass's own reader, opened long before this one, so a
+                // database file restored over the host's path in between would pair
+                // one file's controls with the other's rows. Compare before anything
+                // from this reader is kept; skipping leaves the served request as is.
+                if (capturedIdentity !== draftSourceIdentity) {
+                    // The file changed under the pass, so whatever an earlier
+                    // capture left in memory belongs to the old file too. Drop it
+                    // now rather than leave it for a fold or replay on the new one.
+                    await this.discardCapture(draft.sessionID);
+                    this.reportCaptureReplacement(draft.sessionID);
+                    return;
+                }
+                await this.fenceMemory(draft.sessionID, capturedIdentity);
+                // Recorded before the writes for a capture that fails part way,
+                // and again after them in case a write evicted the session.
+                this.memorySources.set(draft.sessionID, capturedIdentity);
                 if (this.options.protocol === 3) {
                     replay = await this.floorState(draft.sessionID, reader, boundary, draft);
                     if (!replay && restoredFirstRow) {
@@ -1412,6 +1821,7 @@ export class NativeFoldReplay {
                 };
                 await this.storage.saveTail(draft.sessionID, JSON.stringify(tail), rows);
                 this.storage.truncate(draft.sessionID, through);
+                this.memorySources.set(draft.sessionID, capturedIdentity);
                 this.loaded.set(draft.sessionID, through);
                 this.unavailable.delete(draft.sessionID);
                 this.changed.delete(draft.sessionID);
@@ -1438,12 +1848,23 @@ export class NativeFoldReplay {
                 replay,
                 `${draft.model.providerID}/${draft.model.id}`,
                 sourceSeq,
+                // The first lease matched the draft's file to get this far.
+                draftSourceIdentity,
             );
             const reader = this.openReader(draft.sessionID);
             try {
+                // Read MAX(seq) after retention as before, so a same-file append
+                // still counts. Keeping the first lease would hide a replacement.
+                const identity = reader.hostIdentity();
+                if (identity !== capturedIdentity) {
+                    await this.discardCapture(draft.sessionID);
+                    this.reportCaptureReplacement(draft.sessionID);
+                    return;
+                }
+                const sourceDigest = foldDigest(identity);
                 // Control provenance is small and durable, independent of the
                 // optional transcript cache's capacity and eviction callbacks.
-                await this.saveCapturedReplay(draft.sessionID, replay, reader);
+                await this.saveCapturedReplay(draft.sessionID, replay, reader, sourceDigest);
                 const saved = await this.readV3(draft.sessionID);
                 const cut = reader.latestCompaction(draft.sessionID);
                 if (
@@ -1460,10 +1881,26 @@ export class NativeFoldReplay {
                     ((boundary && this.servedBaseline(draft) === boundary.summary) ||
                         (replay.floor.kind === "start" && restoredFirstRow === replay.floor.id))
                 ) {
+                    if (saved.proof.sourceDigest !== sourceDigest) {
+                        this.reportOnce(
+                            draft.sessionID,
+                            this.reportedForeignRefreshes,
+                            "v3 host fold: admission refresh skipped: admission belongs to a different host database file",
+                        );
+                        return;
+                    }
+                    const coveredThrough = Math.min(replay.floor.after, cut.seq - 1);
                     const value: AdmissionV3 = {
                         ...saved,
                         replay: {
                             ...replay,
+                            // Advancing the conversation floor does not retire a
+                            // notice that this pass still served. Restore the rows
+                            // the new floor hides until a permitted pass omits them.
+                            ...(this.options.deferCoveredInstructionRetirement?.() &&
+                            coveredThrough >= 0
+                                ? { reclaimCoveredInstructionsThrough: coveredThrough }
+                                : {}),
                             controls: controlsThrough(
                                 replay.controls,
                                 reader,
@@ -1482,6 +1919,16 @@ export class NativeFoldReplay {
                         },
                     };
                     const payload = encodeAdmissionV3(value);
+                    // The refreshed record carries the covered-row coordinate;
+                    // what a record without it left out must outlive it.
+                    if (!this.rememberLegacyLeftOut(draft.sessionID, saved, reader)) {
+                        this.report(
+                            draft.sessionID,
+                            "admission refresh skipped: the instruction rows an older checkpoint record left out could not be recorded",
+                        );
+                        return;
+                    }
+                    this.passRecords.delete(draft.sessionID);
                     await this.admissions?.set(this.admissionKey(draft.sessionID), {
                         payload,
                         digest: foldDigest(payload),
@@ -1517,6 +1964,10 @@ export class NativeFoldReplay {
     private async supplyHeld(args: SupplyArgs): Promise<boolean> {
         const { draft, reader, summary } = args;
         const stored = args.checkpointText ?? summary;
+        // The fold below reuses the retained replay, rows and tail; they must
+        // come from the file this reader opened.
+        const source = reader.hostIdentity();
+        await this.fenceMemory(draft.sessionID, source);
         if (this.options.protocol === 3) {
             if (this.unprovenControls.has(draft.sessionID)) return false;
             if (
@@ -1531,6 +1982,17 @@ export class NativeFoldReplay {
             if (!running || !replay || replay.blocked) {
                 this.report(draft.sessionID, "fold refused: no usable host checkpoint boundary");
                 return false;
+            }
+            if (this.options.deferCoveredInstructionRetirement?.() && replay.floor.after >= 0) {
+                // Keep the covered rows until the request can drop them and any
+                // provider-signed reasoning whose signature covers those bytes.
+                replay = {
+                    ...replay,
+                    reclaimCoveredInstructionsThrough: Math.min(
+                        replay.floor.after,
+                        running.seq - 1,
+                    ),
+                };
             }
             const liveRetired = retiredLiveInstructionIDs(this.storage.db, draft.sessionID);
             const absentRetired =
@@ -1565,6 +2027,23 @@ export class NativeFoldReplay {
                         ...new Set([...(replay.retiredInstructionIDs ?? []), ...absentRetired]),
                     ],
                 };
+            // The record written below replaces the stored one. When that is a
+            // record without the covered-row coordinate, what it leaves out of
+            // the request must outlive it, or the next request could bring
+            // those rows back; without that, keep the stored record.
+            if (
+                !this.rememberLegacyLeftOut(
+                    draft.sessionID,
+                    await this.readV3(draft.sessionID),
+                    reader,
+                )
+            ) {
+                this.report(
+                    draft.sessionID,
+                    "fold refused: the instruction rows an older checkpoint record left out could not be recorded",
+                );
+                return false;
+            }
             const model = `${draft.model.providerID}/${draft.model.id}`;
             if (!args.manual && this.tail(draft.sessionID)?.model !== model)
                 this.storage.replaceRows(
@@ -1578,6 +2057,7 @@ export class NativeFoldReplay {
                     replay,
                     model,
                     reader.latestSequence(draft.sessionID),
+                    source,
                 );
             if (!args.manual)
                 await this.storage.supply(
@@ -1622,6 +2102,7 @@ export class NativeFoldReplay {
                 };
                 const capturedPayload = JSON.stringify(capture);
                 let written = 0;
+                this.passRecords.delete(draft.sessionID);
                 try {
                     for (const [index, key] of keys.entries()) {
                         const data = index === 0 ? capturedPayload : payload;
@@ -1647,7 +2128,7 @@ export class NativeFoldReplay {
                 this.invalidate(draft.sessionID);
                 this.cancelLegacyUpgrade(draft.sessionID);
                 this.cancelEditedAdmission(draft.sessionID);
-                await this.retainReplay(draft.sessionID, replay, model, running.seq - 1);
+                await this.retainReplay(draft.sessionID, replay, model, running.seq - 1, source);
                 await this.storage.supply(
                     draft.sessionID,
                     running.id,
@@ -1660,6 +2141,7 @@ export class NativeFoldReplay {
                 );
                 return true;
             }
+            this.passRecords.delete(draft.sessionID);
             await this.admissions?.set(this.admissionKey(draft.sessionID), {
                 payload,
                 digest: foldDigest(payload),
@@ -1694,6 +2176,7 @@ export class NativeFoldReplay {
             }),
             records,
         );
+        this.memorySources.set(draft.sessionID, source);
         this.dirty.delete(draft.sessionID);
         this.metadata.delete(draft.sessionID);
         this.metadataThrough.delete(draft.sessionID);
@@ -1718,6 +2201,7 @@ export class NativeFoldReplay {
                 ),
             };
             const payload = JSON.stringify(provenance);
+            this.passRecords.delete(draft.sessionID);
             await this.admissions.set(this.admissionKey(draft.sessionID), {
                 payload,
                 digest: foldDigest(payload),
@@ -1730,19 +2214,28 @@ export class NativeFoldReplay {
         sessionID: string,
         cut: StoreRow<"compaction">,
         model: string,
+        /** `hostIdentity()` of the context pass's reader that read `cut`. */
+        passSource: string,
         options: {
             bounded?: boolean;
             after?: number;
             retiredInstructionThrough?: number;
             retiredInstructionIDs?: string[];
+            onRestoredAfterSummary?: (id: string) => void;
         } = {},
     ): Promise<V2Message[] | undefined> {
         let replay: ReplayStateV3 | undefined;
         let controls: ReplayStateV3["controls"] = [];
         let after: number | undefined;
+        // `cut` came from the pass's reader. Memory, rows and the floor must come
+        // from that same file, so memory from another one is dropped first and a
+        // reader that opens on another file reads nothing into the request.
+        await this.fenceMemory(sessionID, passSource);
         if (this.options.protocol === 3) {
             const reader = this.openReader(sessionID);
             try {
+                if (reader.hostIdentity() !== passSource)
+                    throw new NativeReplayUnavailable("Host database file changed during restore");
                 replay = await this.floorState(sessionID, reader);
                 if (replay) {
                     controls = controlsThrough(replay.controls, reader, sessionID, cut.seq - 1);
@@ -1766,7 +2259,7 @@ export class NativeFoldReplay {
         const release = this.storage.hold(sessionID);
         let result: V2Message[] | undefined;
         try {
-            result = await this.restoreHeld(sessionID, cut, model, options);
+            result = await this.restoreHeld(sessionID, cut, model, options, passSource);
         } finally {
             try {
                 this.account(sessionID);
@@ -1775,7 +2268,14 @@ export class NativeFoldReplay {
             }
         }
         if (replay) {
-            await this.retainReplay(sessionID, replay, model, cut.seq - 1);
+            await this.retainReplay(sessionID, replay, model, cut.seq - 1, passSource);
+            if (
+                result &&
+                replay.floor.kind === "summary" &&
+                after === replay.floor.seq &&
+                after < cut.seq
+            )
+                options.onRestoredAfterSummary?.(replay.floor.id);
             return result && insertControls(result, controls, nativeRowID);
         }
         return result;
@@ -1790,8 +2290,22 @@ export class NativeFoldReplay {
             retiredInstructionThrough?: number;
             retiredInstructionIDs?: string[];
         },
+        /** The pass's file, which `restore` already checked the memory against. */
+        expected: string,
     ): Promise<V2Message[] | undefined> {
         if (!isLocalCheckpoint(cut)) return undefined;
+        // Rows read here join the in-memory rows of one file. A reader on another
+        // file (exchanged since restore checked) refuses this cached restore; the
+        // caller then rebuilds from the host store, which drops the stale memory.
+        const open = () => {
+            const opened = this.openReader(sessionID);
+            if (opened.hostIdentity() !== expected) {
+                opened.close();
+                throw new NativeReplayUnavailable("Host database file changed during restore");
+            }
+            this.memorySources.set(sessionID, expected);
+            return opened;
+        };
         const resolvedModel = {
             providerID: model.slice(0, model.indexOf("/")),
             id: model.slice(model.indexOf("/") + 1),
@@ -1819,7 +2333,7 @@ export class NativeFoldReplay {
                 if (max.id <= (state.cachedM0MaxMutationId ?? 0) && boundary) {
                     after =
                         this.storage.sequenceForID(sessionID, boundary) ??
-                        (reader = this.openReader(sessionID)).sequenceForId(sessionID, boundary) ??
+                        (reader = open()).sequenceForId(sessionID, boundary) ??
                         -1;
                 }
             }
@@ -1832,7 +2346,7 @@ export class NativeFoldReplay {
                     this.options.rendersHistory?.(sessionID) &&
                     (this.metadataAfter.get(sessionID) ?? -1) > after)
             ) {
-                reader ??= this.openReader(sessionID);
+                reader ??= open();
                 metadata = reader
                     .rowStampsThrough(
                         sessionID,
@@ -1857,7 +2371,7 @@ export class NativeFoldReplay {
                     required.map((row) => row.id),
                 )
             ) {
-                const source = (reader ??= this.openReader(sessionID));
+                const source = (reader ??= open());
                 const fresh = source.range(sessionID, after, through).filter(conversational);
                 const records = fresh.map((row) =>
                     this.record(row, this.rendered(row, resolvedModel, source)),
@@ -1905,9 +2419,17 @@ export class NativeFoldReplay {
         sessionID: string,
         cut: StoreRow<"compaction">,
         model: SessionContext["model"],
+        /** `hostIdentity()` of the context pass's reader that read `cut`. */
+        passSource: string,
+        onRestoredAfterSummary?: (id: string) => void,
     ): Promise<V2Message[]> {
         const reader = this.openReader(sessionID);
         try {
+            // Rows from another file must not be joined to this pass's draft. The
+            // caller refuses the turn as for a missing boundary; the next pass
+            // observes the new file and rebuilds.
+            if (reader.hostIdentity() !== passSource)
+                throw new NativeReplayUnavailable("Host checkpoint replay boundary is unavailable");
             const replay =
                 this.options.protocol === 3 ? await this.floorState(sessionID, reader) : undefined;
             if (this.options.protocol === 3 && !replay) {
@@ -1927,6 +2449,8 @@ export class NativeFoldReplay {
                     for (const message of messages) bindNativeRowID(message, row.id, row.seq);
                     return messages;
                 });
+            if (replay?.floor.kind === "summary" && after === replay.floor.seq && after < cut.seq)
+                onRestoredAfterSummary?.(replay.floor.id);
             return replay
                 ? insertControls(
                       messages,
@@ -1946,6 +2470,7 @@ export class NativeFoldReplay {
     }
     private clear(sessionID: string): void {
         this.sources.delete(sessionID);
+        this.memorySources.delete(sessionID);
         this.metadata.delete(sessionID);
         this.metadataThrough.delete(sessionID);
         this.metadataAfter.delete(sessionID);
@@ -1955,12 +2480,16 @@ export class NativeFoldReplay {
         this.dirty.delete(sessionID);
         this.changed.delete(sessionID);
         this.staleHeads.delete(sessionID);
+        this.passRecords.delete(sessionID);
     }
     async forget(sessionID: string): Promise<void> {
         if (this.stampMRU?.sessionID === sessionID) this.stampMRU = undefined;
         this.unprovenControls.delete(sessionID);
+        this.reportedCaptureReplacements.delete(sessionID);
+        this.reportedForeignRefreshes.delete(sessionID);
         this.cancelLegacyUpgrade(sessionID);
         this.cancelEditedAdmission(sessionID);
+        this.cancelPassLeftOut(sessionID);
         // The session id locates the v2 key and matching legacy keys without any
         // prior source observation. Real hosts remove rows instead of leaving tombstones.
         if (this.admissions) await forgetNativeFoldProvenance(this.admissions, sessionID);

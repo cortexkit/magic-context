@@ -231,9 +231,8 @@ test("malformed project config retains last good values and deduplicates the war
                 dreamer: {
                     opencode: { model: "user/model" },
                     tasks: { verify: { schedule: "0 3 * * *" } },
-                    prompt: "trusted",
                 },
-                historian: { opencode: { model: "user/historian" } },
+                historian: { opencode: { model: "user/historian" }, prompt: "trusted" },
             }),
         );
         writeFileSync(
@@ -242,9 +241,8 @@ test("malformed project config retains last good values and deduplicates the war
                 dreamer: {
                     opencode: { model: "project/model" },
                     tasks: { verify: { schedule: "1 3 * * *" } },
-                    prompt: "untrusted",
                 },
-                historian: { opencode: { model: "project/historian" } },
+                historian: { opencode: { model: "project/historian" }, prompt: "untrusted" },
             }),
         );
         const load = () => loadPluginConfigDetailed(directory, false).config;
@@ -253,7 +251,7 @@ test("malformed project config retains last good values and deduplicates the war
         );
         const first = reader.poll();
         expect(first.effective.dreamer?.opencode?.model).toBe("project/model");
-        expect(first.effective.dreamer?.prompt).toBe("trusted");
+        expect(first.effective.historian?.prompt).toBe("trusted");
         expect(resolveHistorianModel(first.effective, "opencode").primary?.model).toBe(
             "user/historian",
         );
@@ -269,16 +267,18 @@ test("malformed project config retains last good values and deduplicates the war
                 dreamer: {
                     opencode: { model: "project/new-model" },
                     tasks: { verify: { schedule: "2 3 * * *" } },
+                },
+                historian: {
+                    opencode: { model: "project/new-historian" },
                     prompt: "still-untrusted",
                 },
-                historian: { opencode: { model: "project/new-historian" } },
             }),
         );
         const second = reader.poll();
         expect(second.generation).toBe(2);
         expect(second.effective.dreamer?.opencode?.model).toBe("project/new-model");
         expect(second.effective.dreamer?.tasks?.verify.schedule).toBe("2 3 * * *");
-        expect(second.effective.dreamer?.prompt).toBe("trusted");
+        expect(second.effective.historian?.prompt).toBe("trusted");
         expect(resolveHistorianModel(second.effective, "opencode").primary?.model).toBe(
             "user/historian",
         );

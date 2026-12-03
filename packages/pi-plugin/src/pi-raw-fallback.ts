@@ -451,6 +451,7 @@ export function assertPiRawFallbackFits(
 	cause: unknown,
 	observed?: PiFitEnvelope,
 	servedMeasuredPrefix?: PiMeasuredPrefixFit,
+	onRefusal?: (reason: string) => void,
 ): void {
 	const messages = piSentMessages(servedMessages, observed);
 	const measuredPrefix = piSentMeasuredPrefix(servedMeasuredPrefix, observed);
@@ -465,6 +466,7 @@ export function assertPiRawFallbackFits(
 		(observed.envelopeBytes !== undefined &&
 			(!Number.isFinite(observed.envelopeBytes) || observed.envelopeBytes < 0))
 	) {
+		onRefusal?.("request sizes are incomplete");
 		log("raw_fallback_refused completeness=partial");
 		throw piFallbackRefusal("fallback-metadata-incomplete", cause);
 	}
@@ -503,6 +505,11 @@ export function assertPiRawFallbackFits(
 	}
 	const proxyTokens = baseInputTokens + Math.ceil(bytes / 4);
 	if (serializationFailed || proxyTokens > contextLimit) {
+		onRefusal?.(
+			serializationFailed
+				? "request could not be serialized"
+				: "request exceeds the context window",
+		);
 		log(
 			`raw_fallback_over_context_limit proxy_bytes=${bytes} proxy_tokens=${proxyTokens} limit=${contextLimit} early_abort=true serialization_failed=${serializationFailed}`,
 		);
@@ -539,6 +546,7 @@ export function assertPiRawFallbackFits(
 	});
 	const raw = tokenizePiMessages([...pricedMessages]);
 	if (!hasTokenizerForFit()) {
+		onRefusal?.("exact tokenizer is unavailable");
 		log("raw_fallback_refused completeness=partial tokenizer=unavailable");
 		throw piFallbackRefusal("fallback-tokenizer-unavailable", cause);
 	}
@@ -556,14 +564,17 @@ export function assertPiRawFallbackFits(
 	// Name the actual reason for refusing: a message this count cannot price
 	// is not a request over the limit.
 	if (!complete) {
+		onRefusal?.("some messages could not be counted");
 		log("raw_fallback_refused completeness=partial messages=unpriceable");
 		throw piFallbackRefusal("fallback-messages-incomplete", cause);
 	}
 	if (!Number.isFinite(tokens) || tokens <= 0) {
+		onRefusal?.("request token count is unusable");
 		log(`raw_fallback_refused count=unusable tokens=${tokens}`);
 		throw piFallbackRefusal("fallback-over-context-limit", cause);
 	}
 	if (tokens > contextLimit) {
+		onRefusal?.("request exceeds the context window");
 		log(
 			`raw_fallback_over_context_limit tokens=${Math.ceil(tokens)} limit=${contextLimit} proxy_bytes=${bytes} proxy_tokens=${proxyTokens}`,
 		);

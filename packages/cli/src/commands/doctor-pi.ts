@@ -77,6 +77,7 @@ import {
     type GhCommandResult,
     submitGithubIssue,
 } from "../lib/github-issue";
+import { checkHostSqliteRuntimes } from "../lib/host-sqlite-runtime";
 import { formatLogFileInspection, inspectMagicContextLogs, readLogLines } from "../lib/log-lines";
 import { bundleIssueReport } from "../lib/logs-pi";
 import { isOpenCodePluginDistTag } from "../lib/opencode-plugin-cache";
@@ -101,6 +102,7 @@ import {
     isPiMagicContextPackageEntry,
     localPiMagicContextPackageDir as resolveLocalPiMagicContextPackageDir,
 } from "../lib/pi-package-entry";
+import { findPiTokenizerIssues } from "../lib/pi-tokenizer-doctor";
 import { type PromptIO, promptIO } from "../lib/prompts";
 import { sanitizeDiagnosticEndpoint, sanitizeDiagnosticText } from "../lib/redaction";
 import { rerankConfigSummary } from "../lib/rerank-summary";
@@ -438,6 +440,8 @@ function classifyEmbeddingOutcome(outcome: EmbeddingProbeOutcome): CheckResult {
                 status: "pass",
                 message: `Embedding endpoint OK (${outcome.status}, ${outcome.dimensions ?? "?"}-dim vectors)`,
             };
+        case "invalid_envelope":
+            return { status: "fail", message: outcome.message };
         case "dimensions_mismatch":
             return {
                 status: "fail",
@@ -740,6 +744,14 @@ async function runHealthChecks(options: {
         }
     }
 
+    const pluginDirs = piPluginInstalled ? piPluginDirCandidates(packages, options.cwd) : [];
+    for (const finding of findPiTokenizerIssues(pluginDirs, {
+        cwd: options.cwd,
+        executablePath: pi?.path,
+        harness: "pi",
+    }))
+        add(results, finding.status, finding.message);
+
     const userConfigPath = getPiUserConfigPath();
     const projectPath = projectConfigPath(options.cwd);
     for (const [label, path, required] of [
@@ -1033,7 +1045,7 @@ async function runHealthChecks(options: {
         let firstFallback: ReturnType<typeof checkLocalEmbeddingRuntimeByResolution> | null = null;
         const brokenWarnings: string[] = [];
         let runtimeUnverifiedReason = "no installed plugin tree found to inspect";
-        for (const pluginDir of piPluginDirCandidates(packages, options.cwd)) {
+        for (const pluginDir of pluginDirs) {
             const runtime = checkLocalEmbeddingRuntimeByResolution(
                 pluginDir,
                 process.platform,
@@ -1148,6 +1160,13 @@ async function runHealthChecks(options: {
         }
 
         const logFiles = inspectMagicContextLogs("pi");
+        if (pi) {
+            for (const result of checkHostSqliteRuntimes([
+                { harness: "pi", binaryPath: pi.path, files: logFiles },
+            ])) {
+                add(results, result.status, result.message);
+            }
+        }
         const existingLogFiles = logFiles.filter((file) => file.exists);
         if (existingLogFiles.length === 0) {
             add(

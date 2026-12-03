@@ -1,0 +1,333 @@
+{
+  "alerts": [
+    {
+      "analyzer": "bun packages/plugin/scripts/analyze-cache-busts.ts --session 'synthetic-rewrite-causes' --source astrocyte --runner-data-dir 'fixture-root' --since '2096-10-02T07:06:30.100Z'",
+      "at": 4000000050100,
+      "class": "unexplained",
+      "detail": "session=synthetic-rewrite-causes; harness=pi; runner=pi; model=model; UTC=2096-10-02T07:07:30.100Z; read=0; written=100000; previous_total=100000; class=unexplained; idle=0.0; previous_step=2096-10-02T07:07:30.000Z; cause=unexplained (astrocyte); no account, model, expiry, tools, system, view or signed-floor change; also_unexplained_last_10m=0",
+      "id": "runner-step:pi:cause-unexplained",
+      "rewrittenTokens": 100000,
+      "session": "synthetic-rewrite-causes",
+      "urgency": "high"
+    }
+  ],
+  "analyzer": [
+    "time(UTC) | harness | model | read | written | previous total | class | idle / previous step | evidence | feed verdict",
+    "2096-10-02T07:06:40.000Z | pi | model | 100000 | 0 | — | BASE (no earlier metered step in 24-hour feed) | idle=—; previous_step=— | BASE (no earlier metered step in 24-hour feed) | cold_start",
+    "2096-10-02T07:06:40.100Z | pi | model | 0 | 100000 | 100000 | scope_changed | idle=0.0; previous_step=2096-10-02T07:06:40.000Z | cause=account_or_model_changed (astrocyte); account aaaaaaaa→bbbbbbbb | full_bust",
+    "2096-10-02T07:06:50.000Z | pi | model | 100000 | 0 | 100000 | healthy | idle=0.2; previous_step=2096-10-02T07:06:40.100Z | cache read covers the previous read + write minus 64 | stable",
+    "2096-10-02T07:06:52.000Z | pi | model | 0 | 100000 | 100000 | expired | idle=0.0; previous_step=2096-10-02T07:06:50.000Z | cause=cache_expired (astrocyte); 1990ms from the previous request's finish to this one's start exceeds its cache lifetime 1000ms | full_bust",
+    "2096-10-02T07:07:00.000Z | pi | model | 100000 | 0 | 100000 | healthy | idle=0.1; previous_step=2096-10-02T07:06:52.000Z | cache read covers the previous read + write minus 64 | stable",
+    "2096-10-02T07:07:00.100Z | pi | model | 0 | 100000 | 100000 | plan_changed | idle=0.0; previous_step=2096-10-02T07:07:00.000Z | cause=tools_or_system_changed (astrocyte); tools digest changed | full_bust",
+    "2096-10-02T07:07:10.000Z | pi | model | 100000 | 0 | 100000 | healthy | idle=0.2; previous_step=2096-10-02T07:07:00.100Z | cache read covers the previous read + write minus 64 | stable",
+    "2096-10-02T07:07:10.100Z | pi | model | 0 | 100000 | 100000 | view | idle=0.0; previous_step=2096-10-02T07:07:10.000Z | cause=view_changed (astrocyte); view 1→2; no acceptance of view 2 in the module log | full_bust",
+    "2096-10-02T07:07:20.000Z | pi | model | 100000 | 0 | 100000 | healthy | idle=0.2; previous_step=2096-10-02T07:07:10.100Z | cache read covers the previous read + write minus 64 | stable",
+    "2096-10-02T07:07:20.100Z | pi | model | 0 | 100000 | 100000 | plan_changed | idle=0.0; previous_step=2096-10-02T07:07:20.000Z | cause=signed_floor_moved (astrocyte); signed floor floor-1→floor-2 | full_bust",
+    "2096-10-02T07:07:30.000Z | pi | model | 100000 | 0 | 100000 | healthy | idle=0.2; previous_step=2096-10-02T07:07:20.100Z | cache read covers the previous read + write minus 64 | stable",
+    "2096-10-02T07:07:30.100Z | pi | model | 0 | 100000 | 100000 | unexplained | idle=0.0; previous_step=2096-10-02T07:07:30.000Z | cause=unexplained (astrocyte); no account, model, expiry, tools, system, view or signed-floor change | full_bust",
+    "2096-10-02T07:07:40.000Z | pi | model | 100000 | 0 | 100000 | healthy | idle=0.2; previous_step=2096-10-02T07:07:30.100Z | cache read covers the previous read + write minus 64 | stable",
+    "2096-10-02T07:07:40.100Z | pi | model | 100000 | 0 | 100000 | healthy | idle=0.0; previous_step=2096-10-02T07:07:40.000Z | cache read covers the previous read + write minus 64 | stable",
+    "14 step row(s), 6 short read(s); source=astrocyte, at most 24h of history; no request bytes; account, completion, keep-warm, view, tool and system facts only where the runner sends them."
+  ],
+  "logs": [
+    {
+      "astrocyteClass": "scope_changed",
+      "at": 4000000000100,
+      "cause": "account_or_model_changed",
+      "harness": "pi",
+      "kind": "runner_cause_disagreement",
+      "logClass": "unexplained",
+      "session": "synthetic-rewrite-causes",
+      "step": "cause-account_or_model_changed"
+    },
+    {
+      "astrocyteClass": "expired",
+      "at": 4000000012000,
+      "cause": "cache_expired",
+      "harness": "pi",
+      "kind": "runner_cause_disagreement",
+      "logClass": "unexplained",
+      "session": "synthetic-rewrite-causes",
+      "step": "cause-cache_expired"
+    },
+    {
+      "astrocyteClass": "plan_changed",
+      "at": 4000000020100,
+      "cause": "tools_or_system_changed",
+      "harness": "pi",
+      "kind": "runner_cause_disagreement",
+      "logClass": "unexplained",
+      "session": "synthetic-rewrite-causes",
+      "step": "cause-tools_or_system_changed"
+    },
+    {
+      "astrocyteClass": "view",
+      "at": 4000000030100,
+      "cause": "view_changed",
+      "harness": "pi",
+      "kind": "runner_cause_disagreement",
+      "logClass": "unexplained",
+      "session": "synthetic-rewrite-causes",
+      "step": "cause-view_changed"
+    },
+    {
+      "astrocyteClass": "plan_changed",
+      "at": 4000000040100,
+      "cause": "signed_floor_moved",
+      "harness": "pi",
+      "kind": "runner_cause_disagreement",
+      "logClass": "unexplained",
+      "session": "synthetic-rewrite-causes",
+      "step": "cause-signed_floor_moved"
+    }
+  ],
+  "observations": [
+    [
+      "cause-account_or_model_changed",
+      {
+        "afterRestart": false,
+        "at": 4000000000100,
+        "cause": "account_or_model_changed",
+        "class": "scope_changed",
+        "evidence": "cause=account_or_model_changed (astrocyte); account aaaaaaaa→bbbbbbbb",
+        "feedVerdict": "full_bust",
+        "healthy": false,
+        "idleGapMs": 100,
+        "model": "model",
+        "previousStepAt": 4000000000000,
+        "previousTotal": 100000,
+        "read": 0,
+        "rewrittenTokens": 100000,
+        "step": "cause-account_or_model_changed",
+        "written": 100000
+      }
+    ],
+    [
+      "baseline-1",
+      {
+        "afterRestart": false,
+        "at": 4000000010000,
+        "evidence": "cache read covers the previous read + write minus 64",
+        "feedVerdict": "stable",
+        "healthy": true,
+        "idleGapMs": 9900,
+        "model": "model",
+        "previousStepAt": 4000000000100,
+        "previousTotal": 100000,
+        "read": 100000,
+        "rewrittenTokens": 0,
+        "step": "baseline-1",
+        "written": 0
+      }
+    ],
+    [
+      "cause-cache_expired",
+      {
+        "afterRestart": false,
+        "at": 4000000012000,
+        "cause": "cache_expired",
+        "class": "expired",
+        "evidence": "cause=cache_expired (astrocyte); 1990ms from the previous request's finish to this one's start exceeds its cache lifetime 1000ms",
+        "feedVerdict": "full_bust",
+        "healthy": false,
+        "idleGapMs": 2000,
+        "model": "model",
+        "previousStepAt": 4000000010000,
+        "previousTotal": 100000,
+        "read": 0,
+        "rewrittenTokens": 100000,
+        "step": "cause-cache_expired",
+        "written": 100000
+      }
+    ],
+    [
+      "baseline-2",
+      {
+        "afterRestart": false,
+        "at": 4000000020000,
+        "evidence": "cache read covers the previous read + write minus 64",
+        "feedVerdict": "stable",
+        "healthy": true,
+        "idleGapMs": 8000,
+        "model": "model",
+        "previousStepAt": 4000000012000,
+        "previousTotal": 100000,
+        "read": 100000,
+        "rewrittenTokens": 0,
+        "step": "baseline-2",
+        "written": 0
+      }
+    ],
+    [
+      "cause-tools_or_system_changed",
+      {
+        "afterRestart": false,
+        "at": 4000000020100,
+        "cause": "tools_or_system_changed",
+        "class": "plan_changed",
+        "evidence": "cause=tools_or_system_changed (astrocyte); tools digest changed",
+        "feedVerdict": "full_bust",
+        "healthy": false,
+        "idleGapMs": 100,
+        "model": "model",
+        "previousStepAt": 4000000020000,
+        "previousTotal": 100000,
+        "read": 0,
+        "rewrittenTokens": 100000,
+        "step": "cause-tools_or_system_changed",
+        "written": 100000
+      }
+    ],
+    [
+      "baseline-3",
+      {
+        "afterRestart": false,
+        "at": 4000000030000,
+        "evidence": "cache read covers the previous read + write minus 64",
+        "feedVerdict": "stable",
+        "healthy": true,
+        "idleGapMs": 9900,
+        "model": "model",
+        "previousStepAt": 4000000020100,
+        "previousTotal": 100000,
+        "read": 100000,
+        "rewrittenTokens": 0,
+        "step": "baseline-3",
+        "written": 0
+      }
+    ],
+    [
+      "cause-view_changed",
+      {
+        "afterRestart": false,
+        "at": 4000000030100,
+        "cause": "view_changed",
+        "class": "view",
+        "evidence": "cause=view_changed (astrocyte); view 1→2; no acceptance of view 2 in the module log",
+        "feedVerdict": "full_bust",
+        "healthy": false,
+        "idleGapMs": 100,
+        "model": "model",
+        "previousStepAt": 4000000030000,
+        "previousTotal": 100000,
+        "read": 0,
+        "rewrittenTokens": 100000,
+        "step": "cause-view_changed",
+        "viewVersion": 2,
+        "written": 100000
+      }
+    ],
+    [
+      "baseline-4",
+      {
+        "afterRestart": false,
+        "at": 4000000040000,
+        "evidence": "cache read covers the previous read + write minus 64",
+        "feedVerdict": "stable",
+        "healthy": true,
+        "idleGapMs": 9900,
+        "model": "model",
+        "previousStepAt": 4000000030100,
+        "previousTotal": 100000,
+        "read": 100000,
+        "rewrittenTokens": 0,
+        "step": "baseline-4",
+        "written": 0
+      }
+    ],
+    [
+      "cause-signed_floor_moved",
+      {
+        "afterRestart": false,
+        "at": 4000000040100,
+        "cause": "signed_floor_moved",
+        "class": "plan_changed",
+        "evidence": "cause=signed_floor_moved (astrocyte); signed floor floor-1→floor-2",
+        "feedVerdict": "full_bust",
+        "healthy": false,
+        "idleGapMs": 100,
+        "model": "model",
+        "previousStepAt": 4000000040000,
+        "previousTotal": 100000,
+        "read": 0,
+        "rewrittenTokens": 100000,
+        "step": "cause-signed_floor_moved",
+        "written": 100000
+      }
+    ],
+    [
+      "baseline-5",
+      {
+        "afterRestart": false,
+        "at": 4000000050000,
+        "evidence": "cache read covers the previous read + write minus 64",
+        "feedVerdict": "stable",
+        "healthy": true,
+        "idleGapMs": 9900,
+        "model": "model",
+        "previousStepAt": 4000000040100,
+        "previousTotal": 100000,
+        "read": 100000,
+        "rewrittenTokens": 0,
+        "step": "baseline-5",
+        "written": 0
+      }
+    ],
+    [
+      "cause-unexplained",
+      {
+        "afterRestart": false,
+        "at": 4000000050100,
+        "cause": "unexplained",
+        "class": "unexplained",
+        "evidence": "cause=unexplained (astrocyte); no account, model, expiry, tools, system, view or signed-floor change",
+        "feedVerdict": "full_bust",
+        "healthy": false,
+        "idleGapMs": 100,
+        "model": "model",
+        "previousStepAt": 4000000050000,
+        "previousTotal": 100000,
+        "read": 0,
+        "rewrittenTokens": 100000,
+        "step": "cause-unexplained",
+        "written": 100000
+      }
+    ],
+    [
+      "baseline-6",
+      {
+        "afterRestart": false,
+        "at": 4000000060000,
+        "evidence": "cache read covers the previous read + write minus 64",
+        "feedVerdict": "stable",
+        "healthy": true,
+        "idleGapMs": 9900,
+        "model": "model",
+        "previousStepAt": 4000000050100,
+        "previousTotal": 100000,
+        "read": 100000,
+        "rewrittenTokens": 0,
+        "step": "baseline-6",
+        "written": 0
+      }
+    ],
+    [
+      "cause-none",
+      {
+        "afterRestart": false,
+        "at": 4000000060100,
+        "evidence": "cache read covers the previous read + write minus 64",
+        "feedVerdict": "stable",
+        "healthy": true,
+        "idleGapMs": 100,
+        "model": "model",
+        "previousStepAt": 4000000060000,
+        "previousTotal": 100000,
+        "read": 100000,
+        "rewrittenTokens": 0,
+        "step": "cause-none",
+        "written": 0
+      }
+    ]
+  ]
+}

@@ -2707,7 +2707,7 @@ describe("OpenCode 2 hidden child completion", () => {
             const tools: Record<string, string[]> = {
                 [HIDDEN_HISTORIAN_AGENT]: ["read"],
                 [HIDDEN_DREAMER_AGENT]: ["read"],
-                [HIDDEN_CURATE_AGENT]: ["ctx_memory"],
+                [HIDDEN_CURATE_AGENT]: ["ctx_memory", "ctx_memory_curate"],
                 "dreamer-memory-mapper": [
                     "read",
                     "grep",
@@ -3028,6 +3028,37 @@ test("hidden tool-loop accounts for a final answer that settles before the first
         expect(spent).toEqual([113]);
     } finally {
         await close(fixture.executor, handle, true);
+        fixture.db.close();
+    }
+});
+
+test("hidden tool-loop stops investigation on a finished step without reported usage", async () => {
+    const fixture = await setup("host-generation-1", {
+        writeRows(rows, sessionID) {
+            rows.append(sessionID, "next tool", { finish: "tool-calls", usage: false });
+            rows.append(sessionID, "done", { usage: false });
+        },
+    });
+    const spent: number[] = [];
+    const handle = await fixture.executor.open({
+        ...dreamerRun,
+        agent: HIDDEN_CURATE_AGENT,
+        metadata: {
+            tokenBudget: 130,
+            onBudgetUpdate: (state: { spent: number }) => spent.push(state.spent),
+        },
+    });
+    try {
+        const prompt = request("cheap", {
+            system: "Look up existing project conventions. ".repeat(80),
+        });
+        await expect(fixture.executor.attempt(handle, prompt)).rejects.toMatchObject({
+            name: "DreamTokenBudgetExceeded",
+        });
+        expect(spent).toHaveLength(1);
+        expect(spent[0]).toBeGreaterThan(130);
+    } finally {
+        await close(fixture.executor, handle, false);
         fixture.db.close();
     }
 });

@@ -321,6 +321,13 @@ for (const restart of [false, true]) {
 			]);
 			repairPiHistoryBoundary(f.db, f.sessionId, f.ctx());
 			expect(readPiHistoryRetirement(f.db, f.sessionId)).toBe("e3");
+			const sharedMarked = () =>
+				!!f.db
+					.prepare(
+						"SELECT 1 FROM session_meta WHERE session_id = ? AND json_type(deferred_execute_state, '$.historyGapRecovery') = 'object'",
+					)
+					.get(f.sessionId);
+			expect(sharedMarked()).toBe(false);
 			if (restart) {
 				f.db
 					.prepare(
@@ -345,9 +352,16 @@ for (const restart of [false, true]) {
 				)
 				.run(f.sessionId);
 			succeed = true;
+			// A separate shrink can leave the one-shot mark next to Pi's branch target.
+			f.db
+				.prepare(
+					"UPDATE session_meta SET deferred_execute_state = json_set(deferred_execute_state, '$.historyGapRecovery', json_object('id', 'test-gap', 'endOrdinal', 2)) WHERE session_id = ?",
+				)
+				.run(f.sessionId);
 			await f.run();
 			await awaitInFlightHistorians(f.sessionId);
-			expect(calls).toBeGreaterThan(afterFailure);
+			expect(calls).toBe(afterFailure + 1);
+			expect(sharedMarked()).toBe(false);
 			expect(readPiHistoryRetirement(f.db, f.sessionId)).toBeNull();
 			expect(getCompartments(f.db, f.sessionId).at(-1)?.title).toBe(
 				"RECOVERED_SHARED_RANGE",
@@ -366,7 +380,13 @@ it("partial publication keeps the durable target and unrelated metadata namespac
 			.prepare(
 				"UPDATE session_meta SET deferred_execute_state = ? WHERE session_id = ?",
 			)
-			.run(JSON.stringify({ unrelated: { value: "keep" } }), f.sessionId);
+			.run(
+				JSON.stringify({
+					unrelated: { value: "keep" },
+					historyGapRecovery: { id: "test-gap", endOrdinal: 2 },
+				}),
+				f.sessionId,
+			);
 		f.setBranch(f.original.slice(0, 3));
 		repairPiHistoryBoundary(f.db, f.sessionId, f.ctx());
 		expect(readPiHistoryRetirement(f.db, f.sessionId)).toBe("e3");
@@ -387,7 +407,10 @@ it("partial publication keeps the durable target and unrelated metadata namespac
 				"SELECT deferred_execute_state AS state FROM session_meta WHERE session_id = ?",
 			)
 			.get(f.sessionId) as { state: string };
-		expect(JSON.parse(row.state)).toEqual({ unrelated: { value: "keep" } });
+		expect(JSON.parse(row.state)).toEqual({
+			unrelated: { value: "keep" },
+			historyGapRecovery: { id: "test-gap", endOrdinal: 2 },
+		});
 	} finally {
 		f.close();
 	}

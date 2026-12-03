@@ -40,6 +40,7 @@ function fixture(rows: StoreRow[]) {
     let running = cut(5);
     const reader = {
         close() {},
+        hostIdentity: () => "fixture-host",
         latestSequence: () => Math.max(-1, ...rows.map((row) => row.seq)),
         latestRunningCompaction: () => running,
         rowStampsThrough: (_sessionID: string, through: number) =>
@@ -68,14 +69,14 @@ test("leading systems anchor to the current window without overwriting older nat
     ];
     const f = fixture(rows);
     const old = [system("old"), user("u-old", "old user")];
-    await f.replay.capture(draft(old), copyNativeInput(old));
+    await f.replay.capture(draft(old), copyNativeInput(old), f.reader.hostIdentity());
     await f.replay.supply({ draft: draft([]), reader: f.reader, summary: "baseline" });
     rows.push(
         { id: "sys-new", seq: 6, session_id: "s", type: "system", data: { text: "new" } },
         { id: "u-new", seq: 7, session_id: "s", type: "user", data: { text: "new user" } },
     );
     const visible = [system("new"), user("u-new", "new user")];
-    await f.replay.capture(draft(visible), copyNativeInput(visible));
+    await f.replay.capture(draft(visible), copyNativeInput(visible), f.reader.hostIdentity());
     // Inspect capture before replay can repair missing rows from the host and hide a bad coordinate.
     expect(f.cache.rows("s", -1, 7).map((row) => row.id)).toEqual([
         "sys-old",
@@ -86,7 +87,7 @@ test("leading systems anchor to the current window without overwriting older nat
     f.setRunning(cut(8));
     await f.replay.supply({ draft: draft([]), reader: f.reader, summary: "baseline" });
     const reads = f.reads.length;
-    const restored = await f.replay.restore("s", cut(8), "p/m");
+    const restored = await f.replay.restore("s", cut(8), "p/m", f.reader.hostIdentity());
     expect(restored?.map(nativeRowID)).toEqual(["sys-old", "u-old", "sys-new", "u-new"]);
     expect(JSON.stringify(restored)).toBe(JSON.stringify([...old, ...visible]));
     expect(f.reads.length).toBe(reads);
@@ -98,10 +99,10 @@ test("unanchored systems do not claim older row identities", async () => {
     ];
     const f = fixture(rows);
     const incoming = [system("visible bytes")];
-    await f.replay.capture(draft(incoming), copyNativeInput(incoming));
+    await f.replay.capture(draft(incoming), copyNativeInput(incoming), f.reader.hostIdentity());
     expect(f.cache.rows("s", -1, 1)).toEqual([]);
     expect(incoming).toEqual([system("visible bytes")]);
-    const restored = await f.replay.restore("s", cut(2), "p/m");
+    const restored = await f.replay.restore("s", cut(2), "p/m", f.reader.hostIdentity());
     expect(restored?.map(nativeRowID)).toEqual(["sys"]);
     expect(restored).toEqual([system("source")]);
     expect(f.reads).toEqual([[-1, 1]]);

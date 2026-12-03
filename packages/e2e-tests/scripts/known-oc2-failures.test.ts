@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import versions from "../opencode2-versions.json";
 import { selectHostShard, selectOpenCode2KnownFailures } from "./select-host-shard";
 import { validateKnownOpenCode2Failures } from "./validate-known-oc2-failures";
 import { E2E_ROOT, validateManifestDocument, validateModeManifest } from "./validate-mode-manifest";
@@ -15,7 +16,7 @@ const rule = {
     class: "defect" as const,
     reason: "The completed host checkpoint has no durable replay admission.",
 };
-const matrix = ["2.0.22", "2.1.0", "2.3.2", "2.4.2"];
+const matrix = versions.compatibility;
 const source = readFileSync(join(E2E_ROOT, path), "utf8");
 const checked = () => validateKnownOpenCode2Failures([rule], path, source, matrix);
 

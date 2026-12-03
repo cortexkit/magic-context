@@ -37,7 +37,7 @@ export async function prepareSchemaGuard(
 	cli: string,
 	root: string,
 	env: NodeJS.ProcessEnv,
-): Promise<string> {
+): Promise<{ directory: string; version: string }> {
 	const probe = spawnSync(cli, ["--version"], { encoding: "utf8", env, windowsHide: true });
 	if (probe.status !== 0)
 		throw new Error(`Cannot select LLM schema: ${probe.error ?? probe.stderr} (status=${probe.status}, signal=${probe.signal})`);
@@ -45,8 +45,9 @@ export async function prepareSchemaGuard(
 	// silently reuse the older pinned schema dependency or skip schema validation.
 	const externalRoot = process.env.MC_E2E_OPENCODE2_AI_ROOT;
 	const externalVersion = externalRoot ? JSON.parse(readFileSync(join(externalRoot, "node_modules/@opencode/ai/package.json"), "utf8")).version as string : undefined;
-	const generation = schemaGeneration(probe.stdout.trim(), externalVersion);
-	const bundleKey = `${probe.stdout.trim()}:${externalRoot ?? "pinned"}`;
+	const banner = probe.stdout.trim();
+	const generation = schemaGeneration(banner, externalVersion);
+	const bundleKey = `${banner}:${externalRoot ?? "pinned"}`;
 	let bundle = bundles.get(bundleKey);
 	if (!bundle) {
 		bundle = (async () => {
@@ -79,5 +80,5 @@ export async function prepareSchemaGuard(
 	const directory = join(root, "schema-guard");
 	mkdirSync(directory, { recursive: true });
 	writeFileSync(join(directory, "server.js"), await bundle);
-	return directory;
+	return { directory, version: banner.replace(/^opencode v/, "") };
 }

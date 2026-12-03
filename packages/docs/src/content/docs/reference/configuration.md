@@ -217,19 +217,11 @@ Off-hours maintenance through Dreamer. Unknown task names under `dreamer.tasks` 
 | `dreamer` | object | — | Dreamer metadata and scheduling plus independent strict OpenCode, Pi, and OMP execution blocks. schedule and promotion_threshold stay at dreamer.tasks; model, fallback_models, variant, thinking_level, and timeout_minutes belong only in the matching harness block. Each task follows the setting it serves: memory tasks need memory.enabled, evaluate-smart-notes needs smart_notes.enabled, review-user-memories needs its schedule, maintain-docs only a runnable dreamer. |
 | `dreamer.temperature` | number (0–2) | — | Sampling temperature (0-2) |
 | `dreamer.top_p` | number (0–1) | — | Nucleus sampling top_p (0-1) |
-| `dreamer.prompt` | string | — | Additional system prompt text |
-| `dreamer.tools` | map<string, boolean> | — | Tool enable/disable overrides |
 | `dreamer.disable` **Live** | boolean | — | Disable the dreamer: no scheduled or manual dream task runs. Also turns off smart notes (ctx_note drops surface_condition even with smart_notes.enabled true) and the historian's collection of user observations for review-user-memories. dreamer.inject_docs still applies. |
 | `dreamer.description` | string | — | Agent description |
 | `dreamer.mode` | `"subagent"` \| `"primary"` \| `"all"` | — | Agent mode (subagent, primary, or all) |
 | `dreamer.color` | string | — | Hex color for the agent (e.g. '#a1b2c3') |
 | `dreamer.maxSteps` | number | — | Maximum tool-call steps per invocation |
-| `dreamer.permission` | object | — | Per-tool permission overrides |
-| `dreamer.permission.edit` | `"ask"` \| `"allow"` \| `"deny"` | — |  |
-| `dreamer.permission.bash` | `"ask"` \| `"allow"` \| `"deny"` \| map<string, `"ask"` \| `"allow"` \| `"deny"`> | — |  |
-| `dreamer.permission.webfetch` | `"ask"` \| `"allow"` \| `"deny"` | — |  |
-| `dreamer.permission.doom_loop` | `"ask"` \| `"allow"` \| `"deny"` | — |  |
-| `dreamer.permission.external_directory` | `"ask"` \| `"allow"` \| `"deny"` | — |  |
 | `dreamer.maxTokens` **Live** | number | — | Maximum output tokens |
 | `dreamer.runner` | `"broca"` \| `"host"` | — | Only for sessions the ck-mc module serves (through the CortexKit bridge, Broca or the Claude Code gateway): which side runs the dreamer completions the module routes (classify-memories). "host" runs them on the host's own carrier, "broca" routes them to the Broca module. When unset, historian.runner applies, and when that is unset too the harness decides the same way it does for the historian. The TypeScript dreamer runs its tasks in this process and does not read this setting. User-level config only. |
 | `dreamer.opencode` | object | — | Strict OpenCode dreamer model-resolution block. It accepts no Pi vocabulary. |

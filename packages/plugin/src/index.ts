@@ -6,7 +6,7 @@ import {
     buildZenReadAgentRegistrations,
 } from "./agents/hidden-agent-registrations";
 import { withContentLanguageDirective } from "./agents/language-directive";
-import { denyTaskRoutingToCallerAgents } from "./agents/permissions";
+import { denyCurateToolToOtherAgents, denyTaskRoutingToCallerAgents } from "./agents/permissions";
 import { loadPluginConfigDetailed } from "./config";
 import { isCompactionEnabled, isDreamerRunnable } from "./config/agent-disable";
 import { logConfigDependencyNotesOnce } from "./config/dependency-notes";
@@ -74,6 +74,7 @@ import { startHostStallProfilerSwitch } from "./plugin/host-stall-profiler";
 import { isDisposedInstanceDirectory } from "./plugin/instance-disposal";
 import { createMessagesTransformHandler } from "./plugin/messages-transform";
 import { disableNativeAutoCompaction } from "./plugin/native-compaction-guard";
+import { OpenCode1RefusalCounts } from "./plugin/provider-refusal-v1";
 import { sendOpenCodeRefusal } from "./plugin/refusal-notice";
 import { isDebugRpcEnabled, registerRpcHandlers } from "./plugin/rpc-handlers";
 import { bindStaleBuildNotice } from "./plugin/stale-build-notice";
@@ -117,7 +118,7 @@ import { importPluginModule } from "./shared/stale-plugin-build";
 import { setStoragePrivatePermissionEnforcement } from "./shared/storage-permissions";
 import { applyHiddenSubagentTemperature } from "./shared/subagent-temperature";
 import { registerStandalonePluginMarker } from "./standalone-plugin-marker";
-import { CTX_MEMORY_LIST_TOOL_NAME } from "./tools/ctx-memory";
+import { DREAMER_ONLY_MEMORY_TOOL_NAMES } from "./tools/ctx-memory/constants";
 import { setup } from "./v2/server";
 
 const BOOT_SERVER_DEADLINE_MS = 15_000;
@@ -863,6 +864,9 @@ const server: Plugin = async (ctx) => {
         }),
     );
 
+    const refusalCounts = isCompactionEnabled(pluginConfig)
+        ? new OpenCode1RefusalCounts()
+        : undefined;
     const entryHooks: Hooks = {
         tool: tools,
         event: createEventHandler({
@@ -870,8 +874,12 @@ const server: Plugin = async (ctx) => {
                 event: async (input) => {
                     if (input.event.type === "session.deleted") {
                         const properties = input.event.properties as { info?: { id?: string } };
-                        if (properties.info?.id) dreamerCap.delete(properties.info.id);
+                        if (properties.info?.id) {
+                            dreamerCap.delete(properties.info.id);
+                            refusalCounts?.removeSession(properties.info.id);
+                        }
                     }
+                    refusalCounts?.observeEvent(input.event.type, input.event.properties);
                     await magicContextRuntime.magicContext?.event?.(input);
                 },
             },
@@ -934,6 +942,7 @@ const server: Plugin = async (ctx) => {
             compactionOff: !isCompactionEnabled(pluginConfig),
             internalChildSessions: liveSessionState.internalChildSessions,
             tryReopenStorage,
+            providerRefusalCounts: refusalCounts,
             onRefusal: (sessionId, message, refusal) =>
                 sendOpenCodeRefusal(ctx.client, sessionId, message, refusal),
         }) as unknown as NonNullable<Hooks["experimental.chat.messages.transform"]>,
@@ -942,6 +951,18 @@ const server: Plugin = async (ctx) => {
                 input,
                 output,
             );
+            if (input.sessionID && refusalCounts) {
+                try {
+                    refusalCounts.captureSessionEnvelope(
+                        input.sessionID,
+                        input.model.providerID,
+                        input.model.id,
+                        output.system,
+                    );
+                } catch {
+                    // Measurement only; the system prompt is already prepared.
+                }
+            }
         },
         "command.execute.before": async (input, output) => {
             await magicContextRuntime.magicContext?.["command.execute.before"]?.(input, output);
@@ -973,6 +994,13 @@ const server: Plugin = async (ctx) => {
                           sessionID: input.sessionID,
                       }
                     : null;
+            if (lastChatContext)
+                refusalCounts?.recordChatRoute(
+                    input.sessionID,
+                    lastChatContext.providerID,
+                    lastChatContext.modelID,
+                    lastChatContext.agentName,
+                );
             shapeV1HiddenMessage(input.sessionID, output.message);
             await magicContextRuntime.magicContext?.["chat.message"]?.(input, output);
         },
@@ -1036,7 +1064,7 @@ const server: Plugin = async (ctx) => {
                 }
                 config.permission = {
                     ...(config.permission ?? {}),
-                    [CTX_MEMORY_LIST_TOOL_NAME]: "deny",
+                    ...Object.fromEntries(DREAMER_ONLY_MEMORY_TOOL_NAMES.map((id) => [id, "deny"])),
                 } as typeof config.permission;
                 // See buildHiddenAgentConfig (agents/hidden-agent-registrations.ts)
                 // for permission precedence and hard `steps`/`maxSteps` cap semantics.
@@ -1132,7 +1160,9 @@ const server: Plugin = async (ctx) => {
                     agentConfigRecord,
                     internalAgentIds,
                 );
-                config.agent = callerAgentConfig as NonNullable<typeof config.agent>;
+                config.agent = denyCurateToolToOtherAgents(callerAgentConfig) as NonNullable<
+                    typeof config.agent
+                >;
             } catch (error) {
                 // A failure registering commands/agents must NEVER fail the whole
                 // plugin load — that would also disable the transform/compaction

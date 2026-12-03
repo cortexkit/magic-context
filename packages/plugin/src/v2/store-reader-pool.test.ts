@@ -1,10 +1,11 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTestTempDirFromPath } from "../shared/test-temp-dir";
-import { getV2StoreReaderDebugCounters, V2StoreReaderPool } from "./store-reader";
+import { getV2StoreReaderDebugCounters, V2StoreReader, V2StoreReaderPool } from "./store-reader";
 
 function fixture(path: string, id = "m1") {
     const writer = new Database(path);
@@ -168,6 +169,121 @@ test("message timing projection is bounded, session-scoped and observes completi
         reader.close();
         pool.close();
         writer.close();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+for (const pooled of [true, false]) {
+    test(`a ${pooled ? "pooled" : "standalone"} open confirms the replacement it actually reads`, () => {
+        const root = createTestTempDirFromPath(join(tmpdir(), "mc-reader-open-race-"));
+        const path = join(root, "store.db");
+        const nextPath = join(root, "next.db");
+        fixture(path, "old").close();
+        fixture(nextPath, "new").close();
+        const pool = new V2StoreReaderPool();
+        const original = new V2StoreReader(path);
+        const oldIdentity = original.hostIdentity();
+        original.close();
+        const stat = fs.statSync;
+        let swapped = false;
+        const spy = spyOn(fs, "statSync").mockImplementation((...args) => {
+            const result = stat(...args);
+            if (args[0] === path && !swapped) {
+                swapped = true;
+                renameSync(nextPath, path);
+            }
+            return result;
+        });
+        try {
+            const lease = pooled ? pool.open(path) : new V2StoreReader(path);
+            try {
+                expect(swapped).toBe(true);
+                expect(lease.messageById("s", "new")?.data.text).toBe("original");
+                const replacement = new V2StoreReader(path);
+                try {
+                    expect(replacement.hostIdentity()).not.toBe(oldIdentity);
+                    expect(lease.hostIdentity()).toBe(replacement.hostIdentity());
+                } finally {
+                    replacement.close();
+                }
+            } finally {
+                lease.close();
+            }
+        } finally {
+            spy.mockRestore();
+            pool.close();
+            rmSync(root, { recursive: true, force: true });
+        }
+    });
+}
+
+test("two replacements during open fail acquisition without publishing a connection", () => {
+    const root = createTestTempDirFromPath(join(tmpdir(), "mc-reader-open-retry-"));
+    const path = join(root, "store.db");
+    const nextPath = join(root, "next.db");
+    const lastPath = join(root, "last.db");
+    fixture(path, "first").close();
+    fixture(nextPath, "second").close();
+    fixture(lastPath, "third").close();
+    const pool = new V2StoreReaderPool();
+    const before = getV2StoreReaderDebugCounters();
+    const stat = fs.statSync;
+    let stats = 0;
+    const spy = spyOn(fs, "statSync").mockImplementation((...args) => {
+        const result = stat(...args);
+        if (args[0] === path) {
+            stats++;
+            if (stats === 1) renameSync(nextPath, path);
+            if (stats === 3) renameSync(lastPath, path);
+        }
+        return result;
+    });
+    try {
+        expect(() => pool.open(path).close()).toThrow();
+        expect(stats).toBe(4);
+        expect(getV2StoreReaderDebugCounters().openReaders).toBe(before.openReaders);
+        const lease = pool.open(path);
+        try {
+            expect(lease.sequenceForId("s", "third")).toBe(1);
+        } finally {
+            lease.close();
+        }
+    } finally {
+        spy.mockRestore();
+        pool.close();
+        rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("path stats: a pooled miss confirms twice, a hit checks once, and standalone confirms twice", () => {
+    const root = createTestTempDirFromPath(join(tmpdir(), "mc-reader-stat-counts-"));
+    const path = join(root, "store.db");
+    fixture(path).close();
+    const pool = new V2StoreReaderPool();
+    const stat = fs.statSync;
+    let count = 0;
+    const spy = spyOn(fs, "statSync").mockImplementation((...args) => {
+        if (args[0] === path) count++;
+        return stat(...args);
+    });
+    try {
+        const first = pool.open(path);
+        first.hostIdentity();
+        first.close();
+        expect(count).toBe(2);
+        count = 0;
+        const warm = pool.open(path);
+        warm.hostIdentity();
+        warm.close();
+        expect(count).toBe(1);
+        count = 0;
+        const standalone = new V2StoreReader(path);
+        standalone.hostIdentity();
+        standalone.close();
+        expect(count).toBe(2);
+    } finally {
+        spy.mockRestore();
+        pool.close();
         rmSync(root, { recursive: true, force: true });
     }
 });

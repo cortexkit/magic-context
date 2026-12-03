@@ -48,7 +48,7 @@ try {
 					[
 						process.execPath,
 						"test",
-						"src/__tests__/issue-910-preparation-profile.test.ts",
+						"./src/__tests__/issue-910-preparation-profile.test.ts",
 					],
 					{
 						cwd: packageRoot,

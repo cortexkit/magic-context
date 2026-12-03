@@ -9,6 +9,7 @@ import {
     getCompartments,
     getRecompPartialRange,
     getRecompStaging,
+    replaceAllCompartments,
     saveRecompStagingPass,
     setRecompPartialRange,
 } from "../../features/magic-context/compartment-storage";
@@ -180,6 +181,61 @@ describe("runManagedRecomp without an OpenCode 1 client", () => {
             );
             expect(executor.maxOutputCaps.length).toBeGreaterThan(0);
             expect(executor.maxOutputCaps.every((cap) => cap === 65_536)).toBe(true);
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    it("marks a shorter managed recomp publication without changing its result", async () => {
+        const db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-recomp-shorter-publication";
+        try {
+            appendCompartments(db, sessionId, [oldSummary(1, 20, 0)]);
+            const message = await withMessages(sessionId, 6, () =>
+                runManagedRecomp(context(db, executorCoveringRequestedRange()), sessionId),
+            );
+            expect(message).toContain("## Magic Recomp — Complete");
+            expect(getCompartments(db, sessionId).at(-1)?.endMessage).toBeLessThan(20);
+            expect(
+                db
+                    .prepare(
+                        "SELECT 1 FROM session_meta WHERE session_id = ? AND json_type(deferred_execute_state, '$.historyGapRecovery') = 'object'",
+                    )
+                    .get(sessionId),
+            ).toBeTruthy();
+        } finally {
+            closeQuietly(db);
+        }
+    });
+
+    it("keeps the later gap when a partial recomp republishes only earlier coverage", async () => {
+        const db = new Database(":memory:");
+        initializeDatabase(db);
+        const sessionId = "ses-recomp-gap-later";
+        const mark = () =>
+            db
+                .prepare(
+                    "SELECT json_extract(deferred_execute_state, '$.historyGapRecovery') AS mark FROM session_meta WHERE session_id = ?",
+                )
+                .get(sessionId)?.mark;
+        try {
+            appendCompartments(db, sessionId, [
+                oldSummary(1, 3, 0),
+                oldSummary(4, 6, 1),
+                oldSummary(7, 9, 2),
+            ]);
+            replaceAllCompartments(db, sessionId, [oldSummary(1, 3, 0), oldSummary(4, 6, 1)]);
+            const before = mark();
+            expect(before).toBeTruthy();
+            const message = await withMessages(sessionId, 10, () =>
+                runManagedRecomp(context(db, executorCoveringRequestedRange()), sessionId, {
+                    range: { start: 1, end: 3 },
+                }),
+            );
+            expect(message).toContain("## Magic Recomp — Partial Complete");
+            expect(getCompartments(db, sessionId).at(-1)?.endMessage).toBe(6);
+            expect(mark()).toBe(before);
         } finally {
             closeQuietly(db);
         }

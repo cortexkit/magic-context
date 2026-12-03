@@ -1,4 +1,5 @@
 import { computeHardCacheExpired, parseCacheTtl } from "../../features/magic-context/scheduler";
+import { BoundedSessionMap } from "../../shared/bounded-session-map";
 
 interface IdleWindow {
     cacheTtl: string;
@@ -6,10 +7,33 @@ interface IdleWindow {
     timer?: ReturnType<typeof setTimeout>;
 }
 
-/** Schedule a host-side fold only after the served request's frozen cache TTL expires. */
+export function publishedHistoryCanRide({
+    directoryResolved,
+    percentage,
+    executeThreshold,
+    publishedEnd,
+    servedEnd,
+}: {
+    directoryResolved: boolean;
+    percentage: number;
+    executeThreshold: number;
+    publishedEnd: string | null;
+    servedEnd: string | null;
+}): boolean {
+    return (
+        directoryResolved &&
+        percentage >= executeThreshold &&
+        publishedEnd !== null &&
+        publishedEnd !== servedEnd
+    );
+}
+
+/** Schedule a host fold only during a proved idle response window. */
 export class HostFoldIdle {
     private readonly windows = new Map<string, IdleWindow>();
     private readonly attempted = new Map<string, { cacheTtl: string; lastResponseTime: number }>();
+    private readonly publicationWindows = new BoundedSessionMap<{ responseTime: number }>(1000);
+    private readonly publicationAttempts = new BoundedSessionMap<number>(1000);
     constructor(
         private readonly fold: (sessionID: string, eligible: () => boolean) => Promise<void>,
         private readonly now = Date.now,
@@ -20,9 +44,11 @@ export class HostFoldIdle {
         const window = this.windows.get(sessionID);
         if (window?.timer) this.timers.clearTimeout(window.timer);
         this.windows.delete(sessionID);
+        this.publicationWindows.delete(sessionID);
     }
 
     idle(sessionID: string, cacheTtl: string, lastResponseTime: number): void {
+        const previousPublication = this.publicationWindows.peek(sessionID);
         this.active(sessionID);
         let ttl: number;
         try {
@@ -31,7 +57,16 @@ export class HostFoldIdle {
             // Use five minutes when a persisted cache lifetime is invalid.
             ttl = 5 * 60 * 1000;
         }
-        if (!Number.isFinite(ttl) || lastResponseTime <= 0) return;
+        if (lastResponseTime <= 0) return;
+        if (!Number.isFinite(ttl)) {
+            this.publicationWindows.set(
+                sessionID,
+                previousPublication?.responseTime === lastResponseTime
+                    ? previousPublication
+                    : { responseTime: lastResponseTime },
+            );
+            return;
+        }
         const attempted = this.attempted.get(sessionID);
         if (attempted?.cacheTtl === cacheTtl && attempted.lastResponseTime === lastResponseTime)
             return;
@@ -62,8 +97,21 @@ export class HostFoldIdle {
         wake();
     }
 
+    published(sessionID: string, ready: () => boolean): void {
+        const window = this.publicationWindows.get(sessionID);
+        if (!window || this.publicationAttempts.get(sessionID) === window.responseTime) return;
+        const eligible = () => this.publicationWindows.peek(sessionID) === window && ready();
+        if (!eligible()) return;
+        // Even a refused or failed queue admission must not retry during the
+        // same idle period, including duplicate terminal events from the host.
+        this.publicationAttempts.set(sessionID, window.responseTime);
+        void this.fold(sessionID, eligible).catch(() => undefined);
+    }
+
     dispose(): void {
         for (const sessionID of this.windows.keys()) this.active(sessionID);
         this.attempted.clear();
+        this.publicationWindows.clear();
+        this.publicationAttempts.clear();
     }
 }

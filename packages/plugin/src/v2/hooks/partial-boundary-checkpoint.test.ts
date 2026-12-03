@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { clearInjectionCache } from "../../hooks/magic-context/inject-compartments";
 import { NativeFoldReplay } from "../fold/native-replay";
 import { oc2ContextFixture, prose } from "./__tests__/oc2-context.fixture";
 
@@ -207,3 +208,101 @@ for (const [name, endBlockIndex] of [
         }, 60000);
     }
 }
+
+test("a restored whole-row checkpoint window does not report missing history", async () => {
+    const captures: string[] = [];
+    const logs: string[] = [];
+    const decisions: unknown[] = [];
+    for (const [kind, seed] of [
+        ["manual", 63901],
+        ["ordinary", 63902],
+    ] as const) {
+        const { f, boundary } = await boundarySession(seed, undefined);
+        try {
+            await steady(f);
+            await checkpoint(f, kind);
+            for (let i = 0; i < 12; i++) {
+                f.user(`AFTER-CHECKPOINT-${i} ${prose}`, 60_000);
+                const pass = await f.pass();
+                expect(pass.inputIds).not.toContain(boundary);
+                const restored = f.rows[26]!;
+                expect(pass.inputIds).not.toContain(restored.id);
+                expect(count(pass.bytes, restored.text)).toBe(1);
+                captures.push(pass.bytes);
+                logs.push(...pass.logs);
+                f.respond();
+            }
+            // A history refresh still requests a new baseline when it cannot
+            // find a boundary to splice. That does not make the restore unhealthy.
+            const changed =
+                kind === "manual"
+                    ? spyOn(NativeFoldReplay.prototype, "sourceChanged").mockReturnValue(true)
+                    : undefined;
+            try {
+                f.setSystem("The fixture changes the system prompt on a rebuilding pass.");
+                f.user(`REFRESH-CHECKPOINT ${prose}`, 60_000);
+                const pass = await f.pass();
+                captures.push(pass.bytes);
+                logs.push(...pass.logs);
+            } finally {
+                changed?.mockRestore();
+            }
+            f.respond();
+            const followup = await f.pass();
+            captures.push(followup.bytes);
+            logs.push(...followup.logs);
+            const readDecisions = () =>
+                f.db
+                    .prepare(
+                        "SELECT * FROM transform_decisions WHERE session_id = ? ORDER BY message_id",
+                    )
+                    .all(f.session);
+            const deadline = performance.now() + 2000;
+            while (readDecisions().length === 0 && performance.now() < deadline)
+                await Bun.sleep(10);
+            const rows = readDecisions();
+            expect(rows.length).toBeGreaterThan(0);
+            decisions.push(rows);
+        } finally {
+            await f.cleanup();
+        }
+    }
+    // These are the request, permission and decision hashes from before the
+    // diagnostics change. Only the system prompt text makes the request and
+    // decision hashes differ from the released plugin's. Recapture by running
+    // the fixture before a change, never by accepting its new output.
+    expect(digest(JSON.stringify(captures))).toBe("c2ca4736f3865d07");
+    const permissions = logs.filter((line) => line.includes("rewrite permission:"));
+    expect(digest(JSON.stringify(permissions))).toBe("ba913f1da0747650");
+    expect(digest(JSON.stringify(decisions))).toBe("cf904ab889486458");
+    expect(
+        logs.filter((line) =>
+            /compartment injection (entering degraded mode|degraded:|re-anchored:)|WARNING: compartment injection cache has rebuilt with a degraded null boundary/.test(
+                line,
+            ),
+        ),
+    ).toEqual([]);
+});
+
+test("an OpenCode 2 boundary missing without checkpoint restoration still reports degradation", async () => {
+    const { f, boundary } = await boundarySession(63903, undefined);
+    try {
+        await steady(f);
+        clearInjectionCache(f.session);
+        const logs: string[] = [];
+        for (let i = 0; i < 12; i++) {
+            const pass = await f.pass((draft) => {
+                draft.messages = draft.messages.filter((message) => message.id !== boundary);
+            });
+            logs.push(...pass.logs);
+        }
+        expect(logs.join("\n")).toContain(
+            `compartment injection entering degraded mode: boundary ${boundary} not in visible messages`,
+        );
+        expect(logs.join("\n")).toContain(
+            "WARNING: compartment injection cache has rebuilt with a degraded null boundary 10 consecutive times; investigate missing boundary messages",
+        );
+    } finally {
+        await f.cleanup();
+    }
+});

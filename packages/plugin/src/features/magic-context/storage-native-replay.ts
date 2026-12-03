@@ -38,8 +38,17 @@ export interface NativeReplayState {
     reasoningIds: Set<string>;
 }
 
+/**
+ * The stored native replay state reads but does not parse. Callers tell it
+ * apart from a failure to read the store (busy, locked, I/O), which is not a
+ * statement about what was recorded.
+ */
+export class PersistedReplayStateError extends Error {}
+
 function invalidPersistedReplayState(lane: string, sessionId: string): Error {
-    return new Error(`invalid persisted ${lane} state for session ${sessionId}`);
+    return new PersistedReplayStateError(
+        `invalid persisted ${lane} state for session ${sessionId}`,
+    );
 }
 
 function assertNonEmptyId(
@@ -171,6 +180,29 @@ export function saveNativeToolInputs(
             if (current.toolInputs.get(id) === input) continue;
             current.toolInputs.set(id, input);
             changed = true;
+        }
+        if (!changed) return false;
+        replaceNativeReplayState(doc, current, sessionId);
+        return true;
+    });
+    if (!persisted) {
+        throw new Error(`failed to persist native replay state for session ${sessionId}`);
+    }
+}
+
+/** Remove only the specified saved native tool inputs, leaving other calls and reasoning intact. */
+export function removeNativeToolInputs(
+    db: Database,
+    sessionId: string,
+    callIds: readonly string[],
+): void {
+    if (callIds.length === 0) return;
+    nativeWriteBarriers.get(db)?.get(sessionId)?.();
+    const persisted = updateReplayDocument(db, sessionId, (doc) => {
+        const current = parseNativeReplayState(doc, sessionId);
+        let changed = false;
+        for (const id of callIds) {
+            if (current.toolInputs.delete(id)) changed = true;
         }
         if (!changed) return false;
         replaceNativeReplayState(doc, current, sessionId);

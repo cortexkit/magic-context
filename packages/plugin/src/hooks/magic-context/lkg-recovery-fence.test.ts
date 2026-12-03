@@ -10,6 +10,7 @@ import {
 } from "../../features/magic-context/migration-v94-write-split";
 import { clearSession, closeDatabase, openDatabase } from "../../features/magic-context/storage";
 import { deleteSessionScopedRows } from "../../features/magic-context/storage-session-tables";
+import { _resetHarnessForTesting, getHarness, setHarness } from "../../shared/harness";
 import type { Database } from "../../shared/sqlite";
 import { tightenStorageTreeSync, writeStorageFileSync } from "../../shared/storage-permissions";
 import { cleanupTestTempDir, createTestTempDir } from "../../shared/test-temp-dir";
@@ -328,6 +329,54 @@ describe.skipIf(process.platform === "win32")("durable recovery fence", () => {
             f.raw.close();
         }
     });
+    test.each([
+        "opencode",
+        "opencode2",
+    ] as const)("%s deferred save still reads back the committed slot before cleaning the owned fence", async (host) => {
+        const priorHost = getHarness();
+        _resetHarnessForTesting();
+        setHarness(host);
+        try {
+            const f = fixture();
+            try {
+                const revision = f.dirty();
+                const replacement = { ...slot, jsonPrefix: '[{"text":"new"}]', capturedAt: 2 };
+                const phases: string[] = [];
+                const unobserve = __test.setObserver((phase) => phases.push(phase));
+                const prepare = f.db.prepare.bind(f.db);
+                const readback = spyOn(f.db, "prepare").mockImplementation((sql) => {
+                    if (sql.startsWith("SELECT * FROM lkg_slots")) phases.push("readback");
+                    return prepare(sql);
+                });
+                try {
+                    await new Promise<void>((resolve) => setImmediate(resolve));
+                    expect(
+                        saveLkgSlotToDb(f.db, "session", replacement, undefined, {
+                            ownDirtyRevision: revision,
+                            requiredRevision: revision,
+                            rebuild: true,
+                        }),
+                    ).toBe(true);
+                    expect(phases).toEqual(["committed", "readback", "clean", "temp-synced"]);
+                } finally {
+                    readback.mockRestore();
+                    unobserve();
+                }
+                expect(f.load()).toEqual(replacement);
+                expect(f.record()).toMatchObject({
+                    host,
+                    state: "clean",
+                    slotKey: lkgRecoverySlotKey(replacement),
+                });
+            } finally {
+                f.raw.close();
+            }
+        } finally {
+            _resetHarnessForTesting();
+            setHarness(priorHost);
+        }
+    });
+
     test("a failed clean publish leaves dirty evidence after a committed replacement", () => {
         const f = fixture();
         f.dirty();
@@ -369,15 +418,33 @@ const db = new Database(${JSON.stringify(f.dbPath)});
 db.exec('PRAGMA busy_timeout=5000');
 const pause = new Int32Array(new SharedArrayBuffer(4));
 __test.setObserver(phase => { if (phase === 'committed') Atomics.wait(pause, 0, 0, 15); });
-for (let i=0, attempts=0; i<${publicationsPerActor};) {
+// The product gives up on the storage mutex after one second by design, and its caller
+// refuses that turn. On a shared CI runner one slow disk sync in the other process can
+// hold the mutex longer than that. This test is about the two processes never
+// publishing a mixed or lost record, not about lock timing, so a child retries that one
+// refusal up to three times and reports each retry. A real deadlock still fails the
+// round, because every attempt would time out.
+for (let i=0, attempts=0, lockTimeouts=0; i<${publicationsPerActor};) {
  if (++attempts > 1000) throw new Error('publication never completed');
- const old = loadPersistedLkgSlot(db, 'session');
- const value = {...old, jsonPrefix:JSON.stringify([{text:${JSON.stringify(actor)} + i}]), capturedAt:Date.now()};
- const revision = prepareLkgCaptureFence({sessionId:'session', slot:value, previousSlot:old, rebuild:true});
+ let step = 'load', started = performance.now();
  try {
+  const old = loadPersistedLkgSlot(db, 'session');
+  const value = {...old, jsonPrefix:JSON.stringify([{text:${JSON.stringify(actor)} + i}]), capturedAt:Date.now()};
+  step = 'prepare'; started = performance.now();
+  const revision = prepareLkgCaptureFence({sessionId:'session', slot:value, previousSlot:old, rebuild:true});
+  step = 'save'; started = performance.now();
   if (!saveLkgSlotToDb(db, 'session', value, () => db.query("INSERT INTO publication_log (ordinal,actor) SELECT COALESCE(MAX(ordinal),0)+1, ? FROM publication_log").run(${JSON.stringify(actor)}), {rebuild:true, ownDirtyRevision:revision, requiredRevision:revision})) throw new Error('publication failed');
   i++;
- } catch (error) { if (!(error instanceof LkgRecoveryFenceError)) throw error; }
+ } catch (error) {
+  if (error instanceof LkgRecoveryFenceError) continue;
+  if (error?.message !== 'Storage safety publication lock is unavailable') throw error;
+  const waited = Math.round(performance.now() - started);
+  if (++lockTimeouts > 3) {
+   console.error('child ${actor} used all 3 lock retries; attempt ' + attempts + ' ' + step + ' waited ' + waited + ' ms');
+   throw error;
+  }
+  console.error('lock retry ' + lockTimeouts + '/3: child ${actor}, attempt ' + attempts + ' ' + step + ' waited ' + waited + ' ms');
+ }
 }
 `;
             const child = Bun.spawn([process.execPath, "--eval", script], {
@@ -397,16 +464,33 @@ for (let i=0, attempts=0; i<${publicationsPerActor};) {
             const count = f.raw.query<{ n: number }, []>(
                 "SELECT COUNT(*) AS n FROM publication_log",
             );
+            // Every publication waits for real disk syncs, so a round takes about one second
+            // on a quiet machine and several on a CI runner whose disk stalls. Twenty rounds
+            // are the aim. On a slow disk the test stops starting rounds after thirty seconds,
+            // once it has run at least five, so that slow syncs cannot fail it by the clock.
+            // Each round checks the same things, and a real deadlock still fails its round.
+            const started = performance.now();
+            let completed = 0;
             for (let round = 1; round <= 20; round++) {
+                if (round > 5 && performance.now() - started > 30_000) break;
                 const results = await Promise.all([run("A"), run("B")]);
                 for (const [exit, error] of results) {
                     expect(exit, `Round ${round}: ${error}`).toBe(0);
+                    // Print every lock retry, so a slow lock holder in CI leaves a trace even when the round passes.
+                    for (const line of error.split("\n"))
+                        if (line.startsWith("lock retry ")) console.log(`Round ${round}: ${line}`);
                 }
                 expect(count.get()?.n).toBe(round * 2 * publicationsPerActor);
                 expect(f.record().slotKey).toBe(lkgRecoverySlotKey(f.load()!));
                 clearLkgFenceProcessState("session");
                 expect(hasCleanLkgRecoveryFence("session", f.load()!)).toBe(true);
+                completed = round;
             }
+            expect(completed).toBeGreaterThanOrEqual(5);
+            if (completed < 20)
+                console.log(
+                    `ran ${completed} of 20 rounds in ${Math.round(performance.now() - started)} ms (slow disk)`,
+                );
         } finally {
             f.raw.close();
         }

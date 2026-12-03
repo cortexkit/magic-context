@@ -1,5 +1,5 @@
 import { cachedPrefixFloor } from "./cache-bust-attribution";
-import type { RunnerStepFacts } from "./cache-bust-runner-feed";
+import type { RunnerCacheChain, RunnerStepFacts } from "./cache-bust-runner-feed";
 import type { RunnerDecision } from "./cache-bust-runner-log";
 import {
     creditRunnerViewRewrite,
@@ -25,6 +25,8 @@ export interface RunnerMeterStep {
     read: number;
     write: number;
     prompt?: number;
+    output?: number;
+    cache_chain?: RunnerCacheChain;
     /** Cache facts the runner reported for this step, when it reported any. */
     facts?: RunnerStepFacts;
 }
@@ -59,6 +61,8 @@ export interface RunnerViewRewrite {
     viewAcceptedAt: number;
     written: number;
     idleGapMs?: number;
+    cache_chain?: RunnerCacheChain;
+    sameModel?: true;
 }
 
 /** How long after a step's recorded start the Magic Context module's log
@@ -71,6 +75,7 @@ export function extendRunnerRebuildChain(
     chain: readonly RunnerViewRewrite[],
     step: RunnerMeterStep,
     classification: RunnerClassification,
+    previous?: RunnerMeterStep,
 ): RunnerViewRewrite[] {
     if (classification.class !== "view" || classification.viewVersion === undefined ||
         classification.viewAcceptedAt === undefined) return [...chain];
@@ -80,6 +85,10 @@ export function extendRunnerRebuildChain(
         viewAcceptedAt: classification.viewAcceptedAt,
         written: step.write,
         idleGapMs: classification.idleGapMs,
+        ...(step.cache_chain ? {
+            cache_chain: step.cache_chain,
+            ...(step.model === previous?.model ? { sameModel: true as const } : {}),
+        } : {}),
     };
     const last = chain.at(-1);
     if (!last || step.at - last.at > DOUBLE_REBUILD_WINDOW_MS || step.at < last.at)
@@ -106,6 +115,10 @@ export function runnerIdleExpiry(
     const idleMs = currentAt - lastTouch;
     const ttlMs = facts.cacheTtlMs ?? 3_600_000;
     return idleMs > ttlMs ? { idleMs, ttlMs } : undefined;
+}
+
+export function expectedRunnerCacheRead(previous: RunnerMeterStep): number {
+    return cachedPrefixFloor({ read: previous.read, write: previous.write, input: 0 });
 }
 
 /** Providers refresh the cached prompt when a request starts, so a start-to-start gap needs no expiry margin. */
@@ -140,9 +153,7 @@ export function classifyRunnerStep(
         previousStepAt: previous.at,
         idleGapMs: current.at - previous.at,
     };
-    if (
-        current.read >= cachedPrefixFloor({ read: previous.read, write: previous.write, input: 0 })
-    ) {
+    if (current.read >= expectedRunnerCacheRead(previous)) {
         return {
             ...base,
             healthy: true,

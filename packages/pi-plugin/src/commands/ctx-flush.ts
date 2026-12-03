@@ -4,10 +4,12 @@ import { getPendingOps } from "@magic-context/core/features/magic-context/storag
 import { executeFlush } from "@magic-context/core/hooks/magic-context/execute-flush";
 import { COMPACTION_OFF_COMMAND_UNAVAILABLE } from "../compaction-off-pi";
 import {
+	notePiFlushedToolTags,
 	signalPiHistoryRefresh,
 	signalPiPendingMaterialization,
 	signalPiSystemPromptRefresh,
 } from "../context-handler";
+import { isPiAnthropicMessagesRoute } from "../kept-call-route-pi";
 import { createCtxStatusSender, resolveSessionId } from "./pi-command-utils";
 
 export function registerCtxFlushCommand(
@@ -42,11 +44,16 @@ export function registerCtxFlushCommand(
 			}
 
 			const pendingBefore = getPendingOps(deps.db, sessionId).length;
-			const result = executeFlush(
-				deps.db,
-				sessionId,
-				deps.signedThinkingHold === "on",
-			);
+			const result = executeFlush(deps.db, sessionId, {
+				deferToTransform: deps.signedThinkingHold === "on",
+				...(!isPiAnthropicMessagesRoute(
+					ctx.model?.provider,
+					ctx.model?.api,
+				) && {
+					onToolDrops: (tags: readonly number[]) =>
+						notePiFlushedToolTags(sessionId, tags),
+				}),
+			});
 
 			// Mirrors OpenCode `hook.ts:438-441` `onFlush`: explicit
 			// flush is a "force everything to refresh" semantic, so we

@@ -21,6 +21,7 @@ import {
 import {
     hiddenRunPlacement,
     matchesHiddenRunLocation,
+    supportsHolderArchive,
     supportsQuietHiddenChildren,
 } from "./hidden-run-holder";
 import { type HiddenChildHook, noteTimedOutHiddenChild } from "./hooks/hidden-child";
@@ -80,6 +81,10 @@ export function createNativeHiddenChildren(
     },
 ): HiddenChildLifecycle {
     const quiet = supportsQuietHiddenChildren(options.hostVersion);
+    const archiveHolder =
+        host.archiveHolder && supportsHolderArchive(options.hostVersion)
+            ? { update: host.archiveHolder, log: options.log }
+            : undefined;
     // Removals in flight, so a finished run can wait for the removal its own failure started.
     const removing = new Map<string, Promise<void>>();
     const removeBounded = async (id: string, timeoutMs = options.removalTimeoutMs ?? 5000) => {
@@ -171,7 +176,12 @@ export function createNativeHiddenChildren(
         const input = childCreateInput(identity, role, model);
         const directory = identity.directory;
         if (quiet && host.createHolder) {
-            const placement = await hiddenRunPlacement(host.createHolder, directory, budget);
+            const placement = await hiddenRunPlacement(
+                host.createHolder,
+                directory,
+                budget,
+                archiveHolder,
+            );
             input.id = placement.id;
             input.parentID = placement.parentID;
             delete input.location;
