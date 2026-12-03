@@ -198,23 +198,32 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
 
     /// Delete the chats a round found listed twice ([`super::round`]), in
     /// the order this module describes. Returns whether one waits for a
-    /// later round (a move holds it, the journal was being written, or a
-    /// decision transaction failed or saw new plan writes).
+    /// later round because a hold, a store or journal read, or a decision
+    /// transaction could not complete its decision.
     pub(crate) async fn delete_round(self: &Arc<Self>, due: Vec<Due>) -> bool {
         let mut waiting = false;
         // 1. Hold every chat of the round before anything is read or deleted.
         let mut held = Vec::new();
         for chat in due {
             if !self.host.hold_deciding(&chat.session) {
+                self.forget_move_wait(&chat.session);
                 waiting = true;
                 continue;
             }
             if self.host.frozen(&chat.session) {
                 self.host.release(&chat.session);
-                tracing::info!(agent = %chat.agent, session = %chat.session, "ck-mc: retire: a move holds a retired agent's chat; it is dealt with at a later check");
+                if self
+                    .move_wait_logged
+                    .lock()
+                    .expect("retire move waits")
+                    .insert(chat.session.clone())
+                {
+                    tracing::info!(agent = %chat.agent, session = %chat.session, "ck-mc: retire: a move holds a retired agent's chat; it is dealt with at a later check");
+                }
                 waiting = true;
                 continue;
             }
+            self.forget_move_wait(&chat.session);
             held.push(chat);
         }
         if held.is_empty() {
@@ -239,7 +248,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             Err(error) => {
                 release_all(&held);
                 tracing::warn!(%error, "ck-mc: retire: reading the store failed before a decision; the chats are decided at a later check");
-                return waiting;
+                return true;
             }
         };
         let imports = match journal(self.host.imports()) {
@@ -251,7 +260,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             Journal::Unreadable(why) => {
                 release_all(&held);
                 tracing::warn!(reason = %why, "ck-mc: retire: the move journal could not be read, so the holders of a retired agent's chats are not known; nothing is deleted until it can be read");
-                return waiting;
+                return true;
             }
         };
         let mut checked: Vec<(Due, Holders)> = Vec::new();
@@ -265,6 +274,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                 Err(error) => {
                     self.host.release(&chat.session);
                     self.forget_sighting(&chat.session);
+                    waiting = true;
                     tracing::warn!(agent = %chat.agent, session = %chat.session, %error, "ck-mc: retire: the holders of a retired agent's chat could not be read; it is tried again at the next check");
                 }
             }
@@ -294,6 +304,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                 Ok(sessions) => holders.sessions = sessions,
                 Err(error) => {
                     self.host.release(&chat.session);
+                    waiting = true;
                     tracing::warn!(session = %chat.session, %error, "ck-mc: retire: the session store could not be read before a decision; the chat is decided at a later check");
                     continue;
                 }

@@ -36,7 +36,7 @@ pub(crate) mod tests;
 #[path = "rehearsal_tests.rs"]
 mod rehearsal_tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -173,6 +173,8 @@ pub(crate) struct Retire<L, H> {
     discard_warned: AtomicBool,
     /// The first read that met every condition for a chat id.
     sightings: Mutex<HashMap<String, Sighting>>,
+    /// Chats already reported as waiting for the move that holds them.
+    move_wait_logged: Mutex<HashSet<String>>,
     /// When the next round a sighting waits for is due, if one is set.
     timer: Mutex<Option<tokio::time::Instant>>,
     /// The list was found unknown since start (logged once).
@@ -262,6 +264,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             full: AtomicBool::new(false),
             discard_warned: AtomicBool::new(false),
             sightings: Mutex::default(),
+            move_wait_logged: Mutex::default(),
             timer: Mutex::default(),
             list_warned: AtomicBool::new(false),
             member_warned: AtomicBool::new(false),

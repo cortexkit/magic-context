@@ -1,0 +1,328 @@
+//! Drive real retire timer wakes on a paused clock, without a background loop.
+
+use std::sync::Arc;
+
+use tokio::time::Instant;
+
+use super::fixture_tests::{store, AGENT, GONE, HARNESS, OTHER};
+use super::support_tests::{complete, opened, unopened, Listed, TestHost};
+use crate::agent_data::journal::Imports;
+use crate::retire::{rows, Retire, REPEAT_AFTER};
+
+type FixtureRetire = Retire<Arc<Listed>, Arc<TestHost>>;
+
+fn fixture() -> (tempfile::TempDir, Arc<FixtureRetire>) {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    let list = Listed::with([complete(vec![opened(AGENT, AGENT, HARNESS, GONE)], true)]);
+    (dir, Retire::new(list, host))
+}
+
+fn scheduled(retire: &FixtureRetire) -> Option<Instant> {
+    *retire.timer.lock().unwrap()
+}
+
+fn chat_state(retire: &FixtureRetire, chat: &str) -> Option<String> {
+    rows::decided(&retire.host.conn.lock().unwrap(), chat)
+        .unwrap()
+        .map(|(state, _)| state)
+}
+
+async fn next_round(retire: &Arc<FixtureRetire>) {
+    assert!(scheduled(retire).is_some(), "no next round scheduled");
+    retire.wake.notified().await;
+    retire.step().await;
+}
+
+/// Count timer-driven rounds, including an iteration cap so a past timer
+/// fails instead of keeping virtual time from advancing indefinitely.
+async fn ten_minutes_of_deferrals(retire: &Arc<FixtureRetire>) {
+    retire.check().await;
+    next_round(retire).await; // The first due decision, one minute after the first read.
+    let start = Instant::now();
+    let horizon = start + 10 * REPEAT_AFTER;
+    let mut rounds = Vec::new();
+    while scheduled(retire).is_some_and(|due| due <= horizon) && rounds.len() < 40 {
+        next_round(retire).await;
+        rounds.push(Instant::now() - start);
+    }
+    assert_eq!(
+        rounds,
+        (1..=10)
+            .map(|minute| minute * REPEAT_AFTER)
+            .collect::<Vec<_>>(),
+        "{} further rounds and {} list reads over {:?} of virtual time",
+        rounds.len(),
+        retire.source.reads(),
+        Instant::now() - start,
+    );
+    assert_eq!(retire.source.reads(), 12);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_frozen_chat_retries_each_minute_then_deletes_when_unfrozen() {
+    let (_dir, retire) = fixture();
+    retire.host.frozen.lock().unwrap().insert(GONE.into());
+    ten_minutes_of_deferrals(&retire).await;
+    retire.host.frozen.lock().unwrap().clear();
+    next_round(&retire).await;
+    assert_eq!(chat_state(&retire, GONE).as_deref(), Some("deleted"));
+    assert_eq!(retire.source.reads(), 13);
+    assert_eq!(scheduled(&retire), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_decision_write_retries_each_minute_and_still_warns_each_time() {
+    let (_dir, retire) = fixture();
+    retire
+        .host
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_decision BEFORE INSERT ON retire_chats
+         WHEN NEW.state = 'deleting' BEGIN SELECT RAISE(FAIL, 'test decision write failure'); END;",
+        )
+        .unwrap();
+    let log = crate::test_log::capture();
+    ten_minutes_of_deferrals(&retire).await;
+    assert_eq!(chat_state(&retire, GONE), None);
+    assert_eq!(log.count("retire: deciding a round's chats failed"), 11);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_busy_move_journal_retries_each_minute() {
+    let (_dir, retire) = fixture();
+    *retire.host.imports.lock().unwrap() = Imports::Busy;
+    ten_minutes_of_deferrals(&retire).await;
+    assert_eq!(chat_state(&retire, GONE), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_younger_sighting_keeps_its_deadline_beside_a_deferred_chat() {
+    let (_dir, retire) = fixture();
+    retire.host.frozen.lock().unwrap().insert(GONE.into());
+    retire.check().await;
+    let first = Instant::now();
+    tokio::time::advance(REPEAT_AFTER / 2).await;
+    *retire.source.script.lock().unwrap() = [complete(
+        vec![
+            opened(AGENT, AGENT, HARNESS, GONE),
+            opened(AGENT, AGENT, HARNESS, OTHER),
+        ],
+        true,
+    )]
+    .into();
+    retire.check().await;
+    assert_eq!(scheduled(&retire), Some(first + REPEAT_AFTER));
+    next_round(&retire).await;
+    let younger_due = first + REPEAT_AFTER + REPEAT_AFTER / 2;
+    assert_eq!(scheduled(&retire), Some(younger_due));
+    assert_eq!(chat_state(&retire, OTHER), None);
+    next_round(&retire).await;
+    assert_eq!(Instant::now(), younger_due);
+    assert_eq!(chat_state(&retire, OTHER).as_deref(), Some("deleted"));
+    assert_eq!(chat_state(&retire, GONE), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_wait_is_logged_once_until_the_hold_ends_and_returns() {
+    let (_dir, retire) = fixture();
+    let log = crate::test_log::capture();
+    let move_line = "retire: a move holds a retired agent's chat";
+    *retire.source.script.lock().unwrap() = [complete(
+        vec![
+            opened(AGENT, AGENT, HARNESS, GONE),
+            opened(AGENT, AGENT, HARNESS, OTHER),
+        ],
+        true,
+    )]
+    .into();
+    retire
+        .host
+        .frozen
+        .lock()
+        .unwrap()
+        .extend([GONE.into(), OTHER.into()]);
+    retire.check().await;
+    for _ in 0..3 {
+        next_round(&retire).await;
+    }
+    assert_eq!(log.count(move_line), 2);
+    retire.host.frozen.lock().unwrap().remove(GONE);
+    // Keep the chat undecided for a different reason so a subsequent move
+    // can hold the same chat again.
+    *retire.host.imports.lock().unwrap() = Imports::Busy;
+    next_round(&retire).await;
+    assert_eq!(log.count(move_line), 2);
+    *retire.host.imports.lock().unwrap() = Imports::Read(Vec::new());
+    retire.host.frozen.lock().unwrap().insert(GONE.into());
+    next_round(&retire).await;
+    next_round(&retire).await;
+    assert_eq!(log.count(move_line), 3);
+
+    retire.source.script.lock().unwrap().clear();
+    next_round(&retire).await;
+    assert_eq!(scheduled(&retire), None);
+    *retire.source.script.lock().unwrap() =
+        [complete(vec![opened(AGENT, AGENT, HARNESS, GONE)], true)].into();
+    retire.check().await;
+    next_round(&retire).await;
+    assert_eq!(log.count(move_line), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_waiting_does_not_schedule_a_round() {
+    let (_dir, retire) = fixture();
+    retire.source.script.lock().unwrap().clear();
+    retire.check().await;
+    assert_eq!(retire.source.reads(), 1);
+    assert_eq!(scheduled(&retire), None);
+}
+
+async fn assert_due_chat_retries(retire: &Arc<FixtureRetire>, keeps_sighting: bool) {
+    next_round(retire).await;
+    assert_eq!(scheduled(retire), Some(Instant::now() + REPEAT_AFTER));
+    assert_eq!(chat_state(retire, GONE), None);
+    assert_eq!(
+        retire.sightings.lock().unwrap().contains_key(GONE),
+        keeps_sighting
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_prepare_refusing_the_retire_hold_retries_a_minute_later() {
+    let (_dir, retire) = fixture();
+    retire.check().await;
+    let _prepare = retire.host.gate.claim_for_move(GONE).unwrap();
+    assert_due_chat_retries(&retire, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unavailable_journal_at_either_read_keeps_a_due_retry() {
+    for (after_look, problem) in [
+        (false, Imports::Unreadable("first journal lookup".into())),
+        (true, Imports::Unreadable("second journal lookup".into())),
+        (true, Imports::Busy),
+    ] {
+        let (_dir, retire) = fixture();
+        retire.check().await;
+        if after_look {
+            *retire.host.after_holders.lock().unwrap() = Some(Box::new(move |host| {
+                *host.imports.lock().unwrap() = problem;
+            }));
+        } else {
+            *retire.host.imports.lock().unwrap() = problem;
+        }
+        assert_due_chat_retries(&retire, true).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_store_read_keeps_the_due_sighting_and_retries() {
+    for (sql, warning) in [
+        (
+            "CREATE TEMP VIEW session_agent AS SELECT * FROM missing_stamps",
+            "reading what the store holds for retired agents' chats failed",
+        ),
+        (
+            "CREATE TEMP VIEW schema_migrations_meta AS SELECT 'fixture_key' AS key",
+            "reading the store failed before a decision",
+        ),
+    ] {
+        let (_dir, retire) = fixture();
+        retire.check().await;
+        // Only the writer sees the substitute view; the fixture's normal
+        // schema remains in place for the other reads.
+        retire.host.conn.lock().unwrap().execute_batch(sql).unwrap();
+        let log = crate::test_log::capture();
+        assert_due_chat_retries(&retire, true).await;
+        assert_eq!(log.count(warning), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_holder_read_retries_without_changing_which_sighting_is_kept() {
+    for after_look in [false, true] {
+        let (dir, retire) = fixture();
+        retire.check().await;
+        let path = dir.path().join("sessions.db");
+        let unreadable_holder = move || {
+            // SQLite stores the blob, but a holder read cannot decode its
+            // runner as a string.
+            rusqlite::Connection::open(path).unwrap().execute(
+                "INSERT INTO memory_contexts(runner, harness, session, context) VALUES (X'FE', ?1, ?2, '{}')",
+                [HARNESS, GONE],
+            ).unwrap();
+        };
+        if after_look {
+            *retire.host.after_holders.lock().unwrap() =
+                Some(Box::new(move |_| unreadable_holder()));
+        } else {
+            unreadable_holder();
+        }
+        let log = crate::test_log::capture();
+        assert_due_chat_retries(&retire, after_look).await;
+        let warning = if after_look {
+            "the session store could not be read before a decision"
+        } else {
+            "the holders of a retired agent's chat could not be read"
+        };
+        assert_eq!(log.count(warning), 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plan_write_deferring_the_first_batch_keeps_a_due_retry() {
+    let (_dir, retire) = fixture();
+    retire.check().await;
+    *retire.host.after_holders.lock().unwrap() = Some(Box::new(|host| {
+        rows::bump_plan_epoch(&host.conn.lock().unwrap()).unwrap();
+    }));
+    assert_due_chat_retries(&retire, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsettled_list_and_busy_journal_keep_the_earlier_future_deadline() {
+    let (_dir, retire) = fixture();
+    *retire.source.script.lock().unwrap() = [complete(
+        vec![unopened(AGENT, "opencode2-session", "ref")],
+        false,
+    )]
+    .into();
+    *retire.host.imports.lock().unwrap() = Imports::Busy;
+    let first = Instant::now();
+    retire.check().await;
+    assert_eq!(scheduled(&retire), Some(first + REPEAT_AFTER));
+    next_round(&retire).await;
+    assert_eq!(retire.source.reads(), 2);
+    assert_eq!(Instant::now(), first + REPEAT_AFTER);
+    assert_eq!(scheduled(&retire), Some(first + 2 * REPEAT_AFTER));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsettled_list_keeps_its_backoff_if_the_store_read_fails() {
+    let (_dir, retire) = fixture();
+    *retire.source.script.lock().unwrap() =
+        [complete(vec![opened(AGENT, AGENT, HARNESS, GONE)], false)].into();
+    *retire.list_retries.lock().unwrap() = 1;
+    retire
+        .host
+        .conn
+        .lock()
+        .unwrap()
+        .execute_batch("CREATE TEMP VIEW session_agent AS SELECT * FROM missing_stamps")
+        .unwrap();
+    let first = Instant::now();
+    let log = crate::test_log::capture();
+    retire.check().await;
+    assert_eq!(
+        log.count("reading what the store holds for retired agents' chats failed"),
+        1
+    );
+    assert_eq!(
+        scheduled(&retire),
+        Some(first + crate::retire::LIST_RETRY[1])
+    );
+}

@@ -170,6 +170,19 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             self.retry_list();
         }
         let grouped = group(chats, || self.host.imports());
+        // An unresolved move ref cannot tell us whether the list stopped
+        // naming a chat. Keep its log suppression until we know.
+        if !grouped.waiting
+            && !grouped
+                .refs
+                .values()
+                .any(|&reason| reason == JOURNAL_UNREADABLE)
+        {
+            self.move_wait_logged
+                .lock()
+                .expect("retire move waits")
+                .retain(|session| grouped.chats.contains_key(session));
+        }
         let sessions: Vec<String> = grouped.chats.keys().cloned().collect();
         let refs = grouped.refs.clone();
         let now = super::now_ms();
@@ -197,6 +210,9 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             Ok(stored) => stored,
             Err(error) => {
                 tracing::warn!(%error, "ck-mc: retire: reading what the store holds for retired agents' chats failed; nothing is decided this round");
+                if grouped.waiting || (caught_up && !grouped.chats.is_empty()) {
+                    self.schedule(started, true);
+                }
                 return;
             }
         };
@@ -300,7 +316,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             })
             .await;
         }
-        self.schedule(waiting);
+        self.schedule(started, waiting);
     }
 
     /// An unknown read: every sighting is forgotten, and each chat that had
@@ -360,6 +376,14 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             .lock()
             .expect("retire sightings")
             .remove(session);
+        self.forget_move_wait(session);
+    }
+
+    pub(super) fn forget_move_wait(&self, session: &str) {
+        self.move_wait_logged
+            .lock()
+            .expect("retire move waits")
+            .remove(session);
     }
 
     /// Record chat id `session` left stored for `reason`, and log when that
@@ -381,23 +405,30 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         }
     }
 
-    /// Make sure a round runs once the earliest waiting sighting is a minute
-    /// old, or a minute from now when `waiting` (a move holds a chat, or the
-    /// journal was being written).
-    fn schedule(self: &Arc<Self>, waiting: bool) {
+    /// Keep a younger sighting's deadline. A chat that was already due when
+    /// the read started waits another minute if it is still undecided.
+    fn schedule(self: &Arc<Self>, started: tokio::time::Instant, waiting: bool) {
+        let now = tokio::time::Instant::now();
+        let retry = now + self.repeat_after;
         let earliest = self
             .sightings
             .lock()
             .expect("retire sightings")
             .values()
-            .map(|sighting| sighting.ended + self.repeat_after)
+            .map(|sighting| {
+                let due = sighting.ended + self.repeat_after;
+                if due <= started {
+                    retry
+                } else {
+                    // The minute can expire during the read; that chat has
+                    // not had its due check yet, so wake as soon as possible.
+                    due.max(now)
+                }
+            })
             .min();
-        let due = match (earliest, waiting) {
-            (Some(due), _) => due,
-            (None, true) => tokio::time::Instant::now() + self.repeat_after,
-            (None, false) => return,
-        };
-        self.wake_at(due);
+        if let Some(due) = earliest.or(waiting.then_some(retry)) {
+            self.wake_at(due);
+        }
     }
 
     /// A read was unknown or not caught up: read again after the next step
