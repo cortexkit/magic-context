@@ -1885,7 +1885,7 @@ impl AppCaller {
             if self.operator_app.as_deref() != Some("alfonso-desktop") {
                 return Err(Refusal::new(
                     "operator_carrier_required",
-                    "This app build is not trusted on this computer; trust it with `ck app trust`.",
+                    "Magic Context serves a local app only when the daemon confirms it is the CortexKit desktop app. On macOS, trust a development build with `ck app trust`.",
                     None,
                 ));
             }

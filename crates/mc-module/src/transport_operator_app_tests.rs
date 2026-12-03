@@ -45,7 +45,7 @@ pub(super) fn with_desktop_stamp(request: RouteBindRequest) -> RouteBindRequest 
 
 const REFUSAL_CODE: &str = "operator_carrier_required";
 const REFUSAL_MESSAGE: &str =
-    "This app build is not trusted on this computer; trust it with `ck app trust`.";
+    "Magic Context serves a local app only when the daemon confirms it is the CortexKit desktop app. On macOS, trust a development build with `ck app trust`.";
 
 fn targets() -> [RouteTarget; 2] {
     [
