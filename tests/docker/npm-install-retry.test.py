@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import subprocess
@@ -57,12 +58,15 @@ if args == ['root', '--global']:
     print(Path('global prefix/node_modules').resolve())
     sys.exit(0)
 
-assert args[:4] == ['install', '--fetch-timeout=60000', '--fetch-retries=0', '--color=false'], args
+options = ['install', '--fetch-timeout=60000', '--fetch-retries=2', '--fetch-retry-mintimeout=2000',
+           '--fetch-retry-maxtimeout=10000', '--color=false']
+assert args[:len(options)] == options, args
+args = args[len(options):]
 if mode == 'dirty-global':
-    assert args[4:] == ['--global', '@scope/package@latest'], args
+    assert args == ['--global', '@scope/package@latest'], args
     partial = Path('global prefix/node_modules/@scope/package')
 else:
-    assert args[4:] == ['--prefix', 'local prefix', './local package.tgz'], args
+    assert args == ['--prefix', 'local prefix', './local package.tgz'], args
     partial = Path('local prefix/node_modules')
 count = count_calls('installs')
 
@@ -133,6 +137,15 @@ class NpmInstallRetryTests(unittest.TestCase):
         self.assertEqual((self.root / "checks").read_text(), str(checks), result.stderr)
         self.assertEqual((self.root / "pauses").read_text().splitlines(), ["2", "4"][:installs - 1])
 
+    def assert_retry_reason(self, result, attempt, reason):
+        prefix = re.escape(f"stub step: attempt {attempt}/3 failed ({reason})")
+        self.assertRegex(result.stderr, prefix + r" in \d+s; retrying\n")
+
+    def assert_final_reason(self, result, attempts, reason):
+        noun = "attempt" if attempts == 1 else "attempts"
+        prefix = re.escape(f"stub step failed after {attempts} {noun} ({reason})")
+        self.assertRegex(result.stderr.splitlines()[-1], "^" + prefix + r"; last attempt took \d+s$")
+
     def test_success_runs_once(self):
         result = self.run_stub("success", check=True)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -150,7 +163,7 @@ class NpmInstallRetryTests(unittest.TestCase):
         self.assertTrue(pid_path.exists(), result.stderr)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_attempts(result, 2)
-        self.assertIn(f"attempt 1/3 failed (timeout after {ATTEMPT_TIMEOUT}s); retrying", result.stderr)
+        self.assert_retry_reason(result, 1, f"timeout after {ATTEMPT_TIMEOUT}s")
 
     def assert_child_stopped(self, pid):
         try:
@@ -176,19 +189,20 @@ class NpmInstallRetryTests(unittest.TestCase):
         self.assertTrue(pid_path.exists(), result.stderr)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_attempts(result, 2, checks=2)
-        self.assertIn(f"attempt 1/3 failed (timeout after {ATTEMPT_TIMEOUT}s); retrying", result.stderr)
+        self.assert_retry_reason(result, 1, f"timeout after {ATTEMPT_TIMEOUT}s")
 
     def test_two_resets_then_success(self):
         result = self.run_stub("reset-twice", check=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_attempts(result, 3, checks=1)
-        self.assertEqual(result.stderr.count("failed (ECONNRESET); retrying"), 2)
+        for attempt in (1, 2):
+            self.assert_retry_reason(result, attempt, "ECONNRESET")
 
     def test_three_resets_report_the_last_reason_and_status(self):
         result = self.run_stub("reset")
         self.assertEqual(result.returncode, 19, result.stderr)
         self.assert_attempts(result, 3)
-        self.assertEqual(result.stderr.splitlines()[-1], "stub step failed after 3 attempts (ECONNRESET)")
+        self.assert_final_reason(result, 3, "ECONNRESET")
 
     def test_permanent_errors_are_not_retried_and_keep_npm_diagnostics(self):
         for code in ("ETARGET", "E404", "EUNSUPPORTEDPROTOCOL", "ERESOLVE", "unknown"):
@@ -198,13 +212,13 @@ class NpmInstallRetryTests(unittest.TestCase):
                 self.assert_attempts(result, 1)
                 self.assertIn("npm resolver: cannot install that package", result.stderr)
                 reason = "npm exited 42" if code == "unknown" else code
-                self.assertEqual(result.stderr.splitlines()[-1], f"stub step failed after 1 attempt ({reason})")
+                self.assert_final_reason(result, 1, reason)
 
     def test_a_failing_check_is_an_install_failure(self):
         result = self.run_stub("bad-check", check=True)
         self.assertEqual(result.returncode, 17, result.stderr)
         self.assert_attempts(result, 3, checks=3)
-        self.assertEqual(result.stderr.splitlines()[-1], "stub step failed after 3 attempts (post-install check exited 17)")
+        self.assert_final_reason(result, 3, "post-install check exited 17")
 
     def test_local_retry_removes_the_half_installed_tree(self):
         result = self.run_stub("dirty-local")

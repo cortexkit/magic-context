@@ -9,7 +9,7 @@ usage() {
 fail() {
     local noun=attempts
     if (( attempt == 1 )); then noun=attempt; fi
-    printf '%s failed after %s %s (%s)\n' "$label" "$attempt" "$noun" "$1" >&2
+    printf '%s failed after %s %s (%s); last attempt took %ss\n' "$label" "$attempt" "$noun" "$1" "$duration" >&2
     exit "$status"
 }
 
@@ -48,8 +48,8 @@ checking=$scratch/checking
 for attempt in 1 2 3; do
     rm -f -- "$checking"
     started=$SECONDS
-    # npm's fetch timeout covers individual requests. Retry the whole install
-    # here instead of letting npm back off separately for each dependency.
+    # Short npm backoffs absorb a dropped request in seconds. The outer timeout
+    # bounds a stalled install, so the helper can retry the whole install.
     # shellcheck disable=SC2016
     timeout --kill-after="${kill_grace}s" "${attempt_timeout}s" bash -c '
         checking=$1
@@ -57,7 +57,8 @@ for attempt in 1 2 3; do
         check=()
         while [[ $1 != -- ]]; do check+=("$1"); shift; done
         shift
-        npm install --fetch-timeout=60000 --fetch-retries=0 --color=false "$@" || exit "$?"
+        npm install --fetch-timeout=60000 --fetch-retries=2 --fetch-retry-mintimeout=2000 \
+            --fetch-retry-maxtimeout=10000 --color=false "$@" || exit "$?"
         if (( ${#check[@]} )); then
             : > "$checking"
             exec "${check[@]}"
@@ -66,6 +67,7 @@ for attempt in 1 2 3; do
     pid=$!
     status=0
     wait "$pid" || status=$?
+    duration=$((SECONDS - started))
     if (( status != 0 )); then
         # If npm exits on TERM before its children do, timeout can exit before
         # its kill grace elapses. Stop stragglers before touching the install tree.
@@ -73,7 +75,7 @@ for attempt in 1 2 3; do
     fi
     cat "$log" >&2
     if (( status == 0 )); then
-        printf '%s: attempt %s/3 succeeded in %ss\n' "$label" "$attempt" "$((SECONDS - started))"
+        printf '%s: attempt %s/3 succeeded in %ss\n' "$label" "$attempt" "$duration"
         exit 0
     fi
 
@@ -104,6 +106,6 @@ for attempt in 1 2 3; do
         reset_dir=$root/$global_package
     fi
     rm -rf -- "$reset_dir" || fail "$reason; could not clean $reset_dir"
-    printf '%s: attempt %s/3 failed (%s); retrying\n' "$label" "$attempt" "$reason" >&2
+    printf '%s: attempt %s/3 failed (%s) in %ss; retrying\n' "$label" "$attempt" "$reason" "$duration" >&2
     sleep "$((attempt * 2))"
 done
