@@ -177,6 +177,13 @@ async fn translated_move_repair_indexes_a_replaced_tail_on_the_first_destination
         0
     );
 
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM message_history_source WHERE session_id=?1 AND message_ordinal=5",
+            &new.session
+        ),
+        0
+    );
     let runner = start_destination(source.provider(), target, moved, 5).await;
     runner.provider().module().idle(&new).await.unwrap();
     assert_eq!(count("SELECT count(*) FROM message_history_fts WHERE session_id=?1 AND message_id='msg00005' AND message_history_fts MATCH 'Imported'",&new.session),1);

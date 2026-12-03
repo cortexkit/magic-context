@@ -203,6 +203,10 @@ fn guarded_runner_move_fts_statements_seek_by_rowid_under_the_write_lock() {
     );
     let conn = fixture.context();
     for sql in statements {
+        assert!(
+            !sql.starts_with("SELECT rowid,* FROM \"message_history_fts\""),
+            "the mover must not compare raw search content under the write lock: {sql}"
+        );
         let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let count = explain.parameter_count();
         let plan = explain
