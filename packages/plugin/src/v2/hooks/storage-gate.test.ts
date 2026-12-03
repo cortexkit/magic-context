@@ -322,12 +322,46 @@ test("boot wait does not count time an off-thread schema migration spends", asyn
 scaleTest(
     "boot wait gives up on an unresolved open after its deadline",
     async (slow) => {
-        const gate = createV2StorageGate({ open: () => new Promise<null>(() => {}) });
-        const started = performance.now();
-        const timeout = slow ? 15_000 : 30;
-        expect(await probeV2StorageAtBoot(gate, slow ? undefined : timeout)).toBeUndefined();
-        expect(performance.now() - started).toBeGreaterThanOrEqual(timeout);
-        expect(gate.current()).toBeUndefined();
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+        const started = Date.now();
+        __setOffThreadMigrationClockForTests({
+            now: () => Date.now() - started,
+            setTimeout(callback, delayMs) {
+                const timer = setTimeout(callback, delayMs);
+                return () => clearTimeout(timer);
+            },
+        });
+        const opening = Promise.withResolvers<void>();
+        const opened = Promise.withResolvers<null>();
+        const gate = createV2StorageGate({
+            open: () => {
+                opening.resolve();
+                return opened.promise;
+            },
+        });
+        const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+        try {
+            let finished = false;
+            const timeout = slow ? 15_000 : 30;
+            const pending = probeV2StorageAtBoot(gate, slow ? undefined : timeout).then((db) => {
+                finished = true;
+                return db;
+            });
+            await opening.promise;
+            jest.advanceTimersByTime(timeout - 1);
+            await settle();
+            expect(finished).toBe(false);
+
+            jest.advanceTimersByTime(1);
+            await settle();
+            expect(finished).toBe(true);
+            expect(await pending).toBeUndefined();
+            expect(gate.current()).toBeUndefined();
+        } finally {
+            opened.resolve(null);
+            __resetOffThreadMigrationClockForTests();
+            jest.useRealTimers();
+        }
     },
     30_000,
 );
