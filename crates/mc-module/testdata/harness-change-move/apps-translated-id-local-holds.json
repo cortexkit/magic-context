@@ -163,6 +163,7 @@
         "sessions": [
           {
             "last_activity_at": 1000000,
+            "note_count": 1,
             "preset": "head",
             "session": {
               "harness": "claude-code",
@@ -291,6 +292,7 @@
         "sessions": [
           {
             "last_activity_at": 1002000,
+            "note_count": 0,
             "preset": "head",
             "session": {
               "harness": "mock",
@@ -588,6 +590,7 @@
         "sessions": [
           {
             "last_activity_at": 1000000,
+            "note_count": 1,
             "preset": "head",
             "session": {
               "harness": "opencode2",
@@ -824,6 +827,7 @@
         "sessions": [
           {
             "last_activity_at": 1000000,
+            "note_count": 0,
             "preset": "head",
             "session": {
               "harness": "claude-code",
