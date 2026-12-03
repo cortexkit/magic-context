@@ -16,6 +16,7 @@ type MoveHook = Box<dyn FnOnce()>;
 thread_local! {
     pub(super) static BEFORE_FINAL_FENCE: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
     pub(super) static BETWEEN_RESUME_READS: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
+    pub(super) static BEFORE_RUNNER_STATE_SAVE: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
 }
 
 const PROGRESS_PREFIX: &str = "mode3_runner_move:";
@@ -555,6 +556,10 @@ fn run(
         cortexkit_role_compaction::view::EditOp::Cut { through } => Some(through.clone()),
         _ => None,
     });
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_RUNNER_STATE_SAVE.with_borrow_mut(Option::take) {
+        hook();
+    }
     if request.changes_name() {
         durable.move_reply = Some(crate::store::MoveReplyReceipt {
             checksum: progress["checksum"]
@@ -563,13 +568,20 @@ fn run(
                 .into(),
             reply: serde_json::to_string(&reply).map_err(|error| error.to_string())?,
         });
-    }
-    if guarded {
-        store.save_for_move(target, &durable)
+        if !store
+            .save_for_move(target, &durable)
+            .map_err(|e| format!("state_save_failed: {e}"))?
+        {
+            return db.with_connection(|conn| {
+                movement.finished_reply(conn, store)?
+                    .ok_or_else(|| "move_reply_unavailable: the destination state does not carry this move's receipt".into())
+            });
+        }
     } else {
-        store.save(target, &durable)
+        store
+            .save(target, &durable)
+            .map_err(|e| format!("state_save_failed: {e}"))?;
     }
-    .map_err(|e| format!("state_save_failed: {e}"))?;
     #[cfg(test)]
     super::tests::after_commit("runner/state_save")?;
     #[cfg(test)]
