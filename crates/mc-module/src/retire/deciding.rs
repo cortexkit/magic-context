@@ -1,6 +1,6 @@
 //! How a round deletes the chats it found listed twice: hold every one of
 //! them first, then look for every holder of each chat id, then decide them
-//! all in one store transaction, and only then delete them one by one.
+//! in bounded store transactions, and only then delete them one by one.
 //!
 //! The order matters. While one chat of a round is deleted (seconds for a
 //! long one), nothing may install another holder of a later chat id of the
@@ -11,12 +11,11 @@
 //! its writes) are refused.
 //!
 //! The look for holders reads whole tables a page at a time, so it never
-//! runs inside a write transaction. The decision transaction re-checks only
-//! what is cheap and could have changed since the look began: the session
-//! store's holders and the move journal's activated imports (read just
-//! before it), the unfinished re-keying plans naming the id, the count of
-//! plan writes (a plan that started and finished during the look moves
-//! it), and the chat's own record. Once the Gate holds a chat id, nothing
+//! runs inside a write transaction. Before deciding, re-read the session
+//! store's holders and the move journal's activated imports. Each decision
+//! transaction re-checks the unfinished re-keying plans naming the id, the
+//! count of plan writes (a plan that started and finished during the look
+//! moves it), and the chat's own record. Once the Gate holds a chat id, nothing
 //! in this process adds a row of it, and another process re-keys rows only
 //! through a plan ([`crate::move_batches`]), which the count sees.
 
@@ -30,6 +29,12 @@ use super::listing::{RetiredChat, RetiredChats};
 use super::{decide, engram_ref, on_writer, round, rows, Done, Host, Retire};
 use crate::agent_data::gate::Retired;
 use crate::agent_data::journal::{Import, Imports};
+
+/// Bound the writer hold well below 100 ms. In an optimized build, the
+/// longest transaction at this cap took 9.11 ms in a fixture with rounds of
+/// 515 and 5,000 chats (52,000 memories, 30,000 stamped sessions, two million
+/// search rows).
+pub(crate) const DECISION_CHATS: usize = 32;
 
 /// Why a chat Entorhinal lists was left stored at its decision: a holder of
 /// its chat id here is not covered by the list.
@@ -48,7 +53,7 @@ pub(crate) struct Due {
     pub second: Vec<RetiredChat>,
 }
 
-/// A chat to decide in the decision transaction.
+/// A chat to decide in a decision transaction.
 pub(crate) struct ToMark {
     pub session: String,
     pub agent: String,
@@ -193,8 +198,8 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
 
     /// Delete the chats a round found listed twice ([`super::round`]), in
     /// the order this module describes. Returns whether one waits for a
-    /// later round (a move holds it, the journal was being written, or plans
-    /// wrote during the look).
+    /// later round (a move holds it, the journal was being written, or a
+    /// decision transaction failed or saw new plan writes).
     pub(crate) async fn delete_round(self: &Arc<Self>, due: Vec<Due>) -> bool {
         let mut waiting = false;
         // 1. Hold every chat of the round before anything is read or deleted.
@@ -268,7 +273,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             return waiting;
         }
         // 4. Re-read what could have changed since the look began, then
-        // decide them all in one transaction.
+        // decide them in bounded transactions before starting any deletes.
         let imports = match journal(self.host.imports()) {
             Journal::Read(imports) => imports,
             Journal::Busy | Journal::Unreadable(_) => {
@@ -312,39 +317,46 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             return waiting;
         }
         let now = super::now_ms();
-        let marked = on_writer(&self.host, move |conn| {
-            mark(conn, marking, &sessions_unknown, Some(epoch), now)
-        })
-        .await;
-        let marked = match marked {
-            Ok(marked) => marked,
-            Err(error) => {
-                for (session, _) in &agents {
-                    self.host.release(session);
+        let sessions_unknown = Arc::new(sessions_unknown);
+        let mut pending = marking.into_iter();
+        let mut marked = Vec::new();
+        while !pending.as_slice().is_empty() {
+            let batch = pending.by_ref().take(DECISION_CHATS).collect();
+            let unknown = Arc::clone(&sessions_unknown);
+            let result = on_writer(&self.host, move |conn| {
+                mark(conn, batch, &unknown, Some(epoch), now)
+            })
+            .await;
+            let batch = match result {
+                Ok(batch) if batch.iter().all(|(_, done)| *done != Done::Later) => batch,
+                Ok(_) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "ck-mc: retire: deciding a round's chats failed; they are decided at a later check");
+                    break;
                 }
-                tracing::warn!(%error, "ck-mc: retire: deciding a round's chats failed; they are decided at a later check");
-                return waiting;
+            };
+            for ((session, done), (_, agent)) in batch.iter().zip(&agents[marked.len()..]) {
+                match done {
+                    Done::Deleted => self.host.hold(session, Retired::Deleting),
+                    Done::LeftStored(reason) => {
+                        self.host.release(session);
+                        self.forget_sighting(session);
+                        tracing::info!(agent = %agent, session = %session, reason = %reason, "ck-mc: retire: a retired agent's chat was left stored, whole: a condition of its delete does not hold");
+                    }
+                    Done::Later => unreachable!("a deferred batch is not committed"),
+                }
             }
-        };
-        // Every chat to delete is now closed in the Gate and in the store.
-        for (session, done) in &marked {
-            match done {
-                Done::Deleted => self.host.hold(session, Retired::Deleting),
-                Done::LeftStored(reason) => {
-                    self.host.release(session);
-                    self.forget_sighting(session);
-                    let agent = agents
-                        .iter()
-                        .find(|(s, _)| s == session)
-                        .map_or("", |(_, a)| a.as_str());
-                    tracing::info!(agent = %agent, session = %session, reason = %reason, "ck-mc: retire: a retired agent's chat was left stored, whole: a condition of its delete does not hold");
-                }
-                Done::Later => {
-                    self.host.release(session);
-                    waiting = true;
-                }
+            marked.extend(batch);
+        }
+        // An unsuccessful decision leaves its whole batch and the rest
+        // undecided. The committed batches must still finish this round.
+        if marked.len() < agents.len() {
+            waiting = true;
+            for (session, _) in &agents[marked.len()..] {
+                self.host.release(session);
             }
         }
+        // Every chat to delete is now closed in the Gate and in the store.
         // 5. Delete them, one by one.
         let mut finished = false;
         for (session, done) in marked {

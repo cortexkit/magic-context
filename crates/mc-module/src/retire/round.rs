@@ -22,6 +22,8 @@
 //! the list no longer names is forgotten. An unknown read forgets every
 //! sighting. The module never deletes a chat the list does not name, and
 //! Entorhinal's incarnation is never compared.
+//! The round holds every due chat before reading its holders, decides them
+//! in bounded transactions, and then deletes only the chats marked closed.
 //!
 //! A chat moved to this computer and never opened here is listed by the ref
 //! of its move. It is found through the move journal's activated imports of

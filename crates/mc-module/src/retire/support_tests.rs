@@ -121,10 +121,14 @@ pub(crate) struct TestHost {
     /// been answered: a test adds a holder or a plan write here, between a
     /// round's look for holders and its decision.
     pub after_holders: Mutex<Option<AfterHolders>>,
+    /// Run after a writer job has returned and released its connection.
+    pub after_write: Mutex<Option<AfterWrite>>,
 }
 
 /// What [`TestHost::after_holders`] runs.
 pub(crate) type AfterHolders = Box<dyn FnOnce(&TestHost) + Send>;
+
+type AfterWrite = Box<dyn Fn(&TestHost) + Send>;
 
 /// Rows a test writes as an in-flight job of a chat being stopped would.
 pub(crate) type LateWrite = Box<dyn FnMut(&Connection) + Send>;
@@ -142,14 +146,17 @@ impl TestHost {
             discarded: Mutex::default(),
             imports: Mutex::new(Imports::Read(Vec::new())),
             after_holders: Mutex::default(),
+            after_write: Mutex::default(),
         }
     }
 }
 
 impl Host for Arc<TestHost> {
     fn write(&self, job: crate::search::background::ContextJob) -> bool {
-        let mut conn = self.conn.lock().unwrap();
-        job(Some(&mut conn));
+        job(Some(&mut self.conn.lock().unwrap()));
+        if let Some(after) = self.after_write.lock().unwrap().as_ref() {
+            after(self);
+        }
         true
     }
 

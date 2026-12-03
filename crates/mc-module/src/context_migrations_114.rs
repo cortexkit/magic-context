@@ -14,6 +14,8 @@
 //! started before a delete can still try to write after it finished. A test
 //! fails when a table a retire deletes from is missing from [`FENCED`].
 
+use std::collections::HashSet;
+
 use rusqlite::{Connection, OptionalExtension, Transaction};
 
 use crate::retire::rows::CLOSED_STATES;
@@ -273,7 +275,15 @@ pub(crate) fn session_agent_114(tx: &Transaction) -> rusqlite::Result<()> {
 /// Create the fence's triggers that are missing, in the caller's
 /// transaction.
 pub(crate) fn create_fence(conn: &Connection) -> rusqlite::Result<()> {
-    let absent = missing_fence(conn)?.len() == triggers().len();
+    let missing = missing_fence(conn)?;
+    // The trigger predicates read the chat's current state themselves. Once
+    // the fence is complete, closing another chat needs no schema changes or
+    // table-metadata reads beyond checking that the triggers are still there.
+    if missing.is_empty() {
+        crate::retire::fence::fence_may_stand(true);
+        return Ok(());
+    }
+    let absent = missing.len() == triggers().len();
     for (table, keyed, filter) in FENCED {
         conn.execute_batch(&fence_sql(table, *keyed, filter))?;
     }
@@ -380,18 +390,19 @@ pub(crate) fn drop_fence(conn: &Connection) -> rusqlite::Result<()> {
 
 /// The fence's triggers the store does not have.
 pub(crate) fn missing_fence(conn: &Connection) -> rusqlite::Result<Vec<String>> {
-    let mut missing = Vec::new();
-    for name in triggers() {
-        let present: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = ?1)",
-            [&name],
-            |row| row.get(0),
-        )?;
-        if !present {
-            missing.push(name);
-        }
-    }
-    Ok(missing)
+    // SQLite cannot seek sqlite_schema by name. Read it once, not once for
+    // every expected trigger, then compare the exact names.
+    let present: HashSet<String> = conn
+        .prepare_cached(
+            "SELECT name FROM sqlite_schema
+              WHERE type = 'trigger' AND name LIKE 'retire\\_fence\\_%' ESCAPE '\\'",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(triggers()
+        .into_iter()
+        .filter(|name| !present.contains(name))
+        .collect())
 }
 
 /// What [`settle`] did at start.
