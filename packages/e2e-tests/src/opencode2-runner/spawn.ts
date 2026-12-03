@@ -701,14 +701,65 @@ export function assertOpenPaths(
 	}
 }
 
-/** Retry only lsof's transient partial-inventory status, without treating it as success. */
-export function resampleTransientInventory<T extends { status: number | null }>(sample: () => T): T {
-    let result = sample();
-    for (let retry = 0; result.status === 1 && retry < 2; retry++) {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-        result = sample();
-    }
-    return result;
+/** What the group inventory asks the system; tests replace it. */
+export interface GroupInventorySource {
+	/** The id and `ps` state of every process whose group is `group`. */
+	members(group: number): [pid: string, state: string][];
+	lsof(pid: string): { status: number | null; stdout: string; stderr: string };
+	/** A process's `ps` state now, or undefined when it no longer exists. */
+	state(pid: string): string | undefined;
+}
+
+const systemGroupInventory: GroupInventorySource = {
+	members(group) {
+		const ps = spawnSync("ps", ["-axo", "pid=,pgid=,stat="], { encoding: "utf8", windowsHide: true });
+		if (ps.status !== 0) throw new Error("Cannot list the process group");
+		return ps.stdout.trim().split("\n")
+			.map((line) => line.trim().split(/\s+/))
+			.filter(([, pgid]) => Number(pgid) === group)
+			.map(([id, , state]) => [id ?? "", state ?? ""]);
+	},
+	lsof: (pid) => spawnSync("lsof", ["-p", pid, "-Fin"], { encoding: "utf8", windowsHide: true }),
+	state(pid) {
+		const ps = spawnSync("ps", ["-o", "stat=", "-p", pid], { encoding: "utf8", windowsHide: true });
+		return ps.status === 0 ? ps.stdout.trim() : undefined;
+	},
+};
+
+/** A process that is gone, or exited and not yet collected by its parent (`Z`), holds no file. */
+const holdsNoFiles = (state: string | undefined) => !state || state.startsWith("Z");
+
+/**
+ * The open files of every process in a group, as lsof's field output.
+ *
+ * Each process is asked on its own. A host starts short-lived children, and
+ * one of them can exit between the process list and its lsof call, or sit
+ * exited and uncollected for as long as the host does not collect it. lsof
+ * then exits 1 with nothing to say, for the whole command if several ids were
+ * given. Asking again does not help while such a process stays listed, so a
+ * process that holds no file is left out, and a process that still runs and
+ * cannot be read is an error.
+ */
+export function inventoryProcessGroup(
+	group: number,
+	label: string,
+	source: GroupInventorySource = systemGroupInventory,
+): string {
+	const running = source.members(group).filter(([, state]) => !holdsNoFiles(state));
+	if (!running.length) throw new Error(`${label} process group disappeared before fd inspection`);
+	let inventory = "";
+	let read = 0;
+	for (const [pid] of running) {
+		const result = source.lsof(pid);
+		if (result.status === 0) {
+			inventory += result.stdout.endsWith("\n") ? result.stdout : `${result.stdout}\n`;
+			read++;
+		} else if (!holdsNoFiles(source.state(pid))) {
+			throw new Error(`Cannot inspect ${label} open files of process ${pid}: ${result.stderr}`);
+		}
+	}
+	if (!read) throw new Error(`${label} process group exited during fd inspection`);
+	return inventory;
 }
 
 /** Sample the whole child process group, not an unrelated operator process's writes. */
@@ -717,15 +768,6 @@ export function inspectOpenFiles(
 	root: string,
 	env: NodeJS.ProcessEnv,
 ): string[] {
-	const sample = () => {
-		const ps = spawnSync("ps", ["-axo", "pid=,pgid="], { encoding: "utf8", windowsHide: true });
-		if (ps.status !== 0) throw new Error("Cannot inspect v2 process group");
-		const pids = ps.stdout.trim().split("\n")
-			.map((line) => line.trim().split(/\s+/))
-			.filter(([, group]) => Number(group) === pid).map(([id]) => id);
-		if (!pids.length) throw new Error("v2 process group disappeared before fd inspection");
-		return spawnSync("lsof", ["-p", pids.join(","), "-Fin"], { encoding: "utf8", windowsHide: true });
-	};
 	// A single sample can catch the child at a moment when it holds no open
 	// connection to its database (seen in CI shortly after startup), so the
 	// "database is open" check resamples for up to five seconds. Every sample is
@@ -733,15 +775,11 @@ export function inspectOpenFiles(
 	const db = join(env.XDG_DATA_HOME!, "opencode", env.OPENCODE_DB!);
 	const deadline = Date.now() + 5_000;
 	for (;;) {
-		// A short-lived group member can exit between ps and lsof. Resample the whole
-		// live group, but still require a successful inventory and the database inode.
-		const result = resampleTransientInventory(sample);
-		if (result.status !== 0)
-			throw new Error(`Cannot inspect v2 open files: ${result.stderr}`);
+		const inventory = inventoryProcessGroup(pid, "v2");
 		let fd = "";
 		const paths: string[] = [];
 		const writable: string[] = [];
-		for (const line of result.stdout.split("\n")) {
+		for (const line of inventory.split("\n")) {
 			if (line.startsWith("f")) fd = line.slice(1);
 			if (!line.startsWith("n")) continue;
 			const path = line.slice(1);
@@ -755,7 +793,7 @@ export function inspectOpenFiles(
 		assertOpenPaths(paths, root, [], writable);
 		const expected = statSync(db);
 		let inode: number | undefined;
-		const placements = result.stdout.split("\n").some((line) => {
+		const placements = inventory.split("\n").some((line) => {
 			if (line.startsWith("i")) inode = Number(line.slice(1));
 			return line === `n${db}` && inode === expected.ino;
 		});
