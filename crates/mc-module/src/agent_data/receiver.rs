@@ -69,7 +69,8 @@ use super::journal::{Contents, Cut, Moving, MovingState, Prepared};
 use super::service::{canonical, journal_unreadable, After, Done, Host};
 use super::snapshot::{self, BaselineForm, Local, Snapshot};
 use super::source::{
-    blocking, busy_refusal, cut_folder, label, no_store, session_ref, unavailable,
+    blocking, blocking_store_task, busy_refusal, cut_folder, label, no_store, session_ref,
+    unavailable,
 };
 use super::{crash, formats, install, moved, resolve};
 use crate::context_db::SCHEMA_VERSION;
@@ -434,7 +435,13 @@ async fn stage_each<H: Host>(
     // whatever else is wrong with its rows, from the store's durable record
     // and from this process's Gate. This read gives the right answer; the
     // journal edit checks again under the journal lock.
-    if let Some(refusal) = closed_in_store(db, sessions.iter().map(|session| (*session).clone())) {
+    let to_check = sessions
+        .iter()
+        .map(|session| (*session).clone())
+        .collect::<Vec<_>>();
+    if let Some(refusal) =
+        blocking_store_task(db, move |db| closed_in_store(&db, to_check.into_iter())).await?
+    {
         return Err(refusal);
     }
     for session in &sessions {

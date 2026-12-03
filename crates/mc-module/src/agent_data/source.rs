@@ -942,24 +942,36 @@ pub(crate) async fn blocking<T: Send + 'static>(
     db: &Path,
     work: impl FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
 ) -> Result<T, ErrorBody> {
-    let db = db.to_owned();
+    blocking_store_task(db, move |db| {
+        let mut conn = connect(&db)?;
+        work(&mut conn)
+    })
+    .await?
+    .map_err(|error| unavailable(format!("context.db: {error}")))
+}
+
+/// Move store work off the executor, including work that needs its own
+/// connection flags rather than the move writer's connection.
+pub(crate) async fn blocking_store_task<T: Send + 'static>(
+    db: &Path,
+    work: impl FnOnce(PathBuf) -> T + Send + 'static,
+) -> Result<T, ErrorBody> {
     // A test's plan for stopping the op follows its work onto the thread,
     // so the install's commits can be stopped at too.
     #[cfg(test)]
     let plan = crash::current();
     #[cfg(test)]
-    let store_work = crash::track_store_work(&db);
+    let store_work = crash::track_store_work(db);
+    let db = db.to_owned();
     tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         let _store_work = store_work;
         #[cfg(test)]
         let _plan = crash::enter(plan);
-        let mut conn = connect(&db)?;
-        work(&mut conn)
+        work(db)
     })
     .await
-    .map_err(|error| unavailable(format!("a context.db task of the move stopped: {error}")))?
-    .map_err(|error| unavailable(format!("context.db: {error}")))
+    .map_err(|error| unavailable(format!("a context.db task of the move stopped: {error}")))
 }
 
 /// A connection opened as `ContextDb::open` opens one, foreign keys left
