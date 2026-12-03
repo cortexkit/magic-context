@@ -1,4 +1,7 @@
 use super::*;
+
+#[path = "finished_store_pin.rs"]
+mod finished_store_pin;
 use crate::summary::stretch::{fingerprint, writer_input};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -248,13 +251,20 @@ fn runner_only_move_preserves_base_store_reply_and_view_bytes() {
     .unwrap_err();
     assert!(refusal.starts_with("session_already_moved:"), "{refusal}");
     drop(store);
+    // The logical pin covers every readable row, including rowids. The
+    // physical pin also catches changes to data SQLite no longer references.
+    let context_bytes = read(&context);
+    finished_store_pin::assert_finished_context(
+        &context,
+        include_str!("../../testdata/harness-change-move/runner-only-full.json"),
+    );
     // The physical file pin includes the current migration and bookkeeping.
     // Only the projected rows pin compares this store with the schema-113 mover.
     compare_pin(
         "MC_CAPTURE_RUNNER_ONLY_COMPAT",
         include_str!("../../testdata/harness-change-move/runner-only-bytes.sha256"),
         [
-            ("context.db", read(&context)),
+            ("context.db", context_bytes),
             ("sessions.db", read(&state)),
             ("reply", serde_json::to_vec(&moved).unwrap()),
             ("view", serde_json::to_vec(&moved.view).unwrap()),
