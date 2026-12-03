@@ -175,8 +175,13 @@ export function repairPiHistoryBoundary(
 				...retired.map((compartment) => compartment.endMessageId),
 				...(pending ? [pending] : []),
 			]);
-			if (target && (!anchor || realId(target) !== realId(anchor.endMessageId)))
+			if (
+				target &&
+				(!anchor || realId(target) !== realId(anchor.endMessageId))
+			) {
 				queuePiHistoryRetirement(db, sessionId, target);
+				return true;
+			}
 		},
 	});
 	if (result.kind === "repaired" || result.kind === "baseline-reset")

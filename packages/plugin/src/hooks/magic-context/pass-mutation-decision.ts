@@ -23,6 +23,8 @@ export interface PassMutationInput {
     emergencyInputSample: () => number;
     /** Trigger parking still allows the force band to take its ride. */
     forceTriggerPermitted: boolean;
+    /** The provider refused the prior request for size and we counted that request. */
+    measuredSizeRefusal?: boolean;
     servedShapeRepair: boolean;
     rewritingSignedPrefix: boolean;
     /** An executed fold changed the served prefix. */
@@ -84,6 +86,7 @@ export function decidePassMutation(
         compactionOff: input.compactionOff,
         fullFeatureMode: input.fullFeatureMode,
         schedulerDecision: input.schedulerDecision,
+        ...(input.measuredSizeRefusal && { measuredSizeRefusal: true }),
     });
     const {
         forceMaterialization,
@@ -104,14 +107,17 @@ export function decidePassMutation(
             input.foldBustsServedPrefix ||
             input.firstRenderBust ||
             hostCheckpointHead,
-        // Below 95%, a parked force trigger (trigger-parking.ts) also waits.
-        force: forceRide({
-            bands,
-            percentage: input.contextPercentage,
-            fromEstimate: input.contextUsageFromEstimate,
-            emergencySample: input.emergencyInputSample,
-            triggerPermitted: input.forceTriggerPermitted,
-        }),
+        // A measured refusal has its own recovery ride; parking delays only
+        // the ordinary force trigger below 95%.
+        force:
+            (!input.compactionOff && input.measuredSizeRefusal === true) ||
+            forceRide({
+                bands,
+                percentage: input.contextPercentage,
+                fromEstimate: input.contextUsageFromEstimate,
+                emergencySample: input.emergencyInputSample,
+                triggerPermitted: input.forceTriggerPermitted,
+            }),
         explicitFlush: input.explicitFlush,
         publishedHistory: input.publishedHistory,
     };

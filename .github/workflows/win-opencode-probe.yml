@@ -34,7 +34,10 @@ jobs:
         shell: pwsh
         continue-on-error: true
         run: |
-          npm install -g pnpm
+          $prefix = Join-Path $env:RUNNER_TEMP "probe-pnpm"
+          python scripts/ci/retry-install.py --label 'pnpm CLI' --timeout 120 --reset $prefix -- cmd.exe /d /c npm.cmd install --prefix $prefix -g pnpm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$prefix;$env:PATH"
           # pnpm's global bin dir is %PNPM_HOME%\bin (= %LOCALAPPDATA%\pnpm\bin),
           # which is exactly the #149 layout. Configure + PATH it in-process so a
           # global install actually lands, then observe where the .cmd shim goes.
@@ -46,7 +49,15 @@ jobs:
           Write-Host "pnpm bin -g => $(pnpm bin -g 2>$null)"
           # A tiny package with a bin is enough to reveal pnpm's shim path/casing;
           # the heavy opencode-ai install is unnecessary to confirm the LOCATION.
-          pnpm add -g cowsay 2>&1 | Out-Host
+          $globalDir = Join-Path $env:PNPM_HOME "global"
+          $reset = @('--reset', $globalDir)
+          foreach ($name in 'cowsay', 'cowthink') {
+            foreach ($extension in '', '.cmd', '.ps1') {
+              $reset += @('--reset', (Join-Path $binDir "$name$extension"))
+            }
+          }
+          python scripts/ci/retry-install.py --label 'pnpm global cowsay' --timeout 120 @reset -- cmd.exe /d /c pnpm.cmd add --global-dir $globalDir -g cowsay
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "--- *.cmd placed by pnpm ---"
           $cmds = Get-ChildItem -Recurse -Filter "*.cmd" "$env:PNPM_HOME" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
           $cmds | ForEach-Object { Write-Host $_ }

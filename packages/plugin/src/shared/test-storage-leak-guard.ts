@@ -29,6 +29,9 @@ export function findTestStorageLeaks(
             const path = join(root, entry.name);
             if (entry.isDirectory()) {
                 if (entry.name === "node_modules" || entry.name === ".git") continue;
+                // Build-server scratch checkouts under the root target directory
+                // can hold unrelated test fixtures, not leaks from this run.
+                if (root === directory && entry.name === "target") continue;
                 // The archived crate tree is excluded from the shipped workspace and tests.
                 // Do not descend into its historical database captures during a root scan.
                 if (resolve(path) === archivedCrates) continue;

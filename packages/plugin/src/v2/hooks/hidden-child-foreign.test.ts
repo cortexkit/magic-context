@@ -104,7 +104,7 @@ describe("the hidden-child tool guard", () => {
                 hiddenToolCallRefusal({ tool, sessionID: "ses_x", agent: MAPPER }, hook),
             ).toBeUndefined();
         }
-        // The curator's only tool is ctx_memory.
+        // The curator still accepts plain ctx_memory calls from older callers.
         expect(
             hiddenToolCallRefusal(
                 { tool: "ctx_memory", sessionID: "ses_x", agent: "dreamer" },

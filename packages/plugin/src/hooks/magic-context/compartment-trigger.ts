@@ -2,6 +2,13 @@ import {
     getLastCompartmentEndMessage,
     getLastCompartmentEndMessageId,
 } from "../../features/magic-context/compartment-storage";
+import {
+    claimHistoryGapCheck,
+    clearHistoryGapMark,
+    type HistoryGapAdmission,
+    readHistoryGapMark,
+    recordHistoryGapAdmission,
+} from "../../features/magic-context/history-gap-recovery";
 import { sessionDecisionCalibration } from "../../features/magic-context/session-decision-calibration";
 import {
     deriveTagLoadFloor,
@@ -11,6 +18,10 @@ import {
     getTriggerTagTokenUpperBound,
     loadProtectedTailMeta,
 } from "../../features/magic-context/storage";
+import {
+    EMERGENCY_DRAIN_FAILURE_BACKOFF_MS,
+    getHistorianFailureState,
+} from "../../features/magic-context/storage-meta-persisted";
 import { tryGetReasoningTokenEstimatesByMessage } from "../../features/magic-context/storage-tags";
 import type { ContextUsage, SessionMeta, TagEntry } from "../../features/magic-context/types";
 import { escalationBands } from "../../shared/escalation-bands";
@@ -38,6 +49,7 @@ import {
     resolveOpenCodeProtectedTailBoundary,
 } from "./protected-tail-boundary";
 import {
+    getRawSessionMessageOrdinalCount,
     primeInMemoryTailRawMessageCache,
     primeTailRawMessageCache,
     readSessionChunk,
@@ -63,7 +75,7 @@ export { BLOCK_UNTIL_DONE_PERCENTAGE, POST_DROP_TARGET_RATIO };
 
 export interface CompartmentTriggerResult {
     shouldFire: boolean;
-    reason?: "projected_headroom" | "force_band" | "commit_clusters" | "tail_size";
+    reason?: "projected_headroom" | "force_band" | "commit_clusters" | "tail_size" | "history_gap";
     /**
      * The protected-tail boundary snapshot the decision was computed from.
      * Present whenever the tail inspection ran. Callers that start the
@@ -314,6 +326,7 @@ function estimateProjectedPostDropPercentage(
 interface TailInfo {
     nextStartOrdinal: number;
     hasNewRawHistory: boolean;
+    noRawBeyondSummary?: true;
     hasProtectedEligibleHead: boolean;
     proactiveAdmission?: "has_more" | "true_raw" | "formatted";
     tokenEstimate: number;
@@ -420,7 +433,11 @@ function getUnsummarizedTailInfo(
 
             const rawEligibility = getRawHistoryEligibility(db, sessionId);
             if (!rawEligibility.hasRawBeyondLastCompartment) {
-                return { ...TAIL_INFO_DEFAULTS, nextStartOrdinal: rawEligibility.offset };
+                return {
+                    ...TAIL_INFO_DEFAULTS,
+                    nextStartOrdinal: rawEligibility.offset,
+                    noRawBeyondSummary: true,
+                };
             }
 
             const boundary =
@@ -530,6 +547,14 @@ export function checkCompartmentTrigger(
     )
         return { shouldFire: false };
 
+    let historyGapMark = readHistoryGapMark(db, sessionId);
+    const gapCoverageEnd = historyGapMark ? getLastCompartmentEndMessage(db, sessionId) : -1;
+    // A publication already covered the opened range. A restored mark must not
+    // get another run, even if an older writer brought its JSON back.
+    if (historyGapMark && gapCoverageEnd > historyGapMark.endOrdinal) {
+        clearHistoryGapMark(db, sessionId, historyGapMark.id);
+        historyGapMark = null;
+    }
     const lazyInMemoryTail = typeof inMemoryTail === "function" ? inMemoryTail : undefined;
     let resolvedInMemoryTail = typeof inMemoryTail === "function" ? undefined : inMemoryTail;
 
@@ -587,6 +612,9 @@ export function checkCompartmentTrigger(
     const proactiveFloorForGate = getProactiveCompartmentTriggerPercentage(
         executeThresholdPercentage,
     );
+    let cheapSkip:
+        | { eligibleUpperBound: number; persistedBound: number; untaggedUpperBound: number }
+        | undefined;
     if (usage.percentage < proactiveFloorForGate) {
         try {
             // Bound must include DROPPED tags: ctx_reduce/emergency drops
@@ -633,14 +661,7 @@ export function checkCompartmentTrigger(
                 // (commit_clusters). tail_size needs even more. Equality falls
                 // through to preserve the existing conservative < semantics.
                 if (eligibleUpperBound < triggerBudget) {
-                    const memorySuffix = resolvedInMemoryTail
-                        ? ` (persisted=${persistedBound}, untagged-memory≤${untaggedUpperBound})`
-                        : "";
-                    sessionLog(
-                        sessionId,
-                        `compartment trigger: cheap-skip at ${usage.percentage.toFixed(1)}% (below proactive floor ${proactiveFloorForGate}%) — live-tail upper bound ${eligibleUpperBound}${memorySuffix} < triggerBudget ${triggerBudget}; no size trigger possible, skipped full raw read`,
-                    );
-                    return { shouldFire: false };
+                    cheapSkip = { eligibleUpperBound, persistedBound, untaggedUpperBound };
                 }
             }
         } catch (error) {
@@ -651,6 +672,75 @@ export function checkCompartmentTrigger(
                 `compartment trigger: cheap-gate skipped (falling through to full read): ${error instanceof Error ? error.message : String(error)}`,
             );
         }
+    }
+
+    const forceMaterializationPercentage = escalationBands(
+        executeThresholdPercentage,
+    ).forceMaterializationPercentage;
+    let historyGapAdmission: HistoryGapAdmission | undefined;
+    // The mark may cause at most one full inspection per 60 seconds, and only
+    // after new messages arrive. Even the count probe is limited to one per
+    // interval; the ordinary size and pressure paths are never throttled.
+    if (historyGapMark && usage.percentage < forceMaterializationPercentage) {
+        const now = Date.now();
+        const checkedAt = historyGapMark.checkedAt;
+        if (
+            checkedAt === undefined ||
+            checkedAt > now ||
+            now - checkedAt >= EMERGENCY_DRAIN_FAILURE_BACKOFF_MS
+        ) {
+            const { failureCount, lastFailureAt } = getHistorianFailureState(db, sessionId);
+            const failedAt = lastFailureAt ?? 0;
+            const admittedRuns = historyGapMark.admittedRuns ?? 0;
+            const previousRunFailed =
+                failureCount > (historyGapMark.failureCountAtAdmission ?? failureCount);
+            // One failed run may earn a retry. A second failure returns this
+            // stretch to the ordinary triggers instead of retrying forever.
+            if (previousRunFailed && admittedRuns >= 2) {
+                clearHistoryGapMark(db, sessionId, historyGapMark.id);
+                historyGapMark = null;
+            } else if (
+                failedAt <= 0 ||
+                failedAt > now ||
+                now - failedAt >= EMERGENCY_DRAIN_FAILURE_BACKOFF_MS
+            ) {
+                const count =
+                    resolvedInMemoryTail?.absoluteMessageCount ??
+                    getRawSessionMessageOrdinalCount(sessionId);
+                if (count <= Math.max(0, gapCoverageEnd)) {
+                    clearHistoryGapMark(db, sessionId, historyGapMark.id);
+                } else {
+                    const inspectedCount = historyGapMark.inspectedCount ?? 0;
+                    const canAdmit = admittedRuns < 2 && (admittedRuns === 0 || previousRunFailed);
+                    const shouldInspect = canAdmit && count > inspectedCount;
+                    // A revert resets the frontier without inspecting a shorter tail.
+                    const nextFrontier =
+                        shouldInspect || count < inspectedCount ? count : inspectedCount;
+                    if (
+                        claimHistoryGapCheck(db, sessionId, historyGapMark, now, nextFrontier) &&
+                        shouldInspect
+                    ) {
+                        historyGapAdmission = {
+                            id: historyGapMark.id,
+                            checkedAt: now,
+                            admittedRuns: admittedRuns + 1,
+                            failureCount,
+                        };
+                    }
+                }
+            }
+        }
+    }
+    if (cheapSkip && !historyGapAdmission) {
+        const { eligibleUpperBound, persistedBound, untaggedUpperBound } = cheapSkip;
+        const memorySuffix = resolvedInMemoryTail
+            ? ` (persisted=${persistedBound}, untagged-memory≤${untaggedUpperBound})`
+            : "";
+        sessionLog(
+            sessionId,
+            `compartment trigger: cheap-skip at ${usage.percentage.toFixed(1)}% (below proactive floor ${proactiveFloorForGate}%) — live-tail upper bound ${eligibleUpperBound}${memorySuffix} < triggerBudget ${triggerBudget}; no size trigger possible, skipped full raw read`,
+        );
+        return { shouldFire: false };
     }
 
     if (lazyInMemoryTail) {
@@ -710,6 +800,8 @@ export function checkCompartmentTrigger(
         }
     }
     if (!tailInfo.hasNewRawHistory) {
+        if (historyGapMark && tailInfo.noRawBeyondSummary)
+            clearHistoryGapMark(db, sessionId, historyGapMark.id);
         // Diagnostic data collection is best-effort. The helpers can throw if
         // the OpenCode session DB is unavailable (e.g. in unit-test env or
         // when the harness has not yet wired a RawMessageProvider). A throw
@@ -750,6 +842,21 @@ export function checkCompartmentTrigger(
         return { shouldFire: false };
     }
 
+    // A protected gap is still work: leave the mark for a later turn. Force
+    // admission and emergency scaling stay on their existing path below.
+    if (
+        historyGapAdmission &&
+        tailInfo.boundarySnapshot &&
+        hasRunnableCompartmentWindow(tailInfo.boundarySnapshot) &&
+        recordHistoryGapAdmission(db, sessionId, historyGapAdmission)
+    ) {
+        return {
+            shouldFire: true,
+            reason: "history_gap",
+            boundarySnapshot: tailInfo.boundarySnapshot,
+        };
+    }
+
     // Never project reclaimed reasoning unless this harness can actually clear
     // it from the provider wire. The OpenCode fallback shares the sentinel
     // predicate with the postprocess clearing path; Pi explicitly supplies its
@@ -781,9 +888,6 @@ export function checkCompartmentTrigger(
     const rideLabel = reclaimRide ? reclaimRideLabel(reclaimRide) : "ride=none";
     const dropsCanLand = ridePermitted;
 
-    const forceMaterializationPercentage = escalationBands(
-        executeThresholdPercentage,
-    ).forceMaterializationPercentage;
     // Force only at the threshold-derived band; below it the proactive path retains precedence.
     if (usage.percentage >= forceMaterializationPercentage) {
         if (

@@ -29,6 +29,7 @@ import {
     registerProjectEmbedding,
 } from "./project-embedding-registry";
 import {
+    createUnifiedSearchDiagnostics,
     formatSearchResults,
     parseIdShapedQuery,
     type UnifiedSearchOptions,
@@ -124,6 +125,90 @@ describe("unifiedSearch", () => {
 
     afterEach(() => {
         closeQuietly(db);
+    });
+
+    function seedSuppressionSearch() {
+        const projectPath = "git:suppression-search";
+        const snapshot = registerEmbeddingProject(db, projectPath);
+        const seed = (content: string, vector?: number[]) => {
+            const { id } = insertMemory(db, { projectPath, category: "ARCHITECTURE", content });
+            if (vector) saveEmbedding(db, id, new Float32Array(vector), snapshot.modelId);
+            return id;
+        };
+        const weak = Array.from({ length: 12 }, (_, i) => seed(`remote topic ${i}`, [1, 8]));
+        const runnerUp = seed("nearer topic", [4, 3]);
+        const best = seed("nearest topic", [1, 0]);
+        const hybrid = seed("lantern lantern lantern", [3, 4]);
+        const semantic = seed("related topic", [3, 4]);
+        const lexical = seed("lantern beside several unrelated words");
+        const visible = new Set([...weak, runnerUp, best]);
+        queryEmbedding = new Float32Array([1, 0]);
+        const run = (options: UnifiedSearchOptions = {}) =>
+            unifiedSearch(db, "session-suppression", projectPath, "lantern", {
+                sources: ["memory"],
+                embeddingEnabled: true,
+                embedQuery,
+                isEmbeddingRuntimeEnabled,
+                backfillMemoryEmbeddings: false,
+                countRetrievals: false,
+                measurementDisabled: true,
+                visibleMemoryIds: visible,
+                ...options,
+            });
+        return { run, weak, best, runnerUp, hybrid, semantic, lexical, visible };
+    }
+
+    it("only reports visible vector matches in the request's top memory ranks", async () => {
+        const { run, best, runnerUp, weak } = seedSuppressionSearch();
+        const diagnostics = createUnifiedSearchDiagnostics();
+        const hits = await run({ limit: 3, diagnostics });
+
+        // A hidden hybrid hit takes the middle slot. Weak positive vectors are
+        // outside the limit, even though the search scores all of them.
+        expect(formatSearchResults("lantern", hits, "session-suppression", diagnostics)).toContain(
+            `Memories: 2 additional matches suppressed because they are already visible in your project-memory block (ids ${best}, ${runnerUp}).`,
+        );
+        await run({ diagnostics });
+        expect(diagnostics.suppressedVisibleMemoryIds).toEqual([
+            best,
+            runnerUp,
+            ...weak.slice(0, 5),
+        ]);
+    });
+
+    it("keeps hidden hits and their rerank lanes unchanged when reporting visible matches", async () => {
+        const { run, hybrid, semantic, lexical } = seedSuppressionSearch();
+        const hits = await run({
+            limit: 3,
+            diagnostics: createUnifiedSearchDiagnostics(),
+            captureRerankLanes: (lanes) => {
+                expect(lanes.memory_fts).toMatchObject([
+                    { memoryId: hybrid, score: 0.8, matchType: "fts" },
+                    { memoryId: lexical, score: 0.4, matchType: "fts" },
+                ]);
+                expect(lanes.memory_vector).toMatchObject([
+                    { memoryId: hybrid, score: 0.6, matchType: "semantic" },
+                    { memoryId: semantic, score: 0.6, matchType: "semantic" },
+                ]);
+            },
+        });
+        expect(hits).toMatchObject([
+            { memoryId: hybrid, score: 0.72, matchType: "hybrid" },
+            { memoryId: semantic, score: 0.48, matchType: "semantic" },
+            { memoryId: lexical, score: 0.4, matchType: "fts" },
+        ]);
+    });
+
+    it("omits the note when no visible memory makes the top ranks", async () => {
+        const { run, best, visible } = seedSuppressionSearch();
+        visible.delete(best);
+        const diagnostics = createUnifiedSearchDiagnostics();
+        const hits = await run({ limit: 1, diagnostics });
+
+        expect(hits).toMatchObject([{ memoryId: best }]);
+        expect(
+            formatSearchResults("lantern", hits, "session-suppression", diagnostics),
+        ).not.toContain("Memories:");
     });
 
     it.each([false, true])("memory hint scores use full text (%s)", async (embeddingEnabled) => {

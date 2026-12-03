@@ -58,10 +58,14 @@ test("session-count LRU eviction preserves bytes and adds exactly one cold resto
             metadata: {},
         },
     ]);
-    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m"))).toBe(expected);
+    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        expected,
+    );
     await f.cache.saveTail("other", "{}", []);
     // A warm access makes s newer than other, so pressure must evict other first.
-    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m"))).toBe(expected);
+    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        expected,
+    );
     await f.cache.saveTail("newest", "{}", []);
     expect(f.cache.tail("other")).toBeUndefined();
     expect(f.cache.tail("s")).toBeDefined();
@@ -69,8 +73,12 @@ test("session-count LRU eviction preserves bytes and adds exactly one cold resto
     await f.cache.saveTail("last", "{}", []);
     expect(f.cache.tail("s")).toBeUndefined();
     expect(f.cache.usage().sessions).toBe(2);
-    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m"))).toBe(expected);
-    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m"))).toBe(expected);
+    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        expected,
+    );
+    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        expected,
+    );
     expect(f.reads).toEqual([
         ["s", -1, 1],
         ["s", -1, 1],
@@ -80,7 +88,7 @@ test("session-count LRU eviction preserves bytes and adds exactly one cold resto
 test("per-session byte budget releases oversized rows tails admissions and replay metadata", async () => {
     const f = fixture({ maxSessions: 16, maxSessionBytes: 4_000 });
     await f.replay.observeSource("s", f.reader);
-    await f.replay.restore("s", f.cut, "p/m");
+    await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity());
     f.replay.invalidate("s", true);
     await f.cache.supply("s", "cut", "payload");
     expect(f.replay.sourceChanged("s")).toBe(true);
@@ -90,9 +98,13 @@ test("per-session byte budget releases oversized rows tails admissions and repla
     expect(f.cache.tail("s")).toBeUndefined();
     expect(f.cache.admission("s", "cut")).toBeUndefined();
     expect(f.replay.sourceChanged("s")).toBe(false);
-    const expected = JSON.stringify(await f.replay.restore("s", f.cut, "p/m"));
+    const expected = JSON.stringify(
+        await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()),
+    );
     expect(await f.replay.canReplay("s", f.reader)).toBe(true);
-    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m"))).toBe(expected);
+    expect(JSON.stringify(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity()))).toBe(
+        expected,
+    );
     expect(f.reads).toHaveLength(2);
     expect(f.cache.usage().bytes).toBeLessThanOrEqual(4_000);
 });
@@ -129,11 +141,13 @@ test.each([
     });
     try {
         const result =
+            // capture and restore take the identity of the file the pass read,
+            // here the fixture's one reader, so they reach their accounting step.
             operation === "capture"
-                ? replay.capture(draft, [])
+                ? replay.capture(draft, [], reader.hostIdentity())
                 : operation === "supply"
                   ? replay.supply({ draft, reader, summary: "baseline" })
-                  : replay.restore("s", cut, "p/m");
+                  : replay.restore("s", cut, "p/m", reader.hostIdentity());
         await expect(result).rejects.toBe(failure);
         expect(account).toHaveBeenCalledTimes(1);
     } finally {
@@ -147,10 +161,10 @@ test.each([
 
 test("oversized restores remain servable without retaining a partial range", async () => {
     const f = fixture({ maxSessions: 1, maxSessionBytes: 1 });
-    const first = await f.replay.restore("s", f.cut, "p/m");
+    const first = await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity());
     expect(first?.[0]?.id).toBe("u");
     expect(f.cache.usage()).toEqual({ sessions: 0, bytes: 0 });
-    expect(await f.replay.restore("s", f.cut, "p/m")).toEqual(first);
+    expect(await f.replay.restore("s", f.cut, "p/m", f.reader.hostIdentity())).toEqual(first);
     expect(f.reads).toHaveLength(2);
 });
 
@@ -184,7 +198,7 @@ test("an oversized optional capture cannot interrupt the incoming request", asyn
         ],
     };
     const before = JSON.stringify(draft);
-    await f.replay.capture(draft, native);
+    await f.replay.capture(draft, native, f.reader.hostIdentity());
     expect(JSON.stringify(draft)).toBe(before);
     expect(f.cache.usage()).toEqual({ sessions: 0, bytes: 0 });
 });

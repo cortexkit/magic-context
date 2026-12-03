@@ -53,6 +53,7 @@ import {
 } from "@magic-context/core/shared/opencode-db-path";
 import { Database } from "@magic-context/core/shared/sqlite";
 import { ensureTuiPluginEntry } from "@magic-context/core/shared/tui-config";
+import { scanCheckpointInstructionEstimates } from "@magic-context/core/v2/checkpoint-instruction-status";
 import { parse, stringify } from "comment-json";
 import {
     isDevPathPluginEntry,
@@ -81,6 +82,7 @@ import {
     isLocalEmbeddingRuntimeBroken,
 } from "../lib/embedding-runtime";
 import { formatGithubIssueFallback, submitGithubIssue } from "../lib/github-issue";
+import { checkHostSqliteRuntimes, type HostSqliteLogSource } from "../lib/host-sqlite-runtime";
 import { formatLogFileInspection, inspectMagicContextLogs } from "../lib/log-lines";
 import { bundleIssueReport } from "../lib/logs-opencode";
 import { migrateDreamerV2ForDoctor } from "../lib/migrate-dreamer-v2-doctor";
@@ -1084,6 +1086,9 @@ async function checkEmbeddingConfig(
                 `Embedding endpoint OK (${outcome.status}, ${outcome.dimensions ?? "?"}-dim vectors)`,
             );
             return { issues: localIssues };
+        case "invalid_envelope":
+            log.error(outcome.message);
+            return { issues: localIssues + 1 };
         case "dimensions_mismatch":
             log.error(
                 `Embedding endpoint ignored dimensions=${outcome.requested} and returned ${outcome.returned}-dim vectors (${outcome.status})`,
@@ -1348,6 +1353,36 @@ export async function runDoctor(
             "OpenCode session database not yet created (will be created on first OpenCode session)",
         );
     } else fail(openCodeDbCheck.message);
+
+    if (openCodeDbCheck.ok && storeGeneration === "v2") {
+        let hostDb: Database | undefined;
+        try {
+            hostDb = new Database(openCodeDbResolution.path, {
+                readonly: true,
+                fileMustExist: true,
+            });
+            const { sessions, skipped } = scanCheckpointInstructionEstimates(hostDb);
+            if (sessions.length > 0) {
+                log.info("OpenCode 2 sessions with instruction updates since the last checkpoint:");
+                for (const { id, title, rows, tokens } of sessions) {
+                    log.info(
+                        `  ${JSON.stringify(title || id)}: ${rows.toLocaleString()} update ${rows === 1 ? "row" : "rows"}, about ${tokens.toLocaleString()} tokens`,
+                    );
+                }
+                log.info(
+                    "  Run /compact in the listed session to remove its old instruction updates.",
+                );
+            }
+            if (skipped > 0)
+                log.info(
+                    `  Instruction-update estimate skipped ${skipped.toLocaleString()} unreadable ${skipped === 1 ? "session" : "sessions"}.`,
+                );
+        } catch {
+            // The ordinary store checks report accessibility; this estimate is optional.
+        } finally {
+            hostDb?.close();
+        }
+    }
 
     if (openCodeDbCheck.ok) {
         let markerDb: Database | null = null;
@@ -2381,12 +2416,33 @@ export async function runDoctor(
     // The OpenCode 2 plugin writes its own log (under the `opencode2` temp subtree),
     // so a machine running both hosts needs both files read.
     if (magicContextInstalled) {
+        const hosts = new Map<
+            HostSqliteLogSource["harness"],
+            HostSqliteLogSource & { files: ReturnType<typeof inspectMagicContextLogs> }
+        >();
+        for (const installation of installationReports) {
+            const harness =
+                openCodeHostGenerationFromVersion(installation.version) === "v2"
+                    ? "opencode2"
+                    : "opencode";
+            if (!hosts.has(harness)) {
+                hosts.set(harness, {
+                    harness,
+                    binaryPath: installation.path,
+                    files: inspectMagicContextLogs(harness),
+                });
+            }
+        }
+        for (const result of checkHostSqliteRuntimes([...hosts.values()])) {
+            if (result.status === "warn") warn(result.message);
+            else log.info(result.message);
+        }
         const logHarnesses: Array<"opencode" | "opencode2"> = [
             ...(hostGeneration === "v1" ? ["opencode" as const] : []),
             ...(hostGeneration === "v2" || storeGeneration === "v2" ? ["opencode2" as const] : []),
         ];
         const logFiles = logHarnesses
-            .flatMap((harness) => inspectMagicContextLogs(harness))
+            .flatMap((harness) => hosts.get(harness)?.files ?? [])
             .filter(
                 (file, index, all) => all.findIndex((other) => other.path === file.path) === index,
             );

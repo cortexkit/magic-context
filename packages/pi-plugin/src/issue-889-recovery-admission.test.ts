@@ -30,6 +30,7 @@ import {
 	registerPiContextHandler,
 } from "./context-handler";
 import { resolvePiWindowGeometry } from "./pi-context-limit";
+import { handlePiProviderFailure } from "./provider-error-recovery-pi";
 import {
 	assistantMessage,
 	createFakePi,
@@ -47,7 +48,12 @@ afterEach(_resetHarnessForTesting);
 
 const sessionId = "issue-889-pi-recovery";
 const modelKey = "mock/mock";
-const model = { provider: "mock", id: "mock", contextWindow: 100_000 };
+const model = {
+	provider: "mock",
+	id: "mock",
+	contextWindow: 100_000,
+	input: ["text", "image"],
+};
 
 const STILL_SUMMARIZING =
 	"Magic Context is still summarizing older history so this conversation fits the model's context window. Send your message again to continue.";
@@ -83,7 +89,7 @@ function prompt(words: number) {
 
 function fixture(
 	messages: ReturnType<typeof records>,
-	options: { untrustedEnvelope?: boolean } = {},
+	options: { untrustedEnvelope?: boolean; protectedTokens?: number } = {},
 ) {
 	const db = createTestDb();
 	updateSessionMeta(db, sessionId, { piStableIdScheme: 1 });
@@ -105,6 +111,7 @@ function fixture(
 	registerPiContextHandler(pi as never, {
 		db,
 		protectedTags: 0,
+		protectedTokens: options.protectedTokens,
 		heuristics: {},
 		scheduler: { executeThresholdPercentage: 65 },
 	});
@@ -112,12 +119,13 @@ function fixture(
 	if (!handler) throw new Error("missing context handler");
 	return {
 		db,
-		async run(tokens: number) {
-			const ids = messages.map((_, i) => `entry-${i}`);
+		async run(tokens: number, input = messages) {
+			const messages = structuredClone(input);
+			const ids = messages.map((message) => `entry-${message.timestamp}`);
 			const base = fakeContext(sessionId, process.cwd(), ids, messages);
 			const branch = base.sessionManager.getBranch().map((entry, i) => ({
 				...entry,
-				parentId: i ? `entry-${i - 1}` : null,
+				parentId: i ? ids[i - 1] : null,
 			}));
 			const ctx = {
 				...base,
@@ -292,6 +300,124 @@ it("sends a provider-overflow recovery request that fits under the 95% line, and
 			false,
 		);
 	} finally {
+		log.mockRestore();
+		f.close();
+	}
+});
+
+it("admits the first armed pass after the historian finishes with a large protected image", async () => {
+	const image = {
+		type: "image",
+		mimeType: "image/png",
+		data: "A".repeat(1_200_000),
+	} as const;
+	const imagePrompt = userMessage(
+		[{ type: "text", text: "Continue with this image" }, image],
+		2,
+	);
+	const input = [
+		userMessage(
+			`Review these older records: ${denseText(7, wordsForTokens(geometry().line + 1_000))}`,
+			1,
+		),
+		imagePrompt,
+	];
+	const f = fixture(input, { protectedTokens: 5_000 });
+	const log = spyOn(logger, "sessionLog");
+	let restoreHistorian: (() => void) | undefined;
+	try {
+		await armProviderOverflow(f);
+		restoreHistorian = __test.setInFlightHistorianForTests(
+			sessionId,
+			Promise.resolve(),
+		);
+		await expect(f.run(40_000)).rejects.toThrow(STILL_SUMMARIZING);
+		expect(logged(log, "recovery request still over the window")[0]).toMatch(
+			/about \d+ tokens against the 95% line \d+ of \d+; imageParts=1;/,
+		);
+		expect(getOverflowState(f.db, sessionId).needsEmergencyRecovery).toBe(true);
+
+		// Model the older records leaving the request once the historian is done.
+		// The last user prompt and its image still have to be sent.
+		restoreHistorian();
+		restoreHistorian = undefined;
+		const result = await f.run(40_000, [imagePrompt]);
+		expect(result.messages).toContainEqual(
+			expect.objectContaining({
+				content: expect.arrayContaining([image]),
+			}),
+		);
+		const admitted = logged(log, "recovery request admitted");
+		expect(admitted).toHaveLength(1);
+		const tokens = Number(admitted[0]?.match(/about (\d+) tokens/)?.[1]);
+		expect(tokens).toBeGreaterThanOrEqual(1_200);
+		expect(tokens).toBeLessThan(geometry().line);
+		expect(getOverflowState(f.db, sessionId).needsEmergencyRecovery).toBe(
+			false,
+		);
+	} finally {
+		restoreHistorian?.();
+		log.mockRestore();
+		f.close();
+	}
+});
+
+it("admits a protected image on the first retry of a gateway body-size refusal", async () => {
+	const image = {
+		type: "image",
+		mimeType: "image/png",
+		data: "A".repeat(1_200_000),
+	} as const;
+	const f = fixture(
+		[
+			userMessage(
+				[{ type: "text", text: "Continue with this image" }, image],
+				1,
+			),
+		],
+		{ protectedTokens: 5_000 },
+	);
+	const log = spyOn(logger, "sessionLog");
+	let restoreHistorian: (() => void) | undefined;
+	try {
+		await f.run(40_000);
+		const failure = handlePiProviderFailure({
+			db: f.db,
+			sessionId,
+			message: {
+				role: "assistant",
+				provider: model.provider,
+				model: model.id,
+				errorMessage:
+					'413: {"message":"Request bodies must be at most 64 MiB. Please reduce the length of the messages or attachments, or run compaction.","type":"invalid_request_error","code":"context_length_exceeded"}',
+			},
+		});
+		expect(failure).toEqual({
+			kind: "overflow",
+			source: "magic-context",
+			matchedPattern: "reduce the length of the messages",
+		});
+		expect(getOverflowState(f.db, sessionId).emergencyRecoveryOrigin).toBe(
+			"provider_overflow",
+		);
+		restoreHistorian = __test.setInFlightHistorianForTests(
+			sessionId,
+			Promise.resolve(),
+		);
+		const result = await f.run(40_000);
+		expect(result.messages).toContainEqual(
+			expect.objectContaining({
+				content: expect.arrayContaining([image]),
+			}),
+		);
+		expect(logged(log, "recovery request admitted")[0]).toContain(
+			`within ${geometry().line} of`,
+		);
+		expect(getOverflowState(f.db, sessionId).needsEmergencyRecovery).toBe(
+			false,
+		);
+	} finally {
+		restoreHistorian?.();
 		log.mockRestore();
 		f.close();
 	}

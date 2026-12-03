@@ -1,6 +1,16 @@
+import { normalizeProtectedToolName } from "../../shared/protected-tools-policy";
+
+/** Live measurement metadata: survives object spreads but not serialization. */
+export const CTX_REDUCE_OUTPUT = Symbol.for("magic-context.ctx-reduce-output");
+
+export function isCtxReduceTool(name: string | null): boolean {
+    return normalizeProtectedToolName(name) === "ctx_reduce";
+}
+
 interface OutputMeasurement {
     readonly kind: string;
     readonly uTokens: number;
+    readonly [CTX_REDUCE_OUTPUT]?: boolean;
 }
 
 const CURRENT_OUTPUT_COUNT: unique symbol = Symbol.for(
@@ -8,7 +18,9 @@ const CURRENT_OUTPUT_COUNT: unique symbol = Symbol.for(
 );
 
 export function countReclaimableToolOutputs(parts: readonly OutputMeasurement[]): number {
-    return parts.filter((part) => part.kind === "toolOutput" && part.uTokens > 0).length;
+    return parts.filter(
+        (part) => part.kind === "toolOutput" && part.uTokens > 0 && !part[CTX_REDUCE_OUTPUT],
+    ).length;
 }
 
 /**

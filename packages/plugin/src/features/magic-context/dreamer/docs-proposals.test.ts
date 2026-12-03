@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import * as childProcess from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +16,7 @@ import {
 } from "./docs-proposals";
 import { buildMaintainDocsPrompt } from "./task-prompts";
 
+const { execFileSync } = childProcess;
 const dirs: string[] = [];
 afterEach(() => {
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
@@ -423,21 +424,142 @@ describe("docs proposals", () => {
                 cwd: dir,
                 encoding: "utf8",
                 env: isolatedTestGitEnv(),
+                stdio: "pipe",
                 windowsHide: true,
             }).trim();
         git("init", "-q");
-        git("config", "user.email", "test@example.com");
-        git("config", "user.name", "Test");
         writeFileSync(join(dir, "ARCHITECTURE.md"), architecture);
-        git("add", ".");
-        git("-c", "commit.gpgsign=false", "commit", "-qm", "base");
-        const anchor = git("rev-parse", "HEAD");
-        const commitAll = () => {
+        const commitAll = (message = "change") => {
             git("add", ".");
-            git("-c", "commit.gpgsign=false", "commit", "-qm", "change");
+            git(
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                message,
+            );
         };
-        return { dir, anchor, commitAll };
+        commitAll("base");
+        const anchor = git("rev-parse", "HEAD");
+        return { dir, anchor, commitAll, git };
     }
+
+    test("recovers a pruned checkpoint using the first-run changeset", () => {
+        const { dir, anchor, commitAll, git } = anchoredRepo("# Architecture\n\nsrc.ts\n");
+        const main = git("branch", "--show-current");
+        git("checkout", "-qb", "abandoned");
+        writeFileSync(join(dir, "abandoned.ts"), "discarded work\n");
+        commitAll("abandoned work");
+        const stale = git("rev-parse", "HEAD");
+        expect(git("cat-file", "-t", stale)).toBe("commit");
+        git("checkout", "-q", main);
+        git("branch", "-D", "abandoned");
+        git("reflog", "expire", "--expire=now", "--all");
+        git("gc", "--prune=now");
+        expect(() => git("cat-file", "-t", stale)).toThrow();
+
+        writeFileSync(join(dir, "src.ts"), "current work\n");
+        commitAll("current work");
+        const firstRun = docsChangeSet(dir);
+        expect(firstRun?.text).toContain("current work");
+        expect(docsChangeSet(dir, stale)).toEqual({ ...firstRun, recoveredAnchor: anchor });
+    });
+
+    test("checks object existence after a checkpoint type probe fails", () => {
+        const { dir, anchor } = anchoredRepo("# Architecture\n\nsrc.ts\n");
+        const stale = "a".repeat(40);
+        const commands = spyOn(childProcess, "execFileSync");
+        try {
+            expect(docsChangeSet(dir, stale)?.recoveredAnchor).toBe(anchor);
+            expect(
+                commands.mock.calls
+                    .filter(([, args]) => args?.[0] === "cat-file")
+                    .map(([, args]) => args),
+            ).toEqual([
+                ["cat-file", "-t", stale],
+                ["cat-file", "-e", stale],
+            ]);
+        } finally {
+            commands.mockRestore();
+        }
+    });
+
+    test("propagates the original type error when the existence probe fails with exit 128", () => {
+        const { dir, anchor } = anchoredRepo("# Architecture\n\nsrc.ts\n");
+        const typeFailure = Object.assign(new Error("type probe failed"), { status: 128 });
+        const existenceFailure = Object.assign(new Error("could not read the object store"), {
+            status: 128,
+        });
+        const commands = spyOn(childProcess, "execFileSync").mockImplementation(
+            (command, args, options) => {
+                if (args?.[0] === "cat-file") {
+                    if (args[1] === "-t") throw typeFailure;
+                    if (args[1] === "-e") throw existenceFailure;
+                }
+                return execFileSync(command, args ?? [], options);
+            },
+        );
+        try {
+            let thrown: unknown;
+            try {
+                docsChangeSet(dir, anchor);
+            } catch (error) {
+                thrown = error;
+            }
+            expect(thrown).toBe(typeFailure);
+            expect(commands.mock.calls.at(-1)?.[1]).toEqual(["cat-file", "-e", anchor]);
+        } finally {
+            commands.mockRestore();
+        }
+    });
+
+    test.each([
+        "bad sha",
+        "",
+        "blob",
+        "tree",
+    ])("uses the first-run changeset for an invalid checkpoint %j", (kind) => {
+        const { dir, anchor, commitAll, git } = anchoredRepo("# Architecture\n\nsrc.ts\n");
+        writeFileSync(join(dir, "src.ts"), "current work\n");
+        commitAll("current work");
+        const stale =
+            kind === "blob"
+                ? git("rev-parse", "HEAD:src.ts")
+                : kind === "tree"
+                  ? git("rev-parse", "HEAD^{tree}")
+                  : kind;
+        const firstRun = docsChangeSet(dir);
+        expect(firstRun?.text).toContain("current work");
+        expect(docsChangeSet(dir, stale)).toEqual({ ...firstRun, recoveredAnchor: anchor });
+    });
+
+    test("still propagates a git failure with a checkpoint outside a repository", () => {
+        const dir = fixture();
+        expect(docsChangeSet(dir)).toBeNull();
+        expect(() => docsChangeSet(dir, "a".repeat(40))).toThrow(/not a git repository/i);
+    });
+
+    test("a healthy checkpoint at HEAD still uses the same git commands and result", () => {
+        const { dir, anchor } = anchoredRepo("# Architecture\n\nsrc.ts\n");
+        const commands = spyOn(childProcess, "execFileSync");
+        try {
+            expect(docsChangeSet(dir, anchor)).toEqual({
+                head: anchor,
+                text: "",
+                unchanged: true,
+                relevant: false,
+            });
+            expect(commands.mock.calls.map(([command, args]) => [command, args])).toEqual([
+                ["git", ["rev-parse", "--show-toplevel"]],
+                ["git", ["rev-parse", "HEAD"]],
+                ["git", ["cat-file", "-t", anchor]],
+            ]);
+        } finally {
+            commands.mockRestore();
+        }
+    });
 
     test("summarises a patch larger than the git output buffer instead of throwing", () => {
         const { dir, anchor, commitAll } = anchoredRepo("# Architecture\n\n## Core\nsrc/big.txt\n");

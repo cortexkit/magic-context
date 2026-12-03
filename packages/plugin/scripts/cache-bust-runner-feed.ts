@@ -21,7 +21,20 @@ export const runnerStepFactsSchema = z.object(stepFactMembers);
 export type RunnerStepFacts = z.infer<typeof runnerStepFactsSchema>;
 const STEP_FACT_KEYS = Object.keys(stepFactMembers) as (keyof RunnerStepFacts)[];
 
-export const runnerFeedRow = z
+export const runnerCacheChainSchema = z.union([
+    z.strictObject({ continued: z.literal(true) }),
+    z.strictObject({ continued: z.literal(false), reason: z.string().optional() }),
+]);
+export type RunnerCacheChain = z.infer<typeof runnerCacheChainSchema>;
+
+export function formatRunnerCacheChain(chain?: RunnerCacheChain, sameModel = false): string {
+    if (!chain) return "";
+    const fixedFields = !chain.continued && chain.reason === "request_changed" && sameModel
+        ? "; the request's fixed fields changed" : "";
+    return `; cache_chain=${JSON.stringify(chain)}${fixedFields}`;
+}
+
+const wireRow = z
     .object({
         cursor: z.string(),
         harness: z.string(),
@@ -42,8 +55,23 @@ export const runnerFeedRow = z
         // Astrocyte's explanation of a rewrite. The set of values is open, so
         // an unfamiliar one is kept as received rather than refusing the page.
         cause: z.string().optional(),
+        cache_chain: z.unknown().optional(),
     })
     .strip();
+
+// A malformed optional chain fact must not make the rest of the step unreadable.
+function parseChain({ cache_chain, ...row }: z.infer<typeof wireRow>): {
+    row: Omit<z.infer<typeof wireRow>, "cache_chain"> & { cache_chain?: RunnerCacheChain };
+    malformed: boolean;
+} {
+    if (cache_chain === undefined) return { row, malformed: false };
+    const parsed = runnerCacheChainSchema.safeParse(cache_chain);
+    return parsed.success
+        ? { row: { ...row, cache_chain: parsed.data }, malformed: false }
+        : { row, malformed: true };
+}
+
+export const runnerFeedRow = wireRow.transform((row) => parseChain(row).row);
 export type RunnerFeedRow = z.infer<typeof runnerFeedRow>;
 
 /** A row's cache facts, or undefined when it carries none. */
@@ -53,15 +81,23 @@ export function runnerStepFacts(row: RunnerFeedRow): RunnerStepFacts | undefined
     return Object.keys(facts).length ? (facts as RunnerStepFacts) : undefined;
 }
 const pageSchema = z.object({
-    rows: z.array(runnerFeedRow),
+    rows: z.array(wireRow),
     next: z.string().nullish(),
     through: z.string(),
 });
-export type RunnerFeedPage = { rows: RunnerFeedRow[]; next: string | null; through: string };
+export type RunnerFeedPage = {
+    rows: RunnerFeedRow[]; next: string | null; through: string; malformed_cache_chain?: number;
+};
 
 export function decodeRunnerFeedPage(wire: unknown): RunnerFeedPage {
-    const envelope = z.object({ result: pageSchema }).parse(wire);
-    return { ...envelope.result, next: envelope.result.next ?? null };
+    const { result } = z.object({ result: pageSchema }).parse(wire);
+    let malformed = 0;
+    const rows = result.rows.map((wireRow) => {
+        const parsed = parseChain(wireRow);
+        if (parsed.malformed) malformed++;
+        return parsed.row;
+    });
+    return { ...result, rows, next: result.next ?? null, ...(malformed ? { malformed_cache_chain: malformed } : {}) };
 }
 
 /** The cursor is opaque; sources own pagination and must honor the remaining call budget. */

@@ -17,11 +17,12 @@ test("recognizes typed shared-transform fail-closed errors", () => {
     expect(isBlockingV2TransformError(new Error("ordinary transform failure"))).toBe(false);
 });
 
-test("removes ctx_memory_list from provider-visible primary tools", () => {
+test("removes both dreamer-only tools from provider-visible primary tools", () => {
     const draft = {
         tools: {
             ctx_memory: { description: "memory", input: {} },
             ctx_memory_list: { description: "list", input: {} },
+            ctx_memory_curate: { description: "curate", input: { superseded_by: "number" } },
         },
     } as SessionContext;
     removeDreamerOnlyTools(draft);

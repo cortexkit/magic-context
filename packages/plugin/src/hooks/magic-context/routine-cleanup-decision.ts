@@ -66,15 +66,20 @@ export function pressureBands(
     args: ForceBandReading & {
         fullFeatureMode: boolean;
         schedulerDecision: "execute" | "defer";
+        measuredSizeRefusal?: boolean;
     },
 ): PressureBands {
     const band = forceBandOf(args);
+    // A failed send authorizes reclaim even without a current provider reading.
+    // It does not independently force a history fold.
+    const recoveringRefusal = !args.compactionOff && args.measuredSizeRefusal === true;
     return {
         forceMaterialization: args.fullFeatureMode && band.emergencyDropEligible,
-        emergencyDropEligible: band.emergencyDropEligible,
+        emergencyDropEligible: band.emergencyDropEligible || recoveringRefusal,
         forceRideWaitsOnLocalCount: band.forceRideWaitsOnLocalCount,
-        forceBandConfirmed: band.forceBandConfirmed,
-        executePressureEligible: args.schedulerDecision === "execute" || band.emergencyDropEligible,
+        forceBandConfirmed: band.forceBandConfirmed || recoveringRefusal,
+        executePressureEligible:
+            args.schedulerDecision === "execute" || band.emergencyDropEligible || recoveringRefusal,
     };
 }
 

@@ -103,7 +103,13 @@ try {
             2,
         ),
     );
-    run("npm", ["install", "--omit=dev", "--ignore-scripts"], installRoot);
+    // The full probe normally takes 112–138s, mostly in npm's install.
+    run("python3", [
+        join(pluginRoot, "../../scripts/ci/retry-install.py"),
+        "--label", "packed tokenizer dependencies", "--timeout", "240",
+        "--reset", "node_modules", "--reset", "package-lock.json",
+        "--", "npm", "install", "--omit=dev", "--ignore-scripts",
+    ], installRoot);
     const canonicalCacheRoot = await realpath(cacheRoot);
 
     await writeFile(

@@ -580,6 +580,7 @@ it("native fold replay preserves the module boundary and baseline on repeated pa
     const storage = nativeFoldCache(db);
     const reader = {
         close() {},
+        hostIdentity: () => "fixture-host",
         latestCompaction: () => undefined,
         rowStampsThrough: () =>
             native.map((message) => ({
@@ -613,7 +614,7 @@ it("native fold replay preserves the module boundary and baseline on repeated pa
             ...native,
         ],
     };
-    await replay.capture(draft, native);
+    await replay.capture(draft, native, reader.hostIdentity());
     await replay.supply({ draft, reader, summary: "module-owned baseline" });
     const restarted = replay;
     expect(await restarted.baseline("s")).toBe("module-owned baseline");
@@ -627,6 +628,7 @@ it("native fold replay preserves the module boundary and baseline on repeated pa
             data: { status: "completed", summary: "module-owned baseline" },
         },
         "p/m",
+        reader.hostIdentity(),
     );
     expect(restored).toEqual(expected);
     expect(trimToRecordedBoundary(db, "s", restored!)).toBe(0);

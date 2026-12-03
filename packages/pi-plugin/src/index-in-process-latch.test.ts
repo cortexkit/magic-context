@@ -15,7 +15,11 @@ import {
 	acquireCompartmentLease,
 	releaseCompartmentLease,
 } from "@magic-context/core/features/magic-context/compartment-lease";
-import { resolveProjectIdentity } from "@magic-context/core/features/magic-context/memory/project-identity";
+import {
+	__resetProjectIdentityForTests,
+	__setProjectIdentityTestHooks,
+	resolveProjectIdentity,
+} from "@magic-context/core/features/magic-context/memory/project-identity";
 import {
 	allocateTurnOneSend,
 	commitTurnOnePublication,
@@ -24,6 +28,7 @@ import {
 	runTurnTwo,
 	TurnTwoOutcomeUnknownError,
 } from "@magic-context/core/features/magic-context/memory/turn-two";
+import * as projectBackfill from "@magic-context/core/features/magic-context/session-project-backfill";
 import {
 	clearSession,
 	getOrCreateSessionMeta,
@@ -32,11 +37,14 @@ import {
 	openDatabase,
 	updateSessionMeta,
 } from "@magic-context/core/features/magic-context/storage";
+import { initializeDatabase } from "@magic-context/core/features/magic-context/storage-db";
 import {
 	clearProducerModelObservations,
 	observeProducerModelsForTest,
 } from "@magic-context/core/hooks/magic-context/producer-window-test-support";
+import * as bootQuiet from "@magic-context/core/plugin/boot-quiet";
 import * as loggerModule from "@magic-context/core/shared/logger";
+import { Database } from "@magic-context/core/shared/sqlite";
 import {
 	cleanupTestTempDir,
 	createTestTempDir,
@@ -49,6 +57,8 @@ import {
 	signalPiPendingMaterialization,
 } from "./context-handler";
 import { __test as dreamerTest } from "./dreamer";
+import * as piSessionApi from "./dreamer/pi-session-api";
+import * as piActivity from "./dreamer/session-activity-pi";
 import magicContextPiExtension, { __test } from "./index";
 import { PI_RPC_CARRIER } from "./pi-historian-turn-two";
 import { awaitInFlightRecomps, spawnPiRecompRun } from "./pi-recomp-runner";
@@ -199,6 +209,84 @@ describe("Pi in-process child guard (#247)", () => {
 		const second = createCountingPi();
 		await magicContextPiExtension(second.pi);
 		expect(__test.claimPiStartupMaintenance()).toBe(false);
+	}, 15_000);
+	it("Pi startup backfills home sessions only after the user opts in", async () => {
+		const configHome = isolateXdgEnv();
+		delete process.env[MAGIC_CONTEXT_PI_SUBAGENT_ENV];
+		const configDir = join(configHome, "cortexkit");
+		const home = join(configHome, "fixture-home");
+		const configPath = join(configDir, "magic-context.jsonc");
+		mkdirSync(configDir, { recursive: true });
+		mkdirSync(home);
+		__setProjectIdentityTestHooks({ homeDirectory: () => home });
+		const db = new Database(":memory:");
+		initializeDatabase(db);
+
+		const callbacks: Array<() => void> = [];
+		const schedule = spyOn(
+			bootQuiet,
+			"scheduleAfterBootQuiet",
+		).mockImplementation((task, delay) => {
+			if (delay === 0) callbacks.push(task);
+			const timer = setTimeout(() => {}, 0);
+			clearTimeout(timer);
+			return timer;
+		});
+		const list = spyOn(
+			piSessionApi,
+			"loadDefaultPiSessionApi",
+		).mockResolvedValue({
+			listSessions: () => [{ id: "legacy-home", cwd: home }],
+			loadEntriesFromFile: () => [],
+		});
+		const activity = spyOn(
+			piActivity,
+			"backfillPiSessionActivity",
+		).mockResolvedValue();
+		const runBackfill = projectBackfill.runSessionProjectBackfill;
+		const run = spyOn(
+			projectBackfill,
+			"runSessionProjectBackfill",
+		).mockImplementation((_db, source, options) =>
+			runBackfill(db, source, options),
+		);
+
+		const start = async (allowHomeProject: boolean) => {
+			writeFileSync(
+				configPath,
+				JSON.stringify({ allow_home_project: allowHomeProject }),
+			);
+			await magicContextPiExtension(createCountingPi().pi);
+			expect(callbacks).toHaveLength(1);
+			callbacks.pop()!();
+			return run.mock.results.at(-1)?.value;
+		};
+		const sessions = () =>
+			db.prepare("SELECT session_id, harness FROM session_projects").all();
+		try {
+			expect(await start(false)).toMatchObject({
+				status: "completed",
+				skippedEmptyDirectories: 1,
+			});
+			expect(sessions()).toEqual([]);
+
+			// Simulate an independent process booting against the same store.
+			__test.clearPiStartupMaintenanceClaim();
+			expect(await start(true)).toMatchObject({
+				status: "completed",
+				backfilledSessions: 1,
+			});
+			expect(sessions()).toEqual([
+				{ session_id: "legacy-home", harness: "pi" },
+			]);
+		} finally {
+			run.mockRestore();
+			activity.mockRestore();
+			list.mockRestore();
+			schedule.mockRestore();
+			__resetProjectIdentityForTests();
+			db.close();
+		}
 	}, 15_000);
 	it("registers independent sessions in the same process", async () => {
 		isolateXdgEnv();

@@ -39,13 +39,11 @@ import { buildMockHistorianPayload } from "../src/mock-historian";
 const HISTORIAN_MARKER = "the hippocampus of a long-running coding agent";
 const WALL_TOKENS = 40_000;
 const TURNS = 18;
-// Case E's user ballast per turn, and the room its recovery request must keep
-// under the wall. With a 1,500-token ballast the recovery request landed within
-// a few dozen tokens of the wall, so a small change in the fixed prompt (system
-// text, tool descriptions) decided the result. At 1,300 it lands about 1,900
-// tokens under the wall.
-const E_USER_BALLAST_TOKENS = 1_300;
-const E_RECOVERY_MARGIN_TOKENS = 500;
+// The mock reports a larger limit than it enforces. Leave enough room under
+// the wall for the recovery request to fit even if the system prompt or tool
+// descriptions grow slightly.
+const E_USER_BALLAST_TOKENS = 1_250;
+const E_RECOVERY_MARGIN_TOKENS = 1_000;
 
 function isHistorian(body: Record<string, unknown>): boolean {
     const sys = body.system;
@@ -359,20 +357,22 @@ describe("issue 538: engine rejects oversized prompts before any model call", ()
             });
             const wallTurn = firstRejected(turns);
             expect(wallTurn).toBeDefined();
+            expect(turns.find((turn) => turn.turn === wallTurn)?.mainRequestTokens).toBeGreaterThan(
+                WALL_TOKENS,
+            );
             expect(turns.some((turn) => turn.detectedContextLimit === 262144)).toBe(true);
             expect(turns.some((turn) => turn.overflowDetected > 0)).toBe(true);
             const next = turns.find((turn) => turn.turn === (wallTurn ?? 0) + 1);
             expect(next?.bumpedTo95).toBe(1);
-            // The reported limit (262144) is far above the mock wall, so recovery
-            // only removes what the new history summary covers. Check the room that
-            // leaves before checking the request was served, so a fixture that has
-            // outgrown its margin says so instead of looking like a broken recovery.
-            const room = WALL_TOKENS - (next?.mainRequestTokens ?? Number.POSITIVE_INFINITY);
-            if (room < E_RECOVERY_MARGIN_TOKENS) {
-                throw new Error(
-                    `case E's recovery request has ${room} tokens of room under the ${WALL_TOKENS}-token wall (want at least ${E_RECOVERY_MARGIN_TOKENS}): the fixture's margin is used up; lower E_USER_BALLAST_TOKENS`,
-                );
+            const recoveryTokens = next?.mainRequestTokens;
+            if (recoveryTokens == null) {
+                throw new Error("Case E's recovery request did not reach the mock provider");
             }
+            const room = WALL_TOKENS - recoveryTokens;
+            expect(
+                room,
+                `Case E's fixture lost its margin: the recovery request has ${room} tokens of room under the ${WALL_TOKENS}-token wall; need at least ${E_RECOVERY_MARGIN_TOKENS}. Recalibrate E_USER_BALLAST_TOKENS.`,
+            ).toBeGreaterThanOrEqual(E_RECOVERY_MARGIN_TOKENS);
             expect(next?.rejected).toBe(false);
         },
         900_000,

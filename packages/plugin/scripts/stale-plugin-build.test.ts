@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { sanitizePathString } from "../src/shared/redaction";
 import { cleanupTestTempDir, createTestTempDir } from "../src/shared/test-temp-dir";
 
 const roots: string[] = [];
@@ -77,13 +78,17 @@ describe("stale split plugin builds", () => {
                 ? "Magic Context was rebuilt while this Pi was running; type /reload to load the new build"
                 : "Magic Context was rebuilt while this OpenCode host was running; restart the host to load the new build";
             expect(report.notifications).toEqual([guidance]);
+            // Log lines hide the account's username where it stands as a word.
+            // The expected text goes through the same rule, so the test also
+            // passes for an account whose name is a word of that text ("build").
+            const staleBuildLine = sanitizePathString("stale plugin build");
             expect(report.smartNoteLogs).toHaveLength(1);
-            expect(report.smartNoteLogs[0]).toContain("stale plugin build");
+            expect(report.smartNoteLogs[0]).toContain(staleBuildLine);
             expect(report.smartNoteLogs[0].trim().split("\n")).toHaveLength(1);
             expect(report.otherError).toBe(guidance);
             expect(report.logs).toHaveLength(3);
-            expect(report.logs[1]).toContain("stale plugin build");
-            expect(report.logs[2]).toContain('ordinary diagnostic {"value":4}');
+            expect(report.logs[1]).toContain(staleBuildLine);
+            expect(report.logs[2]).toContain(sanitizePathString('ordinary diagnostic {"value":4}'));
             expect(report.results.every((run: { error: string }) => run.error === guidance)).toBe(true);
         });
     }

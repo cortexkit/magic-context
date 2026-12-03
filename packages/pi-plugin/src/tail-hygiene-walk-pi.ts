@@ -2,7 +2,11 @@ import { createHash } from "node:crypto";
 import { protectedToolTagNumbers } from "@magic-context/core/features/magic-context/reclaim-protection";
 import { estimateImageTokensFromDataUrl } from "@magic-context/core/hooks/magic-context/image-token-estimate";
 import { estimateTokens } from "@magic-context/core/hooks/magic-context/read-session-formatting";
-import { rememberCurrentToolOutputCount } from "@magic-context/core/hooks/magic-context/tail-hygiene-output-count";
+import {
+	CTX_REDUCE_OUTPUT,
+	isCtxReduceTool,
+	rememberCurrentToolOutputCount,
+} from "@magic-context/core/hooks/magic-context/tail-hygiene-output-count";
 import {
 	compareMeasuredTailPrefix,
 	freezeTailHygieneMeasurement,
@@ -117,6 +121,7 @@ interface DraftPart {
 	contentHash?: string;
 	tokens: number;
 	tag?: PiTagMetadata;
+	ctxReduceOutput?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -881,6 +886,7 @@ function finalizeParts(
 			tagStatus: draft.tag?.status ?? null,
 			protected: protectedPart,
 			queuedForDrop,
+			...(draft.ctxReduceOutput ? { [CTX_REDUCE_OUTPUT]: true } : {}),
 		};
 	});
 	const clampedT = Math.max(0, t);
@@ -954,6 +960,7 @@ export function measurePiTailHygiene(
 			continue;
 		}
 		const role = raw.role;
+		const toolName = typeof raw.toolName === "string" ? raw.toolName : null;
 		if (role === "user") realUserTurnCount++;
 		if (role !== "user" && role !== "assistant" && role !== "toolResult") {
 			drafts.push(excludedDraft(`${messageKey}\0excluded-role`, raw));
@@ -1018,6 +1025,9 @@ export function measurePiTailHygiene(
 							content,
 							...measuredContent("toolOutput", content),
 							tag: arc?.sentinel ? undefined : tag,
+							ctxReduceOutput: isCtxReduceTool(
+								arc?.toolName ?? toolName ?? tag?.toolName ?? null,
+							),
 						});
 					}
 					continue;
@@ -1054,6 +1064,11 @@ export function measurePiTailHygiene(
 						content: image.content,
 						tokens: image.tokens,
 						tag,
+						ctxReduceOutput:
+							role === "toolResult" &&
+							isCtxReduceTool(
+								arc?.toolName ?? toolName ?? tag?.toolName ?? null,
+							),
 					});
 				}
 				continue;

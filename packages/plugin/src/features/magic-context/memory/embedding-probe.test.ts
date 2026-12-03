@@ -33,12 +33,8 @@ describe("probeEmbeddingEndpoint", () => {
     });
 
     it("returns ok with embedding dimensions on 200 response", async () => {
-        const fetch = mockFetch(
-            new Response(
-                JSON.stringify({ data: [{ embedding: Array.from({ length: 1536 }, () => 0.1) }] }),
-                { status: 200, headers: { "content-type": "application/json" } },
-            ),
-        );
+        const embedding = Array.from({ length: 1536 }, () => 0.1);
+        const fetch = mockFetch(Response.json({ data: [{ embedding }, { embedding }] }));
 
         const result = await probeEmbeddingEndpoint({
             endpoint: "https://api.openai.com/v1",
@@ -48,6 +44,64 @@ describe("probeEmbeddingEndpoint", () => {
         });
 
         expect(result).toEqual({ kind: "ok", status: 200, dimensions: 1536 });
+    });
+
+    it("probes two inputs and accepts a reply with index zero omitted", async () => {
+        const capture: FetchCapture = {};
+        const fetch = mockFetch(
+            Response.json({ data: [{ index: 1, embedding: [1] }, { embedding: [0] }] }),
+            capture,
+        );
+
+        const result = await probeEmbeddingEndpoint({
+            endpoint: "https://api.example.com/v1",
+            model: "m",
+            fetch,
+        });
+
+        expect(JSON.parse(capture.init?.body as string).input).toEqual([
+            "magic-context probe",
+            "magic-context batch probe",
+        ]);
+        expect(result).toEqual({ kind: "ok", status: 200, dimensions: 1 });
+    });
+
+    it("rejects two omitted indexes beside a tagged vector with the provider's message", async () => {
+        const fetch = mockFetch(
+            Response.json({
+                data: [{ embedding: [0] }, { index: 1, embedding: [1] }, { embedding: [2] }],
+            }),
+        );
+
+        const result = await probeEmbeddingEndpoint({
+            endpoint: "https://api.example.com/v1",
+            model: "m",
+            fetch,
+        });
+
+        expect(result).toEqual({
+            kind: "invalid_envelope",
+            status: 200,
+            message: "response data[].index values were missing, duplicated or out of range",
+        });
+    });
+
+    it.each([1, 3])("rejects an untagged reply with %i results for two inputs", async (count) => {
+        const fetch = mockFetch(
+            Response.json({ data: Array.from({ length: count }, () => ({ embedding: [0] })) }),
+        );
+
+        const result = await probeEmbeddingEndpoint({
+            endpoint: "https://api.example.com/v1",
+            model: "m",
+            fetch,
+        });
+
+        expect(result).toEqual({
+            kind: "invalid_envelope",
+            status: 200,
+            message: `expected 2 embedding results but response data[] contained ${count}`,
+        });
     });
 
     it("classifies 200 without data[].embedding as endpoint_unsupported", async () => {
@@ -340,11 +394,11 @@ describe("probeEmbeddingEndpoint dimensions", () => {
         process.env = { ...ORIGINAL_ENV };
     });
 
-    function widthResponse(width: number): Response {
-        return new Response(
-            JSON.stringify({ data: [{ embedding: Array.from({ length: width }, () => 0.1) }] }),
-            { status: 200, headers: { "content-type": "application/json" } },
-        );
+    function widthResponse(...widths: [number, number]): Response {
+        const data = widths.map((width) => ({
+            embedding: Array.from({ length: width }, () => 0.1),
+        }));
+        return Response.json({ data });
     }
 
     function bodyOf(capture: FetchCapture): Record<string, unknown> {
@@ -353,7 +407,7 @@ describe("probeEmbeddingEndpoint dimensions", () => {
 
     it("sends dimensions in the probe body when requested", async () => {
         const capture: FetchCapture = {};
-        const fetch = mockFetch(widthResponse(768), capture);
+        const fetch = mockFetch(widthResponse(768, 768), capture);
 
         const result = await probeEmbeddingEndpoint({
             endpoint: "https://api.example.com/v1",
@@ -368,7 +422,7 @@ describe("probeEmbeddingEndpoint dimensions", () => {
 
     it("omits dimensions from the probe body when unset (probe the same space as runtime)", async () => {
         const capture: FetchCapture = {};
-        const fetch = mockFetch(widthResponse(4096), capture);
+        const fetch = mockFetch(widthResponse(4096, 4096), capture);
 
         await probeEmbeddingEndpoint({
             endpoint: "https://api.example.com/v1",
@@ -379,8 +433,11 @@ describe("probeEmbeddingEndpoint dimensions", () => {
         expect("dimensions" in bodyOf(capture)).toBe(false);
     });
 
-    it("reports dimensions_mismatch when the endpoint ignored the parameter", async () => {
-        const fetch = mockFetch(widthResponse(4096));
+    it.each([
+        [4096, 4096],
+        [768, 4096],
+    ] as const)("reports dimensions_mismatch for widths %i and %i when requesting 768", async (first, second) => {
+        const fetch = mockFetch(widthResponse(first, second));
 
         const result = await probeEmbeddingEndpoint({
             endpoint: "https://api.example.com/v1",
@@ -402,7 +459,7 @@ describe("probeEmbeddingEndpoint dimensions", () => {
     it("ignores a non-positive / non-integer dimensions instead of sending it", async () => {
         for (const bad of [0, -1, 1.5, Number.NaN]) {
             const capture: FetchCapture = {};
-            const fetch = mockFetch(widthResponse(16), capture);
+            const fetch = mockFetch(widthResponse(16, 16), capture);
 
             await probeEmbeddingEndpoint({
                 endpoint: "https://api.example.com/v1",

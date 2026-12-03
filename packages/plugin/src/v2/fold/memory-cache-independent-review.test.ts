@@ -50,6 +50,7 @@ function fixture(rows: StoreRow[]) {
     let running = cut(5);
     const reader = {
         close() {},
+        hostIdentity: () => "fixture-host",
         latestSequence: () => Math.max(...rows.map((row) => row.seq)),
         latestRunningCompaction: () => running,
         rowStampsThrough: (_sessionID: string, through: number) =>
@@ -86,7 +87,7 @@ test("review632: post-checkpoint id-less system stays at its current source row"
     ];
     const f = fixture(rows);
     const first = [system("old instruction"), user("u-old", "old user")];
-    await f.replay.capture(draft(first), copyNativeInput(first));
+    await f.replay.capture(draft(first), copyNativeInput(first), f.reader.hostIdentity());
     await f.replay.supply({ draft: draft([]), reader: f.reader, summary: "unchanged baseline" });
     rows.push(
         {
@@ -99,10 +100,12 @@ test("review632: post-checkpoint id-less system stays at its current source row"
         { id: "u-new", seq: 7, session_id: "s", type: "user", data: { text: "new user" } },
     );
     const visible = [system("new instruction"), user("u-new", "new user")];
-    await f.replay.capture(draft(visible), copyNativeInput(visible));
+    await f.replay.capture(draft(visible), copyNativeInput(visible), f.reader.hostIdentity());
     f.setRunning(cut(8));
     await f.replay.supply({ draft: draft([]), reader: f.reader, summary: "unchanged baseline" });
-    const restored = await f.replay.restore("s", cut(8), "p/m", { after: 4 });
+    const restored = await f.replay.restore("s", cut(8), "p/m", f.reader.hostIdentity(), {
+        after: 4,
+    });
     expect(restored?.map(nativeRowID)).toEqual(["sys-new", "u-new"]);
     expect(restored).toEqual(visible);
 });
@@ -126,9 +129,11 @@ test("review632: widening a partially captured range restores missing raw rows",
     ];
     const f = fixture(rows);
     const native = [user("u-tail", "retained tail")];
-    await f.replay.capture(draft(native), copyNativeInput(native));
+    await f.replay.capture(draft(native), copyNativeInput(native), f.reader.hostIdentity());
     await f.replay.supply({ draft: draft([]), reader: f.reader, summary: "unchanged baseline" });
-    const restored = await f.replay.restore("s", cut(5), "p/m", { after: -1 });
+    const restored = await f.replay.restore("s", cut(5), "p/m", f.reader.hostIdentity(), {
+        after: -1,
+    });
     expect(restored?.map(nativeRowID)).toEqual(["u-covered", "u-tail"]);
     expect(f.reads).toContainEqual([-1, 4]);
 });
@@ -139,14 +144,12 @@ test("review632 control: an empty cache follows a later host cut exactly once", 
         { id: "u-later", seq: 6, session_id: "s", type: "user", data: { text: "later" } },
     ];
     const f = fixture(rows);
-    expect((await f.replay.restore("s", cut(8), "p/m"))?.map(nativeRowID)).toEqual([
-        "u-first",
-        "u-later",
-    ]);
+    expect(
+        (await f.replay.restore("s", cut(8), "p/m", f.reader.hostIdentity()))?.map(nativeRowID),
+    ).toEqual(["u-first", "u-later"]);
     expect(f.reads).toEqual([[-1, 7]]);
-    expect((await f.replay.restore("s", cut(8), "p/m"))?.map(nativeRowID)).toEqual([
-        "u-first",
-        "u-later",
-    ]);
+    expect(
+        (await f.replay.restore("s", cut(8), "p/m", f.reader.hostIdentity()))?.map(nativeRowID),
+    ).toEqual(["u-first", "u-later"]);
     expect(f.reads).toEqual([[-1, 7]]);
 });

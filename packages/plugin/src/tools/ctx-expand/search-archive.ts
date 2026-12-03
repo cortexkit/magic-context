@@ -1,4 +1,8 @@
 import { withMessageFtsSessionFilter } from "../../features/magic-context/message-fts-session-filter";
+import {
+    liveTailRangeTouchesUnresolvedCoverage,
+    rangeHasHiddenMessages,
+} from "../../features/magic-context/message-visibility";
 import type { ContextDatabase } from "../../features/magic-context/storage";
 import { runSessionWarmupWorker } from "../../hooks/magic-context/raw-ordinal-warmup";
 import {
@@ -26,6 +30,22 @@ export function getArchiveReadsOnThisThreadForTest(): number {
     return archiveReadsOnThisThread;
 }
 
+function liveTailRefusal(start: number, end: number, lastCompartmentEnd: number): string {
+    return `Range ${start}-${end} is entirely within the live tail (after the last compacted message ${lastCompartmentEnd}); those messages are already visible in context.`;
+}
+
+export function unresolvedLiveTailRefusal(
+    db: ContextDatabase,
+    sessionId: string,
+    start: number,
+    end: number,
+    lastCompartmentEnd: number,
+): string | null {
+    return liveTailRangeTouchesUnresolvedCoverage(db, sessionId, start, end, lastCompartmentEnd)
+        ? liveTailRefusal(start, end, lastCompartmentEnd)
+        : null;
+}
+
 /** Recover indexed text when the host no longer holds the cited messages. */
 export function renderSearchArchive(
     db: ContextDatabase,
@@ -35,10 +55,17 @@ export function renderSearchArchive(
     tokenBudget: number,
     archiveOnly = false,
     readRawIds = () => readRawSessionMessageIdOrdinalsForRange(sessionId, start, end),
+    liveTailAfter?: number,
 ): string | null {
     archiveReadsOnThisThread += 1;
+    let rawIds: Map<string, number> | undefined;
+    if (liveTailAfter !== undefined) {
+        rawIds = readRawIds();
+        if (!rangeHasHiddenMessages(db, sessionId, rawIds, liveTailAfter, start, end)) {
+            return liveTailRefusal(start, end, liveTailAfter);
+        }
+    }
     return withMessageFtsSessionFilter(db, sessionId, (sessionFirst) => {
-        let rawIds: Map<string, number> | undefined;
         // The sidecar bounds modern stores to this session and ordinal range. A
         // legacy store can still have unmapped FTS rows, so retain a direct read.
         const rows = db.prepare(
@@ -101,6 +128,7 @@ export async function renderSearchArchiveOffThread(
     end: number,
     tokenBudget: number,
     archiveOnly = false,
+    liveTailAfter?: number,
 ): Promise<string | null> {
     const path = getSqliteDatabasePath(db);
     const provider = hasRawMessageProvider(sessionId);
@@ -133,6 +161,7 @@ export async function renderSearchArchiveOffThread(
                         );
                     }
                   : undefined,
+            liveTailAfter,
         );
     }
     if (!archiveOnly && source) {
@@ -142,6 +171,7 @@ export async function renderSearchArchiveOffThread(
             end,
             tokenBudget,
             archiveOnly,
+            liveTailAfter,
         });
     }
     if (!archiveOnly && provider && !rawIds) {
@@ -164,6 +194,7 @@ export async function renderSearchArchiveOffThread(
                 archiveOnly,
                 rawPath,
                 rawIds: rawIds ? [...rawIds] : undefined,
+                liveTailAfter,
             },
         },
         {},

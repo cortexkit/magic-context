@@ -23,6 +23,7 @@ import {
     estimateEmergencyDropReclaimTokens,
     measureEmergencyTag,
     planEmergencyDrop,
+    tagsInEmergencyDropOrder,
 } from "./emergency-drop";
 import { stripSystemInjection } from "./system-injection-stripper";
 import type { MessageLike, TagTarget } from "./tag-messages";
@@ -83,6 +84,7 @@ export function applyHeuristicCleanup(
          */
         emergency?: {
             currentTotalInputTokens: number;
+            refusedInputTokens?: number;
             ceilingTokens: number;
             usagePercentage?: number;
             /** Another mutation already rewrites the cached prefix on this pass. */
@@ -211,12 +213,13 @@ export function applyHeuristicCleanup(
             hasPriorDrop: priorInputSample > 0,
             passAlreadyPriced: emergency.passAlreadyPriced === true,
             protectedToolTags: protectedTools,
+            ...(emergency.refusedInputTokens === undefined
+                ? {}
+                : { refusedInputTokens: emergency.refusedInputTokens }),
         });
         if (plan.shouldDrop) {
-            const toDrop = new Set(plan.tagNumbers);
             const newestEmergencyTags = recentTags;
-            for (const tag of tags) {
-                if (!toDrop.has(tag.tagNumber)) continue;
+            for (const tag of tagsInEmergencyDropOrder(tags, plan)) {
                 if (tag.status !== "active" || tag.type !== "tool") continue;
                 const target = targets.get(tag.tagNumber);
                 const recent =

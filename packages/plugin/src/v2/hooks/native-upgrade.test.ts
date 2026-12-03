@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { NativeFoldReplay } from "../fold/native-replay";
 import { encodeAdmissionV3, floorFor, hostCheckpointCarrier } from "../fold/native-replay-v3";
 import { foldDigest } from "../fold/owner";
@@ -246,3 +247,72 @@ test("a legacy source repair preserves the unsummarized gap before keepID and ad
         await f.cleanup();
     }
 }, 60000);
+
+test("the context pass and its optional capture use only the existing path stats", async () => {
+    const f = await oc2ContextFixture(8673, { instructions: false, temporal: false });
+    const path = process.env.OPENCODE_DB!;
+    const stat = fs.statSync;
+    let count = 0;
+    const stats = spyOn(fs, "statSync").mockImplementation((...args) => {
+        if (args[0] === path) count++;
+        return stat(...args);
+    });
+    const capture = spyOn(NativeFoldReplay.prototype, "capture");
+    try {
+        await f.pass();
+        const first = count;
+        count = 0;
+        await f.pass();
+        // Measured with the production files from before capture took the
+        // draft reader's identity: the same 10 stats on the first pass (one
+        // pooled miss, one standalone open by the subagent check when the
+        // session's meta row is created, and pooled hits) and 5 on the warm
+        // pass. The identity comes from the pass reader the context hook
+        // already opened, so passing it adds none.
+        expect({ first, warm: count }).toEqual({ first: 10, warm: 5 });
+        expect(capture).toHaveBeenCalledTimes(2);
+    } finally {
+        capture.mockRestore();
+        stats.mockRestore();
+        await f.cleanup();
+    }
+});
+
+test("a host file exchanged between the context pass's draft read and its capture saves no capture", async () => {
+    const f = await oc2ContextFixture(8674, { instructions: false, temporal: false });
+    const path = process.env.OPENCODE_DB!;
+    const key = `native-fold-state/v3/${encodeURIComponent(f.session)}`;
+    const original = NativeFoldReplay.prototype.capture;
+    let exchange = true;
+    const capture = spyOn(NativeFoldReplay.prototype, "capture").mockImplementation(async function (
+        this: NativeFoldReplay,
+        ...args: Parameters<NativeFoldReplay["capture"]>
+    ) {
+        if (exchange) {
+            // A backup with the same rows is moved over the path after the
+            // pass read its draft and before the optional capture runs.
+            f.raw.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+            fs.copyFileSync(path, `${path}.restored`);
+            fs.renameSync(`${path}.restored`, path);
+            exchange = false;
+        }
+        return original.apply(this, args);
+    });
+    try {
+        const skipped = await f.pass();
+        expect(skipped.logs.filter((line) => line.includes("capture skipped"))).toHaveLength(1);
+        expect(await f.hostStorage.get(key)).toBeUndefined();
+        // The next pass reads the new file throughout, so its capture is saved.
+        const next = await f.pass();
+        expect(next.logs.filter((line) => line.includes("capture skipped"))).toEqual([]);
+        const reader = new V2StoreReader(path);
+        const identity = reader.hostIdentity();
+        reader.close();
+        const saved = (await f.hostStorage.get(key)) as { payload: string };
+        expect(JSON.parse(saved.payload).sourceDigest).toBe(foldDigest(identity));
+        expect(capture).toHaveBeenCalledTimes(2);
+    } finally {
+        capture.mockRestore();
+        await f.cleanup();
+    }
+});
