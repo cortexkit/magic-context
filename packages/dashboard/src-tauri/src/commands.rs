@@ -5,7 +5,10 @@ use crate::embedding_probe::{
 use crate::process_ext::NoWindowExtTokio;
 use crate::{config, db, log_parser, AppState};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use tauri::State;
+use tokio::io::AsyncReadExt;
+use tokio::time::Instant;
 
 // ── Memory commands ─────────────────────────────────────────
 
@@ -837,8 +840,7 @@ fn opencode_desktop_detected() -> bool {
     )
 }
 
-/// Upper bound for model-discovery subprocesses so a hung CLI shim cannot block
-/// the dashboard worker thread indefinitely.
+/// Timeout for one short CLI probe, not for discovery across all candidates.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Run a binary with args, bounded by [`PROBE_TIMEOUT`]. `kill_on_drop` reaps
@@ -1169,8 +1171,9 @@ pub fn parse_opencode_models_output(text: &str) -> Vec<String> {
 // Loading providers and plugins on a cold OpenCode 2 startup can take much longer
 // than the short probe used for install-state detection.
 const MODEL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
-// Use the same timeout as doctor to give providers time to load when the service starts.
-const OPENCODE_V2_MODEL_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+// Limit the wait at startup. Doctor can wait longer for a cold service during a diagnostic check.
+const OPENCODE_ENRICHMENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+const OPENCODE_API_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
 
 // Use the same rules as `openCodeHostGenerationFromVersion` in `packages/plugin/src/shared/opencode-db-path.ts`.
 fn is_opencode_v2(version: &str) -> bool {
@@ -1184,9 +1187,37 @@ fn is_opencode_v2(version: &str) -> bool {
         .is_some_and(|major| major >= 2)
 }
 
-async fn read_opencode_v2_catalog(command: tokio::process::Command) -> Option<OpencodeCatalog> {
-    let stdout = run_bounded_command(command, OPENCODE_V2_MODEL_PROBE_TIMEOUT).await?;
+async fn read_opencode_v2_catalog(
+    mut command: tokio::process::Command,
+    limit: usize,
+) -> Option<OpencodeCatalog> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = Vec::new();
+    child
+        .stdout
+        .take()?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut stdout)
+        .await
+        .ok()?;
+    if stdout.len() > limit || !child.wait().await.ok()?.success() {
+        return None;
+    }
     parse_opencode_v2_catalog(std::str::from_utf8(&stdout).ok()?)
+}
+
+fn opencode_v2_catalog_command(bin: &str, cwd: &Path) -> Option<tokio::process::Command> {
+    let directory = format!("directory={}", cwd.to_str()?);
+    Some(opencode_probe_command(
+        bin,
+        &["api", "model.list", "--param", &directory],
+        cwd,
+    ))
 }
 
 async fn probe_opencode_v2_catalog(bin: &str, cwd: &Path) -> Option<OpencodeCatalog> {
@@ -1198,16 +1229,17 @@ async fn probe_opencode_v2_catalog(bin: &str, cwd: &Path) -> Option<OpencodeCata
     if !is_opencode_v2(&String::from_utf8_lossy(&version)) {
         return None;
     }
-    let directory = format!("directory={}", cwd.to_str()?);
-    let args = ["api", "model.list", "--param", &directory];
-    read_opencode_v2_catalog(opencode_probe_command(bin, &args, cwd)).await
+    read_opencode_v2_catalog(
+        opencode_v2_catalog_command(bin, cwd)?,
+        OPENCODE_API_STDOUT_LIMIT,
+    )
+    .await
 }
 
 #[cfg(unix)]
-async fn probe_login_shell_opencode_v2_catalog(cwd: &Path) -> Option<OpencodeCatalog> {
-    let shell = std::env::var("SHELL").ok()?;
+async fn probe_login_shell_opencode_v2_catalog(shell: &str, cwd: &Path) -> Option<OpencodeCatalog> {
     let version = run_bounded_command(
-        login_shell_command(&shell, "opencode --version", Some(cwd)),
+        login_shell_command(shell, "opencode --version", Some(cwd)),
         PROBE_TIMEOUT,
     )
     .await?;
@@ -1215,12 +1247,12 @@ async fn probe_login_shell_opencode_v2_catalog(cwd: &Path) -> Option<OpencodeCat
         return None;
     }
     let mut command = login_shell_command(
-        &shell,
+        shell,
         r#"opencode api model.list --param "directory=$MC_OPENCODE_PROBE_DIR""#,
         Some(cwd),
     );
     command.env("MC_OPENCODE_PROBE_DIR", cwd.to_str()?);
-    read_opencode_v2_catalog(command).await
+    read_opencode_v2_catalog(command, OPENCODE_API_STDOUT_LIMIT).await
 }
 
 async fn probe_opencode_catalog(
@@ -1256,16 +1288,49 @@ async fn probe_opencode_catalog(
     }
 }
 
-async fn probe_opencode_model_candidate(bin: &str, cwd: &Path) -> Result<OpencodeCatalog, String> {
-    if let Some(catalog) = probe_opencode_v2_catalog(bin, cwd).await {
-        return Ok(catalog);
-    }
+async fn probe_legacy_opencode_catalog(bin: &str, cwd: &Path) -> Result<OpencodeCatalog, String> {
     // Older/newer hosts may not expose verbose model metadata. IDs remain usable.
     match probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, true, cwd).await {
         Ok(catalog) => Ok(catalog),
         Err(error) if error.contains("timed out") || error.contains("Couldn't run") => Err(error),
         Err(_) => probe_opencode_catalog(bin, MODEL_PROBE_TIMEOUT, false, cwd).await,
     }
+}
+
+async fn enrich_opencode_catalog(
+    legacy: impl std::future::Future<Output = Result<OpencodeCatalog, String>>,
+    api: impl std::future::Future<Output = Option<OpencodeCatalog>>,
+    deadline: Instant,
+) -> Result<OpencodeCatalog, String> {
+    if Instant::now() >= deadline {
+        return legacy.await;
+    }
+    let api = tokio::time::timeout_at(deadline, api);
+    tokio::pin!(legacy, api);
+    let (mut legacy, api) = tokio::select! {
+        result = &mut legacy => (result?, api.await),
+        result = &mut api => (legacy.await?, result),
+    };
+    if let Ok(Some(mut api)) = api {
+        legacy.models.append(&mut api.models);
+        legacy.models.sort_unstable();
+        legacy.models.dedup();
+        legacy.variants.extend(api.variants);
+    }
+    Ok(legacy)
+}
+
+async fn probe_opencode_model_candidate(
+    bin: &str,
+    cwd: &Path,
+    deadline: Instant,
+) -> Result<OpencodeCatalog, String> {
+    enrich_opencode_catalog(
+        probe_legacy_opencode_catalog(bin, cwd),
+        probe_opencode_v2_catalog(bin, cwd),
+        deadline,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1298,16 +1363,11 @@ where
 async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, String> {
     let candidates = opencode_cli_candidates();
     let mut failure = None;
+    let deadline = Instant::now() + OPENCODE_ENRICHMENT_BUDGET;
 
-    // Use `opencode models` with provider loading, NOT `--pure`. `--pure` skips all
-    // external plugins, including the auth/provider plugins that register the
-    // user's configured providers (e.g. anthropic, google), so under `--pure`
-    // the dropdowns silently omit exactly the models the user set up. The plain
-    // command lists every provider. It does not run any tool, so plugins that
-    // start background work only on a tool call (rather than at plugin load) are
-    // not triggered by a model listing.
+    // The legacy list must include providers from external plugins. `--pure` skips those plugins.
     for bin in &candidates {
-        match probe_opencode_model_candidate(bin, &cwd).await {
+        match probe_opencode_model_candidate(bin, &cwd, deadline).await {
             Ok(models) => return Ok(models),
             Err(err) if !err.contains("Couldn't run OpenCode models:") => failure = Some(err),
             Err(_) => {}
@@ -1316,11 +1376,13 @@ async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, St
 
     if cfg!(target_os = "windows") {
         if let Some(bin) = resolve_via_where("opencode").await {
-            if let Some(catalog) = probe_opencode_v2_catalog(&bin, &cwd).await {
-                return Ok(catalog);
-            }
             // Skip the verbose probe so its timeout cannot stop the last Windows fallback.
-            if let Ok(models) = probe_opencode_catalog(&bin, MODEL_PROBE_TIMEOUT, false, &cwd).await
+            if let Ok(models) = enrich_opencode_catalog(
+                probe_opencode_catalog(&bin, MODEL_PROBE_TIMEOUT, false, &cwd),
+                probe_opencode_v2_catalog(&bin, &cwd),
+                deadline,
+            )
+            .await
             {
                 return Ok(models);
             }
@@ -1330,16 +1392,31 @@ async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, St
     // Login-shell fallback for version-manager (mise/nvm/fnm) installs the
     // hardcoded candidates can't enumerate — see run_via_login_shell.
     #[cfg(unix)]
-    if let Some(catalog) = probe_login_shell_opencode_v2_catalog(&cwd).await {
-        return Ok(catalog);
-    }
-    if let Some(text) = run_via_login_shell("opencode models".to_string(), Some(cwd)).await {
-        let models = parse_opencode_models_output(&text);
-        if !models.is_empty() {
-            return Ok(OpencodeCatalog {
+    if let Ok(shell) = std::env::var("SHELL") {
+        let legacy = async {
+            let text = run_bounded_command(
+                login_shell_command(&shell, "opencode models", Some(&cwd)),
+                PROBE_TIMEOUT,
+            )
+            .await
+            .ok_or_else(|| "Could not run OpenCode models in the login shell".to_string())?;
+            let models = parse_opencode_models_output(&String::from_utf8_lossy(&text));
+            if models.is_empty() {
+                return Err("OpenCode returned no models".to_string());
+            }
+            Ok(OpencodeCatalog {
                 models,
                 ..Default::default()
-            });
+            })
+        };
+        if let Ok(catalog) = enrich_opencode_catalog(
+            legacy,
+            probe_login_shell_opencode_v2_catalog(&shell, &cwd),
+            deadline,
+        )
+        .await
+        {
+            return Ok(catalog);
         }
     }
 
@@ -2424,6 +2501,7 @@ mod tests {
         version: &str,
         api_reply: &str,
         verbose_reply: &str,
+        budget: std::time::Duration,
     ) -> (super::OpencodeCatalog, String) {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().join("catalog working dir");
@@ -2444,16 +2522,20 @@ case "$1:$2" in
     ;;
   models:)
     printf '%s\n' plain >> calls
-    printf '%s\n' anthropic/claude-opus-5-5
+    printf '%s\n' anthropic/claude-opus-5-5 custom/legacy-only
     ;;
   *) exit 2 ;;
 esac
 "#
         );
         let bin = crate::test_bin::write_test_executable("opencode", &script, "");
-        let catalog = super::probe_opencode_model_candidate(bin.to_str().unwrap(), &cwd)
-            .await
-            .unwrap();
+        let catalog = super::probe_opencode_model_candidate(
+            bin.to_str().unwrap(),
+            &cwd,
+            super::Instant::now() + budget,
+        )
+        .await
+        .unwrap();
         let calls = std::fs::read_to_string(cwd.join("calls")).unwrap();
         (catalog, calls)
     }
@@ -2471,10 +2553,11 @@ esac
             "opencode v2.0.12",
             &format!("cat <<'JSON'\n{reply}\nJSON"),
             OPENCODE_2_VERBOSE_ERROR,
+            super::OPENCODE_ENRICHMENT_BUDGET,
         )
         .await;
         let model = "anthropic/claude-opus-5-5";
-        assert_eq!(catalog.models, [model]);
+        assert_eq!(catalog.models, [model, "custom/legacy-only"]);
         assert_eq!(
             catalog.variants.get(model).map(Vec::as_slice),
             Some(
@@ -2483,7 +2566,7 @@ esac
                     .as_slice()
             )
         );
-        assert_eq!(calls, "api\n");
+        assert!(calls.lines().any(|call| call == "api"));
     }
 
     #[cfg(unix)]
@@ -2493,6 +2576,7 @@ esac
             "1.14.41",
             "exit 1",
             r#"printf '%s\n' 'anthropic/claude-opus-5-5' '{"variants":{"high":{},"low":{}}}'"#,
+            super::OPENCODE_ENRICHMENT_BUDGET,
         )
         .await;
         assert_eq!(catalog.models, vec!["anthropic/claude-opus-5-5"]);
@@ -2514,11 +2598,201 @@ esac
             ),
             ("opencode v0.0.0-dev-19234", "printf '%s\\n' 'not JSON'"),
         ] {
-            let (catalog, calls) =
-                discover_with_catalog_stub(version, reply, OPENCODE_2_VERBOSE_ERROR).await;
-            assert_eq!(catalog.models, vec!["anthropic/claude-opus-5-5"]);
+            let (catalog, calls) = discover_with_catalog_stub(
+                version,
+                reply,
+                OPENCODE_2_VERBOSE_ERROR,
+                super::OPENCODE_ENRICHMENT_BUDGET,
+            )
+            .await;
+            assert_eq!(
+                catalog.models,
+                ["anthropic/claude-opus-5-5", "custom/legacy-only"]
+            );
             assert!(catalog.variants.is_empty());
-            assert_eq!(calls, "api\nverbose\nplain\n");
+            assert!(calls.lines().any(|call| call == "api"));
+            assert_eq!(
+                calls
+                    .lines()
+                    .filter(|call| *call != "api")
+                    .collect::<Vec<_>>(),
+                ["verbose", "plain"]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_stalled_api_does_not_hold_up_legacy_probe() {
+        let budget = std::time::Duration::from_secs(2);
+        let (catalog, calls) = tokio::time::timeout(
+            budget * 2,
+            discover_with_catalog_stub(
+                "opencode v2.0.12",
+                "until [ -f legacy-ready ]; do sleep 0.01; done\nprintf '%s\\n' api-saw-legacy >> calls\nexec sleep 60",
+                "touch legacy-ready; exit 1",
+                budget,
+            ),
+        )
+        .await
+        .expect("the stalled API must stop at the enrichment deadline");
+        assert_eq!(
+            catalog.models,
+            ["anthropic/claude-opus-5-5", "custom/legacy-only"]
+        );
+        assert!(catalog.variants.is_empty());
+        assert!(
+            calls.lines().any(|call| call == "api-saw-legacy"),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn opencode_catalog_adds_api_only_models_without_removing_legacy_variants() {
+        let legacy = super::parse_opencode_catalog("p/legacy\n{\"variants\":{\"low\":{}}}\n");
+        let api = super::parse_opencode_v2_catalog(
+            r#"[{"providerID":"p","id":"api-only","variants":[{"id":"high"}]}]"#,
+        );
+        let catalog = super::enrich_opencode_catalog(
+            std::future::ready(Ok(legacy)),
+            std::future::ready(api),
+            super::Instant::now() + super::OPENCODE_ENRICHMENT_BUDGET,
+        )
+        .await
+        .unwrap();
+        assert_eq!(catalog.models, ["p/api-only", "p/legacy"]);
+        assert_eq!(catalog.variants["p/legacy"], ["low"]);
+        assert_eq!(catalog.variants["p/api-only"], ["high"]);
+    }
+
+    #[tokio::test]
+    async fn opencode_catalog_failed_legacy_candidate_does_not_wait_for_api() {
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::enrich_opencode_catalog(
+                std::future::ready(Err("legacy failed".into())),
+                std::future::pending(),
+                super::Instant::now() + super::OPENCODE_ENRICHMENT_BUDGET,
+            ),
+        )
+        .await
+        .expect("the next legacy candidate must not wait for this API");
+        assert_eq!(result.unwrap_err(), "legacy failed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_login_shell_receives_one_unchanged_directory_argument() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project & (team)'s $notes");
+        std::fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        let bin = crate::test_bin::write_test_executable(
+            "opencode",
+            r#"#!/bin/sh
+if [ "$1" = '--version' ]; then printf 'opencode v2.0.12\n'; exit; fi
+[ "$#" -eq 4 ] && [ "$1" = 'api' ] && [ "$2" = 'model.list' ] && [ "$3" = '--param' ] || exit 2
+printf '%s' "$4" > received-argument
+printf '%s\n' '[{"providerID":"p","id":"m"}]'
+"#,
+            "",
+        );
+        std::os::unix::fs::symlink(bin, cwd.join("opencode")).unwrap();
+        let shell = crate::test_bin::write_test_executable(
+            "login-shell",
+            "#!/bin/sh\n[ \"$1\" = '-l' ] || exit 2\nshift\nPATH=.:$PATH exec /bin/sh \"$@\"\n",
+            "",
+        );
+        let catalog = tokio::time::timeout(
+            super::OPENCODE_ENRICHMENT_BUDGET,
+            super::probe_login_shell_opencode_v2_catalog(shell.to_str().unwrap(), &cwd),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(catalog.models, ["p/m"]);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("received-argument")).unwrap(),
+            format!("directory={}", cwd.display())
+        );
+    }
+
+    #[test]
+    fn opencode_catalog_windows_cmd_shim_uses_one_directory_argument() {
+        let shim = r"C:\Tools (dev)\opencode.cmd";
+        let cwd = Path::new(r"C:\Projects\team & (dev)'s notes");
+        let command = super::opencode_v2_catalog_command(shim, cwd).unwrap();
+        assert_eq!(command.as_std().get_program(), shim);
+        assert_eq!(command.as_std().get_current_dir(), Some(cwd));
+        assert_eq!(
+            command.as_std().get_args().collect::<Vec<_>>(),
+            [
+                "api",
+                "model.list",
+                "--param",
+                r"directory=C:\Projects\team & (dev)'s notes"
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn opencode_catalog_windows_cmd_shim_preserves_directory_or_legacy_models() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("project & (team)'s notes");
+        std::fs::create_dir(&cwd).unwrap();
+        let shim = root.path().join("opencode.cmd");
+        std::fs::write(
+            &shim,
+            r#"@echo off
+if "%~1"=="--version" (echo opencode v2.0.12 & exit /b 0)
+if "%~1"=="models" (echo p/m & echo p/legacy & exit /b 0)
+if not "%~1"=="api" exit /b 2
+if not "%~2"=="model.list" exit /b 2
+if not "%~3"=="--param" exit /b 2
+if not "%~5"=="" exit /b 2
+set "MC_RECEIVED=%~4"
+set MC_RECEIVED>received-argument
+echo [{"providerID":"p","id":"m","variants":[{"id":"high"}]}]
+"#
+            .replace('\n', "\r\n"),
+        )
+        .unwrap();
+        let catalog = super::probe_opencode_model_candidate(
+            shim.to_str().unwrap(),
+            &cwd,
+            super::Instant::now() + super::OPENCODE_ENRICHMENT_BUDGET,
+        )
+        .await
+        .unwrap();
+        assert_eq!(catalog.models, ["p/legacy", "p/m"]);
+        let received = cwd.join("received-argument");
+        if received.exists() {
+            assert_eq!(
+                std::fs::read_to_string(received).unwrap().trim_end(),
+                format!("MC_RECEIVED=directory={}", cwd.display())
+            );
+            assert_eq!(catalog.variants["p/m"], ["high"]);
+        } else {
+            assert!(catalog.variants.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn opencode_catalog_api_rejects_output_above_limit() {
+        let reply = r#"[{"providerID":"p","id":"m"}]"#;
+        for (limit, succeeds) in [(reply.len(), true), (reply.len() - 1, false)] {
+            let mut command = tokio::process::Command::new("/bin/sh");
+            command
+                .args(["-c", "printf '%s' \"$1\"", "sh", reply])
+                .kill_on_drop(true);
+            assert_eq!(
+                super::read_opencode_v2_catalog(command, limit)
+                    .await
+                    .is_some(),
+                succeeds
+            );
         }
     }
 
