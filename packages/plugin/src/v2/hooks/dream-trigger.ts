@@ -13,6 +13,8 @@ import { gaDatabasePath, V2StoreReader } from "../store-reader";
 import { selectRunnableDreamTasks } from "./dream-manual";
 import type { V2Context } from "./types";
 
+export const DREAM_EVENT_TYPES = ["session.execution.succeeded"] as const;
+
 /**
  * Whether a session belongs to this plugin instance's own location.
  *
@@ -72,11 +74,14 @@ export function startDreamTrigger(
     const controller = new AbortController();
     const done = (async () => {
         try {
-            for await (const value of context.event.subscribe({ signal: controller.signal })) {
+            for await (const value of context.event.subscribe({
+                signal: controller.signal,
+                types: DREAM_EVENT_TYPES,
+            })) {
                 if (controller.signal.aborted) break;
                 const event = value as { type?: string; data?: { sessionID?: string } };
-                if (event.type !== "session.execution.succeeded" || !event.data?.sessionID)
-                    continue;
+                if (event?.type !== DREAM_EVENT_TYPES[0]) continue;
+                if (!event.data?.sessionID) continue;
                 if (!(await sessionInThisLocation(context, event.data.sessionID))) continue;
                 const db = openDatabase();
                 if (!db) continue;

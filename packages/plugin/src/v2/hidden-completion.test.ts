@@ -364,7 +364,15 @@ async function setup(
     const db = new Database(":memory:");
     db.exec("CREATE TABLE schema_migrations_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     const rows = new Rows();
-    const activity = new HiddenModelActivity();
+    const activity = new HiddenModelActivity({
+        async *subscribe({ signal }) {
+            // These fixtures inject the exact progress event at the chosen step.
+            if (!signal.aborted)
+                await new Promise<void>((done) =>
+                    signal.addEventListener("abort", () => done(), { once: true }),
+                );
+        },
+    });
     const hook = new HiddenChildHook();
     const children = new Map<
         string,
