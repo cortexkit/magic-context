@@ -2,6 +2,13 @@
 # Source from a Windows job, or execute as Cargo's test-binary runner.
 set -euo pipefail
 
+set_windows_test_home() {
+    export HOME=${MC_WINDOWS_TEST_HOME:?missing disposable test home}
+    export USERPROFILE=$HOME
+    export XDG_DATA_HOME=$HOME/data XDG_CONFIG_HOME=$HOME/config
+    export LOCALAPPDATA=$HOME/local APPDATA=$HOME/roaming
+}
+
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     if [[ ${1:-} != run-test || $# -lt 2 ]]; then
         printf '%s\n' 'Expected run-test followed by a test executable and its arguments.' >&2
@@ -15,12 +22,14 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
         printf 'Expected the test working directory %s, got %s.\n' "$MC_WINDOWS_TEST_CWD" "$PWD" >&2
         exit 2
     fi
-    export HOME=${MC_WINDOWS_TEST_HOME:?missing disposable test home}
-    export USERPROFILE=$HOME
-    export XDG_DATA_HOME=$HOME/data XDG_CONFIG_HOME=$HOME/config
-    export LOCALAPPDATA=$HOME/local APPDATA=$HOME/roaming
+    set_windows_test_home
     exec "$executable" "$@"
 fi
+
+with_windows_test_home() (
+    set_windows_test_home
+    "$@"
+)
 
 finished=0
 home=
@@ -127,23 +136,25 @@ windows_home_after_command() {
 }
 
 start_windows_home() {
-    # Cargo, MSVC and the inventory keep the runner's original HOME and
-    # USERPROFILE. Only the test-binary runner sets the disposable profile.
-    local target=$1 runner_key runner_path
+    # Cargo, MSVC and the home audit keep the job's original profile. Jobs
+    # that also build tests need a target runner to change only the test env.
+    local target=${1:-} runner_key runner_path
     export CARGO_HOME=${CARGO_HOME:-$USERPROFILE/.cargo}
     export RUSTUP_HOME=${RUSTUP_HOME:-$USERPROFILE/.rustup}
     run_started=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
     home=$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/mc-windows.XXXXXX")
     MC_WINDOWS_TEST_HOME=$(cygpath -am "$home")
     export MC_WINDOWS_TEST_HOME
-    runner_path=$(cygpath -am scripts/ci/rust-windows-home.sh)
-    if [[ $runner_path == *[[:space:]]* ]]; then
-        printf 'Cargo test runner path contains whitespace: %s\n' "$runner_path" >&2
-        return 1
+    if [[ -n $target ]]; then
+        runner_path=$(cygpath -am scripts/ci/rust-windows-home.sh)
+        if [[ $runner_path == *[[:space:]]* ]]; then
+            printf 'Cargo test runner path contains whitespace: %s\n' "$runner_path" >&2
+            return 1
+        fi
+        runner_key="CARGO_TARGET_${target^^}_RUNNER"
+        runner_key=${runner_key//-/_}
+        export "$runner_key=bash $runner_path run-test"
     fi
-    runner_key="CARGO_TARGET_${target^^}_RUNNER"
-    runner_key=${runner_key//-/_}
-    export "$runner_key=bash $runner_path run-test"
     printf 'Cargo, MSVC, toolchain and inventory profile: HOME=%s USERPROFILE=%s\n' "$HOME" "$USERPROFILE"
     printf 'Test-binary profile: HOME=%s USERPROFILE=%s\n' "$MC_WINDOWS_TEST_HOME" "$MC_WINDOWS_TEST_HOME"
     mkdir -p "$home/data" "$home/config" "$home/local" "$home/roaming"

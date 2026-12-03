@@ -19,10 +19,10 @@
 //! call_disabled_tool_refused_by_name; tool_result_{v1_valid,
 //! legacy_route_unchanged,held_reply_route_gating}; terminal_frame_on_cancel;
 //! every withdraw_* (9), late_results_* (3), and crash_* (2).
-//! The 11 inapplicable cases are session_notices_describe,
-//! system_text_default_served, every stop_session_* (5), and call_yield_* (4).
-//! These capabilities are not declared or lack a fixture in this adapter;
-//! no skipped case is counted as a pass. Each test prints the full case list.
+//! The inapplicable cases cover session notices, default system text, stop
+//! sessions, call yield, and held release. The provider either doesn't declare
+//! the capability or this adapter doesn't supply a fixture. No skipped or
+//! inapplicable case counts as a pass. Each test prints the full case list.
 //! Transport and crash conformance are
 //! not covered here; the wire suite and daemon tests cover transport.
 
@@ -312,6 +312,7 @@ async fn check(preset: &'static str, compacting: bool) {
         "catalog_notice_templates",
         "terminal_frame_on_success",
         "terminal_frame_on_refusal",
+        "call_step_accepted",
         "call_key_malformed_refused",
         "call_key_well_formed_accepted",
         "schema_pin_current_accepted",
@@ -319,6 +320,17 @@ async fn check(preset: &'static str, compacting: bool) {
         // Every preset's catalog marks ctx_search read-only, and the head's
         // and the subagents' also mark ctx_expand.
         "fork_calls_honour_marker",
+    ];
+    // The catalog adapter cannot produce a held tool call or yield it to a runner.
+    let held_release_without_fixture = [
+        "held_release_accepted_single_result",
+        "held_release_after_restart_yield",
+        "held_release_repeat_unknown_call",
+        "held_release_settled_first_unknown_call",
+        "held_release_runner_restart_unknown_call",
+        "held_release_other_scope_unknown_call",
+        "held_release_undeclared_route_unknown_call",
+        "held_release_withdraw_completed",
     ];
     for case in CASES {
         let outcome = report.outcome(case.name);
@@ -334,6 +346,7 @@ async fn check(preset: &'static str, compacting: bool) {
             || case.name == "system_text_default_served"
             || case.name.starts_with("stop_session_")
             || case.name.starts_with("call_yield_")
+            || held_release_without_fixture.contains(&case.name)
         {
             assert!(
                 matches!(outcome, Some(CaseOutcome::Inapplicable { .. })),

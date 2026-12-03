@@ -80,15 +80,15 @@ cortexkit-role-tool-provider = { workspace = true }
 cortexkit-role-step-transform-provider = { workspace = true }
 # Routing picks a summarizer model the session's own runner can run; ck-mc
 # has no model chain of its own and never falls back to the session's model.
-cortexkit-role-routing = "=0.7.23"
+cortexkit-role-routing = "=0.8.1"
 # A session moves between machines through the agent-data/v1 contract.
 cortexkit-role-agent-data = "=0.4.2"
-cortexkit-role-user-commands = "=0.1.4"
+cortexkit-role-user-commands = "=0.1.5"
 # Search query embeddings: one HTTPS POST per explicit search, no redirects.
 # A session's memory context comes from Entorhinal, in these
 # published request and reply types.
 cortexkit-agent-identity = "=0.1.7"
-cortexkit-project-identity = "=0.1.5"
+cortexkit-project-identity = "=0.1.6"
 # Profile versions compare as semantic versions.
 semver = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -96,15 +96,15 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # NATS credential from ck-bus, a JetStream publish, the fleet's subject names.
 cortexkit-bus-nats = "=0.5.10"
 cortexkit-bus-trait = "=0.3.1"
-cortexkit-bus-naming = "=0.5.4"
+cortexkit-bus-naming = "=0.5.12"
 # The computer's box id (`BusClient::box_id`), which names every memory this
 # computer shares with the user's other computers (`replica/`).
-cortexkit-bus-client = "=0.2.2"
+cortexkit-bus-client = "=0.5.1"
 # API keys the user names as `{vault:<credential id>}` are read from the
 # CortexKit vault over ck-mc's own SDK consumer (`vault.rs`), and shared
 # memories are sealed and opened under the fleet epoch key with its typed
 # fleet epoch calls (`replica/seal.rs`).
-cortexkit-claustrum-client = "=0.17.2"
+cortexkit-claustrum-client = "=0.19.0"
 # Used directly for the bus events that carry a payload and replica traffic.
 async-nats = { version = "0.50", default-features = false, features = ["jetstream"] }
 futures-util = { version = "0.3.34", default-features = false }
@@ -122,7 +122,7 @@ windows-sys = { version = "=0.61.2", default-features = false, features = ["Win3
 
 [dev-dependencies]
 cortexkit-log-manifest = "=0.3.1"
-cortexkit-role-tool-provider-conformance = "=0.15.24"
+cortexkit-role-tool-provider-conformance = "=0.15.30"
 rusqlite = { workspace = true, features = ["trace"] }
 tokio = { workspace = true, features = ["test-util"] }
 # The contract's published vectors, for the participant's own tests.
@@ -135,7 +135,7 @@ tracing-subscriber = "0.3"
 # vault does (XChaCha20-Poly1305) and check its published samples.
 chacha20poly1305 = "0.10"
 # An in-memory bus for the notice publisher's tests.
-cortexkit-bus-inmemory = "=0.3.2"
+cortexkit-bus-inmemory = "=0.4.1"
 # The registration live suite (tests/registration_live.rs): an in-process
 # daemon that supervises the real ck-mc binary, the wire it is driven over,
 # and scratch homes fenced away from the operator's own.

@@ -201,14 +201,14 @@ def windows_fixture(root, scratch):
         path.chmod(0o755)
 
     stub("cygpath", 'realpath -m "$2"\n')
-    stub("pwsh.exe", "exit 0\n")
+    stub("pwsh.exe", 'test "$HOME" = "$RUNNER_TEMP"\ntest "$USERPROFILE" = "$RUNNER_TEMP"\n')
     stub("git", "exit 0\n")
     target = "x86_64-pc-windows-msvc"
     stub("cargo", 'printf "Unexpected Cargo invocation\\n" >&2\nexit 1\n', compiler_dir)
     stub("rustc", f"printf 'rustc 1.100.0\\nhost: {target}\\n'\n", compiler_dir)
     stub("rustup", 'test "$*" = "run $RUSTUP_TOOLCHAIN rustc -vV"\nexec rustc -vV\n', compiler_dir)
     env = {**os.environ, "GITHUB_WORKSPACE": str(checkout), "GITHUB_SHA": "commit",
-           "RUNNER_TEMP": str(scratch), "USERPROFILE": str(scratch), "MC_WINDOWS_TARGET": target,
+           "RUNNER_TEMP": str(scratch), "HOME": str(scratch), "USERPROFILE": str(scratch), "MC_WINDOWS_TARGET": target,
            "MC_WINDOWS_LIB_PARTS": "10", "MC_WINDOWS_LIB_STEP_CAPS": "[0,33,34,18,18,21,18,18,18,32,33]",
            "RUNNER_ARCH": "X64", "RUSTUP_TOOLCHAIN": f"stable-{target}",
            "CARGO": str(compiler_dir / "cargo"), "RUSTC": str(compiler_dir / "rustc"),
@@ -242,6 +242,18 @@ done
 if [[ $subcommand == list ]]; then
     printf '{"rust-suites":{"mc-module":{"binary-path":"%s"}}}\\n' "$(command -v mc-module.exe)"
 fi
+if [[ $subcommand == run ]]; then
+    test -z "${CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER:-}"
+    [[ $HOME == "$RUNNER_TEMP"/mc-windows.* ]]
+    test "$HOME" = "$MC_WINDOWS_TEST_HOME"
+    test "$USERPROFILE" = "$HOME"
+    test "$XDG_DATA_HOME" = "$HOME/data"
+    test "$XDG_CONFIG_HOME" = "$HOME/config"
+    test "$LOCALAPPDATA" = "$HOME/local"
+    test "$APPDATA" = "$HOME/roaming"
+    cd "$GITHUB_WORKSPACE/crates/mc-module"
+    mc-module.exe
+fi
 ''')
     (archive / "archive.tar.zst").write_bytes(b"mock archive")
     for file, manifest in (("archive.tar.zst", "archive.sha256"), ("cargo-nextest.exe", "cargo-nextest.sha256")):
@@ -267,6 +279,9 @@ class FreshCheckoutTests(unittest.TestCase):
                 logs = checkout / "target/windows-rust-logs"
                 log = logs / ("lib-run.log" if lane == "part" else "extract-archive.log")
                 self.assertTrue(log.is_file(), f"{lane} never ran from the fresh extraction directory")
+                if lane == "part":
+                    self.assertIn("running 1 test", log.read_text())
+                    self.assertIn("cleanup_exit\n0\t0\tnot-needed\t0", (logs / "cleanup-result.tsv").read_text())
                 verification = (logs / "verify-archive.log").read_text()
                 self.assertIn("Producer rustc -vV:\nrustc 1.100.1", verification)
                 self.assertIn("cargo-nextest 0.9.138", verification)
