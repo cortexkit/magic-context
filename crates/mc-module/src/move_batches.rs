@@ -17,6 +17,9 @@ use std::cell::RefCell;
 
 mod checkpoints;
 mod fts;
+mod scores;
+
+pub(crate) use scores::REKEY as REKEY_SCORES;
 
 #[cfg(test)]
 type BeforeMoveStart = Box<dyn FnOnce()>;
@@ -612,6 +615,13 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
             {
                 let (index, batch) = pending.pop_front().unwrap();
                 for mut write in batch.writes {
+                    if write.sql == REKEY_SCORES {
+                        let late = scores::rekey(tx, &write.args)?;
+                        if late > 0 {
+                            progress["carried_score_selections"] = late.into();
+                        }
+                        continue;
+                    }
                     if fts::is_ordinal_update(&write.sql) {
                         write.sql = ordinal_update.into();
                     }

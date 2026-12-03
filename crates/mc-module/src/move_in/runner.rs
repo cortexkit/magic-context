@@ -597,7 +597,16 @@ fn run(
                 }
             }
             let late = if guarded {
-                snapshot::clean_late_source(tx, (source, session_id), target, request)?
+                let mut late =
+                    snapshot::clean_late_source(tx, (source, session_id), target, request)?;
+                let current = move_batches::record(tx, &movement.progress_key)?;
+                late.record_carried_scores(
+                    current
+                        .as_ref()
+                        .and_then(|record| record["carried_score_selections"].as_u64())
+                        .unwrap_or(0),
+                );
+                late
             } else {
                 snapshot::LateSource::default()
             };
@@ -716,14 +725,14 @@ fn check_destination(
         }
     }
     for (table, column, harness) in tables(conn)? {
-        // A harness-only move leaves harnessless rows under their current
-        // session id. It likewise must not treat its own harness row as a
-        // collision just because a unique index shares the session id.
         // Planning checks physical FTS rows. This later recheck holds the
         // writer lock, so it checks their indexed map instead.
         if stamp.is_some() && table == "message_history_fts" {
             continue;
         }
+        // A harness-only move leaves harnessless rows under their current
+        // session id. It likewise must not treat its own harness row as a
+        // collision just because a unique index shares the session id.
         if !harness && source.1 == target.1 {
             continue;
         }
@@ -769,7 +778,8 @@ fn plan_rekey(
     let move_scores = source != target
         && conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM compartment_score_selections WHERE session_id=?1)",
+                "SELECT EXISTS(SELECT 1 FROM compartment_score_revisions WHERE session_id=?1)
+                     OR EXISTS(SELECT 1 FROM compartment_score_selections WHERE session_id=?1)",
                 [source],
                 |row| row.get::<_, bool>(0),
             )
@@ -977,45 +987,32 @@ fn plan_pending_rescores(
 }
 
 fn plan_scores(conn: &Connection, plan: &Plan, source: &str, target: &str) -> Result<(), String> {
-    let selections: Vec<Vec<rusqlite::types::Value>> = conn.prepare(
-        "SELECT rowid, compartment_id, sequence, revision_id, origin, job_id, batch_id, attempt_id
-           FROM compartment_score_selections WHERE session_id=?1 ORDER BY rowid",
-    ).and_then(|mut s| s.query_map([source], |row| (0..8).map(|i| row.get(i)).collect())?.collect())
-        .map_err(|e| e.to_string())?;
-    // Like snapshot installation, remove children before moving their
-    // parents, then insert the children again. Selections forbid UPDATE.
-    plan.phase("rekey/compartment_score_selections/delete");
-    for row in &selections {
-        plan.execute(
-            "DELETE FROM compartment_score_selections WHERE rowid=?1 AND session_id=?2",
-            params![row[0], source],
-        )
-        .map_err(|e| e.to_string())?;
-    }
+    let selections: Vec<(i64,Option<i64>)> = conn.prepare("SELECT sequence,revision_id FROM compartment_score_selections WHERE session_id=?1 ORDER BY sequence")
+        .and_then(|mut s| s.query_map([source],|row|Ok((row.get(0)?,row.get(1)?)))?.collect()).map_err(|error|error.to_string())?;
     let revisions: Vec<i64> = conn
         .prepare("SELECT id FROM compartment_score_revisions WHERE session_id=?1 ORDER BY id")
         .and_then(|mut s| s.query_map([source], |row| row.get(0))?.collect())
         .map_err(|e| e.to_string())?;
-    plan.phase("rekey/compartment_score_revisions");
-    for id in revisions {
-        plan.execute(
-            "UPDATE compartment_score_revisions SET session_id=?1 WHERE id=?2 AND session_id=?3",
-            params![target, id, source],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    plan.phase("rekey/compartment_score_selections/insert");
-    for row in selections {
-        // SQLite may have assigned the deleted rowid to another chat while
-        // the mover yielded. The selection's identity is its session and sequence.
-        let mut args: Vec<&dyn rusqlite::ToSql> = row[1..].iter().map(|value| value as _).collect();
-        args.push(&target);
-        plan.execute(
-            "INSERT INTO compartment_score_selections(compartment_id,sequence,revision_id,origin,job_id,batch_id,attempt_id,session_id)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            &args,
-        ).map_err(|e| e.to_string())?;
-    }
+    let captured = selections
+        .iter()
+        .map(|&(sequence, _)| sequence)
+        .collect::<Vec<_>>();
+    let without_revision = selections
+        .iter()
+        .filter_map(|&(sequence, revision)| revision.is_none().then_some(sequence))
+        .collect::<Vec<_>>();
+    plan.phase("rekey/compartment_scores");
+    plan.execute(
+        move_batches::REKEY_SCORES,
+        params![
+            source,
+            target,
+            json!(revisions).to_string(),
+            json!(captured).to_string(),
+            json!(without_revision).to_string()
+        ],
+    )
+    .map_err(|error| error.to_string())?;
     Ok(())
 }
 

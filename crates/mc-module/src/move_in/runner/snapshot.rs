@@ -35,6 +35,15 @@ impl LateSource {
         reply.late_source_rows = self.rows;
         reply.source_advanced = self.advanced;
     }
+
+    pub(super) fn record_carried_scores(&mut self, count: u64) {
+        if count > 0 {
+            *self
+                .rows
+                .entry("compartment_score_selections".into())
+                .or_default() += count;
+        }
+    }
 }
 
 pub(super) fn clean_late_source(
@@ -52,25 +61,30 @@ pub(super) fn clean_late_source(
             ordinals.insert(ordinal as i64);
         }
     }
-    for (table, owner, harness) in tables(conn)? {
-        if !harness && source == target.session {
-            // A harness-only move with the same ids shares its FTS rows
-            // and rowid map with the destination. A worker indexing one
-            // of those messages is indexing the destination chat too.
-            continue;
     if source != target.session {
         late.advanced = clean_mapped_search(conn, source, &mids, &ordinals)?;
     }
-        }
+    for (table, owner, harness) in tables(conn)? {
         if matches!(
             table.as_str(),
             "message_history_fts" | "message_fts_rowid_map"
         ) {
             continue;
         }
+        if !harness && source == target.session {
+            // A harness-only move with the same ids shares its FTS rows
+            // and rowid map with the destination. A worker indexing one
+            // of those messages is indexing the destination chat too.
+            continue;
+        }
         let count = source_row_count(conn, &table, &owner, harness, from, source)?;
         if count == 0 {
             continue;
+        }
+        if table == "compartment_score_revisions" {
+            // A revision published after planning and its own selections
+            // stay together under the old name, outside the prepared view.
+            late.advanced = true;
         }
         let name = move_batches::quoted(&table);
         let owner = move_batches::quoted(&owner);
@@ -160,17 +174,6 @@ pub(super) fn clean_late_source(
     Ok(late)
 }
 
-fn sql_error(error: rusqlite::Error) -> String {
-    error.to_string()
-}
-
-impl Preview {
-    pub(super) fn read(
-        conn: &Connection,
-        (harness, session): (&str, &str),
-        numbering: &Numbering,
-        progress: &Value,
-        timed: &BTreeMap<i64, u64>,
 fn clean_mapped_search(
     conn: &Connection,
     source: &str,
@@ -206,6 +209,17 @@ fn clean_mapped_search(
     Ok(advanced)
 }
 
+fn sql_error(error: rusqlite::Error) -> String {
+    error.to_string()
+}
+
+impl Preview {
+    pub(super) fn read(
+        conn: &Connection,
+        (harness, session): (&str, &str),
+        numbering: &Numbering,
+        progress: &Value,
+        timed: &BTreeMap<i64, u64>,
     ) -> Result<Self, String> {
         let before = ContextDb::read_compartments(conn, harness, session).map_err(head_error)?;
         let mut summaries = before.clone();
@@ -391,17 +405,6 @@ impl SourceStamp {
         let mut hash = Sha256::new();
         let mut owners = Vec::new();
         for (table, column, scoped) in tables(conn)? {
-            let name = move_batches::quoted(&table);
-            let owner = move_batches::quoted(&column);
-            let scope = if scoped {
-                "harness=?2"
-            } else {
-                "?2 IS NOT NULL"
-            };
-            let without_rowid: bool = conn
-                .query_row(
-                    "SELECT wr FROM pragma_table_list WHERE name=?1",
-                    [&table],
             // Search rows are derived and can change safely during the move.
             // Replay names their owner, and it only attaches destination
             // pointers after their rows have actually moved.
@@ -414,6 +417,17 @@ impl SourceStamp {
             ) {
                 continue;
             }
+            let name = move_batches::quoted(&table);
+            let owner = move_batches::quoted(&column);
+            let scope = if scoped {
+                "harness=?2"
+            } else {
+                "?2 IS NOT NULL"
+            };
+            let without_rowid: bool = conn
+                .query_row(
+                    "SELECT wr FROM pragma_table_list WHERE name=?1",
+                    [&table],
                     |row| row.get(0),
                 )
                 .map_err(sql_error)?;

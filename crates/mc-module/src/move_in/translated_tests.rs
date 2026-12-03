@@ -1082,7 +1082,7 @@ fn runner_move_does_not_change_any_row_of_other_or_similarly_named_chats() {
 
 fn assert_runner_move_resumes_write_boundaries(reverse: bool, shard: usize) {
     const SHARDS: usize = 2;
-    let total = if reverse { 61 } else { 67 };
+    let total = if reverse { 57 } else { 63 };
     let start = total * shard / SHARDS;
     let end = total * (shard + 1) / SHARDS;
     let boundaries = start..end;
