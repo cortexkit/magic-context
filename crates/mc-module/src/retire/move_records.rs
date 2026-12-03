@@ -1,20 +1,13 @@
 //! Move metadata has no owner column. Recover ownership from the records,
 //! not by splitting keys: a chat id may itself contain a colon.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rusqlite::{params, Connection};
 use serde_json::Value;
 
 use crate::move_in::{fence_key, rekey_progress_key, runner_progress_key};
 use crate::move_renumber;
-
-pub(crate) const FAMILIES: [&str; 4] = [
-    crate::move_in::FENCE_PREFIX,
-    crate::move_in::RUNNER_PROGRESS_PREFIX,
-    move_renumber::PROGRESS_PREFIX,
-    crate::move_in::REKEY_PROGRESS_PREFIX,
-];
 
 struct Candidate {
     raw: String,
@@ -26,9 +19,10 @@ struct Record {
     key: String,
     raw: String,
     finished: bool,
+    progress: bool,
 }
 
-/// A read made after the round closes its chats and before deleting them.
+/// A read made before a round decides the chats that may be deleted.
 /// The proof for a progress row and the fence it depends on are captured
 /// together, so both can be deleted in the same transaction.
 #[derive(Default)]
@@ -36,6 +30,7 @@ pub(crate) struct MoveRecords {
     by_chat: HashMap<String, Vec<Record>>,
     unfinished: HashMap<String, Vec<String>>,
     unowned: BTreeMap<&'static str, usize>,
+    unowned_legacy_fences: BTreeSet<String>,
     pub(crate) saw_staging: bool,
 }
 
@@ -49,7 +44,8 @@ impl MoveRecords {
              UNION ALL SELECT key, value, 2 FROM schema_migrations_meta WHERE key >= ?5 AND key < ?6
              UNION ALL SELECT key, value, 3 FROM schema_migrations_meta WHERE key >= ?7 AND key < ?8",
         )?;
-        let bounds = FAMILIES.map(|prefix| {
+        let families = super::metadata::move_families();
+        let bounds = families.map(|prefix| {
             let end = format!("{};", prefix.strip_suffix(':').expect("move key prefix"));
             (prefix, end)
         });
@@ -61,7 +57,8 @@ impl MoveRecords {
         ))?;
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;
-            let raw: String = row.get(1)?;
+            // A non-text or malformed value is not proof of ownership.
+            let raw = row.get_ref(1)?.as_str().unwrap_or_default().to_owned();
             let family = row.get::<_, u8>(2)? as usize;
             let value: Value = serde_json::from_str(&raw).unwrap_or_default();
             candidates[family].insert(
@@ -85,6 +82,20 @@ impl MoveRecords {
         }
         for (key, fence) in fences.iter_mut() {
             let record = &fence.value;
+            if record["version"] == 2 {
+                // The old OpenCode mover is gone. Its relocation images can
+                // hold summary text even when the move never committed.
+                if let Some((harness, chat)) = pair(record, "harness", "session") {
+                    if *key == fence_key(harness, chat)
+                        && matches!(text(record, "state"), Some("relocating" | "moved"))
+                    {
+                        fence.owner = Some((chat.to_owned(), true));
+                        continue;
+                    }
+                }
+                snapshot.unowned_legacy_fences.insert(key.clone());
+                continue;
+            }
             let Some((to, target)) = pair(record, "harness", "session") else {
                 continue;
             };
@@ -127,7 +138,7 @@ impl MoveRecords {
             }
         }
         plugin_aliases(fences, renumber, rekey);
-        for (family, records) in FAMILIES.into_iter().zip(candidates) {
+        for (family, records) in families.into_iter().zip(candidates) {
             for (key, entry) in records {
                 snapshot.saw_staging |=
                     family != crate::move_in::FENCE_PREFIX && entry.value["state"] == "staging";
@@ -139,6 +150,7 @@ impl MoveRecords {
                         key,
                         raw: entry.raw,
                         finished,
+                        progress: family != crate::move_in::FENCE_PREFIX,
                     });
                 } else {
                     *snapshot.unowned.entry(family).or_default() += 1;
@@ -165,6 +177,25 @@ impl MoveRecords {
 
     pub(crate) fn unowned(&self) -> impl Iterator<Item = (&'static str, usize)> + '_ {
         self.unowned.iter().map(|(family, count)| (*family, *count))
+    }
+
+    pub(crate) fn unowned_legacy_count(&self) -> usize {
+        self.unowned_legacy_fences.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unowned_legacy_at(&self, key: &str) -> bool {
+        self.unowned_legacy_fences.contains(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn progress_keys(&self, chat: &str) -> impl Iterator<Item = &str> {
+        self.by_chat
+            .get(chat)
+            .into_iter()
+            .flatten()
+            .filter(|r| r.progress)
+            .map(|r| r.key.as_str())
     }
 
     pub(crate) fn keys(&self, chat: &str) -> impl Iterator<Item = &str> {
@@ -205,6 +236,10 @@ impl MoveRecords {
                 ));
             }
             deleted += changed as u64;
+            if changed > 0 && record.progress {
+                deleted += crate::move_batches::erase_plan_batches(tx, &record.key)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         Ok(deleted)
     }
@@ -217,16 +252,20 @@ pub(crate) fn remove_staging(
     chat: &str,
     harnesses: &std::collections::BTreeSet<String>,
 ) -> Result<u64, String> {
-    let mut keys = vec![(rekey_progress_key(chat), None)];
-    for harness in harnesses {
-        keys.push((
-            runner_progress_key(harness, chat),
-            Some(fence_key(harness, chat)),
-        ));
-        keys.push((move_renumber::record_key(harness, chat), None));
-    }
     let mut removed = 0;
-    for (key, fence) in keys {
+    for (key, record) in staging_records(conn, chat, harnesses)? {
+        removed += crate::move_batches::discard_staging(conn, &key, Some(&record))?;
+    }
+    Ok(removed)
+}
+
+pub(crate) fn staging_records(
+    conn: &Connection,
+    chat: &str,
+    harnesses: &BTreeSet<String>,
+) -> Result<Vec<(String, Value)>, String> {
+    let mut records = Vec::new();
+    for (key, fence) in progress_candidates(chat, harnesses) {
         if let Some(record) =
             crate::move_batches::record(conn, &key)?.filter(|v| v["state"] == "staging")
         {
@@ -237,10 +276,25 @@ pub(crate) fn remove_staging(
                     continue;
                 }
             }
-            removed += crate::move_batches::discard_staging(conn, &key, Some(&record))?;
+            records.push((key, record));
         }
     }
-    Ok(removed)
+    Ok(records)
+}
+
+pub(crate) fn progress_candidates(
+    chat: &str,
+    harnesses: &BTreeSet<String>,
+) -> Vec<(String, Option<String>)> {
+    let mut keys = vec![(rekey_progress_key(chat), None)];
+    for harness in harnesses {
+        keys.push((
+            runner_progress_key(harness, chat),
+            Some(fence_key(harness, chat)),
+        ));
+        keys.push((move_renumber::record_key(harness, chat), None));
+    }
+    keys
 }
 
 fn text<'a>(record: &'a Value, field: &str) -> Option<&'a str> {

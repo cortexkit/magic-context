@@ -536,7 +536,7 @@ impl Host for Arc<RehearsalHost> {
 /// The rows of the chosen chats, named by what keys them. Filled before the
 /// delete, in `temp` tables of a connection that only counts, so they are
 /// still known after the rows that led to them are gone.
-fn mark_chosen(census: &Connection, chats: &BTreeSet<String>) {
+fn mark_chosen(census: &Connection, chats: &BTreeSet<String>, chosen: &[Chosen]) {
     census
         .execute_batch(
             "PRAGMA temp_store = MEMORY;
@@ -545,7 +545,8 @@ fn mark_chosen(census: &Connection, chats: &BTreeSet<String>) {
              CREATE TEMP TABLE rc_facts (id INTEGER PRIMARY KEY);
              CREATE TEMP TABLE rc_blocks (id INTEGER PRIMARY KEY);
              CREATE TEMP TABLE rc_fts (id INTEGER PRIMARY KEY);
-             CREATE TEMP TABLE rc_move_keys (key TEXT PRIMARY KEY);",
+             CREATE TEMP TABLE rc_move_keys (key TEXT PRIMARY KEY);
+             CREATE TEMP TABLE rc_meta_ranges (low TEXT, high TEXT, digits INTEGER);",
         )
         .unwrap();
     for chat in chats {
@@ -572,6 +573,64 @@ fn mark_chosen(census: &Connection, chats: &BTreeSet<String>) {
                     .execute("INSERT OR IGNORE INTO temp.rc_move_keys VALUES (?1)", [key])
                     .unwrap();
             }
+            let harnesses = chosen
+                .iter()
+                .filter(|one| &one.session == chat)
+                .map(|one| one.harness.clone())
+                .collect();
+            let staging = super::move_records::staging_records(census, chat, &harnesses).unwrap();
+            let possible_progress = super::move_records::progress_candidates(chat, &harnesses);
+            for key in super::metadata::session_keys(chat)
+                .chain(staging.iter().map(|(key, _)| key.clone()))
+            {
+                census
+                    .execute("INSERT OR IGNORE INTO temp.rc_move_keys VALUES (?1)", [key])
+                    .unwrap();
+            }
+            for harness in harnesses {
+                let key = crate::move_in::fence_key(&harness, chat);
+                if records.unowned_legacy_at(&key) {
+                    census
+                        .execute("INSERT OR IGNORE INTO temp.rc_move_keys VALUES (?1)", [key])
+                        .unwrap();
+                }
+            }
+            let ranges = [
+                super::metadata::index_skip_range(chat),
+                super::metadata::tag_owner_range(chat),
+            ];
+            for (low, high) in ranges {
+                census
+                    .execute(
+                        "INSERT INTO temp.rc_meta_ranges VALUES (?1,?2,0)",
+                        rusqlite::params![low, high],
+                    )
+                    .unwrap();
+            }
+            for key in records
+                .progress_keys(chat)
+                .chain(possible_progress.iter().map(|(key, _)| key.as_str()))
+            {
+                let (low, high) = crate::move_batches::batch_bounds(key);
+                census
+                    .execute(
+                        "INSERT INTO temp.rc_meta_ranges VALUES (?1,?2,8)",
+                        rusqlite::params![low, high],
+                    )
+                    .unwrap();
+            }
+        }
+        let mut summaries = census
+            .prepare(
+                "SELECT id FROM compartments WHERE session_id IN (SELECT s FROM temp.rc_sessions)",
+            )
+            .unwrap();
+        for row in summaries.query_map([], |row| row.get::<_, i64>(0)).unwrap() {
+            for key in super::metadata::compartment_keys(row.unwrap()) {
+                census
+                    .execute("INSERT OR IGNORE INTO temp.rc_move_keys VALUES (?1)", [key])
+                    .unwrap();
+            }
         }
     }
 }
@@ -581,7 +640,13 @@ fn mark_chosen(census: &Connection, chats: &BTreeSet<String>) {
 fn chosen_rows(table: &str) -> Option<String> {
     let chats = "session_id IN (SELECT s FROM temp.rc_sessions)";
     if table == "schema_migrations_meta" {
-        return Some("key IN (SELECT key FROM temp.rc_move_keys)".into());
+        return Some(
+            "key IN (SELECT key FROM temp.rc_move_keys) OR EXISTS (
+            SELECT 1 FROM temp.rc_meta_ranges r WHERE key >= r.low AND key < r.high
+            AND (r.digits = 0 OR (length(key) = length(r.low)
+            AND substr(key,-8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]')))"
+                .into(),
+        );
     }
     if matches!(
         table,
@@ -2051,12 +2116,12 @@ async fn retire_rehearse_on_store_copies() {
     census_context
         .busy_timeout(Duration::from_secs(30))
         .unwrap();
-    mark_chosen(&census_context, &sessions_of);
+    mark_chosen(&census_context, &sessions_of, &chosen);
     let census_sessions = Connection::open(&sessions).unwrap();
     census_sessions
         .busy_timeout(Duration::from_secs(30))
         .unwrap();
-    mark_chosen(&census_sessions, &sessions_of);
+    mark_chosen(&census_sessions, &sessions_of, &chosen);
     let context_before = census(&census_context, chosen_rows);
     let sessions_before = census(&census_sessions, |table| {
         chosen_state(&census_sessions, table)
@@ -2286,6 +2351,20 @@ async fn retire_rehearse_on_store_copies() {
     // After the delete: rows, and the sampled text in the files.
     let step = Instant::now();
     let context_after = census(&census_context, chosen_rows);
+    let move_snapshot = super::move_records::MoveRecords::read(&census_context).unwrap();
+    let suspect = chosen
+        .iter()
+        .filter(|chat| {
+            move_snapshot
+                .unowned_legacy_at(&crate::move_in::fence_key(&chat.harness, &chat.session))
+        })
+        .count();
+    if suspect > 0 {
+        let line =
+            format!("legacy fences with unproved ownership may hold summary text: {suspect}");
+        say("4-check", started, &line);
+        summary.push(format!("step 4 {line}"));
+    }
     let kept = kept_install_receipts(&census_context);
     let line =
         format!("agent_data_install: cross-computer install receipts kept by design: {kept}");

@@ -303,6 +303,10 @@ fn retire_left_stored(
     if !unowned.is_empty() {
         let total: usize = unowned.iter().map(|(_, n)| n).sum();
         let mut details = vec![count("count", total as u64)];
+        let legacy = moves.unowned_legacy_count();
+        if legacy > 0 {
+            details.push(count("legacy_fences_may_hold_summary_text", legacy as u64));
+        }
         details.extend(
             unowned
                 .into_iter()
@@ -311,7 +315,25 @@ fn retire_left_stored(
         findings.push(finding(
             "retire.unowned_move_records",
             Severity::Warning,
-            "Move records that name no owner were left stored.",
+            "Move records that name no owner were left stored. A legacy fence may hold summary text.",
+            details,
+        ));
+    }
+    let unknown = crate::retire::metadata::unknown(conn)?;
+    if !unknown.is_empty() {
+        let mut details = vec![count("count", unknown.values().sum())];
+        let slots = (MOST_EVIDENCE - 2) / 2;
+        for (i, (family, n)) in unknown.iter().take(slots).enumerate() {
+            details.push(code(&format!("family_{}_code", i + 1), &table_code(family)));
+            details.push(count(&format!("family_{}_count", i + 1), *n));
+        }
+        if unknown.len() > slots {
+            details.push(count("families_not_shown", (unknown.len() - slots) as u64));
+        }
+        findings.push(finding(
+            "retire.unknown_metadata_families",
+            Severity::Warning,
+            "Metadata rows in unrecognized key families were left stored.",
             details,
         ));
     }

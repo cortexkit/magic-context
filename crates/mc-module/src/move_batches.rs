@@ -170,9 +170,10 @@ pub(crate) fn search_source_rows(
 
 pub(crate) const SEARCH_SKIP_ROWS: &str = "SELECT key,value FROM schema_migrations_meta
     WHERE key>=?1 AND key<?2 ORDER BY key";
+pub(crate) const SEARCH_SKIP_PREFIX: &str = "message_index_skip:";
 
 pub(crate) fn search_skip_bounds(session: &str) -> (String, String) {
-    let prefix = format!("message_index_skip:[{}", serde_json::json!(session));
+    let prefix = format!("{SEARCH_SKIP_PREFIX}[{}", serde_json::json!(session));
     // The comma terminates the first array member. Its byte successor gives
     // the exclusive end of the range regardless of the session's contents.
     (format!("{prefix},"), format!("{prefix}-"))
@@ -678,10 +679,7 @@ pub(crate) fn discard_staging(
     if expected.is_some_and(|expected| expected != &prior) {
         return Ok(0);
     }
-    let start = batch_key(key, 0);
-    // The width disambiguates a progress key that is the prefix of another
-    // chat's progress key, even when the longer chat id contains colons.
-    let end = format!("{}:", &start[..start.len() - 8]);
+    let (start, end) = batch_bounds(key);
     let mut total = 0;
     loop {
         let (more, removed) = transaction(conn, "stage/discard", |tx| {
@@ -706,8 +704,29 @@ pub(crate) fn discard_staging(
     }
 }
 
+pub(crate) const BATCH_PREFIX: &str = "mode3_batch:";
+
 fn batch_key(key: &str, index: usize) -> String {
-    format!("mode3_batch:{key}:{index:08}")
+    format!("{BATCH_PREFIX}{key}:{index:08}")
+}
+
+/// Indexed bounds for the batches of one progress key. A matching row
+/// must also have the same length as the lower bound and an eight-digit
+/// suffix, so another chat's id cannot masquerade as a batch number.
+pub(crate) fn batch_bounds(key: &str) -> (String, String) {
+    let start = batch_key(key, 0);
+    let end = format!("{}:", &start[..start.len() - 8]);
+    (start, end)
+}
+
+pub(crate) fn erase_plan_batches(tx: &Connection, key: &str) -> rusqlite::Result<u64> {
+    let (start, end) = batch_bounds(key);
+    tx.execute(
+        "DELETE FROM schema_migrations_meta WHERE key>=?1 AND key<?2 AND length(key)=length(?1)
+                AND substr(key,-8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'",
+        params![start, end],
+    )
+    .map(|rows| rows as u64)
 }
 
 pub(crate) fn record(conn: &Connection, key: &str) -> Result<Option<Value>, String> {

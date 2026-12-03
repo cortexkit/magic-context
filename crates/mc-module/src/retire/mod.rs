@@ -20,6 +20,7 @@ pub(crate) mod delete;
 pub(crate) mod fence;
 pub(crate) mod holders;
 pub(crate) mod listing;
+pub(crate) mod metadata;
 pub(crate) mod move_records;
 pub(crate) mod rescore;
 pub(crate) mod round;

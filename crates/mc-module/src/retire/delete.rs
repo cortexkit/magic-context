@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::{
+    metadata,
     move_records::MoveRecords,
     tables::{Scope, DELETED},
 };
@@ -206,6 +207,12 @@ fn delete_overwriting(
             // cannot read.
             if rows.is_empty() {
                 secure_delete_off(conn)?;
+                metadata::erase_range(
+                    conn,
+                    metadata::index_skip_range(session),
+                    "retire/message_index_skip",
+                    &mut removed,
+                )?;
                 continue;
             }
             secure_delete(conn, true)?;
@@ -223,6 +230,12 @@ fn delete_overwriting(
             let off = secure_delete(conn, false);
             applied?;
             off?;
+            metadata::erase_range(
+                conn,
+                metadata::index_skip_range(session),
+                "retire/message_index_skip",
+                &mut removed,
+            )?;
             continue;
         }
         apply(conn, &step, &rows, target, &mut removed)?;
@@ -361,6 +374,24 @@ fn delete_overwriting(
         super::scrub::forget(conn, session)
             .map_err(|error| format!("forgetting the session's fact ids: {error}"))?;
     }
+    if metadata::has_session_key(conn, session).map_err(|error| error.to_string())? {
+        let phase = "retire/session_metadata";
+        let mut writer = Writer::new(conn)?;
+        let rows = writer.grouped(phase, |tx| {
+            metadata::erase_exact(tx, metadata::session_keys(session))
+                .map(|n| n as usize)
+                .map_err(|error| error.to_string())
+        })? as u64;
+        removed.held(phase, writer.last_held(), rows, true);
+        removed.rows += rows;
+        writer.finish()?;
+    }
+    metadata::erase_range(
+        conn,
+        metadata::tag_owner_range(session),
+        "retire/tag_revision_owner",
+        &mut removed,
+    )?;
     if records.keys(session).next().is_some() {
         // Delete the chat's metadata last. Remove each proof and the move
         // records it identifies together so a restart never loses the proof.
@@ -576,6 +607,24 @@ fn apply(
     let statements = statements(step);
     let phase = format!("retire/{}", step.table);
     let deleted = batched(conn, &phase, rows, removed, |tx, rowid| {
+        if step.table == "compartments" {
+            let id: Option<i64> = tx
+                .prepare_cached(
+                    "DELETE FROM compartments WHERE rowid=?1 AND session_id=?2 RETURNING id",
+                )
+                .and_then(|mut statement| {
+                    statement
+                        .query_row(rusqlite::params![rowid, target.session], |row| row.get(0))
+                        .optional()
+                })
+                .map_err(|error| error.to_string())?;
+            return match id {
+                Some(id) => metadata::erase_exact(tx, metadata::compartment_keys(id))
+                    .map(|rows| rows + 1)
+                    .map_err(|error| error.to_string()),
+                None => Ok(0),
+            };
+        }
         let mut deleted = 0;
         for sql in &statements {
             let mut statement = tx.prepare_cached(sql).map_err(|e| e.to_string())?;

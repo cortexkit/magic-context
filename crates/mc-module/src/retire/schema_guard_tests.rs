@@ -332,7 +332,7 @@ fn regenerate(stores: &[(&str, &Connection)]) -> String {
         ("context", "rescore_items", "cleared|the chat's items go"),
         ("context", "memory_history", "cleared|the quotes a revision kept from a deleted chat as evidence lose their words and the text around them; the record stays"),
         ("context", "memory_journal", "cleared|the quotes a decision kept from a deleted chat as evidence lose their words and the text around them; the record stays"),
-        ("context", "schema_migrations_meta", "cleared|finished same-computer move records of the chat go; agent_data_install: receipts are kept for cross-computer recovery, with ids, write progress and an optional digest but no chat text"),
+        ("context", "schema_migrations_meta", "cleared|key families are classified in retire::metadata; chat-owned metadata goes, cross-computer install receipts stay, and unknown families are reported"),
         ("context", "memory_clause_evidence", "unrelated|copies of earlier clause evidence; no writer creates it from chat text, and a retire reports any it finds"),
         ("context", "attribution_facts", "kept|ids for the spend record, no chat text"),
         ("context", "message_history_orphan_sweep", "kept|a global sweep cursor, no chat text"),
