@@ -299,6 +299,9 @@ struct Fixture {
 #[path = "source_samples_tests.rs"]
 mod samples;
 
+#[path = "source_retire_tests.rs"]
+mod retire;
+
 #[path = "release_tests.rs"]
 mod release_tests;
 

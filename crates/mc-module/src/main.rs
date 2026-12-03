@@ -16,7 +16,6 @@ use std::process::ExitCode;
 
 use std::sync::Arc;
 
-use mc_module::agent_data::Journal;
 use mc_module::child_scopes::ChildScopes;
 use mc_module::config::{Config, Loader};
 use mc_module::context_db::ContextDb;
@@ -29,6 +28,13 @@ const DEFAULT_MODULE_ID: &str = mc_module::MODULE_ID;
 const ROLLBACK_USAGE: &str = "Usage: ck-mc rollback-context-113 --db PATH [--check]\n\
                               Downgrade context.db from schema 113 to 112, dropping stretch texts that a 113 build will write again.\n\
                               An older build can still replay a history block containing super summaries until that session's next full rebuild; the apps cannot name those texts until then.\n\
+                              --check verifies the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it.\n\
+                              Stop every program using the store before running this command.";
+const ROLLBACK_114_USAGE: &str = "Usage: ck-mc rollback-context-114 --db PATH [--check] [--give-up-deleted-record]\n\
+                              Downgrade context.db from schema 114 to 113, dropping the record of which agent each session belongs to; a 114 build records it again.\n\
+                              Run it before rollback-context-113 when going back further.\n\
+                              It refuses while a retired agent's chat is being deleted: start this build first so it finishes.\n\
+                              It refuses when chats of retired agents were deleted, unless --give-up-deleted-record says that record may go; a deleted chat id could then be started again here.\n\
                               --check verifies the preconditions without changing the store's content; SQLite may create its -wal and -shm files next to it.\n\
                               Stop every program using the store before running this command.";
 
@@ -85,6 +91,18 @@ fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
     {
         return Ok(mc_module::summary::history_lab::run(args.skip(1)));
     }
+    if command.as_deref() == Some(std::ffi::OsStr::new("rollback-context-114")) {
+        return Ok(match rollback_context_114(args) {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("ck-mc rollback-context-114: {message}");
+                ExitCode::FAILURE
+            }
+        });
+    }
     if command.as_deref() == Some(std::ffi::OsStr::new("rollback-context-113")) {
         return Ok(match rollback_context_113(args) {
             Ok(message) => {
@@ -118,26 +136,9 @@ fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
 fn rollback_context_113(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
     use mc_module::context_db;
 
-    let mut args = args.into_iter();
-    let mut path = None;
-    let mut check = false;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => return Ok(ROLLBACK_USAGE.into()),
-            Some("--db") if path.is_none() => {
-                let value = args
-                    .next()
-                    .filter(|value| {
-                        !value.is_empty() && !value.as_encoded_bytes().starts_with(b"-")
-                    })
-                    .ok_or(ROLLBACK_USAGE)?;
-                path = Some(PathBuf::from(value));
-            }
-            Some("--check") if !check => check = true,
-            _ => return Err(ROLLBACK_USAGE.into()),
-        }
-    }
-    let path = path.ok_or(ROLLBACK_USAGE)?;
+    let Some((path, check)) = rollback_args(args, ROLLBACK_USAGE)? else {
+        return Ok(ROLLBACK_USAGE.into());
+    };
     if check {
         context_db::check_rollback_context_113(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -153,6 +154,70 @@ fn rollback_context_113(args: impl IntoIterator<Item = OsString>) -> Result<Stri
             path.display()
         ))
     }
+}
+
+fn rollback_context_114(args: impl IntoIterator<Item = OsString>) -> Result<String, String> {
+    use mc_module::context_db;
+
+    let mut give_up_deleted = false;
+    let args: Vec<OsString> = args
+        .into_iter()
+        .filter(|arg| {
+            let flag = arg == "--give-up-deleted-record";
+            give_up_deleted |= flag;
+            !flag
+        })
+        .collect();
+    let Some((path, check)) = rollback_args(args, ROLLBACK_114_USAGE)? else {
+        return Ok(ROLLBACK_114_USAGE.into());
+    };
+    if check {
+        context_db::check_rollback_context_114_with(&path, give_up_deleted)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(format!(
+            "{}: would downgrade schema 114 to 113 and drop session_agent",
+            path.display()
+        ))
+    } else {
+        let dropped = context_db::rollback_context_114_with(&path, give_up_deleted)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        // The stored memory contexts beside it lose the retire's mark too.
+        let sessions = mc_module::storage_paths::store_path(&path)?;
+        let unmarked = mc_module::store::rollback_agent_gone(&sessions)
+            .map_err(|error| format!("{}: {error}", sessions.display()))?;
+        Ok(format!(
+            "{}: downgraded schema 114 to 113; dropped {dropped} session_agent rows; cleared the retire mark of {unmarked} stored memory contexts",
+            path.display()
+        ))
+    }
+}
+
+/// A rollback command's `--db PATH` and `--check`; `None` when it asked
+/// for help.
+fn rollback_args(
+    args: impl IntoIterator<Item = OsString>,
+    usage: &str,
+) -> Result<Option<(PathBuf, bool)>, String> {
+    let mut args = args.into_iter();
+    let mut path = None;
+    let mut check = false;
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--help" | "-h") => return Ok(None),
+            Some("--db") if path.is_none() => {
+                let value = args
+                    .next()
+                    .filter(|value| {
+                        !value.is_empty() && !value.as_encoded_bytes().starts_with(b"-")
+                    })
+                    .ok_or(usage)?;
+                path = Some(PathBuf::from(value));
+            }
+            Some("--check") if !check => check = true,
+            _ => return Err(usage.into()),
+        }
+    }
+    Ok(Some((path.ok_or(usage)?, check)))
 }
 
 fn run_module_cli(started: tokio::time::Instant) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -332,6 +397,18 @@ async fn serve(
         .unwrap_or_else(|| DEFAULT_MODULE_ID.to_owned());
     let context_path = context_db_path().map_err(CliPathRefusal)?;
     let sessions_path = store_path(&context_path).map_err(CliPathRefusal)?;
+    // One process serves these stores: taken before either is opened, held
+    // until this process ends ([`mc_module::serving_lock`]).
+    let _serving = mc_module::serving_lock::acquire(&context_path, mc_module::serving_lock::WAIT_BOUND)
+        .await
+        .map_err(|error| {
+            if error.starts_with("serving_lock_held") {
+                tracing::error!(%error, "ck-mc: the serving lock is held by another process; this one does not serve");
+            } else {
+                tracing::error!(%error, "ck-mc: the serving lock could not be taken; this one does not serve");
+            }
+            error
+        })?;
     // With managed settings, a 0.49-shaped user file is converted once,
     // before ck-mc connects to the daemon or reads its settings.
     #[cfg(feature = "managed-settings")]
@@ -343,24 +420,10 @@ async fn serve(
     };
     let db = open_context_db(&context_path).map_err(CliPathRefusal)?;
     let store = Store::open(&sessions_path).map_err(CliPathRefusal)?;
-    if let Err(error) = db.mark_stretch_rewrites(mc_module::summary::account_wait::now_ms()) {
-        tracing::error!(
-            %error,
-            "ck-mc: existing history texts were not marked for rewriting; module continues, rewriting is off until the next start"
-        );
-    }
     // Moves are enforced in every build: the journal is read before any
     // session is served, so a session a move holds is refused from the
     // first request on. Serving new moves is a separate switch.
     let agent_data = mc_module::agent_data::switch_from_environment();
-    let journal = Arc::new(Journal::load(mc_module::agent_data::journal::path(
-        &context_path,
-    )));
-    journal.log_held(agent_data);
-    mc_module::agent_data::source::sweep(&context_path, &journal);
-    if let Some(data_dir) = context_path.parent() {
-        let _ = mc_module::engram_catalog::write_catalog_at_startup(data_dir);
-    }
     let child_scopes = Arc::new(ChildScopes::new(module_id.clone()));
     let client = SubcRunnerClient::new(connection_file.clone(), Arc::clone(&child_scopes))
         .on_current_runtime();
@@ -375,14 +438,29 @@ async fn serve(
     )));
     #[cfg(not(feature = "managed-settings"))]
     let settings = Loader::from_environment();
-    let module = Module::with_journal(
-        client,
-        Config::Files(settings.with_vault(Arc::clone(&vault))),
-        Some(db),
-        Some(store),
-        journal,
-        agent_data,
-    );
+    // The retire's fence, the move journal, the sweep of ended cuts and the
+    // chats a retire closed, in the order the tests' restart uses too
+    // ([`mc_module::start::start`]); an error there stops the module before
+    // it serves.
+    let module = mc_module::start::start(db, &context_path, agent_data, |db, journal| {
+        if let Err(error) = db.mark_stretch_rewrites(mc_module::summary::account_wait::now_ms()) {
+            tracing::error!(
+                %error,
+                "ck-mc: existing history texts were not marked for rewriting; module continues, rewriting is off until the next start"
+            );
+        }
+        if let Some(data_dir) = context_path.parent() {
+            let _ = mc_module::engram_catalog::write_catalog_at_startup(data_dir);
+        }
+        Module::with_journal(
+            client,
+            Config::Files(settings.with_vault(Arc::clone(&vault))),
+            Some(db),
+            Some(store),
+            journal,
+            agent_data,
+        )
+    })?;
     // Share one bus connection: ck-bus revokes the module's old credential
     // whenever it issues a new credential. The dreamer announces docs proposals,
     // memory changes wake other modules, Entorhinal sends change markers, and
@@ -423,8 +501,12 @@ async fn serve(
     // An install a move started before a crash is finished in every build:
     // its sessions are refused until it is.
     module.spawn_move_recovery();
+    // A retired agent's chats are deleted here; the check follows
+    // Entorhinal's agent-identity marker.
+    let retire_watch = module.spawn_retire(Arc::clone(&bus));
     let result = serve.await;
     drop(registry_watch);
+    drop(retire_watch);
     tokio::join!(bus.close_retiring(), async {
         if let Some(replica) = replica {
             replica.stop().await;
@@ -467,16 +549,18 @@ fn move_in() -> Result<(), Box<dyn Error + Send + Sync>> {
         .source_session
         .as_deref()
         .unwrap_or(&request.session.session);
-    mc_module::agent_data::refuse_offline(
-        &context_path,
-        [
-            (
-                request.session.harness.as_str(),
-                request.session.session.as_str(),
-            ),
-            (source_harness, source_session),
-        ],
-    )?;
+    if !(request.source_runner_entries && request.changes_name()) {
+        mc_module::agent_data::refuse_offline(
+            &context_path,
+            [
+                (
+                    request.session.harness.as_str(),
+                    request.session.session.as_str(),
+                ),
+                (source_harness, source_session),
+            ],
+        )?;
+    }
     let settings = Loader::from_environment();
     // Without the daemon, managed settings come from the last view a run
     // applied, or the defaults.
@@ -604,13 +688,30 @@ mod rollback_tests {
     }
 
     #[test]
-    fn rollback_check_on_113_does_not_change_the_store() {
+    fn rollback_check_on_114_then_113_does_not_change_the_store() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("context.db");
         drop(ContextDb::create(&path).unwrap());
         let before = std::fs::read(&path).unwrap();
         let db = || ["--db".into(), path.clone().into_os_string()];
 
+        let output = rollback_context_114(db().into_iter().chain(["--check".into()])).unwrap();
+        assert!(
+            output.contains("would downgrade schema 114 to 113"),
+            "{output}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let error = rollback_context_113(db().into_iter().chain(["--check".into()])).unwrap_err();
+        assert!(error.contains("found 114"), "{error}");
+
+        let output = rollback_context_114(db()).unwrap();
+        assert!(
+            output.contains("downgraded schema 114 to 113; dropped 0 session_agent rows"),
+            "{output}"
+        );
+        let error = rollback_context_114(db().into_iter().chain(["--check".into()])).unwrap_err();
+        assert!(error.contains("found 113"), "{error}");
+        let before = std::fs::read(&path).unwrap();
         let output = rollback_context_113(db().into_iter().chain(["--check".into()])).unwrap();
         assert!(
             output.contains("would downgrade schema 113 to 112"),
@@ -643,6 +744,13 @@ mod rollback_tests {
 
     #[test]
     fn rollback_without_db_refuses_with_usage() {
+        let error = rollback_context_114([]).unwrap_err();
+        assert!(
+            error.contains("Usage: ck-mc rollback-context-114 --db PATH"),
+            "{error}"
+        );
+        let output = rollback_context_114(["--help".into()]).unwrap();
+        assert!(output.contains("before rollback-context-113"), "{output}");
         let error = rollback_context_113([]).unwrap_err();
         assert!(
             error.contains("Usage: ck-mc rollback-context-113 --db PATH"),
@@ -664,6 +772,116 @@ mod tests {
         }
     }
     use super::CliPathRefusal;
+    use super::{ContextDb, Module, SubcRunnerClient};
+
+    /// Every way into `ck-mc` that does not serve is named here; anything
+    /// else reaches `serve`, which takes the serving lock before it opens
+    /// either store. A new entry point fails this test until it is named as
+    /// not serving, or serves through `serve`; nothing but `serve` takes the
+    /// lock.
+    #[test]
+    fn only_serve_takes_the_serving_lock_and_it_does_so_before_opening_the_stores() {
+        const NOT_SERVING: &[&str] = &[
+            "lab",
+            // `lab history`
+            "history",
+            "rollback-context-114",
+            "rollback-context-113",
+            "doctor",
+            "tag-floor",
+            "--print-templates",
+            "--version",
+            "--print-fences",
+            "--print-tool-pins",
+            "rekey-runner",
+            "move-in",
+        ];
+        // Read with LF line ends whatever the checkout wrote (Git for
+        // Windows checks text files out with CRLF): the scan looks for "\n}\n".
+        let source = include_str!("main.rs").replace("\r\n", "\n");
+        let source = source.as_str();
+        let body = |name: &str| {
+            let start = source
+                .find(&format!("fn {name}("))
+                .unwrap_or_else(|| panic!("no fn {name}"));
+            let end = source[start..]
+                .find("\n}\n")
+                .map_or(source.len(), |end| start + end);
+            &source[start..end]
+        };
+        // The literal arguments main and run_module_cli dispatch on.
+        let mut found = std::collections::BTreeSet::new();
+        for function in ["main", "run_module_cli"] {
+            let text = body(function);
+            for marker in ["OsStr::new(\"", "Some(\"", "arg == \""] {
+                let mut rest = text;
+                while let Some(at) = rest.find(marker) {
+                    rest = &rest[at + marker.len()..];
+                    let end = rest.find('"').unwrap();
+                    found.insert(rest[..end].to_owned());
+                    rest = &rest[end..];
+                }
+            }
+        }
+        let named: std::collections::BTreeSet<String> =
+            NOT_SERVING.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(
+            found, named,
+            "a new entry point must be named as not serving, or serve through serve()"
+        );
+        // serve takes the lock before it opens either store.
+        let serve = body("serve");
+        let lock = serve
+            .find("serving_lock::acquire")
+            .expect("serve takes the lock");
+        for open in ["open_context_db(", "Store::open("] {
+            assert!(
+                lock < serve.find(open).unwrap(),
+                "{open} before the serving lock"
+            );
+        }
+        assert_eq!(
+            source
+                .matches(concat!("serving_lock", "::acquire("))
+                .count(),
+            1
+        );
+    }
+
+    /// A store with a chat being deleted whose fence lost a trigger, while
+    /// another program holds its write lock: the fence can't be restored, so
+    /// the start stops before it builds the module, rather than serve with a
+    /// chat open to writes.
+    #[test]
+    fn the_module_does_not_serve_when_the_retire_fence_cannot_be_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        drop(ContextDb::create(&path).unwrap());
+        let blocker = rusqlite::Connection::open(&path).unwrap();
+        blocker
+            .execute_batch(
+                "INSERT INTO retire_chats (session, agent_id, state, state_at)
+                     VALUES ('ses_retired', 'agent-1', 'deleting', 1);",
+            )
+            .unwrap();
+        // The first settle restores the fence.
+        ContextDb::open(&path)
+            .unwrap()
+            .settle_retire_fence()
+            .unwrap();
+        blocker
+            .execute_batch("DROP TRIGGER retire_fence_tags; BEGIN IMMEDIATE;")
+            .unwrap();
+        let started = mc_module::start::start(
+            ContextDb::open(&path).unwrap(),
+            &path,
+            false,
+            |_, _| -> Module<SubcRunnerClient> { unreachable!("the module is never built") },
+        );
+        let error = started.err().expect("the start is refused");
+        assert!(error.contains("could not be settled"), "{error}");
+        blocker.execute_batch("ROLLBACK").unwrap();
+    }
 
     #[test]
     fn store_refusal_quotes_the_message_and_keeps_controls_escaped() {

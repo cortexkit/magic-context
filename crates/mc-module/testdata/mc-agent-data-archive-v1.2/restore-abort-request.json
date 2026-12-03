@@ -1,0 +1,13 @@
+{
+  "method": "agent_data.abort",
+  "params": {
+    "cutId": "b2c3d4e5f60718293a4b5c6d7e8f90a1",
+    "refs": [
+      {
+        "ref": "sample-head",
+        "ref_kind": "pi-session"
+      }
+    ],
+    "sourceCutId": "7f3a9c2e5b8d41f6a0c3e9b7d2f84a15"
+  }
+}

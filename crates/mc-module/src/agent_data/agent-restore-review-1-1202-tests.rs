@@ -1195,14 +1195,15 @@ async fn audit_q2_crash_at_every_write_of_restore_activate_and_abort_rules() {
             "{point}#{occurrence} was not reached"
         );
 
-        let before_step_4 = point == "activate undo image written";
+        // Before step 4 (the undo image, and the claim of the chat in the
+        // store): still `Staged`, never readable, and `abort` succeeds cleanly.
+        let before_step_4 = point == "activate undo image written" || point == "activate claimed";
         if before_step_4 {
-            // Before step 4: still `Staged`, never readable, and `abort` succeeds cleanly!
             assert_eq!(a.moving("s1"), Some((RESTORE.into(), MovingState::Staged)));
             assert_eq!(a.gate("s1"), Err(SESSION_MOVING));
             let a = reboot_machine(a, true).await;
             assert_eq!(a.moving("s1"), Some((RESTORE.into(), MovingState::Staged)));
-            assert_journal_0_4_0_compatible(&a, "crashed after undo image written");
+            assert_journal_0_4_0_compatible(&a, &format!("crashed at {point}"));
             assert_eq!(
                 a.restore("abort", RESTORE, Some(ARCHIVED), &["s1"])
                     .await
@@ -1545,8 +1546,13 @@ async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
     );
     *b.shared.ready_participants.lock().unwrap() = vec!["thalamus-harness".into()];
     let good = b.call("agent_data.describe", json!({})).await.unwrap();
-    let v113 = formats::format(i64::from(SCHEMA_VERSION));
-    assert_eq!(good["formats"]["reads"], json!([v113]));
+    let current = formats::format(i64::from(SCHEMA_VERSION));
+    // Store 113's archives also install here: migration 114 changed no
+    // carried table.
+    assert_eq!(
+        good["formats"]["reads"],
+        json!([formats::format(113), current])
+    );
 
     // Advance `b`'s live `context.db` schema_migrations to 999 while `b` is running:
     b.conn()
@@ -1563,7 +1569,7 @@ async fn audit_q5_describe_no_runner_bytes_and_live_db_version_mismatch() {
         assert_eq!(code(&err), "incompatible_version", "{op}");
         assert_eq!(
             err.detail,
-            Some(json!({"found": v113, "required": formats::format(999)}))
+            Some(json!({"found": current, "required": formats::format(999)}))
         );
     }
 }

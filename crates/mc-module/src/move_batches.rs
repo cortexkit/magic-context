@@ -19,6 +19,7 @@ mod checkpoints;
 mod fts;
 mod scores;
 
+pub(crate) use checkpoints::Writer;
 pub(crate) use scores::REKEY as REKEY_SCORES;
 
 #[cfg(test)]
@@ -32,6 +33,12 @@ thread_local! {
 /// install's lock measurement reports it beside its transactions.
 #[cfg(all(test, feature = "context-db-timing"))]
 pub(crate) use checkpoints::WRITE_WINDOW;
+
+/// The mover's write window, for tests that hold other writers to it.
+#[cfg(test)]
+pub(crate) fn write_window() -> std::time::Duration {
+    checkpoints::WRITE_WINDOW
+}
 pub(crate) use fts::ordinal_update;
 
 const BATCH_WRITES: usize = 32;
@@ -39,12 +46,12 @@ const DISCOVERY_ROWS: usize = 512;
 
 // Tests can fix the write-loop clock; production always reads the real clock.
 #[cfg(not(test))]
-fn write_window_open(started: std::time::Instant) -> bool {
+pub(crate) fn write_window_open(started: std::time::Instant) -> bool {
     started.elapsed() < checkpoints::WRITE_WINDOW
 }
 
 #[cfg(test)]
-fn write_window_open(started: std::time::Instant) -> bool {
+pub(crate) fn write_window_open(started: std::time::Instant) -> bool {
     crate::move_in::tests::writer::write_window_open(started, checkpoints::WRITE_WINDOW)
 }
 
@@ -54,7 +61,10 @@ pub(crate) fn quoted(name: &str) -> String {
 
 /// Completed backfills provide an indexed session -> FTS rowid lookup. Older
 /// stores may contain unmapped rows: walk bounded rowid pages in autocommit
-/// mode, releasing each read snapshot before reading the next page.
+/// mode, releasing each read snapshot before reading the next page. Old
+/// stores also hold index rows with no chat id or no message id: a row with
+/// no chat id is no chat's and is passed over, and one with no message id is
+/// returned with an empty one, so neither stops a delete half way.
 pub(crate) fn message_rows(
     conn: &Connection,
     session: &str,
@@ -104,7 +114,7 @@ pub(crate) fn message_rows_with_positions(
     let mut cursor = i64::MIN;
     let mut relation = ">=";
     loop {
-        let rows: Vec<(SearchRow, String)> = conn.prepare(&format!(
+        let rows: Vec<(SearchRow, Option<String>)> = conn.prepare(&format!(
             "SELECT rowid, message_id, message_ordinal, session_id FROM message_history_fts WHERE rowid {relation} ?1 ORDER BY rowid LIMIT {DISCOVERY_ROWS}"))?
             .query_map(params![cursor], |row| Ok((SearchRow::read(row)?,row.get(3)?)))?.collect::<Result<_,_>>()?;
         if rows.is_empty() {
@@ -114,7 +124,7 @@ pub(crate) fn message_rows_with_positions(
         relation = ">";
         found.extend(
             rows.into_iter()
-                .filter(|(_, owner)| owner == session)
+                .filter(|(_, owner)| owner.as_deref() == Some(session))
                 .map(|(row, _)| row),
         );
     }
@@ -131,8 +141,8 @@ impl SearchRow {
     fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: row.get(0)?,
-            mid: row.get(1)?,
-            ordinal: row.get(2)?,
+            mid: row.get::<_, Option<_>>(1)?.unwrap_or_default(),
+            ordinal: row.get::<_, Option<_>>(2)?.unwrap_or_default(),
         })
     }
 }
@@ -244,6 +254,75 @@ pub(crate) struct Plan {
     batches: RefCell<Vec<Batch>>,
     moved_times: RefCell<std::collections::BTreeMap<i64, u64>>,
     stretch_coordinates: RefCell<std::collections::BTreeMap<i64, StretchCoordinates>>,
+    /// The chat ids the plan moves rows out of or into.
+    guarded: RefCell<Vec<String>>,
+}
+
+/// The field of a plan's progress record naming the chat ids it re-keys
+/// ([`Plan::guard`]).
+pub(crate) const GUARD: &str = "retire_guard";
+
+#[cfg(test)]
+thread_local! {
+    /// A measurement's switch to run plans without the retire's
+    /// bookkeeping, to compare its cost: no guard check, no plan named, no
+    /// counter bumped, no `retire_guard` member.
+    static WITHOUT_RETIRE_BOOKKEEPING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run this thread's plans with (`true`) or without the retire's
+/// bookkeeping, for a cost measurement.
+#[cfg(test)]
+pub(crate) fn set_retire_bookkeeping(on: bool) {
+    WITHOUT_RETIRE_BOOKKEEPING.with(|off| off.set(!on));
+}
+
+/// Whether plans keep the retire's bookkeeping; always in the product.
+fn retire_bookkeeping() -> bool {
+    #[cfg(test)]
+    return !WITHOUT_RETIRE_BOOKKEEPING.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    true
+}
+
+/// Refuse to go on when a retire has closed one of the plan's chat ids, and
+/// tell a retire that a plan is at work: a plan re-keys rows of a chat id
+/// (out of it or into it), and a retire deletes everything under an id. If
+/// both ran at once, rows could leave a chat being deleted and escape the
+/// delete, or arrive in a closed id. Checked in the same transaction as each
+/// guarded write, so SQLite orders it against the retire's decision
+/// transaction, which refuses while an unfinished plan names the id
+/// ([`crate::retire::rows::unfinished_plans`]).
+fn guard_check(tx: &Connection, guarded: &[String]) -> Result<(), String> {
+    if !retire_bookkeeping() {
+        return Ok(());
+    }
+    for session in guarded {
+        check_retire_closed(tx, session)?;
+    }
+    crate::retire::rows::bump_plan_epoch(tx).map_err(|e| e.to_string())
+}
+
+pub(crate) fn check_retire_closed(conn: &Connection, session: &str) -> Result<(), String> {
+    if crate::retire::rows::closed_chat(conn, session).map_err(|e| e.to_string())? {
+        return Err(format!(
+            "session_retired: {session} was closed by a retire of its agent; nothing was moved"
+        ));
+    }
+    Ok(())
+}
+
+/// The chat ids a staged plan's record names.
+fn guarded_of(record: &Value) -> Vec<String> {
+    record[GUARD]
+        .as_array()
+        .map(|ids| {
+            ids.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 type StretchCoordinates = (i64, i64, String);
@@ -275,6 +354,18 @@ impl Plan {
         &self,
     ) -> impl std::ops::Deref<Target = std::collections::BTreeMap<i64, u64>> + '_ {
         self.moved_times.borrow()
+    }
+
+    /// Name the chat ids this plan moves rows out of or into: the source and
+    /// the destination. The plan is refused while a retire has closed one
+    /// of them ([`guard_check`]).
+    pub(crate) fn guard(&self, sessions: &[&str]) {
+        let mut guarded = self.guarded.borrow_mut();
+        for session in sessions {
+            if !session.trim().is_empty() && !guarded.iter().any(|known| known == session) {
+                guarded.push((*session).to_owned());
+            }
+        }
     }
 
     pub(crate) fn phase(&self, phase: &str) {
@@ -346,7 +437,11 @@ impl Plan {
         activate: Option<&Activate<'_>>,
     ) -> Result<(), String> {
         let batches = self.batches.into_inner();
+        let guarded = self.guarded.into_inner();
         let total = batches.len();
+        if activate.is_none() && retire_bookkeeping() {
+            record[GUARD] = guarded.clone().into();
+        }
         record["state"] = "staging".into();
         record["batches"] = batches.len().into();
         record["next"] = 0.into();
@@ -383,8 +478,15 @@ impl Plan {
         // rebuilt. Publish 'applying' only after every batch is durable.
         let mut writer = checkpoints::Writer::new(conn)?;
         writer.transaction("stage/start", |tx| {
-            if activate.is_some() && crate::move_batches::record(tx, key)?.is_some() {
-                return Err("move_plan_changed: another mover is using this plan key".into());
+            if activate.is_some() {
+                if crate::move_batches::record(tx, key)?.is_some() {
+                    return Err("move_plan_changed: another mover is using this plan key".into());
+                }
+            } else {
+                guard_check(tx, &guarded)?;
+                if retire_bookkeeping() {
+                    crate::retire::rows::name_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+                }
             }
             save(tx, key, &record)
         })?;
@@ -448,6 +550,7 @@ impl Plan {
         }
         let activated = writer.transaction("stage/ready", |tx| {
             if let Some(activate) = activate {
+                guard_check(tx, &guarded)?;
                 if crate::move_batches::record(tx, key)?.as_ref() != Some(&staged_record)
                     || staged_checksum(tx, key, total)? != expected
                 {
@@ -456,6 +559,11 @@ impl Plan {
                     );
                 }
                 activate(tx)?;
+                // Retire deletes by chat id. Publish both names with the
+                // moving fences so neither chat can be deleted mid-move.
+                if retire_bookkeeping() {
+                    crate::retire::rows::name_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+                }
             }
             save(tx, key, &record)
         });
@@ -468,7 +576,7 @@ impl Plan {
         }
         writer.finish()?;
         drop(writer);
-        resume(conn, key)?;
+        replay(conn, key, activate.is_none())?;
         Ok(())
     }
 }
@@ -621,6 +729,20 @@ pub(crate) fn validate_runner_resume(
 /// False means staging was interrupted: it is safe to rediscover original
 /// rows. Legacy checksum-only records already describe a completed move.
 pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
+    replay(conn, key, true)
+}
+
+/// A name-changing move keeps its retire hold until the final fences, not
+/// just until replay consumes the last batch. Replay cannot refuse it.
+pub(crate) fn resume_guarded(conn: &mut Connection, key: &str) -> Result<bool, String> {
+    replay(conn, key, false)
+}
+
+fn replay(
+    conn: &mut Connection,
+    key: &str,
+    check_retire_during_replay: bool,
+) -> Result<bool, String> {
     let Some(mut progress) = record(conn, key)? else {
         return Ok(false);
     };
@@ -639,6 +761,7 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
     // A retry may follow a global schema migration. Saved absolute ordinals
     // are still valid, but their physical FTS update path must be revalidated.
     let ordinal_update = fts::ordinal_update(conn).map_err(|e| e.to_string())?;
+    let guarded = guarded_of(&progress);
     let mut writer = checkpoints::Writer::new(conn)?;
     let mut pending = std::collections::VecDeque::<(usize, Batch)>::new();
     let mut loaded = next;
@@ -657,6 +780,9 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
         let completed = writer.grouped(&phase, |tx| {
             if record(tx, key)?.as_ref() != Some(&expected) {
                 return Err("move_in_progress: another mover advanced the session; retry".into());
+            }
+            if check_retire_during_replay {
+                guard_check(tx, &guarded)?;
             }
             let started = std::time::Instant::now();
             let mut count = 0;
@@ -708,7 +834,13 @@ pub(crate) fn resume(conn: &mut Connection, key: &str) -> Result<bool, String> {
         next += completed;
     }
     progress["state"] = "done".into();
-    writer.transaction("finish", |tx| save(tx, key, &progress))?;
+    writer.transaction("finish", |tx| {
+        if check_retire_during_replay && retire_bookkeeping() {
+            crate::retire::rows::unname_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
+            crate::retire::rows::bump_plan_epoch(tx).map_err(|e| e.to_string())?;
+        }
+        save(tx, key, &progress)
+    })?;
     writer.finish()?;
     Ok(true)
 }

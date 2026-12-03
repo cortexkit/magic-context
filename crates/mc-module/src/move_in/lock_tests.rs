@@ -36,6 +36,12 @@ thread_local! {
     static CHECKPOINTS: RefCell<Vec<CheckpointSample>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Make the next commit of `phase` on this thread end as a process exit
+/// would, right after it is durable.
+pub(crate) fn exit_after_phase(phase: &'static str) {
+    CRASH_PHASE.with_borrow_mut(|wanted| *wanted = Some(phase));
+}
+
 pub(crate) fn checkpoint_target(default: i64) -> i64 {
     CHECKPOINT_TARGET.with_borrow(|target| target.unwrap_or(default))
 }
@@ -539,4 +545,72 @@ fn a_move_in_queues_nothing_to_send() {
     let db = ContextDb::open(&dir.path().join("context.db")).unwrap();
     let changed = db.with_connection(|conn| assert_changes_captured(conn, &before));
     assert!(changed.is_empty(), "{changed:?}");
+}
+
+/// A retire that started deleting the chat while this offline move ran is
+/// found inside the move's last write: the move is not committed (no
+/// fence), and the `sessions.db` state it saved is taken back.
+#[test]
+fn a_move_in_over_a_chat_a_retire_is_deleting_is_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = fixture(&dir.path().join("context.db"), 200, 2);
+    db.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO retire_chats (session, agent_id, state, state_at)
+             VALUES ('moving', 'agent-retired', 'deleting', 1)",
+            [],
+        )
+        .unwrap();
+    });
+    drop(db);
+    let request = request(200);
+    let refused = run(dir.path(), &request).unwrap_err();
+    assert!(refused.starts_with("session_retired"), "{refused}");
+    let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+    assert!(!store.has_rows(&request.session).unwrap());
+    let conn = Connection::open(dir.path().join("context.db")).unwrap();
+    let fences: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM schema_migrations_meta WHERE key LIKE '%moving%' AND value LIKE '%\"moved\"%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(fences, 0);
+}
+
+/// The retire's bookkeeping in every plan transaction (a guard check that
+/// reads `retire_chats` per guarded chat, a counter row bumped, a key per
+/// chat while the plan is unfinished, a member in the progress record), on
+/// a 30,000-message move with 200,000 unrelated search rows: wall time,
+/// write transactions and the longest write-lock hold, with and without
+/// it, six times each in turn.
+#[test]
+#[ignore = "30,000-message move measured with and without the retire's bookkeeping"]
+fn retire_bookkeeping_cost_on_a_thirty_thousand_message_move() {
+    for on in [true, false].repeat(6) {
+        crate::move_batches::set_retire_bookkeeping(on);
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _) = fixture(&dir.path().join("context.db"), 30_000, 200_000);
+        drop(db);
+        samples();
+        let started = Instant::now();
+        run(dir.path(), &request(30_000)).unwrap();
+        let wall = started.elapsed();
+        let holds = samples();
+        let longest = holds
+            .iter()
+            .map(|(_, elapsed)| *elapsed)
+            .max()
+            .unwrap_or_default();
+        let total: Duration = holds.iter().map(|(_, elapsed)| *elapsed).sum();
+        eprintln!(
+            "RETIRE_BOOKKEEPING on={on} wall={:.3}s write_transactions={} held_total={:.1}ms longest_hold={:.3}ms",
+            wall.as_secs_f64(),
+            holds.len(),
+            total.as_secs_f64() * 1000.0,
+            longest.as_secs_f64() * 1000.0
+        );
+    }
+    crate::move_batches::set_retire_bookkeeping(true);
 }

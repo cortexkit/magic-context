@@ -255,7 +255,18 @@ fn trace(event: TraceEvent<'_>) {
                     && normalized
                         == format!("SELECT value FROM schema_migrations_meta WHERE key='{key}'")
             });
-            if !allowed_progress_read {
+            // A plan's writes also read, by key, whether a retire closed one
+            // of its chat ids (`move_batches::guard_check`), and which plans
+            // name the ids; the commit point reads the same closed state
+            // (`move_in::refuse_retired`).
+            let allowed_retire_check = normalized
+                == "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'retire_chats')"
+                || normalized.starts_with(
+                    "SELECT EXISTS (SELECT 1 FROM retire_chats retire_closed WHERE retire_closed.session = ",
+                )
+                || normalized
+                    .starts_with("SELECT value FROM schema_migrations_meta WHERE key = 'retire_plan:");
+            if !allowed_progress_read && !allowed_retire_check {
                 state.errors.push(format!(
                     "{}: read inside write transaction: {sql}",
                     tx.phase
@@ -371,18 +382,35 @@ fn every_move_write_transaction_has_bounded_work_and_releases_the_lock() {
                 assert_eq!(tx.reads, 0);
             }
             "stage/start" | "stage/ready" | "finish" | "fence" => {
-                assert_eq!(tx.statements, if tx.phase == "fence" { 2 } else { 1 });
-                assert_eq!(tx.reads, 0);
+                // Each plan here names one chat id. Its start also checks the
+                // id is not closed by a retire (two key reads), reads and
+                // writes the id's record of unfinished plans and counts the
+                // write for a retire's decision; its finish takes the plan
+                // off that record and counts again.
+                let (statements, reads) = match tx.phase.as_str() {
+                    "stage/start" => (3, 3),
+                    "finish" => (3, 1),
+                    // The commit point's two key reads of the retire's record.
+                    "fence" => (2, 2),
+                    _ => (1, 0),
+                };
+                assert_eq!(tx.statements, statements, "{}", tx.phase);
+                assert_eq!(tx.reads, reads, "{}", tx.phase);
             }
             _ => {
                 assert_eq!(tx.applied, 1, "clock must be checked between applied units");
+                // One more statement than the unit's writes and its cursor:
+                // the count of plan writes a retire's decision reads.
                 assert!(
-                    (3..=34).contains(&tx.statements),
+                    (4..=35).contains(&tx.statements),
                     "{}: {} statements",
                     tx.phase,
                     tx.statements
                 );
-                assert_eq!(tx.reads, 1, "only the primary-key progress guard may read");
+                assert_eq!(
+                    tx.reads, 3,
+                    "only the primary-key progress guard and the two key reads of the retire's closed state may read"
+                );
             }
         }
     }

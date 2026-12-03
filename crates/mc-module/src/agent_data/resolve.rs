@@ -66,7 +66,9 @@ pub fn lookup_identity() -> SessionRef {
 pub(crate) async fn session<H: Host>(host: &H, r: &Ref) -> Result<SessionRef, ErrorBody> {
     let session = lookup(host, r).await?;
     if let Err(gated) = host.journal().gate().check(&session) {
-        if gated.code == SESSION_MOVED {
+        // A chat id a retire closed is refused by the step itself, which
+        // names the retire (`not_exportable` at prepare).
+        if gated.code == SESSION_MOVED && !gated.retired {
             return Err(unknown_ref(
                 r,
                 &format!("session_moved: {}", gated.message.trim_end_matches('.')),

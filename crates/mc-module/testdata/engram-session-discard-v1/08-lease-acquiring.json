@@ -1,0 +1,10 @@
+{
+  "error": {
+    "code": "lease_acquiring",
+    "message": "lease_acquiring"
+  },
+  "method": "session.discard",
+  "params": {
+    "sessionRef": "05050505050505050505050505050505"
+  }
+}

@@ -314,7 +314,12 @@ impl Replica {
                     let position = self.position()?;
                     self.db
                         .with_connection(|conn| {
-                            sent(conn, item, ack.seq, ack.duplicate && ack.seq <= position)
+                            sent(
+                                conn,
+                                item.outbox_id,
+                                ack.seq,
+                                ack.duplicate && ack.seq <= position,
+                            )
                         })
                         .map_err(|error| error.to_string())?;
                     report.sent += 1;
@@ -836,18 +841,35 @@ fn set_unsendable(
 /// at a sequence this computer has read already: a message id is only ever
 /// this store's own same message, so it is in the stream and was applied
 /// or settled when it was read, and the row needs nothing more.
-fn sent(conn: &mut Connection, item: &Claimed, seq: u64, passed: bool) -> rusqlite::Result<()> {
+fn sent(conn: &mut Connection, outbox_id: i64, seq: u64, passed: bool) -> rusqlite::Result<()> {
     if passed {
         conn.execute(
             "DELETE FROM replica_outbox WHERE id = ?1 AND state = 'sending'",
-            [item.outbox_id],
+            [outbox_id],
         )?;
         return Ok(());
     }
     conn.execute(
         "UPDATE replica_outbox SET state = 'published', stream_seq = ?2
           WHERE id = ?1 AND state = 'sending'",
-        params![item.outbox_id, seq as i64],
+        params![outbox_id, seq as i64],
+    )?;
+    // A change of a row deleted here while it was being sent keeps no copy
+    // of the row once the send settles: the row's tombstone follows it, and
+    // nothing reads a sent change of a row that no longer exists.
+    conn.execute(
+        "UPDATE replica_outbox SET frozen = 'null'
+          WHERE id = ?1 AND state = 'published' AND change <> 'delete'
+            AND frozen IS NOT NULL AND frozen <> 'null'
+            AND EXISTS (SELECT 1 FROM replica_ids r
+                         WHERE r.global_id = replica_outbox.global_id AND r.deleted_at IS NOT NULL)",
+        [outbox_id],
     )?;
     Ok(())
+}
+
+/// Settle outbox row `outbox_id` as sent at `seq`, for tests.
+#[cfg(test)]
+pub(crate) fn settle_sent_for_tests(conn: &mut Connection, outbox_id: i64, seq: u64) {
+    sent(conn, outbox_id, seq, false).unwrap();
 }

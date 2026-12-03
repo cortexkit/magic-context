@@ -123,9 +123,28 @@ pub(crate) struct Background {
 enum Command {
     Work(SessionRef, u64),
     Historian(Box<crate::summary::telemetry::Finished>),
+    /// A write another part of the module hands to this thread so that
+    /// neither a session's worker nor an executor thread waits for it.
+    Run(ContextJob),
     #[cfg(test)]
     HistorianFence(tokio::sync::oneshot::Sender<Option<Result<(), String>>>),
     Stop,
+}
+
+/// A job [`ContextWriter`] runs on the background thread's own connection
+/// to `context.db`; `None` when the store can't be opened there.
+pub(crate) type ContextJob = Box<dyn FnOnce(Option<&mut rusqlite::Connection>) + Send>;
+
+/// Hands writes to the background thread's connection to `context.db`.
+#[derive(Clone, Debug)]
+pub(crate) struct ContextWriter(mpsc::Sender<Command>);
+
+impl ContextWriter {
+    /// Queue `job`; `false` when the thread has stopped and the job was
+    /// dropped without running.
+    pub(crate) fn run(&self, job: ContextJob) -> bool {
+        self.0.send(Command::Run(job)).is_ok()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +199,34 @@ impl Background {
                         #[cfg(test)]
                         Command::HistorianFence(done) => {
                             let _ = done.send(last_historian_write.take());
+                            continue;
+                        }
+                        Command::Run(job) => {
+                            let opened = db.is_some() || {
+                                match ContextDb::open_background(&path) {
+                                    Ok(opened) => {
+                                        db = Some(opened);
+                                        true
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(%error, "ck-mc: a background write could not open context.db");
+                                        false
+                                    }
+                                }
+                            };
+                            if !opened {
+                                job(None);
+                                continue;
+                            }
+                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                db.as_ref().unwrap().with_connection(|conn| job(Some(conn)))
+                            }));
+                            if result.is_err() {
+                                // A panic poisons the private connection lock;
+                                // the next job opens a fresh connection.
+                                db = None;
+                                tracing::warn!("ck-mc: a background write panicked");
+                            }
                             continue;
                         }
                         Command::Historian(run) => {
@@ -348,6 +395,11 @@ impl Background {
 
     pub(crate) fn historian_writer(&self) -> HistorianWriter {
         HistorianWriter(self.tx.clone())
+    }
+
+    /// A handle that queues writes on this thread's connection.
+    pub(crate) fn context_writer(&self) -> ContextWriter {
+        ContextWriter(self.tx.clone())
     }
 
     #[cfg(test)]

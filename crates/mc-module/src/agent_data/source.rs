@@ -206,6 +206,28 @@ async fn prepare_one<H: Host>(
     session: &SessionRef,
 ) -> Result<(Prepared, String), ErrorBody> {
     // 1. Stop the session's worker between two jobs, and check busy there.
+    // The chat id is claimed against a retire first, before anything of it
+    // is read, and stays claimed until the freeze makes the journal hold it:
+    // a retire and a move never both start on one chat. A chat id a retire
+    // holds is not moved: while it decides, ask again later; once its rows
+    // are being deleted or deleted, never.
+    let _claim = host
+        .journal()
+        .gate()
+        .claim_for_move(&session.session)
+        .map_err(|gated| match gated.code {
+            super::gate::SESSION_MOVING => unavailable(format!(
+                "{} is held while a retire of its agent decides about it; prepare again later",
+                label(session)
+            )),
+            _ => ErrorBody::new(
+                RefusalCode::NotExportable,
+                format!(
+                    "{} belonged to a retired agent and its data is deleted on this computer; it is not moved",
+                    label(session)
+                ),
+            ),
+        })?;
     let mut parked = park(host, r, session).await?;
     check_running(host, r, session, parked.as_ref())?;
     check_facts(db, r, session).await?;
@@ -582,6 +604,7 @@ pub fn sweep(context_db: &Path, journal: &Journal) {
     };
     for folder in folders.flatten() {
         let cut = folder.file_name().to_string_lossy().into_owned();
+        remove_closed_staged(context_db, &contents, &cut);
         let held = contents.sessions.iter().any(|entry| {
             entry
                 .moving
@@ -606,6 +629,56 @@ pub fn sweep(context_db: &Path, journal: &Journal) {
                     "ck-mc: the files of an ended agent-data cut could not be deleted; they can be deleted by hand"
                 ),
             }
+        }
+    }
+}
+
+/// Remove the files of every chat of `cut` that a retire closed (being
+/// deleted, deleted or parked) while the journal still records it staged:
+/// its staged snapshot and its undo image
+/// ([`super::receiver::remove_closed_files`]). Such files hold the chat's
+/// rows and can never be installed here. The import's edit and the
+/// retire's look are ordered so that a staged snapshot never stays
+/// (`Journal::under_lock`), and a refused activate removes both files; an
+/// undo image can still be left by a crash between its write and a
+/// decision made past this process's Gate. Finding any is logged as an
+/// error naming the cut, once per chat.
+fn remove_closed_staged(context_db: &Path, contents: &Contents, cut: &str) {
+    let Some(record) = contents.cuts.get(cut) else {
+        return;
+    };
+    let staged: Vec<&super::journal::Prepared> = record
+        .imported
+        .iter()
+        .filter(|one| {
+            contents
+                .session(&one.runner, &one.harness, &one.session)
+                .and_then(|entry| entry.moving.as_ref())
+                .is_some_and(|moving| moving.cut == cut && moving.state == MovingState::Staged)
+        })
+        .collect();
+    if staged.is_empty() {
+        return;
+    }
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        context_db,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return;
+    };
+    for one in staged {
+        if !crate::retire::rows::closed_chat(&conn, &one.session).unwrap_or(false) {
+            continue;
+        }
+        let removed =
+            super::receiver::remove_closed_files(context_db, cut, [one.session_ref.as_str()]);
+        if removed > 0 {
+            tracing::error!(
+                cut = %cut,
+                session = %one.session,
+                files = removed,
+                "ck-mc: files of a chat a retire closed were left by an agent-data cut; they are removed, and the order between the retire and the move was broken"
+            );
         }
     }
 }
@@ -869,24 +942,36 @@ pub(crate) async fn blocking<T: Send + 'static>(
     db: &Path,
     work: impl FnOnce(&mut Connection) -> Result<T, String> + Send + 'static,
 ) -> Result<T, ErrorBody> {
-    let db = db.to_owned();
+    blocking_store_task(db, move |db| {
+        let mut conn = connect(&db)?;
+        work(&mut conn)
+    })
+    .await?
+    .map_err(|error| unavailable(format!("context.db: {error}")))
+}
+
+/// Move store work off the executor, including work that needs its own
+/// connection flags rather than the move writer's connection.
+pub(crate) async fn blocking_store_task<T: Send + 'static>(
+    db: &Path,
+    work: impl FnOnce(PathBuf) -> T + Send + 'static,
+) -> Result<T, ErrorBody> {
     // A test's plan for stopping the op follows its work onto the thread,
     // so the install's commits can be stopped at too.
     #[cfg(test)]
     let plan = crash::current();
     #[cfg(test)]
-    let store_work = crash::track_store_work(&db);
+    let store_work = crash::track_store_work(db);
+    let db = db.to_owned();
     tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         let _store_work = store_work;
         #[cfg(test)]
         let _plan = crash::enter(plan);
-        let mut conn = connect(&db)?;
-        work(&mut conn)
+        work(db)
     })
     .await
-    .map_err(|error| unavailable(format!("a context.db task of the move stopped: {error}")))?
-    .map_err(|error| unavailable(format!("context.db: {error}")))
+    .map_err(|error| unavailable(format!("a context.db task of the move stopped: {error}")))
 }
 
 /// A connection opened as `ContextDb::open` opens one, foreign keys left

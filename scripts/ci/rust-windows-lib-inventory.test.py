@@ -209,7 +209,7 @@ def windows_fixture(root, scratch):
     stub("rustup", 'test "$*" = "run $RUSTUP_TOOLCHAIN rustc -vV"\nexec rustc -vV\n', compiler_dir)
     env = {**os.environ, "GITHUB_WORKSPACE": str(checkout), "GITHUB_SHA": "commit",
            "RUNNER_TEMP": str(scratch), "HOME": str(scratch), "USERPROFILE": str(scratch), "MC_WINDOWS_TARGET": target,
-           "MC_WINDOWS_LIB_PARTS": "8", "MC_WINDOWS_LIB_STEP_CAPS": "[0,21,33,33,34,18,27,32,18]",
+           "MC_WINDOWS_LIB_PARTS": "10", "MC_WINDOWS_LIB_STEP_CAPS": "[0,33,34,18,18,21,18,18,18,32,33]",
            "RUNNER_ARCH": "X64", "RUSTUP_TOOLCHAIN": f"stable-{target}",
            "CARGO": str(compiler_dir / "cargo"), "RUSTC": str(compiler_dir / "rustc"),
            "PATH": os.pathsep.join((str(bin_dir), str(compiler_dir), os.environ["PATH"]))}

@@ -12,7 +12,7 @@ import { restorePreV103SessionMetaLayout } from "../packages/plugin/src/features
 import { splitSessionMetaPayloads } from "../packages/plugin/src/features/magic-context/migration-v103-session-payloads";
 import { runMigrations } from "../packages/plugin/src/features/magic-context/migrations";
 import { databaseDoctor } from "./lib/upgrade-doctor";
-import { assertApplicationSchema } from "./lib/upgrade-schema";
+import { assertApplicationSchema, RETIRE_FENCE_TRIGGERS } from "./lib/upgrade-schema";
 import { isolatedEnvironment } from "./lib/upgrade-isolation";
 
 function pair(): [string, string] {
@@ -53,6 +53,43 @@ test("application schema rejects an unknown extra table", () => {
 	const db = new Database(after);
 	db.exec("CREATE TABLE unreviewed_runtime_state(value TEXT)"); db.close();
 	expect(() => assertApplicationSchema(before, after)).toThrow("unknown extra table unreviewed_runtime_state");
+});
+
+test("application schema accepts ck-mc's retire fence triggers by name and table only", () => {
+	const [before, after] = schemaPair();
+	expect(RETIRE_FENCE_TRIGGERS.length).toBeGreaterThan(50);
+	expect(RETIRE_FENCE_TRIGGERS.some(([name, table]) => name === "retire_fence_session_meta" && table === "session_meta")).toBe(true);
+	const db = new Database(after);
+	db.exec("CREATE TRIGGER retire_fence_session_meta BEFORE INSERT ON session_meta WHEN 0 BEGIN SELECT RAISE(IGNORE); END");
+	db.close();
+	expect(assertApplicationSchema(before, after)).toEqual([]);
+	const wrongTable = new Database(after);
+	wrongTable.exec("DROP TRIGGER retire_fence_session_meta; CREATE TRIGGER retire_fence_session_meta BEFORE INSERT ON memories WHEN 0 BEGIN SELECT RAISE(IGNORE); END");
+	wrongTable.close();
+	expect(() => assertApplicationSchema(before, after)).toThrow("unknown extra trigger retire_fence_session_meta");
+	const unknown = new Database(after);
+	unknown.exec("DROP TRIGGER retire_fence_session_meta; CREATE TRIGGER retire_fence_unlisted BEFORE INSERT ON session_meta WHEN 0 BEGIN SELECT RAISE(IGNORE); END");
+	unknown.close();
+	expect(() => assertApplicationSchema(before, after)).toThrow("unknown extra trigger retire_fence_unlisted");
+});
+
+test("a full-text index ck-mc's retire left at format 5 passes the schema check and still reads", () => {
+	const [before, after] = schemaPair();
+	for (const path of [before, after]) {
+		const db = new Database(path);
+		db.exec("CREATE VIRTUAL TABLE message_history_fts USING fts5(session_id UNINDEXED, content)");
+		db.close();
+	}
+	const db = new Database(after);
+	db.exec(`INSERT INTO message_history_fts(session_id, content) VALUES ('gone', 'retired words'), ('live', 'kept words');
+		INSERT INTO message_history_fts(message_history_fts, rank) VALUES ('secure-delete', 1);
+		DELETE FROM message_history_fts WHERE session_id = 'gone';
+		INSERT INTO message_history_fts(message_history_fts, rank) VALUES ('secure-delete', 0);`);
+	expect(db.query("SELECT v FROM message_history_fts_config WHERE k = 'version'").get()).toEqual({ v: 5 });
+	expect(db.query("SELECT session_id FROM message_history_fts WHERE message_history_fts MATCH 'words'").all()).toEqual([{ session_id: "live" }]);
+	db.exec("INSERT INTO message_history_fts(session_id, content) VALUES ('later', 'new words')");
+	db.close();
+	expect(assertApplicationSchema(before, after)).toEqual([]);
 });
 
 test("application schema rejects a missing fresh column", () => {

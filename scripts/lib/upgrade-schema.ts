@@ -1,4 +1,6 @@
 import { Database } from "bun:sqlite";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { quote } from "./upgrade-audit";
 
 type Column = { name: string; type: string; notnull: number; dflt_value: string | null; pk: number; hidden: number };
@@ -72,6 +74,15 @@ function declarations(sql: string): { prefix: string; parts: string[][]; suffix:
 	}
 	throw new Error("Unbalanced schema declaration");
 }
+
+// The triggers ck-mc's retire raises while it deletes a retired agent's chat
+// and drops at the next module start: a store copied in between holds them.
+// Accepted by name and table only, from ck-mc's own pinned list.
+export const RETIRE_FENCE_TRIGGERS: ReadonlyArray<readonly [string, string]> = JSON.parse(
+	readFileSync(join(import.meta.dir, "../../crates/mc-module/testdata/retire-fence-triggers.json"), "utf8"),
+);
+const isRetireFence = (object: ObjectRow) =>
+	object.type === "trigger" && RETIRE_FENCE_TRIGGERS.some(([name, table]) => name === object.name && table === object.tbl_name);
 
 const declaredType = (type: string) => type.trim().replace(/\s+/g, " ").toUpperCase();
 const columns = (db: Database, name: string) => db.query(`PRAGMA table_xinfo(${quote(name)})`).all() as Column[];
@@ -194,6 +205,7 @@ export function assertApplicationSchema(freshPath: string, upgradedPath: string,
 		for (const object of right.filter((row) => row.type !== "table" && row.sql !== null)) {
 			if (left.some((row) => row.type === object.type && row.name === object.name)) continue;
 			if (object.type === "index" && used.some((allowance) => allowance.object === object.name)) continue;
+			if (isRetireFence(object)) continue;
 			fail(`unknown extra ${object.type} ${object.name}`);
 		}
 		return used;

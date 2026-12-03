@@ -313,8 +313,8 @@ test("Windows uses an independent archive per native target and feature set", as
     const partCount = Number(windows.env.MC_WINDOWS_LIB_PARTS);
     expect(partCount).toBeGreaterThan(1);
     expect(partition.strategy.matrix.part).toEqual(Array.from({ length: partCount }, (_, index) => index + 1));
-    expect(partCount).toBe(8);
-    expect(JSON.parse(windows.env.MC_WINDOWS_LIB_STEP_CAPS!)).toEqual([0, 21, 33, 33, 34, 18, 27, 32, 18]);
+    expect(partCount).toBe(10);
+    expect(JSON.parse(windows.env.MC_WINDOWS_LIB_STEP_CAPS!)).toEqual([0, 33, 34, 18, 18, 21, 18, 18, 18, 32, 33]);
     for (const [job, run] of [[partition, "Run lib partition"], [probe, "Run existing lib probes from the default archive"]] as const) {
         expect(job.needs).toBe(archiveId);
         expect(job.if).toBe("${{ !cancelled() }}");

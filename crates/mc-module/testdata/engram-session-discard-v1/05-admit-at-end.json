@@ -1,0 +1,14 @@
+{
+  "method": "session.admit",
+  "params": {
+    "bytes": "7461696c",
+    "fromOffset": 6,
+    "sessionRef": "01010101010101010101010101010101"
+  },
+  "reply": {
+    "result": {
+      "cloudOffset": 0,
+      "durableOffset": 10
+    }
+  }
+}

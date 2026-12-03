@@ -26,10 +26,10 @@ env:
   # Archive-only consumers must never cause rustup to fetch a toolchain.
   RUSTUP_AUTO_INSTALL: "0"
   PYTHONUTF8: "1"
-  MC_WINDOWS_LIB_PARTS: "8"
+  MC_WINDOWS_LIB_PARTS: "10"
   # Indexed by part, with index zero unused. Allow eight minutes above each
   # part's longest individual cap for the remainder and timeout reporting.
-  MC_WINDOWS_LIB_STEP_CAPS: '[0, 21, 33, 33, 34, 18, 27, 32, 18]'
+  MC_WINDOWS_LIB_STEP_CAPS: '[0, 33, 34, 18, 18, 21, 18, 18, 18, 32, 33]'
 
 jobs:
   rust-windows:
@@ -160,7 +160,7 @@ jobs:
       matrix:
         target: *windows-targets
         mode: *windows-modes
-        part: [1, 2, 3, 4, 5, 6, 7, 8]
+        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         include: *windows-runners
     env:
       MC_WINDOWS_TARGET: ${{ matrix.target }}

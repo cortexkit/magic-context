@@ -64,6 +64,30 @@ impl<'a> RunnerMove<'a> {
         }
     }
 
+    fn check_entry(&self, conn: &Connection, path: &std::path::Path) -> Result<(), String> {
+        let target = &self.request.session;
+        if !self.request.changes_name() {
+            return Ok(());
+        }
+        if !move_batches::record(conn, &self.from_fence)?
+            .is_some_and(|fence| fence["state"] == "moving")
+        {
+            // An already closed name takes precedence over a journal move.
+            // Once started, only finalization checks the retire invariant.
+            move_batches::check_retire_closed(conn, self.session_id)?;
+            if target.session != self.session_id {
+                move_batches::check_retire_closed(conn, &target.session)?;
+            }
+        }
+        crate::agent_data::refuse_offline_move_journal(
+            path,
+            [
+                (self.source, self.session_id),
+                (&target.harness, &target.session),
+            ],
+        )
+    }
+
     fn finished_reply(&self, conn: &Connection, store: &Store) -> Result<Option<Moved>, String> {
         if !self.request.changes_name() {
             return Ok(None);
@@ -283,6 +307,7 @@ impl<'a> RunnerMove<'a> {
             return Err("target_exists: destination already has runner state".into());
         }
         let plan = Plan::default();
+        plan.guard(&[session_id, &target.session]);
         let mut record = crate::move_renumber::plan_with_report(
             conn,
             (source, session_id),
@@ -329,14 +354,20 @@ pub(super) fn inspect(
 ) -> crate::move_renumber::RunnerMoveObstacles {
     let report = RefCell::new(crate::move_renumber::RunnerMoveObstacles::default());
     let movement = RunnerMove::new(request);
-    let prepared = crate::agent_data::refuse_offline(
-        &db.path,
-        [
-            (movement.source, movement.session_id),
-            (&request.session.harness, &request.session.session),
-        ],
-    )
-    .and_then(|()| db.with_connection(|conn| movement.prepare(conn, store, Some(&report))));
+    let prepared = db.with_connection(|conn| {
+        if request.changes_name() {
+            movement.check_entry(conn, &db.path)?;
+        } else {
+            crate::agent_data::refuse_offline(
+                &db.path,
+                [
+                    (movement.source, movement.session_id),
+                    (&request.session.harness, &request.session.session),
+                ],
+            )?;
+        }
+        movement.prepare(conn, store, Some(&report))
+    });
     let mut report = report.into_inner();
     match prepared {
         Ok(Prepared::Start(_, record, _, preview)) => {
@@ -414,6 +445,7 @@ fn run(
     let (source, session_id) = (movement.source, movement.session_id);
     let (from_fence, to_fence) = (&movement.from_fence, &movement.to_fence);
     let (prepared, fingerprint) = db.with_connection(|conn| {
+        movement.check_entry(conn, &db.path)?;
         if let Some(reply) = movement.finished_reply(conn, store)? {
             return Ok::<_, String>((Prepared::Reply(reply), None));
         }
@@ -463,7 +495,11 @@ fn run(
                     )?;
                     return Ok((Some(reply), None));
                 }
-                move_batches::resume(conn, &movement.progress_key)?;
+                if guarded {
+                    move_batches::resume_guarded(conn, &movement.progress_key)?;
+                } else {
+                    move_batches::resume(conn, &movement.progress_key)?;
+                }
                 Ok::<_, String>((None, view))
             })?;
             if let Some(reply) = finished {
@@ -598,7 +634,7 @@ fn run(
     if let Some(previous_move) = previous_move {
         fence["previous_move"] = previous_move;
     }
-    let (late, finalized) = db.with_connection(|conn| {
+    let fenced = db.with_connection(|conn| {
         // The original plugin fence is deliberately not removed. Updating the
         // source-runner fence records its outgoing move and prevents a repeat.
         if !guarded {
@@ -651,6 +687,20 @@ fn run(
                     return Ok((late, false));
                 }
             }
+            let mut ids = vec![session_id.to_owned()];
+            if target.session != session_id {
+                ids.push(target.session.clone());
+            }
+            if request.changes_name() {
+                for id in &ids {
+                    if crate::retire::rows::closed_chat(tx, id).map_err(|error| error.to_string())? {
+                        tracing::error!(session = %id, "ck-mc move-in: a retire closed a chat while its runner move was unfinished");
+                        return Err(format!("retire ordering fault: chat {id} closed during the move"));
+                    }
+                }
+            } else {
+                super::refuse_retired(tx, session_id)?;
+            }
             let late = if guarded {
                 let mut late =
                     snapshot::clean_late_source(tx, (source, session_id), target, request)?;
@@ -682,9 +732,19 @@ fn run(
                 )
                 .map_err(|e| e.to_string())?;
             }
+            if request.changes_name() {
+                crate::retire::rows::unname_plan(tx, &ids, &movement.progress_key)
+                    .map_err(|error| error.to_string())?;
+                crate::retire::rows::bump_plan_epoch(tx).map_err(|error| error.to_string())?;
+            }
             Ok((late, true))
         })
-    })?;
+    });
+    let (late, finalized) = if request.changes_name() {
+        fenced?
+    } else {
+        super::take_back_if_retired(store, target, fenced)?
+    };
     if late.any() {
         late.attach(&mut reply);
         if finalized {

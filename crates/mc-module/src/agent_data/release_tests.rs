@@ -72,7 +72,7 @@ async fn with_archive_writes_off_no_op_can_record_an_archive_release() {
     // archive request as far as the step machine, regardless of what the
     // service actually advertises or which default the constructor picks.
     let declared: Value = serde_json::from_str(include_str!(
-        "../../testdata/mc-agent-data-samples-v3/service-describe-runner-reply.json"
+        "../../testdata/mc-agent-data-samples-v4/service-describe-runner-reply.json"
     ))
     .unwrap();
     let refusal = request(&Service::new(true), &f, release, params.clone())

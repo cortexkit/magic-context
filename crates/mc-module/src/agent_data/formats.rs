@@ -30,10 +30,18 @@ use crate::context_db::SCHEMA_VERSION;
 /// build's version needs a recorded snapshot of that version in the test
 /// data and a test that installs it into a current store, because
 /// `describe` lists it as readable.
-pub const SHAPES: &[(i64, &str)] = &[(
-    113,
-    "9379372e26279c1c05a2591182723ffc957e1daeacf1c302b18080ae86c8f43f",
-)];
+pub const SHAPES: &[(i64, &str)] = &[
+    (
+        113,
+        "9379372e26279c1c05a2591182723ffc957e1daeacf1c302b18080ae86c8f43f",
+    ),
+    // Migration 114 changes no carried table, so archives written at 113
+    // still install (`store_114_carries_a_chats_tables_as_store_113_did`).
+    (
+        114,
+        "9379372e26279c1c05a2591182723ffc957e1daeacf1c302b18080ae86c8f43f",
+    ),
+];
 
 /// The door item format of a snapshot read at store `version`, as `prepare`
 /// names it and `incompatible_version` reports it.
