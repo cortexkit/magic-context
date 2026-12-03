@@ -364,6 +364,7 @@ async fn connect_with_signer(
     credential: &Credential,
 ) -> Result<(NatsConnection, AccountNames), String> {
     credential.validate()?;
+    crate::tls::ensure_provider();
     let key = credential.credential_public.clone();
     let jwt = credential.jwt.clone();
     let auth_error = Arc::new(Mutex::new(None::<String>));

@@ -12,7 +12,8 @@
 //! - a standard-library thread (`thread::spawn`, `thread::Builder::new()`
 //!   and its `.spawn`, and any `.spawn` given a closure, as scoped threads
 //!   are) runs a closure whose first statement calls `thread_protection`;
-//! - `main` calls `thread_protection::protect_current_thread` first.
+//! - `main` calls `thread_protection::protect_current_thread` before any work
+//!   other than installing the process-wide TLS provider.
 //!
 //! Threads that dependencies start inside the process never pass through
 //! the module's code, so no scan of it can cover them.
@@ -139,7 +140,8 @@ fn scan(source: &str) -> Scan {
     found
 }
 
-/// Whether `main`'s first statement protects the main thread.
+/// Whether `main` protects the main thread before doing anything except
+/// selecting the process-wide TLS provider, which starts no threads.
 fn main_protects_first(source: &str) -> bool {
     let Some(at) = source.find("fn main(") else {
         return false;
@@ -148,7 +150,10 @@ fn main_protects_first(source: &str) -> bool {
     let Some(open) = body.find('{') else {
         return false;
     };
-    let body = &body[open + 1..];
+    let body = body[open + 1..].trim_start();
+    let body = body
+        .strip_prefix("let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();")
+        .unwrap_or(body);
     let first = &body[..body.find([';', '{']).unwrap_or(body.len())];
     first.contains("thread_protection::protect_current_thread()")
 }
@@ -180,7 +185,7 @@ fn every_runtime_and_std_thread_in_the_modules_code_protects_its_threads() {
         );
         if relative == "src/main.rs" && !main_protects_first(&source) {
             unprotected.push(format!(
-                "{relative}: main does not call thread_protection::protect_current_thread() first"
+                "{relative}: main runs work before thread_protection::protect_current_thread()"
             ));
         }
     }
@@ -250,6 +255,12 @@ fn exposed() {
     );
     assert!(main_protects_first(
         "fn main() {\n    if let Err(error) = x::thread_protection::protect_current_thread() {\n        return;\n    }\n}"
+    ));
+    assert!(main_protects_first(
+        "fn main() {\n    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();\n    x::thread_protection::protect_current_thread();\n}"
+    ));
+    assert!(!main_protects_first(
+        "fn main() {\n    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();\n    work();\n    x::thread_protection::protect_current_thread();\n}"
     ));
     assert!(!main_protects_first(
         "fn main() {\n    let started = now();\n    x::thread_protection::protect_current_thread();\n}"

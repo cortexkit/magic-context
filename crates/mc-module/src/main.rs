@@ -70,6 +70,7 @@ impl fmt::Display for IncompleteMove {
 impl Error for IncompleteMove {}
 
 fn main() -> Result<ExitCode, Box<dyn Error + Send + Sync>> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // Before any command starts a thread or a runtime (see
     // `mc_module::thread_protection`). Commands that only print run after it
     // too, so every path out of `main` starts from a protected thread.

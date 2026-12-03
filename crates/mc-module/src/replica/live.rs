@@ -209,6 +209,7 @@ impl Connect for Ckbus {
 
     async fn connect(&self) -> Result<Box<dyn Link>, Refusal> {
         let consumer = Arc::clone(self.consumer.get().await.map_err(Refusal::Failed)?);
+        crate::tls::ensure_provider();
         let options = cortexkit_bus_client::BusClientOptions::new(crate::MODULE_ID)
             .map_err(|error| Refusal::Failed(error.to_string()))?;
         let client = cortexkit_bus_client::HubClient::connect(consumer, options)

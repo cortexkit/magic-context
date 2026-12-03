@@ -1354,6 +1354,7 @@ fn ctx_search_latency_on_a_live_sized_store() {
         assert_eq!(vector.map(|vector| vector.len()), Some(DIMS));
         embeds.push(took);
     }
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let mut builds = Vec::new();
     for _ in 0..20 {
         builds.push(
