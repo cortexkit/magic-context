@@ -337,6 +337,7 @@ test("Windows uses an independent archive per native target and feature set", as
 test("Windows archive-only consumers have no network tool install steps", () => {
     const windows = allWorkflowDocuments.find(({ file }) => file === "ci-rust-windows.yml")!.workflow as typeof workflow & { env: Record<string, string> };
     expect(windows.env.RUSTUP_AUTO_INSTALL).toBe("0");
+    const bashProbe = "./scripts/ci/rust-windows-bash.ps1";
     for (const [id, commands] of [
         ["rust-windows-lib", [
             'bash scripts/ci/rust-windows-lib-part.sh "${{ matrix.mode }}" "${{ matrix.part }}"',
@@ -345,10 +346,15 @@ test("Windows archive-only consumers have no network tool install steps", () => 
         ["rust-windows-lib-probes", ["bash scripts/ci/rust-windows-lib-probes.sh"]],
     ] as const) {
         expect(windows.jobs[id]!.steps.map((step) => step.uses ?? step.run)).toEqual([
-            "actions/checkout@v5", "python --version", "./.github/actions/wait-ci-artifact",
+            "actions/checkout@v5", bashProbe, "python --version", "./.github/actions/wait-ci-artifact",
             'time python scripts/download-ci-artifact.py --artifact-id "$ARTIFACT_ID" --path ci-windows-rust-lib',
             ...commands, "actions/upload-artifact@v4",
         ]);
+    }
+    for (const [id, job] of Object.entries(windows.jobs)) {
+        const probes = job.steps.filter((step) => step.run === bashProbe);
+        expect(probes).toHaveLength(id === "rust-windows-lib-summary" ? 0 : 1);
+        if (probes.length) expect(probes[0]).toMatchObject({ name: "Identify Git Bash and MSYS executables", shell: "pwsh" });
     }
     expect(Object.entries(windows.jobs).flatMap(([id, job]) => job.steps
         .filter((step) => step.uses?.startsWith("taiki-e/install-action@"))

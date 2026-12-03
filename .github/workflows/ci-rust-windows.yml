@@ -52,6 +52,11 @@ jobs:
       RUSTUP_TOOLCHAIN: stable-${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
+      - &windows-bash-image
+        name: Identify Git Bash and MSYS executables
+        shell: pwsh
+        timeout-minutes: 1
+        run: ./scripts/ci/rust-windows-bash.ps1
       - &windows-rust-install
         name: Install native Rust toolchain
         shell: bash
@@ -102,6 +107,7 @@ jobs:
       aarch64-pc-windows-msvc-live: ${{ matrix.target == 'aarch64-pc-windows-msvc' && matrix.mode == 'live' && steps.cargo-lib.outcome || '' }}
     steps:
       - uses: actions/checkout@v5
+      - *windows-bash-image
       - *windows-rust-install
       - &windows-python
         name: Check image Python
@@ -158,6 +164,7 @@ jobs:
       MC_WINDOWS_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
+      - *windows-bash-image
       - *windows-python
       - uses: ./.github/actions/wait-ci-artifact
         id: archive
@@ -205,6 +212,7 @@ jobs:
       MC_WINDOWS_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
+      - *windows-bash-image
       - *windows-python
       - uses: ./.github/actions/wait-ci-artifact
         id: archive
@@ -254,6 +262,7 @@ jobs:
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
+      - *windows-bash-image
       - name: Locate x64 default lib archive
         id: archive
         shell: bash
@@ -291,6 +300,7 @@ jobs:
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v5
+      - *windows-bash-image
       - *windows-rust-install
       - name: Trace the single long-head integration scenario
         shell: bash
