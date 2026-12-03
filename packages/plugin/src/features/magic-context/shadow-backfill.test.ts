@@ -589,7 +589,9 @@ describe("shadow embedding historical backfill", () => {
         await expectProducerOverflowRecovered("chunk");
     });
 
-    async function expectDelayedOverflow(dispose: "shadow" | "project" | false): Promise<void> {
+    async function expectDelayedOverflow(
+        action: "shadow" | "project" | "manual" | "provider" | false,
+    ): Promise<void> {
         const db = useTempDb();
         const project = "git:shadow-overflow-wake";
         const recovered = Promise.withResolvers<void>();
@@ -624,7 +626,15 @@ describe("shadow embedding historical backfill", () => {
             content: "delayed overflow row",
         });
         saveEmbedding(db, memory.id, new Float32Array([1, 1]), primaryModelId(project));
-        const schedule = spyOn(globalThis, "setTimeout");
+        const realSetTimeout = globalThis.setTimeout;
+        let retryFires = 0;
+        const schedule = spyOn(globalThis, "setTimeout").mockImplementation(
+            (callback, delay, ...args) =>
+                realSetTimeout(() => {
+                    retryFires += 1;
+                    callback(...args);
+                }, delay),
+        );
         let timer: ReturnType<typeof setTimeout>;
         try {
             enqueueShadowEmbeddingItems(project, "memory", Array(65).fill(String(memory.id)));
@@ -635,14 +645,35 @@ describe("shadow embedding historical backfill", () => {
             schedule.mockRestore();
         }
         expect(shadowCalls).toBe(1);
-        if (dispose) {
+        if (action) {
+            const registersAgain = action === "manual" || action === "provider";
+            const deadline = registersAgain
+                ? new Promise<void>((resolve) => realSetTimeout(resolve, 20))
+                : null;
             const clear = spyOn(globalThis, "clearTimeout");
             try {
-                if (dispose === "shadow") unregisterProjectShadowEmbedding(project);
-                else await unregisterProjectEmbedding(project);
+                if (action === "shadow") unregisterProjectShadowEmbedding(project);
+                else if (action === "project") await unregisterProjectEmbedding(project);
+                else {
+                    registerProjectShadowEmbedding(
+                        db,
+                        project,
+                        synapseConfig(action === "manual" ? "fp-wake" : "fp-wake-rotated"),
+                        "/tmp/shadow-overflow-wake",
+                        { manualBackfill: action === "manual" },
+                    );
+                }
                 expect(clear).toHaveBeenCalledWith(timer);
             } finally {
                 clear.mockRestore();
+            }
+            if (deadline) {
+                now += 20;
+                await deadline;
+                await flushShadowEmbeddingBacklog();
+                expect(retryFires).toBe(0);
+                expect(shadowCalls).toBe(2);
+                expect(countShadowMemoryRows(db, project, shadowModelId(project))).toBe(2);
             }
             return;
         }
@@ -666,6 +697,14 @@ describe("shadow embedding historical backfill", () => {
 
     it("clears the delayed overflow timer when the project is unregistered", async () => {
         await expectDelayedOverflow("project");
+    });
+
+    it("clears the delayed overflow timer on manual backfill", async () => {
+        await expectDelayedOverflow("manual");
+    });
+
+    it("clears the delayed overflow timer on shadow provider change", async () => {
+        await expectDelayedOverflow("provider");
     });
 
     it("re-embeds the historical corpus under the new identity after a rotation, in bounded chunks", async () => {

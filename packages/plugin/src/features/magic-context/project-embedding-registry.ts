@@ -253,7 +253,7 @@ const SHADOW_MAX_QUEUED_ENTRIES = 64;
 const SHADOW_MAX_ITEMS_PER_TICK = 64;
 const SHADOW_MAX_BYTES_PER_TICK = 512 * 1024;
 const SHADOW_MAX_WALL_CLOCK_MS = 2_000;
-// New rows can change the provider request key before its duplicate budget expires.
+// Overflow cannot re-arm a scope until 60 seconds after its saved stall.
 const SHADOW_OVERFLOW_RETRY_INTERVAL_MS = 60_000;
 const SHADOW_RESUBMIT_WINDOW_MS = 60 * 60 * 1000;
 const SHADOW_BACKFILL_PROVENANCE_KEY = "_magicContextShadowBackfill";
