@@ -31,6 +31,7 @@ struct Server {
     /// The start of each consumer the task under test made, in order (the
     /// other computer's consumers are not counted).
     follows: Arc<Mutex<Vec<u64>>>,
+    followed: Notify,
     /// The newest stored sequence, which consumers wait on.
     stored: watch::Sender<u64>,
     /// Whether publishes are refused as a full stream's are.
@@ -50,6 +51,7 @@ impl Server {
         Arc::new(Self {
             state: Mutex::default(),
             follows: Arc::default(),
+            followed: Notify::new(),
             stored: watch::channel(0).0,
             full: AtomicBool::new(false),
             publishes: AtomicUsize::new(0),
@@ -135,6 +137,7 @@ impl HubStream for Stream {
 
     async fn follow(&self, start: u64) -> Result<Following, Fault> {
         self.1.lock().unwrap().push(start);
+        self.0.followed.notify_one();
         let state = self.0.state.lock().unwrap();
         let pending = state.messages.iter().filter(|m| m.seq >= start).count() as u64;
         Ok(Following {
@@ -441,6 +444,50 @@ fn start(fake: &Arc<Fake>, db: &Arc<ContextDb>, wake: &Arc<Notify>) -> ReplicaTa
         Arc::new(Notify::new()),
         Arc::new(HubGate::new(TestMoveStatus::new(true))),
     )
+}
+
+/// A separate hub plane for tests that also exercise the local plane. Drive
+/// the same connection-maintenance notification the replica gets from the SDK.
+pub(crate) struct TestHubPlane {
+    server: Arc<Server>,
+    fake: Arc<Fake>,
+    task: ReplicaTask,
+    _dir: tempfile::TempDir,
+}
+
+impl TestHubPlane {
+    pub(crate) fn start() -> Self {
+        let server = Server::new();
+        let fake = Fake::new(&server, Vec::new());
+        let (db, dir) = store();
+        let task = start(&fake, &db, &Arc::new(Notify::new()));
+        Self {
+            server,
+            fake,
+            task,
+            _dir: dir,
+        }
+    }
+
+    pub(crate) async fn followed(&self, n: usize) {
+        while self.server.follows().len() < n {
+            self.server.followed.notified().await;
+        }
+    }
+
+    pub(crate) fn fresh_requests(&self) -> usize {
+        self.fake.asks()
+    }
+
+    pub(crate) fn refuse(&self) {
+        self.fake
+            .link(0)
+            .close(Refusal::Failed("fixture credential refused".into()));
+    }
+
+    pub(crate) async fn stop(self) {
+        self.task.stop().await;
+    }
 }
 
 fn start_with_status(

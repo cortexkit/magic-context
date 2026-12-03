@@ -93,11 +93,20 @@ impl Drop for LocalNats {
 struct LocalCredential {
     first: Mutex<Option<Credential>>,
     repeat: Credential,
+    issues: AtomicU64,
+    pause_issue: Option<(tokio::sync::Notify, tokio::sync::Notify)>,
 }
 
 #[async_trait]
 impl CredentialProvider for LocalCredential {
     async fn issue(&self) -> Result<Credential, String> {
+        if let (0, Some((entered, release))) = (
+            self.issues.fetch_add(1, Ordering::SeqCst),
+            &self.pause_issue,
+        ) {
+            entered.notify_one();
+            release.notified().await;
+        }
         Ok(self
             .first
             .lock()
@@ -133,11 +142,12 @@ struct LocalSessions {
 #[async_trait]
 impl SessionFactory for LocalSessions {
     async fn open(&self) -> Result<BusSession, String> {
-        build_session(self.provider.clone(), self.provider.issue().await?).await
+        let provider = self.provider.clone();
+        self.production.open_with(async move { Ok(provider) }).await
     }
 
-    async fn renew(&self, session: &mut BusSession) -> Result<(), String> {
-        self.production.renew(session).await?;
+    async fn replace(&self, session: &mut BusSession) -> Result<(), String> {
+        *session = self.open().await?;
         if let Some(gate) = &self.stall_next_snapshot {
             session.registers = Arc::new(GatedRegisters {
                 registers: NatsRegisters(session.connection.as_ref().unwrap().clone()),
@@ -164,6 +174,15 @@ fn local_bus_at(
     next_addr: std::net::SocketAddr,
     stall_next_snapshot: Option<Arc<SnapshotGate>>,
 ) -> Arc<Bus> {
+    counted_local_bus(first_addr, next_addr, stall_next_snapshot, false).0
+}
+
+fn counted_local_bus(
+    first_addr: std::net::SocketAddr,
+    next_addr: std::net::SocketAddr,
+    stall_next_snapshot: Option<Arc<SnapshotGate>>,
+    pause_issue: bool,
+) -> (Arc<Bus>, Arc<LocalCredential>) {
     let credential_public = "UTEST".to_owned();
     let repeat = Credential {
         jwt: "original-fixture-token".to_owned().into(),
@@ -179,21 +198,31 @@ fn local_bus_at(
         spawn_generation: 1,
         credential_epoch: 1,
     };
-    let provider = Arc::new(LocalCredential {
-        first: Mutex::new(Some(Credential {
+    let first = if first_addr != next_addr {
+        let credential_public = "UFIRST".to_owned();
+        Credential {
             server_url: first_addr.to_string(),
+            inbox_prefix: ConnectConfig::new(&credential_public)
+                .unwrap()
+                .inbox_prefix(),
+            credential_public,
             ..repeat.clone()
-        })),
+        }
+    } else {
+        repeat.clone()
+    };
+    let provider = Arc::new(LocalCredential {
+        first: Mutex::new(Some(first)),
         repeat,
+        issues: 0.into(),
+        pause_issue: pause_issue.then(Default::default),
     });
-    Arc::new(Bus::with_factory(Arc::new(LocalSessions {
-        provider,
+    let bus = Arc::new(Bus::with_factory(Arc::new(LocalSessions {
+        provider: provider.clone(),
         stall_next_snapshot,
-        production: ProductionSessions {
-            path: std::path::PathBuf::new(),
-            runtime: crate::dreamer::runtime::OnRuntime::try_current(),
-        },
-    })))
+        production: ProductionSessions::new(std::path::PathBuf::new()),
+    })));
+    (bus, provider)
 }
 
 async fn registry_bucket(server: &LocalNats) -> async_nats::jetstream::kv::Store {
@@ -211,6 +240,56 @@ async fn registry_bucket(server: &LocalNats) -> async_nats::jetstream::kv::Store
         .unwrap()
 }
 
+#[tokio::test]
+async fn simultaneous_marker_replica_and_durable_share_the_first_credential_in_both_orders() {
+    use crate::entorhinal_changes::{BUCKET, KEY, OWNER};
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let bucket = registry_bucket(&server).await;
+    bucket.put(KEY, b"ready".as_slice().into()).await.unwrap();
+    run_end_stream(&server).await;
+    for replica_first in [false, true] {
+        let (bus, source) = counted_local_bus(server.addr, server.addr, None, true);
+        let (entered, release) = source.pause_issue.as_ref().unwrap();
+        let marker = async {
+            let (session, generation) = bus.session_with_generation().await.unwrap();
+            let bucket = session.register_bucket(OWNER, BUCKET).unwrap();
+            drop(session);
+            let mut watch = bucket.watch(KEY).await.unwrap();
+            assert!(matches!(
+                watch.next().await.unwrap(),
+                WatchEvent::Snapshot { .. }
+            ));
+            generation
+        };
+        let replica = bus.box_id();
+        let durable = bind_reader(&bus);
+        tokio::pin!(marker, replica, durable);
+        if replica_first {
+            assert!(futures_util::poll!(&mut replica).is_pending());
+            entered.notified().await;
+            assert!(futures_util::poll!(&mut marker).is_pending());
+        } else {
+            assert!(futures_util::poll!(&mut marker).is_pending());
+            entered.notified().await;
+            assert!(futures_util::poll!(&mut replica).is_pending());
+        }
+        assert!(futures_util::poll!(&mut durable).is_pending());
+        assert_eq!(source.issues.load(Ordering::SeqCst), 1);
+        release.notify_one();
+        let (marker_generation, box_id, reader) = tokio::join!(marker, replica, durable);
+        // The loopback fixture uses box_test, not a fleet box ID.
+        assert_eq!(box_id.unwrap_err(), "the bus account box_test names no box");
+        assert_eq!(marker_generation, reader.binding.generation);
+        assert_eq!(
+            source.issues.load(Ordering::SeqCst),
+            1,
+            "replica_first={replica_first}"
+        );
+    }
+}
+
 async fn enter_renewal_window(
     bus: &Bus,
     addr: std::net::SocketAddr,
@@ -218,7 +297,7 @@ async fn enter_renewal_window(
     let mut slot = bus.session.lock().await;
     let old = slot.as_mut().unwrap();
     let state = old.connection.as_ref().unwrap().connection_state();
-    let credential = old.credential.as_mut().unwrap();
+    let mut credential = old.lease.as_ref().unwrap().credential.lock().unwrap();
     credential.exp = now_ms() / 1000 + 299;
     credential.server_url = addr.to_string();
     state
@@ -284,7 +363,7 @@ async fn bus_health_degrades_at_sixty_seconds_and_recovers_at_sixty_one() {
         return;
     };
     let port = server.addr.port();
-    let bus = local_bus(server.addr);
+    let (bus, source) = counted_local_bus(server.addr, server.addr, None, false);
     let (_dir, handler) = health_fixture(&bus);
     let generation = stop_bus(server, &bus).await;
     tokio::time::pause();
@@ -294,10 +373,15 @@ async fn bus_health_degrades_at_sixty_seconds_and_recovers_at_sixty_one() {
     tokio::time::advance(Duration::from_secs(1)).await;
     assert_bus_health(&handler, true, true).await;
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(bus.forget(generation).await);
     tokio::time::resume();
     let _server = LocalNats::start_on(port.into()).await.unwrap();
-    let _session = bus.session().await.unwrap();
+    let (_session, current) = bus.session_with_generation().await.unwrap();
+    assert_eq!(current, generation + 1);
+    assert_eq!(
+        source.issues.load(Ordering::SeqCst),
+        1,
+        "socket loss did not refuse the key"
+    );
     assert_bus_health(&handler, true, false).await;
 }
 
@@ -471,14 +555,18 @@ async fn renewal_retires_the_connection_held_by_a_marker_watch() {
 }
 
 #[tokio::test]
-async fn a_marker_opens_a_fresh_session_by_itself_after_reconnect_exhaustion() {
+async fn credential_refusals_are_plane_local_and_every_subscription_moves() {
     use crate::entorhinal_changes::{spawn_marker, WatchState, BUCKET, KEY, OWNER};
     use tokio::io::AsyncWriteExt as _;
     let Some(server) = LocalNats::start().await else {
         return;
     };
     let bucket = registry_bucket(&server).await;
-    bucket.put(KEY, b"one".as_slice().into()).await.unwrap();
+    let keys = [KEY, "fleet_epoch", "hub_registry"];
+    for key in keys {
+        bucket.put(key, b"one".as_slice().into()).await.unwrap();
+    }
+    let jetstream = run_end_stream(&server).await;
 
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap();
@@ -506,13 +594,25 @@ async fn a_marker_opens_a_fresh_session_by_itself_after_reconnect_exhaustion() {
         drop(retry);
     });
 
-    let bus = local_bus_at(proxy_addr, server.addr, None);
-    let (change, mut events) = mpsc::unbounded_channel();
-    let state = Arc::new(WatchState::default());
-    let _task = spawn_marker(bus.clone(), state.clone(), KEY, move || {
-        change.send(()).unwrap()
-    });
-    marker_event(&mut events).await;
+    let (bus, source) = counted_local_bus(proxy_addr, server.addr, None, false);
+    let mut markers = Vec::new();
+    for key in keys {
+        let (change, mut events) = mpsc::unbounded_channel();
+        let state = Arc::new(WatchState::default());
+        let task = spawn_marker(bus.clone(), state.clone(), key, move || {
+            change.send(()).unwrap();
+        });
+        marker_event(&mut events).await;
+        markers.push((key, state, events, task));
+    }
+    let mut reader = bind_reader(&bus).await;
+    assert_eq!(reader.binding.generation, 1);
+    assert_eq!(source.issues.load(Ordering::SeqCst), 1);
+    let hub = crate::replica::live_tests::TestHubPlane::start();
+    tokio::time::timeout(NATS_IO, hub.followed(1))
+        .await
+        .unwrap();
+    assert_eq!(hub.fresh_requests(), 1);
     let (mut watch, client) = {
         let session = bus.session().await.unwrap();
         (
@@ -540,7 +640,7 @@ async fn a_marker_opens_a_fresh_session_by_itself_after_reconnect_exhaustion() {
     .await
     .expect("the first connection observed the disconnect")
     .unwrap();
-    let mut generations = bus.generations();
+    let generations = bus.generations();
     {
         let pending = watch.next();
         tokio::pin!(pending);
@@ -563,21 +663,44 @@ async fn a_marker_opens_a_fresh_session_by_itself_after_reconnect_exhaustion() {
         eprintln!("reconnect exhaustion closed generation 1 and ended its register watch with Unavailable");
     }
 
-    tokio::time::timeout(NATS_IO, generations.wait_for(Option::is_none))
-        .await
-        .expect("the marker forgets its lost session without another user")
-        .unwrap();
-    assert!(!state.is_up());
-    bucket.put(KEY, b"two".as_slice().into()).await.unwrap();
-    assert_eq!(
-        tokio::time::timeout(NATS_IO, events.recv()).await.unwrap(),
-        Some(())
-    );
+    for key in keys {
+        bucket.put(key, b"two".as_slice().into()).await.unwrap();
+    }
+    for (key, state, events, _task) in &mut markers {
+        tokio::time::timeout(NATS_IO, events.recv())
+            .await
+            .unwrap_or_else(|_| panic!("marker {key} never re-established"))
+            .expect("the original marker task recovered without a restart");
+        assert!(state.is_up(), "marker {key}");
+    }
     assert_eq!(generations.borrow().map(|current| current.id), Some(2));
-    assert!(
-        state.is_up(),
-        "the original marker task recovered without a restart"
+    use run_ends::Cursor as _;
+    publish_run_end(&jetstream, "after-refusal").await;
+    assert_eq!(
+        reader.next().await.unwrap().unwrap().id.as_deref(),
+        Some("after-refusal")
     );
+    assert_eq!(reader.binding.generation, 2);
+    reader.ack().await.unwrap();
+    assert_eq!(source.issues.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        hub.fresh_requests(),
+        1,
+        "local refusal did not reopen the hub"
+    );
+
+    hub.refuse();
+    tokio::time::timeout(NATS_IO, hub.followed(2))
+        .await
+        .unwrap();
+    assert_eq!(hub.fresh_requests(), 2);
+    assert_eq!(
+        source.issues.load(Ordering::SeqCst),
+        2,
+        "hub refusal did not issue locally"
+    );
+    assert_eq!(bus.generation(), 2);
+    hub.stop().await;
 }
 
 async fn run_end_stream(server: &LocalNats) -> async_nats::jetstream::Context {
@@ -703,7 +826,7 @@ async fn an_unconfirmed_ack_is_reported_and_the_same_event_is_redelivered() {
 }
 
 #[tokio::test]
-async fn a_failed_ack_on_the_current_binding_is_an_outage() {
+async fn a_failed_ack_stays_failed_and_the_reader_rebinds() {
     use run_ends::Cursor as _;
     let Some(server) = LocalNats::start().await else {
         return;
@@ -724,9 +847,10 @@ async fn a_failed_ack_on_the_current_binding_is_an_outage() {
     assert_eq!(reader.ack().await.unwrap_err(), "nats_ack_failed");
     assert_eq!(reader.binding.generation, 1);
     assert!(
-        bus.session.lock().await.is_none(),
-        "a failed ack forgets the lost current session"
+        bus.session.lock().await.is_some(),
+        "a failed ack does not forget the credential"
     );
+    assert_eq!(bind_reader(&bus).await.binding.generation, 2);
 }
 
 #[tokio::test]
@@ -791,7 +915,11 @@ struct GatedRegisters {
 
 #[async_trait]
 impl Registers for GatedRegisters {
-    async fn watch(&self, bucket: &str, key: &str) -> Result<Box<dyn RegisterWatch>, String> {
+    async fn watch(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Box<dyn RegisterWatch>, RegisterFailure> {
         self.gate.waiting.notify_one();
         self.gate.resume.notified().await;
         self.registers.watch(bucket, key).await
@@ -888,7 +1016,7 @@ async fn a_failed_pull_on_a_replaced_binding_rebinds_without_an_outage() {
 }
 
 #[tokio::test]
-async fn a_failed_pull_on_the_current_binding_is_an_outage() {
+async fn a_failed_pull_on_the_current_binding_is_reported_without_forgetting_it() {
     use run_ends::Cursor as _;
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bus = local_bus(peer.local_addr().unwrap());
@@ -913,8 +1041,8 @@ async fn a_failed_pull_on_the_current_binding_is_an_outage() {
     closed(&mut socket).await;
     assert_eq!(pull.await.err().as_deref(), Some("nats_pull_failed"));
     assert!(
-        bus.session.lock().await.is_none(),
-        "a failed pull forgets the lost current session"
+        bus.session.lock().await.is_some(),
+        "a failed pull does not forget the credential"
     );
 }
 
@@ -968,7 +1096,11 @@ struct ProbedRegisters(NatsRegisters, Arc<tokio::sync::Notify>);
 
 #[async_trait]
 impl Registers for ProbedRegisters {
-    async fn watch(&self, bucket: &str, key: &str) -> Result<Box<dyn RegisterWatch>, String> {
+    async fn watch(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Result<Box<dyn RegisterWatch>, RegisterFailure> {
         Ok(Box::new(ClosedWatchProbe {
             inner: self.0.watch(bucket, key).await?,
             ended: false,
