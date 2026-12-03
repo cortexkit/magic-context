@@ -246,7 +246,7 @@ impl LeaseOwner {
         let status = socket();
         self.sample(status);
         if matches!(self.issue, Some(Issue::Unclassified(_))) && status == SocketStatus::Usable {
-            self.issue = None;
+            self.abandon_fallback();
             return Ok(None);
         }
         let retry = match self.terminal_retry() {
@@ -281,7 +281,7 @@ impl LeaseOwner {
                     && socket() == SocketStatus::Usable
                 {
                     self.sample(SocketStatus::Usable);
-                    self.issue = None;
+                    self.abandon_fallback();
                     return Ok(None);
                 }
                 let new = self.issue_key(&route).await?;
@@ -359,8 +359,8 @@ impl LeaseOwner {
             Some(CredentialCall::Renew) => true,
             // A sign needs a dial, and NATS cannot use an expired JWT.
             Some(CredentialCall::Sign) => credential.exp <= now_ms() / 1000,
-            Some(CredentialCall::Issue) => unreachable!("an issue retry has a pending issue"),
-            None => lease.nats_refused() || lease.needs_renewal(),
+            // A retry with no pending issue does not select a credential call.
+            Some(CredentialCall::Issue) | None => lease.nats_refused() || lease.needs_renewal(),
         };
         if renew {
             if let Some(pause) = &self.renew_pause {
@@ -467,8 +467,12 @@ impl LeaseOwner {
                 "ck-mc: bus: credential maintenance refused"
             );
         }
-        if let Some(lease) = &self.lease {
-            lease.record_sign(Some(error.clone()));
+        // An issue refusal says nothing about whether the key we already hold
+        // can sign. Do not copy it into that key's authentication state.
+        if call != CredentialCall::Issue {
+            if let Some(lease) = &self.lease {
+                lease.record_sign(Some(error.clone()));
+            }
         }
         let retry_at = Instant::now() + MAX_ISSUE_PAUSE;
         if call == CredentialCall::Issue {
@@ -480,6 +484,18 @@ impl LeaseOwner {
             call,
             retry_at,
         });
+    }
+
+    fn abandon_fallback(&mut self) {
+        self.issue = None;
+        if self
+            .terminal
+            .as_ref()
+            .is_some_and(|retry| retry.call == CredentialCall::Issue)
+        {
+            self.terminal = None;
+            self.next_issue = None;
+        }
     }
 
     fn recovered(&mut self) {

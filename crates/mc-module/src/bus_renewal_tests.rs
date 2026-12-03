@@ -363,6 +363,63 @@ fn ended(result: Result<Arc<LocalLease>, String>) -> String {
 }
 
 #[tokio::test(start_paused = true)]
+async fn terminal_issue_after_rule_five_then_usable_socket_does_not_panic() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    let lease = open_owner(&mut owner, &provider, ready).await.unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    let unknown = "ckbus_new_reason";
+    {
+        let mut script = provider.script.lock().unwrap();
+        script
+            .renewals
+            .extend(std::iter::repeat_n(answer(unknown), 4));
+        script.issues.push_back(answer("ckbus_grant_refused"));
+    }
+    let since = tokio::time::Instant::now();
+    let down = || SocketStatus::Down(Some(since));
+    assert_eq!(
+        open_owner_at(&mut owner, &provider, ready, down)
+            .await
+            .err()
+            .as_deref(),
+        Some(unknown)
+    );
+    tokio::time::advance(Duration::from_secs(120)).await;
+    assert_eq!(
+        open_owner_at(&mut owner, &provider, ready, down)
+            .await
+            .err()
+            .as_deref(),
+        Some("ckbus_grant_refused")
+    );
+    assert_eq!(provider.calls(), ["issue", "renew", "renew", "issue"]);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(matches!(
+        open_owner_at(&mut owner, &provider, ready, || SocketStatus::Usable).await,
+        Ok(None)
+    ));
+    // On another drop before the old terminal deadline, only the renewal
+    // error is relevant. The abandoned issue must not block other calls.
+    let later = tokio::time::Instant::now();
+    let down = || SocketStatus::Down(Some(later));
+    assert_eq!(
+        open_owner_at(&mut owner, &provider, ready, down)
+            .await
+            .err()
+            .as_deref(),
+        Some(unknown)
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(
+        open_owner_at(&mut owner, &provider, ready, || SocketStatus::Usable)
+            .await
+            .is_ok()
+    );
+    assert_eq!(provider.issues.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_renews_are_paced_for_all_callers_on_a_working_socket() {
     let log = crate::test_log::capture();
     let provider = credentials();
