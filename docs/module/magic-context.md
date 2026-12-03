@@ -1,6 +1,6 @@
-# Magic Context
+# Context and Memory Manager
 
-Magic Context is CortexKit's Context and Memory Manager. It keeps a long-running agent session inside the model's context window without losing its history, and it gives agents a memory of your project that lasts across sessions and across your computers. It does this while keeping the provider's prompt cache stable, because on a long session the cached part of the prompt is most of the cost.
+The Context and Memory Manager, Magic Context, keeps a long-running agent session inside the model's context window without losing its history, and gives agents a memory of your project that lasts across sessions and across your computers. It does this while keeping the provider's prompt cache stable, because on a long session the cached part of the prompt is most of the cost.
 
 ## What it does
 
@@ -39,7 +39,7 @@ Times are in the computer's time zone. Every schedule except "Write primers" is 
 
 **It shares memory between your computers.** When your computers are joined in one fleet, memories written on one appear on the others. Records travel sealed with the fleet's keys.
 
-**Who uses it.** The modules that run agent sessions ask Magic Context what each request should contain: the Model Runner for CortexKit's own agents, and the Third-Party Harnesses module for sessions in OpenCode, Pi and Claude Code. The desktop and phone apps read from it to show a session's context, your memories, notes and the dreamer's work, and send it your commands. Magic Context in turn uses the embedding module for search by meaning, the vault for API keys, and the model runners for its own model calls (summaries and background tasks).
+**Who uses it.** The modules that run agent sessions ask Magic Context what each request should contain: the Model Runner for CortexKit's own agents, and the Third-Party Harnesses module for sessions in OpenCode, Pi and Claude Code. The desktop and phone apps read from it to show a session's context, your memories, notes and the dreamer's work, and send it your commands. Magic Context in turn uses the embedding module for search by meaning, the Credential Vault for API keys, and the runners for its own model calls (summaries and background tasks), with the model chosen by AI Model Routing.
 
 ## How to use it
 
@@ -78,7 +78,7 @@ You can tell an agent to "remember that" or "take a note"; it uses the same tool
 - *Stop a memory from being used:* archive it in the apps, or tell the agent it is wrong and it will correct or retire it.
 - *Undo a night's maintenance:* open the dreamer's runs for the project and undo the run. A memory that was changed again since the run is left as it is.
 - *Choose which projects are maintained:* set [`/dreamer/projects`](#/dreamer/projects). A project outside the list shows no dreamer tasks.
-- *Search by meaning:* this is on when the embedding module is installed. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a vault credential for its key.
+- *Search by meaning:* this is on when the embedding module is installed. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
 - *Let the host manage context itself:* turn [`/compaction/enabled`](#/compaction/enabled) off. Memories, notes and search stay.
 - *Summaries in your language:* set [`/language`](#/language).
 
@@ -106,7 +106,7 @@ Some features depend on the session, not the platform:
 
 - *Your sessions.* The runner that hosts a session tells Magic Context about each new message, and Magic Context reads the messages it has not seen. It reads them to count, index, summarize and search them.
 - *Your project's files.* Background tasks read the project's code and git history, read-only, to check memories against it.
-- *Models.* Summaries and background tasks are model calls made through the runners, with the model chosen by CortexKit's routing. Older chat text, memories and excerpts of code are sent to that model.
+- *Models.* Summaries and background tasks are model calls made through the runners, with the model chosen by AI Model Routing. Older chat text, memories and excerpts of code are sent to that model.
 - *The network.* Magic Context contacts no server by itself. Two settings can make it do so: an OpenAI-compatible embedding endpoint ([`/embedding/provider`](#/embedding/provider)) and a hosted reranker ([`/rerank_backend/provider`](#/rerank_backend/provider)). Search text and chat text go to those endpoints when you configure them. Only you can set them; a workspace or project setting cannot point them elsewhere or supply a key.
 
 **What it stores, and where.** Everything is on your computer, in Magic Context's data folder: `~/.local/share/cortexkit/magic-context/` on macOS and Linux (or under `$XDG_DATA_HOME`), `%LOCALAPPDATA%\cortexkit\magic-context\` on Windows.
@@ -121,7 +121,7 @@ Some features depend on the session, not the platform:
 
 The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` checks that these files are readable by you alone and offers to fix the ones that are not.
 
-**Secrets.** An API key is not a setting. The setting names a credential in the vault, and Magic Context asks the vault for the key when it needs it.
+**Secrets.** An API key is not a setting. The setting names a credential in the Credential Vault, and Magic Context asks the vault for the key when it needs it.
 
 **What needs your approval.**
 
@@ -139,7 +139,7 @@ The stores are ordinary files, not encrypted on disk. The search index contains 
 
 ## Settings
 
-Settings apply as soon as they are saved; no restart is needed. Each setting below says who can set it: you alone, or also a workspace and a project. Your own settings are in `~/.config/cortexkit/magic-context.jsonc` (`%APPDATA%\cortexkit\magic-context.jsonc` on Windows); a project's are in `.cortexkit/magic-context.jsonc` in the project. The apps' Settings page edits the same keys.
+Settings apply as soon as they are saved; no restart is needed. Each setting below says who can set it: you alone, or also a workspace and a project. Your own settings are in `~/.config/cortexkit/magic-context.jsonc` (`%APPDATA%\cortexkit\magic-context.jsonc` on Windows); a project's are in `.cortexkit/magic-context.jsonc` in the project. The desktop app's Settings screen edits the same keys.
 
 A key that names models, such as the execute threshold, takes `default` for every model plus entries for a provider and model (`anthropic/claude-opus-5-5`) or a model alone.
 
@@ -691,7 +691,7 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 | The last hub check found no hub on this computer. | Memory sharing is on, but this computer has no hub. | Run `ck upgrade` to set one up. |
 | Shared records skipped here because this computer's keys could not open them. | Another computer wrote records with keys this one does not have. | Nothing is lost: the records stay on the hub. |
 | Memory sharing has been held for more than an hour because a key is missing. | This computer is waiting for the fleet's current key. | Check that the other computers are reachable and the join has finished. |
-| Fleet join sequence … Entorhinal's store was probably restored to an earlier point. | This computer's record of fleet joins disagrees with the registry that Entorhinal, the CortexKit module for the fleet's identities, keeps. Memory sharing is paused. | Do not delete anything. The registry's state has to be repaired first. |
+| Fleet join sequence … Entorhinal's store was probably restored to an earlier point. | This computer's record of fleet joins disagrees with the registry that Agents and Projects (Entorhinal) keeps. Memory sharing is paused. | Do not delete anything. The registry's state has to be repaired first. |
 | Magic Context has changes queued for the other computers. | Changes wait to be sent. | Nothing, unless it stays for hours while the other computers are online. |
 
 **When Magic Context is unhealthy,** `ck` and the apps show one sentence:
