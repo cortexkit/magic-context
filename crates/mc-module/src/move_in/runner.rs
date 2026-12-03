@@ -364,10 +364,11 @@ fn run(
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         let prepared = movement.prepare(&tx, store, None)?;
         let stamp = if matches!(&prepared, Prepared::Start(_, _, _, Some(_))) {
-            let version: i64 = tx
-                .pragma_query_value(None, "data_version", |row| row.get(0))
-                .map_err(|error| error.to_string())?;
-            Some((version, snapshot::fingerprint(&tx, (source, session_id))?))
+            Some(snapshot::SourceStamp::read(
+                &tx,
+                (source, session_id),
+                (&target.harness, &target.session),
+            )?)
         } else {
             None
         };
@@ -391,8 +392,7 @@ fn run(
         }
         Prepared::Start(plan, record, previous, Some(preview)) => {
             let view = preview.render(Arc::clone(db), config, request, &record)?;
-            let (version, hash) =
-                fingerprint.expect("a prepared guarded move has a source fingerprint");
+            let stamp = fingerprint.expect("a prepared guarded move has a source fingerprint");
             let mut marker = json!({"version":3,"state":"moving","source_runner_entries":true,
                 "runner":target.runner,"harness":target.harness,"session":target.session,
                 "source_harness":source,"source_session":session_id});
@@ -406,15 +406,11 @@ fn run(
             marker["prepared"] = serde_json::to_value(&view).map_err(|error| error.to_string())?;
             let source_marker = marker.to_string();
             db.with_connection(|conn| plan.stage_guarded(conn,&movement.progress_key,record.clone(),&|tx| {
-                let current: i64 = tx.pragma_query_value(None,"data_version",|row| row.get(0)).map_err(|error| error.to_string())?;
-                // Our own staging commits do not change data_version.
-                if current != version && snapshot::fingerprint(tx,(source,session_id))? != hash {
-                    return Err("move_source_changed: the source changed while the move plan was staged".into());
-                }
+                stamp.revalidate(tx,(source,session_id))?;
                 if check_fences(tx,from_fence,to_fence,source,session_id,&target.runner)? != previous {
                     return Err("move_source_changed: the source fence changed while the move plan was staged".into());
                 }
-                check_destination(tx,(source,session_id),(&target.harness,&target.session),true)?;
+                check_destination(tx,(source,session_id),(&target.harness,&target.session),true,Some(&stamp))?;
                 check_indirect_destination(tx, session_id, &target.harness, &target.session)?;
                 if store.has_rows(target).map_err(|error| format!("state_read_failed: {error}"))? {
                     return Err("target_exists: destination already has runner state".into());
@@ -574,14 +570,13 @@ pub(super) fn tables(conn: &Connection) -> Result<Vec<(String, String, bool)>, S
         .map_err(|e| e.to_string())
 }
 
-fn occupied(
+fn destination_scope(
     conn: &Connection,
     table: &str,
     column: &str,
     harness: bool,
-    (to, target): (&str, &str),
     inspect_keys: bool,
-) -> Result<bool, String> {
+) -> Result<&'static str, String> {
     // A row under another harness is also an occupant if the owner's
     // session id participates in a unique key without the harness.
     let shared = inspect_keys
@@ -596,20 +591,37 @@ fn occupied(
                 |row| row.get::<_, bool>(0),
             )
             .map_err(|error| error.to_string())?;
-    let owner = move_batches::quoted(column);
-    let scope = if harness && !shared {
+    Ok(if harness && !shared {
         "harness=?2"
     } else {
         "?2 IS NOT NULL"
-    };
-    conn.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM {} WHERE {owner}=?1 AND {scope})",
-            move_batches::quoted(table)
-        ),
-        params![target, to],
-        |row| row.get(0),
+    })
+}
+
+fn owner_exists_sql(
+    table: &str,
+    column: &str,
+    scope: &str,
+    tail: Option<snapshot::RowidTail>,
+) -> String {
+    let tail = tail.map_or("", snapshot::RowidTail::filter);
+    format!(
+        "SELECT EXISTS(SELECT 1 FROM {} WHERE {}=?1 AND {scope}{tail})",
+        move_batches::quoted(table),
+        move_batches::quoted(column)
     )
+}
+
+fn owner_exists(
+    conn: &Connection,
+    sql: &str,
+    (harness, session): (&str, &str),
+    tail: Option<snapshot::RowidTail>,
+) -> Result<bool, String> {
+    match tail {
+        Some(tail) => conn.query_row(sql, params![session, harness, tail.bound()], |r| r.get(0)),
+        None => conn.query_row(sql, params![session, harness], |r| r.get(0)),
+    }
     .map_err(|error| error.to_string())
 }
 
@@ -618,6 +630,7 @@ fn check_destination(
     source: (&str, &str),
     target: (&str, &str),
     inspect_keys: bool,
+    stamp: Option<&snapshot::SourceStamp>,
 ) -> Result<(), String> {
     // The FTS tables cannot distinguish harnesses at the same session id.
     // Do not sweep a third harness into a move that keeps this shared key.
@@ -636,13 +649,19 @@ fn check_destination(
         if !harness && source.1 == target.1 {
             continue;
         }
-        if occupied(
+        let scope = destination_scope(
             conn,
             &table,
             &column,
             harness,
-            target,
             inspect_keys && source.1 != target.1,
+        )?;
+        let tail = stamp.and_then(|stamp| stamp.tail(&table, &column));
+        if owner_exists(
+            conn,
+            &owner_exists_sql(&table, &column, scope, tail),
+            target,
+            tail,
         )? {
             return Err(format!(
                 "target_exists: {table} already holds rows under {}/{}",
@@ -667,6 +686,7 @@ fn plan_rekey(
         (from, source),
         (to, target),
         numbering.translates_ids(),
+        None,
     )?;
     let move_scores = source != target
         && conn
@@ -808,13 +828,11 @@ fn check_indirect_destination(
     target: &str,
 ) -> Result<(), String> {
     if source != target
-        && occupied(
+        && owner_exists(
             conn,
-            "rescore_items",
-            "target_session_id",
-            false,
+            &owner_exists_sql("rescore_items", "target_session_id", "?2 IS NOT NULL", None),
             (to, target),
-            true,
+            None,
         )?
     {
         return Err("target_exists: rescore_items already holds a destination key".into());

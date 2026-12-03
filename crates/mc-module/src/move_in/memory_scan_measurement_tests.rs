@@ -3,7 +3,7 @@
 use super::*;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MESSAGES: i64 = 30_000;
 const MAIN_TABLES: &[(&str, i64)] = &[
@@ -16,12 +16,14 @@ const MAIN_TABLES: &[(&str, i64)] = &[
     ("memory_classification_items", 0),
     ("memory_tool_proposals", 0),
     ("migration_pending", 0),
+    ("primers", 1_000),
 ];
 
 #[derive(Default)]
 struct Profile {
     phase: String,
     reads: BTreeMap<(String, &'static str, String), (usize, Duration)>,
+    bounded: BTreeSet<String>,
 }
 
 thread_local! {
@@ -47,13 +49,23 @@ fn profile_read(event: TraceEvent<'_>) {
     }
     PROFILE.with_borrow_mut(|profile| {
         let Some(profile) = profile else { return };
+        if let Some(table) = sql.strip_prefix("SELECT max(rowid) FROM ") {
+            profile.bounded.insert(table.trim_matches('"').to_owned());
+        }
         if !matches!(
             profile.phase.as_str(),
             "outside-write" | "stage/ready" | "fence"
         ) {
             return;
         }
-        for &(table, _) in MAIN_TABLES {
+        for table in MAIN_TABLES
+            .iter()
+            .map(|&(table, _)| table)
+            .chain(["message_history_fts", "schema_migrations_meta"])
+        {
+            if table == "schema_migrations_meta" && !sql.contains("message_index_skip:") {
+                continue;
+            }
             if sql
                 .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .any(|word| word == table)
@@ -71,7 +83,7 @@ fn profile_read(event: TraceEvent<'_>) {
 }
 
 #[test]
-#[ignore = "30,000-message runner move beside up to 910,860 unrelated memory rows"]
+#[ignore = "30,000-message runner move beside up to 920,860 unrelated memory and primer rows"]
 fn runner_move_memory_scan_lock_measurement() {
     for scale in [0, 1, 10] {
         // An unrelated commit during staging forces the start transaction
@@ -145,7 +157,51 @@ fn run_measurement(scale: i64, unrelated_commit: bool) {
     for ((phase, table, sql), (calls, elapsed)) in profiled.reads {
         eprintln!("MEMORY_SQL scale={scale} unrelated_commit={unrelated_commit} phase={phase} table={table} calls={calls} elapsed={elapsed:?} {sql}");
     }
-    assert_population(&Connection::open(context).unwrap(), scale);
+    let conn = Connection::open(context).unwrap();
+    if scale == 0 && !unrelated_commit {
+        for table in profiled.bounded {
+            let schema: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name=?1",
+                    [&table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            eprintln!(
+                "MEMORY_BOUND table={table} autoincrement={}",
+                schema.to_ascii_uppercase().contains("AUTOINCREMENT")
+            );
+        }
+        // Record tables which cannot use a rowid range, and whether their
+        // normal owner-scope read seeks an index on this fixture's schema.
+        for (table, owner, harness) in super::super::runner::tables(&conn).unwrap() {
+            let without: bool = conn
+                .query_row(
+                    "SELECT wr FROM pragma_table_list WHERE name=?1",
+                    [&table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if !without {
+                continue;
+            }
+            let scope = if harness {
+                "harness=?2"
+            } else {
+                "?2 IS NOT NULL"
+            };
+            let sql = format!(
+                "EXPLAIN QUERY PLAN SELECT * FROM {} WHERE {}=?1 AND {scope}",
+                crate::move_batches::quoted(&table),
+                crate::move_batches::quoted(&owner)
+            );
+            let plan: String = conn
+                .query_row(&sql, params!["moving-chat", "opencode2"], |row| row.get(3))
+                .unwrap();
+            eprintln!("MEMORY_WITHOUT_ROWID table={table} {plan}");
+        }
+    }
+    assert_population(&conn, scale);
 }
 
 fn runner_request() -> MoveRequest {
@@ -217,9 +273,18 @@ fn seed_memory(tx: &Connection, scale: i64) {
     populate("memory_publications",
         "INSERT INTO memory_publications(publication_id,project_path,source_session_id,commit_order,committed_at)
          SELECT 'pub-'||i,'other-project-'||(i%1031),'other-chat-'||(i%2047),i,1 FROM seq WHERE ?2='' AND ?3>0", "");
-    populate("memories",
-        "INSERT INTO memories(level,owner_id,category,origin_category,content,normalized_hash,source_session_id,first_seen_at,created_at,updated_at,last_seen_at)
-         SELECT 'project','other-project-'||(i%1031),'swe:architecture','ARCHITECTURE',?2||' Evidence row '||i,'memory-'||i,'other-chat-'||(i%2047),1,1,1,1 FROM seq WHERE ?3>0",memory);
+    let globals = 100 * scale;
+    tx.execute("WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < ?1)
+        INSERT INTO memories(level,owner_id,category,origin_category,content,normalized_hash,source_session_id,first_seen_at,created_at,updated_at,last_seen_at,status,metadata_json)
+        SELECT CASE WHEN i<=?3 THEN 'global' ELSE 'project' END,CASE WHEN i<=?3 THEN 'self' ELSE 'other-project-'||(i%1031) END,
+          'swe:architecture','ARCHITECTURE',?2||' Evidence row '||i,'memory-'||i,'other-chat-'||(i%2047),1,1,1,1,
+          CASE WHEN i<=?3 THEN 'archived' ELSE 'active' END,
+          CASE WHEN i<=?3 THEN json_object('source_candidate_provenance',json_array(json_object('session_id','other-chat-'||(i%2047)))) END FROM seq",
+          params![count("memories"),memory,globals]).unwrap();
+    populate("primers",
+        "INSERT INTO primers(project_path,question,answer,source_candidate_provenance,created_at,updated_at)
+         SELECT 'other-project-'||(i%1031),'How was the request parsed? '||i,?2,
+                json_array(json_object('session_id','other-chat-'||(i%2047),'source_compartment_start',1,'source_compartment_end',2)),1,1 FROM seq WHERE ?3>0",fact);
     populate("memory_fact_blocks",
         "INSERT INTO memory_fact_blocks(publication_id,source_session_id,start_ordinal,end_ordinal,role,parts_json,joined_text)
          SELECT 'pub-'||((i-1)%?3+1),'other-chat-'||(((i-1)%?3+1)%2047),(i-1)/?3+1,(i-1)/?3+1,'user',json_array(?2||' Evidence '||i),?2||' Evidence '||i FROM seq",fact);
@@ -244,4 +309,12 @@ fn assert_population(conn: &Connection, scale: i64) {
             .unwrap();
         assert_eq!(count, sample * scale, "{table}");
     }
+    let globals: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM memories WHERE level='global'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(globals, 100 * scale);
 }

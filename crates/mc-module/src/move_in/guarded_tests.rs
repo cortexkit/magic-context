@@ -274,6 +274,109 @@ fn first_write_rechecks_an_occupied_destination_after_staging() {
     fixture.refuses_unchanged(&req, "target_exists: notes");
 }
 
+fn classification(conn: &Connection, owner: &str) {
+    conn.execute("INSERT INTO memory_classification_items(project_path,memory_id,saved_revision,source_session_id,tool_call_part_id,save_ordinal)
+        VALUES ('other-project',101,1,?1,'synthetic-part',5)",[owner]).unwrap();
+}
+
+fn interrupt_staging(fixture: &Fixture, write: impl FnOnce(&Connection) + 'static) {
+    let path = fixture.path("context.db");
+    crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || write(&Connection::open(path).unwrap())));
+    });
+}
+
+fn assert_no_started_move(fixture: &Fixture, before_state: &[u8]) {
+    let conn = fixture.context();
+    for key in [
+        fence_key("opencode2", SOURCE),
+        fence_key("claude-code", "cc-synthetic"),
+        runner::progress_key("opencode2", SOURCE),
+    ] {
+        assert!(crate::move_batches::record(&conn, &key).unwrap().is_none());
+    }
+    let remaining: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM compartments WHERE session_id=?1",
+            [SOURCE],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 2);
+    assert!(fixture.bytes()[1] == before_state);
+}
+
+#[test]
+fn start_rechecks_the_values_of_source_rowids_it_planned() {
+    let fixture = Fixture::new();
+    classification(&fixture.context(), SOURCE);
+    let before = fixture.bytes();
+    interrupt_staging(&fixture, |conn| {
+        conn.execute(
+            "UPDATE memory_classification_items SET tool_call_part_id='changed'",
+            [],
+        )
+        .unwrap();
+    });
+    assert!(fixture
+        .run(&request(FORWARD))
+        .unwrap_err()
+        .starts_with("move_source_changed:"));
+    assert_no_started_move(&fixture, &before[1]);
+}
+
+#[test]
+fn start_rejects_a_source_rowid_that_arrived_above_the_plan() {
+    let fixture = Fixture::new();
+    let before = fixture.bytes();
+    classification(&fixture.context(), "other-chat");
+    interrupt_staging(&fixture, |conn| {
+        conn.execute("INSERT INTO memory_classification_items(project_path,memory_id,saved_revision,source_session_id,tool_call_part_id,save_ordinal)
+            VALUES ('other-project',102,1,?1,'new-source-part',5)",[SOURCE]).unwrap();
+    });
+    assert!(fixture
+        .run(&request(FORWARD))
+        .unwrap_err()
+        .starts_with("move_source_changed:"));
+    assert_no_started_move(&fixture, &before[1]);
+}
+
+#[test]
+fn start_rejects_a_destination_rowid_that_arrived_above_the_plan() {
+    let fixture = Fixture::new();
+    let before = fixture.bytes();
+    interrupt_staging(&fixture, |conn| classification(conn, "cc-synthetic"));
+    assert!(fixture
+        .run(&request(FORWARD))
+        .unwrap_err()
+        .starts_with("target_exists: memory_classification_items"));
+    assert_no_started_move(&fixture, &before[1]);
+}
+
+#[test]
+fn low_rowid_rekeyed_to_the_source_is_reported_at_finish() {
+    let fixture = Fixture::new();
+    classification(&fixture.context(), "other-chat");
+    interrupt_staging(&fixture, |conn| {
+        conn.execute("UPDATE memory_classification_items SET source_session_id=?1,save_ordinal=99 WHERE source_session_id='other-chat'",[SOURCE]).unwrap();
+    });
+    let reply = fixture.run(&request(FORWARD)).unwrap();
+    assert_eq!(
+        reply.late_source_rows.get("memory_classification_items"),
+        Some(&1)
+    );
+    assert!(reply.source_advanced);
+    let owner: String = fixture
+        .context()
+        .query_row(
+            "SELECT source_session_id FROM memory_classification_items",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, SOURCE);
+}
+
 #[test]
 fn first_write_verifies_the_saved_batch_contents() {
     let fixture = Fixture::new();

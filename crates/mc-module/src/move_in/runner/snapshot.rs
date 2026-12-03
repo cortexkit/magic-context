@@ -300,66 +300,227 @@ impl SessionInputs {
     }
 }
 
-/// Hash actual values (and rowids used by the executable plan), not just
-/// counts. This catches a publisher replacing a row while staging yields.
-pub(super) fn fingerprint(
-    conn: &Connection,
-    (harness, session): (&str, &str),
-) -> Result<[u8; 32], String> {
-    let mut hash = Sha256::new();
-    for (table, owner, scoped) in tables(conn)? {
-        move_batches::hash_frame(&mut hash, table.as_bytes());
-        let name = move_batches::quoted(&table);
-        let owner = move_batches::quoted(&owner);
-        let scope = if scoped {
-            "harness=?2"
+#[derive(Clone, Copy)]
+pub(super) struct RowidTail(Option<i64>);
+
+impl RowidTail {
+    pub(super) fn filter(self) -> &'static str {
+        if self.0.is_some() {
+            " AND rowid>?3"
         } else {
-            "?2 IS NOT NULL"
-        };
-        let without_rowid: bool = conn
-            .query_row(
-                "SELECT wr FROM pragma_table_list WHERE name=?1",
-                [&table],
-                |row| row.get(0),
-            )
-            .map_err(|error| error.to_string())?;
-        let (select, order) = if without_rowid {
-            let mut statement = conn
-                .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk>0 ORDER BY pk")
-                .map_err(|error| error.to_string())?;
-            let keys = statement
-                .query_map([&table], |row| row.get::<_, String>(0))
-                .map_err(|error| error.to_string())?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())?;
-            (
-                "*",
-                keys.iter()
-                    .map(|key| move_batches::quoted(key))
-                    .collect::<Vec<_>>()
-                    .join(","),
-            )
-        } else {
-            ("rowid,*", "rowid".into())
-        };
-        append(
-            &mut hash,
-            conn,
-            &format!("SELECT {select} FROM {name} WHERE {owner}=?1 AND {scope} ORDER BY {order}"),
-            params![session, harness],
-        )?;
+            " AND rowid>=?3"
+        }
     }
-    append(&mut hash,conn,"SELECT key,value FROM schema_migrations_meta WHERE key LIKE 'message_index_skip:%' AND instr(key,?1)>0 ORDER BY key", [session])?;
-    append(&mut hash,conn,"SELECT id,source_candidate_provenance FROM primers WHERE instr(source_candidate_provenance,?1)>0 ORDER BY id",[session])?;
-    append(&mut hash,conn,"SELECT id,metadata_json FROM memories WHERE level='global' AND instr(metadata_json,?1)>0 ORDER BY id",[session])?;
+
+    pub(super) fn bound(self) -> i64 {
+        self.0.unwrap_or(i64::MIN)
+    }
+}
+
+struct ScannedRows {
+    tail: RowidTail,
+    ids: String,
+}
+
+struct Ownership {
+    table: String,
+    column: String,
+    scope: &'static str,
+    sql: String,
+    scan: Option<ScannedRows>,
+}
+
+/// Hash actual values, including the rowids the executable plan will use.
+/// Tables without a usable session index also remember the rows seen and
+/// their table's highest rowid, so the transaction that starts the move
+/// does not have to scan other chats' rows again.
+pub(super) struct SourceStamp {
+    version: i64,
+    digest: [u8; 32],
+    owners: Vec<Ownership>,
+}
+
+impl SourceStamp {
+    pub(super) fn read(
+        conn: &Connection,
+        source: (&str, &str),
+        target: (&str, &str),
+    ) -> Result<Self, String> {
+        let version = data_version(conn)?;
+        let mut hash = Sha256::new();
+        let mut owners = Vec::new();
+        for (table, column, scoped) in tables(conn)? {
+            let name = move_batches::quoted(&table);
+            let owner = move_batches::quoted(&column);
+            let scope = if scoped {
+                "harness=?2"
+            } else {
+                "?2 IS NOT NULL"
+            };
+            let without_rowid: bool = conn
+                .query_row(
+                    "SELECT wr FROM pragma_table_list WHERE name=?1",
+                    [&table],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            let (select, order) = if without_rowid {
+                ("*", primary_order(conn, &table)?)
+            } else {
+                ("rowid,*", "rowid".into())
+            };
+            let sql = format!(
+                "SELECT {select} FROM {name} WHERE {owner}=?1 AND {scope} ORDER BY {order}"
+            );
+            let dest_scope =
+                destination_scope(conn, &table, &column, scoped, source.1 != target.1)?;
+            let needs_bound = !without_rowid
+                && (scans_table(conn, &sql, source)?
+                    || scans_table(
+                        conn,
+                        &owner_exists_sql(&table, &column, dest_scope, None),
+                        target,
+                    )?);
+            let mut ids = Vec::new();
+            move_batches::hash_frame(&mut hash, table.as_bytes());
+            read_rows(
+                &mut hash,
+                conn,
+                &sql,
+                params![source.1, source.0],
+                needs_bound.then_some(&mut ids),
+            )?;
+            let scan = if needs_bound {
+                let high = conn
+                    .query_row(&format!("SELECT max(rowid) FROM {name}"), [], |row| {
+                        row.get(0)
+                    })
+                    .map_err(sql_error)?;
+                Some(ScannedRows {
+                    tail: RowidTail(high),
+                    ids: serde_json::to_string(&ids).expect("rowids serialize"),
+                })
+            } else {
+                None
+            };
+            owners.push(Ownership {
+                table,
+                column,
+                scope,
+                sql,
+                scan,
+            });
+        }
+        indirect_fingerprint(&mut hash, conn, source.1)?;
+        Ok(Self {
+            version,
+            digest: hash.finalize().into(),
+            owners,
+        })
+    }
+
+    pub(super) fn tail(&self, table: &str, column: &str) -> Option<RowidTail> {
+        self.owners
+            .iter()
+            .find(|owner| owner.table == table && owner.column == column)?
+            .scan
+            .as_ref()
+            .map(|scan| scan.tail)
+    }
+
+    pub(super) fn revalidate(&self, conn: &Connection, source: (&str, &str)) -> Result<(), String> {
+        // Our own staging commits do not change this connection's version.
+        if data_version(conn)? == self.version {
+            return Ok(());
+        }
+        let mut hash = Sha256::new();
+        let changed =
+            || "move_source_changed: the source changed while the move plan was staged".to_owned();
+        for written in &self.owners {
+            let Ownership {
+                table,
+                column,
+                scope,
+                sql,
+                scan,
+            } = written;
+            move_batches::hash_frame(&mut hash, table.as_bytes());
+            if let Some(scan) = scan {
+                let name = move_batches::quoted(table);
+                let query = format!("SELECT rowid,* FROM {name} WHERE rowid IN (SELECT value FROM json_each(?1)) ORDER BY rowid");
+                append(&mut hash, conn, &query, [&scan.ids])?;
+                if owner_exists(
+                    conn,
+                    &owner_exists_sql(table, column, scope, Some(scan.tail)),
+                    source,
+                    Some(scan.tail),
+                )? {
+                    return Err(changed());
+                }
+            } else {
+                append(&mut hash, conn, sql, params![source.1, source.0])?;
+            }
+        }
+        indirect_fingerprint(&mut hash, conn, source.1)?;
+        if <[u8; 32]>::from(hash.finalize()) != self.digest {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+fn data_version(conn: &Connection) -> Result<i64, String> {
+    conn.pragma_query_value(None, "data_version", |row| row.get(0))
+        .map_err(sql_error)
+}
+
+fn scans_table(
+    conn: &Connection,
+    sql: &str,
+    (harness, session): (&str, &str),
+) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .map_err(sql_error)?;
+    let plans = stmt
+        .query_map(params![session, harness], |row| row.get::<_, String>(3))
+        .map_err(sql_error)?;
+    for plan in plans {
+        let plan = plan.map_err(sql_error)?;
+        if plan.starts_with("SCAN ") && plan != "SCAN CONSTANT ROW" {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn primary_order(conn: &Connection, table: &str) -> Result<String, String> {
+    let mut stmt = conn
+        .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk>0 ORDER BY pk")
+        .map_err(sql_error)?;
+    let keys = stmt
+        .query_map([table], |row| row.get::<_, String>(0))
+        .map_err(sql_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_error)?;
+    Ok(keys
+        .iter()
+        .map(|key| move_batches::quoted(key))
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+fn indirect_fingerprint(hash: &mut Sha256, conn: &Connection, session: &str) -> Result<(), String> {
+    append(hash,conn,"SELECT key,value FROM schema_migrations_meta WHERE key LIKE 'message_index_skip:%' AND instr(key,?1)>0 ORDER BY key", [session])?;
+    append(hash,conn,"SELECT id,source_candidate_provenance FROM primers WHERE instr(source_candidate_provenance,?1)>0 ORDER BY id",[session])?;
+    append(hash,conn,"SELECT id,metadata_json FROM memories WHERE level='global' AND instr(metadata_json,?1)>0 ORDER BY id",[session])?;
     append(
-        &mut hash,
+        hash,
         conn,
         "SELECT * FROM rescore_items WHERE target_session_id=?1 AND state='pending' ORDER BY id",
         [session],
     )?;
-    append(&mut hash,conn,"SELECT l.fact_id,l.block_id FROM memory_fact_blocks b JOIN memory_fact_block_links l ON l.block_id=b.id WHERE b.source_session_id=?1 ORDER BY l.fact_id,l.block_id",[session])?;
-    Ok(hash.finalize().into())
+    append(hash,conn,"SELECT l.fact_id,l.block_id FROM memory_fact_blocks b JOIN memory_fact_block_links l ON l.block_id=b.id WHERE b.source_session_id=?1 ORDER BY l.fact_id,l.block_id",[session])
 }
 
 fn append(
@@ -368,11 +529,24 @@ fn append(
     sql: &str,
     values: impl rusqlite::Params,
 ) -> Result<(), String> {
+    read_rows(hash, conn, sql, values, None)
+}
+
+fn read_rows(
+    hash: &mut Sha256,
+    conn: &Connection,
+    sql: &str,
+    values: impl rusqlite::Params,
+    mut ids: Option<&mut Vec<i64>>,
+) -> Result<(), String> {
     let run = || -> rusqlite::Result<()> {
         let mut statement = conn.prepare(sql)?;
         let columns = statement.column_count();
         let mut rows = statement.query(values)?;
         while let Some(row) = rows.next()? {
+            if let Some(ids) = &mut ids {
+                ids.push(row.get(0)?);
+            }
             for column in 0..columns {
                 match row.get_ref(column)? {
                     ValueRef::Null => hash.update([0]),

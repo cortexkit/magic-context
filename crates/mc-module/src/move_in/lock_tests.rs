@@ -22,7 +22,7 @@ mod compat_tests;
 #[path = "review_probe_tests.rs"]
 mod review_probe_tests;
 
-#[path = "memory_scan_measurement.rs"]
+#[path = "memory_scan_measurement_tests.rs"]
 mod memory_scan_measurement;
 
 pub(crate) type CheckpointSample = (Duration, i64, i64, i64, i64);
