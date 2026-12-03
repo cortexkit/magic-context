@@ -64,6 +64,16 @@ fn kept_session_refuses_omitted_added_merged_or_reordered_rows() {
 }
 
 #[test]
+fn kept_session_still_checks_saved_search_positions_against_the_list() {
+    let fixture = Fixture::new();
+    fixture.context().execute("INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES (?1,7,99)",[SOURCE]).unwrap();
+    fixture.refuses_unchanged(
+        &kept_session(same_id()),
+        "ordinal_unmapped: message_fts_rowid_map",
+    );
+}
+
+#[test]
 fn harness_only_keeps_search_and_map_rowids_including_a_late_replacement() {
     use cortexkit_role_compaction::{
         part::{Part, PartBody},
