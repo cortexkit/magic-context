@@ -48,9 +48,10 @@ probe() {
     record "probe-$label" run_probe "$limit" "$test" --exact --nocapture "$@"
 }
 
+# Run only ignored timing measurements and quick regression checks here.
+# Leave slow non-ignored tests to the parallel nextest library jobs.
 probe sqlite-create 5m context_db::creation_probe::fresh_store_creation_timing --ignored
 probe sqlite-commit 3m store::commit_probe::production_store_commit_timing --ignored
-probe crash-resume 5m move_in::tests::crash_resume_at_every_transaction_boundary
 probe child-workdir 3m child_scopes::tests::a_relative_folder_or_no_daemon_is_refused_by_name
 probe lab-frozen-path 3m dreamer::lab::tests::spec_refuses_live_path_hardlink_and_checkout_escape
 probe legacy-dir-key 3m legacy_projects::key::tests::a_folder_outside_any_checkout_keeps_the_plugins_directory_key

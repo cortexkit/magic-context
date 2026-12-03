@@ -151,14 +151,25 @@ pub(crate) struct Report {
 }
 
 /// What the rounds remember between them.
-#[derive(Default)]
 pub(crate) struct Mover {
     /// The `generation` and `incarnation` of the last answer fully handled.
     seen: Option<(i64, String)>,
     /// `git:` keys already computed, by folder: a root commit never changes.
     git_keys: HashMap<PathBuf, String>,
+    git_timeout: Duration,
     /// Lines logged once per process.
     said: HashSet<String>,
+}
+
+impl Default for Mover {
+    fn default() -> Self {
+        Self {
+            seen: None,
+            git_keys: HashMap::new(),
+            git_timeout: key::GIT_TIMEOUT,
+            said: HashSet::new(),
+        }
+    }
 }
 
 impl Mover {
@@ -199,7 +210,7 @@ impl Mover {
                         // repository would give this folder its `dir:` key.
                         continue;
                     } else {
-                        match key::with_git(root, key::GIT_TIMEOUT) {
+                        match key::with_git(root, self.git_timeout) {
                             Ok(found) => {
                                 if found.starts_with("git:") {
                                     self.git_keys.insert(root.clone(), found.clone());

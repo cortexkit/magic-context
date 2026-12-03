@@ -387,8 +387,10 @@ test("Windows checks exactly one partition per test without recompiling library 
     expect(probes).toContain('"$nextest" nextest list --archive-file');
     expect(probes).toContain("windows_lib_remove_compilers");
     expect(probes).not.toContain("cargo test");
-    expect(probes.match(/^probe /gm)).toHaveLength(13);
+    expect(probes.match(/^probe /gm)).toHaveLength(12);
     expect(probes.match(/^probe .* --ignored$/gm)).toHaveLength(2);
+    // The durable crash-resume test runs in the library partitions under their nextest timeout.
+    expect(probes).not.toContain("move_in::tests::crash_resume_at_every_transaction_boundary");
     expect(timing).toContain("verify_windows_lib_archive");
     expect(timing).toContain('"$nextest" nextest run --locked -p mc-module --lib');
     expect(nonLib).toContain('--no-run --bin ck-mc "${integration_args[@]}"');
