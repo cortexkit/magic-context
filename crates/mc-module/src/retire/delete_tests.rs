@@ -293,6 +293,21 @@ fn interrupted_delete_shard(shard: usize) {
         assert_eq!(after, expected, "cut after {cut} of {transactions}");
         spent.compare += at.elapsed();
     }
+    // The last shard also cuts after one commit more than the delete has
+    // cuts: that delete must run to its end, which proves the pinned count
+    // is every cut there is.
+    if cuts.end == INTERRUPTED_DELETE_CUTS + 1 {
+        let copy = tempfile::tempdir().unwrap();
+        std::fs::copy(&seeded_path, copy.path().join("context.db")).unwrap();
+        let mut conn = Connection::open(copy.path().join("context.db")).unwrap();
+        interrupt::after(cuts.end);
+        let ran = delete_session(&mut conn, everything(HARNESS, GONE));
+        interrupt::clear();
+        assert!(
+            ran.is_ok(),
+            "the delete has more cuts than the {INTERRUPTED_DELETE_CUTS} pinned: {ran:?}"
+        );
+    }
     spent.print("delete_tests", cuts.len());
 }
 
@@ -309,6 +324,16 @@ fn an_interrupted_delete_resumes_to_the_same_end_state_2() {
 #[test]
 fn an_interrupted_delete_resumes_to_the_same_end_state_3() {
     interrupted_delete_shard(3);
+}
+
+#[test]
+fn an_interrupted_delete_resumes_to_the_same_end_state_4() {
+    interrupted_delete_shard(4);
+}
+
+#[test]
+fn an_interrupted_delete_resumes_to_the_same_end_state_5() {
+    interrupted_delete_shard(5);
 }
 
 #[test]

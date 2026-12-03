@@ -88,16 +88,23 @@ fn cut_after_each_commit(
     if let Some(range) = &cuts_to_run {
         assert_cut_count(
             "a_delete_cut_after_each_commit",
-            transactions - 1,
+            transactions,
             LARGE_CHAT_CUTS,
         );
-        assert!(range.end <= transactions, "{range:?} of {transactions}");
+        assert!(range.end <= transactions + 1, "{range:?} of {transactions}");
     }
+    // The last shard also runs the delete cut after one commit more than it
+    // has cuts: that one must run to its end, which proves the pinned count
+    // is every cut there is.
+    let last_shard = cuts_to_run
+        .as_ref()
+        .is_some_and(|range| range.end == LARGE_CHAT_CUTS + 1);
     let mut cuts = 0;
     let mut problems = Vec::new();
     let mut commits = 0;
     let mut spent = CutTimes::default();
     let ks: Box<dyn Iterator<Item = usize>> = match cuts_to_run.clone() {
+        Some(range) if last_shard => Box::new(range.start..=range.end),
         Some(range) => Box::new(range),
         None => Box::new(1..2000),
     };
@@ -115,11 +122,16 @@ fn cut_after_each_commit(
         interrupt::clear();
         spent.cut += at.elapsed();
         if cut.is_ok() {
-            if cuts_to_run.is_some() {
+            if cuts_to_run.is_some() && !(last_shard && k == LARGE_CHAT_CUTS + 1) {
                 problems.push(format!("cut {k}: the delete ran to its end"));
             }
             commits = k;
             break;
+        }
+        if last_shard && k == LARGE_CHAT_CUTS + 1 {
+            problems.push(format!(
+                "cut {k}: the delete has more cuts than the {LARGE_CHAT_CUTS} pinned"
+            ));
         }
         cuts += 1;
         let pragma: i64 = conn
@@ -178,7 +190,7 @@ fn cut_after_each_commit(
 /// The number of shards a cut-at-every-commit test is split into, so that
 /// each shard runs well within the per-test time limit of the slowest CI
 /// runner.
-pub(crate) const SHARDS: usize = 3;
+pub(crate) const SHARDS: usize = 5;
 
 /// The cuts of shard `shard` (1-based) of [`SHARDS`], for a test whose cuts
 /// are numbered `1..=cuts`: consecutive ranges of nearly equal size that
@@ -283,4 +295,14 @@ fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same
 #[test]
 fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end_3() {
     large_chat_shard(3);
+}
+
+#[test]
+fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end_4() {
+    large_chat_shard(4);
+}
+
+#[test]
+fn a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end_5() {
+    large_chat_shard(5);
 }
