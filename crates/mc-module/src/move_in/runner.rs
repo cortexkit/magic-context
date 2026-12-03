@@ -600,6 +600,11 @@ fn run(
                 let mut late =
                     snapshot::clean_late_source(tx, (source, session_id), target, request)?;
                 let current = move_batches::record(tx, &movement.progress_key)?;
+                late.record_search_advance(
+                    current
+                        .as_ref()
+                        .is_some_and(|record| record["source_advanced"] == true),
+                );
                 late.record_carried_scores(
                     current
                         .as_ref()
@@ -1118,7 +1123,7 @@ fn verify_source(
     let rows = if translated {
         move_batches::all_message_rows
     } else {
-        move_batches::message_rows
+        move_batches::message_rows_with_positions
     };
     let found = rows(conn, target).map_err(|e| e.to_string())?.len() as u64;
     if progress["search_rows"]

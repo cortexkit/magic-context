@@ -5,6 +5,8 @@ use serde_json::{json, Value};
 
 #[path = "guarded_tests.rs"]
 mod guarded_tests;
+#[path = "row_identity_tests.rs"]
+mod row_identity_tests;
 
 #[path = "thalamus_fixture_tests.rs"]
 mod thalamus_fixture;

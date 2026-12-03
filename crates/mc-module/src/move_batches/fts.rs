@@ -1,11 +1,27 @@
 use rusqlite::{Connection, OptionalExtension};
 
 pub(super) const PUBLIC_UPDATE: &str =
+    "UPDATE message_history_fts SET message_ordinal=?1 WHERE rowid=?2 AND session_id=?3 AND message_id=?4 AND message_ordinal=?5";
+const CONTENT_UPDATE: &str = "UPDATE message_history_fts_content SET c1=?1 WHERE id=?2 AND EXISTS (
+    SELECT 1 FROM message_history_fts WHERE rowid=?2 AND session_id=?3 AND message_id=?4 AND message_ordinal=?5)";
+
+const LEGACY_PUBLIC_UPDATE: &str =
     "UPDATE message_history_fts SET message_ordinal = ?1 WHERE rowid = ?2";
-const CONTENT_UPDATE: &str = "UPDATE message_history_fts_content SET c1 = ?1 WHERE id = ?2";
+const LEGACY_CONTENT_UPDATE: &str = "UPDATE message_history_fts_content SET c1 = ?1 WHERE id = ?2";
 
 pub(super) fn is_ordinal_update(sql: &str) -> bool {
-    matches!(sql, PUBLIC_UPDATE | CONTENT_UPDATE)
+    matches!(
+        sql,
+        PUBLIC_UPDATE | CONTENT_UPDATE | LEGACY_PUBLIC_UPDATE | LEGACY_CONTENT_UPDATE
+    )
+}
+
+pub(super) fn replay_ordinal_update(sql: &str, validated: &'static str) -> &'static str {
+    match (sql, validated) {
+        (LEGACY_PUBLIC_UPDATE | LEGACY_CONTENT_UPDATE, CONTENT_UPDATE) => LEGACY_CONTENT_UPDATE,
+        (LEGACY_PUBLIC_UPDATE | LEGACY_CONTENT_UPDATE, _) => LEGACY_PUBLIC_UPDATE,
+        _ => validated,
+    }
 }
 
 /// An UNINDEXED value lives only in the content table: changing it cannot

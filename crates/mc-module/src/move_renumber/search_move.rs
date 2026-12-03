@@ -1,5 +1,5 @@
 use super::{Failure, Rewrite, Step};
-use crate::move_batches;
+use crate::move_batches::{self, SearchRow};
 use rusqlite::params;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -26,20 +26,20 @@ impl Rewrite<'_> {
     pub(super) fn translated_search(
         &self,
         (harness, session): (&str, &str),
-        rows: Vec<(i64, String)>,
+        rows: Vec<SearchRow>,
         mapped: SearchMap,
     ) -> Step {
         // Prefer the mapped FTS row for each source message. A leftover with
         // no mapped replacement is still that message's searchable text.
-        let mut current = HashMap::<&str, i64>::new();
-        for (rowid, mid) in &rows {
-            let kept = current.entry(mid.as_str()).or_insert(*rowid);
-            if (mapped.contains_key(rowid), *rowid) > (mapped.contains_key(kept), *kept) {
-                *kept = *rowid;
+        let mut current = HashMap::<&str, &SearchRow>::new();
+        for row in &rows {
+            let kept = current.entry(&row.mid).or_insert(row);
+            if (mapped.contains_key(&row.id), row.id) > (mapped.contains_key(&kept.id), kept.id) {
+                *kept = row;
             }
         }
-        let mut groups = BTreeMap::<u64, Vec<(bool, i64, i64)>>::new();
-        for (mid, id) in current {
+        let mut groups = BTreeMap::<u64, Vec<(bool, i64, &SearchRow)>>::new();
+        for (mid, row) in current {
             if let Some((entry, merged)) = self.search_destination(mid) {
                 let ordinal = self
                     .numbering
@@ -47,7 +47,10 @@ impl Rewrite<'_> {
                     .get(mid)
                     .copied()
                     .unwrap_or(i64::MAX);
-                groups.entry(entry).or_default().push((merged, ordinal, id));
+                groups
+                    .entry(entry)
+                    .or_default()
+                    .push((merged, ordinal, row));
             }
         }
         let mut survivors = BTreeMap::new();
@@ -56,43 +59,48 @@ impl Rewrite<'_> {
         for (entry, mut pieces) in groups {
             // Preserve a retained message's rowid and timestamp in preference
             // to a merged source's, but join text in source transcript order.
-            let &(merged, _, survivor) = pieces.iter().min().expect("group has a search row");
+            let &(merged, _, survivor) = pieces
+                .iter()
+                .min_by_key(|&&(merged, ordinal, row)| (merged, ordinal, row.id))
+                .expect("group has a search row");
             let mid = self.numbering.destination_mid(entry as i64);
             if merged || pieces.len() > 1 {
-                pieces.sort_unstable_by_key(|&(_, ordinal, id)| (ordinal, id));
+                pieces.sort_unstable_by_key(|&(_, ordinal, row)| (ordinal, row.id));
                 let mut text = Vec::<String>::with_capacity(pieces.len());
-                for (_, _, rowid) in pieces {
+                for (_, _, row) in pieces {
                     text.push(self.conn.query_row(
                         "SELECT content FROM message_history_fts WHERE rowid=?1",
-                        [rowid],
+                        [row.id],
                         |row| row.get(0),
                     )?);
                 }
                 let text = text.join("\n");
                 let role: String = self.conn.query_row(
                     "SELECT role FROM message_history_fts WHERE rowid=?1",
-                    [survivor],
+                    [survivor.id],
                     |row| row.get(0),
                 )?;
                 joined.insert(entry, (crate::search::messages::content_hash(&text), role));
                 self.plan.execute(
-                    "UPDATE message_history_fts SET session_id=?1,message_ordinal=?2,message_id=?3,content=?4 WHERE rowid=?5 AND session_id=?6",
-                    params![session, entry as i64, mid, text, survivor,self.session],
+                    "UPDATE message_history_fts SET session_id=?1,message_ordinal=?2,message_id=?3,content=?4
+                     WHERE rowid=?5 AND session_id=?6 AND message_id=?7 AND message_ordinal=?8",
+                    params![session, entry as i64, mid, text, survivor.id, self.session, survivor.mid, survivor.ordinal],
                 )?;
             } else {
                 self.plan.execute(
-                    "UPDATE message_history_fts SET session_id=?1, message_ordinal=?2, message_id=?3 WHERE rowid=?4 AND session_id=?5",
-                    params![session, entry as i64, mid, survivor,self.session],
+                    "UPDATE message_history_fts SET session_id=?1, message_ordinal=?2, message_id=?3
+                     WHERE rowid=?4 AND session_id=?5 AND message_id=?6 AND message_ordinal=?7",
+                    params![session, entry as i64, mid, survivor.id, self.session, survivor.mid, survivor.ordinal],
                 )?;
             }
-            survivors.insert(entry, survivor);
+            survivors.insert(entry, survivor.id);
         }
         let kept: HashSet<_> = survivors.values().copied().collect();
-        for (id, _) in rows {
+        for SearchRow { id, mid, ordinal } in rows {
             if !kept.contains(&id) {
                 self.plan.execute(
-                    "DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2",
-                    params![id, self.session],
+                    "DELETE FROM message_history_fts WHERE rowid=?1 AND session_id=?2 AND message_id=?3 AND message_ordinal=?4",
+                    params![id, self.session, mid, ordinal],
                 )?;
             }
         }
@@ -101,17 +109,18 @@ impl Rewrite<'_> {
         self.plan.phase("renumber/message_fts_rowid_map/delete");
         // Delete only the source session's maps. In particular a dangling
         // map is not evidence that the FTS row belongs to this session.
-        let ids: Vec<(i64,i64)> = self
+        let ids: Vec<(i64, i64, i64)> = self
             .conn
-            .prepare("SELECT rowid,fts_rowid FROM message_fts_rowid_map WHERE session_id=?1 ORDER BY rowid")?
-            .query_map([self.session], |row| Ok((row.get(0)?,row.get(1)?)))?
+            .prepare("SELECT rowid,fts_rowid,message_ordinal FROM message_fts_rowid_map WHERE session_id=?1 ORDER BY rowid")?
+            .query_map([self.session], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?
             .collect::<Result<_, _>>()?;
-        for (id, fts_rowid) in ids {
+        for (id, fts_rowid, ordinal) in ids {
             // If the source's search indexer replaced a pointer, leave the
             // replacement reachable for the final old-session cleanup.
             self.plan.execute(
-                "DELETE FROM message_fts_rowid_map WHERE rowid=?1 AND session_id=?2 AND fts_rowid=?3",
-                params![id,self.session,fts_rowid],
+                "DELETE FROM message_fts_rowid_map WHERE rowid=?1 AND session_id=?2 AND fts_rowid=?3 AND message_ordinal=?4
+                 AND NOT EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?3 AND session_id=?2)",
+                params![id, self.session, fts_rowid, ordinal],
             )?;
         }
         self.plan.phase("renumber/message_fts_rowid_map/insert");
@@ -121,8 +130,8 @@ impl Rewrite<'_> {
             self.plan.execute(
                 "INSERT INTO message_fts_rowid_map (session_id,message_ordinal,fts_rowid,message_time_ms)
                  SELECT ?1,?2,?3,?4 WHERE EXISTS (
-                     SELECT 1 FROM message_history_fts WHERE rowid=?3 AND session_id=?1)",
-                params![session, entry as i64, id, time],
+                     SELECT 1 FROM message_history_fts WHERE rowid=?3 AND session_id=?1 AND message_ordinal=?2 AND message_id=?5)",
+                params![session, entry as i64, id, time, self.numbering.destination_mid(entry as i64)],
             )?;
         }
         self.translated_search_source((harness, session), &survivors, joined)?;
@@ -136,32 +145,35 @@ impl Rewrite<'_> {
         mut joined: BTreeMap<u64, (String, String)>,
     ) -> Step {
         let sources = move_batches::search_source_rows(self.conn, self.harness, self.session)?;
-        let mut kept = BTreeMap::<u64, (bool, i64, i64, &str)>::new();
-        for (id, mid) in &sources {
-            if let Some((entry, merged)) = self.search_destination(mid) {
+        let mut kept = BTreeMap::<u64, (bool, i64, &SearchRow)>::new();
+        for row in &sources {
+            if let Some((entry, merged)) = self.search_destination(&row.mid) {
                 let ordinal = self
                     .numbering
                     .source_by_mid
-                    .get(mid)
+                    .get(&row.mid)
                     .copied()
                     .unwrap_or(i64::MAX);
-                let contender = (merged, ordinal, *id, mid.as_str());
+                let contender = (merged, ordinal, row);
                 let winner = kept.entry(entry).or_insert(contender);
-                *winner = (*winner).min(contender);
+                if (merged, ordinal, row.id) < (winner.0, winner.1, winner.2.id) {
+                    *winner = contender;
+                }
             }
         }
-        let ids: HashSet<_> = kept.values().map(|&(_, _, id, _)| id).collect();
+        let ids: HashSet<_> = kept.values().map(|&(_, _, row)| row.id).collect();
         self.plan.phase("renumber/message_history_source/delete");
-        for (id, _) in &sources {
+        for SearchRow { id, mid, ordinal } in &sources {
             if !ids.contains(id) {
                 self.plan.execute(
-                    "DELETE FROM message_history_source WHERE rowid=?1 AND session_id=?2 AND harness=?3",
-                    params![id,self.session,self.harness],
+                    "DELETE FROM message_history_source WHERE rowid=?1 AND session_id=?2 AND harness=?3 AND message_id=?4 AND message_ordinal=?5",
+                    params![id, self.session, self.harness, mid, ordinal],
                 )?;
             }
         }
         // The metadata's primary key has no harness. In a same-id harness
         // change, park ids first so a destination id can reuse a source id.
+        let mut parked = HashMap::new();
         if self.session == session {
             let all = self
                 .conn
@@ -191,20 +203,23 @@ impl Rewrite<'_> {
                 prefix.push(':');
             }
             self.plan.phase("renumber/message_history_source/park");
-            for (&entry, &(_, _, id, mid)) in &kept {
-                if self.numbering.destination_mid(entry as i64) != Some(mid) {
+            for (&entry, &(_, _, row)) in &kept {
+                if self.numbering.destination_mid(entry as i64) != Some(row.mid.as_str()) {
+                    let mid = format!("{prefix}{}", row.id);
                     self.plan.execute(
-                        "UPDATE message_history_source SET message_id=?1 WHERE rowid=?2 AND session_id=?3 AND harness=?4",
-                        params![format!("{prefix}{id}"), id,self.session,self.harness],
+                        "UPDATE message_history_source SET message_id=?1 WHERE rowid=?2 AND session_id=?3 AND harness=?4 AND message_id=?5 AND message_ordinal=?6",
+                        params![mid, row.id, self.session, self.harness, row.mid, row.ordinal],
                     )?;
+                    parked.insert(row.id, mid);
                 }
             }
         }
         self.plan.phase("renumber/message_history_source");
         let mut count = kept.len();
-        for (entry, (merged, _, id, _)) in kept {
+        for (entry, (merged, _, row)) in kept {
             let mid = self.numbering.destination_mid(entry as i64);
             let fts_rowid = survivors.get(&entry);
+            let old_mid = parked.get(&row.id).unwrap_or(&row.mid);
             // If a planned search row did not make it to the destination,
             // do not carry a matching source digest that would make Setup's
             // reconcile think the entry already has searchable text.
@@ -213,30 +228,31 @@ impl Rewrite<'_> {
             if let Some((hash, role)) = joined.remove(&entry) {
                 self.plan.execute(
                     "UPDATE message_history_source SET session_id=?1,harness=?2,message_id=?3,message_ordinal=?4,source_version='',normalized_content_hash=?5,role=?6
-                     WHERE rowid=?7 AND session_id=?8 AND harness=?9
-                     AND (?10 IS NULL OR EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?10 AND session_id=?1))",
-                    params![session, harness, mid, entry as i64, hash, role, id,self.session,self.harness,fts_rowid],
+                     WHERE rowid=?7 AND session_id=?8 AND harness=?9 AND message_id=?11 AND message_ordinal=?12
+                     AND (?10 IS NULL OR EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?10 AND session_id=?1 AND message_id=?3 AND message_ordinal=?4))",
+                     params![session, harness, mid, entry as i64, hash, role, row.id,self.session,self.harness,fts_rowid,old_mid,row.ordinal],
                 )?;
             } else if merged {
                 self.plan.execute(
                     "UPDATE message_history_source SET session_id=?1,harness=?2,message_id=?3,message_ordinal=?4,source_version=''
-                     WHERE rowid=?5 AND session_id=?6 AND harness=?7
-                     AND (?8 IS NULL OR EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?8 AND session_id=?1))",
-                    params![session, harness, mid, entry as i64, id,self.session,self.harness,fts_rowid],
+                     WHERE rowid=?5 AND session_id=?6 AND harness=?7 AND message_id=?9 AND message_ordinal=?10
+                     AND (?8 IS NULL OR EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?8 AND session_id=?1 AND message_id=?3 AND message_ordinal=?4))",
+                     params![session, harness, mid, entry as i64, row.id,self.session,self.harness,fts_rowid,old_mid,row.ordinal],
                 )?;
             } else {
                 self.plan.execute(
                     "UPDATE message_history_source SET session_id=?1,harness=?2,message_id=?3,message_ordinal=?4
-                     WHERE rowid=?5 AND session_id=?6 AND harness=?7
-                     AND (?8 IS NULL OR EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?8 AND session_id=?1))",
-                    params![session, harness, mid, entry as i64, id,self.session,self.harness,fts_rowid],
+                     WHERE rowid=?5 AND session_id=?6 AND harness=?7 AND message_id=?9 AND message_ordinal=?10
+                     AND (?8 IS NULL OR EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?8 AND session_id=?1 AND message_id=?3 AND message_ordinal=?4))",
+                     params![session, harness, mid, entry as i64, row.id,self.session,self.harness,fts_rowid,old_mid,row.ordinal],
                 )?;
             }
         }
         for (entry, (hash, role)) in joined {
             self.plan.execute(
                 "INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
-                 SELECT ?1,?2,?3,?4,'',?5,?6,0 WHERE EXISTS (SELECT 1 FROM message_history_fts WHERE rowid=?7 AND session_id=?1)",
+                 SELECT ?1,?2,?3,?4,'',?5,?6,0 WHERE EXISTS (
+                     SELECT 1 FROM message_history_fts WHERE rowid=?7 AND session_id=?1 AND message_id=?3 AND message_ordinal=?4)",
                 params![session, harness, self.numbering.destination_mid(entry as i64), entry as i64, hash, role,survivors.get(&entry)],
             )?;
             count += 1;

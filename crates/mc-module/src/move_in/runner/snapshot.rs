@@ -44,6 +44,10 @@ impl LateSource {
                 .or_default() += count;
         }
     }
+
+    pub(super) fn record_search_advance(&mut self, advanced: bool) {
+        self.advanced |= advanced;
+    }
 }
 
 pub(super) fn clean_late_source(
