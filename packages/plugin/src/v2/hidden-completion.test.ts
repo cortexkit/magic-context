@@ -2559,23 +2559,52 @@ describe("OpenCode 2 hidden child completion", () => {
     });
 
     test("does not treat an old assistant as completion when wait returns immediately", async () => {
-        const state = await setup();
+        let prompts = 0;
+        const state = await setup(undefined, {
+            writeRows(rows, sessionID) {
+                if (++prompts === 1) rows.append(sessionID, "old persisted completion");
+            },
+        });
+        jest.useFakeTimers({ doNotFake: ["setImmediate"] });
         try {
-            const first = await state.executor.open(run);
-            await state.executor.attempt(first, request());
-            await close(state.executor, first, true);
+            // runRetrospectiveTask prompts one open child to screen for findings
+            // and then to investigate them. The first assistant row stays visible.
+            const handle = await state.executor.open(run);
+            await state.executor.attempt(handle, request());
+            const readPrevious = Promise.withResolvers<string | undefined>();
+            const latestAssistant = state.rows.latestAssistant.bind(state.rows);
+            const reader = spyOn(state.rows, "latestAssistant").mockImplementation((id) => {
+                const row = latestAssistant(id);
+                readPrevious.resolve(row?.id);
+                return row;
+            });
+            try {
+                const previous = latestAssistant(handle.id);
+                expect(previous).toBeDefined();
+                let finished = false;
+                const attempt = state.executor.attempt(handle, request()).then(() => {
+                    finished = true;
+                });
+                expect(await Promise.race([readPrevious.promise, attempt])).toBe(previous?.id);
+                // The fake OpenCode wait() has returned and the first read saw
+                // only the previous row. Drain that read before publishing a new one.
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                expect(finished).toBe(false);
 
-            state.setCompletion("new persisted completion");
-            state.setDelayRow(250);
-            const second = await state.executor.open(run);
-            const started = Date.now();
-            await state.executor.attempt(second, request());
-            expect(Date.now() - started).toBeGreaterThanOrEqual(180);
-            expect((await state.executor.collect(second, 50)).text).toBe(
+                state.rows.append(handle.id, "new persisted completion");
+                jest.advanceTimersByTime(200);
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                expect(finished).toBe(true);
+                await attempt;
+            } finally {
+                reader.mockRestore();
+            }
+            expect((await state.executor.collect(handle, 50)).text).toBe(
                 "new persisted completion",
             );
-            await close(state.executor, second, true);
+            await close(state.executor, handle, true);
         } finally {
+            jest.useRealTimers();
             state.db.close();
         }
     });
