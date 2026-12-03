@@ -35,13 +35,15 @@ ENV PATH="/root/.bun/bin:$PATH"
 
 # Deliberately float to the current published OMP. Compatibility must be tested
 # against what users install today, not only against a local fork or fake CLI.
-RUN npm install -g @oh-my-pi/pi-coding-agent@latest
-RUN omp --version
+COPY --chmod=0755 tests/docker/npm-install-retry.sh /usr/local/bin/npm-install-retry
+RUN npm-install-retry "OMP host" --global-package @oh-my-pi/pi-coding-agent omp --version -- \
+    -g @oh-my-pi/pi-coding-agent@latest
 
 RUN mkdir -p /test
 RUN cd /test && \
     npm init -y > /dev/null && \
-    npm install --silent --no-audit --no-fund @copilotkit/aimock
+    npm-install-retry "aimock" /test/node_modules test -f node_modules/@copilotkit/aimock/package.json -- \
+        --no-audit --no-fund @copilotkit/aimock
 
 COPY packages/pi-plugin/dist/ /test/mc-pi/dist/
 # The argv renderer resolves the startup extension as a sibling, just as the
@@ -56,13 +58,15 @@ COPY packages/pi-plugin/package.json /test/e2e/package.json
 COPY packages/pi-plugin/package.json /test/mc-pi/package.json
 COPY packages/pi-plugin/README.md /test/mc-pi/README.md
 RUN cd /test/mc-pi && \
-    npm install --omit=dev --no-audit --no-fund --workspaces=false \
+    npm-install-retry "Pi extension runtime dependencies" /test/mc-pi/node_modules \
+        test -f node_modules/comment-json/package.json -- --omit=dev --no-audit --no-fund --workspaces=false \
         --no-package-lock --legacy-peer-deps
 
 COPY packages/cli/dist/ /test/mc-cli/dist/
 COPY packages/cli/package.json /test/mc-cli/package.json
 RUN cd /test/mc-cli && \
-    npm install --omit=dev --no-audit --no-fund --workspaces=false \
+    npm-install-retry "Magic Context CLI runtime dependencies" /test/mc-cli/node_modules \
+        node dist/index.js --version -- --omit=dev --no-audit --no-fund --workspaces=false \
         --no-package-lock --legacy-peer-deps
 RUN chmod +x /test/mc-cli/dist/index.js && \
     ln -s /test/mc-cli/dist/index.js /usr/local/bin/magic-context

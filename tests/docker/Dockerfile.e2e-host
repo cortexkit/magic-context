@@ -44,9 +44,9 @@ RUN install-opencode.sh \
 # Pi's package is installed globally so the e2e runner can resolve the same CLI
 # entry point that a normal user installation provides. Its per-user settings
 # and caches are redirected to the container tmpfs by release-e2e-docker.sh.
-RUN npm install --global --no-audit --no-fund @earendil-works/pi-coding-agent@latest \
-    && command -v pi \
-    && pi --version
+COPY --chmod=0755 npm-install-retry.sh /usr/local/bin/npm-install-retry
+RUN npm-install-retry "Pi host" --global-package @earendil-works/pi-coding-agent pi --version -- \
+    --global --no-audit --no-fund @earendil-works/pi-coding-agent@latest
 
 WORKDIR /workspace
 CMD ["bash"]

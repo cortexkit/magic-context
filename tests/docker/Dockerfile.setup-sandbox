@@ -65,7 +65,9 @@ ENV PATH="/root/.opencode/bin:$PATH"
 
 # Pi coding agent, so the Pi setup/doctor path (`--harness pi`) has a real
 # binary to detect and a real ~/.pi/agent to edit.
-RUN npm install -g @earendil-works/pi-coding-agent@latest \
+COPY --chmod=0755 tests/docker/npm-install-retry.sh /usr/local/bin/npm-install-retry
+RUN npm-install-retry "Pi host" --global-package @earendil-works/pi-coding-agent pi --version -- \
+    -g @earendil-works/pi-coding-agent@latest \
     && mkdir -p /root/.pi/agent
 
 # A clean test project that is a git repo, so Magic Context's project-identity
@@ -83,8 +85,8 @@ RUN git config --global user.email "sandbox@cortexkit.local" && \
 ARG MC_VERSION=latest
 ARG CACHE_BUST=0
 RUN echo "cache-bust=${CACHE_BUST}" \
-    && npm install -g "@cortexkit/magic-context@${MC_VERSION}" \
-    && magic-context --version
+    && npm-install-retry "Published Magic Context CLI" --global-package @cortexkit/magic-context \
+        magic-context --version -- -g "@cortexkit/magic-context@${MC_VERSION}"
 
 # A help banner on every interactive shell so the manual test steps are obvious.
 # Sourced from .bashrc only (the login shell sources .bashrc via /etc/profile on
