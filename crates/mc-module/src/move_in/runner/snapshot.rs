@@ -405,9 +405,9 @@ impl SourceStamp {
         let mut hash = Sha256::new();
         let mut owners = Vec::new();
         for (table, column, scoped) in tables(conn)? {
-            // Search rows are derived and can change safely during the move.
-            // Replay names their owner, and it only attaches destination
-            // pointers after their rows have actually moved.
+            // The search index can change during the move. The staged
+            // writes check the current row owner and add destination
+            // pointers only after the referenced rows have moved.
             if matches!(
                 table.as_str(),
                 "message_history_fts"

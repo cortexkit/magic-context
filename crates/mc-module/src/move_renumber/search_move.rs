@@ -107,8 +107,8 @@ impl Rewrite<'_> {
             .query_map([self.session], |row| Ok((row.get(0)?,row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         for (id, fts_rowid) in ids {
-            // If the old worker replaced a pointer, leave its new row
-            // reachable for the final old-session cleanup.
+            // If the source's search indexer replaced a pointer, leave the
+            // replacement reachable for the final old-session cleanup.
             self.plan.execute(
                 "DELETE FROM message_fts_rowid_map WHERE rowid=?1 AND session_id=?2 AND fts_rowid=?3",
                 params![id,self.session,fts_rowid],

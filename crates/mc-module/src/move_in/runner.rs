@@ -571,7 +571,7 @@ fn run(
                     .filter(|record| record["state"] == "moved")
                 {
                     // The first finisher removed the late search rows. A
-                    // second scan would lose the advancement it recorded.
+                    // second scan would miss the messages it reported.
                     if [
                         "runner",
                         "harness",
