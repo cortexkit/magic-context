@@ -297,6 +297,7 @@ async fn samples_v19() {
         pin_as_of(&mut response);
         // v19 predates the session rows' note counts and the tasks' words.
         crate::app_read::without_v27_members(method, &mut response["result"]);
+        crate::app_read::without_fact_sessions_and_run_actions(method, &mut response["result"]);
         let name = format!("fed-app-{}", method.replace(['.', '_'], "-"));
         if method == "context.states" {
             crate::app_read::pin_retired_session_kind(

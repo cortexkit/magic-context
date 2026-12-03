@@ -1264,6 +1264,75 @@ fn samples_v27() {
     check_tagged_samples(&testdata, "v27", samples);
 }
 
+#[test]
+fn samples_v28() {
+    use super::fixture_tests::{head, Fixture, PROJECT, T};
+
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let v27 = tagged_json_samples(&testdata.join("mc-app-read-samples-v27"));
+    let mut samples = v27.clone();
+    let fixture = Fixture::new();
+    let mut replica = fixture.replica();
+    let sample_bytes = |sample: &Value| {
+        format!("{}\n", serde_json::to_string_pretty(sample).unwrap()).into_bytes()
+    };
+    let mut changed = Vec::new();
+    for (name, bytes) in &v27 {
+        let mut sample: Value = serde_json::from_slice(bytes).unwrap();
+        let method = sample["request"]["method"].as_str().unwrap();
+        if !matches!(method, "facts.page" | "dreamer.run")
+            || sample["response"].get("error").is_some()
+        {
+            continue;
+        }
+        let mut result = replica.read(method, &sample["request"]["params"]).unwrap();
+        result["as_of_ms"] = json!(T);
+        let mut prior = result.clone();
+        super::without_fact_sessions_and_run_actions(method, &mut prior);
+        sample["response"]["result"] = prior;
+        assert_eq!(
+            &sample_bytes(&sample),
+            bytes,
+            "old reply bytes changed in {name}"
+        );
+        sample["response"]["result"] = result;
+        let bytes = sample_bytes(&sample);
+        if bytes != v27[name] {
+            changed.push(name.clone());
+            samples.insert(name.clone(), bytes);
+        }
+    }
+    assert_eq!(
+        changed,
+        [
+            "dreamer-run-running.json",
+            "dreamer-run.json",
+            "facts-page-2.json",
+            "facts-page.json",
+            "fed-app-dreamer-run.json",
+            "fed-app-facts-page.json"
+        ]
+    );
+
+    let id = super::dreamer_tests::seed_action_run(&fixture.context());
+    for (name, method, params) in [
+        (
+            "facts-page-by-session",
+            "facts.page",
+            json!({"project":PROJECT,"session":head()}),
+        ),
+        ("dreamer-run-actions", "dreamer.run", json!({"id":id})),
+    ] {
+        let mut result = replica.read(method, &params).unwrap();
+        result["as_of_ms"] = json!(T);
+        let sample = json!({"name":name,"request":{"method":method,"params":params},"response":{"result":result}});
+        assert!(samples
+            .insert(format!("{name}.json"), sample_bytes(&sample))
+            .is_none());
+    }
+    check_tagged_samples(&testdata, "v28", samples);
+}
+
 fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_to_string(root.join("SHA256SUMS"))
         .unwrap()

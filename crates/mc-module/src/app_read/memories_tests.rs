@@ -466,7 +466,7 @@ fn facts_page_lists_the_queue_in_order_and_leaves_settled_facts_out() {
     assert_eq!(ids(&first, "facts"), [1, 2]);
     assert_eq!(
         first["facts"][0],
-        json!({"id":1,"content":"The runner retries a refused view once.","category":"CONSTRAINTS","state":"retryable","attempts":1,"reason":"cas_loss"})
+        json!({"id":1,"content":"The runner retries a refused view once.","category":"CONSTRAINTS","state":"retryable","attempts":1,"reason":"cas_loss","session":super::fixture_tests::head()})
     );
     let second = read(
         &mut replica,
@@ -486,6 +486,209 @@ fn facts_page_lists_the_queue_in_order_and_leaves_settled_facts_out() {
             .code,
         "project_unknown"
     );
+}
+
+#[test]
+fn facts_page_filters_and_pages_by_the_sessions_page_identity() {
+    let fixture = Fixture::new();
+    let conn = fixture.context();
+    let head = super::fixture_tests::head();
+    // Two harnesses can have the same native id. The second turn might have
+    // been run by a third chat; only the published first turn names the source.
+    let pi = SessionRef::new("pi-runner", "pi", &head.session);
+    let other = SessionRef::new("thalamus-harness", "opencode2", "s-empty");
+    let unknown = SessionRef::new("thalamus-harness", "opencode2", "s-missing");
+    for (publication, project, key, id, first_turn) in [
+        ("pub-pi", PROJECT, &pi, 12, true),
+        ("pub-other", EMPTY, &other, 13, true),
+        ("pub-missing", PROJECT, &unknown, 14, true),
+        ("pub-no-first-turn", PROJECT, &head, 15, false),
+    ] {
+        conn.execute("INSERT INTO memory_publications (publication_id, project_path, source_session_id) VALUES (?1, ?2, ?3)", params![publication, project, key.session]).unwrap();
+        conn.execute("INSERT INTO memory_pending_facts (id, project_path, publication_id, fact_index, category, content) VALUES (?1, ?2, ?3, 0, 'NAMING', ?3)", params![id, project, publication]).unwrap();
+        conn.execute(
+            "INSERT INTO memory_stage_attempts (stage_key, project_path, publication_id, run_attempt,
+                  stage, session_id, harness, carrier, state, request_json, started_at)
+               VALUES (?1, ?2, ?1, 1, ?3, ?4, ?5, 'historical-carrier', 'published', '{}', 1)",
+            params![publication, project, if first_turn { "turn_one" } else { "turn_two" }, key.session, key.harness],
+        ).unwrap();
+    }
+    let mut replica = fixture.replica();
+    replica.session_seen(
+        pi.clone(),
+        PROJECT.into(),
+        "/work/sample".into(),
+        "head".into(),
+    );
+    let sessions = read(&mut replica, "sessions.page", json!({"project":PROJECT})).unwrap();
+    let page = read(&mut replica, "facts.page", json!({"project":PROJECT})).unwrap();
+    assert_eq!(ids(&page, "facts"), [1, 2, 3, 12, 14, 15]);
+    for row in page["facts"].as_array().unwrap() {
+        let expected = match row["id"].as_i64().unwrap() {
+            1..=3 => Some(&head),
+            12 => Some(&pi),
+            _ => None,
+        };
+        if let Some(key) = expected {
+            let session = sessions["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["session"] == json!(key))
+                .unwrap();
+            assert_eq!(row["session"], session["session"]);
+        } else {
+            assert!(row.get("session").is_none());
+        }
+    }
+    for (project, key, expected) in [
+        (PROJECT, &head, &[1, 2, 3][..]),
+        (PROJECT, &pi, &[12]),
+        (EMPTY, &other, &[13]),
+    ] {
+        let mut cursor = Value::Null;
+        for &id in expected {
+            let page = read(
+                &mut replica,
+                "facts.page",
+                json!({"project":project,"session":key,"limit":1,"cursor":cursor}),
+            )
+            .unwrap();
+            assert_eq!(ids(&page, "facts"), [id]);
+            assert_eq!(page["facts"][0]["session"], json!(key));
+            cursor = page["next"].clone();
+            if id != *expected.last().unwrap() {
+                assert!(cursor.is_string());
+            }
+        }
+        assert!(cursor.is_null());
+    }
+    for key in [&other, &unknown] {
+        let page = read(
+            &mut replica,
+            "facts.page",
+            json!({"project":PROJECT,"session":key}),
+        )
+        .unwrap();
+        assert_eq!(page["facts"], json!([]));
+        assert!(page.get("next").is_none());
+    }
+    let first = read(
+        &mut replica,
+        "facts.page",
+        json!({"project":PROJECT,"session":head,"limit":1}),
+    )
+    .unwrap();
+    let wrong = read(
+        &mut replica,
+        "facts.page",
+        json!({"project":PROJECT,"session":pi,"cursor":first["next"]}),
+    )
+    .unwrap_err();
+    assert_eq!(wrong.code, "bad_cursor");
+
+    let second_runner = SessionRef::new("another-runner", &head.harness, &head.session);
+    replica.session_seen(
+        second_runner,
+        PROJECT.into(),
+        "/work/sample".into(),
+        "head".into(),
+    );
+    let page = read(&mut replica, "facts.page", json!({"project":PROJECT})).unwrap();
+    assert!(page["facts"][0].get("session").is_none());
+    let page = read(
+        &mut replica,
+        "facts.page",
+        json!({"project":PROJECT,"session":head}),
+    )
+    .unwrap();
+    assert_eq!(page["facts"], json!([]));
+}
+
+#[test]
+fn facts_page_filtered_plan_seeks_only_the_chats_facts() {
+    use rusqlite::types::Value as Sql;
+    use rusqlite::StatementStatus;
+    use std::time::Instant;
+
+    let conn = crate::context_db::ContextDb::fresh_in_memory();
+    conn.execute_batch(
+        "WITH RECURSIVE pubs(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM pubs WHERE n < 200)
+         INSERT INTO memory_publications (publication_id, project_path, source_session_id)
+           SELECT 'pub-' || n, 'plan-project', 'chat-' || CASE WHEN n = 200 THEN 1 ELSE n END FROM pubs;
+         INSERT INTO memory_stage_attempts (stage_key, project_path, publication_id, run_attempt,
+              stage, session_id, harness, carrier, state, request_json, started_at)
+           SELECT 'stage-' || publication_id, project_path, publication_id, 1, 'turn_one',
+                  source_session_id, 'pi', 'old-carrier', 'published', '{}', 1 FROM memory_publications;
+         WITH RECURSIVE facts(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM facts WHERE n < 250)
+         INSERT INTO memory_pending_facts (id, project_path, publication_id, fact_index, category, content, state)
+           SELECT (n-1)*200 + p.rowid, p.project_path, p.publication_id, n, 'NAMING',
+                  'A sample candidate fact.', CASE n%3 WHEN 0 THEN 'retryable'
+                                                WHEN 1 THEN 'in_flight' ELSE 'decided_pending' END
+             FROM facts CROSS JOIN memory_publications p;",
+    ).unwrap();
+    let key = SessionRef::new("plan-runner", "pi", "chat-1");
+    let mut replica = super::tests::replica(Some(conn));
+    replica.session_seen(
+        key.clone(),
+        "plan-project".into(),
+        "/work/plan".into(),
+        "head".into(),
+    );
+    for filtered in [false, true] {
+        let query = super::memories::facts_sql(filtered);
+        let mut binds = vec![
+            Sql::Text("plan-project".into()),
+            Sql::Integer(0),
+            Sql::Integer(51),
+        ];
+        if filtered {
+            binds.extend([
+                Sql::Text(key.session.clone()),
+                Sql::Text(key.harness.clone()),
+            ]);
+        }
+        let conn = replica.context.as_ref().unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap()
+            .query_map(rusqlite::params_from_iter(&binds), |row| row.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let steps = {
+            let mut statement = conn.prepare(&query).unwrap();
+            let rows = statement
+                .query_map(rusqlite::params_from_iter(&binds), |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(rows.len(), 51);
+            assert_eq!(rows[..2], if filtered { [1, 200] } else { [1, 2] });
+            statement.get_status(StatementStatus::VmStep)
+        };
+        let mut params = json!({"project":"plan-project","limit":50});
+        if filtered {
+            params["session"] = json!(key);
+        }
+        let start = Instant::now();
+        let page = read(&mut replica, "facts.page", params).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(ids(&page, "facts").len(), 50);
+        eprintln!(
+            "filtered={filtered}: {elapsed:?} for one 50-row page; {steps} SQLite VM steps\n{}",
+            plan.join("\n")
+        );
+        if filtered {
+            assert!(plan.iter().any(|line| line.contains("idx_memory_pending_backlog (project_path=? AND state=? AND publication_id=? AND id>?)")), "{plan:#?}");
+            assert!(
+                steps < 25_000,
+                "{steps} VM steps for the selected chat; {plan:#?}"
+            );
+        }
+    }
 }
 
 #[test]

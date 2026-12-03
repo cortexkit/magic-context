@@ -443,8 +443,12 @@ fn notes(conn: &Connection) {
 
 fn facts(conn: &Connection) {
     conn.execute_batch(&format!(
-        "INSERT INTO memory_publications (publication_id, project_path, source_session_id)
+         "INSERT INTO memory_publications (publication_id, project_path, source_session_id)
            VALUES ('pub-1', '{PROJECT}', 's');
+         INSERT INTO memory_stage_attempts (stage_key, project_path, publication_id, run_attempt,
+              stage, session_id, harness, carrier, state, request_json, started_at)
+           VALUES ('send-1', '{PROJECT}', 'pub-1', 1, 'turn_one', 's', 'opencode2',
+                   'ck-mc:thalamus-harness', 'published', '{{}}', 1);
          INSERT INTO memory_pending_facts (id, project_path, publication_id, fact_index, category, content, state, fact_attempts, reason)
            VALUES (1, '{PROJECT}', 'pub-1', 0, 'CONSTRAINTS', 'The runner retries a refused view once.', 'retryable', 1, 'cas_loss'),
                   (2, '{PROJECT}', 'pub-1', 1, 'NAMING', 'Views are numbered per session.', 'in_flight', 0, NULL),
