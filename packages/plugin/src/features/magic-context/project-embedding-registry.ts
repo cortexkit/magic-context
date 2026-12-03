@@ -13,7 +13,10 @@ import { log } from "../../shared/logger";
 import type { Database, Statement as PreparedStatement } from "../../shared/sqlite";
 import { logSlowWriteTransaction } from "../../shared/write-transaction-timing";
 import { createChunkEmbeddingWriter } from "./chunk-embedding-writer";
-import { readChunkScopeRepairRevision } from "./chunk-scope-repair-revision";
+import {
+    type ChunkScopeRepairRevision,
+    readChunkScopeRepairRevision,
+} from "./chunk-scope-repair-revision";
 import {
     buildCanonicalChunkTextFromFts,
     buildCompartmentSummaryFallbackText,
@@ -998,7 +1001,12 @@ function recordScopeActiveIdentity(
 }
 
 const legacyDiscoveryComplete = new WeakMap<Database, Set<string>>();
-const chunkScopeRepairComplete = new WeakMap<Database, Map<string, string>>();
+const CHUNK_SCOPE_REPAIR_INTERVAL_MS = 15 * 60 * 1000;
+const chunkScopeRepairComplete = new WeakMap<
+    Database,
+    Map<string, { revision: ChunkScopeRepairRevision; completedAt: number }>
+>();
+let chunkScopeRepairNow = () => performance.now();
 
 function recordActiveEmbeddingIdentity(
     db: Database,
@@ -1050,13 +1058,24 @@ function recordActiveEmbeddingIdentity(
         chunkScopeRepairComplete.set(db, completed);
     }
     if (repairRevision === null) completed.clear();
-    const repairIds =
-        repairRevision !== null && completed.get(repairKey) === repairRevision
-            ? []
-            : findMisScopedCompartmentChunkEmbeddingIdsForProject(db, projectIdentity);
-    if (repairIds.length === 0 && repairRevision !== null) {
+    const previous = completed.get(repairKey);
+    // Local scope changes need immediate repair. Inserts and external commits
+    // can wait until the next maintenance interval, measured from the scan.
+    const canSkipRepair =
+        repairRevision !== null &&
+        previous !== undefined &&
+        previous.revision.binding === repairRevision.binding &&
+        previous.revision.schemaVersion === repairRevision.schemaVersion &&
+        ((previous.revision.rows === repairRevision.rows &&
+            previous.revision.external === repairRevision.external) ||
+            chunkScopeRepairNow() - previous.completedAt < CHUNK_SCOPE_REPAIR_INTERVAL_MS);
+    const repairIds = canSkipRepair
+        ? []
+        : findMisScopedCompartmentChunkEmbeddingIdsForProject(db, projectIdentity);
+    if (!canSkipRepair) completed.delete(repairKey);
+    if (!canSkipRepair && repairIds.length === 0 && repairRevision !== null) {
         if (completed.size >= 256) completed.delete(completed.keys().next().value as string);
-        completed.set(repairKey, repairRevision);
+        completed.set(repairKey, { revision: repairRevision, completedAt: chunkScopeRepairNow() });
     }
     if (
         legacy.every(({ rows }) => rows.length === 0) &&
@@ -3942,6 +3961,10 @@ export function _setShadowBackfillNowForTests(now: (() => number) | null): void 
     shadowBackfillNow = now ?? (() => Date.now());
 }
 
+export function _setChunkScopeRepairNowForTests(now: () => number): void {
+    chunkScopeRepairNow = now;
+}
+
 export function _resetProjectEmbeddingRegistryForTests(): void {
     for (const registration of projectRegistrations.values()) {
         disposeProvider(registration.provider);
@@ -3963,6 +3986,7 @@ export function _resetProjectEmbeddingRegistryForTests(): void {
     projectSweepInProgress = false;
     testProviderFactory = null;
     shadowBackfillNow = () => Date.now();
+    chunkScopeRepairNow = () => performance.now();
     setBootQuietPeriodForTests(null);
 }
 

@@ -7,6 +7,7 @@ import type { EmbeddingConfig } from "../../config/schema/magic-context";
 import { formatEmbedStatusText } from "../../hooks/magic-context/format-embed-status";
 import { getMagicContextStorageDir } from "../../shared/data-path";
 import { setEmbeddingSessionBusy } from "../../shared/embedding-activity";
+import { Database } from "../../shared/sqlite";
 import { createTestTempDirFromPath } from "../../shared/test-temp-dir";
 import {
     chunkCanonicalText,
@@ -42,6 +43,7 @@ import {
 import { backfillMessageFtsRowidMapBatch, recordMessageFtsRowid } from "./message-fts-rowid-map";
 import {
     _resetProjectEmbeddingRegistryForTests,
+    _setChunkScopeRepairNowForTests,
     _setShadowBackfillNowForTests,
     _setTestProviderFactoryForProject,
     drainCommitBacklogForProject,
@@ -75,6 +77,7 @@ import {
     repairMisScopedCompartmentChunkEmbeddingsForProject,
 } from "./session-project-storage";
 import { closeDatabase, openDatabase } from "./storage";
+import { getDatabasePath } from "./storage-db";
 import { beginSynapseBatchLedger } from "./storage-embedding-measurements";
 
 class FakeEmbeddingProvider implements EmbeddingProvider {
@@ -1980,54 +1983,280 @@ describe("project embedding registry", () => {
         ).toHaveLength(0);
     });
 
-    it("registration scans once per identity and rescans after rebinding or chunk writes", () => {
-        const db = useTempDb();
-        const identity = "git:repair-memo";
-        const config = localConfig("test-model");
-        const features = { memoryEnabled: true, gitCommitEnabled: false };
-        seedCompartmentWithFts(db, "ses-repair-memo");
-        recordSessionProjectIdentity(db, "ses-repair-memo", identity);
-        const prepare = spyOn(db, "prepare");
-        const register = () =>
-            registerProjectEmbedding(db, identity, config, features, "/fixture/repair-memo");
+    function countRepairScans(db: Database, canReadRevision?: () => boolean) {
+        const prepare = db.prepare.bind(db);
+        const scans: unknown[] = [];
+        const spy = spyOn(db, "prepare").mockImplementation((sql: string) => {
+            const statement = prepare(sql);
+            if (canReadRevision && sql.includes("FROM pragma_data_version")) {
+                const get = statement.get.bind(statement);
+                Object.defineProperty(statement, "get", {
+                    configurable: true,
+                    value: (...args: unknown[]) => (canReadRevision() ? get(...args) : undefined),
+                });
+            }
+            if (
+                sql.startsWith("SELECT id FROM (") &&
+                sql.includes(MIS_SCOPED_PROJECT_CHUNK_IDS_SQL)
+            ) {
+                const all = statement.all.bind(statement);
+                Object.defineProperty(statement, "all", {
+                    configurable: true,
+                    value: (...args: unknown[]) => {
+                        scans.push(args[0]);
+                        return all(...args);
+                    },
+                });
+            }
+            return statement;
+        });
+        return { scans, restore: () => spy.mockRestore() };
+    }
+
+    const REPAIR_PROJECT = "git:repair-memo";
+    const REPAIR_SESSION = "ses-repair-memo";
+    const REPAIR_INTERVAL_MS = 15 * 60 * 1000;
+
+    function registerForRepair(db: Database, project = REPAIR_PROJECT) {
+        return registerProjectEmbedding(
+            db,
+            project,
+            localConfig("test-model"),
+            { memoryEnabled: true, gitCommitEnabled: false },
+            "/fixture/repair-memo",
+        );
+    }
+
+    function repairClock() {
+        let now = 0;
+        _setChunkScopeRepairNowForTests(() => now);
+        return (ms: number) => {
+            now += ms;
+        };
+    }
+
+    function seedRepairChunk(db: Database, compartmentId: number, project: string) {
+        replaceCompartmentChunkEmbeddings(db, [
+            {
+                compartmentId,
+                sessionId: REPAIR_SESSION,
+                projectPath: project,
+                modelId: currentChunkModelId(REPAIR_PROJECT),
+                vector: new Float32Array([1, 0]),
+                window: chunkCanonicalText("m[1] U: original", 1, 1, 512)[0],
+            },
+        ]);
+    }
+
+    it("defers chunk insert invalidation until 15 minutes after the last completed scan", () => {
+        const db = useTempDb()!;
+        const advance = repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        const { scans, restore } = countRepairScans(db);
         try {
-            register();
-            const scans = () =>
-                prepare.mock.calls.filter(
-                    ([sql]) =>
-                        sql.startsWith("SELECT id FROM (") &&
-                        sql.includes(MIS_SCOPED_PROJECT_CHUNK_IDS_SQL),
-                ).length;
-            expect(scans()).toBe(1);
+            for (let i = 0; i < 1_000; i++) {
+                seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+                registerForRepair(db);
+            }
+            expect(scans).toHaveLength(1);
+            advance(REPAIR_INTERVAL_MS - 1);
+            registerForRepair(db);
+            expect(scans).toHaveLength(1);
+            advance(1);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            advance(REPAIR_INTERVAL_MS);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+        } finally {
+            restore();
+        }
+    });
+
+    it("rescans immediately on session rebinding but not on unrelated local writes", () => {
+        const db = useTempDb()!;
+        repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db);
             for (let poll = 0; poll < 5; poll++) {
                 db.prepare(
                     "INSERT OR REPLACE INTO schema_migrations_meta(key, value) VALUES ('unrelated', ?)",
                 ).run(String(poll));
-                recordSessionProjectIdentity(db, "ses-repair-memo", identity);
-                register();
+                recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+                registerForRepair(db);
             }
-            expect(scans()).toBe(1);
+            expect(scans).toHaveLength(1);
             db.prepare(
                 "UPDATE session_projects SET project_path = 'git:rebound' WHERE session_id = ?",
-            ).run("ses-repair-memo");
-            register();
-            expect(scans()).toBe(2);
-            const compartmentId = getCompartments(db, "ses-repair-memo")[0].id;
-            replaceCompartmentChunkEmbeddings(db, [
-                {
-                    compartmentId,
-                    sessionId: "ses-repair-memo",
-                    projectPath: identity,
-                    modelId: currentChunkModelId(identity),
-                    vector: new Float32Array([1, 0]),
-                    window: chunkCanonicalText("m[1] U: original", 1, 1, 512)[0],
-                },
-            ]);
-            register();
-            expect(scans()).toBe(3);
-            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, identity)).toBe(false);
+            ).run(REPAIR_SESSION);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                false,
+            );
         } finally {
-            prepare.mockRestore();
+            restore();
+        }
+    });
+
+    it("repairs an immediately mis-scoped chunk update and scans again after a nonempty result", () => {
+        const db = useTempDb()!;
+        repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db);
+            db.prepare("UPDATE compartment_chunk_embeddings SET project_path = ?").run("git:wrong");
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                false,
+            );
+            registerForRepair(db);
+            expect(scans).toHaveLength(3);
+            registerForRepair(db);
+            expect(scans).toHaveLength(3);
+        } finally {
+            restore();
+        }
+    });
+
+    it("rescans immediately when an existing chunk's session first gets a binding", () => {
+        const db = useTempDb()!;
+        repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        seedRepairChunk(db, compartmentId, "git:wrong");
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db);
+            db.prepare(`INSERT INTO session_projects(session_id, harness, project_path, updated_at)
+                        SELECT session_id, harness, ?, 0 FROM compartment_chunk_embeddings
+                        WHERE compartment_id = ?`).run(REPAIR_PROJECT, compartmentId);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                false,
+            );
+        } finally {
+            restore();
+        }
+    });
+
+    it("defers external commit invalidation for 1000 registrations at a paused clock", () => {
+        const db = useTempDb()!;
+        const advance = repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+        const writer = new Database(getDatabasePath(db)!);
+        const { scans, restore } = countRepairScans(db);
+        try {
+            const write = writer.prepare(
+                "INSERT OR REPLACE INTO schema_migrations_meta(key, value) VALUES ('other-writer', ?)",
+            );
+            for (let i = 0; i < 1_000; i++) {
+                write.run(String(i));
+                registerForRepair(db);
+            }
+            expect(scans.length).toBe(1);
+            writer
+                .prepare("UPDATE compartment_chunk_embeddings SET project_path = ?")
+                .run("git:wrong");
+            advance(REPAIR_INTERVAL_MS - 1);
+            registerForRepair(db);
+            expect(scans).toHaveLength(1);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(true);
+            advance(1);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            expect(hasMisScopedCompartmentChunkEmbeddingsForProject(db, REPAIR_PROJECT)).toBe(
+                false,
+            );
+        } finally {
+            restore();
+            writer.close();
+        }
+    });
+
+    it("scans once when the same store is reopened", () => {
+        const db = useTempDb()!;
+        repairClock();
+        registerForRepair(db);
+        closeDatabase();
+        const reopened = openDatabase()!;
+        expect(reopened).not.toBe(db);
+        const { scans, restore } = countRepairScans(reopened);
+        try {
+            registerForRepair(reopened);
+            registerForRepair(reopened);
+            expect(scans).toEqual([REPAIR_PROJECT]);
+        } finally {
+            restore();
+        }
+    });
+
+    it("keeps independent repair deadlines for two projects on one handle", () => {
+        const db = useTempDb()!;
+        const advance = repairClock();
+        const compartmentId = seedCompartmentWithFts(db, REPAIR_SESSION);
+        recordSessionProjectIdentity(db, REPAIR_SESSION, REPAIR_PROJECT);
+        const other = "git:other-repair-project";
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db);
+            advance(1_000);
+            registerForRepair(db, other);
+            seedRepairChunk(db, compartmentId, REPAIR_PROJECT);
+            advance(REPAIR_INTERVAL_MS - 1_000);
+            registerForRepair(db, other);
+            registerForRepair(db);
+            expect(scans).toEqual([REPAIR_PROJECT, other, REPAIR_PROJECT]);
+            advance(1_000);
+            registerForRepair(db, other);
+            expect(scans).toEqual([REPAIR_PROJECT, other, REPAIR_PROJECT, other]);
+        } finally {
+            restore();
+        }
+    });
+
+    it("rescans on schema changes without waiting for the repair deadline", () => {
+        const db = useTempDb()!;
+        repairClock();
+        const { scans, restore } = countRepairScans(db);
+        try {
+            registerForRepair(db);
+            db.exec("CREATE TABLE fixture_schema_change (id INTEGER PRIMARY KEY)");
+            registerForRepair(db);
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+        } finally {
+            restore();
+        }
+    });
+
+    it("rescans without a readable revision and does not memoize that scan", () => {
+        const db = useTempDb()!;
+        repairClock();
+        let readable = true;
+        const { scans, restore } = countRepairScans(db, () => readable);
+        try {
+            registerForRepair(db);
+            readable = false;
+            registerForRepair(db);
+            expect(scans).toHaveLength(2);
+            readable = true;
+            registerForRepair(db);
+            registerForRepair(db);
+            expect(scans).toHaveLength(3);
+        } finally {
+            restore();
         }
     });
 
