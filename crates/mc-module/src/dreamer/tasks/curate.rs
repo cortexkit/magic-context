@@ -747,37 +747,40 @@ fn closing(text: &str, name: &str) -> Option<(usize, usize)> {
         .map(|found| (found.start(), found.end()))
 }
 
-fn id(attributes: &HashMap<String, String>, name: &str, element: &str) -> Result<i64, String> {
+fn id(attributes: &HashMap<String, String>, name: &str, element: &str) -> Result<i64, Dropped> {
     let value = attributes
         .get(name)
-        .ok_or_else(|| format!("<{element}> names no {name}"))?;
-    value
-        .trim()
-        .parse()
-        .map_err(|_| format!("<{element}> {name}=\"{value}\" is not a memory id"))
+        .ok_or_else(|| Kind::Unreadable.reason(format!("<{element}> names no {name}")))?;
+    value.trim().parse().map_err(|_| {
+        Kind::Unreadable.reason(format!("<{element}> {name}=\"{value}\" is not a memory id"))
+    })
 }
 
-fn text_of(inner: &str, element: &str) -> Result<String, String> {
+fn text_of(inner: &str, element: &str) -> Result<String, Dropped> {
     let text = unescape(inner.trim());
     if text.is_empty() {
-        return Err(format!("<{element}> has no text"));
+        return Err(Kind::UnsuitableText.reason(format!("<{element}> has no text")));
     }
     Ok(text)
 }
 
 /// One element of the list: the change, or why it can't be read.
-fn entry(name: &str, attributes: &HashMap<String, String>, inner: &str) -> Result<Change, String> {
+fn entry(name: &str, attributes: &HashMap<String, String>, inner: &str) -> Result<Change, Dropped> {
     match name {
         "merge" => {
-            let listed = attributes.get("ids").ok_or("<merge> names no ids")?;
+            let listed = attributes
+                .get("ids")
+                .ok_or_else(|| Kind::Unreadable.reason("<merge> names no ids"))?;
             let ids = listed
                 .split(|c: char| c == ',' || c.is_whitespace())
                 .filter(|id| !id.is_empty())
                 .map(|id| {
-                    id.parse()
-                        .map_err(|_| format!("<merge> ids=\"{listed}\" are not memory ids"))
+                    id.parse().map_err(|_| {
+                        Kind::Unreadable
+                            .reason(format!("<merge> ids=\"{listed}\" are not memory ids"))
+                    })
                 })
-                .collect::<Result<Vec<i64>, String>>()?;
+                .collect::<Result<Vec<i64>, Dropped>>()?;
             Ok(Change::Merge {
                 ids,
                 text: text_of(inner, name)?,
@@ -792,7 +795,7 @@ fn entry(name: &str, attributes: &HashMap<String, String>, inner: &str) -> Resul
             let parts = re(r"(?is)<part\b[^>]*>(.*?)</part\s*>")
                 .captures_iter(inner)
                 .map(|found| text_of(&found[1], "part"))
-                .collect::<Result<Vec<String>, String>>()?;
+                .collect::<Result<Vec<String>, Dropped>>()?;
             Ok(Change::Split { id, parts })
         }
         "archive" => {
@@ -816,14 +819,16 @@ fn entry(name: &str, attributes: &HashMap<String, String>, inner: &str) -> Resul
                 why,
             })
         }
-        other => Err(format!("<{other}> is not a change a curate list takes")),
+        other => {
+            Err(Kind::Unreadable.reason(format!("<{other}> is not a change a curate list takes")))
+        }
     }
 }
 
 /// Read a reply's `<curate>` list: each element in order, as the change it
 /// proposes or why it can't be read. A reply without a complete list is
 /// refused as a whole; one unreadable element only drops that element.
-pub(crate) fn parse_list(text: &str) -> Result<Vec<Result<Change, String>>, String> {
+pub(crate) fn parse_list(text: &str) -> Result<Vec<Result<Change, Dropped>>, String> {
     let body = list_body(text)?;
     let mut found = Vec::new();
     let mut rest = body;
@@ -864,7 +869,9 @@ pub(crate) fn parse_list(text: &str) -> Result<Vec<Result<Change, String>>, Stri
                 rest = after;
             }
             None => {
-                found.push(Err(format!("<{name}> is not closed")));
+                found.push(Err(
+                    Kind::Unreadable.reason(format!("<{name}> is not closed"))
+                ));
                 break;
             }
         }
@@ -1436,7 +1443,7 @@ impl CurateBatch {
     pub(crate) fn write(
         &self,
         tx: &Transaction<'_>,
-        entries: &[Result<Change, String>],
+        entries: &[Result<Change, Dropped>],
         child: &str,
         run: i64,
     ) -> rusqlite::Result<Written> {
@@ -1462,10 +1469,12 @@ impl CurateBatch {
             let change = match entry {
                 Ok(change) => change,
                 Err(reason) => {
+                    written.refusals.push(Some(reason.text().to_owned()));
                     applied.dropped.push(
-                        Kind::Unreadable.reason(format!("{at}, change {}: {reason}", number + 1)),
+                        reason
+                            .clone()
+                            .map_text(|reason| format!("{at}, change {}: {reason}", number + 1)),
                     );
-                    written.refusals.push(Some(reason.clone()));
                     continue;
                 }
             };

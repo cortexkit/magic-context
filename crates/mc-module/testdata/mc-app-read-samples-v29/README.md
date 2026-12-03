@@ -1,5 +1,7 @@
 # mc-app-read-samples-v29
 
+The dreamer runs Magic Context's nightly maintenance tasks.
+
 Each `dreamer.run` entry in `dropped` keeps its diagnostic `reason` and,
 where available, its `memory_id`. A classified entry also has a `kind` and
 a `summary`. A legacy or unclassified entry has neither new member. The
@@ -11,7 +13,7 @@ app can show `summary` without parsing `reason`.
 | `gone` | It is no longer an active memory here. |
 | `protected` | It is protected, so the dreamer never changes it. |
 | `not_covered` | This task does not handle memories of this kind. |
-| `unproven` | The dreamer could not prove the change from the code. |
+| `unproven` | The dreamer did not have enough evidence for the change. |
 | `loses_meaning` | The new text would have dropped or reversed part of the memory. |
 | `duplicate` | The new text would repeat another memory. |
 | `nothing_to_do` | Nothing needed to change. |

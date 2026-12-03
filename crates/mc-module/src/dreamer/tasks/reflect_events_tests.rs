@@ -665,7 +665,7 @@ fn every_check_drops_a_learning_that_fails_it_with_its_reason() {
                 Some("unsuitable_text"),
                 Some("unsuitable_text"),
                 Some("unsuitable_text"),
-                Some("loses_meaning"),
+                Some("unsuitable_text"),
                 Some("duplicate"),
                 Some("duplicate"),
             ],

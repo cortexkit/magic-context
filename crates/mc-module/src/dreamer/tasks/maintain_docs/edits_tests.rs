@@ -194,6 +194,24 @@ fn a_second_same_or_higher_heading_drops_only_that_replacement() {
 }
 
 #[test]
+fn missing_section_text_and_a_wrong_heading_keep_distinct_kinds() {
+    for (text, kind) in [
+        (" \n", Kind::UnsuitableText),
+        ("## Other\nSome text.", Kind::Unreadable),
+    ] {
+        let checked = check_architecture(
+            LIVE,
+            &[change("ARCHITECTURE.md", "add", "## Examples", text)],
+        );
+        assert_eq!(
+            checked.dropped[0].reason,
+            kind.reason("the text doesn't start with its heading line")
+        );
+        assert!(checked.kept.is_empty());
+    }
+}
+
+#[test]
 fn an_addition_can_have_subsections_and_fenced_headings() {
     let checked = check_architecture(
         LIVE,

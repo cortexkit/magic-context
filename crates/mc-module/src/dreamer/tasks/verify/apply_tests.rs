@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 
 use super::super::tests::{row, Fixture, Row};
+use crate::dreamer::dropped::Kind;
 
 /// A checkout with one live source file and one removed in a later commit,
 /// and a store holding memory 1 (an architecture fact citing
@@ -263,6 +264,8 @@ fn an_update_keeps_the_plugins_rules_and_records_history_naming_the_run() {
             "memory 4: the update's text is already memory 3",
         ]
     );
+    assert_eq!(applied.dropped[0].kind(), Some(Kind::LosesMeaning));
+    assert_eq!(applied.dropped[2].kind(), Some(Kind::UnsuitableText));
 
     let batch = plan_one(&fixture);
     let applied = fixture.apply(

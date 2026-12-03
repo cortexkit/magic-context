@@ -889,6 +889,14 @@ fn a_reply_is_read_from_its_json_object() {
     .unwrap();
     assert!(verdict.promote.iter().all(Result::is_err), "{verdict:?}");
     assert!(verdict.update.iter().all(Result::is_err), "{verdict:?}");
+    assert_eq!(
+        verdict.promote[0],
+        Err(Kind::UnsuitableText.reason("promotion 1 has no text"))
+    );
+    assert_eq!(
+        verdict.update[1],
+        Err(Kind::UnsuitableText.reason("update of #4 has no text"))
+    );
     assert!(verdict.dismiss.iter().all(Result::is_err), "{verdict:?}");
     assert!(verdict.consume.iter().all(Result::is_err), "{verdict:?}");
 }
@@ -1072,28 +1080,35 @@ fn promotions(entries: &str) -> String {
 #[test]
 fn a_promotion_needs_enough_shown_pending_observations() {
     let memories = fixture().memory_ids();
-    for (entry, reason) in [
+    for (entry, reason, kind) in [
         (
             r#"{"content": "Prefers short replies", "category": "COMMUNICATION", "candidate_ids": [101, 102]}"#,
             "promotion \"Prefers short replies\" names 2 observation(s); a promotion needs 3",
+            "unproven",
         ),
         (
             // Repeating an id doesn't make another observation.
             r#"{"content": "Prefers short replies", "category": "COMMUNICATION", "candidate_ids": [101, 101, 102]}"#,
             "promotion \"Prefers short replies\" names 2 observation(s); a promotion needs 3",
+            "unproven",
         ),
         (
             r#"{"content": "Prefers short replies", "category": "COMMUNICATION", "candidate_ids": [101, 102, 999]}"#,
             "promotion \"Prefers short replies\" names candidate #999, which this review was not shown",
+            "unreadable",
         ),
         (
             r#"{"content": "Prefers short replies", "category": "COMMUNICATION", "candidate_ids": [101, 102, 105]}"#,
             "promotion \"Prefers short replies\" names candidate #105, which this review was not shown",
+            "unreadable",
         ),
     ] {
         let (applied, store) = run_reply(&promotions(entry));
         assert_eq!(applied.applied, 0, "{entry}");
         assert_eq!(applied.dropped_texts(), [reason], "{entry}");
+        store.db.with_connection(|conn| {
+            crate::app_read::dreamer_tests::assert_run_dropped_kinds(conn, KIND, &applied, &[Some(kind)]);
+        });
         assert_eq!(store.memory_ids(), memories, "{entry}");
         assert_eq!(store.pending(), [101, 102, 103, 104], "{entry}");
     }

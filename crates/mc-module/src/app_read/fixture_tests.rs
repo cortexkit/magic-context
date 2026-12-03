@@ -40,7 +40,7 @@ impl Fixture {
             (Kind::Protected, "memory 9 is protected (safety-critical, permanent, a policy, or the person's own) and is never archived"),
             (Kind::NotCovered, "memory 10 is filed under naming, which verify does not cover"),
             (Kind::Unproven, "memory 12: an archive or rewrite needs cites for the code's evidence"),
-            (Kind::LosesMeaning, "memory 13: the update's text is empty or longer than 20000 characters"),
+            (Kind::LosesMeaning, "memory 13: the update drops more than half the text without consolidation=\"true\""),
             (Kind::Duplicate, "memory 14: the update's text is already memory 15"),
             (Kind::NothingToDo, "memory 16 already has a cue for its current text"),
             (Kind::Unreadable, "memory 17 is not in this batch"),

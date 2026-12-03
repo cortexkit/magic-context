@@ -447,11 +447,11 @@ impl RefreshBatch {
             );
         }
         if answer.is_empty() {
-            return Some(Kind::LosesMeaning.reason("the answer is empty"));
+            return Some(Kind::UnsuitableText.reason("the answer is empty"));
         }
         let length = answer.encode_utf16().count();
         if length > MAX_ANSWER {
-            return Some(Kind::LosesMeaning.reason(format!(
+            return Some(Kind::UnsuitableText.reason(format!(
                 "the answer is longer than {MAX_ANSWER} characters ({length})"
             )));
         }

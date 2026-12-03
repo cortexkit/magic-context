@@ -25,7 +25,7 @@ impl Kind {
             Self::Gone => "It is no longer an active memory here.",
             Self::Protected => "It is protected, so the dreamer never changes it.",
             Self::NotCovered => "This task does not handle memories of this kind.",
-            Self::Unproven => "The dreamer could not prove the change from the code.",
+            Self::Unproven => "The dreamer did not have enough evidence for the change.",
             Self::LosesMeaning => "The new text would have dropped or reversed part of the memory.",
             Self::Duplicate => "The new text would repeat another memory.",
             Self::NothingToDo => "Nothing needed to change.",
@@ -106,7 +106,7 @@ mod tests {
             (
                 Kind::Unproven,
                 "unproven",
-                "The dreamer could not prove the change from the code.",
+                "The dreamer did not have enough evidence for the change.",
             ),
             (
                 Kind::LosesMeaning,

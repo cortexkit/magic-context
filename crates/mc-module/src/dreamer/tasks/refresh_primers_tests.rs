@@ -317,7 +317,7 @@ fn the_stored_answer_stays_without_a_tool_result_or_an_answer_and_when_too_long(
         message: String::new(),
         allowed: true,
     };
-    let kept = |has_tool_result: bool, answer: &str, reason: &str| {
+    let kept = |has_tool_result: bool, answer: &str, reason: &str, kind: Kind| {
         let applied = store.write(&batch, answer, has_tool_result, 900);
         assert_eq!(
             (applied.proposed, applied.applied, applied.dropped_texts()),
@@ -327,14 +327,16 @@ fn the_stored_answer_stays_without_a_tool_result_or_an_answer_and_when_too_long(
                 vec![format!("primer 1: {reason}; the stored answer stays")]
             )
         );
+        assert_eq!(applied.dropped[0].kind(), Some(kind));
         assert_eq!(store.stored(1), ("It works.".into(), Some(200), 200));
     };
     kept(
         false,
         "It works differently now.",
         "the run returned no confirmed successful tool result",
+        Kind::Unproven,
     );
-    kept(true, "", "the answer is empty");
+    kept(true, "", "the answer is empty", Kind::UnsuitableText);
     let refused = RefreshBatch {
         allowed: false,
         primer: primer(1),
@@ -353,6 +355,7 @@ fn the_stored_answer_stays_without_a_tool_result_or_an_answer_and_when_too_long(
         true,
         &"x".repeat(MAX_ANSWER + 1),
         "the answer is longer than 20000 characters (20001)",
+        Kind::UnsuitableText,
     );
     let applied = store.write(&batch, "It works differently now.", true, 900);
     assert_eq!((applied.applied, applied.dropped.len()), (1, 0));

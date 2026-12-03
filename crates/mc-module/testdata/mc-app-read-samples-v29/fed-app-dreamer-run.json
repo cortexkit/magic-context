@@ -75,12 +75,12 @@
             "kind": "unproven",
             "memory_id": 12,
             "reason": "memory 12: an archive or rewrite needs cites for the code's evidence",
-            "summary": "The dreamer could not prove the change from the code."
+            "summary": "The dreamer did not have enough evidence for the change."
           },
           {
             "kind": "loses_meaning",
             "memory_id": 13,
-            "reason": "memory 13: the update's text is empty or longer than 20000 characters",
+            "reason": "memory 13: the update drops more than half the text without consolidation=\"true\"",
             "summary": "The new text would have dropped or reversed part of the memory."
           },
           {

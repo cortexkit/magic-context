@@ -148,12 +148,12 @@ impl Budget {
 fn validate_cue(cue: &str, importance: i64, id: i64, budget: Budget) -> Result<(), Dropped> {
     let cue = js_trim(cue);
     if cue.is_empty() {
-        return Err(Kind::LosesMeaning.reason("empty"));
+        return Err(Kind::UnsuitableText.reason("empty"));
     }
     let chars = budget.chars(importance);
     let length = cue.chars().count();
     if length > chars {
-        return Err(Kind::LosesMeaning.reason(format!("over-budget {length}>{chars}")));
+        return Err(Kind::UnsuitableText.reason(format!("over-budget {length}>{chars}")));
     }
     // Other numbers are real content (pull requests, issues); only the id
     // the prompt showed next to this memory is a leak.

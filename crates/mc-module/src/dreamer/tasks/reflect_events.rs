@@ -1210,7 +1210,7 @@ impl ReflectBatch {
         }
         let length = learning.text.encode_utf16().count();
         if length > MAX_CONTENT {
-            return Ok(Err(Kind::LosesMeaning.reason(format!(
+            return Ok(Err(Kind::UnsuitableText.reason(format!(
                 "the text is longer than {MAX_CONTENT} characters ({length})"
             ))));
         }

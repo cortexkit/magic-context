@@ -397,10 +397,10 @@ fn an_unreadable_element_is_dropped_alone_and_the_last_list_is_the_answer() {
     assert_eq!(
         entries,
         [
-            Err("<update> is not a change a curate list takes".into()),
-            Err("<merge> ids=\"a,b\" are not memory ids".into()),
-            Err("<shorten> names no id".into()),
-            Err("<shorten> has no text".into()),
+            Err(Kind::Unreadable.reason("<update> is not a change a curate list takes")),
+            Err(Kind::Unreadable.reason("<merge> ids=\"a,b\" are not memory ids")),
+            Err(Kind::Unreadable.reason("<shorten> names no id")),
+            Err(Kind::UnsuitableText.reason("<shorten> has no text")),
             Ok(Change::Shorten {
                 id: 3,
                 text: "Use `Vec<String>` & keep it.".into()

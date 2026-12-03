@@ -419,7 +419,7 @@ impl VerifyBatch {
             )));
         }
         if content.is_empty() || length > MAX_CONTENT {
-            return Ok(Some(Kind::LosesMeaning.reason(format!(
+            return Ok(Some(Kind::UnsuitableText.reason(format!(
                 "the update's text is empty or longer than {MAX_CONTENT} characters"
             ))));
         }

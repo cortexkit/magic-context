@@ -313,12 +313,12 @@ pub(crate) struct Refile {
 /// be read from is kept as why it is dropped, so the rest still apply.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Verdict {
-    pub promote: Vec<Result<Promotion, String>>,
-    pub update: Vec<Result<Update, String>>,
-    pub dismiss: Vec<Result<Dismissal, String>>,
-    pub refile: Vec<Result<Refile, String>>,
+    pub promote: Vec<Result<Promotion, Dropped>>,
+    pub update: Vec<Result<Update, Dropped>>,
+    pub dismiss: Vec<Result<Dismissal, Dropped>>,
+    pub refile: Vec<Result<Refile, Dropped>>,
     /// The observations the reply lists as reviewed, each once.
-    pub consume: Vec<Result<i64, String>>,
+    pub consume: Vec<Result<i64, Dropped>>,
 }
 
 impl Verdict {
@@ -416,11 +416,13 @@ pub(crate) fn parse_verdict(reply: &str) -> Result<Verdict, String> {
     let promote = list(&object, "promote")?
         .iter()
         .enumerate()
-        .map(|(index, entry)| -> Result<Promotion, String> {
-            let content = text(entry, "content")
-                .ok_or_else(|| format!("promotion {} has no text", index + 1))?;
-            let candidate_ids = candidate_ids(entry)
-                .map_err(|error| format!("promotion \"{}\": {error}", excerpt(&content)))?;
+        .map(|(index, entry)| -> Result<Promotion, Dropped> {
+            let content = text(entry, "content").ok_or_else(|| {
+                Kind::UnsuitableText.reason(format!("promotion {} has no text", index + 1))
+            })?;
+            let candidate_ids = candidate_ids(entry).map_err(|error| {
+                Kind::Unreadable.reason(format!("promotion \"{}\": {error}", excerpt(&content)))
+            })?;
             Ok(Promotion {
                 category: text(entry, "category").unwrap_or_default(),
                 content,
@@ -431,14 +433,16 @@ pub(crate) fn parse_verdict(reply: &str) -> Result<Verdict, String> {
     let update = list(&object, "update_existing")?
         .iter()
         .enumerate()
-        .map(|(index, entry)| -> Result<Update, String> {
-            let memory_id = entry["memory_id"]
-                .as_i64()
-                .ok_or_else(|| format!("update {} names no memory id", index + 1))?;
-            let content = text(entry, "content")
-                .ok_or_else(|| format!("update of #{memory_id} has no text"))?;
-            let candidate_ids =
-                candidate_ids(entry).map_err(|error| format!("update of #{memory_id}: {error}"))?;
+        .map(|(index, entry)| -> Result<Update, Dropped> {
+            let memory_id = entry["memory_id"].as_i64().ok_or_else(|| {
+                Kind::Unreadable.reason(format!("update {} names no memory id", index + 1))
+            })?;
+            let content = text(entry, "content").ok_or_else(|| {
+                Kind::UnsuitableText.reason(format!("update of #{memory_id} has no text"))
+            })?;
+            let candidate_ids = candidate_ids(entry).map_err(|error| {
+                Kind::Unreadable.reason(format!("update of #{memory_id}: {error}"))
+            })?;
             Ok(Update {
                 memory_id,
                 content,
@@ -450,10 +454,10 @@ pub(crate) fn parse_verdict(reply: &str) -> Result<Verdict, String> {
     let dismiss = list(&object, "dismiss_existing")?
         .iter()
         .enumerate()
-        .map(|(index, entry)| -> Result<Dismissal, String> {
-            let memory_id = entry["memory_id"]
-                .as_i64()
-                .ok_or_else(|| format!("dismissal {} names no memory id", index + 1))?;
+        .map(|(index, entry)| -> Result<Dismissal, Dropped> {
+            let memory_id = entry["memory_id"].as_i64().ok_or_else(|| {
+                Kind::Unreadable.reason(format!("dismissal {} names no memory id", index + 1))
+            })?;
             Ok(Dismissal {
                 memory_id,
                 reason: text(entry, "reason"),
@@ -463,10 +467,10 @@ pub(crate) fn parse_verdict(reply: &str) -> Result<Verdict, String> {
     let refile = list(&object, "refile")?
         .iter()
         .enumerate()
-        .map(|(index, entry)| -> Result<Refile, String> {
-            let memory_id = entry["memory_id"]
-                .as_i64()
-                .ok_or_else(|| format!("refile {} names no memory id", index + 1))?;
+        .map(|(index, entry)| -> Result<Refile, Dropped> {
+            let memory_id = entry["memory_id"].as_i64().ok_or_else(|| {
+                Kind::Unreadable.reason(format!("refile {} names no memory id", index + 1))
+            })?;
             Ok(Refile {
                 memory_id,
                 category: text(entry, "category").unwrap_or_default(),
@@ -478,7 +482,9 @@ pub(crate) fn parse_verdict(reply: &str) -> Result<Verdict, String> {
         .iter()
         .filter_map(|id| match id.as_i64() {
             Some(id) => listed.insert(id).then_some(Ok(id)),
-            None => Some(Err(format!("consumed candidate id {id} is not a number"))),
+            None => Some(Err(
+                Kind::Unreadable.reason(format!("consumed candidate id {id} is not a number"))
+            )),
         })
         .collect();
     Ok(Verdict {
@@ -945,25 +951,25 @@ impl ReviewBatch {
         for promotion in &verdict.promote {
             match promotion {
                 Ok(promotion) => self.promote(&mut writes, &observations, promotion)?,
-                Err(reason) => writes.drop(Kind::Unreadable.reason(reason.clone())),
+                Err(reason) => writes.drop(reason.clone()),
             }
         }
         for update in &verdict.update {
             match update {
                 Ok(update) => self.update(&mut writes, &observations, update)?,
-                Err(reason) => writes.drop(Kind::Unreadable.reason(reason.clone())),
+                Err(reason) => writes.drop(reason.clone()),
             }
         }
         for dismissal in &verdict.dismiss {
             match dismissal {
                 Ok(dismissal) => self.dismiss(&mut writes, dismissal)?,
-                Err(reason) => writes.drop(Kind::Unreadable.reason(reason.clone())),
+                Err(reason) => writes.drop(reason.clone()),
             }
         }
         for refile in &verdict.refile {
             match refile {
                 Ok(refile) => self.refile(&mut writes, refile)?,
-                Err(reason) => writes.drop(Kind::Unreadable.reason(reason.clone())),
+                Err(reason) => writes.drop(reason.clone()),
             }
         }
         for id in &verdict.consume {
@@ -977,7 +983,7 @@ impl ReviewBatch {
                     )))
                 }
                 Ok(id) => writes.consume(*id, true),
-                Err(reason) => writes.drop(Kind::Unreadable.reason(reason.clone())),
+                Err(reason) => writes.drop(reason.clone()),
             }
         }
         for (id, listed) in std::mem::take(&mut writes.consumed) {
@@ -1081,7 +1087,7 @@ impl ReviewBatch {
             }
         }
         if promotion.candidate_ids.len() < self.threshold {
-            writes.drop(Dropped::unclassified(format!(
+            writes.drop(Kind::Unproven.reason(format!(
                 "{about} names {} observation(s); a promotion needs {}",
                 promotion.candidate_ids.len(),
                 self.threshold

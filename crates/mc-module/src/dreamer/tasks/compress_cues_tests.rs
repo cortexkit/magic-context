@@ -974,6 +974,7 @@ fn the_third_refusal_for_the_same_text_writes_the_fallback_cue() {
     for count in 1..=2 {
         let applied = refuse();
         assert_eq!(applied.applied, 0);
+        assert_eq!(applied.dropped[0].kind(), Some(Kind::UnsuitableText));
         assert_eq!(
             applied.dropped_texts(),
             [format!(
@@ -989,6 +990,7 @@ fn the_third_refusal_for_the_same_text_writes_the_fallback_cue() {
     let applied = refuse();
     let fallback = ["x"; 45].join(" ");
     assert_eq!(applied.applied, 1);
+    assert_eq!(applied.dropped[0].kind(), Some(Kind::UnsuitableText));
     assert_eq!(
         applied.dropped_texts(),
         [format!("memory 1: cue refused (over-budget 97>90), rejection 3 of 3; wrote the fallback cue {fallback:?}")]

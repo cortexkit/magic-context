@@ -116,7 +116,7 @@ fn learning(attributes: &str, inner: &str) -> Result<Learning, Dropped> {
         .collect::<Vec<_>>()
         .join(" ");
     if text.is_empty() {
-        return Err(Kind::Unreadable.reason("the learning has no text"));
+        return Err(Kind::UnsuitableText.reason("the learning has no text"));
     }
     Ok(Learning {
         route: found
@@ -146,7 +146,7 @@ pub(crate) fn parse_learnings(text: &str) -> Result<Vec<Result<Learning, Dropped
         let attributes = tag.get(1).map_or("", |value| value.as_str());
         let after = &rest[whole.end()..];
         if attributes.trim_end().ends_with('/') {
-            found.push(Err(Kind::Unreadable.reason("the learning has no text")));
+            found.push(Err(Kind::UnsuitableText.reason("the learning has no text")));
             rest = after;
             continue;
         }

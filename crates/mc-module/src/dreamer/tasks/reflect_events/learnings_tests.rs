@@ -66,11 +66,11 @@ fn a_learning_it_cannot_read_is_one_refusal_and_the_rest_still_parse() {
     );
     assert_eq!(
         parsed[2],
-        Err(Kind::Unreadable.reason("the learning has no text"))
+        Err(Kind::UnsuitableText.reason("the learning has no text"))
     );
     assert_eq!(
         parsed[3],
-        Err(Kind::Unreadable.reason("the learning has no text"))
+        Err(Kind::UnsuitableText.reason("the learning has no text"))
     );
     assert_eq!(
         parsed[4],

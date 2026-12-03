@@ -320,7 +320,12 @@ fn check(
     if change.action != "remove" {
         let first_line = change.text.split('\n').next().unwrap_or_default();
         if first_line.trim_end() != change.heading {
-            return Err(Kind::Unreadable.reason("the text doesn't start with its heading line"));
+            let kind = if change.text.trim().is_empty() {
+                Kind::UnsuitableText
+            } else {
+                Kind::Unreadable
+            };
+            return Err(kind.reason("the text doesn't start with its heading line"));
         }
         let first_section_covers_text = sections(&change.text)
             .first()
