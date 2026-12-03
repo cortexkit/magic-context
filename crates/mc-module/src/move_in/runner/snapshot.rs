@@ -58,6 +58,15 @@ pub(super) fn clean_late_source(
             // and rowid map with the destination. A worker indexing one
             // of those messages is indexing the destination chat too.
             continue;
+    if source != target.session {
+        late.advanced = clean_mapped_search(conn, source, &mids, &ordinals)?;
+    }
+        }
+        if matches!(
+            table.as_str(),
+            "message_history_fts" | "message_fts_rowid_map"
+        ) {
+            continue;
         }
         let count = source_row_count(conn, &table, &owner, harness, from, source)?;
         if count == 0 {
@@ -114,10 +123,7 @@ pub(super) fn clean_late_source(
         }
         if matches!(
             table.as_str(),
-            "message_history_fts"
-                | "message_history_source"
-                | "message_fts_rowid_map"
-                | "message_history_index"
+            "message_history_source" | "message_history_index"
         ) {
             conn.execute(
                 &format!("DELETE FROM {name} WHERE {filter}"),
@@ -165,6 +171,41 @@ impl Preview {
         numbering: &Numbering,
         progress: &Value,
         timed: &BTreeMap<i64, u64>,
+fn clean_mapped_search(
+    conn: &Connection,
+    source: &str,
+    mids: &HashSet<&str>,
+    ordinals: &HashSet<i64>,
+) -> Result<bool, String> {
+    let mut statement = conn.prepare("SELECT m.message_ordinal, f.message_id FROM message_fts_rowid_map m
+         LEFT JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id WHERE m.session_id=?1").map_err(sql_error)?;
+    let rows = statement
+        .query_map([source], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .map_err(sql_error)?;
+    let mut advanced = false;
+    for row in rows {
+        let (ordinal, mid) = row.map_err(sql_error)?;
+        advanced |=
+            !ordinals.contains(&ordinal) || mid.as_deref().is_some_and(|mid| !mids.contains(mid));
+    }
+    // The map bounds the FTS lookups. A dangling map row does not grant
+    // ownership of the physical rowid it points to.
+    conn.execute(
+        "DELETE FROM message_history_fts WHERE rowid IN (
+         SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id=?1) AND session_id=?1",
+        [source],
+    )
+    .map_err(sql_error)?;
+    conn.execute(
+        "DELETE FROM message_fts_rowid_map WHERE session_id=?1",
+        [source],
+    )
+    .map_err(sql_error)?;
+    Ok(advanced)
+}
+
     ) -> Result<Self, String> {
         let before = ContextDb::read_compartments(conn, harness, session).map_err(head_error)?;
         let mut summaries = before.clone();
@@ -361,6 +402,18 @@ impl SourceStamp {
                 .query_row(
                     "SELECT wr FROM pragma_table_list WHERE name=?1",
                     [&table],
+            // Search rows are derived and can change safely during the move.
+            // Replay names their owner, and it only attaches destination
+            // pointers after their rows have actually moved.
+            if matches!(
+                table.as_str(),
+                "message_history_fts"
+                    | "message_fts_rowid_map"
+                    | "message_history_source"
+                    | "message_history_index"
+            ) {
+                continue;
+            }
                     |row| row.get(0),
                 )
                 .map_err(sql_error)?;

@@ -65,7 +65,8 @@ async fn review2_old_name_used_in_the_window() {
     conn.execute_batch(
         "DROP TRIGGER reject_test_final_fence;
         INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content)
-        VALUES ('app-source','msg00004',4,'assistant','late index work');",
+        VALUES ('app-source','msg00004',4,'assistant','late index work');
+        INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms) VALUES ('app-source',4,last_insert_rowid(),1);",
     )
     .unwrap();
     let resumed = attempt().unwrap();
@@ -81,6 +82,110 @@ async fn review2_old_name_used_in_the_window() {
     assert_eq!(
         serde_json::to_vec(&resumed).unwrap(),
         serde_json::to_vec(&attempt().unwrap()).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn translated_move_repair_indexes_a_replaced_tail_on_the_first_destination_setup() {
+    use cortexkit_role_compaction::{
+        part::{Part, PartBody},
+        read::Entry,
+    };
+    let dir = scratch("local-move-search-repair");
+    let old_config = app_config("app-source", "mock");
+    let old = old_config.session.clone();
+    let target = app_config("app-target", "claude-code");
+    let new = target.session.clone();
+    let mut source = start_full(old_config, Settings::default(), Some(dir.clone())).await;
+    source
+        .play(&[
+            user("Start the chat."),
+            answer(),
+            user("Continue the chat."),
+            answer(),
+        ])
+        .await;
+    assert_clean(&source);
+    source.provider().module().idle(&old).await.unwrap();
+    seed_app_rows(&dir);
+    let req = app_request(&old, &target, app_rows(4, true, true), 5);
+    let mut conn = Connection::open(dir.join("context.db")).unwrap();
+    let original: i64 = conn
+        .query_row(
+            "SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=4",
+            [&old.session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // Keep an unrelated higher FTS row occupied so the replacement cannot
+    // be given the same rowid as the planned tail.
+    conn.execute("INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES ('other','other',1,'user','unrelated')",[]).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_test_batch BEFORE UPDATE OF start_message ON compartments
+        BEGIN SELECT RAISE(FAIL,'pause after the move starts'); END;",
+    )
+    .unwrap();
+    let first = move_in(
+        ContextDb::open_for_move(&dir.join("context.db")).unwrap(),
+        &Store::open_for_move(&dir.join("sessions.db")).unwrap(),
+        &Settings::default().into(),
+        &req,
+    );
+    assert!(first.unwrap_err().starts_with("move_incomplete:"));
+    conn.execute_batch("DROP TRIGGER reject_test_batch")
+        .unwrap();
+    let changed = Entry::new(
+        4,
+        "msg00004",
+        Role::Assistant,
+        7,
+        vec![Part::new(
+            "text",
+            PartBody::Text {
+                text: "replacement words on the old runner".into(),
+            },
+        )],
+    );
+    mc_module::search::messages::index(&mut conn, &old.harness, &old.session, &[changed]).unwrap();
+    let replacement: i64 = conn
+        .query_row(
+            "SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=4",
+            [&old.session],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_ne!(replacement, original);
+
+    let moved = run(&dir, &req);
+    let count = |sql: &str, key: &str| {
+        conn.query_row(sql, [key], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM message_history_fts WHERE session_id=?1",
+            &old.session
+        ),
+        0
+    );
+    assert_eq!(count("SELECT count(*) FROM message_fts_rowid_map m LEFT JOIN message_history_fts f ON f.rowid=m.fts_rowid AND f.session_id=m.session_id WHERE m.session_id=?1 AND f.rowid IS NULL",&new.session),0);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=5",
+            &new.session
+        ),
+        0
+    );
+
+    let runner = start_destination(source.provider(), target, moved, 5).await;
+    runner.provider().module().idle(&new).await.unwrap();
+    assert_eq!(count("SELECT count(*) FROM message_history_fts WHERE session_id=?1 AND message_id='msg00005' AND message_history_fts MATCH 'Imported'",&new.session),1);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM message_fts_rowid_map WHERE session_id=?1 AND message_ordinal=5",
+            &new.session
+        ),
+        1
     );
 }
 

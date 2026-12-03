@@ -719,6 +719,11 @@ fn check_destination(
         // A harness-only move leaves harnessless rows under their current
         // session id. It likewise must not treat its own harness row as a
         // collision just because a unique index shares the session id.
+        // Planning checks physical FTS rows. This later recheck holds the
+        // writer lock, so it checks their indexed map instead.
+        if stamp.is_some() && table == "message_history_fts" {
+            continue;
+        }
         if !harness && source.1 == target.1 {
             continue;
         }

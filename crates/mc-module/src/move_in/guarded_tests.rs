@@ -460,6 +460,7 @@ fn probe_r1_old_name_row_in_the_window() {
     fixture.context().execute_batch("INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
         VALUES ('oc-synthetic','opencode2','oc-late',7,'v','hash','user',1);
         INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES ('oc-synthetic','oc-late',7,'user','late words');
+        INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms) VALUES ('oc-synthetic',7,last_insert_rowid(),1);
         INSERT INTO notes(session_id,harness,content,created_at,updated_at) VALUES ('oc-synthetic','opencode2','late note',1,1);").unwrap();
     let mut restarted = request(FORWARD);
     restarted.now += 86_400_000;

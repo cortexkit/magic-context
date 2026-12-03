@@ -99,3 +99,127 @@ fn assert_reused_row_is_not_written(ordinal: u64, mid: &str, survivor: bool) {
         "a destination map must not point at another chat's FTS row"
     );
 }
+
+#[test]
+fn finalization_cleans_a_late_indexed_message_but_leaves_unmapped_text() {
+    let fixture = Fixture::new();
+    let req = request(FORWARD);
+    run_to_start(&fixture, &req);
+    let mut conn = fixture.context();
+    watermark(&conn, 6);
+    index(&mut conn, SOURCE, 7, "unlisted", "late indexed message");
+    conn.execute("INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES (?1,'orphan',8,'user','unmapped words')",[SOURCE]).unwrap();
+    let reply = fixture.run(&req).unwrap();
+    assert!(reply.source_advanced);
+    assert!(reply.late_source_rows.is_empty());
+    let remaining = conn
+        .prepare("SELECT content FROM message_history_fts WHERE session_id=?1")
+        .unwrap()
+        .query_map([SOURCE], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(remaining, ["unmapped words"]);
+    assert!(rows(
+        &conn,
+        "SELECT fts_rowid FROM message_fts_rowid_map WHERE session_id=?1",
+        &[&SOURCE]
+    )
+    .is_empty());
+}
+
+#[test]
+fn unmapped_late_text_is_not_an_advancement_or_a_count() {
+    let fixture = Fixture::new();
+    let req = request(FORWARD);
+    run_to_start(&fixture, &req);
+    fixture.context().execute("INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES (?1,'orphan',7,'user','unmapped words')",[SOURCE]).unwrap();
+    let reply = fixture.run(&req).unwrap();
+    assert!(!reply.source_advanced);
+    assert!(reply.late_source_rows.is_empty());
+}
+
+#[derive(Default)]
+struct FtsWrites {
+    active: bool,
+    statements: std::collections::BTreeSet<String>,
+}
+
+thread_local! {
+    static FTS_WRITES: std::cell::RefCell<FtsWrites> = std::cell::RefCell::new(FtsWrites::default());
+}
+
+fn trace_fts_writes(event: rusqlite::trace::TraceEvent<'_>) {
+    let rusqlite::trace::TraceEvent::Stmt(stmt, sql) = event else {
+        return;
+    };
+    if sql.starts_with("--") {
+        return;
+    }
+    let sql = stmt.sql();
+    FTS_WRITES.with_borrow_mut(|state| match sql.trim() {
+        "BEGIN IMMEDIATE" => state.active = true,
+        "COMMIT" | "ROLLBACK" => state.active = false,
+        _ if state.active
+            && sql
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|word| word == "message_history_fts") =>
+        {
+            state.statements.insert(sql.to_string());
+        }
+        _ => {}
+    });
+}
+
+#[test]
+fn guarded_runner_move_fts_statements_seek_by_rowid_under_the_write_lock() {
+    let fixture = Fixture::new();
+    fixture.carry_rows();
+    let db = ContextDb::open_for_move(&fixture.path("context.db")).unwrap();
+    db.with_connection(|conn| {
+        conn.trace_v2(
+            rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_fts_writes),
+        )
+        .unwrap()
+    });
+    FTS_WRITES.with_borrow_mut(|state| *state = FtsWrites::default());
+    let path = fixture.path("context.db");
+    crate::move_batches::BEFORE_MOVE_START.with_borrow_mut(|hook| *hook=Some(Box::new(move || {
+        Connection::open(path).unwrap().execute("INSERT INTO notes(session_id,harness,content,created_at,updated_at) VALUES ('another-chat','opencode2','Another writer',1,1)",[]).unwrap();
+    })));
+    let store = Store::open_for_move(&fixture.path("sessions.db")).unwrap();
+    move_in(
+        db,
+        &store,
+        &crate::pass::Settings::default().into(),
+        &request(FORWARD),
+    )
+    .unwrap();
+    let statements = FTS_WRITES.with_borrow_mut(|state| std::mem::take(&mut state.statements));
+    assert!(
+        !statements.is_empty(),
+        "the probe must see the actual FTS write statements"
+    );
+    let conn = fixture.context();
+    for sql in statements {
+        let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let count = explain.parameter_count();
+        let plan = explain
+            .query_map(
+                rusqlite::params_from_iter(std::iter::repeat_n(rusqlite::types::Null, count)),
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let scans: Vec<_> = plan
+            .iter()
+            .filter(|line| line.contains("VIRTUAL TABLE INDEX"))
+            .collect();
+        assert!(
+            !scans.is_empty() && scans.iter().all(|line| line.contains(":=")),
+            "FTS must be reached by rowid, not scanned: {sql}; {plan:?}"
+        );
+    }
+}
