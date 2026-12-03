@@ -29,16 +29,16 @@ fn index_option(conn: &Connection) -> Option<i64> {
     .ok()
 }
 
-/// Seed `dir`'s store with `seed`, then cut a delete of [`GONE`] after each
-/// of its commits in turn and check each cut as the module docs say. With
-/// `cuts_to_run` unset, the cuts run until a delete runs to its end; with a
-/// range, exactly the cuts of the range run (a shard of [`LARGE_CHAT_CUTS`]),
-/// and the delete must have that many cuts. Returns how many cuts ran and
-/// how many commits the delete has, and prints where the time went.
+/// Seed a store with `seed`, then cut a delete of [`GONE`] after each of
+/// the commits in `cuts_to_run` (one shard of the delete's `pinned` cuts)
+/// and check each cut as the module docs say. The delete must have exactly
+/// `pinned` cuts. Returns how many cuts ran, and prints where the time went.
 fn cut_after_each_commit(
     seed: impl Fn(&Connection),
-    cuts_to_run: Option<std::ops::Range<usize>>,
-) -> (usize, usize) {
+    test: &str,
+    pinned: usize,
+    cuts_to_run: std::ops::Range<usize>,
+) -> usize {
     // A fixed clock for the write loop: batches grow by the bound alone, so
     // every run makes the same commits whatever the machine's speed.
     let _clock = crate::move_in::tests::writer::fixed_clock(
@@ -85,29 +85,24 @@ fn cut_after_each_commit(
         assert_ne!(index_option(&conn), Some(1));
         (comparable(&conn), removed.transactions)
     };
-    if let Some(range) = &cuts_to_run {
-        assert_cut_count(
-            "a_delete_cut_after_each_commit",
-            transactions,
-            LARGE_CHAT_CUTS,
-        );
-        assert!(range.end <= transactions + 1, "{range:?} of {transactions}");
-    }
+    assert_cut_count(test, transactions, pinned);
+    assert!(
+        cuts_to_run.end <= transactions + 1,
+        "{cuts_to_run:?} of {transactions}"
+    );
     // The last shard also runs the delete cut after one commit more than it
     // has cuts: that one must run to its end, which proves the pinned count
     // is every cut there is.
-    let last_shard = cuts_to_run
-        .as_ref()
-        .is_some_and(|range| range.end == LARGE_CHAT_CUTS + 1);
+    let last_shard = cuts_to_run.end == pinned + 1;
     let mut cuts = 0;
     let mut problems = Vec::new();
-    let mut commits = 0;
     let mut spent = CutTimes::default();
-    let ks: Box<dyn Iterator<Item = usize>> = match cuts_to_run.clone() {
-        Some(range) if last_shard => Box::new(range.start..=range.end),
-        Some(range) => Box::new(range),
-        None => Box::new(1..2000),
+    let last = if last_shard {
+        cuts_to_run.end
+    } else {
+        cuts_to_run.end - 1
     };
+    let ks = cuts_to_run.start..=last;
     for k in ks {
         let at = std::time::Instant::now();
         let dir = tempfile::tempdir().unwrap();
@@ -122,15 +117,14 @@ fn cut_after_each_commit(
         interrupt::clear();
         spent.cut += at.elapsed();
         if cut.is_ok() {
-            if cuts_to_run.is_some() && !(last_shard && k == LARGE_CHAT_CUTS + 1) {
+            if !(last_shard && k == pinned + 1) {
                 problems.push(format!("cut {k}: the delete ran to its end"));
             }
-            commits = k;
             break;
         }
-        if last_shard && k == LARGE_CHAT_CUTS + 1 {
+        if last_shard && k == pinned + 1 {
             problems.push(format!(
-                "cut {k}: the delete has more cuts than the {LARGE_CHAT_CUTS} pinned"
+                "cut {k}: the delete has more cuts than the {pinned} pinned"
             ));
         }
         cuts += 1;
@@ -180,11 +174,8 @@ fn cut_after_each_commit(
         }
     }
     assert!(problems.is_empty(), "{problems:#?}");
-    spent.print("index_option_tests", cuts);
-    if cuts_to_run.is_some() {
-        commits = transactions;
-    }
-    (cuts, commits)
+    spent.print(test, cuts);
+    cuts
 }
 
 /// The number of shards a cut-at-every-commit test is split into, so that
@@ -196,9 +187,14 @@ pub(crate) const SHARDS: usize = 10;
 /// are numbered `1..=cuts`: consecutive ranges of nearly equal size that
 /// together are every cut once.
 pub(crate) fn shard_cuts(cuts: usize, shard: usize) -> std::ops::Range<usize> {
-    assert!((1..=SHARDS).contains(&shard), "shard {shard} of {SHARDS}");
-    let start = (shard - 1) * cuts / SHARDS + 1;
-    let end = shard * cuts / SHARDS + 1;
+    shard_cuts_of(cuts, SHARDS, shard)
+}
+
+/// [`shard_cuts`] for a test split into `shards` shards.
+pub(crate) fn shard_cuts_of(cuts: usize, shards: usize, shard: usize) -> std::ops::Range<usize> {
+    assert!((1..=shards).contains(&shard), "shard {shard} of {shards}");
+    let start = (shard - 1) * cuts / shards + 1;
+    let end = shard * cuts / shards + 1;
     start..end
 }
 
@@ -215,11 +211,13 @@ pub(crate) fn assert_cut_count(test: &str, found: usize, pinned: usize) {
 
 #[test]
 fn the_shards_cover_every_cut_once() {
-    for cuts in [1, 2, 3, 70, 102, 105, 107] {
-        let all: Vec<usize> = (1..=SHARDS)
-            .flat_map(|shard| shard_cuts(cuts, shard))
-            .collect();
-        assert_eq!(all, (1..=cuts).collect::<Vec<_>>(), "{cuts}");
+    for shards in [SHARDS, SMALL_CHAT_SHARDS] {
+        for cuts in [1, 2, 3, 70, 102, 105, 108] {
+            let all: Vec<usize> = (1..=shards)
+                .flat_map(|shard| shard_cuts_of(cuts, shards, shard))
+                .collect();
+            assert_eq!(all, (1..=cuts).collect::<Vec<_>>(), "{cuts} in {shards}");
+        }
     }
 }
 
@@ -246,22 +244,54 @@ impl CutTimes {
         );
     }
 }
+
+/// The cuts of the small chat's delete below, pinned ([`assert_cut_count`]),
+/// and the shards it is split into.
+const SMALL_CHAT_CUTS: usize = 70;
+const SMALL_CHAT_SHARDS: usize = 5;
+
 /// A small chat (two summaries, a few tags, three messages) cut after every
 /// one of its commits: each cut ends with the cut connection closed and the
 /// delete run again on a new one, which is where Windows, with its own file
-/// handles and locks, could differ.
-#[test]
-fn every_cut_of_a_small_chat_resumes_on_a_fresh_connection() {
-    let (cuts, commits) = cut_after_each_commit(
+/// handles and locks, could differ. The cuts of one shard.
+fn small_chat_shard(shard: usize) {
+    let range = shard_cuts_of(SMALL_CHAT_CUTS, SMALL_CHAT_SHARDS, shard);
+    let cuts = cut_after_each_commit(
         |conn| {
             assert!(seed_session(conn, GONE, HARNESS, 1).is_empty());
             assert!(seed_session(conn, OTHER, HARNESS, 1).is_empty());
             seed_messages(conn, GONE, "pi2", 3);
         },
-        None,
+        "every_cut_of_a_small_chat_resumes_on_a_fresh_connection",
+        SMALL_CHAT_CUTS,
+        range.clone(),
     );
-    assert!(cuts > 10, "{cuts}");
-    assert_eq!(cuts + 1, commits, "every cut ran");
+    assert_eq!(cuts, range.len(), "every cut of the shard ran");
+}
+
+#[test]
+fn every_cut_of_a_small_chat_resumes_on_a_fresh_connection_1() {
+    small_chat_shard(1);
+}
+
+#[test]
+fn every_cut_of_a_small_chat_resumes_on_a_fresh_connection_2() {
+    small_chat_shard(2);
+}
+
+#[test]
+fn every_cut_of_a_small_chat_resumes_on_a_fresh_connection_3() {
+    small_chat_shard(3);
+}
+
+#[test]
+fn every_cut_of_a_small_chat_resumes_on_a_fresh_connection_4() {
+    small_chat_shard(4);
+}
+
+#[test]
+fn every_cut_of_a_small_chat_resumes_on_a_fresh_connection_5() {
+    small_chat_shard(5);
 }
 
 /// The cuts of the larger chat's delete below, pinned ([`assert_cut_count`]).
@@ -271,13 +301,15 @@ const LARGE_CHAT_CUTS: usize = 102;
 /// rows) cut after each of its commits: the cuts of one shard.
 fn large_chat_shard(shard: usize) {
     let range = shard_cuts(LARGE_CHAT_CUTS, shard);
-    let (cuts, _) = cut_after_each_commit(
+    let cuts = cut_after_each_commit(
         |conn| {
             assert!(seed_session(conn, GONE, HARNESS, 2).is_empty());
             assert!(seed_session(conn, OTHER, HARNESS, 2).is_empty());
             seed_messages(conn, GONE, "pi2", 30);
         },
-        Some(range.clone()),
+        "a_delete_cut_after_each_commit_restores_both_settings_and_resumes_to_the_same_end",
+        LARGE_CHAT_CUTS,
+        range.clone(),
     );
     assert_eq!(cuts, range.len(), "every cut of the shard ran");
 }
