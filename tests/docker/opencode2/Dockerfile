@@ -31,7 +31,10 @@ ENV PATH="/root/.bun/bin:/test/host/node_modules/.bin:$PATH"
 
 # The wrapper and native Linux binary are both explicit exact pins. Installing
 # @opencode/client only equips the lane driver; product code never imports it.
-RUN mkdir -p /test/host && npm install --prefix /test/host --no-audit --no-fund \
+COPY --chmod=0755 tests/docker/npm-install-retry.sh /usr/local/bin/npm-install-retry
+RUN mkdir -p /test/host && npm-install-retry "OpenCode ${OPENCODE2_VERSION} host" /test/host/node_modules \
+    sh -c 'test -f /test/host/node_modules/@opencode/client/package.json && exec opencode2 --version' -- \
+    --prefix /test/host --no-audit --no-fund \
     @opencode/cli@${OPENCODE2_VERSION} \
     @opencode/cli-linux-x64@${OPENCODE2_VERSION} \
     @opencode/client@${OPENCODE2_VERSION}
@@ -53,7 +56,9 @@ COPY packages/plugin/src/features/magic-context/dreamer/task-registry.ts /test/m
 RUN cd /test/mc-package \
     && npm pack --ignore-scripts --silent > /test/plugin-tarball-name \
     && mkdir -p /test/mc-install \
-    && npm install --prefix /test/mc-install --no-audit --no-fund \
+    && npm-install-retry "OpenCode 2 plugin tarball" /test/mc-install/node_modules \
+        test -f /test/mc-install/node_modules/@cortexkit/opencode-magic-context/dist/v2/server.js -- \
+        --prefix /test/mc-install --no-audit --no-fund \
         "/test/mc-package/$(cat /test/plugin-tarball-name)"
 
 COPY packages/e2e-tests/src/opencode2-runner/plugin-activation.ts /test/plugin-activation.ts

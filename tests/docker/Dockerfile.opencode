@@ -51,9 +51,11 @@ ENV PATH="/root/.opencode/bin:$PATH"
 # package and it works well for deterministic multi-turn tests.
 # Install into /test so aimock-server.cjs (also in /test) can require()
 # it directly without NODE_PATH gymnastics.
+COPY --chmod=0755 tests/docker/npm-install-retry.sh /usr/local/bin/npm-install-retry
 RUN mkdir -p /test && cd /test && \
     npm init -y > /dev/null && \
-    npm install --silent --no-audit --no-fund @copilotkit/aimock
+    npm-install-retry "aimock" /test/node_modules test -f node_modules/@copilotkit/aimock/package.json -- \
+        --no-audit --no-fund @copilotkit/aimock
 
 # Test project — needs to be a git repo so Magic Context's project
 # identity resolution (git root commit hash) works the same way it
@@ -86,8 +88,9 @@ COPY packages/cli/package.json /test/mc-cli/package.json
 RUN apt-get update && apt-get install -y python3 build-essential \
     && rm -rf /var/lib/apt/lists/*
 RUN cd /test/mc-cli && \
-    npm install --omit=dev --no-audit --no-fund --workspaces=false \
-        --no-package-lock --legacy-peer-deps 2>&1 | tail -5
+    npm-install-retry "Magic Context CLI runtime dependencies" /test/mc-cli/node_modules \
+        node dist/index.js --version -- --omit=dev --no-audit --no-fund --workspaces=false \
+        --no-package-lock --legacy-peer-deps
 # Symlink `magic-context` onto PATH so `magic-context doctor --harness
 # opencode` resolves the way it does after a global install.
 RUN chmod +x /test/mc-cli/dist/index.js && \

@@ -59,7 +59,9 @@ ENV PATH="/root/.bun/bin:$PATH"
 # pi-mono` repository). We use `latest` because Pi's extension loader
 # and `--extension` flag continue to evolve and we depend on the most
 # recent fixes.
-RUN npm install -g @earendil-works/pi-coding-agent@latest
+COPY --chmod=0755 tests/docker/npm-install-retry.sh /usr/local/bin/npm-install-retry
+RUN npm-install-retry "Pi host" --global-package @earendil-works/pi-coding-agent pi --version -- \
+    -g @earendil-works/pi-coding-agent@latest
 
 # Pi authentication and provider routing happens in the test script via
 # CLI flags (--api-key, --provider, --model). We don't write auth.json
@@ -72,7 +74,8 @@ RUN mkdir -p /root/.pi/agent
 # aimock-server.cjs (also in /test) can require() it directly.
 RUN mkdir -p /test && cd /test && \
     npm init -y > /dev/null && \
-    npm install --silent --no-audit --no-fund @copilotkit/aimock
+    npm-install-retry "aimock" /test/node_modules test -f node_modules/@copilotkit/aimock/package.json -- \
+        --no-audit --no-fund @copilotkit/aimock
 
 # Magic Context source — copy the locally-built Pi plugin dist plus
 # package.json so we can install via `pi install` from a local path.
@@ -89,8 +92,9 @@ COPY packages/pi-plugin/README.md /test/mc-pi/README.md
 # requires (better-sqlite3, comment-json, etc.) work. better-sqlite3
 # builds from source here for the linux/amd64 runtime.
 RUN cd /test/mc-pi && \
-    npm install --omit=dev --no-audit --no-fund --workspaces=false \
-        --no-package-lock --legacy-peer-deps 2>&1 | tail -5
+    npm-install-retry "Pi extension runtime dependencies" /test/mc-pi/node_modules \
+        test -f node_modules/comment-json/package.json -- --omit=dev --no-audit --no-fund --workspaces=false \
+        --no-package-lock --legacy-peer-deps
 
 # Magic Context CLI — install the unified CLI from the local copy of
 # packages/cli/. Since v0.16.1 the CLI lives in a separate package
@@ -99,8 +103,9 @@ RUN cd /test/mc-pi && \
 COPY packages/cli/dist/ /test/mc-cli/dist/
 COPY packages/cli/package.json /test/mc-cli/package.json
 RUN cd /test/mc-cli && \
-    npm install --omit=dev --no-audit --no-fund --workspaces=false \
-        --no-package-lock --legacy-peer-deps 2>&1 | tail -5
+    npm-install-retry "Magic Context CLI runtime dependencies" /test/mc-cli/node_modules \
+        node dist/index.js --version -- --omit=dev --no-audit --no-fund --workspaces=false \
+        --no-package-lock --legacy-peer-deps
 # Symlink `magic-context` onto PATH so `magic-context doctor --harness pi`
 # resolves the way it does after `npm install -g @cortexkit/magic-context`.
 RUN chmod +x /test/mc-cli/dist/index.js && \
