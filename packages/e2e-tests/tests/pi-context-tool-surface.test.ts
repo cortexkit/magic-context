@@ -32,7 +32,7 @@ const TOOL_BYTES_SHA256 = {
 	omp: "76a6eb5bf46e2fc43a9ab84640ed7257bc5d1c63b2242f3f464cf3cec8a8280b",
 	pi: new Map([
 		["0.87.1", "df0fc7a9dbefc7757037414a1aa4914136765d0708a71804d363934e85c1319f"],
-		["1.8.0", "848d9bdccc8bf52ad2b3839e17cf4247a65f7616490370dc11a99b9787ac0fd1"],
+		["1.8.0", "1641f202034bb2e7dc87bce9c9067c71dda51ce9b0c7db7f7f1bd71b0ff21c33"],
 	]),
 } as const;
 
