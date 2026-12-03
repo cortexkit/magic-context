@@ -41,6 +41,17 @@ pub(crate) struct Holders {
     pub imports: Vec<Import>,
 }
 
+impl Holders {
+    pub(crate) fn harnesses(&self) -> BTreeSet<String> {
+        self.context
+            .iter()
+            .cloned()
+            .chain(self.sessions.iter().map(|(_, harness)| harness.clone()))
+            .chain(self.imports.iter().map(|one| one.harness.clone()))
+            .collect()
+    }
+}
+
 /// How many rows one page of a scan reads.
 const PAGE: i64 = 512;
 

@@ -544,7 +544,8 @@ fn mark_chosen(census: &Connection, chats: &BTreeSet<String>) {
              CREATE TEMP TABLE rc_pubs (p TEXT PRIMARY KEY);
              CREATE TEMP TABLE rc_facts (id INTEGER PRIMARY KEY);
              CREATE TEMP TABLE rc_blocks (id INTEGER PRIMARY KEY);
-             CREATE TEMP TABLE rc_fts (id INTEGER PRIMARY KEY);",
+             CREATE TEMP TABLE rc_fts (id INTEGER PRIMARY KEY);
+             CREATE TEMP TABLE rc_move_keys (key TEXT PRIMARY KEY);",
         )
         .unwrap();
     for chat in chats {
@@ -563,12 +564,25 @@ fn mark_chosen(census: &Connection, chats: &BTreeSet<String>) {
             census.execute(sql, []).unwrap();
         }
     }
+    if table_exists(census, "schema_migrations_meta") {
+        let records = super::move_records::MoveRecords::read(census).unwrap();
+        for chat in chats {
+            for key in records.keys(chat) {
+                census
+                    .execute("INSERT OR IGNORE INTO temp.rc_move_keys VALUES (?1)", [key])
+                    .unwrap();
+            }
+        }
+    }
 }
 
 /// How the chosen chats' rows of `table` are told apart in `context.db`,
 /// as the delete finds them; `None` when the table holds none of them.
 fn chosen_rows(table: &str) -> Option<String> {
     let chats = "session_id IN (SELECT s FROM temp.rc_sessions)";
+    if table == "schema_migrations_meta" {
+        return Some("key IN (SELECT key FROM temp.rc_move_keys)".into());
+    }
     if matches!(
         table,
         "message_history_fts_content" | "message_history_fts_docsize"
@@ -586,6 +600,18 @@ fn chosen_rows(table: &str) -> Option<String> {
         Scope::OfPublication => "publication_id IN (SELECT p FROM temp.rc_pubs)".into(),
         Scope::FactLink => "fact_id IN (SELECT id FROM temp.rc_facts) OR block_id IN (SELECT id FROM temp.rc_blocks)".into(),
     })
+}
+
+fn kept_install_receipts(conn: &Connection) -> u64 {
+    conn.query_row(
+        "SELECT count(*) FROM schema_migrations_meta
+         WHERE key >= 'agent_data_install:' AND key < 'agent_data_install;'
+         AND CASE WHEN json_valid(value) THEN json_extract(value, '$.state') = 'done'
+           AND json_extract(value, '$.session') IN (SELECT s FROM temp.rc_sessions) END",
+        [],
+        |row| crate::store::read_unsigned(row, 0),
+    )
+    .unwrap()
 }
 
 /// One table's rows: of the chosen chats, and of everything else.
@@ -2260,6 +2286,11 @@ async fn retire_rehearse_on_store_copies() {
     // After the delete: rows, and the sampled text in the files.
     let step = Instant::now();
     let context_after = census(&census_context, chosen_rows);
+    let kept = kept_install_receipts(&census_context);
+    let line =
+        format!("agent_data_install: cross-computer install receipts kept by design: {kept}");
+    say("4-check", started, &line);
+    summary.push(format!("step 4 {line}"));
     let sessions_after = census(&census_sessions, |table| {
         chosen_state(&census_sessions, table)
     });

@@ -280,7 +280,8 @@ async fn real_size_decisions_including_second_holder_look() {
         *host.events.lock().unwrap() = Some(Vec::new());
         let retire = Retire::new(nothing_listed(), std::sync::Arc::clone(&host));
         let started = Instant::now();
-        let (marked, waiting) = retire.mark_batches(checked, 0).await;
+        let records = retire.move_record_snapshot().await.unwrap();
+        let (marked, waiting) = retire.mark_batches(checked, 0, records).await;
         let phase = started.elapsed();
         assert!(!waiting);
         assert_eq!(marked.len(), count);

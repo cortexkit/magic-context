@@ -1,0 +1,308 @@
+//! Move metadata has no owner column. Recover ownership from the records,
+//! not by splitting keys: a chat id may itself contain a colon.
+
+use std::collections::{BTreeMap, HashMap};
+
+use rusqlite::{params, Connection};
+use serde_json::Value;
+
+use crate::move_in::{fence_key, rekey_progress_key, runner_progress_key};
+use crate::move_renumber;
+
+pub(crate) const FAMILIES: [&str; 4] = [
+    crate::move_in::FENCE_PREFIX,
+    crate::move_in::RUNNER_PROGRESS_PREFIX,
+    move_renumber::PROGRESS_PREFIX,
+    crate::move_in::REKEY_PROGRESS_PREFIX,
+];
+
+struct Candidate {
+    raw: String,
+    value: Value,
+    owner: Option<(String, bool)>,
+}
+
+struct Record {
+    key: String,
+    raw: String,
+    finished: bool,
+}
+
+/// A read made after the round closes its chats and before deleting them.
+/// The proof for a progress row and the fence it depends on are captured
+/// together, so both can be deleted in the same transaction.
+#[derive(Default)]
+pub(crate) struct MoveRecords {
+    by_chat: HashMap<String, Vec<Record>>,
+    unfinished: HashMap<String, Vec<String>>,
+    unowned: BTreeMap<&'static str, usize>,
+    pub(crate) saw_staging: bool,
+}
+
+impl MoveRecords {
+    pub(crate) fn read(conn: &Connection) -> rusqlite::Result<Self> {
+        // A single SQLite statement keeps the four indexed reads in the
+        // same snapshot, even when an offline move is committing elsewhere.
+        let mut stmt = conn.prepare_cached(
+            "SELECT key, value, 0 FROM schema_migrations_meta WHERE key >= ?1 AND key < ?2
+             UNION ALL SELECT key, value, 1 FROM schema_migrations_meta WHERE key >= ?3 AND key < ?4
+             UNION ALL SELECT key, value, 2 FROM schema_migrations_meta WHERE key >= ?5 AND key < ?6
+             UNION ALL SELECT key, value, 3 FROM schema_migrations_meta WHERE key >= ?7 AND key < ?8",
+        )?;
+        let bounds = FAMILIES.map(|prefix| {
+            let end = format!("{};", prefix.strip_suffix(':').expect("move key prefix"));
+            (prefix, end)
+        });
+        let mut candidates: [HashMap<String, Candidate>; 4] = Default::default();
+        let mut rows = stmt.query(rusqlite::params_from_iter(
+            bounds
+                .iter()
+                .flat_map(|(start, end)| [*start, end.as_str()]),
+        ))?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            let family = row.get::<_, u8>(2)? as usize;
+            let value: Value = serde_json::from_str(&raw).unwrap_or_default();
+            candidates[family].insert(
+                key,
+                Candidate {
+                    raw,
+                    value,
+                    owner: None,
+                },
+            );
+        }
+        let [fences, runner, renumber, rekey] = &mut candidates;
+        let mut snapshot = Self::default();
+        for (key, progress) in runner.iter() {
+            // Staging is scratch: it can be abandoned without moving a chat.
+            if progress.value["state"] == "applying" {
+                if let Some((_, id)) = pair(&progress.value["target"], "harness", "session") {
+                    snapshot.hold(id, key);
+                }
+            }
+        }
+        for (key, fence) in fences.iter_mut() {
+            let record = &fence.value;
+            let Some((to, target)) = pair(record, "harness", "session") else {
+                continue;
+            };
+            if record["version"] != 3
+                || !matches!(text(record, "state"), Some("moving" | "prepared" | "moved"))
+            {
+                continue;
+            }
+            let finished = record["state"] == "moved";
+            if record["source_runner_entries"] == true {
+                if let Some((from, source)) = pair(record, "source_harness", "source_session") {
+                    if *key == fence_key(from, source) {
+                        fence.owner = Some((source.to_owned(), finished));
+                        if let Some(progress) = runner.get_mut(&runner_progress_key(from, source)) {
+                            let destination = &progress.value["target"];
+                            if pair(destination, "harness", "session") == Some((to, target))
+                                && text(destination, "runner").is_some()
+                                && destination["runner"] == record["runner"]
+                            {
+                                // The fence has a view checksum, not the
+                                // transcript-list checksum held by progress.
+                                associate(progress, source, finished);
+                            }
+                        }
+                    }
+                }
+            }
+            if *key == fence_key(to, target) {
+                fence.owner = Some((target.to_owned(), finished));
+            }
+            if !finished && fence.owner.is_some() {
+                // A surviving provisional fence is enough to protect both
+                // names, including when a previous build omitted the index.
+                snapshot.hold(target, key);
+                if record["source_runner_entries"] == true {
+                    if let Some((_, source)) = pair(record, "source_harness", "source_session") {
+                        snapshot.hold(source, key);
+                    }
+                }
+            }
+        }
+        plugin_aliases(fences, renumber, rekey);
+        for (family, records) in FAMILIES.into_iter().zip(candidates) {
+            for (key, entry) in records {
+                snapshot.saw_staging |=
+                    family != crate::move_in::FENCE_PREFIX && entry.value["state"] == "staging";
+                if family != crate::move_in::FENCE_PREFIX && entry.value["state"] == "staging" {
+                    continue;
+                }
+                if let Some((chat, finished)) = entry.owner {
+                    snapshot.by_chat.entry(chat).or_default().push(Record {
+                        key,
+                        raw: entry.raw,
+                        finished,
+                    });
+                } else {
+                    *snapshot.unowned.entry(family).or_default() += 1;
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn hold(&mut self, chat: &str, key: &str) {
+        self.unfinished
+            .entry(chat.to_owned())
+            .or_default()
+            .push(key.to_owned());
+    }
+
+    pub(crate) fn unfinished_keys(&self, chat: &str) -> impl Iterator<Item = &str> {
+        self.unfinished
+            .get(chat)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+
+    pub(crate) fn unowned(&self) -> impl Iterator<Item = (&'static str, usize)> + '_ {
+        self.unowned.iter().map(|(family, count)| (*family, *count))
+    }
+
+    pub(crate) fn keys(&self, chat: &str) -> impl Iterator<Item = &str> {
+        self.by_chat
+            .get(chat)
+            .into_iter()
+            .flatten()
+            .map(|r| r.key.as_str())
+    }
+
+    pub(crate) fn remove(&self, tx: &Connection, chat: &str) -> Result<u64, String> {
+        let mut deleted = 0;
+        for record in self.by_chat.get(chat).into_iter().flatten() {
+            if !record.finished {
+                tracing::error!(key = %record.key, "ck-mc: retire: found an unfinished move record for a closed chat");
+                continue;
+            }
+            let changed = tx
+                .execute(
+                    "DELETE FROM schema_migrations_meta WHERE key = ?1 AND value = ?2",
+                    params![record.key, record.raw],
+                )
+                .map_err(|error| error.to_string())?;
+            if changed == 0
+                && tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key = ?1)",
+                        [&record.key],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(|error| error.to_string())?
+            {
+                // Retry from a fresh snapshot; do not remove a fence and
+                // leave behind the changed progress it proves, or vice versa.
+                return Err(format!(
+                    "move record {} changed during the delete",
+                    record.key
+                ));
+            }
+            deleted += changed as u64;
+        }
+        Ok(deleted)
+    }
+}
+
+/// A pre-start plan holds no chat. Once the source id is closed, retire can
+/// remove its scratch before deleting the rows that identify its harnesses.
+pub(crate) fn remove_staging(
+    conn: &mut Connection,
+    chat: &str,
+    harnesses: &std::collections::BTreeSet<String>,
+) -> Result<u64, String> {
+    let mut keys = vec![(rekey_progress_key(chat), None)];
+    for harness in harnesses {
+        keys.push((
+            runner_progress_key(harness, chat),
+            Some(fence_key(harness, chat)),
+        ));
+        keys.push((move_renumber::record_key(harness, chat), None));
+    }
+    let mut removed = 0;
+    for (key, fence) in keys {
+        if let Some(record) =
+            crate::move_batches::record(conn, &key)?.filter(|v| v["state"] == "staging")
+        {
+            if let Some(fence) = fence {
+                if crate::move_batches::record(conn, &fence)?.is_some_and(|fence| {
+                    matches!(text(&fence, "state"), Some("moving" | "prepared"))
+                }) {
+                    continue;
+                }
+            }
+            removed += crate::move_batches::discard_staging(conn, &key, Some(&record))?;
+        }
+    }
+    Ok(removed)
+}
+
+fn text<'a>(record: &'a Value, field: &str) -> Option<&'a str> {
+    record[field].as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn pair<'a>(record: &'a Value, a: &str, b: &str) -> Option<(&'a str, &'a str)> {
+    Some((text(record, a)?, text(record, b)?))
+}
+
+fn associate(record: &mut Candidate, chat: &str, at_final_fence: bool) {
+    if let Some(state) = text(&record.value, "state") {
+        if matches!(state, "done" | "staging" | "applying") {
+            record.owner = Some((chat.to_owned(), at_final_fence && state == "done"));
+        }
+    }
+}
+
+fn plugin_aliases(
+    fences: &mut HashMap<String, Candidate>,
+    renumber: &mut HashMap<String, Candidate>,
+    rekey: &mut HashMap<String, Candidate>,
+) {
+    // The full remainder of a rekey key is the id. Unlike the harness-keyed
+    // families it has no delimiter between two variable fields.
+    for (key, record) in rekey.iter_mut() {
+        let Some(chat) = key.strip_prefix(crate::move_in::REKEY_PROGRESS_PREFIX) else {
+            continue;
+        };
+        let Some((from, to)) = pair(&record.value, "from", "to") else {
+            continue;
+        };
+        if chat.trim().is_empty() || from == to || *key != rekey_progress_key(chat) {
+            continue;
+        }
+        let alias_key = fence_key(from, chat);
+        let progress_key = move_renumber::record_key(from, chat);
+        let alias =
+            (record.value["state"] == "done").then_some((alias_key, progress_key, to.to_owned()));
+        associate(record, chat, true);
+        let Some((alias_key, progress_key, to)) = alias else {
+            continue;
+        };
+        if let Some(alias) = fences.get_mut(&alias_key) {
+            let record = &alias.value;
+            if record["version"] == 3
+                && record["state"] == "moved"
+                && record["source_runner_entries"] != true
+                && pair(record, "harness", "session") == Some((to.as_str(), chat))
+            {
+                alias.owner = Some((chat.to_owned(), true));
+            }
+        }
+        if let Some(progress) = renumber.get_mut(&progress_key) {
+            if progress.value.get("state").is_none() && text(&progress.value, "checksum").is_some()
+            {
+                // Before batched plans a checksum was written atomically
+                // with renumbering, so its existence means it finished.
+                progress.owner = Some((chat.to_owned(), true));
+            } else {
+                associate(progress, chat, true);
+            }
+        }
+    }
+}

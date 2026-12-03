@@ -19,14 +19,21 @@ thread_local! {
     pub(super) static BEFORE_RUNNER_STATE_SAVE: RefCell<Option<MoveHook>> = const { RefCell::new(None) };
 }
 
-const PROGRESS_PREFIX: &str = "mode3_runner_move:";
+pub(crate) const PROGRESS_PREFIX: &str = "mode3_runner_move:";
+
+#[cfg(test)]
+pub(super) fn before_final_fence() {
+    if let Some(hook) = BEFORE_FINAL_FENCE.with_borrow_mut(Option::take) {
+        hook();
+    }
+}
 pub(super) const TRIGGER_METADATA: &[&str] = &[
     "compartment_history_versions",
     "session_meta",
     "session_meta_collection_revisions",
 ];
 
-pub(super) fn progress_key(harness: &str, session: &str) -> String {
+pub(crate) fn progress_key(harness: &str, session: &str) -> String {
     format!("{PROGRESS_PREFIX}{harness}:{session}")
 }
 
@@ -86,6 +93,40 @@ impl<'a> RunnerMove<'a> {
                 (&target.harness, &target.session),
             ],
         )
+    }
+
+    /// An older mover could commit both provisional fences before it knew
+    /// about the retire index. Register such a move before replay resumes.
+    fn adopt_retire_index(&self, conn: &mut Connection) -> Result<(), String> {
+        use crate::retire::rows;
+
+        let ids = self.retire_ids();
+        for id in &ids {
+            if !rows::unfinished_plans(conn, id)
+                .map_err(|error| error.to_string())?
+                .contains(&self.progress_key)
+            {
+                return move_batches::transaction(conn, "runner/retire_hold", |tx| {
+                    // Another mover may have finalized since the read.
+                    if self.moving(tx)?.is_some() {
+                        rows::name_plan(tx, &ids, &self.progress_key)
+                            .map_err(|error| error.to_string())?;
+                        rows::bump_plan_epoch(tx).map_err(|error| error.to_string())?;
+                    }
+                    Ok(())
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn retire_ids(&self) -> Vec<String> {
+        let mut ids = vec![self.session_id.to_owned()];
+        let target = &self.request.session.session;
+        if target != self.session_id {
+            ids.push(target.clone());
+        }
+        ids
     }
 
     fn finished_reply(&self, conn: &Connection, store: &Store) -> Result<Option<Moved>, String> {
@@ -496,6 +537,7 @@ fn run(
                     return Ok((Some(reply), None));
                 }
                 if guarded {
+                    movement.adopt_retire_index(conn)?;
                     move_batches::resume_guarded(conn, &movement.progress_key)?;
                 } else {
                     move_batches::resume(conn, &movement.progress_key)?;
@@ -621,9 +663,7 @@ fn run(
     #[cfg(test)]
     super::tests::after_commit("runner/state_save")?;
     #[cfg(test)]
-    if let Some(hook) = BEFORE_FINAL_FENCE.with_borrow_mut(Option::take) {
-        hook();
-    }
+    before_final_fence();
     let mut fence = json!({
         "version": 3, "session": target.session, "harness": target.harness,
         "runner": target.runner, "state": "moved", "source_runner_entries": true,
@@ -687,10 +727,7 @@ fn run(
                     return Ok((late, false));
                 }
             }
-            let mut ids = vec![session_id.to_owned()];
-            if target.session != session_id {
-                ids.push(target.session.clone());
-            }
+            let ids = movement.retire_ids();
             if request.changes_name() {
                 for id in &ids {
                     if crate::retire::rows::closed_chat(tx, id).map_err(|error| error.to_string())? {

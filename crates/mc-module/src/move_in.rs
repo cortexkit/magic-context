@@ -224,9 +224,17 @@ fn not_summarized(session: &str, reaches: Option<&str>, request: &MoveRequest) -
 }
 
 pub(crate) const FENCE_PREFIX: &str = "mode3_move:";
+pub(crate) const REKEY_PROGRESS_PREFIX: &str = "mode3_rekey:";
+pub(crate) use runner::{
+    progress_key as runner_progress_key, PROGRESS_PREFIX as RUNNER_PROGRESS_PREFIX,
+};
 
 pub fn fence_key(harness: &str, session: &str) -> String {
     format!("{FENCE_PREFIX}{harness}:{session}")
+}
+
+pub(crate) fn rekey_progress_key(session: &str) -> String {
+    format!("{REKEY_PROGRESS_PREFIX}{session}")
 }
 
 /// Return the stored tag floor and row count for one harness and session.
@@ -408,6 +416,8 @@ pub fn move_in(
         "view_checksum": view.checksum,
         "moved_at": request.now,
     });
+    #[cfg(test)]
+    runner::before_final_fence();
     let fenced = db.with_connection(|conn| {
         verify_source_unchanged(conn, &key.session, source, &key.harness)?;
         crate::move_batches::transaction(conn, "fence", |tx| {
@@ -473,7 +483,7 @@ pub(super) fn take_back_if_retired<T>(
 /// tables. A mixed source/destination table is a conflict unless a durable
 /// plan proves that the split belongs to an interrupted move.
 fn rekey(conn: &mut Connection, session: &str, from: &str, to: &str) -> Result<(), String> {
-    let key = format!("mode3_rekey:{session}");
+    let key = rekey_progress_key(session);
     if let Some(record) = crate::move_batches::record(conn, &key)? {
         if record["from"] != from || record["to"] != to {
             return Err(format!(

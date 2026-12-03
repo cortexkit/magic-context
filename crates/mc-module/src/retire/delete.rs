@@ -18,11 +18,15 @@
 //! retired agent's ([`super::decide`]). Only the tables in
 //! [`super::tables`] are touched.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension};
 
-use super::tables::{Scope, DELETED};
+use super::{
+    move_records::MoveRecords,
+    tables::{Scope, DELETED},
+};
 use crate::move_batches::{harness_rows, message_rows, quoted, write_window_open, Writer};
 
 /// What one session's deletion removed from `context.db`.
@@ -94,13 +98,50 @@ struct Step {
 /// store's file, where the chat's text could otherwise be read back after
 /// it is gone. The setting is restored to what it was afterwards, also when
 /// the delete fails.
+#[cfg(test)]
 pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Removed, String> {
+    let records = MoveRecords::read(conn).map_err(|error| error.to_string())?;
+    delete_with_move_records(conn, target, &records)
+}
+
+#[cfg(test)]
+pub(crate) fn delete_with_move_records(
+    conn: &mut Connection,
+    target: Target,
+    records: &MoveRecords,
+) -> Result<Removed, String> {
+    let mut harnesses = BTreeSet::new();
+    if records.saw_staging {
+        for table in super::holders::harness_tables(conn).map_err(|error| error.to_string())? {
+            harnesses.extend(
+                super::holders::table_harnesses(conn, &table, target.session)
+                    .map_err(|error| error.to_string())?,
+            );
+        }
+    }
+    delete_with_harnesses(conn, target, records, harnesses)
+}
+
+pub(crate) fn delete_with_harnesses(
+    conn: &mut Connection,
+    target: Target,
+    records: &MoveRecords,
+    mut harnesses: BTreeSet<String>,
+) -> Result<Removed, String> {
     let before: i64 = conn
         .pragma_query_value(None, "secure_delete", |row| row.get(0))
         .map_err(|e| e.to_string())?;
     conn.pragma_update(None, "secure_delete", 1)
         .map_err(|e| e.to_string())?;
-    let deleted = delete_overwriting(conn, target);
+    let deleted = (|| {
+        harnesses.extend(
+            super::rows::stamps(conn, target.session)
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(|(_, harness, _)| harness),
+        );
+        delete_overwriting(conn, target, records, &harnesses)
+    })();
     let restored = conn
         .pragma_update(None, "secure_delete", before)
         .map_err(|e| e.to_string());
@@ -110,7 +151,12 @@ pub(crate) fn delete_session(conn: &mut Connection, target: Target) -> Result<Re
 }
 
 /// [`delete_session`]'s work, with `secure_delete` already on.
-fn delete_overwriting(conn: &mut Connection, target: Target) -> Result<Removed, String> {
+fn delete_overwriting(
+    conn: &mut Connection,
+    target: Target,
+    records: &MoveRecords,
+    harnesses: &BTreeSet<String>,
+) -> Result<Removed, String> {
     let session = target.session;
     // An empty id is what observations copied from another computer carry;
     // it never names a chat of this one.
@@ -119,6 +165,7 @@ fn delete_overwriting(conn: &mut Connection, target: Target) -> Result<Removed, 
     }
     let steps = steps(conn)?;
     let mut removed = Removed::default();
+    removed.rows += super::move_records::remove_staging(conn, session, harnesses)?;
     {
         // Save which facts, items and shared observations are the chat's
         // before any of them goes, so their copies can be found after (see
@@ -313,6 +360,18 @@ fn delete_overwriting(conn: &mut Connection, target: Target) -> Result<Removed, 
         .map_err(|error| format!("recording clause evidence: {error}"))?;
         super::scrub::forget(conn, session)
             .map_err(|error| format!("forgetting the session's fact ids: {error}"))?;
+    }
+    if records.keys(session).next().is_some() {
+        // Delete the chat's metadata last. Remove each proof and the move
+        // records it identifies together so a restart never loses the proof.
+        let phase = "retire/move_records";
+        let mut writer = Writer::new(conn)?;
+        let rows = writer.grouped(phase, |tx| {
+            records.remove(tx, session).map(|rows| rows as usize)
+        })? as u64;
+        removed.held(phase, writer.last_held(), rows, true);
+        removed.rows += rows;
+        writer.finish()?;
     }
     Ok(removed)
 }

@@ -298,6 +298,23 @@ fn retire_left_stored(
     }
     retire_refs(conn, findings)?;
     retire_list_member(conn, findings)?;
+    let moves = crate::retire::move_records::MoveRecords::read(conn)?;
+    let unowned: Vec<_> = moves.unowned().collect();
+    if !unowned.is_empty() {
+        let total: usize = unowned.iter().map(|(_, n)| n).sum();
+        let mut details = vec![count("count", total as u64)];
+        details.extend(
+            unowned
+                .into_iter()
+                .map(|(family, n)| count(family.trim_end_matches(':'), n as u64)),
+        );
+        findings.push(finding(
+            "retire.unowned_move_records",
+            Severity::Warning,
+            "Move records that name no owner were left stored.",
+            details,
+        ));
+    }
     let parked: u64 = conn.query_row(
         "SELECT COUNT(*) FROM retire_chats WHERE state = 'parked'",
         [],
@@ -341,7 +358,12 @@ fn retire_left_stored(
                 .collect::<rusqlite::Result<_>>()?;
             let mut plans = std::collections::BTreeSet::new();
             for session in sessions {
-                plans.extend(crate::retire::rows::unfinished_plans(conn, &session)?);
+                let indexed = crate::retire::rows::unfinished_plans(conn, &session)?;
+                if indexed.is_empty() {
+                    plans.extend(moves.unfinished_keys(&session).map(str::to_owned));
+                } else {
+                    plans.extend(indexed);
+                }
             }
             plans
         } else {

@@ -297,10 +297,15 @@ fn guard_check(tx: &Connection, guarded: &[String]) -> Result<(), String> {
     if !retire_bookkeeping() {
         return Ok(());
     }
-    for session in guarded {
-        check_retire_closed(tx, session)?;
-    }
+    check_retire_ids(tx, guarded)?;
     crate::retire::rows::bump_plan_epoch(tx).map_err(|e| e.to_string())
+}
+
+fn check_retire_ids(conn: &Connection, guarded: &[String]) -> Result<(), String> {
+    for session in guarded {
+        check_retire_closed(conn, session)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn check_retire_closed(conn: &Connection, session: &str) -> Result<(), String> {
@@ -479,6 +484,7 @@ impl Plan {
         let mut writer = checkpoints::Writer::new(conn)?;
         writer.transaction("stage/start", |tx| {
             if activate.is_some() {
+                check_retire_ids(tx, &guarded)?;
                 if crate::move_batches::record(tx, key)?.is_some() {
                     return Err("move_plan_changed: another mover is using this plan key".into());
                 }
@@ -513,11 +519,16 @@ impl Plan {
                 }
                 pending.push_back((index, body));
             }
-            staged += writer.grouped("stage/batch", |tx| {
-                if activate.is_some()
-                    && crate::move_batches::record(tx, key)?.as_ref() != Some(&record)
-                {
-                    return Err("move_plan_changed: another mover replaced this staged plan".into());
+            let result = writer.grouped("stage/batch", |tx| {
+                if activate.is_some() {
+                    // This scratch can include chat text even though the
+                    // move has not started. A retire can still win here.
+                    check_retire_ids(tx, &guarded)?;
+                    if crate::move_batches::record(tx, key)?.as_ref() != Some(&record) {
+                        return Err(
+                            "move_plan_changed: another mover replaced this staged plan".into()
+                        );
+                    }
                 }
                 let started = std::time::Instant::now();
                 let mut count = 0;
@@ -533,7 +544,17 @@ impl Plan {
                     count += 1;
                 }
                 Ok(count)
-            })?;
+            });
+            match result {
+                Ok(count) => staged += count,
+                Err(error) => {
+                    if activate.is_some() && error.starts_with("session_retired:") {
+                        drop(writer);
+                        discard_retired_staging(conn, key, &record)?;
+                    }
+                    return Err(error);
+                }
+            }
         }
         let staged_record = record.clone();
         record["state"] = "applying".into();
@@ -570,7 +591,11 @@ impl Plan {
         if let Err(error) = activated {
             drop(writer);
             if activate.is_some() {
-                discard_staging(conn, key, Some(&staged_record))?;
+                if error.starts_with("session_retired:") {
+                    discard_retired_staging(conn, key, &staged_record)?;
+                } else {
+                    discard_staging(conn, key, Some(&staged_record))?;
+                }
             }
             return Err(error);
         }
@@ -579,6 +604,19 @@ impl Plan {
         replay(conn, key, activate.is_none())?;
         Ok(())
     }
+}
+
+fn discard_retired_staging(conn: &mut Connection, key: &str, record: &Value) -> Result<(), String> {
+    let before: i64 = conn
+        .pragma_query_value(None, "secure_delete", |row| row.get(0))
+        .map_err(|error| error.to_string())?;
+    conn.pragma_update(None, "secure_delete", 1)
+        .map_err(|error| error.to_string())?;
+    let discarded = discard_staging(conn, key, Some(record));
+    let restored = conn
+        .pragma_update(None, "secure_delete", before)
+        .map_err(|error| error.to_string());
+    discarded.map(|_| ()).and(restored)
 }
 
 type Activate<'a> = dyn Fn(&Connection) -> Result<(), String> + 'a;
@@ -633,30 +671,37 @@ pub(crate) fn discard_staging(
     conn: &mut Connection,
     key: &str,
     expected: Option<&Value>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let Some(prior) = record(conn, key)?.filter(|prior| prior["state"] == "staging") else {
-        return Ok(());
+        return Ok(0);
     };
     if expected.is_some_and(|expected| expected != &prior) {
-        return Ok(());
+        return Ok(0);
     }
     let start = batch_key(key, 0);
-    let end = batch_key(key, prior["batches"].as_u64().unwrap_or(0) as usize);
+    // The width disambiguates a progress key that is the prefix of another
+    // chat's progress key, even when the longer chat id contains colons.
+    let end = format!("{}:", &start[..start.len() - 8]);
+    let mut total = 0;
     loop {
-        let more = transaction(conn, "stage/discard", |tx| {
+        let (more, removed) = transaction(conn, "stage/discard", |tx| {
             if record(tx, key)?.as_ref() != Some(&prior) {
-                return Ok(false);
+                return Ok((false, 0));
             }
             let deleted = tx.execute("DELETE FROM schema_migrations_meta WHERE key IN (
-                SELECT key FROM schema_migrations_meta WHERE key>=?1 AND key<?2 AND length(key)=length(?1) ORDER BY key LIMIT 32)",params![start,end]).map_err(|error| error.to_string())?;
+                SELECT key FROM schema_migrations_meta WHERE key>=?1 AND key<?2 AND length(key)=length(?1)
+                AND substr(key,-8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' ORDER BY key LIMIT 32)",params![start,end]).map_err(|error| error.to_string())?;
             if deleted == 0 {
-                tx.execute("DELETE FROM schema_migrations_meta WHERE key=?1", [key])
-                    .map_err(|error| error.to_string())?;
+                return tx
+                    .execute("DELETE FROM schema_migrations_meta WHERE key=?1", [key])
+                    .map(|done| (false, done))
+                    .map_err(|error| error.to_string());
             }
-            Ok(deleted != 0)
+            Ok((true, deleted))
         })?;
+        total += removed as u64;
         if !more {
-            return Ok(());
+            return Ok(total);
         }
     }
 }

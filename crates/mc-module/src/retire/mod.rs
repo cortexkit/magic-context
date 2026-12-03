@@ -20,6 +20,7 @@ pub(crate) mod delete;
 pub(crate) mod fence;
 pub(crate) mod holders;
 pub(crate) mod listing;
+pub(crate) mod move_records;
 pub(crate) mod rescore;
 pub(crate) mod round;
 pub(crate) mod rows;
@@ -36,7 +37,7 @@ pub(crate) mod tests;
 #[path = "rehearsal_tests.rs"]
 mod rehearsal_tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -454,6 +455,7 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
             }
         };
         let now = tokio::time::Instant::now();
+        let mut move_records = None;
         let mut finished = false;
         for (session, agent) in deleting {
             let due = self
@@ -466,7 +468,14 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
                 self.wake_at(due);
                 continue;
             }
-            finished |= self.finish_counting(&agent, &session).await.is_ok();
+            if move_records.is_none() {
+                move_records = Some(self.move_record_snapshot().await);
+            }
+            let records = move_records.as_ref().expect("there is a delete to retry");
+            finished |= self
+                .finish_counting(&agent, &session, records)
+                .await
+                .is_ok();
         }
         if finished {
             self.reset_logs().await;
@@ -524,8 +533,27 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         self: &Arc<Self>,
         agent: &str,
         session: &str,
+        move_records: &Result<Arc<move_records::MoveRecords>, String>,
     ) -> Result<(), String> {
-        let Err(error) = self.finish(agent, session).await else {
+        self.finish_counting_with_harnesses(agent, session, move_records, None)
+            .await
+    }
+
+    pub(crate) async fn finish_counting_with_harnesses(
+        self: &Arc<Self>,
+        agent: &str,
+        session: &str,
+        move_records: &Result<Arc<move_records::MoveRecords>, String>,
+        harnesses: Option<BTreeSet<String>>,
+    ) -> Result<(), String> {
+        let finished = match move_records {
+            Ok(records) => {
+                self.finish(agent, session, Arc::clone(records), harnesses)
+                    .await
+            }
+            Err(error) => Err(error.clone()),
+        };
+        let Err(error) = finished else {
             self.next_attempt
                 .lock()
                 .expect("retire attempts")
@@ -571,6 +599,17 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         Err(error)
     }
 
+    pub(crate) async fn move_record_snapshot(
+        &self,
+    ) -> Result<Arc<move_records::MoveRecords>, String> {
+        on_writer(&self.host, |conn| {
+            move_records::MoveRecords::read(conn)
+                .map(Arc::new)
+                .map_err(|error| format!("reading move metadata before deleting chats: {error}"))
+        })
+        .await
+    }
+
     /// Delete chat id `session` of retired agent `agent` alone, as a round
     /// deletes the chats it decided ([`deciding`]), without the round's look
     /// for other holders: hold it, drain its running work, then decide it in
@@ -593,7 +632,8 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         };
         if let Some((state, _)) = decided {
             if state == "deleting" {
-                self.finish_counting(agent, session).await?;
+                self.finish_counting(agent, session, &self.move_record_snapshot().await)
+                    .await?;
                 self.reset_logs().await;
                 return Ok(Done::Deleted);
             }
@@ -643,7 +683,8 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
         match done {
             Done::Deleted => {
                 self.host.hold(session, Retired::Deleting);
-                self.finish_counting(agent, session).await?;
+                self.finish_counting(agent, session, &self.move_record_snapshot().await)
+                    .await?;
                 self.reset_logs().await;
             }
             Done::LeftStored(reason) => {
@@ -658,19 +699,34 @@ impl<L: listing::RetiredChats, H: Host> Retire<L, H> {
     /// Delete chat id `session`, already `deleting`, whole: its `context.db`
     /// rows, then its state in `sessions.db` under every runner and harness,
     /// then mark it `deleted`. Every step can run again.
-    async fn finish(self: &Arc<Self>, agent: &str, session: &str) -> Result<(), String> {
+    async fn finish(
+        self: &Arc<Self>,
+        agent: &str,
+        session: &str,
+        move_records: Arc<move_records::MoveRecords>,
+        harnesses: Option<BTreeSet<String>>,
+    ) -> Result<(), String> {
         let started = Instant::now();
         self.host.hold(session, Retired::Deleting);
         self.host.stop(session).await;
+        let harnesses = match harnesses {
+            Some(harnesses) => harnesses,
+            // On retry the original decision is durable. A staging writer
+            // can no longer introduce scratch for this closed id.
+            None if move_records.saw_staging => self.holders(session, &[]).await?.harnesses(),
+            None => BTreeSet::new(),
+        };
         let removed = {
             let (session, agent) = (session.to_owned(), agent.to_owned());
             on_writer(&self.host, move |conn| {
-                delete::delete_session(
+                delete::delete_with_harnesses(
                     conn,
                     delete::Target {
                         session: &session,
                         agent: &agent,
                     },
+                    &move_records,
+                    harnesses,
                 )
             })
             .await?

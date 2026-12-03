@@ -70,6 +70,7 @@ pub(super) struct Marked {
     session: String,
     agent: String,
     done: Done,
+    harnesses: BTreeSet<String>,
 }
 
 /// Decide `chats` in one transaction: each is left stored when a store is
@@ -80,12 +81,26 @@ pub(super) struct Marked {
 /// id in the store, and its Engram discards are recorded. When `epoch` is
 /// given and plans wrote since it was read, nothing is decided (every chat
 /// comes back [`Done::Later`]).
+#[cfg(test)]
 pub(crate) fn mark(
     conn: &mut Connection,
     chats: Vec<ToMark>,
     sessions_unknown: &[String],
     epoch: Option<i64>,
     now: i64,
+) -> Result<Vec<(String, Done)>, String> {
+    let records =
+        super::move_records::MoveRecords::read(conn).map_err(|error| error.to_string())?;
+    mark_with_move_records(conn, chats, sessions_unknown, epoch, now, &records)
+}
+
+fn mark_with_move_records(
+    conn: &mut Connection,
+    chats: Vec<ToMark>,
+    sessions_unknown: &[String],
+    epoch: Option<i64>,
+    now: i64,
+    move_records: &super::move_records::MoveRecords,
 ) -> Result<Vec<(String, Done)>, String> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -110,6 +125,7 @@ pub(crate) fn mark(
         } else if !rows::unfinished_plans(&tx, &chat.session)
             .map_err(|e| e.to_string())?
             .is_empty()
+            || move_records.unfinished_keys(&chat.session).next().is_some()
         {
             Some(MOVE_UNFINISHED)
         } else if records
@@ -289,24 +305,65 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         if checked.is_empty() {
             return waiting;
         }
+        // A previous build could start a move without adding it to the
+        // retire index. Scan the move families before deciding any chat not
+        // already held by the index; the decision rechecks the plan epoch.
+        let ids: Vec<_> = checked
+            .iter()
+            .map(|(chat, _)| chat.session.clone())
+            .collect();
+        let records = match on_writer(&self.host, move |conn| {
+            for id in ids {
+                if rows::unfinished_plans(conn, &id)
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+                {
+                    return super::move_records::MoveRecords::read(conn)
+                        .map(Arc::new)
+                        .map_err(|error| error.to_string());
+                }
+            }
+            Ok(Arc::default())
+        })
+        .await
+        {
+            Ok(records) => records,
+            Err(error) => {
+                for (chat, _) in checked {
+                    self.host.release(&chat.session);
+                }
+                tracing::warn!(%error, "ck-mc: retire: reading move records failed before a decision; the chats are decided at a later check");
+                return true;
+            }
+        };
         // 4. Re-read what could have changed since the look began, then
         // decide them in bounded transactions before starting any deletes.
-        let (marked, deferred) = self.mark_batches(checked, epoch).await;
+        let (marked, deferred) = self
+            .mark_batches(checked, epoch, Arc::clone(&records))
+            .await;
         waiting |= deferred;
         // Every chat to delete is now closed in the Gate and in the store.
         // 5. Delete them, one by one.
+        if !marked.iter().any(|chat| chat.done == Done::Deleted) {
+            return waiting;
+        }
+        let move_records = Ok(records);
         let mut finished = false;
         for Marked {
             session,
             agent,
             done,
+            harnesses,
         } in marked
         {
             if done != Done::Deleted {
                 continue;
             }
             self.forget_sighting(&session);
-            match self.finish_counting(&agent, &session).await {
+            match self
+                .finish_counting_with_harnesses(&agent, &session, &move_records, Some(harnesses))
+                .await
+            {
                 Ok(()) => finished = true,
                 Err(error) => {
                     tracing::warn!(agent = %agent, session = %session, %error, "ck-mc: retire: a retired agent's chat could not be deleted to the end; it is finished at a later check");
@@ -326,6 +383,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         &self,
         checked: Vec<(Due, Holders)>,
         epoch: i64,
+        move_records: Arc<super::move_records::MoveRecords>,
     ) -> (Vec<Marked>, bool) {
         let mut waiting = false;
         let mut pending = checked.into_iter();
@@ -360,7 +418,11 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                 if !self.covered(&chat, &holders).await {
                     continue;
                 }
-                agents.push((chat.session.clone(), chat.agent.clone()));
+                agents.push((
+                    chat.session.clone(),
+                    chat.agent.clone(),
+                    holders.harnesses(),
+                ));
                 marking.push(ToMark {
                     session: chat.session,
                     agent: chat.agent,
@@ -375,8 +437,16 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                 continue;
             }
             let now = super::now_ms();
+            let batch_moves = Arc::clone(&move_records);
             let result = on_writer(&self.host, move |conn| {
-                mark(conn, marking, &sessions_unknown, Some(epoch), now)
+                mark_with_move_records(
+                    conn,
+                    marking,
+                    &sessions_unknown,
+                    Some(epoch),
+                    now,
+                    &batch_moves,
+                )
             })
             .await;
             let batch = match result {
@@ -389,12 +459,12 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             };
             let Some(batch) = batch else {
                 waiting = true;
-                for (session, _) in agents {
+                for (session, _, _) in agents {
                     self.host.release(&session);
                 }
                 break;
             };
-            for ((session, done), (_, agent)) in batch.into_iter().zip(agents) {
+            for ((session, done), (_, agent, harnesses)) in batch.into_iter().zip(agents) {
                 match done {
                     Done::Deleted => self.host.hold(&session, Retired::Deleting),
                     Done::LeftStored(reason) => {
@@ -408,6 +478,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                     session,
                     agent,
                     done,
+                    harnesses,
                 });
             }
         }
