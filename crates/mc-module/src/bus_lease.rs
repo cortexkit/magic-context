@@ -16,6 +16,7 @@ const UNKNOWN_GRACE: Duration = Duration::from_secs(120);
 #[derive(Default)]
 struct Auth {
     nats_refused_at: Option<Instant>,
+    disconnected_at: Option<Instant>,
     sign_error: Option<CredentialError>,
     sign_reported: bool,
     signed: bool,
@@ -139,6 +140,22 @@ impl LocalLease {
 
     pub(super) fn nats_refused_at(&self) -> Option<Instant> {
         self.auth.lock().unwrap().nats_refused_at
+    }
+
+    pub(super) fn record_connected(&self) {
+        self.auth.lock().unwrap().disconnected_at = None;
+    }
+
+    pub(super) fn record_disconnected(&self) {
+        self.auth
+            .lock()
+            .unwrap()
+            .disconnected_at
+            .get_or_insert_with(Instant::now);
+    }
+
+    pub(super) fn disconnected_at(&self) -> Option<Instant> {
+        self.auth.lock().unwrap().disconnected_at
     }
 
     pub(super) fn key_refused(&self) -> bool {
@@ -273,9 +290,6 @@ impl LeaseOwner {
                 .filter(|error| refusal_class(error) == Some(RefusalClass::Fresh))
             {
                 self.observe(&error, CredentialCall::Sign);
-                if let Some(terminal) = &mut self.terminal {
-                    terminal.retry_at = Instant::now();
-                }
             }
         }
         let retry = match self.terminal_retry() {
@@ -302,9 +316,14 @@ impl LeaseOwner {
         if self.issue.is_some() {
             self.check_issue_pause()?;
         }
-        let route = match &self.lease {
-            Some(lease) => lease.route.clone(),
-            None => provider.await?,
+        let (route, mut booked_issue) = match &self.lease {
+            Some(lease) => (lease.route.clone(), None),
+            None => {
+                // Route setup and the issue RPC are one startup attempt. A
+                // failed or cancelled route setup still spaces the next one.
+                let booked = self.reserve_issue()?;
+                (provider.await?, Some(booked))
+            }
         };
         let mut issued = false;
         loop {
@@ -316,7 +335,11 @@ impl LeaseOwner {
                     self.abandon_fallback();
                     return Ok(None);
                 }
-                let new = self.issue_key(&route).await?;
+                let started = match booked_issue.take() {
+                    Some(started) => started,
+                    None => self.reserve_issue()?,
+                };
+                let new = self.issue_key(&route, started).await?;
                 issued = true;
                 new
             } else {
@@ -363,7 +386,7 @@ impl LeaseOwner {
                         self.answer(Some("nats_refused_renewed_credential"));
                     }
                     self.consider_fallback();
-                    if self.issue.is_none() || self.terminal.is_some() {
+                    if self.issue.is_none() {
                         let keep = status == SocketStatus::Usable && !issued;
                         if keep {
                             warn_kept_socket(
@@ -472,6 +495,7 @@ impl LeaseOwner {
                 self.answer(None);
                 if let Some(terminal) = &mut self.terminal {
                     terminal.call = CredentialCall::Issue;
+                    terminal.retry_at = Instant::now();
                 }
             }
             Some(RefusalClass::Terminal) => self.defer_terminal(error, call),
@@ -589,15 +613,20 @@ impl LeaseOwner {
         Ok(())
     }
 
-    async fn issue_key(
-        &mut self,
-        route: &Arc<dyn CredentialProvider>,
-    ) -> Result<Arc<LocalLease>, String> {
+    fn reserve_issue(&mut self) -> Result<Instant, String> {
         self.check_issue_pause()?;
         let now = Instant::now();
         let pause = self.issue_pause.max(FIRST_ISSUE_PAUSE);
         self.issue_pause = (pause * 2).min(MAX_ISSUE_PAUSE);
         self.next_issue = Some(now + pause);
+        Ok(now)
+    }
+
+    async fn issue_key(
+        &mut self,
+        route: &Arc<dyn CredentialProvider>,
+        started: Instant,
+    ) -> Result<Arc<LocalLease>, String> {
         let fallback =
             matches!(self.issue, Some(Issue::Unclassified(_))) && self.terminal.is_none();
         if let Some(Issue::Unclassified(reason)) = self.issue.as_ref().filter(|_| fallback) {
@@ -613,7 +642,7 @@ impl LeaseOwner {
         {
             // Only a reply uses the fallback interval. A transport failure
             // leaves the ordinary issue pause reserved before the RPC.
-            self.next_fallback = Some(now + UNKNOWN_GRACE);
+            self.next_fallback = Some(started + UNKNOWN_GRACE);
             self.next_issue = self.next_fallback;
         }
         match answer {

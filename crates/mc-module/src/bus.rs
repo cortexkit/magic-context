@@ -493,6 +493,16 @@ async fn connect_with_signer(
         None,
         move |event| {
             let refused = match event {
+                NatsConnectionEvent::Event(async_nats::Event::Connected) => {
+                    observed.record_connected();
+                    false
+                }
+                NatsConnectionEvent::Event(
+                    async_nats::Event::Disconnected | async_nats::Event::Closed,
+                ) => {
+                    observed.record_disconnected();
+                    false
+                }
                 NatsConnectionEvent::Event(async_nats::Event::ServerError(error)) => {
                     nats_refused(error)
                 }
@@ -1129,7 +1139,8 @@ impl Bus {
             }
             if connected {
                 let active = session.as_ref().expect("opened session");
-                self.reachability.install(active.connection.as_ref());
+                self.reachability
+                    .install(active.connection.as_ref(), active.lease.as_ref());
                 let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
                 let continuity = if handoff {
                     self.continuity.load(Ordering::Relaxed)
@@ -1158,7 +1169,7 @@ impl Bus {
             Err(error) => {
                 // Advertise the outage without throwing away the installed
                 // session or its key. A later caller retries the same handoff.
-                self.reachability.discard();
+                self.reachability.unpublish();
                 self.current.send_replace(None);
                 Err(error)
             }

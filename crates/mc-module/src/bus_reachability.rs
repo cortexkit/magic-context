@@ -4,6 +4,8 @@ use std::time::Duration;
 use cortexkit_bus_nats::{NatsConnection, NatsConnectionState};
 use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
+use super::LocalLease;
+
 const DEGRADE_AFTER: Duration = Duration::from_secs(60);
 
 /// The health hook can sample the installed connection without taking the
@@ -12,16 +14,18 @@ const DEGRADE_AFTER: Duration = Duration::from_secs(60);
 pub(super) struct Reachability(Arc<Mutex<State>>);
 
 struct State {
-    installed: Option<Installed>,
+    observed: Option<Observed>,
+    published: bool,
     since: Option<Instant>,
 }
 
-struct Installed {
+struct Observed {
     nats: Option<(async_nats::Client, watch::Receiver<NatsConnectionState>)>,
+    lease: Option<Arc<LocalLease>>,
     observer: Option<JoinHandle<()>>,
 }
 
-impl Drop for Installed {
+impl Drop for Observed {
     fn drop(&mut self) {
         if let Some(observer) = &self.observer {
             observer.abort();
@@ -30,8 +34,8 @@ impl Drop for Installed {
 }
 
 impl State {
-    fn sample(&mut self) {
-        let reachable = self.installed.as_ref().is_some_and(|installed| {
+    fn sample(&mut self) -> bool {
+        let reachable = self.observed.as_ref().is_some_and(|installed| {
             // A test session can use an in-memory publisher instead of NATS.
             installed.nats.as_ref().is_none_or(|(client, state)| {
                 // The raw getter does not wait for the event callback. The
@@ -42,21 +46,36 @@ impl State {
         });
         if reachable {
             self.since = None;
+        } else if let Some(disconnected) = self
+            .observed
+            .as_ref()
+            .and_then(|socket| socket.lease.as_ref())
+            .and_then(|lease| lease.disconnected_at())
+        {
+            // The connection's own callbacks retain the latest outage start,
+            // even if the state receiver missed a brief reconnect.
+            self.since = Some(disconnected);
         } else {
             self.since.get_or_insert_with(Instant::now);
         }
+        reachable
     }
 }
 
 impl Reachability {
     pub(super) fn new(started: Instant) -> Self {
         Self(Arc::new(Mutex::new(State {
-            installed: None,
+            observed: None,
+            published: false,
             since: Some(started),
         })))
     }
 
-    pub(super) fn install(&self, connection: Option<&NatsConnection>) {
+    pub(super) fn install(
+        &self,
+        connection: Option<&NatsConnection>,
+        lease: Option<&Arc<LocalLease>>,
+    ) {
         let mut state = self.0.lock().unwrap();
         state.sample();
         let nats =
@@ -75,23 +94,38 @@ impl Reachability {
                 }
             })
         });
-        state.installed = Some(Installed { nats, observer });
+        state.observed = Some(Observed {
+            nats,
+            lease: lease.cloned(),
+            observer,
+        });
+        state.published = true;
         state.sample();
     }
 
+    /// Stop reporting a session as available to callers without losing the
+    /// observation of the socket it still holds.
+    pub(super) fn unpublish(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.sample();
+        state.published = false;
+    }
+
+    #[cfg(test)]
     pub(super) fn discard(&self) {
         let mut state = self.0.lock().unwrap();
         state.sample();
-        state.installed = None;
+        state.observed = None;
+        state.published = false;
         state.sample();
     }
 
-    /// `(session installed, continuously unreachable for at least a minute)`.
+    /// `(session installed or its kept socket reachable, continuously unreachable for at least a minute)`.
     pub(super) fn health(&self) -> (bool, bool) {
         let mut state = self.0.lock().unwrap();
-        state.sample();
+        let reachable = state.sample();
         (
-            state.installed.is_some(),
+            state.published || reachable,
             state
                 .since
                 .is_some_and(|since| since.elapsed() >= DEGRADE_AFTER),

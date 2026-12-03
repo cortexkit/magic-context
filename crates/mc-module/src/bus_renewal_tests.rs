@@ -942,6 +942,83 @@ async fn terminal_sign_retry_is_not_skipped_by_the_dial_pause() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn fresh_answer_to_a_terminal_sign_retry_issues_without_another_pause() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    open_owner(&mut owner, &provider, ready).await.unwrap();
+    provider.script.lock().unwrap().signs.extend([
+        answer("ckbus_grant_refused"),
+        answer("ckbus_credential_superseded"),
+    ]);
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, signing_dial).await),
+        "ckbus_grant_refused"
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(open_owner(&mut owner, &provider, signing_dial)
+        .await
+        .is_ok());
+    assert_eq!(provider.calls(), ["issue", "sign", "sign", "issue", "sign"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_route_connection_is_reserved_before_awaiting_it() {
+    let mut owner = LeaseOwner::default();
+    let attempts = std::cell::Cell::new(0);
+    let connecting = async {
+        attempts.set(attempts.get() + 1);
+        std::future::pending::<Result<Arc<dyn CredentialProvider>, String>>().await
+    };
+    let down = || SocketStatus::Down(None);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), owner.open(connecting, ready, down))
+            .await
+            .is_err()
+    );
+    let refused_route = || async {
+        attempts.set(attempts.get() + 1);
+        Err::<Arc<dyn CredentialProvider>, _>("fixture route unavailable".into())
+    };
+    assert_eq!(
+        owner
+            .open(refused_route(), ready, down)
+            .await
+            .err()
+            .as_deref(),
+        Some("ckbus_issue_backoff")
+    );
+    assert_eq!(attempts.get(), 1);
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(
+        owner
+            .open(refused_route(), ready, down)
+            .await
+            .err()
+            .as_deref(),
+        Some("fixture route unavailable")
+    );
+    tokio::time::advance(Duration::from_secs(9)).await;
+    assert_eq!(
+        owner
+            .open(refused_route(), ready, down)
+            .await
+            .err()
+            .as_deref(),
+        Some("ckbus_issue_backoff")
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        owner
+            .open(refused_route(), ready, down)
+            .await
+            .err()
+            .as_deref(),
+        Some("fixture route unavailable")
+    );
+    assert_eq!(attempts.get(), 3);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_terminal_issue_retry_does_not_spend_its_deadline_on_a_failed_route() {
     let provider = credentials();
     let mut owner = LeaseOwner::default();
@@ -2180,6 +2257,80 @@ async fn terminal_renewal_still_lets_a_native_reconnect_ask_ckbus_to_sign() {
         }
         assert_eq!(provider.calls(), ["issue", "sign", "renew", "sign"]);
     }
+}
+
+#[tokio::test]
+async fn a_kept_socket_ends_its_outage_on_reconnect_without_a_session_call() {
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let proxy = ReconnectProxy::start(&server).await;
+    let (bus, provider) = counted_local_bus(proxy.addr, proxy.addr, None, false);
+    let (_dir, handler) = health_fixture(&bus);
+    let connection = bus
+        .session()
+        .await
+        .unwrap()
+        .connection
+        .as_ref()
+        .unwrap()
+        .clone();
+    let mut state = connection.connection_state();
+    enter_renewal_window(&bus, proxy.addr).await;
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .push_back(answer("ckbus_new_reason"));
+
+    proxy.cut.send(()).unwrap();
+    tokio::time::timeout(
+        NATS_IO,
+        state.wait_for(|state| *state == NatsConnectionState::Disconnected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        bus.session().await.err().as_deref(),
+        Some("ckbus_new_reason")
+    );
+    assert!(bus.generations().borrow().is_none());
+    let first = bus.reachability.outage_since().expect("observed outage");
+    assert_bus_health(&handler, false, false).await;
+
+    // Let the same socket reconnect without an owner call. Health must
+    // observe the recovery even though no generation has been advertised.
+    proxy.allow.send(()).unwrap();
+    tokio::time::timeout(
+        NATS_IO,
+        state.wait_for(|state| *state == NatsConnectionState::Connected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_bus_health(&handler, true, false).await;
+    assert_eq!(bus.reachability.outage_since(), None);
+    assert!(bus.generations().borrow().is_none());
+
+    proxy.cut.send(()).unwrap();
+    tokio::time::timeout(
+        NATS_IO,
+        state.wait_for(|state| *state == NatsConnectionState::Disconnected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let second = bus
+        .reachability
+        .outage_since()
+        .expect("observed second outage");
+    assert!(
+        second > first,
+        "the second outage inherited the first clock"
+    );
+    assert_eq!(provider.calls(), ["issue", "sign", "renew", "sign"]);
 }
 
 #[tokio::test]
