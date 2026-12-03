@@ -69,16 +69,11 @@ impl LocalLease {
     }
 
     pub(super) fn record_sign(&self, error: Option<CredentialError>) {
-        if let Some(refusal) = error.as_ref().filter(|error| {
-            matches!(
-                refusal_class(error),
-                Some(RefusalClass::Fresh | RefusalClass::Terminal)
-            )
-        }) {
-            let mut slot = self.key_refusal.lock().unwrap();
-            if slot.as_ref().and_then(refusal_class) != Some(RefusalClass::Terminal) {
-                *slot = Some(refusal.clone());
-            }
+        if let Some(refusal) = error
+            .as_ref()
+            .filter(|error| refusal_class(error) == Some(RefusalClass::Fresh))
+        {
+            *self.key_refusal.lock().unwrap() = Some(refusal.clone());
         }
         let mut auth = self.auth.lock().unwrap();
         auth.signed = error.is_none();
@@ -88,6 +83,15 @@ impl LocalLease {
 
     pub(super) fn auth_failed(&self) -> bool {
         self.blocked_sign().is_some()
+    }
+
+    /// A terminal maintenance answer slows the owner's retry but does not
+    /// decide whether the installed socket may sign a reconnect nonce.
+    pub(super) fn refuses_nonce(&self) -> bool {
+        self.nats_refused()
+            || self.sign_error().is_some_and(|error| {
+                matches!(refusal_class(&error), Some(RefusalClass::Fresh) | None)
+            })
     }
 
     pub(super) fn blocked_sign(&self) -> Option<String> {
@@ -255,6 +259,25 @@ impl LeaseOwner {
             self.abandon_fallback();
             return Ok(None);
         }
+        if self
+            .terminal
+            .as_ref()
+            .is_some_and(|retry| retry.call != CredentialCall::Issue)
+        {
+            // A native reconnect may have obtained a definitive rejection
+            // after the owner received a terminal maintenance answer.
+            if let Some(error) = self
+                .lease
+                .as_ref()
+                .and_then(|lease| lease.sign_error())
+                .filter(|error| refusal_class(error) == Some(RefusalClass::Fresh))
+            {
+                self.observe(&error, CredentialCall::Sign);
+                if let Some(terminal) = &mut self.terminal {
+                    terminal.retry_at = Instant::now();
+                }
+            }
+        }
         let retry = match self.terminal_retry() {
             Ok(retry) => retry,
             Err(error) => return keep_or_error(socket(), error),
@@ -416,7 +439,7 @@ impl LeaseOwner {
                     self.observe(&error, CredentialCall::Renew);
                     self.consider_fallback();
                     let class = refusal_class(&error);
-                    if matches!(class, Some(RefusalClass::Fresh | RefusalClass::Terminal)) {
+                    if class == Some(RefusalClass::Fresh) {
                         lease.record_sign(Some(error.clone()));
                     }
                     if class == Some(RefusalClass::Terminal) {
@@ -438,13 +461,7 @@ impl LeaseOwner {
             lease.route.clone(),
             credential,
             renew,
-            // Only the owner can retry after a terminal refusal. Older
-            // sockets cannot start another signing attempt.
-            if retry.is_some() {
-                Arc::default()
-            } else {
-                lease.key_refusal.clone()
-            },
+            lease.key_refusal.clone(),
         )))
     }
 
@@ -491,13 +508,8 @@ impl LeaseOwner {
                 "ck-mc: bus: credential maintenance refused"
             );
         }
-        // An issue refusal says nothing about whether the key we already hold
-        // can sign. Do not copy it into that key's authentication state.
-        if call != CredentialCall::Issue {
-            if let Some(lease) = &self.lease {
-                lease.record_sign(Some(error.clone()));
-            }
-        }
+        // A terminal answer governs the owner's retry, not whether the held
+        // key is allowed to try signing a socket reconnect.
         let retry_at = Instant::now() + MAX_ISSUE_PAUSE;
         if call == CredentialCall::Issue {
             self.next_issue = Some(retry_at);

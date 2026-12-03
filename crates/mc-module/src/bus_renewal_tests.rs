@@ -91,6 +91,51 @@ impl Drop for LocalNats {
     }
 }
 
+/// A loopback link whose next connection can be held until the test has
+/// observed the disconnect. The NATS server and auth callback are real.
+struct ReconnectProxy {
+    addr: std::net::SocketAddr,
+    allow: mpsc::UnboundedSender<()>,
+    cut: mpsc::UnboundedSender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ReconnectProxy {
+    async fn start(server: &LocalNats) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = server.addr;
+        let (allow, mut allowed) = mpsc::unbounded_channel();
+        let (cut, mut cuts) = mpsc::unbounded_channel();
+        allow.send(()).unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                if allowed.recv().await.is_none() {
+                    return;
+                }
+                let mut nats = TcpStream::connect(upstream).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut nats) => {}
+                    _ = cuts.recv() => {}
+                }
+            }
+        });
+        Self {
+            addr,
+            allow,
+            cut,
+            task,
+        }
+    }
+}
+
+impl Drop for ReconnectProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct LocalCredential {
     first: Mutex<Option<Credential>>,
     repeat: Credential,
@@ -2074,6 +2119,122 @@ async fn terminal_nonce_refusal_is_named_only_by_the_lease_owner() {
     }
     assert_eq!(provider.calls(), ["issue", "sign"]);
     assert_eq!(log.count("ckbus_grant_refused"), 1, "{}", log.text());
+}
+
+#[tokio::test]
+async fn terminal_renewal_still_lets_a_native_reconnect_ask_ckbus_to_sign() {
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    for sign_refused in [false, true] {
+        let proxy = ReconnectProxy::start(&server).await;
+        let (bus, provider) = counted_local_bus(proxy.addr, proxy.addr, None, false);
+        let connection = bus
+            .session()
+            .await
+            .unwrap()
+            .connection
+            .as_ref()
+            .unwrap()
+            .clone();
+        let mut state = connection.connection_state();
+        provider
+            .script
+            .lock()
+            .unwrap()
+            .renewals
+            .push_back(answer("ckbus_grant_refused"));
+        enter_renewal_window(&bus, proxy.addr).await;
+        assert!(bus.session().await.is_ok());
+        if sign_refused {
+            provider
+                .script
+                .lock()
+                .unwrap()
+                .signs
+                .push_back(answer("ckbus_grant_refused"));
+        }
+        proxy.cut.send(()).unwrap();
+        tokio::time::timeout(
+            NATS_IO,
+            state.wait_for(|state| *state == NatsConnectionState::Disconnected),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        proxy.allow.send(()).unwrap();
+        if sign_refused {
+            closed(&mut state).await;
+        } else {
+            tokio::time::timeout(
+                NATS_IO,
+                state.wait_for(|state| *state == NatsConnectionState::Connected),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            tokio::time::timeout(NATS_IO, connection.client().flush())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(provider.calls(), ["issue", "sign", "renew", "sign"]);
+    }
+}
+
+#[tokio::test]
+async fn replacing_a_socket_after_terminal_renewal_keeps_same_key_continuity() {
+    use crate::entorhinal_changes::{spawn_marker, WatchState, KEY};
+    let Some(server) = LocalNats::start().await else {
+        return;
+    };
+    let bucket = registry_bucket(&server).await;
+    bucket.put(KEY, b"one".as_slice().into()).await.unwrap();
+    let (bus, provider) = counted_local_bus(server.addr, server.addr, None, false);
+    let (changed, mut events) = mpsc::unbounded_channel();
+    let state = Arc::new(WatchState::default());
+    let _marker = spawn_marker(bus.clone(), state.clone(), KEY, move || {
+        changed.send(()).unwrap()
+    });
+    marker_event(&mut events).await;
+    let installed = *bus.generations().borrow();
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .renewals
+        .push_back(answer("ckbus_grant_refused"));
+    enter_renewal_window(&bus, server.addr).await;
+    let log = crate::test_log::capture();
+    let lease = bus.session().await.unwrap().lease.clone().unwrap();
+    assert_eq!(*bus.generations().borrow(), installed);
+    // Simulate the auth callback recording a refusal before the socket
+    // observer publishes its close; the key is still renewed, not replaced.
+    lease.record_nats_refusal();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    let (recovered, generation) = bus.session_with_generation().await.unwrap();
+    assert!(recovered.lease.as_ref().unwrap().same_key(&lease));
+    drop(recovered);
+    assert_eq!(generation, 2);
+    assert_eq!(
+        bus.generations().borrow().unwrap().continuity,
+        installed.unwrap().continuity
+    );
+    bucket.put(KEY, b"two".as_slice().into()).await.unwrap();
+    marker_event(&mut events).await;
+    assert!(state.is_up());
+    assert_eq!(
+        log.count("no watch on the registry marker"),
+        0,
+        "{}",
+        log.text()
+    );
+    assert_eq!(
+        provider.calls(),
+        ["issue", "sign", "renew", "renew", "sign"]
+    );
 }
 
 #[tokio::test]

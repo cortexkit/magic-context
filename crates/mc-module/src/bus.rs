@@ -452,7 +452,7 @@ async fn connect_with_signer(
         let key = key.clone();
         let jwt = jwt.clone();
         async move {
-            if lease.auth_failed() {
+            if lease.refuses_nonce() {
                 return Err(async_nats::AuthError::new("bus_nonce_not_attempted"));
             }
             // Retry failed signing through the lease owner, not inside the
@@ -993,6 +993,8 @@ pub struct Bus {
     /// Advances each time the session gets a new connection, opened or
     /// renewed. Readers and marker watches can follow the replacement.
     generation: AtomicU64,
+    /// The held key's lineage survives a temporarily unadvertised socket.
+    continuity: AtomicU64,
     current: tokio::sync::watch::Sender<Option<BusGeneration>>,
     retirements: retirement::Retirements,
 }
@@ -1002,8 +1004,8 @@ pub struct Bus {
 pub(crate) struct BusGeneration {
     pub(crate) id: u64,
     pub(crate) installed: tokio::time::Instant,
-    /// The first connection opened without a preceding live session. A
-    /// renewal preserves this; a discard followed by opening does not.
+    /// The first connection opened with this session's key. Replacing a
+    /// socket on the same key preserves it, even after an outage.
     pub(crate) continuity: u64,
 }
 
@@ -1055,6 +1057,7 @@ impl Bus {
             session: tokio::sync::Mutex::new(None),
             reachability: reachability::Reachability::new(started),
             generation: AtomicU64::new(0),
+            continuity: AtomicU64::new(0),
             current: tokio::sync::watch::channel(None).0,
             retirements: retirement::Retirements::new(),
         }
@@ -1112,12 +1115,13 @@ impl Bus {
                         };
                         if self.factory.replace(active, probe).await? {
                             if let (Some(previous), Some(current)) = (previous, &active.lease) {
-                                handoff &= previous.same_key(current);
+                                handoff = previous.same_key(current);
                             }
                             connected = true;
                         } else {
                             // A failed handoff did not replace the usable socket.
                             replaced = None;
+                            handoff = true;
                             connected = self.current.borrow().is_none();
                         }
                     }
@@ -1127,9 +1131,11 @@ impl Bus {
                 let active = session.as_ref().expect("opened session");
                 self.reachability.install(active.connection.as_ref());
                 let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-                let continuity = match *self.current.borrow() {
-                    Some(previous) if handoff => previous.continuity,
-                    _ => generation,
+                let continuity = if handoff {
+                    self.continuity.load(Ordering::Relaxed)
+                } else {
+                    self.continuity.store(generation, Ordering::Relaxed);
+                    generation
                 };
                 self.current.send_replace(Some(BusGeneration {
                     id: generation,
