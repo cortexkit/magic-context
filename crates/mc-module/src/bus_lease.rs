@@ -274,6 +274,16 @@ impl LeaseOwner {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn keep_dial_pause_pending(&mut self) {
+        // Keep this dial pause pending while the test advances terminal time.
+        // A due terminal retry must not consult that ordinary pause.
+        let retry_at = self.pause_now() + Duration::from_secs(86_400);
+        if let Some(pause) = &mut self.dial_pause {
+            pause.retry_at = retry_at;
+        }
+    }
+
     fn pause_now(&self) -> Instant {
         #[cfg(test)]
         if let Some(now) = self

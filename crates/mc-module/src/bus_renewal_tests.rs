@@ -948,6 +948,7 @@ async fn terminal_sign_retry_is_not_skipped_by_the_dial_pause() {
         ended(open_owner(&mut owner, &provider, signing_dial).await),
         "ckbus_grant_refused"
     );
+    owner.keep_dial_pause_pending();
     let attempts = Mutex::new(Vec::new());
     for second in (2..=600).step_by(2) {
         let tick = start + Duration::from_secs(second);
