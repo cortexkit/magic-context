@@ -1,9 +1,107 @@
 //! The daemon's health report reads only state already held by this process.
 
+use std::fmt;
+
 use serde_json::json;
 use subc_client_rs::{HealthReport, HealthStatus};
 
 use crate::config::SettingsSource;
+
+pub(crate) mod summaries {
+    pub(crate) const CONTEXT_DB: &str = include_str!("health-summary/context-db.txt");
+    pub(crate) const SESSIONS_DB: &str = include_str!("health-summary/sessions-db.txt");
+    pub(crate) const JOIN_HISTORY: &str = include_str!("health-summary/join-history.txt");
+    #[cfg(any(feature = "memory-replica", test))]
+    pub(crate) const REPLICA_STORE: &str = include_str!("health-summary/replica-store.txt");
+    pub(crate) const BUS: &str = include_str!("health-summary/bus.txt");
+    #[cfg(any(feature = "memory-replica", test))]
+    pub(crate) const EPOCH_HOLD: &str = include_str!("health-summary/epoch-hold.txt");
+    #[cfg(any(feature = "memory-replica", test))]
+    pub(crate) const HUB_HOLD: &str = include_str!("health-summary/hub-hold.txt");
+    #[cfg(any(feature = "managed-settings", test))]
+    pub(crate) const DEFAULT_SETTINGS: &str = include_str!("health-summary/default-settings.txt");
+    #[cfg(any(feature = "memory-replica", test))]
+    pub(crate) const SNAPSHOT: &str = include_str!("health-summary/snapshot.txt");
+}
+
+// Declaration order is priority for the person's one sentence. Operator detail
+// keeps the order in which the checks record their reasons.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(test, derive(Clone))]
+enum Reason {
+    ContextDb,
+    SessionsDb,
+    JoinHistory(i64),
+    #[cfg(any(feature = "memory-replica", test))]
+    ReplicaStore(String),
+    BusUnreachable,
+    #[cfg(any(feature = "memory-replica", test))]
+    EpochHold(u64),
+    #[cfg(any(feature = "memory-replica", test))]
+    HubHold,
+    #[cfg(any(feature = "managed-settings", test))]
+    DefaultSettings,
+    #[cfg(any(feature = "memory-replica", test))]
+    SnapshotStale,
+    #[cfg(any(feature = "memory-replica", test))]
+    SnapshotUnavailable(&'static str),
+}
+
+impl Reason {
+    fn summary(&self) -> &'static str {
+        let text = match self {
+            Self::ContextDb => summaries::CONTEXT_DB,
+            Self::SessionsDb => summaries::SESSIONS_DB,
+            Self::JoinHistory(_) => summaries::JOIN_HISTORY,
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::ReplicaStore(_) => summaries::REPLICA_STORE,
+            Self::BusUnreachable => summaries::BUS,
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::EpochHold(_) => summaries::EPOCH_HOLD,
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::HubHold => summaries::HUB_HOLD,
+            #[cfg(any(feature = "managed-settings", test))]
+            Self::DefaultSettings => summaries::DEFAULT_SETTINGS,
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::SnapshotStale | Self::SnapshotUnavailable(_) => summaries::SNAPSHOT,
+        };
+        text.strip_suffix('\n').unwrap_or(text)
+    }
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ContextDb => out.write_str("context.db was not opened"),
+            Self::SessionsDb => out.write_str("sessions.db was not opened"),
+            Self::JoinHistory(seq) => write!(out, "fleet join history disagrees at sequence {seq}"),
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::ReplicaStore(error) => write!(out, "context.db replica read failed: {error}"),
+            Self::BusUnreachable => out.write_str("bus_unreachable"),
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::EpochHold(epoch) => {
+                write!(
+                    out,
+                    "replica stream held for fleet epoch {epoch} for over an hour"
+                )
+            }
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::HubHold => {
+                out.write_str("replica memory sharing held for the hub state for over an hour")
+            }
+            #[cfg(any(feature = "managed-settings", test))]
+            Self::DefaultSettings => {
+                out.write_str("running default settings until they are approved")
+            }
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::SnapshotStale => {
+                out.write_str("replica health snapshot is stale (no refresh for 10 min)")
+            }
+            #[cfg(any(feature = "memory-replica", test))]
+            Self::SnapshotUnavailable(detail) => out.write_str(detail),
+        }
+    }
+}
 
 pub(crate) struct Health {
     pub(crate) context_open: bool,
@@ -21,25 +119,22 @@ pub(crate) struct Health {
 
 impl Health {
     pub(crate) fn report(self) -> HealthReport {
-        let mut reasons = Vec::<String>::new();
+        let mut reasons = Vec::new();
         if !self.context_open {
-            reasons.push("context.db was not opened".into());
+            reasons.push(Reason::ContextDb);
         }
         if !self.sessions_open {
-            reasons.push("sessions.db was not opened".into());
+            reasons.push(Reason::SessionsDb);
         }
         if self.bus_unreachable {
-            reasons.push("bus_unreachable".into());
+            reasons.push(Reason::BusUnreachable);
         }
         if let Some(conflict) = self.join_history_conflict {
-            reasons.push(format!(
-                "fleet join history disagrees at sequence {}",
-                conflict.seq
-            ));
+            reasons.push(Reason::JoinHistory(conflict.seq));
         }
         #[cfg(feature = "managed-settings")]
         if self.settings_source == SettingsSource::Defaults {
-            reasons.push("running default settings until they are approved".into());
+            reasons.push(Reason::DefaultSettings);
         }
 
         // Store constructors check or set the exact schema versions before
@@ -109,24 +204,32 @@ impl Health {
             .expect("headline array")
             .push(json!("memory_sharing"));
 
-        let (status, detail) = if reasons.is_empty() {
-            (HealthStatus::Ok, None)
-        } else {
-            (HealthStatus::Degraded, Some(reasons.join("; ")))
-        };
+        let (status, detail, summary) = outcome(&reasons);
         HealthReport {
             status,
             detail,
             metrics: Some(metrics),
-            summary: None,
+            summary,
         }
     }
+}
+
+fn outcome(reasons: &[Reason]) -> (HealthStatus, Option<String>, Option<String>) {
+    let Some(first) = reasons.iter().min() else {
+        return (HealthStatus::Ok, None, None);
+    };
+    let detail = reasons.iter().map(Reason::to_string).collect::<Vec<_>>();
+    (
+        HealthStatus::Degraded,
+        Some(detail.join("; ")),
+        Some(first.summary().to_owned()),
+    )
 }
 
 #[cfg(feature = "memory-replica")]
 fn replica(
     health: Option<&crate::replica::health::Health>,
-    reasons: &mut Vec<String>,
+    reasons: &mut Vec<Reason>,
 ) -> serde_json::Value {
     const STALE_AFTER_SECS: u64 = 10 * 60;
     const HOLD_LIMIT_MS: i64 = 60 * 60 * 1000;
@@ -138,32 +241,28 @@ fn replica(
             Ok(sample) => {
                 let since = sample.as_ref().map_or(health.started, |sample| sample.at);
                 if since.elapsed().as_secs() >= STALE_AFTER_SECS {
-                    reasons.push("replica health snapshot is stale (no refresh for 10 min)".into());
+                    reasons.push(Reason::SnapshotStale);
                 }
                 if let Some(sample) = sample {
                     age = Some(sample.at.elapsed().as_secs());
                     match sample.store {
                         Ok(value) => store = Some(value),
-                        Err(error) => {
-                            reasons.push(format!("context.db replica read failed: {error}"))
-                        }
+                        Err(error) => reasons.push(Reason::ReplicaStore(error)),
                     }
                 }
             }
-            Err(reason) => reasons.push(reason.into()),
+            Err(reason) => reasons.push(Reason::SnapshotUnavailable(reason)),
         }
     }
     let hold = store.and_then(|store| store.hold);
     if let Some((epoch, since)) = hold {
         if crate::memory_writes::now_ms().saturating_sub(since) > HOLD_LIMIT_MS {
-            reasons.push(format!(
-                "replica stream held for fleet epoch {epoch} for over an hour"
-            ));
+            reasons.push(Reason::EpochHold(epoch));
         }
     }
     let hub_hold = health.and_then(crate::replica::health::Health::hub_hold_age);
     if hub_hold.is_some_and(|age| age > std::time::Duration::from_millis(HOLD_LIMIT_MS as u64)) {
-        reasons.push("replica memory sharing held for the hub state for over an hour".into());
+        reasons.push(Reason::HubHold);
     }
 
     json!({
@@ -185,3 +284,7 @@ fn replica(
         },
     })
 }
+
+#[cfg(test)]
+#[path = "health_tests.rs"]
+mod tests;

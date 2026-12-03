@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use regex::Regex;
 
+use crate::health::summaries;
 use crate::{calibration, catalog, config, context_db, doctor, memory_profile};
 
 // Paths are relative to the crate. Take the bytes from the actual product
@@ -35,6 +36,24 @@ fn visit_embedded_text(mut visit: impl FnMut(&str, &str, &[u8])) {
     );
     entry!("testdata/context-schema.sql", context_db::FRESH_SCHEMA);
     entry!("doctor-manifest.json", doctor::MANIFEST);
+    entry!("src/health-summary/context-db.txt", summaries::CONTEXT_DB);
+    entry!("src/health-summary/sessions-db.txt", summaries::SESSIONS_DB);
+    entry!(
+        "src/health-summary/join-history.txt",
+        summaries::JOIN_HISTORY
+    );
+    entry!(
+        "src/health-summary/replica-store.txt",
+        summaries::REPLICA_STORE
+    );
+    entry!("src/health-summary/bus.txt", summaries::BUS);
+    entry!("src/health-summary/epoch-hold.txt", summaries::EPOCH_HOLD);
+    entry!("src/health-summary/hub-hold.txt", summaries::HUB_HOLD);
+    entry!(
+        "src/health-summary/default-settings.txt",
+        summaries::DEFAULT_SETTINGS
+    );
+    entry!("src/health-summary/snapshot.txt", summaries::SNAPSHOT);
     entry!("src/memory_profile/history.json", memory_profile::BUNDLED);
     entry!(
         "profiles/schema/mc-memory-profile-v1.schema.json",

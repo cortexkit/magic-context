@@ -1,0 +1,1 @@
+The session store could not be opened, so chats are not kept inside their context window. `ck doctor`
