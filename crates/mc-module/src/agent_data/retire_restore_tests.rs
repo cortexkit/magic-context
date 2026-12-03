@@ -862,13 +862,20 @@ async fn p10_an_undo_image_of_a_closed_chat_left_after_a_crash() {
         () = plan.reached() => true,
     };
     assert!(stopped);
-    eprintln!("P10 files after the crash: {:?}", cut_files(&a));
+    let before = cut_files(&a);
+    assert!(before.iter().any(|(name, _)| name.ends_with(".undo")));
+    assert!(before.iter().any(|(name, _)| name.ends_with(".staged")));
     assert_eq!(
         decide_past_the_gate(&a),
         vec![("s1".to_owned(), Done::Deleted)]
     );
     let a = a.restart().await;
-    eprintln!("P10 files after the restart: {:?}", cut_files(&a));
+    // Activate may never be called again, so start must remove both files on its own.
+    let after_start = cut_files(&a);
+    assert!(
+        after_start.is_empty(),
+        "start left files of a closed chat before any activate: {after_start:?}"
+    );
     eprintln!("P10 gate: {:?}", a.module.journal().gate().retired("s1"));
     let refused = a
         .restore("activate", RESTORE, Some(ARCHIVED), &["s1"])
