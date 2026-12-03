@@ -641,20 +641,25 @@ fn runner_move_resumes_after_the_destination_state_save_fails() {
 }
 
 #[test]
-fn runner_move_can_keep_the_source_session_name() {
+fn runner_move_refuses_to_keep_the_source_session_when_pi_positions_shift() {
     let mut fixture = Fixture::new("pi");
+    // The old kept-name test accepted this Pi-to-Broca import despite
+    // dropping source ordinal 1. Search keys have no harness, so the old
+    // worker could still write the positions the mover was changing.
     fixture.request.session.session = SOURCE.into();
-    let source = fixture.store.load(&fixture.source_key).unwrap();
-    fixture.run().unwrap();
-    assert_eq!(
-        fixture.scalar::<i64>("SELECT count(*) FROM compartments WHERE harness='broca'"),
-        2
-    );
-    assert_eq!(fixture.store.load(&fixture.source_key).unwrap(), source);
-    assert_eq!(
-        fixture.store.load(&fixture.request.session).unwrap().cut,
-        Some(11)
-    );
+    let bytes = || {
+        ["context.db", "sessions.db"].map(|name| {
+            let path = fixture.dir.path().join(name);
+            Connection::open(&path)
+                .unwrap()
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+            std::fs::read(path).unwrap()
+        })
+    };
+    let before = bytes();
+    fixture.refuses_unchanged("session_id_kept:");
+    assert!(bytes() == before);
 }
 
 #[test]
