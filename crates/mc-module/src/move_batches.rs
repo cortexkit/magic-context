@@ -69,7 +69,9 @@ pub(crate) fn message_rows(
     conn: &Connection,
     session: &str,
 ) -> rusqlite::Result<Vec<(i64, String)>> {
-    Ok(message_rows_with_positions(conn, session)?
+    // Deleting or counting these rows does not need the message position.
+    // Columns in the full-text index are untyped and can hold non-integers.
+    Ok(discover_message_rows(conn, session, false)?
         .into_iter()
         .map(|row| (row.id, row.mid))
         .collect())
@@ -78,6 +80,14 @@ pub(crate) fn message_rows(
 pub(crate) fn message_rows_with_positions(
     conn: &Connection,
     session: &str,
+) -> rusqlite::Result<Vec<SearchRow>> {
+    discover_message_rows(conn, session, true)
+}
+
+fn discover_message_rows(
+    conn: &Connection,
+    session: &str,
+    with_positions: bool,
 ) -> rusqlite::Result<Vec<SearchRow>> {
     let mapped = conn
         .query_row(
@@ -88,13 +98,18 @@ pub(crate) fn message_rows_with_positions(
         .optional()?
         .unwrap_or(false);
     if mapped {
+        let ordinal = if with_positions {
+            "f.message_ordinal"
+        } else {
+            "0"
+        };
         let mut found = Vec::new();
         let mut cursor = i64::MIN;
         let mut relation = ">=";
         loop {
             let rows: Vec<SearchRow> = conn
                 .prepare(&format!(
-                    "SELECT f.rowid, f.message_id, f.message_ordinal FROM message_fts_rowid_map m
+                    "SELECT f.rowid, f.message_id, {ordinal} FROM message_fts_rowid_map m
                 JOIN message_history_fts f ON f.rowid=m.fts_rowid
                 WHERE m.session_id=?1 AND f.session_id=?1 AND m.fts_rowid {relation} ?2
                 ORDER BY m.fts_rowid LIMIT {DISCOVERY_ROWS}"
@@ -113,9 +128,14 @@ pub(crate) fn message_rows_with_positions(
     let mut found = Vec::new();
     let mut cursor = i64::MIN;
     let mut relation = ">=";
+    let ordinal = if with_positions {
+        "message_ordinal"
+    } else {
+        "0"
+    };
     loop {
         let rows: Vec<(SearchRow, Option<String>)> = conn.prepare(&format!(
-            "SELECT rowid, message_id, message_ordinal, session_id FROM message_history_fts WHERE rowid {relation} ?1 ORDER BY rowid LIMIT {DISCOVERY_ROWS}"))?
+            "SELECT rowid, message_id, {ordinal}, session_id FROM message_history_fts WHERE rowid {relation} ?1 ORDER BY rowid LIMIT {DISCOVERY_ROWS}"))?
             .query_map(params![cursor], |row| Ok((SearchRow::read(row)?,row.get(3)?)))?.collect::<Result<_,_>>()?;
         if rows.is_empty() {
             break;
