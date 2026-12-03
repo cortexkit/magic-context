@@ -55,6 +55,8 @@ mod move_records_tests;
 mod mover_guard_tests;
 #[path = "parking_tests.rs"]
 mod parking_tests;
+#[path = "query_plan_tests.rs"]
+mod query_plan_tests;
 #[path = "record_tests.rs"]
 mod record_tests;
 #[path = "replica_tests.rs"]

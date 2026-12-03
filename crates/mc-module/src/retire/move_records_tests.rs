@@ -40,6 +40,65 @@ fn progress(target: &str) -> Value {
     json!({"state":"done", "checksum":"list", "target":{"harness":"opencode2", "session":target, "runner":"runner"}})
 }
 
+#[test]
+fn a_runner_fence_at_another_chats_key_does_not_prove_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    let wrong_key = fence_key("pi", "third-chat");
+    let plan = runner_progress_key("pi", "source");
+    let fence = put(&conn, &wrong_key, &runner_fence("source", "destination"));
+    let saved_progress = put(&conn, &plan, &progress("destination"));
+    let snapshot = MoveRecords::read(&conn).unwrap();
+    assert_eq!(snapshot.unowned().map(|(_, n)| n).sum::<usize>(), 2);
+    delete_with_move_records(&mut conn, everything(HARNESS, "source"), &snapshot).unwrap();
+    assert_eq!(raw(&conn, &wrong_key), Some(fence));
+    assert_eq!(raw(&conn, &plan), Some(saved_progress));
+}
+
+#[tokio::test(start_paused = true)]
+async fn changed_move_progress_leaves_the_group_for_a_retry_with_a_fresh_snapshot() {
+    use super::support_tests::{nothing_listed, TestHost};
+    use crate::retire::{rows, Retire, REPEAT_AFTER};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    let id = "source";
+    let fence = fence_key("pi", id);
+    let plan = runner_progress_key("pi", id);
+    let original_fence = put(&conn, &fence, &runner_fence(id, "destination"));
+    put(&conn, &plan, &progress("destination"));
+    assert!(rows::begin_delete(&conn, id, AGENT, 1).unwrap());
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    let mut revised = progress("destination");
+    revised["checksum"] = "revised-list".into();
+    let revised = revised.to_string();
+    let (key, value) = (plan.clone(), revised.clone());
+    let mut updated = false;
+    *host.on_stop.lock().unwrap() = Some(Box::new(move |conn| {
+        if !std::mem::replace(&mut updated, true) {
+            conn.execute(
+                "UPDATE schema_migrations_meta SET value=?2 WHERE key=?1",
+                params![key, value],
+            )
+            .unwrap();
+        }
+    }));
+    let retire = Retire::new(nothing_listed(), Arc::clone(&host));
+    retire.check().await;
+    {
+        let conn = host.conn.lock().unwrap();
+        assert_eq!(rows::decided(&conn, id).unwrap().unwrap().0, "deleting");
+        assert_eq!(raw(&conn, &fence), Some(original_fence));
+        assert_eq!(raw(&conn, &plan), Some(revised));
+    }
+    tokio::time::advance(REPEAT_AFTER).await;
+    retire.check().await;
+    let conn = host.conn.lock().unwrap();
+    assert_eq!(rows::decided(&conn, id).unwrap().unwrap().0, "deleted");
+    assert_eq!((raw(&conn, &fence), raw(&conn, &plan)), (None, None));
+}
+
 #[tokio::test(start_paused = true)]
 async fn applying_runner_progress_without_fences_holds_both_chats_until_done() {
     use super::support_tests::{complete, opened, Listed, TestHost};

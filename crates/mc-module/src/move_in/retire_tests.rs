@@ -512,3 +512,199 @@ async fn retiring_both_finished_move_names_works_in_either_delete_order() {
         assert!(value(&fixture, &runner::progress_key(&a.harness, &a.session)).is_none());
     }
 }
+
+fn move_metadata(fixture: &Fixture) -> std::collections::BTreeMap<String, String> {
+    let conn = fixture.context();
+    let mut statement = conn
+        .prepare("SELECT key,value FROM schema_migrations_meta WHERE key>=?1 AND key<?2")
+        .unwrap();
+    let mut found = std::collections::BTreeMap::new();
+    for prefix in crate::retire::metadata::move_families()
+        .into_iter()
+        .chain([crate::move_batches::BATCH_PREFIX])
+    {
+        let upper = format!("{};", prefix.trim_end_matches(':'));
+        found.extend(
+            statement
+                .query_map(params![prefix, upper], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap(),
+        );
+    }
+    found
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_subset_of_a_move_chain_loses_only_its_own_metadata() {
+    let source = SessionRef::new(RUNNER, "opencode2", SOURCE);
+    for selected in 1..8 {
+        let (fixture, a, moved) = chain("middle-a", "final-c");
+        let names = [&source, &a, &moved.session];
+        let picked: Vec<_> = names
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, name)| (selected & (1 << i) != 0).then_some(name))
+            .collect();
+        let mut expected = move_metadata(&fixture);
+        retire_listed(&fixture, &picked).await;
+        for name in picked {
+            assert!(expected
+                .remove(&fence_key(&name.harness, &name.session))
+                .is_some());
+            expected.remove(&runner::progress_key(&name.harness, &name.session));
+        }
+        assert_eq!(move_metadata(&fixture), expected, "selected {selected:03b}");
+    }
+}
+
+fn cut_move(fixture: &Fixture, request: &MoveRequest, cut: usize) -> Result<Moved, String> {
+    CRASH_AFTER.with_borrow_mut(|crash| *crash = Some(cut));
+    let result = fixture.run(request);
+    CRASH_AFTER.with_borrow_mut(|crash| *crash = None);
+    result
+}
+
+#[test]
+fn both_names_wait_at_every_boundary_of_a_move_and_its_rerun_with_or_without_the_index() {
+    let _clock = writer::fixed_clock(writer::Clock::Stop, 1);
+    let bytes = Fixture::new().bytes();
+    let request = request(FORWARD);
+    let plan = runner::progress_key("opencode2", SOURCE);
+    let names = [SOURCE.to_owned(), DESTINATION.to_owned()];
+    let mut checked = 0;
+    for first in 0..80 {
+        let fixture = Fixture::from_bytes(&bytes);
+        match cut_move(&fixture, &request, first) {
+            Ok(_) => {
+                assert!(
+                    checked > 4,
+                    "the walk did not reach the parked move's boundaries"
+                );
+                return;
+            }
+            Err(error) if error.starts_with(MOVE_INCOMPLETE) => {}
+            Err(error) => {
+                assert!(
+                    error.ends_with("simulated process exit after commit"),
+                    "first {first}: {error}"
+                );
+                continue;
+            }
+        }
+        let parked = fixture.bytes();
+        let mut finished = false;
+        for second in 0..80 {
+            let rerun = Fixture::from_bytes(&parked);
+            match cut_move(&rerun, &request, second) {
+                Ok(_) => {
+                    finished = true;
+                    break;
+                }
+                Err(error) if error.starts_with(MOVE_INCOMPLETE) => {}
+                Err(error) => {
+                    assert!(
+                        error.ends_with("simulated process exit after commit"),
+                        "first {first}, second {second}: {error}"
+                    );
+                    continue;
+                }
+            }
+            let state = rerun.bytes();
+            // An earlier build saved the move without an index name. Test
+            // both shapes from copies of each committed replay position.
+            for strip_index in [false, true] {
+                let at_cut = Fixture::from_bytes(&state);
+                let mut conn = at_cut.context();
+                if strip_index {
+                    retire_rows::unname_plan(&conn, &names, &plan).unwrap();
+                }
+                for id in &names {
+                    assert_eq!(
+                        decide(&mut conn, id),
+                        Done::LeftStored(MOVE_UNFINISHED),
+                        "first {first}, second {second}, strip {strip_index}, {id}"
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert!(
+            finished,
+            "the rerun never finished after the first cut {first}"
+        );
+    }
+    panic!("the first move never finished");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retire_retry_clears_real_runner_scratch_in_both_staging_orders() {
+    const MARKER: &str = "Summary tier two";
+    for closes_during_stage in [false, true] {
+        let fixture = Fixture::new();
+        fixture
+            .context()
+            .pragma_update(None, "secure_delete", 0)
+            .unwrap();
+        let req = request(FORWARD);
+        let progress = runner::progress_key("opencode2", SOURCE);
+        let (low, high) = crate::move_batches::batch_bounds(&progress);
+        let scratch = |conn: &Connection| {
+            conn.query_row(
+                "SELECT count(*) FROM schema_migrations_meta WHERE key>=?1 AND key<?2",
+                params![low, high],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        if closes_during_stage {
+            let path = fixture.path("context.db");
+            crate::move_in::tests::at_next_commit("stage/batch", move || {
+                close(&Connection::open(path).unwrap(), SOURCE)
+            });
+        } else {
+            exit_after_phase("stage/batch");
+        }
+        let error = fixture.run(&req).unwrap_err();
+        let conn = fixture.context();
+        if closes_during_stage {
+            assert!(error.starts_with("session_retired:"), "{error}");
+        } else {
+            assert!(
+                error.ends_with("simulated process exit after commit"),
+                "{error}"
+            );
+            assert!(scratch(&conn) > 0);
+            assert_eq!(
+                crate::move_batches::record(&conn, &progress)
+                    .unwrap()
+                    .unwrap()["state"],
+                "staging"
+            );
+            close(&conn, SOURCE);
+        }
+        // The deleting decision is already on disk. Resume through the
+        // same restart path as a serving module, with no in-memory holders.
+        let host = Arc::new(TestHost::new(conn, fixture.0.path()));
+        let retire = Retire::new(
+            crate::retire::tests::support_tests::nothing_listed(),
+            Arc::clone(&host),
+        );
+        retire.check().await;
+        let conn = host.conn.lock().unwrap();
+        assert_eq!(scratch(&conn), 0);
+        assert!(crate::move_batches::record(&conn, &progress)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            retire_rows::decided(&conn, SOURCE).unwrap().unwrap().0,
+            "deleted"
+        );
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        let image = std::fs::read(fixture.path("context.db")).unwrap();
+        assert!(!image
+            .windows(MARKER.len())
+            .any(|piece| piece == MARKER.as_bytes()));
+    }
+}

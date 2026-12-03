@@ -743,9 +743,17 @@ pub(crate) fn discard_staging(
             if record(tx, key)?.as_ref() != Some(&prior) {
                 return Ok((false, 0));
             }
-            let deleted = tx.execute("DELETE FROM schema_migrations_meta WHERE key IN (
-                SELECT key FROM schema_migrations_meta WHERE key>=?1 AND key<?2 AND length(key)=length(?1)
-                AND substr(key,-8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' ORDER BY key LIMIT 32)",params![start,end]).map_err(|error| error.to_string())?;
+            let deleted = tx.execute(
+                "DELETE FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1
+                 WHERE key>=?1 AND key<?2 AND length(key)=length(?1)
+                 AND substr(key,-8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+                 AND key <= COALESCE((
+                     SELECT key FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1
+                     WHERE key>=?1 AND key<?2 AND length(key)=length(?1)
+                     AND substr(key,-8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
+                     ORDER BY key LIMIT 1 OFFSET 31
+                 ), ?2)", params![start, end],
+            ).map_err(|error| error.to_string())?;
             if deleted == 0 {
                 let removed = tx
                     .execute("DELETE FROM schema_migrations_meta WHERE key=?1", [key])
@@ -797,7 +805,7 @@ pub(crate) fn batch_bounds(key: &str) -> (String, String) {
 pub(crate) fn erase_plan_batches(tx: &Connection, key: &str) -> rusqlite::Result<u64> {
     let (start, end) = batch_bounds(key);
     tx.execute(
-        "DELETE FROM schema_migrations_meta WHERE key>=?1 AND key<?2 AND length(key)=length(?1)
+        "DELETE FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key>=?1 AND key<?2 AND length(key)=length(?1)
                 AND substr(key,-8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'",
         params![start, end],
     )

@@ -180,8 +180,14 @@ pub(crate) fn erase_range(
     loop {
         let limit = writer.limit(phase).min(256);
         let gone = writer.grouped(phase, |tx| {
-            tx.prepare_cached("DELETE FROM schema_migrations_meta WHERE key IN (
-                SELECT key FROM schema_migrations_meta WHERE key >= ?1 AND key < ?2 ORDER BY key LIMIT ?3)")
+            // Bound the erase by its last key. SQLite can plan a table
+            // scan for DELETE ... IN (SELECT ... LIMIT ...), even when
+            // the subquery itself uses the index.
+            tx.prepare_cached("DELETE FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1
+                WHERE key >= ?1 AND key < ?2 AND key <= COALESCE((
+                    SELECT key FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1
+                    WHERE key >= ?1 AND key < ?2 ORDER BY key LIMIT 1 OFFSET (?3 - 1)
+                ), ?2)")
                 .and_then(|mut statement| statement.execute(params![low, high, limit as i64]))
                 .map_err(|error| error.to_string())
         })?;

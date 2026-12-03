@@ -38,11 +38,13 @@ impl MoveRecords {
     pub(crate) fn read(conn: &Connection) -> rusqlite::Result<Self> {
         // A single SQLite statement keeps the four indexed reads in the
         // same snapshot, even when an offline move is committing elsewhere.
+        // The metadata table also holds unrelated families. Do not let
+        // SQLite choose to walk it when it has sparse planner statistics.
         let mut stmt = conn.prepare_cached(
-            "SELECT key, value, 0 FROM schema_migrations_meta WHERE key >= ?1 AND key < ?2
-             UNION ALL SELECT key, value, 1 FROM schema_migrations_meta WHERE key >= ?3 AND key < ?4
-             UNION ALL SELECT key, value, 2 FROM schema_migrations_meta WHERE key >= ?5 AND key < ?6
-             UNION ALL SELECT key, value, 3 FROM schema_migrations_meta WHERE key >= ?7 AND key < ?8",
+            "SELECT key, value, 0 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key >= ?1 AND key < ?2
+             UNION ALL SELECT key, value, 1 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key >= ?3 AND key < ?4
+             UNION ALL SELECT key, value, 2 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key >= ?5 AND key < ?6
+             UNION ALL SELECT key, value, 3 FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1 WHERE key >= ?7 AND key < ?8",
         )?;
         let families = super::metadata::move_families();
         let bounds = families.map(|prefix| {
