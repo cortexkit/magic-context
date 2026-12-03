@@ -194,13 +194,19 @@ struct RetryPause {
 }
 
 impl RetryPause {
-    fn after(error: String, previous: Option<&Self>) -> Self {
-        let delay = previous.map_or(FIRST_ISSUE_PAUSE, |pause| pause.next_pause);
-        Self {
+    /// Reserve the next attempt before I/O. A caller that stops waiting
+    /// cannot remove the backoff for the call it already started.
+    fn reserve(slot: &mut Option<Self>, pending: &str) {
+        let previous = slot.take();
+        let delay = previous
+            .as_ref()
+            .map_or(FIRST_ISSUE_PAUSE, |pause| pause.next_pause);
+        let error = previous.map_or_else(|| pending.to_owned(), |pause| pause.error);
+        *slot = Some(Self {
             error,
             retry_at: Instant::now() + delay,
             next_pause: (delay * 2).min(MAX_ISSUE_PAUSE),
-        }
+        });
     }
 }
 
@@ -256,7 +262,10 @@ impl LeaseOwner {
         if self.lease.is_none() {
             self.issue.get_or_insert(Issue::Startup);
         }
-        if self.issue.is_none() && !self.lease.as_ref().is_some_and(|lease| lease.key_refused()) {
+        if retry.is_none()
+            && self.issue.is_none()
+            && !self.lease.as_ref().is_some_and(|lease| lease.key_refused())
+        {
             if let Some(pause) = &self.dial_pause {
                 if Instant::now() < pause.retry_at {
                     let error = pause.error.clone();
@@ -299,6 +308,11 @@ impl LeaseOwner {
             // Save a successful issue or renewal before attempting the dial.
             // Neither a dial failure nor cancellation loses the credential.
             self.lease = Some(next.clone());
+            if retry == Some(CredentialCall::Sign) && self.terminal.is_some() {
+                self.reserve_terminal_attempt();
+            } else {
+                RetryPause::reserve(&mut self.dial_pause, "nats_connect_backoff");
+            }
             let result = dial(next.clone()).await;
             if retry == Some(CredentialCall::Sign) && (next.signed() || result.is_ok()) {
                 self.recovered();
@@ -312,6 +326,9 @@ impl LeaseOwner {
                     return Ok(Some(connected));
                 }
                 Err(error) => {
+                    if let Some(pause) = &mut self.dial_pause {
+                        pause.error.clone_from(&error);
+                    }
                     let status = socket();
                     self.sample(status);
                     let refusal = next.new_sign_error();
@@ -323,8 +340,6 @@ impl LeaseOwner {
                     self.consider_fallback();
                     if self.issue.is_none() || self.terminal.is_some() {
                         let keep = status == SocketStatus::Usable && !issued;
-                        self.dial_pause =
-                            Some(RetryPause::after(error.clone(), self.dial_pause.as_ref()));
                         if keep {
                             warn_kept_socket(
                                 if refusal.is_some() { "sign" } else { "dial" },
@@ -363,7 +378,7 @@ impl LeaseOwner {
             Some(CredentialCall::Issue) | None => lease.nats_refused() || lease.needs_renewal(),
         };
         if renew {
-            if let Some(pause) = &self.renew_pause {
+            if let Some(pause) = self.renew_pause.as_ref().filter(|_| retry.is_none()) {
                 if Instant::now() < pause.retry_at {
                     let error = pause.error.clone();
                     self.consider_fallback();
@@ -373,6 +388,11 @@ impl LeaseOwner {
                         keep_or_error(socket(), error)
                     };
                 }
+            }
+            if retry.is_some() {
+                self.reserve_terminal_attempt();
+            } else {
+                RetryPause::reserve(&mut self.renew_pause, "ckbus_renew_backoff");
             }
             let result = lease.route.renewal(&credential).await.and_then(|renewal| {
                 credential
@@ -397,13 +417,10 @@ impl LeaseOwner {
                     if matches!(class, Some(RefusalClass::Fresh | RefusalClass::Terminal)) {
                         lease.record_sign(Some(error.clone()));
                     }
-                    if class != Some(RefusalClass::Terminal) {
-                        self.renew_pause = Some(RetryPause::after(
-                            error.code().into(),
-                            self.renew_pause.as_ref(),
-                        ));
-                    } else {
+                    if class == Some(RefusalClass::Terminal) {
                         self.renew_pause = None;
+                    } else if let Some(pause) = &mut self.renew_pause {
+                        pause.error = error.code().into();
                     }
                     if self.issue.is_some() {
                         return Err(error.code().into());
@@ -446,18 +463,23 @@ impl LeaseOwner {
         }
     }
 
-    fn terminal_retry(&mut self) -> Result<Option<CredentialCall>, String> {
-        let Some(terminal) = &mut self.terminal else {
+    fn terminal_retry(&self) -> Result<Option<CredentialCall>, String> {
+        let Some(terminal) = &self.terminal else {
             return Ok(None);
         };
         let now = Instant::now();
         if now < terminal.retry_at {
             return Err(terminal.error.code().into());
         }
-        // Reserve the next retry before I/O, even if a caller cancels or the
-        // dial fails before reaching ck-bus at all.
-        terminal.retry_at = now + MAX_ISSUE_PAUSE;
         Ok(Some(terminal.call))
+    }
+
+    fn reserve_terminal_attempt(&mut self) {
+        // A terminal deadline is reserved immediately before real work, not
+        // when a caller merely finds the retry due.
+        if let Some(terminal) = &mut self.terminal {
+            terminal.retry_at = Instant::now() + MAX_ISSUE_PAUSE;
+        }
     }
 
     fn defer_terminal(&mut self, error: &CredentialError, call: CredentialCall) {
@@ -570,6 +592,7 @@ impl LeaseOwner {
         } else {
             self.next_issue = Some(now + pause);
         }
+        self.reserve_terminal_attempt();
         match route.issue().await {
             Ok(credential) => {
                 self.issue = None;

@@ -676,6 +676,106 @@ async fn dial_pause_resets_after_a_successful_dial() {
     assert_eq!(dials.get(), 2);
 }
 
+struct SlowRenewal {
+    inner: Arc<LocalCredential>,
+    starts: Mutex<Vec<tokio::time::Instant>>,
+}
+
+impl NonceSigner for SlowRenewal {
+    fn sign<'a>(&'a self, key: &'a str, nonce: &'a [u8]) -> SignFuture<'a> {
+        self.inner.sign(key, nonce)
+    }
+}
+
+#[async_trait]
+impl CredentialProvider for SlowRenewal {
+    async fn issue(&self) -> Result<Credential, CredentialError> {
+        self.inner.issue().await
+    }
+
+    async fn renewal(&self, _: &Credential) -> Result<Renewal, CredentialError> {
+        self.starts
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
+        std::future::pending().await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_callers_cannot_bypass_the_renew_pause() {
+    let slow = Arc::new(SlowRenewal {
+        inner: credentials(),
+        starts: Mutex::default(),
+    });
+    let route = slow.clone() as Arc<dyn CredentialProvider>;
+    let mut owner = LeaseOwner::default();
+    let lease = owner
+        .open(std::future::ready(Ok(route.clone())), ready, || {
+            SocketStatus::Down(None)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    lease.credential.lock().unwrap().exp = now_ms() / 1000 + 299;
+    let start = tokio::time::Instant::now();
+    for second in 0..=20 {
+        let tick = start + Duration::from_secs(second);
+        tokio::time::advance(tick.saturating_duration_since(tokio::time::Instant::now())).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            owner.open(std::future::ready(Ok(route.clone())), ready, || {
+                SocketStatus::Usable
+            }),
+        )
+        .await;
+        if second == 0 {
+            assert!(
+                result.is_err(),
+                "the first caller cancels an active renewal"
+            );
+        }
+    }
+    let attempts: Vec<_> = slow
+        .starts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|at| (*at - start).as_secs())
+        .collect();
+    assert_eq!(attempts, [0, 5, 15]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_callers_cannot_bypass_the_dial_pause() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    open_owner(&mut owner, &provider, ready).await.unwrap();
+    let start = tokio::time::Instant::now();
+    let attempts = Mutex::new(Vec::new());
+    for second in 0..=20 {
+        let tick = start + Duration::from_secs(second);
+        tokio::time::advance(tick.saturating_duration_since(tokio::time::Instant::now())).await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            open_owner_at(
+                &mut owner,
+                &provider,
+                |_| {
+                    attempts.lock().unwrap().push(start.elapsed().as_secs());
+                    std::future::pending::<Result<Arc<LocalLease>, String>>()
+                },
+                || SocketStatus::Usable,
+            ),
+        )
+        .await;
+        if second == 0 {
+            assert!(result.is_err(), "the first caller cancels an active dial");
+        }
+    }
+    assert_eq!(attempts.into_inner().unwrap(), [0, 5, 15]);
+}
+
 #[tokio::test]
 async fn failed_renewal_does_not_retire_the_working_socket() {
     let Some(server) = LocalNats::start().await else {
@@ -711,6 +811,76 @@ async fn failed_renewal_does_not_retire_the_working_socket() {
         .await
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_sign_retry_is_not_skipped_by_the_dial_pause() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    open_owner(&mut owner, &provider, signing_dial)
+        .await
+        .unwrap();
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .signs
+        .push_back(answer("ckbus_grant_refused"));
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, signing_dial).await),
+        "ckbus_grant_refused"
+    );
+    let attempts = Mutex::new(Vec::new());
+    for second in (2..=600).step_by(2) {
+        let tick = start + Duration::from_secs(second);
+        if tick < tokio::time::Instant::now() {
+            continue;
+        }
+        tokio::time::advance(tick.saturating_duration_since(tokio::time::Instant::now())).await;
+        let _ = open_owner(&mut owner, &provider, |_| async {
+            attempts.lock().unwrap().push(start.elapsed().as_secs());
+            tokio::time::advance(Duration::from_secs(3)).await;
+            Err("nats_connect_failed".into())
+        })
+        .await;
+    }
+    assert_eq!(
+        attempts.into_inner().unwrap(),
+        [60, 120, 180, 240, 300, 360, 420, 480, 540, 600]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_terminal_issue_retry_does_not_spend_its_deadline_on_a_failed_route() {
+    let provider = credentials();
+    let mut owner = LeaseOwner::default();
+    provider
+        .script
+        .lock()
+        .unwrap()
+        .issues
+        .push_back(answer("ckbus_grant_refused"));
+    assert_eq!(
+        ended(open_owner(&mut owner, &provider, ready).await),
+        "ckbus_grant_refused"
+    );
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let refused_route = std::future::ready(Err::<Arc<dyn CredentialProvider>, _>(
+        "fixture route unavailable".into(),
+    ));
+    assert_eq!(
+        owner
+            .open(refused_route, ready, || SocketStatus::Down(None))
+            .await
+            .err()
+            .as_deref(),
+        Some("fixture route unavailable")
+    );
+    // The failed route is paced, but it never attempted the issue RPC.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(open_owner(&mut owner, &provider, ready).await.is_ok());
+    assert_eq!(provider.calls(), ["issue", "issue"]);
 }
 
 #[tokio::test(start_paused = true)]
