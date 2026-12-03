@@ -1,14 +1,15 @@
 //! A delete that keeps failing is parked, and what parking leaves alone.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use cortexkit_role_compaction::read::SessionRef;
 use rusqlite::{params, Connection};
+use tokio::time::Instant;
 
-use super::fixture_tests::{seed_session, store, AGENT, GONE, HARNESS};
-use super::support_tests::{keep_state, nothing_listed, TestHost};
-use crate::retire::rows;
-use crate::retire::Retire;
+use super::fixture_tests::{seed_session, store, AGENT, GONE, HARNESS, OTHER};
+use super::support_tests::{complete, keep_state, nothing_listed, opened, Listed, TestHost};
+use crate::retire::{rows, Retire, ATTEMPT_RETRY, REPEAT_AFTER};
 
 /// A chat whose delete was decided and cannot finish: every delete of its
 /// summaries is refused. The refusing trigger is a temporary one, on the
@@ -124,6 +125,60 @@ async fn in_process_retries_wait_a_minute_then_ten() {
     tokio::time::advance(std::time::Duration::from_secs(61)).await;
     retire.check().await;
     assert_eq!(state(&host.conn.lock().unwrap()), ("parked".into(), 3));
+}
+
+async fn timer_round(retire: &Arc<Retire<Arc<Listed>, Arc<TestHost>>>, due: Instant) {
+    assert_eq!(*retire.timer.lock().unwrap(), Some(due));
+    tokio::time::timeout_at(due + Duration::from_secs(1), retire.wake.notified())
+        .await
+        .expect("the armed timer did not wake the round");
+    assert_eq!(Instant::now(), due);
+    retire.step().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_displaced_delete_retry_is_rearmed_when_the_cadence_round_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = stuck(dir.path());
+    let empty = complete(Vec::new(), true);
+    let other = complete(vec![opened(AGENT, AGENT, HARNESS, OTHER)], true);
+    let list = Listed::with([empty.clone(), other, empty]);
+    let retire = Retire::new(Arc::clone(&list), Arc::clone(&host));
+    let start = Instant::now();
+    retire.check().await;
+    assert_eq!(state(&host.conn.lock().unwrap()), ("deleting".into(), 1));
+
+    // The second failure arms a ten-minute retry, then the new sighting
+    // in the same round replaces it with a minute's cadence.
+    let first_retry = start + ATTEMPT_RETRY[0];
+    timer_round(&retire, first_retry).await;
+    assert_eq!(state(&host.conn.lock().unwrap()), ("deleting".into(), 2));
+    let retry = first_retry + ATTEMPT_RETRY[1];
+    assert_eq!(retire.next_attempt.lock().unwrap()[GONE], retry);
+
+    // The next list is empty, so this round must leave only the pending
+    // delete's retry. It must not try the delete ahead of that deadline.
+    timer_round(&retire, first_retry + REPEAT_AFTER).await;
+    assert_eq!(state(&host.conn.lock().unwrap()), ("deleting".into(), 2));
+    assert!(retire.sightings.lock().unwrap().is_empty());
+    assert_eq!(list.reads(), 3);
+    host.conn
+        .lock()
+        .unwrap()
+        .execute_batch("DROP TRIGGER temp.stuck")
+        .unwrap();
+
+    timer_round(&retire, retry).await;
+    assert_eq!(state(&host.conn.lock().unwrap()).0, "deleted");
+    assert_eq!(list.reads(), 4);
+    assert_eq!(*retire.timer.lock().unwrap(), None);
+    if tokio::time::timeout(Duration::from_secs(1), retire.wake.notified())
+        .await
+        .is_ok()
+    {
+        retire.step().await;
+    }
+    assert_eq!(list.reads(), 4, "the rearmed retry ran more than once");
 }
 
 /// Once parked, a delete no longer holds the fence up and no longer makes

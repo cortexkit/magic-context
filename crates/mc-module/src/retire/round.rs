@@ -452,13 +452,13 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
         let this = Arc::clone(self);
         tokio::spawn(async move {
             tokio::time::sleep_until(due).await;
-            {
-                let mut timer = this.timer.lock().expect("retire timer");
-                if *timer == Some(due) {
-                    *timer = None;
-                }
+            let mut timer = this.timer.lock().expect("retire timer");
+            // A sooner round can replace this timer and rearm any work
+            // still waiting. The old sleeper must not start another round.
+            if *timer == Some(due) {
+                *timer = None;
+                this.bump();
             }
-            this.bump();
         });
     }
 }

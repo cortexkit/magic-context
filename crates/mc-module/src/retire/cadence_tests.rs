@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use super::fixture_tests::{store, AGENT, GONE, HARNESS, OTHER};
 use super::support_tests::{complete, opened, Listed, TestHost};
 use crate::retire::listing::{Listing, RetiredChats};
-use crate::retire::{rows, Retire, REPEAT_AFTER};
+use crate::retire::{rows, Retire, LIST_RETRY, REPEAT_AFTER};
 
 struct SlowList {
     inner: Arc<Listed>,
@@ -72,6 +72,77 @@ async fn marker_round(retire: &Arc<Fixture>) {
     take_wake(retire).await;
 }
 
+async fn assert_no_read_for(retire: &Arc<Fixture>, duration: Duration) {
+    let before = retire.source.inner.reads();
+    if tokio::time::timeout(duration, retire.wake.notified())
+        .await
+        .is_ok()
+    {
+        retire.step().await;
+    }
+    assert_eq!(
+        retire.source.inner.reads(),
+        before,
+        "an extra list read ran"
+    );
+}
+
+fn list_not_caught_up(retire: &Fixture) {
+    *retire.source.inner.script.lock().unwrap() = [complete(Vec::new(), false)].into();
+}
+
+async fn replace_ladder_timer(retire: &Arc<Fixture>) -> (Instant, Instant) {
+    let start = Instant::now();
+    list_not_caught_up(retire);
+    retire.check().await;
+    let first_retry = start + LIST_RETRY[0];
+    assert_eq!(scheduled(retire), Some(first_retry));
+    assert_eq!(take_wake(retire).await, first_retry);
+    let ladder_due = first_retry + LIST_RETRY[1];
+    assert_eq!(scheduled(retire), Some(ladder_due));
+
+    // At 100 s the marker round sights a chat. Its minute cadence (160 s)
+    // replaces the ladder's longer backoff (180 s).
+    tokio::time::advance(Duration::from_secs(40)).await;
+    list(retire, &[GONE]);
+    marker_round(retire).await;
+    let cadence_due = Instant::now() + REPEAT_AFTER;
+    assert_eq!(scheduled(retire), Some(cadence_due));
+    assert!(cadence_due < ladder_due);
+    (cadence_due, ladder_due)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_superseded_ladder_timer_does_not_read_the_list() {
+    let (_dir, retire) = fixture();
+    let (cadence_due, ladder_due) = replace_ladder_timer(&retire).await;
+    assert_eq!(take_wake(&retire).await, cadence_due);
+    assert_eq!(state(&retire, GONE).as_deref(), Some("deleted"));
+    assert_eq!(retire.source.inner.reads(), 4);
+    assert_eq!(scheduled(&retire), None);
+    assert_no_read_for(&retire, ladder_due - cadence_due + Duration::from_secs(1)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_not_caught_up_read_rearms_the_ladder_after_a_cadence_replaced_it() {
+    let (_dir, retire) = fixture();
+    let (cadence_due, ladder_due) = replace_ladder_timer(&retire).await;
+
+    // The marker round reset the ladder. A not-caught-up read at the
+    // cadence starts the ladder again, even if no other round is prompted.
+    list_not_caught_up(&retire);
+    assert_eq!(take_wake(&retire).await, cadence_due);
+    let retry = cadence_due + LIST_RETRY[0];
+    assert_eq!(scheduled(&retire), Some(retry));
+    assert_no_read_for(&retire, ladder_due - cadence_due + Duration::from_secs(1)).await;
+    assert!(Instant::now() < retry);
+
+    list(&retire, &[]);
+    assert_eq!(take_wake(&retire).await, retry);
+    assert_eq!(retire.source.inner.reads(), 5);
+    assert_eq!(scheduled(&retire), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_sighting_aging_during_a_marker_read_does_not_add_a_wake() {
     let (_dir, retire) = fixture();
@@ -102,6 +173,7 @@ async fn a_sighting_aging_during_a_marker_read_does_not_add_a_wake() {
     assert_eq!(state(&retire, OTHER).as_deref(), Some("deleted"));
     assert!(retire.sightings.lock().unwrap().is_empty());
     assert_eq!(scheduled(&retire), None);
+    assert_no_read_for(&retire, REPEAT_AFTER + Duration::from_secs(1)).await;
 }
 
 #[tokio::test(start_paused = true)]
