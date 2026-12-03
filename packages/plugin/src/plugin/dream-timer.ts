@@ -43,16 +43,15 @@ import {
     releaseGitSweepLease,
     renewGitSweepLease,
 } from "../features/magic-context/git-commits";
-import {
-    embedUnembeddedMemoriesForProject,
-    getProjectEmbeddingSnapshot,
-} from "../features/magic-context/memory/embedding";
 import { isUsableProjectIdentity } from "../features/magic-context/memory/project-identity";
 import { pruneMissingProjectIdentities } from "../features/magic-context/memory/project-identity-cache";
 import {
     drainCommitBacklogForProject,
     drainProjectEmbeddingIdentityMaintenance,
     drainStaleEmbeddingIdentitiesForProject,
+    type EmbedMemoriesOutcome,
+    embedUnembeddedMemoriesForProjectOutcome,
+    getProjectEmbeddingSnapshot,
 } from "../features/magic-context/project-embedding-registry";
 import { runDueCompiledSmartNoteChecks } from "../features/magic-context/smart-notes/runner";
 import {
@@ -235,6 +234,7 @@ function logEmptyIdentityRefusalOnce(directory: string): void {
 /** All projects that have called startDreamScheduleTimer in this process,
  *  keyed by directory so re-registration of the same directory is idempotent. */
 const registeredProjects = new Map<string, ProjectRegistration>();
+const lastMemoryEmbeddingSkip = new WeakMap<ProjectRegistration, string>();
 
 function stopDreamScheduleTimerIfIdle(): void {
     if (registeredProjects.size !== 0) return;
@@ -297,6 +297,7 @@ export async function startDreamScheduleTimer(
         }
     }
     registeredProjects.set(args.directory, args);
+    if (previousRegistration !== args) lastMemoryEmbeddingSkip.delete(args);
 
     if (isNewRegistration) {
         log(
@@ -535,23 +536,61 @@ async function runProjectMaintenance(
         reg.memoryEnabled === true ||
         current.gitCommitIndexing?.enabled === true ||
         reg.historianChildSweep !== undefined;
-    if (!projectMaintenanceEnabled) return;
+    if (!projectMaintenanceEnabled) {
+        logMemoryEmbeddingOutcome(reg, { kind: "disabled" });
+        return;
+    }
 
     await reg.ensureRegistered(reg.directory, db);
     const memorySnapshot = getProjectEmbeddingSnapshot(reg.projectIdentity);
-    if (memorySnapshot?.enabled) {
-        const embeddedCount = await embedUnembeddedMemoriesForProject(db, reg.projectIdentity);
-        if (embeddedCount > 0) {
-            log(
-                `[magic-context] proactively embedded ${embeddedCount} ${embeddedCount === 1 ? "memory" : "memories"} for project ${reg.projectIdentity}`,
-            );
-        }
-        // Compartment-chunk backfill remains demand-driven to avoid bursty
-        // requests to local embedding endpoints.
-    }
+    // Embedding summarized session history stays demand-driven to avoid bursty
+    // requests to local embedding endpoints.
+    const outcome: EmbedMemoriesOutcome = memorySnapshot?.enabled
+        ? await embedUnembeddedMemoriesForProjectOutcome(db, reg.projectIdentity)
+        : { kind: "disabled" };
+    logMemoryEmbeddingOutcome(reg, outcome);
     // Indexing commit text does not require an embedding provider. Only the
     // optional vector backfill depends on the embedding snapshot.
     await sweepProject(current, origin, db, current.gitCommitIndexing?.enabled === true);
+}
+
+function logMemoryEmbeddingOutcome(reg: ProjectRegistration, outcome: EmbedMemoriesOutcome): void {
+    let reason: string;
+    let missingCount: number | undefined;
+    switch (outcome.kind) {
+        case "done":
+            reason = "nothing missing";
+            break;
+        case "disabled":
+            reason = "embedding disabled";
+            break;
+        case "unavailable":
+            reason = outcome.reason === "busy" ? "a session is busy" : "provider unavailable";
+            missingCount = outcome.missingCount;
+            break;
+        case "embedded": {
+            const { count } = outcome;
+            if (count > 0) {
+                lastMemoryEmbeddingSkip.delete(reg);
+                log(
+                    `[magic-context] proactively embedded ${count} ${count === 1 ? "memory" : "memories"} for project ${reg.projectIdentity}`,
+                );
+                return;
+            }
+            reason = "no vectors saved";
+            missingCount = outcome.missingCount;
+            break;
+        }
+        case "failed":
+            // The embedder already logged the failure for this project.
+            lastMemoryEmbeddingSkip.delete(reg);
+            return;
+    }
+    const missing = missingCount === undefined ? "" : ` (${missingCount} missing at check)`;
+    const line = `[magic-context] proactive memory embedding skipped for project ${reg.projectIdentity}: ${reason}${missing}`;
+    if (line === lastMemoryEmbeddingSkip.get(reg)) return;
+    log(line);
+    lastMemoryEmbeddingSkip.set(reg, line);
 }
 
 /**
