@@ -40,6 +40,58 @@ fn progress(target: &str) -> Value {
     json!({"state":"done", "checksum":"list", "target":{"harness":"opencode2", "session":target, "runner":"runner"}})
 }
 
+#[tokio::test(start_paused = true)]
+async fn applying_runner_progress_without_fences_holds_both_chats_until_done() {
+    use super::support_tests::{complete, opened, Listed, TestHost};
+    use crate::retire::{deciding::MOVE_UNFINISHED, rows, Retire, REPEAT_AFTER};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    let source = "old:source";
+    let target = "new-target";
+    let key = runner_progress_key("pi", source);
+    let mut record = progress(target);
+    record["state"] = "applying".into();
+    put(&conn, &key, &record);
+    let listed = complete(
+        vec![
+            opened(AGENT, AGENT, "pi", source),
+            opened(AGENT, AGENT, "opencode2", target),
+        ],
+        true,
+    );
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    let retire = Retire::new(Listed::with([listed]), Arc::clone(&host));
+    retire.check().await;
+    tokio::time::advance(REPEAT_AFTER).await;
+    retire.check().await;
+    {
+        let conn = host.conn.lock().unwrap();
+        let left = rows::left_stored(&conn).unwrap();
+        for id in [source, target] {
+            assert!(
+                left.contains(&(id.to_owned(), MOVE_UNFINISHED.to_owned())),
+                "{id}: {left:?}"
+            );
+            assert!(!rows::closed_chat(&conn, id).unwrap());
+        }
+        conn.execute(
+            "UPDATE schema_migrations_meta SET value = ?2 WHERE key = ?1",
+            params![key, progress(target).to_string()],
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        tokio::time::advance(REPEAT_AFTER).await;
+        retire.check().await;
+    }
+    let conn = host.conn.lock().unwrap();
+    for id in [source, target] {
+        assert_eq!(rows::decided(&conn, id).unwrap().unwrap().0, "deleted");
+    }
+}
+
 #[test]
 fn only_the_owned_source_fence_and_corroborated_runner_progress_are_removed() {
     let dir = tempfile::tempdir().unwrap();

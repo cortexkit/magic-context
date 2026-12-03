@@ -19,7 +19,7 @@
 //! in this process adds a row of it, and another process re-keys rows only
 //! through a plan ([`crate::move_batches`]), which the count sees.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use rusqlite::Connection;
@@ -91,7 +91,15 @@ pub(crate) fn mark(
 ) -> Result<Vec<(String, Done)>, String> {
     let records =
         super::move_records::MoveRecords::read(conn).map_err(|error| error.to_string())?;
-    mark_with_move_records(conn, chats, sessions_unknown, epoch, now, &records)
+    mark_with_move_records(
+        conn,
+        chats,
+        sessions_unknown,
+        epoch,
+        now,
+        &records,
+        &BTreeMap::new(),
+    )
 }
 
 fn mark_with_move_records(
@@ -101,6 +109,7 @@ fn mark_with_move_records(
     epoch: Option<i64>,
     now: i64,
     move_records: &super::move_records::MoveRecords,
+    source_harnesses: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<Vec<(String, Done)>, String> {
     let tx = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -126,6 +135,18 @@ fn mark_with_move_records(
             .map_err(|e| e.to_string())?
             .is_empty()
             || move_records.unfinished_keys(&chat.session).next().is_some()
+            || super::move_records::source_is_applying(
+                &tx,
+                &chat.session,
+                source_harnesses
+                    .get(&chat.session)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .chain(chat.holders.iter().map(|(_, harness)| harness.as_str()))
+                    .chain(records.iter().map(|(_, harness, _)| harness.as_str())),
+            )
+            .map_err(|error| error.to_string())?
         {
             Some(MOVE_UNFINISHED)
         } else if records
@@ -404,6 +425,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             };
             let mut marking = Vec::new();
             let mut agents = Vec::new();
+            let mut source_harnesses = BTreeMap::new();
             for (chat, mut holders) in pending.by_ref().take(DECISION_CHATS) {
                 match self.host.holders(&chat.session) {
                     Ok(sessions) => holders.sessions = sessions,
@@ -418,11 +440,22 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                 if !self.covered(&chat, &holders).await {
                     continue;
                 }
-                agents.push((
-                    chat.session.clone(),
-                    chat.agent.clone(),
-                    holders.harnesses(),
-                ));
+                let harnesses = holders.harnesses();
+                let mut candidates = harnesses.clone();
+                // A move may already have taken all the rows under its old
+                // name. An opened binding still tells us that name's harness.
+                candidates.extend(
+                    chat.first
+                        .iter()
+                        .chain(&chat.second)
+                        .filter(|entry| {
+                            entry.opened_here
+                                && entry.session.as_deref() == Some(chat.session.as_str())
+                        })
+                        .filter_map(|entry| entry.harness.clone()),
+                );
+                source_harnesses.insert(chat.session.clone(), candidates);
+                agents.push((chat.session.clone(), chat.agent.clone(), harnesses));
                 marking.push(ToMark {
                     session: chat.session,
                     agent: chat.agent,
@@ -446,6 +479,7 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
                     Some(epoch),
                     now,
                     &batch_moves,
+                    &source_harnesses,
                 )
             })
             .await;

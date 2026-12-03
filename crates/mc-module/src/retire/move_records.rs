@@ -312,6 +312,27 @@ pub(crate) fn progress_candidates(
     keys
 }
 
+/// Older runner moves did not write a separate record naming the source.
+/// Their progress names the destination but only its key identifies the source.
+pub(crate) fn source_is_applying<'a>(
+    conn: &Connection,
+    chat: &str,
+    harnesses: impl IntoIterator<Item = &'a str>,
+) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM schema_migrations_meta WHERE key = ?1
+         AND CASE WHEN json_valid(value) THEN json_extract(value, '$.state') = 'applying' ELSE 0 END)",
+    )?;
+    for harness in harnesses {
+        if statement.query_row([runner_progress_key(harness, chat)], |row| {
+            row.get::<_, bool>(0)
+        })? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn text<'a>(record: &'a Value, field: &str) -> Option<&'a str> {
     record[field].as_str().filter(|s| !s.trim().is_empty())
 }
