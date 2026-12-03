@@ -288,7 +288,10 @@ describe("shadow embedding historical backfill", () => {
         );
 
         seedPrimaryMemories(db, project, 66);
-        const ids = Array.from(loadAllEmbeddings(db, project, primaryModelId(project)).keys(), String);
+        const ids = Array.from(
+            loadAllEmbeddings(db, project, primaryModelId(project)).keys(),
+            String,
+        );
         const [first, ...rest] = ids;
         enqueueShadowEmbeddingItems(project, "memory", [first.padStart(512 * 1024 + 1, "0")]);
         await flushShadowEmbeddingBacklog(project);

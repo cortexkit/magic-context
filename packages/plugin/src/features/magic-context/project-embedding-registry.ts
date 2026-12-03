@@ -247,6 +247,8 @@ interface ShadowQueueItem {
 const shadowRegistrations = new Map<string, ShadowEmbeddingRegistration>();
 const shadowQueue: ShadowQueueItem[] = [];
 let shadowWorker: Promise<void> | null = null;
+// A slow provider can hold the worker while primary writes continue.
+const SHADOW_MAX_QUEUED_ENTRIES = 64;
 const SHADOW_MAX_ITEMS_PER_TICK = 64;
 const SHADOW_MAX_BYTES_PER_TICK = 512 * 1024;
 const SHADOW_MAX_WALL_CLOCK_MS = 2_000;
@@ -1702,8 +1704,29 @@ export function enqueueShadowEmbeddingItems(
     scope: ShadowScope,
     ids: readonly string[],
 ): void {
-    if (ids.length === 0 || !shadowRegistrations.has(projectIdentity)) return;
-    shadowQueue.push({ projectIdentity, scope, ids: [...ids] });
+    const shadow = shadowRegistrations.get(projectIdentity);
+    if (ids.length === 0 || !shadow) return;
+    if (shadowQueue.length >= SHADOW_MAX_QUEUED_ENTRIES || ids.length > SHADOW_MAX_ITEMS_PER_TICK) {
+        const db = dbForShadowQueue.get(projectIdentity);
+        const primary = projectRegistrations.get(projectIdentity);
+        if (!db || !primary || untrustedLoadProjects.has(projectIdentity)) return;
+        if (scope === "memory" && !primary.features.memoryEnabled) return;
+        if (shadowModelIdForScope(primary, scope) === "off") return;
+        const pending = pendingShadowBackfills.get(projectIdentity) ?? new Set<ShadowScope>();
+        if (!pending.has(scope)) {
+            // The primary lane stores the rows before enqueue. Clear the stall to let backfill run.
+            resetShadowBackfillProgress(
+                db,
+                projectIdentity,
+                scope,
+                shadowModelIdForScope(shadow, scope),
+            );
+            pending.add(scope);
+            pendingShadowBackfills.set(projectIdentity, pending);
+        }
+    } else {
+        shadowQueue.push({ projectIdentity, scope, ids: [...ids] });
+    }
     startShadowWorker();
 }
 
@@ -1899,6 +1922,7 @@ function pumpShadowBackfill(): void {
             continue;
         }
         for (const scope of [...scopes]) {
+            if (shadowQueue.length >= SHADOW_MAX_QUEUED_ENTRIES) return;
             const primaryModelId = shadowModelIdForScope(primary, scope);
             const shadowModelId = shadowModelIdForScope(shadow, scope);
             const stallKey = `${projectIdentity}:${scope}`;
@@ -1974,6 +1998,25 @@ function pumpShadowBackfill(): void {
     }
 }
 
+function resetShadowBackfillProgress(
+    db: Database,
+    projectIdentity: string,
+    scope: ShadowScope,
+    modelId: string,
+): void {
+    const stallKey = `${projectIdentity}:${scope}`;
+    shadowBackfillStopReasons.delete(stallKey);
+    shadowBackfillLastIds.delete(stallKey);
+    shadowBackfillLastWriteOutcomes.delete(stallKey);
+    updatePersistedShadowBackfillState(db, projectIdentity, scope, modelId, (state) => ({
+        ...state,
+        stopReason: undefined,
+        candidateSignature: undefined,
+        writeRefusalReason: undefined,
+        stoppedAt: undefined,
+    }));
+}
+
 function maybeArmShadowBackfill(
     db: Database,
     projectIdentity: string,
@@ -2033,21 +2076,11 @@ function maybeArmShadowBackfill(
             shadowBackfillStopReasons.set(stallKey, "stalled_no_progress");
             continue;
         }
-        shadowBackfillStopReasons.delete(stallKey);
-        shadowBackfillLastIds.delete(stallKey);
-        shadowBackfillLastWriteOutcomes.delete(stallKey);
-        updatePersistedShadowBackfillState(db, projectIdentity, scope, shadowModelId, (state) => ({
-            ...state,
-            stopReason: undefined,
-            candidateSignature: undefined,
-            writeRefusalReason: undefined,
-            stoppedAt: undefined,
-        }));
+        resetShadowBackfillProgress(db, projectIdentity, scope, shadowModelId);
         pending.add(scope);
     }
     if (pending.size === 0) return;
     pendingShadowBackfills.set(projectIdentity, pending);
-    pumpShadowBackfill();
     startShadowWorker();
 }
 
