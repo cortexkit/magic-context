@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, jest, spyOn, test } from "bun:test";
 import { RerankConfigSchema } from "../../config/schema/magic-context";
 import * as logger from "../../shared/logger";
 import { Database } from "../../shared/sqlite";
@@ -202,25 +202,62 @@ test("refuses twenty-one candidates in one batch without a hosted call", async (
 });
 
 test("remote timeout retains original order and never tries Synapse", async () => {
-    const config = remote(() => new Promise(() => {}), false, { timeout_ms: 50 });
-    let skipped = "";
-    const start = performance.now();
-    expect(
-        await rerankSearchResults(
-            { remote: config },
-            query,
-            baseline,
-            pool,
-            texts,
-            3,
-            undefined,
-            (line) => {
+    const arrived = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<Response>();
+    const config = remote(
+        (request) => {
+            // Only the client deadline may end the withheld reply.
+            server?.timeout(request, 0);
+            arrived.resolve();
+            return reply.promise;
+        },
+        false,
+        { timeout_ms: 50 },
+    );
+    const database = store();
+    const expected = await unifiedSearch(database, "s", "git:test", query, {
+        ...options,
+        explicitSearch: true,
+        rerank: false,
+    });
+    const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+    try {
+        let synapseCalls = 0;
+        let skipped = "";
+        let actual: UnifiedSearchResult[] | undefined;
+        const search = unifiedSearch(database, "s", "git:test", query, {
+            ...options,
+            rerankClient: {
+                async call() {
+                    synapseCalls++;
+                    throw new Error("Synapse must not be called");
+                },
+                close() {},
+            },
+            explicitSearch: true,
+            rerankConfig: config,
+            onRerankSkipped: (line) => {
                 skipped = line;
             },
-        ),
-    ).toBe(baseline);
-    expect(skipped).toBe("Reranking skipped: timeout");
-    expect(performance.now() - start).toBeLessThan(1000);
+        });
+        void search.then((results) => {
+            actual = results;
+        });
+        // The peer has the request but won't reply until the search is over.
+        expect(await Promise.race([arrived.promise.then(() => "arrived"), search])).toBe("arrived");
+        jest.advanceTimersByTime(49);
+        await settle();
+        expect(actual).toBeUndefined();
+        jest.advanceTimersByTime(1);
+        await settle();
+        expect(actual).toEqual(expected);
+        expect(skipped).toBe("Reranking skipped: timeout");
+        expect(synapseCalls).toBe(0);
+    } finally {
+        reply.resolve(new Response());
+        jest.useRealTimers();
+    }
 });
 
 test("ctx_search abort signal cancels a hosted call mid-request", async () => {
