@@ -65,6 +65,7 @@ def main():
     parser.add_argument("--timeout", required=True, type=float, help="seconds per attempt")
     parser.add_argument("--delay", type=float, default=2, help="seconds between attempts")
     parser.add_argument("--reset", type=Path, action="append", default=[], help="scratch path to remove after failure")
+    parser.add_argument("--no-retry-exit", type=int, help="exit code that indicates a permanent failure")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -84,6 +85,8 @@ def main():
         except (OSError, subprocess.SubprocessError) as error:
             print(f"retry-install: {args.label}: attempt {number}/3 could not be cleaned up: {error}", file=sys.stderr)
             return 1
+        if status == args.no_retry_exit:
+            return status
         if number == 3:
             print(f"retry-install: {args.label} failed after 3 attempts ({reason})", file=sys.stderr)
             return status
