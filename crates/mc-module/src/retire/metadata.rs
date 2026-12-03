@@ -29,6 +29,8 @@ use Class::*;
 // plugin and CLI keys are classed from their known writers, not guarded at
 // runtime: a new family is left untouched and counted by `ck doctor`.
 const FAMILIES: &[(&str, Class)] = &[
+    // The 0.49 plugin and CLI read this as a stand-down marker. They refuse
+    // stores above version 95, so the marker can go with the chat here.
     (move_in::FENCE_PREFIX, MoveRecord),
     (move_in::RUNNER_PROGRESS_PREFIX, MoveRecord),
     (move_renumber::PROGRESS_PREFIX, MoveRecord),
