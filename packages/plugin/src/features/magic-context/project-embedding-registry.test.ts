@@ -2281,7 +2281,7 @@ describe("project embedding registry", () => {
         `,
                 getDatabasePath(db)!,
             ],
-            { stdin: "pipe", stdout: "pipe", stderr: "inherit" },
+            { stdin: "pipe", stdout: "pipe", stderr: "inherit", windowsHide: true },
         );
         const ack = outside.stdout.getReader();
         const writer = new Database(getDatabasePath(db)!);
