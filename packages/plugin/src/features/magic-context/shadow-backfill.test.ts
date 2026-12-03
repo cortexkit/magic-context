@@ -26,6 +26,7 @@ import {
     _resetProjectEmbeddingRegistryForTests,
     _setShadowBackfillNowForTests,
     _setTestProviderFactoryForProject,
+    drainCommitBacklogForProject,
     embedUnembeddedCompartmentChunksForProject,
     enqueueShadowEmbeddingItems,
     flushShadowEmbeddingBacklog,
@@ -370,6 +371,145 @@ describe("shadow embedding historical backfill", () => {
         enqueueShadowEmbeddingItems(project, "memory", rest);
         await flushShadowEmbeddingBacklog(project);
         expect(countShadowMemoryRows(db, project, shadowModelId(project))).toBe(66);
+    });
+
+    async function expectProducerOverflowRecovered(scope: "commit" | "chunk"): Promise<void> {
+        const db = useTempDb();
+        const project = `git:shadow-overflow-${scope}`;
+        const started = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const shadowBatches: string[][] = [];
+        useFakeProviders(async (config, texts) => {
+            if (config.provider === "synapse") {
+                shadowBatches.push(texts);
+                started.resolve();
+                await release.promise;
+            }
+            return texts.map(() => new Float32Array([1, 1]));
+        });
+        registerProjectEmbedding(
+            db,
+            project,
+            localConfig("model-primary", 512),
+            { memoryEnabled: true, gitCommitEnabled: scope === "commit" },
+            "/tmp/shadow-producer-overflow",
+        );
+        registerProjectShadowEmbedding(
+            db,
+            project,
+            synapseConfig("fp-producer-overflow"),
+            "/tmp/shadow-producer-overflow",
+        );
+
+        const rowCount = 67;
+        const messageFor = (ordinal: number) => `overflow source row ${ordinal}`;
+        const sourceIds = new Map<number, string | number>();
+        try {
+            if (scope === "commit") {
+                for (let ordinal = 1; ordinal <= rowCount; ordinal++) {
+                    const commit = makeGitCommit(ordinal.toString(16).padStart(2, "0"), ordinal);
+                    upsertCommits(db, project, [{ ...commit, message: messageFor(ordinal) }]);
+                    sourceIds.set(ordinal, commit.sha);
+                    const count = await drainCommitBacklogForProject(
+                        db,
+                        project,
+                        Date.now() + 5_000,
+                    );
+                    expect(count).toBe(1);
+                    if (ordinal === 1) await started.promise;
+                }
+                expect(countEmbeddedCommits(db, project, primaryModelId(project))).toBe(rowCount);
+            } else {
+                const session = "ses-shadow-chunk-producer-overflow";
+                recordSessionProjectIdentity(db, session, project);
+                const insert = db.prepare(
+                    "INSERT INTO message_history_fts (session_id, message_ordinal, message_id, role, content) VALUES (?, ?, ?, 'assistant', ?)",
+                );
+                appendCompartments(
+                    db,
+                    session,
+                    Array.from({ length: rowCount }, (_, index) => {
+                        const ordinal = index + 1;
+                        const messageId = `a${ordinal}`;
+                        const message = messageFor(ordinal);
+                        const result = insert.run(session, ordinal, messageId, message) as {
+                            lastInsertRowid: number | bigint;
+                        };
+                        recordMessageFtsRowid(db, session, ordinal, result.lastInsertRowid);
+                        return {
+                            sequence: index,
+                            startMessage: ordinal,
+                            endMessage: ordinal,
+                            startMessageId: messageId,
+                            endMessageId: messageId,
+                            title: message,
+                            content: message,
+                            p1: message,
+                        };
+                    }),
+                );
+                for (const compartment of getCompartments(db, session)) {
+                    sourceIds.set(compartment.startMessage, compartment.id);
+                }
+                let embedded = 0;
+                while (embedded < rowCount) {
+                    const count = await embedUnembeddedCompartmentChunksForProject(db, project);
+                    expect(count).toBeGreaterThan(0);
+                    if (embedded === 0) await started.promise;
+                    embedded += count;
+                }
+                expect(embedded).toBe(rowCount);
+            }
+            expect(shadowBatches).toHaveLength(1);
+            expect(getShadowBackfillRemaining(db, project)[scope]).toBe(rowCount);
+        } finally {
+            release.resolve();
+            await flushShadowEmbeddingBacklog();
+        }
+
+        const ordinals = (texts: string[]) =>
+            texts.map((text) => Number(text.match(/overflow source row (\d+)/)?.[1]));
+        const liveRows = new Set(ordinals(shadowBatches.slice(0, 65).flat()));
+        const deferredRows = Array.from({ length: rowCount }, (_, index) => index + 1).filter(
+            (ordinal) => !liveRows.has(ordinal),
+        );
+        expect(liveRows.size).toBe(65);
+        expect(deferredRows).toHaveLength(2);
+        const readShadow = db.prepare(
+            scope === "commit"
+                ? "SELECT 1 AS present FROM git_commit_embeddings WHERE sha = ? AND model_id = ?"
+                : "SELECT 1 AS present FROM compartment_chunk_embeddings WHERE compartment_id = ? AND model_id = ? LIMIT 1",
+        );
+        const modelId = scope === "commit" ? shadowModelId(project) : shadowChunkModelId(project);
+        for (const ordinal of deferredRows) {
+            const id = sourceIds.get(ordinal);
+            if (id === undefined) throw new Error(`No source ID for row ${ordinal}`);
+            expect(readShadow.get(id, modelId)).toEqual({ present: 1 });
+        }
+        expect(shadowBatches.map((batch) => batch.length)).toEqual([...Array(65).fill(1), 2]);
+        const historicalRows = new Set(ordinals(shadowBatches.at(-1) ?? []));
+        expect(historicalRows.size).toBe(2);
+        expect(historicalRows).toEqual(new Set(deferredRows));
+        expect(getShadowBackfillRemaining(db, project)[scope]).toBe(0);
+        expect(getShadowBackfillStopReason(project, scope)).toBe("drained");
+        if (scope === "commit") {
+            expect(countEmbeddedCommits(db, project, shadowModelId(project))).toBe(rowCount);
+        } else {
+            const count = db
+                .prepare(
+                    "SELECT COUNT(DISTINCT compartment_id) AS count FROM compartment_chunk_embeddings WHERE project_path = ? AND model_id = ?",
+                )
+                .get(project, shadowChunkModelId(project));
+            expect(count).toEqual({ count: rowCount });
+        }
+    }
+
+    it("recovers commit producer overflow by historical scan", async () => {
+        await expectProducerOverflowRecovered("commit");
+    });
+
+    it("recovers chunk producer overflow by historical scan", async () => {
+        await expectProducerOverflowRecovered("chunk");
     });
 
     it("re-embeds the historical corpus under the new identity after a rotation, in bounded chunks", async () => {
