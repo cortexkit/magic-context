@@ -25,11 +25,18 @@ if [[ -n "$archives" ]]; then
 fi
 
 scratch=
+finished=0
 make_scratch() {
   if [[ -z "$scratch" ]]; then
     scratch=$(mktemp -d /tmp/dashboard-apt.XXXXXXXX)
     # APT can leave root-owned indexes in the fallback lists directory.
-    trap 'sudo rm -rf -- "$scratch"' EXIT
+    trap 'status=$?
+if [ "$status" -eq 0 ] && [ "${finished:-0}" != 1 ]; then
+    printf "%s\n" "$0: exited before successful completion" >&2
+    status=1
+fi
+sudo rm -rf -- "$scratch" || { cleanup_status=$?; [ "$status" -ne 0 ] || status=$cleanup_status; }
+exit "$status"' EXIT
     chmod 755 "$scratch"
   fi
 }
@@ -120,3 +127,4 @@ else
   download
 fi
 sudo apt-get "${archive_options[@]}" "${source_options[@]}" install -y --no-download "${packages[@]}"
+finished=1

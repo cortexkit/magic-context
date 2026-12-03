@@ -41,7 +41,14 @@ kill_grace=${NPM_INSTALL_KILL_GRACE_SECONDS:-5}
 [[ $attempt_timeout =~ ^[1-9][0-9]*$ && $kill_grace =~ ^[1-9][0-9]*$ ]] || usage
 
 scratch=$(mktemp -d)
-trap 'rm -rf -- "$scratch"' EXIT
+finished=0
+trap 'status=$?
+if [ "$status" -eq 0 ] && [ "${finished:-0}" != 1 ]; then
+    printf "%s\n" "$0: exited before successful completion" >&2
+    status=1
+fi
+rm -rf -- "$scratch" || { cleanup_status=$?; [ "$status" -ne 0 ] || status=$cleanup_status; }
+exit "$status"' EXIT
 log=$scratch/output
 checking=$scratch/checking
 
@@ -76,6 +83,7 @@ for attempt in 1 2 3; do
     cat "$log" >&2
     if (( status == 0 )); then
         printf '%s: attempt %s/3 succeeded in %ss\n' "$label" "$attempt" "$duration"
+        finished=1
         exit 0
     fi
 
