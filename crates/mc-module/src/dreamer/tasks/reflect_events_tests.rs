@@ -648,8 +648,31 @@ fn every_check_drops_a_learning_that_fails_it_with_its_reason() {
     assert_eq!(written.applied.proposed, cases.len());
     assert_eq!(written.applied.applied, 1);
     assert_eq!(written.applied.dropped.len(), cases.len() - 1);
+    store.db.with_connection(|conn| {
+        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+            conn,
+            KIND,
+            &written.applied,
+            &[
+                Some("unreadable"),
+                Some("not_covered"),
+                Some("not_covered"),
+                Some("unreadable"),
+                Some("unreadable"),
+                Some("unproven"),
+                Some("nothing_to_do"),
+                Some("unsuitable_text"),
+                Some("unsuitable_text"),
+                Some("unsuitable_text"),
+                Some("unsuitable_text"),
+                Some("loses_meaning"),
+                Some("duplicate"),
+                Some("duplicate"),
+            ],
+        );
+    });
     assert_eq!(
-        written.applied.dropped[0],
+        written.applied.dropped[0].text(),
         "learning 1 (note CONSTRAINTS, e4,e5): note is not a route (memory or observation)"
     );
 }

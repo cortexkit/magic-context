@@ -522,15 +522,17 @@ impl DocsBatch {
         };
         let now_documents = read_documents(&self.checkout)?;
         if now_documents != self.documents {
-            applied
-                .dropped
-                .push("the documents changed while the run read them; nothing is proposed".into());
+            applied.dropped.push(
+                crate::dreamer::dropped::Kind::Changed
+                    .reason("the documents changed while the run read them; nothing is proposed"),
+            );
             return Ok(applied);
         }
         if !self.allowed && !answer.is_empty() {
-            applied
-                .dropped
-                .push(format!("the task's declaration does not allow {ACTION}"));
+            applied.dropped.push(
+                crate::dreamer::dropped::Kind::NotCovered
+                    .reason(format!("the task's declaration does not allow {ACTION}")),
+            );
         } else {
             let pending = proposals::pending_of(tx, &self.project)
                 .map_err(|error| format!("reading the pending docs proposal: {error}"))?;
@@ -542,12 +544,7 @@ impl DocsBatch {
             applied.dropped = checked
                 .dropped
                 .iter()
-                .map(|change| {
-                    format!(
-                        "{} {} {}: {}",
-                        change.file, change.action, change.heading, change.reason
-                    )
-                })
+                .map(edits::Rejected::for_run)
                 .collect();
             if !checked.kept.is_empty() && checked.kept != carried {
                 let documents = DOCUMENTS
@@ -575,7 +572,11 @@ impl DocsBatch {
                     created_at: now,
                     documents,
                     changes: checked.kept.clone(),
-                    dropped: checked.dropped.clone(),
+                    dropped: checked
+                        .dropped
+                        .iter()
+                        .map(edits::Rejected::for_proposal)
+                        .collect(),
                 };
                 let stored = proposals::insert(tx, &proposal)
                     .map_err(|error| format!("storing the docs proposal: {error}"))?;

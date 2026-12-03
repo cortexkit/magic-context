@@ -50,6 +50,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
 use crate::count::Counter;
+use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::store::OwnerKey;
 use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
@@ -1461,9 +1462,9 @@ impl CurateBatch {
             let change = match entry {
                 Ok(change) => change,
                 Err(reason) => {
-                    applied
-                        .dropped
-                        .push(format!("{at}, change {}: {reason}", number + 1));
+                    applied.dropped.push(
+                        Kind::Unreadable.reason(format!("{at}, change {}: {reason}", number + 1)),
+                    );
                     written.refusals.push(Some(reason.clone()));
                     continue;
                 }
@@ -1475,10 +1476,10 @@ impl CurateBatch {
                     written.refusals.push(None);
                 }
                 Err(reason) => {
-                    applied
-                        .dropped
-                        .push(format!("{at}, {}: {reason}", change.label()));
-                    written.refusals.push(Some(reason));
+                    written.refusals.push(Some(reason.text().to_owned()));
+                    applied.dropped.push(
+                        reason.map_text(|reason| format!("{at}, {}: {reason}", change.label())),
+                    );
                 }
             }
         }
@@ -1501,27 +1502,34 @@ impl CurateBatch {
         tx: &Transaction<'_>,
         change: &'c Change,
         named: &HashMap<i64, usize>,
-    ) -> rusqlite::Result<Result<Checked<'c>, String>> {
+    ) -> rusqlite::Result<Result<Checked<'c>, Dropped>> {
         if !self.actions.iter().any(|action| action == change.action()) {
-            return Ok(Err(format!(
+            return Ok(Err(Kind::NotCovered.reason(format!(
                 "the task's declaration does not allow {}",
                 change.action()
-            )));
+            ))));
         }
         let ids = change.ids();
         let mut distinct = HashSet::new();
         if let Some(twice) = ids.iter().find(|id| !distinct.insert(**id)) {
-            return Ok(Err(format!("memory {twice} is named twice")));
+            return Ok(Err(
+                Kind::Unreadable.reason(format!("memory {twice} is named twice"))
+            ));
         }
         for id in &ids {
             if self.read_revision(*id).is_none() {
-                return Ok(Err(format!("memory {id} is not in this part")));
+                return Ok(Err(
+                    Kind::Unreadable.reason(format!("memory {id} is not in this part"))
+                ));
             }
             if named.get(id).copied().unwrap_or(0) > 1 {
-                return Ok(Err(format!("memory {id} is named by more than one change")));
+                return Ok(Err(Kind::Unreadable
+                    .reason(format!("memory {id} is named by more than one change"))));
             }
             if self.protected.contains(id) {
-                return Ok(Err(format!("memory {id} is protected")));
+                return Ok(Err(
+                    Kind::Protected.reason(format!("memory {id} is protected"))
+                ));
             }
         }
         let mut rows = Vec::new();
@@ -1558,27 +1566,29 @@ impl CurateBatch {
         &self,
         tx: &Transaction<'_>,
         id: i64,
-    ) -> rusqlite::Result<Result<MemoryRow, String>> {
+    ) -> rusqlite::Result<Result<MemoryRow, Dropped>> {
         let read = self.read_revision(id).unwrap_or_default();
         let Some(row) = get_memory(tx, id)? else {
-            return Ok(Err(format!("memory {id} no longer exists")));
+            return Ok(Err(
+                Kind::Gone.reason(format!("memory {id} no longer exists"))
+            ));
         };
         if !self.scope.owns(&row) || !row.is_mutable() || row.category_id != self.category.id {
-            return Ok(Err(format!(
+            return Ok(Err(Kind::Gone.reason(format!(
                 "memory {id} is no longer a live {} memory of the {}",
                 self.category.tag, self.scope.level
-            )));
+            ))));
         }
         if row.revision != read {
-            return Ok(Err(format!(
+            return Ok(Err(Kind::Changed.reason(format!(
                 "memory {id} changed after the run read it (revision {read}, now {})",
                 row.revision
-            )));
+            ))));
         }
         if history_snapshot(tx, id)?.is_none() {
-            return Ok(Err(format!(
+            return Ok(Err(Kind::NoUndo.reason(format!(
                 "memory {id} holds a row the undo history can't record"
-            )));
+            ))));
         }
         Ok(Ok(row))
     }
@@ -1588,20 +1598,28 @@ impl CurateBatch {
         tx: &Transaction<'_>,
         sources: Vec<MemoryRow>,
         text: &'c str,
-    ) -> rusqlite::Result<Result<Checked<'c>, String>> {
+    ) -> rusqlite::Result<Result<Checked<'c>, Dropped>> {
         if sources.len() < 2 {
-            return Ok(Err("a merge names two or more memories".into()));
+            return Ok(Err(
+                Kind::Unreadable.reason("a merge names two or more memories")
+            ));
         }
         if let Some(token) = dropped_token(sources.iter().map(|row| row.content.as_str()), text) {
-            return Ok(Err(format!("the merged text drops {token}")));
+            return Ok(Err(
+                Kind::LosesMeaning.reason(format!("the merged text drops {token}"))
+            ));
         }
         if sources.iter().any(|row| opposite_rule(&row.content, text)) {
-            return Ok(Err("the merged text reverses a rule's polarity".into()));
+            return Ok(Err(
+                Kind::LosesMeaning.reason("the merged text reverses a rule's polarity")
+            ));
         }
         let hash = normalized_hash(text);
         let ids: Vec<i64> = sources.iter().map(|row| row.id).collect();
         if let Some(other) = live_with_hash(tx, &self.scope, &hash, &ids)? {
-            return Ok(Err(format!("the merged text repeats live memory {other}")));
+            return Ok(Err(
+                Kind::Duplicate.reason(format!("the merged text repeats live memory {other}"))
+            ));
         }
         let survivor = sources
             .iter()
@@ -1620,25 +1638,30 @@ impl CurateBatch {
         tx: &Transaction<'_>,
         memory: MemoryRow,
         text: &'c str,
-    ) -> rusqlite::Result<Result<Checked<'c>, String>> {
+    ) -> rusqlite::Result<Result<Checked<'c>, Dropped>> {
         if formatting_key(text) == formatting_key(&memory.content) {
-            return Ok(Err(
-                "the new text differs only in formatting (backticks, case, spaces or punctuation)"
-                    .into(),
-            ));
+            return Ok(Err(Kind::LosesMeaning.reason(
+                "the new text differs only in formatting (backticks, case, spaces or punctuation)",
+            )));
         }
         if text.chars().count() >= memory.content.trim().chars().count() {
-            return Ok(Err("the new text is not shorter".into()));
+            return Ok(Err(Kind::LosesMeaning.reason("the new text is not shorter")));
         }
         if let Some(token) = dropped_token([memory.content.as_str()], text) {
-            return Ok(Err(format!("the new text drops {token}")));
+            return Ok(Err(
+                Kind::LosesMeaning.reason(format!("the new text drops {token}"))
+            ));
         }
         if opposite_rule(&memory.content, text) {
-            return Ok(Err("the new text reverses the rule's polarity".into()));
+            return Ok(Err(
+                Kind::LosesMeaning.reason("the new text reverses the rule's polarity")
+            ));
         }
         let hash = normalized_hash(text);
         if let Some(other) = live_with_hash(tx, &self.scope, &hash, &[memory.id])? {
-            return Ok(Err(format!("the new text repeats live memory {other}")));
+            return Ok(Err(
+                Kind::Duplicate.reason(format!("the new text repeats live memory {other}"))
+            ));
         }
         Ok(Ok(Checked::Shorten { memory, text, hash }))
     }
@@ -1648,27 +1671,33 @@ impl CurateBatch {
         tx: &Transaction<'_>,
         memory: MemoryRow,
         parts: &'c [String],
-    ) -> rusqlite::Result<Result<Checked<'c>, String>> {
+    ) -> rusqlite::Result<Result<Checked<'c>, Dropped>> {
         if parts.len() < 2 {
-            return Ok(Err("a split has two or more parts".into()));
+            return Ok(Err(Kind::Unreadable.reason("a split has two or more parts")));
         }
         if let Some(token) = dropped_token([memory.content.as_str()], &parts.join("\n")) {
-            return Ok(Err(format!("the parts drop {token}")));
+            return Ok(Err(
+                Kind::LosesMeaning.reason(format!("the parts drop {token}"))
+            ));
         }
         if parts
             .iter()
             .any(|part| opposite_rule(&memory.content, part))
         {
-            return Ok(Err("a part reverses the rule's polarity".into()));
+            return Ok(Err(
+                Kind::LosesMeaning.reason("a part reverses the rule's polarity")
+            ));
         }
         let mut hashes = HashSet::new();
         for part in parts {
             let hash = normalized_hash(part);
             if let Some(other) = live_with_hash(tx, &self.scope, &hash, &[memory.id])? {
-                return Ok(Err(format!("a part repeats live memory {other}")));
+                return Ok(Err(
+                    Kind::Duplicate.reason(format!("a part repeats live memory {other}"))
+                ));
             }
             if !hashes.insert(hash) {
-                return Ok(Err("two parts have the same text".into()));
+                return Ok(Err(Kind::Duplicate.reason("two parts have the same text")));
             }
         }
         Ok(Ok(Checked::Split { memory, parts }))
@@ -1719,11 +1748,11 @@ impl CurateBatch {
         reason: &str,
         (of, quote, why): (Option<i64>, Option<&str>, Option<&str>),
         named: &HashMap<i64, usize>,
-    ) -> rusqlite::Result<Result<Checked<'c>, String>> {
+    ) -> rusqlite::Result<Result<Checked<'c>, Dropped>> {
         let archived = |reason: String,
                         of: Option<i64>,
                         evidence: Value|
-         -> rusqlite::Result<Result<Checked<'c>, String>> {
+         -> rusqlite::Result<Result<Checked<'c>, Dropped>> {
             Ok(Ok(Checked::Archive {
                 memory: memory.clone(),
                 reason,
@@ -1735,13 +1764,17 @@ impl CurateBatch {
             "duplicate" => {
                 if let Some(of) = of {
                     if of == memory.id {
-                        return Ok(Err("a memory can't be a duplicate of itself".into()));
+                        return Ok(Err(
+                            Kind::Duplicate.reason("a memory can't be a duplicate of itself")
+                        ));
                     }
                     if !self.seen.contains(&of) {
-                        return Ok(Err(format!("memory {of} was not shown with this part")));
+                        return Ok(Err(Kind::Unreadable
+                            .reason(format!("memory {of} was not shown with this part"))));
                     }
                     if named.contains_key(&of) {
-                        return Ok(Err(format!("memory {of} is changed by this list too")));
+                        return Ok(Err(Kind::Unreadable
+                            .reason(format!("memory {of} is changed by this list too"))));
                     }
                     let survivor = get_memory(tx, of)?.filter(MemoryRow::is_mutable);
                     // A memory every session sees from another owner (the
@@ -1755,21 +1788,26 @@ impl CurateBatch {
                             None => self.scope.owns(survivor),
                         })
                     else {
-                        return Ok(Err(if self.elsewhere.contains_key(&of) {
-                            format!("memory {of} is no longer a live memory every session sees")
-                        } else {
-                            format!(
-                                "memory {of} is not a live memory of the {}",
-                                self.scope.level
-                            )
-                        }));
+                        return Ok(Err(Kind::Gone.reason(
+                            if self.elsewhere.contains_key(&of) {
+                                format!("memory {of} is no longer a live memory every session sees")
+                            } else {
+                                format!(
+                                    "memory {of} is not a live memory of the {}",
+                                    self.scope.level
+                                )
+                            },
+                        )));
                     };
                     if let Some(token) = dropped_token([memory.content.as_str()], &survivor.content)
                     {
-                        return Ok(Err(format!("the kept memory drops {token}")));
+                        return Ok(Err(
+                            Kind::LosesMeaning.reason(format!("the kept memory drops {token}"))
+                        ));
                     }
                     if opposite_rule(&memory.content, &survivor.content) {
-                        return Ok(Err("the kept memory reverses the rule's polarity".into()));
+                        return Ok(Err(Kind::LosesMeaning
+                            .reason("the kept memory reverses the rule's polarity")));
                     }
                     return archived(
                         format!("duplicate of memory {of}"),
@@ -1780,39 +1818,44 @@ impl CurateBatch {
                 let quote = quote.map(str::trim).filter(|quote| !quote.is_empty());
                 let Some(sources) = self.quotable() else {
                     return Ok(Err(match quote {
-                        Some(_) if self.scope.level == "project" => {
-                            "this part showed no project documents or workspace guidance to quote"
-                                .into()
+                        Some(_) if self.scope.level == "project" => Kind::Unproven.reason(
+                            "this part showed no project documents or workspace guidance to quote",
+                        ),
+                        Some(_) => {
+                            Kind::Unproven.reason("this part showed no workspace guidance to quote")
                         }
-                        Some(_) => "this part showed no workspace guidance to quote".into(),
-                        None => "a duplicate names no memory (of)".into(),
+                        None => Kind::Unreadable.reason("a duplicate names no memory (of)"),
                     }));
                 };
                 let Some(quote) = quote else {
-                    return Ok(Err(format!(
+                    return Ok(Err(Kind::Unreadable.reason(format!(
                         "a duplicate names no memory (of) and no line of {sources} (quote)"
-                    )));
+                    ))));
                 };
                 if quote.chars().count() < MIN_QUOTE_CHARS {
-                    return Ok(Err(format!(
+                    return Ok(Err(Kind::Unproven.reason(format!(
                         "the quote is shorter than {MIN_QUOTE_CHARS} characters"
-                    )));
+                    ))));
                 }
                 // A tag line is the message's own markup (a block's wrapper,
                 // a document's `<file>` line), never a rule a memory repeats.
                 if quote.starts_with('<') && quote.ends_with('>') {
-                    return Ok(Err(format!("the quote is markup, not a line of {sources}")));
+                    return Ok(Err(Kind::Unproven
+                        .reason(format!("the quote is markup, not a line of {sources}"))));
                 }
                 let Some((source, paragraph)) = self.quoted_in(quote) else {
-                    return Ok(Err(format!("the quote is not one line of {sources}")));
+                    return Ok(Err(
+                        Kind::Unproven.reason(format!("the quote is not one line of {sources}"))
+                    ));
                 };
                 if let Some(token) = dropped_token([memory.content.as_str()], &paragraph) {
-                    return Ok(Err(format!("the quoted paragraph drops {token}")));
+                    return Ok(Err(
+                        Kind::LosesMeaning.reason(format!("the quoted paragraph drops {token}"))
+                    ));
                 }
                 if opposite_rule(&memory.content, &paragraph) {
-                    return Ok(Err(
-                        "the quoted paragraph reverses the rule's polarity".into()
-                    ));
+                    return Ok(Err(Kind::LosesMeaning
+                        .reason("the quoted paragraph reverses the rule's polarity")));
                 }
                 archived(
                     format!("duplicate of {source}: \"{quote}\""),
@@ -1826,13 +1869,15 @@ impl CurateBatch {
                     None,
                     json!({"reason": reason, "why": why}),
                 ),
-                None => Ok(Err(format!("a {reason} archive says no why"))),
+                None => Ok(Err(
+                    Kind::Unreadable.reason(format!("a {reason} archive says no why"))
+                )),
             },
-            "" => Ok(Err("the archive gives no reason".into())),
-            other => Ok(Err(format!(
+            "" => Ok(Err(Kind::Unreadable.reason("the archive gives no reason"))),
+            other => Ok(Err(Kind::Unreadable.reason(format!(
                 "{other} is not an archive reason ({})",
                 ARCHIVE_REASONS.join(", ")
-            ))),
+            )))),
         }
     }
 

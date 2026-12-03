@@ -10,6 +10,7 @@
 pub mod branches;
 pub mod checkout;
 pub mod cron;
+pub mod dropped;
 pub mod engine;
 pub mod guidance;
 pub(crate) mod lab;

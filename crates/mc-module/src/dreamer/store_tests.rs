@@ -287,7 +287,10 @@ fn a_run_record_holds_its_end_and_a_stopped_process_leaves_none_open() {
             output_tokens: 30,
             proposed: 4,
             applied: 3,
-            dropped: vec!["memory 9 changed".into()],
+            dropped: vec![
+                crate::dreamer::dropped::Dropped::unclassified("memory 9 changed"),
+                crate::dreamer::dropped::Dropped::unclassified("line 1\n\"line 2\" — café"),
+            ],
             batches: vec![json!({"model": "deepseek/deepseek-flash"})],
             ..RunEnd::default()
         },
@@ -311,7 +314,7 @@ fn a_run_record_holds_its_end_and_a_stopped_process_leaves_none_open() {
                 done,
                 "applied".into(),
                 20,
-                Some(r#"["memory 9 changed"]"#.into())
+                Some(r#"["memory 9 changed","line 1\n\"line 2\" — café"]"#.into())
             ),
             (open, "interrupted".into(), 30, None),
         ]

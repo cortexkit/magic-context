@@ -563,11 +563,14 @@ impl Replica {
         row["dropped"] = Value::Array(
             run.dropped
                 .as_deref()
-                .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
+                .and_then(|json| {
+                    serde_json::from_str::<Vec<crate::dreamer::dropped::Dropped>>(json).ok()
+                })
                 .unwrap_or_default()
                 .into_iter()
-                .map(|reason| {
-                    // Each task words a dropped proposal as `memory <id> …`.
+                .map(|entry| {
+                    let reason = entry.text();
+                    // Keep the memory link for diagnostics that begin with a memory ID.
                     let memory = reason
                         .strip_prefix("memory ")
                         .map(|rest| {
@@ -578,6 +581,10 @@ impl Replica {
                         .and_then(|digits| digits.parse::<i64>().ok());
                     let mut out = json!({"reason": reason});
                     pages::put(&mut out, "memory_id", memory.map(Value::from));
+                    if let Some(kind) = entry.kind() {
+                        out["kind"] = json!(kind);
+                        out["summary"] = json!(kind.summary());
+                    }
                     out
                 })
                 .collect(),

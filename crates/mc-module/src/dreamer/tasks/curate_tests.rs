@@ -805,7 +805,7 @@ fn refused(store: &Store, batch: &CurateBatch, changes: &str) -> Vec<String> {
     assert_eq!(applied.applied, 0, "{changes}: {applied:?}");
     let after: Vec<Stored> = (1..=20).filter_map(|id| store.memory_or_none(id)).collect();
     assert_eq!(before, after, "{changes} changed a memory");
-    applied.dropped
+    applied.dropped_texts()
 }
 
 impl Store {
@@ -1375,7 +1375,7 @@ fn an_archive_needs_its_reason_and_what_it_repeats() {
     );
     assert_eq!(applied.applied, 1, "{applied:?}");
     says(
-        &applied.dropped,
+        &applied.dropped_texts(),
         "archive 2",
         "memory 1 is changed by this list too",
     );
@@ -1524,10 +1524,23 @@ fn protected_memories_are_shown_as_protected_and_never_changed() {
     // The change to an unprotected memory still applies.
     assert_eq!((applied.proposed, applied.applied), (5, 1), "{applied:?}");
     assert_eq!(applied.dropped.len(), 4);
+    store.db.with_connection(|conn| {
+        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+            conn,
+            KIND,
+            &applied,
+            &[
+                Some("protected"),
+                Some("protected"),
+                Some("protected"),
+                Some("protected"),
+            ],
+        );
+    });
     assert!(applied
         .dropped
         .iter()
-        .all(|reason| reason.contains("is protected")));
+        .all(|reason| reason.text().contains("is protected")));
     let after: Vec<Stored> = [6, 7, 8, 9, 10]
         .iter()
         .map(|id| store.memory(*id))

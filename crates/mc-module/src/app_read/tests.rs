@@ -1333,6 +1333,58 @@ fn samples_v28() {
     check_tagged_samples(&testdata, "v28", samples);
 }
 
+#[test]
+fn samples_v29() {
+    use super::fixture_tests::{Fixture, T};
+
+    let testdata = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata");
+    let mut samples = tagged_json_samples(&testdata.join("mc-app-read-samples-v28"));
+    let fixture = Fixture::new();
+    fixture.seed_dropped_kinds();
+    super::dreamer_tests::seed_action_run(&fixture.context());
+    let mut replica = fixture.replica();
+    let mut changed = Vec::new();
+    for (name, bytes) in &mut samples {
+        let mut sample: Value = serde_json::from_slice(bytes).unwrap();
+        if sample["request"]["method"] != "dreamer.run" || sample["response"].get("error").is_some()
+        {
+            continue;
+        }
+        let original = &sample["response"]["result"];
+        let mut result = replica
+            .read("dreamer.run", &sample["request"]["params"])
+            .unwrap();
+        result["as_of_ms"] = json!(T);
+        let mut prior = result.clone();
+        prior["run"]["dropped"] = original["run"]["dropped"].clone();
+        assert_eq!(
+            &prior, original,
+            "only the dropped list may change in {name}"
+        );
+        if &result != original {
+            let dropped = result["run"]["dropped"].as_array().unwrap();
+            assert_eq!(dropped.len(), 13);
+            assert_eq!(
+                dropped
+                    .iter()
+                    .filter_map(|entry| entry["kind"].as_str())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                12
+            );
+            assert_eq!(
+                dropped.last().unwrap(),
+                &json!({"reason":"memory #22 left unsorted"})
+            );
+            sample["response"]["result"] = result;
+            *bytes = format!("{}\n", serde_json::to_string_pretty(&sample).unwrap()).into_bytes();
+            changed.push(name.clone());
+        }
+    }
+    assert_eq!(changed, ["dreamer-run.json", "fed-app-dreamer-run.json"]);
+    check_tagged_samples(&testdata, "v29", samples);
+}
+
 fn tagged_json_samples(root: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_to_string(root.join("SHA256SUMS"))
         .unwrap()

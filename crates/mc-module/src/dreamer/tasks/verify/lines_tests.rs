@@ -194,7 +194,7 @@ fn an_old_memory_is_never_archived_while_there_are_two_live_branches() {
         &manifest(r#"<archive id="2" files="src/b.rs" reason="beta takes an argument now" cites="src/b.rs:1"/>"#),
     );
     assert_eq!(applied.applied, 0, "{applied:?}");
-    assert_eq!(applied.dropped, [OLDER_ON_TWO_BRANCHES]);
+    assert_eq!(applied.dropped_texts(), [OLDER_ON_TWO_BRANCHES]);
     assert_eq!(fixture.memory(2).0, "active");
 }
 
@@ -208,7 +208,7 @@ fn an_old_memory_is_never_rewritten_while_there_are_two_live_branches() {
         &manifest(r#"<update id="2" files="src/b.rs">`beta` in src/b.rs takes no arguments and returns unit.</update>"#),
     );
     assert_eq!(applied.applied, 0, "{applied:?}");
-    assert_eq!(applied.dropped, [OLDER_ON_TWO_BRANCHES]);
+    assert_eq!(applied.dropped_texts(), [OLDER_ON_TWO_BRANCHES]);
     assert_eq!(
         fixture.memory(2).1,
         "`beta` in src/b.rs takes no arguments at all."
@@ -270,7 +270,7 @@ fn a_memory_that_names_its_branch_is_archived_while_there_are_two_live_branches(
     );
     assert_eq!(applied.applied, 1, "{applied:?}");
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["memory 3: older memory: only confirmed while branches differ (live branches: master, feature)"]
     );
     assert_eq!(fixture.memory(2).0, "archived");
@@ -313,7 +313,7 @@ fn a_subject_gone_archive_of_an_old_memory_waits_for_a_single_live_branch() {
     );
     assert_eq!(applied.applied, 0);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["memory 2: older memory: only confirmed while branches differ (live branches: master, keep)"]
     );
     assert_eq!(fixture.memory(2).0, "active");
@@ -332,7 +332,7 @@ fn a_subject_gone_archive_of_an_old_memory_waits_for_a_single_live_branch() {
     );
     assert_eq!(applied.applied, 0);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [format!(
             "memory 2: gone_function changed in unmerged commit {} on branch keep",
             &keeper[..12]
@@ -443,7 +443,7 @@ fn a_confirmation_stands_only_where_every_live_branch_holds_its_lines() {
     );
     assert_eq!(applied.applied, 1, "{applied:?}");
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             format!("memory 1: counted as a skip: the lines differ between live branches ({PHASE}:1-2 is not on live branch mode3-clean)"),
             format!("memory 2: counted as a skip: the lines differ between live branches ({DAEMON}:1-1 is not on live branch mode3-clean)"),
@@ -469,7 +469,7 @@ fn a_confirmation_stands_only_where_every_live_branch_holds_its_lines() {
 <skip id="3"/>"#
         )),
     );
-    assert_eq!(applied.dropped, Vec::<String>::new());
+    assert!(applied.dropped.is_empty());
     assert!(fixture.memory(1).3.is_some());
 }
 

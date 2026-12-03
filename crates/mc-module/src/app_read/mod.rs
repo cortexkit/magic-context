@@ -1527,7 +1527,7 @@ pub(crate) mod fixture_tests;
 mod memories_tests;
 
 #[cfg(test)]
-mod dreamer_tests;
+pub(crate) mod dreamer_tests;
 
 #[cfg(test)]
 mod sessions_tests;

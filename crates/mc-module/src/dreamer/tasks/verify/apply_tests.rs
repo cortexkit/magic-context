@@ -51,7 +51,7 @@ fn a_verified_memory_records_time_commit_and_the_named_files_as_its_mapping() {
         ),
     );
     assert_eq!((applied.proposed, applied.applied), (2, 2));
-    assert!(applied.dropped.is_empty(), "{:?}", applied.dropped);
+    assert!(applied.dropped.is_empty(), "{:?}", applied.dropped_texts());
     // A memory verified by searching is now mapped to the tracked file it
     // was checked against; an untracked one is left out.
     assert_eq!(fixture.mapping(1), ["src/live.rs"]);
@@ -111,8 +111,16 @@ fn a_confirmation_without_usable_cites_counts_as_a_skip_and_says_why() {
         ),
     );
     assert_eq!((applied.proposed, applied.applied), (2, 0));
+    fixture.db.with_connection(|conn| {
+        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+            conn,
+            "verify-memories",
+            &applied,
+            &[Some("unproven"), Some("unproven")],
+        );
+    });
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 1: counted as a skip: a verified verdict needs cites, the lines that state the claim",
             "memory 2: counted as a skip: gone_function, which the memory names, is in none of the cited lines",
@@ -190,7 +198,7 @@ fn a_verdict_outside_the_owner_category_declaration_or_read_revision_is_dropped(
     let applied = fixture.apply(&batch, &manifest(r#"<verified id="1"/><verified id="2"/>"#));
     assert_eq!(applied.applied, 0);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 1 changed after the batch read it (revision 1, now 2)",
             "memory 2 is filed under swe:workflow, which swe:verify-broad does not cover",
@@ -208,7 +216,7 @@ fn a_verdict_outside_the_owner_category_declaration_or_read_revision_is_dropped(
         &manifest(r#"<archive id="1" reason="contradicted"/><verified id="2"/>"#),
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 2 is no longer a live memory of the project",
             "memory 1: swe:verify-broad does not declare archive",
@@ -247,7 +255,7 @@ fn an_update_keeps_the_plugins_rules_and_records_history_naming_the_run() {
     );
     assert_eq!(applied.applied, 0);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 1: the update drops more than half the text without consolidation=\"true\"",
             "memory 2: a project rule that reads as a behavioural directive is only verified or skipped",
@@ -299,7 +307,7 @@ fn an_archive_naming_what_is_missing_needs_it_cited_and_gone() {
         ),
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["memory 1: live_function is still in the checkout"]
     );
     assert_eq!(fixture.memory(1).0, "active");
@@ -349,9 +357,9 @@ fn a_fast_gate_archive_cannot_prove_removal_with_prose_a_short_read_or_a_live_gl
         assert_eq!(fixture.memory(1).0, "active");
         if proposal.contains("missing=") {
             assert!(
-                applied.dropped[0].contains("still"),
+                applied.dropped[0].text().contains("still"),
                 "{:?}",
-                applied.dropped
+                applied.dropped_texts()
             );
         }
     }
@@ -396,7 +404,7 @@ fn a_rewrite_checks_the_new_claim_and_looks_for_removed_names_outside_the_cites(
 <update id="2" files="src/gate.rs" cites="src/gate.rs:1" missing="still_used">`new_limit` is 10, the cap on batch work.</update>"#,
     ));
     assert_eq!(applied.applied, 0);
-    assert_eq!(applied.dropped, [
+    assert_eq!(applied.dropped_texts(), [
         "memory 1: the number 11 the memory states is in none of the cited lines, in any equal form",
         "memory 2: still_used is still in the checkout",
     ]);
@@ -444,7 +452,7 @@ fn a_recent_unmerged_branch_without_a_worktree_refuses_both_archive_forms() {
     );
     assert_eq!((applied.proposed, applied.applied), (2, 0), "{applied:?}");
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             format!(
                 "memory 1: WindowsJob changed in unmerged commit {} on branch {branch}",
@@ -478,7 +486,7 @@ fn unmerged_history_can_touch_a_different_citation_by_path() {
         &manifest(r#"<archive id="1" missing="WindowsJob"/>"#),
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [format!(
             "memory 1: src/job.rs changed in unmerged commit {} on branch campaign",
             &change[..12]
@@ -541,7 +549,7 @@ fn a_recent_branch_search_timeout_refuses_the_archive_as_undecided() {
         ),
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["memory 1: the recent local branch check is undecided: searching unmerged history for WindowsJob failed: git log timed out"]
     );
     assert_eq!(fixture.memory(1).0, "active");
@@ -592,7 +600,7 @@ fn archives_search_all_recent_tips_even_when_they_need_several_log_calls() {
         ),
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [format!(
             "memory 1: WindowsJob changed in unmerged commit {} on branch keeper",
             &keeper[..12]
@@ -615,7 +623,7 @@ fn a_missing_name_that_is_not_one_of_the_memorys_citations_is_refused() {
         ),
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 1: missing=\"never_cited_name\" is not a path or name the memory cites",
             "memory 2: missing=\"the old timer\" is not a path or name the memory cites",
@@ -638,7 +646,7 @@ fn a_missing_name_that_is_not_one_of_the_memorys_citations_is_refused() {
         &manifest(r#"<archive id="1" reason="no audit flags remain" missing="audit-flagged"/>"#),
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["memory 1: missing=\"audit-flagged\" is not a path or name the memory cites"]
     );
     assert_eq!(fixture.memory(1).0, "active");
@@ -667,7 +675,7 @@ fn an_uncommitted_deletion_does_not_prove_removal() {
         &manifest(r#"<archive id="1" missing="live_function"/>"#),
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["memory 1: live_function is still in the checkout"]
     );
     assert_eq!(fixture.memory(1).0, "active");
@@ -714,7 +722,7 @@ fn an_archive_needs_what_is_missing_to_have_been_in_the_history() {
 <archive id="4" missing="src/old/removed.rs"/>"#,
         ),
     );
-    let mut dropped = applied.dropped.clone();
+    let mut dropped = applied.dropped_texts();
     dropped.sort();
     assert_eq!(
         dropped,
@@ -738,7 +746,7 @@ fn an_archive_whose_history_search_runs_out_of_time_is_dropped() {
         &manifest(r#"<archive id="2" missing="gone_function"/>"#),
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["memory 2: whether gone_function is gone is undecided: searching the history for it failed: git log timed out"]
     );
     assert_eq!(fixture.memory(2).0, "active");
@@ -771,7 +779,7 @@ fn an_archive_without_missing_needs_cited_subject_lines_and_is_refused_for_a_dir
         &manifest(r#"<skip id="1"/><archive id="2" reason="the cache holds forty entries" cites="a.rs:2"/>"#),
     );
     assert_eq!(
-        unrelated.dropped,
+        unrelated.dropped_texts(),
         ["memory 2: none of the cited lines names a path or code name the memory cites"]
     );
     let applied = fixture.apply(
@@ -784,7 +792,7 @@ fn an_archive_without_missing_needs_cited_subject_lines_and_is_refused_for_a_dir
         ),
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 1: an archive or rewrite needs cites for the code's evidence",
             "memory 3: a project rule that reads as a behavioural directive is archived only with missing=, once everything it cites is gone",
@@ -827,7 +835,7 @@ fn a_missing_file_cannot_archive_a_rule_that_still_names_a_live_file() {
     );
     assert_eq!(fixture.memory(1).0, "active");
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["memory 1: live_settings.toml is still in the checkout"]
     );
 }
@@ -859,7 +867,7 @@ fn a_configured_release_protects_an_unlined_memory_after_main_removes_its_code()
             "with worktree: {with_worktree}"
         );
         assert_eq!(applied.applied, 0);
-        assert!(applied.dropped[0].contains("live"), "{applied:?}");
+        assert!(applied.dropped[0].text().contains("live"), "{applied:?}");
     }
 }
 
@@ -907,7 +915,7 @@ fn a_protected_memory_is_never_archived_but_may_be_verified_updated_or_skipped()
         applied.dropped.extend(one.dropped);
     }
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 1 is protected (safety-critical, permanent, a policy, or the person's own) and is never archived",
             "memory 2 is protected (safety-critical, permanent, a policy, or the person's own) and is never archived",

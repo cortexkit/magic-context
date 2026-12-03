@@ -636,9 +636,17 @@ fn a_move_whose_text_the_workspace_already_holds_is_refused() {
     assert_eq!(applied.proposed, 2);
     assert_eq!(applied.applied, 1);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["memory 1's text already exists at the workspace level as memory 3"]
     );
+    store.db.with_connection(|conn| {
+        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+            conn,
+            KIND,
+            &applied,
+            &[Some("duplicate")],
+        );
+    });
     assert_eq!(store.placed(1).0, "project");
     assert_eq!(store.placed(2).0, "workspace");
 }
@@ -667,7 +675,7 @@ fn a_memory_changed_after_the_batch_read_it_is_not_moved() {
         .unwrap();
     assert_eq!(applied.applied, 0);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 1 changed after the batch read it (revision 1, now 2)",
             "memory 2 is no longer a live memory of the project",

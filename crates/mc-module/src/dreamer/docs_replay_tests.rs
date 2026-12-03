@@ -336,13 +336,13 @@ fn apply_reply(out: &Path, reply: Option<PathBuf>) -> Option<Value> {
         }
     }
     for dropped in &applied.dropped {
-        println!("DROPPED {dropped}");
+        println!("DROPPED {}", dropped.text());
     }
     let report = json!({
         "reply": reply,
         "proposed": applied.proposed,
         "kept": kept,
-        "dropped": applied.dropped,
+        "dropped": applied.dropped_texts(),
         "documents": diffs,
     });
     write_json(&dir.join("docs.apply.json"), &report);

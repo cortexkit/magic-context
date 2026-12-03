@@ -34,7 +34,7 @@ fn check_architecture(text: &str, answer: &[Value]) -> Checked {
 fn refused(change: Value) -> String {
     let checked = check(&[change]);
     assert!(checked.kept.is_empty(), "{checked:?}");
-    checked.dropped[0].reason.clone()
+    checked.dropped[0].reason.text().to_owned()
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn a_second_same_or_higher_heading_drops_only_that_replacement() {
         );
         assert_eq!(checked.dropped.len(), 1);
         assert_eq!(
-            checked.dropped[0].reason,
+            checked.dropped[0].reason.text(),
             "the text holds more than one section"
         );
         assert_eq!(checked.kept.len(), 1);
@@ -230,7 +230,7 @@ fn a_protected_region_in_a_subsection_must_survive_a_parent_edit() {
             &[change("ARCHITECTURE.md", action, "## Live", text)],
         );
         assert_eq!(checked.dropped.len(), 1, "{checked:?}");
-        assert_eq!(checked.dropped[0].reason, reason);
+        assert_eq!(checked.dropped[0].reason.text(), reason);
         assert_eq!(checked.results[0].as_deref(), Some(original.as_str()));
     }
     let checked = check_architecture(
@@ -258,7 +258,7 @@ fn the_repositorys_hand_authored_cache_core_cannot_be_rewritten() {
         "a rewrite of the cache core was kept"
     );
     assert_eq!(
-        checked.dropped[0].reason,
+        checked.dropped[0].reason.text(),
         "the change alters a protected region"
     );
     assert_eq!(checked.results[0].as_deref(), Some(original));
@@ -416,7 +416,7 @@ fn a_heading_that_appears_twice_is_ambiguous() {
         &words,
     );
     assert_eq!(
-        checked.dropped[0].reason,
+        checked.dropped[0].reason.text(),
         "the heading appears 2 times in the file, so the section is ambiguous"
     );
 }
@@ -469,7 +469,7 @@ fn a_change_is_checked_against_the_documents_the_kept_changes_before_it_left() {
     let reasons: Vec<_> = checked
         .dropped
         .iter()
-        .map(|dropped| (dropped.heading.as_str(), dropped.reason.as_str()))
+        .map(|dropped| (dropped.heading.as_str(), dropped.reason.text()))
         .collect();
     assert_eq!(
         reasons,
@@ -499,7 +499,7 @@ fn growth_past_the_budget_drops_the_latest_growing_changes_first() {
     assert_eq!(checked.dropped[0].heading, "## Two");
     // One adds four words, Core loses one, Two adds seven.
     assert_eq!(
-        checked.dropped[0].reason,
+        checked.dropped[0].reason.text(),
         format!(
             "the documents would hold {} tokens, over their budget of {budget}",
             before + 4 - 1 + 7
@@ -524,7 +524,7 @@ fn documents_already_over_the_budget_keep_a_change_that_does_not_grow_them() {
     let checked = check_answer(&[shrinking, growing], &base(), budget, &words);
     assert_eq!(checked.kept.len(), 1);
     assert_eq!(
-        checked.dropped[0].reason,
+        checked.dropped[0].reason.text(),
         format!(
             "the documents would hold {} tokens, more than the 29 they hold now, which is already over their budget of 5",
             29 - 1 + 6

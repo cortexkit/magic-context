@@ -29,6 +29,7 @@ use serde_json::Value;
 
 use super::protected;
 use crate::docs_proposals::{DroppedChange, SectionChange, DOCUMENTS};
+use crate::dreamer::dropped::{Dropped, Kind};
 
 /// The actions a change may take.
 const ACTIONS: [&str; 3] = ["replace", "remove", "add"];
@@ -154,12 +155,12 @@ impl Proposed {
         })
     }
 
-    fn dropped(&self, reason: impl Into<String>) -> DroppedChange {
-        DroppedChange {
+    fn dropped(&self, reason: Dropped) -> Rejected {
+        Rejected {
             file: self.file.clone(),
             action: self.action.clone(),
             heading: self.heading.clone(),
-            reason: reason.into(),
+            reason,
         }
     }
 }
@@ -180,11 +181,37 @@ impl From<&SectionChange> for Proposed {
 /// doesn't exist.
 type Texts = [Option<String>; 2];
 
+/// A rejected edit has a typed run entry but the pending proposal keeps its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Rejected {
+    pub file: String,
+    pub action: String,
+    pub heading: String,
+    pub reason: Dropped,
+}
+
+impl Rejected {
+    pub(super) fn for_run(&self) -> Dropped {
+        self.reason
+            .clone()
+            .map_text(|reason| format!("{} {} {}: {reason}", self.file, self.action, self.heading))
+    }
+
+    pub(super) fn for_proposal(&self) -> DroppedChange {
+        DroppedChange {
+            file: self.file.clone(),
+            action: self.action.clone(),
+            heading: self.heading.clone(),
+            reason: self.reason.text().to_owned(),
+        }
+    }
+}
+
 /// What checking an answer kept and dropped, and the documents it leads to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Checked {
+pub(super) struct Checked {
     pub kept: Vec<SectionChange>,
-    pub dropped: Vec<DroppedChange>,
+    pub dropped: Vec<Rejected>,
     /// Each document once the kept changes are applied, in [`DOCUMENTS`]
     /// order.
     pub results: Texts,
@@ -247,24 +274,24 @@ fn check(
     change: &Proposed,
     texts: &Texts,
     kept: &[SectionChange],
-) -> Result<(usize, String), String> {
+) -> Result<(usize, String), Dropped> {
     let Some(index) = DOCUMENTS.iter().position(|name| *name == change.file) else {
-        return Err("the file is neither ARCHITECTURE.md nor STRUCTURE.md".into());
+        return Err(Kind::Unreadable.reason("the file is neither ARCHITECTURE.md nor STRUCTURE.md"));
     };
     if !ACTIONS.contains(&change.action.as_str()) {
-        return Err("the action is neither replace, remove nor add".into());
+        return Err(Kind::Unreadable.reason("the action is neither replace, remove nor add"));
     }
     if change.heading.contains('\n') || !heading_line().is_match(&change.heading) {
-        return Err("the heading is not one markdown heading line".into());
+        return Err(Kind::Unreadable.reason("the heading is not one markdown heading line"));
     }
     if change.reason.is_empty() || change.reason.contains('\n') {
-        return Err("the change gives no one-line reason".into());
+        return Err(Kind::Unreadable.reason("the change gives no one-line reason"));
     }
     if kept
         .iter()
         .any(|earlier| earlier.file == change.file && earlier.heading == change.heading)
     {
-        return Err("an earlier change already changes this section".into());
+        return Err(Kind::Unreadable.reason("an earlier change already changes this section"));
     }
     let text = texts[index].as_deref().unwrap_or_default();
     let found: Vec<Section> = sections(text)
@@ -273,42 +300,52 @@ fn check(
         .collect();
     let section = match (change.action.as_str(), found.len()) {
         ("add", 0) => None,
-        ("add", _) => return Err("the file already has a section with this heading".into()),
-        (_, 1) => Some(&found[0]),
-        (_, 0) => return Err("the file has no section with this heading".into()),
-        (_, count) => {
-            return Err(format!(
-                "the heading appears {count} times in the file, so the section is ambiguous"
+        ("add", _) => {
+            return Err(Dropped::unclassified(
+                "the file already has a section with this heading",
             ))
+        }
+        (_, 1) => Some(&found[0]),
+        (_, 0) => {
+            return Err(Dropped::unclassified(
+                "the file has no section with this heading",
+            ))
+        }
+        (_, count) => {
+            return Err(Kind::Unreadable.reason(format!(
+                "the heading appears {count} times in the file, so the section is ambiguous"
+            )))
         }
     };
     if change.action != "remove" {
         let first_line = change.text.split('\n').next().unwrap_or_default();
         if first_line.trim_end() != change.heading {
-            return Err("the text doesn't start with its heading line".into());
+            return Err(Kind::Unreadable.reason("the text doesn't start with its heading line"));
         }
         let first_section_covers_text = sections(&change.text)
             .first()
             .is_some_and(|section| section.end == change.text.split('\n').count());
         if !first_section_covers_text {
-            return Err("the text holds more than one section".into());
+            return Err(Kind::Unreadable.reason("the text holds more than one section"));
         }
         if let Some(date) =
             crate::dreamer::tasks::reflect_events::learnings::date_pattern().find(&change.text)
         {
-            return Err(format!("the text holds a date ({})", date.as_str()));
+            return Err(
+                Kind::UnsuitableText.reason(format!("the text holds a date ({})", date.as_str()))
+            );
         }
     }
     let after = applied(text, change, section);
     if after == text {
-        return Err("the change leaves the section as it is".into());
+        return Err(Kind::NothingToDo.reason("the change leaves the section as it is"));
     }
     if !protected::kept(text, &after) {
-        return Err(if change.action == "remove" {
-            "the removed section holds a protected region".into()
+        return Err(Kind::Protected.reason(if change.action == "remove" {
+            "the removed section holds a protected region"
         } else {
-            "the change alters a protected region".into()
-        });
+            "the change alters a protected region"
+        }));
     }
     Ok((index, after))
 }
@@ -317,7 +354,7 @@ fn check(
 struct Pass {
     kept: Vec<SectionChange>,
     /// Each dropped change with its position in the answer.
-    dropped: Vec<(usize, DroppedChange)>,
+    dropped: Vec<(usize, Rejected)>,
     texts: Texts,
     /// Each kept change's position in the answer, with how many tokens it
     /// added to the documents (negative when it shrank them).
@@ -331,7 +368,7 @@ fn check_all(
     answer: &[Proposed],
     new_edits: usize,
     base: &Texts,
-    withheld: &std::collections::BTreeMap<usize, String>,
+    withheld: &std::collections::BTreeMap<usize, Dropped>,
     count: &dyn Fn(&str) -> u64,
 ) -> Pass {
     let mut texts = base.clone();
@@ -347,7 +384,9 @@ fn check_all(
         if position >= new_edits && overlaps_new_edit(change, &kept[..new_kept], base, &texts) {
             dropped.push((
                 position,
-                change.dropped("superseded by a new edit to the section"),
+                change.dropped(Dropped::unclassified(
+                    "superseded by a new edit to the section",
+                )),
             ));
             continue;
         }
@@ -424,7 +463,7 @@ fn check_answer(
     check_with_pending(answer, &[], base, budget, count)
 }
 
-pub(crate) fn check_with_pending(
+pub(super) fn check_with_pending(
     answer: &[Value],
     pending: &[SectionChange],
     base: &Texts,
@@ -439,7 +478,10 @@ pub(crate) fn check_with_pending(
     let mut withheld = std::collections::BTreeMap::new();
     for (position, value) in answer.iter().enumerate() {
         if !value.is_object() {
-            withheld.insert(position, "the change is not a JSON object".to_owned());
+            withheld.insert(
+                position,
+                Kind::Unreadable.reason("the change is not a JSON object"),
+            );
         }
     }
     let tokens_before = tokens(base, count);
@@ -465,7 +507,7 @@ pub(crate) fn check_with_pending(
                         "the documents would hold {tokens_after} tokens, over their budget of {budget}"
                     )
                 };
-                withheld.insert(*position, reason);
+                withheld.insert(*position, Dropped::unclassified(reason));
             }
             _ => {
                 let mut dropped = dropped;
@@ -476,7 +518,9 @@ pub(crate) fn check_with_pending(
                         .into_iter()
                         .map(|(position, mut change)| {
                             if position >= answer.len() {
-                                change.reason = format!("pending proposal: {}", change.reason);
+                                change.reason = change
+                                    .reason
+                                    .map_text(|reason| format!("pending proposal: {reason}"));
                             }
                             change
                         })

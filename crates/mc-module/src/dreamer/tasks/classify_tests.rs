@@ -1070,8 +1070,16 @@ fn applying_never_overwrites_a_memory_changed_or_retired_since_the_batch_read_it
         .collect();
     let applied = store.apply(batch, &manifest(&entries), 7);
     assert_eq!(applied.applied, 7);
+    store.db.with_connection(|conn| {
+        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+            conn,
+            KIND,
+            &applied,
+            &[Some("changed"), Some("gone"), Some("gone")],
+        );
+    });
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "memory 2 changed after the batch read it (revision 1, now 2)",
             "memory 3 is no longer a live memory of the project",
@@ -1163,7 +1171,7 @@ fn applying_leaves_a_row_the_undo_history_cannot_record_unchanged() {
     entries.extend(confirmed(2));
     let applied = store.apply(batch, &manifest(&entries), 7);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["memory 1 holds a row the undo history can't record"]
     );
     assert_eq!(
