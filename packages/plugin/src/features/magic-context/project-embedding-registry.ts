@@ -1550,7 +1550,13 @@ export function registerProjectShadowEmbedding(
     });
     if (!provider) return null;
     const prior = shadowRegistrations.get(projectIdentity);
-    if (prior && prior.providerIdentity === providerIdentity) {
+    // The epoch changes the request constraint, not the identity of stored vectors.
+    if (
+        prior &&
+        prior.providerIdentity === providerIdentity &&
+        synapseConfigFields(prior.config).tableEpoch ===
+            synapseConfigFields(resolvedConfig).tableEpoch
+    ) {
         void disposeProvider(provider);
         dbForShadowQueue.set(projectIdentity, db);
         persistShadowDescriptor(db, prior);
@@ -1606,11 +1612,8 @@ export function registerProjectShadowEmbedding(
         recordScopeActiveIdentity(db, projectIdentity, "chunk", registration.chunkModelId, now);
         persistShadowDescriptor(db, registration);
     }).immediate();
-    // A new shadow identity just landed (rotation, or a first/again registration
-    // over a corpus that already has primary rows). Re-embed the historical
-    // corpus under it so the measurement cohort keeps its coverage; the old
-    // identity's rows age out through the 14-day GC. No-op when nothing is
-    // missing (fresh project / identity unchanged path returned above).
+    // Fill gaps in shadow coverage for the current identity. An epoch change
+    // does not make vectors under that identity missing.
     maybeArmShadowBackfill(db, projectIdentity, registration, options.manualBackfill === true);
     return {
         projectIdentity,
