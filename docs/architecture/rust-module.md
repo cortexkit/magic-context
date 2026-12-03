@@ -98,7 +98,7 @@ For `merged_into`, search joins the indexed text in source transcript order into
 
 The mover stages an executable plan without changing the chat, then rechecks the source and destination and writes provisional `state: "moving"` fences under both harness/session keys in `context.db`. Startup and Setup refuse both keys with `session_moving`; an old worker also checks the fence around a view rebuild. A read of an already-running old chat may still show incomplete data until Setup discovers the hold. Once the provisional fences exist, a failure is reported on standard error as JSON with `code: "move_incomplete"` and `detail: {"rerun": true}`. Keep the source held and rerun the same request; resumption gives the same rows and reply, not necessarily the same SQLite file bytes.
 
-An earlier build's in-progress plan has no records that hold both names with `session_moving`. The mover finishes its saved batches and renders the view afterwards, as the earlier build did; the provisional holds and the prepared reply apply only to moves started by this build.
+Finish an unfinished move with the build that started it before upgrading. A program that writes directly to the store while a move runs is outside the mover's guarantees; the module's own writers respect the hold.
 
 A harness change may keep the session id only when every message keeps its id and position, with nothing added, omitted, reordered, or merged. Otherwise use a new session id; `refuse-kept-session.json` shows a request that answers `session_id_kept` before changing the chat. When all ids and positions are unchanged, the full-text search rows, rowid map, and oversized-message markers are shared by both harness names and are left intact; only the harness-owned metadata needs to move.
 
