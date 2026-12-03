@@ -72,6 +72,7 @@ pub(crate) fn message_rows(
     // Deleting or counting these rows does not need the message position.
     // Columns in the full-text index are untyped and can hold non-integers.
     Ok(discover_message_rows(conn, session, false)?
+        .0
         .into_iter()
         .map(|row| (row.id, row.mid))
         .collect())
@@ -81,14 +82,24 @@ pub(crate) fn message_rows_with_positions(
     conn: &Connection,
     session: &str,
 ) -> rusqlite::Result<Vec<SearchRow>> {
-    discover_message_rows(conn, session, true)
+    discover_message_rows(conn, session, true).map(|(rows, _)| rows)
+}
+
+/// Rowids of the chat's search rows and of unowned rows encountered by the
+/// legacy walk. The retire reports the latter once across its whole round.
+pub(crate) fn message_rowids_for_retire(
+    conn: &Connection,
+    session: &str,
+) -> rusqlite::Result<(Vec<i64>, Vec<i64>)> {
+    let (rows, unowned) = discover_message_rows(conn, session, false)?;
+    Ok((rows.into_iter().map(|row| row.id).collect(), unowned))
 }
 
 fn discover_message_rows(
     conn: &Connection,
     session: &str,
     with_positions: bool,
-) -> rusqlite::Result<Vec<SearchRow>> {
+) -> rusqlite::Result<(Vec<SearchRow>, Vec<i64>)> {
     let mapped = conn
         .query_row(
             "SELECT completed FROM message_fts_rowid_map_backfill_state WHERE id=1",
@@ -123,9 +134,10 @@ fn discover_message_rows(
             relation = ">";
             found.extend(rows);
         }
-        return Ok(found);
+        return Ok((found, Vec::new()));
     }
     let mut found = Vec::new();
+    let mut unowned = Vec::new();
     let mut cursor = i64::MIN;
     let mut relation = ">=";
     let ordinal = if with_positions {
@@ -134,21 +146,29 @@ fn discover_message_rows(
         "0"
     };
     loop {
-        let rows: Vec<(SearchRow, Option<String>)> = conn.prepare(&format!(
-            "SELECT rowid, message_id, {ordinal}, session_id FROM message_history_fts WHERE rowid {relation} ?1 ORDER BY rowid LIMIT {DISCOVERY_ROWS}"))?
-            .query_map(params![cursor], |row| Ok((SearchRow::read(row)?,row.get(3)?)))?.collect::<Result<_,_>>()?;
-        if rows.is_empty() {
+        let mut statement = conn.prepare(&format!(
+            "SELECT rowid, message_id, {ordinal}, session_id FROM message_history_fts WHERE rowid {relation} ?1 ORDER BY rowid LIMIT {DISCOVERY_ROWS}"))?;
+        let mut page = statement.query([cursor])?;
+        let mut advanced = false;
+        while let Some(row) = page.next()? {
+            advanced = true;
+            cursor = row.get(0)?;
+            match row.get_ref(3)?.as_str() {
+                Ok(owner) if owner == session => found.push(SearchRow {
+                    id: cursor,
+                    mid: row.get_ref(1)?.as_str().unwrap_or_default().to_owned(),
+                    ordinal: row.get::<_, Option<_>>(2)?.unwrap_or_default(),
+                }),
+                Ok(_) => (),
+                Err(_) => unowned.push(cursor),
+            }
+        }
+        if !advanced {
             break;
         }
-        cursor = rows.last().unwrap().0.id;
         relation = ">";
-        found.extend(
-            rows.into_iter()
-                .filter(|(_, owner)| owner.as_deref() == Some(session))
-                .map(|(row, _)| row),
-        );
     }
-    Ok(found)
+    Ok((found, unowned))
 }
 
 pub(crate) struct SearchRow {

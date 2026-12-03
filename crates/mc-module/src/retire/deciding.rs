@@ -244,7 +244,19 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
     /// the order this module describes. Returns whether one waits for a
     /// later round because a hold, a store or journal read, or a decision
     /// transaction could not complete its decision.
+    #[cfg(test)]
     pub(crate) async fn delete_round(self: &Arc<Self>, due: Vec<Due>) -> bool {
+        let search_owners = Arc::new(super::delete::SearchOwnerWarnings::default());
+        let waiting = self.delete_round_observing(due, &search_owners).await;
+        search_owners.log();
+        waiting
+    }
+
+    pub(crate) async fn delete_round_observing(
+        self: &Arc<Self>,
+        due: Vec<Due>,
+        search_owners: &Arc<super::delete::SearchOwnerWarnings>,
+    ) -> bool {
         let mut waiting = false;
         // 1. Hold every chat of the round before anything is read or deleted.
         let mut held = Vec::new();
@@ -382,7 +394,13 @@ impl<L: RetiredChats, H: Host> Retire<L, H> {
             }
             self.forget_sighting(&session);
             match self
-                .finish_counting_with_harnesses(&agent, &session, &move_records, Some(harnesses))
+                .finish_counting_with_harnesses(
+                    &agent,
+                    &session,
+                    &move_records,
+                    Some(harnesses),
+                    search_owners,
+                )
                 .await
             {
                 Ok(()) => finished = true,

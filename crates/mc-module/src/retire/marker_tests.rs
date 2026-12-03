@@ -19,6 +19,54 @@ use crate::retire::Retire;
 /// A word no seeded row holds by chance.
 const MARKER: &str = "zqretiredmarkerzq";
 
+#[tokio::test(start_paused = true)]
+async fn a_round_leaves_non_text_search_owners_and_counts_them_once() {
+    use super::support_tests::{complete, opened, Listed};
+    use crate::retire::REPEAT_AFTER;
+
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    conn.execute_batch(
+        "DELETE FROM message_fts_rowid_map_backfill_state;
+         INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES
+             (17, 'integer-owner', 1, 'user', 'not attributed'),
+             (x'2f', 'blob-owner', 1, 'user', 'not attributed'),
+             ('first', 42, 1, 'user', 'owned by first'),
+             ('second', 'second-message', 1, 'user', 'owned by second');",
+    )
+    .unwrap();
+    let listing = complete(
+        vec![
+            opened(AGENT, AGENT, HARNESS, "first"),
+            opened(AGENT, AGENT, HARNESS, "second"),
+        ],
+        true,
+    );
+    let host = Arc::new(TestHost::new(conn, dir.path()));
+    let retire = Retire::new(Listed::with([listing]), Arc::clone(&host));
+    retire.check().await;
+    tokio::time::advance(REPEAT_AFTER).await;
+    let (_, logs) = crate::test_log::logged_async(retire.check()).await;
+    let conn = host.conn.lock().unwrap();
+    for chat in ["first", "second"] {
+        assert_eq!(rows::decided(&conn, chat).unwrap().unwrap().0, "deleted");
+    }
+    let owners: Vec<String> = conn
+        .prepare("SELECT typeof(session_id) FROM message_history_fts ORDER BY rowid")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(owners, ["integer", "blob"]);
+    let reported: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("left search rows whose chat owner is not text"))
+        .collect();
+    assert_eq!(reported.len(), 1, "{logs}");
+    assert!(reported[0].contains("rows=2"), "{logs}");
+}
+
 /// Columns that name the chat, its agent or link rows, which a marker
 /// would break.
 fn key_column(column: &str) -> bool {

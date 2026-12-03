@@ -19,6 +19,7 @@
 //! [`super::tables`] are touched.
 
 use std::collections::BTreeSet;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension};
@@ -28,7 +29,26 @@ use super::{
     move_records::MoveRecords,
     tables::{Scope, DELETED},
 };
-use crate::move_batches::{harness_rows, message_rows, quoted, write_window_open, Writer};
+use crate::move_batches::{
+    harness_rows, message_rowids_for_retire, quoted, write_window_open, Writer,
+};
+
+/// A retired-chat check may walk the legacy search table for several chats.
+/// Count a malformed owner by rowid so those walks do not count it twice.
+#[derive(Default)]
+pub(crate) struct SearchOwnerWarnings(Mutex<BTreeSet<i64>>);
+
+impl SearchOwnerWarnings {
+    pub(crate) fn log(&self) {
+        let rows = self.0.lock().expect("retire search owners").len();
+        if rows > 0 {
+            tracing::warn!(
+                rows,
+                "ck-mc: retire: left search rows whose chat owner is not text"
+            );
+        }
+    }
+}
 
 /// What one session's deletion removed from `context.db`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -120,7 +140,13 @@ pub(crate) fn delete_with_move_records(
             );
         }
     }
-    delete_with_harnesses(conn, target, records, harnesses)
+    delete_with_harnesses(
+        conn,
+        target,
+        records,
+        harnesses,
+        &SearchOwnerWarnings::default(),
+    )
 }
 
 pub(crate) fn delete_with_harnesses(
@@ -128,6 +154,7 @@ pub(crate) fn delete_with_harnesses(
     target: Target,
     records: &MoveRecords,
     mut harnesses: BTreeSet<String>,
+    search_owners: &SearchOwnerWarnings,
 ) -> Result<Removed, String> {
     let before: i64 = conn
         .pragma_query_value(None, "secure_delete", |row| row.get(0))
@@ -141,7 +168,7 @@ pub(crate) fn delete_with_harnesses(
                 .into_iter()
                 .map(|(_, harness, _)| harness),
         );
-        delete_overwriting(conn, target, records, &harnesses)
+        delete_overwriting(conn, target, records, &harnesses, search_owners)
     })();
     let restored = conn
         .pragma_update(None, "secure_delete", before)
@@ -157,6 +184,7 @@ fn delete_overwriting(
     target: Target,
     records: &MoveRecords,
     harnesses: &BTreeSet<String>,
+    search_owners: &SearchOwnerWarnings,
 ) -> Result<Removed, String> {
     let session = target.session;
     // An empty id is what observations copied from another computer carry;
@@ -192,7 +220,7 @@ fn delete_overwriting(
             apply_keyed_step(conn, &step, session, &mut removed)?;
             continue;
         }
-        let rows = discover(conn, &step, target)?;
+        let rows = discover(conn, &step, target, search_owners)?;
         if step.scope == Scope::MessageText {
             // FTS5 otherwise keeps a deleted row's words in the index's
             // segment data until it next merges them; with `secure-delete`
@@ -494,7 +522,12 @@ const PUBLICATIONS: &str =
 
 /// The rowids of the session's rows of the step's table, read without the
 /// write lock.
-fn discover(conn: &Connection, step: &Step, target: Target) -> Result<Vec<i64>, String> {
+fn discover(
+    conn: &Connection,
+    step: &Step,
+    target: Target,
+    search_owners: &SearchOwnerWarnings,
+) -> Result<Vec<i64>, String> {
     let session = target.session;
     let rowids = |sql: &str| -> Result<Vec<i64>, String> {
         conn.prepare(sql)
@@ -508,11 +541,16 @@ fn discover(conn: &Connection, step: &Step, target: Target) -> Result<Vec<i64>, 
             .map(|(rowid, _)| rowid)
             .collect()),
         Scope::Session => session_rows(conn, &step.table, session),
-        Scope::MessageText => Ok(message_rows(conn, session)
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .map(|(rowid, _)| rowid)
-            .collect()),
+        Scope::MessageText => {
+            let (rows, unowned) =
+                message_rowids_for_retire(conn, session).map_err(|error| error.to_string())?;
+            search_owners
+                .0
+                .lock()
+                .expect("retire search owners")
+                .extend(unowned);
+            Ok(rows)
+        }
         Scope::Publication | Scope::SourceSession => rowids(&format!(
             "SELECT rowid FROM {table} WHERE source_session_id = ?1 ORDER BY rowid"
         )),
