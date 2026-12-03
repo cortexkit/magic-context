@@ -1239,7 +1239,7 @@ async fn probe_opencode_v2_catalog(bin: &str, cwd: &Path) -> Option<OpencodeCata
 #[cfg(unix)]
 async fn probe_login_shell_opencode_v2_catalog(shell: &str, cwd: &Path) -> Option<OpencodeCatalog> {
     let version = run_bounded_command(
-        login_shell_command(shell, "opencode --version", Some(cwd)),
+        login_shell_command(shell, "exec opencode --version", Some(cwd)),
         PROBE_TIMEOUT,
     )
     .await?;
@@ -1248,7 +1248,7 @@ async fn probe_login_shell_opencode_v2_catalog(shell: &str, cwd: &Path) -> Optio
     }
     let mut command = login_shell_command(
         shell,
-        r#"opencode api model.list --param "directory=$MC_OPENCODE_PROBE_DIR""#,
+        r#"exec opencode api model.list --param "directory=$MC_OPENCODE_PROBE_DIR""#,
         Some(cwd),
     );
     command.env("MC_OPENCODE_PROBE_DIR", cwd.to_str()?);
@@ -1395,7 +1395,7 @@ async fn discover_opencode_models_in(cwd: PathBuf) -> Result<OpencodeCatalog, St
     if let Ok(shell) = std::env::var("SHELL") {
         let legacy = async {
             let text = run_bounded_command(
-                login_shell_command(&shell, "opencode models", Some(&cwd)),
+                login_shell_command(&shell, "exec opencode models", Some(&cwd)),
                 PROBE_TIMEOUT,
             )
             .await
@@ -2682,7 +2682,7 @@ esac
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn opencode_catalog_login_shell_receives_one_unchanged_directory_argument() {
+    async fn opencode_catalog_login_shell_replaces_itself_and_preserves_directory() {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().join("project & (team)'s $notes");
         std::fs::create_dir(&cwd).unwrap();
@@ -2690,6 +2690,7 @@ esac
         let bin = crate::test_bin::write_test_executable(
             "opencode",
             r#"#!/bin/sh
+[ "$$" = "$MC_LOGIN_PID" ] || exit 3
 if [ "$1" = '--version' ]; then printf 'opencode v2.0.12\n'; exit; fi
 [ "$#" -eq 4 ] && [ "$1" = 'api' ] && [ "$2" = 'model.list' ] && [ "$3" = '--param' ] || exit 2
 printf '%s' "$4" > received-argument
@@ -2700,7 +2701,10 @@ printf '%s\n' '[{"providerID":"p","id":"m"}]'
         std::os::unix::fs::symlink(bin, cwd.join("opencode")).unwrap();
         let shell = crate::test_bin::write_test_executable(
             "login-shell",
-            "#!/bin/sh\n[ \"$1\" = '-l' ] || exit 2\nshift\nPATH=.:$PATH exec /bin/sh \"$@\"\n",
+            r#"#!/bin/sh
+[ "$#" -eq 3 ] && [ "$1" = '-l' ] && [ "$2" = '-c' ] || exit 2
+MC_LOGIN_PID=$$ PATH=.:$PATH exec /bin/sh -c "$3; exit \$?"
+"#,
             "",
         );
         let catalog = tokio::time::timeout(
