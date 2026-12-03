@@ -74,7 +74,9 @@ async function run(
 			env: {
 				...process.env,
 				MAGIC_CONTEXT_TEST_DATA_DIR: root,
-				XDG_DATA_HOME: root,
+				// The test data directory isolates the store. A nonempty XDG_DATA_HOME
+				// would mark it as shared and let unrelated Pi/OMP processes block migration.
+				XDG_DATA_HOME: "",
 				XDG_CONFIG_HOME: join(root, "config"),
 				MAGIC_CONTEXT_CONFIG_PATH: join(
 					root,
