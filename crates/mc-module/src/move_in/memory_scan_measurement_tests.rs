@@ -6,6 +6,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
 const MESSAGES: i64 = 30_000;
+const UNRELATED_SEARCH_ROWS: i64 = 2_000_000;
 const MAIN_TABLES: &[(&str, i64)] = &[
     ("memories", 52_337),
     ("memory_fact_blocks", 19_337),
@@ -44,25 +45,26 @@ fn profile_read(event: TraceEvent<'_>) {
         return;
     };
     let sql = stmt.sql();
-    if !sql.starts_with("SELECT ") {
-        return;
-    }
     PROFILE.with_borrow_mut(|profile| {
         let Some(profile) = profile else { return };
+        if !sql.starts_with("SELECT ") && profile.phase != "rekey/compartment_scores" {
+            return;
+        }
         if let Some(table) = sql.strip_prefix("SELECT max(rowid) FROM ") {
             profile.bounded.insert(table.trim_matches('"').to_owned());
         }
         if !matches!(
             profile.phase.as_str(),
-            "outside-write" | "stage/ready" | "fence"
+            "outside-write" | "stage/ready" | "fence" | "rekey/compartment_scores"
         ) {
             return;
         }
-        for table in MAIN_TABLES
-            .iter()
-            .map(|&(table, _)| table)
-            .chain(["message_history_fts", "schema_migrations_meta"])
-        {
+        for table in MAIN_TABLES.iter().map(|&(table, _)| table).chain([
+            "message_history_fts",
+            "schema_migrations_meta",
+            "compartment_score_selections",
+            "compartment_score_revisions",
+        ]) {
             if table == "schema_migrations_meta" && !sql.contains("message_index_skip:") {
                 continue;
             }
@@ -83,26 +85,52 @@ fn profile_read(event: TraceEvent<'_>) {
 }
 
 #[test]
-#[ignore = "30,000-message runner move beside up to 920,860 unrelated memory and primer rows"]
+#[ignore = "30,000-message runner moves beside millions of unrelated search and memory rows"]
 fn runner_move_memory_scan_lock_measurement() {
-    for scale in [0, 1, 10] {
-        // An unrelated commit during staging forces the start transaction
-        // to repeat the fingerprint read from planning.
-        for unrelated_commit in [false, true] {
-            run_measurement(scale, unrelated_commit);
+    for other_search in [0, UNRELATED_SEARCH_ROWS] {
+        let seed = tempfile::tempdir().unwrap();
+        let base = seed.path().join("context.db");
+        ContextDb::create_for_tests(&base).unwrap();
+        let mut conn = Connection::open(&base).unwrap();
+        let tx = conn.transaction().unwrap();
+        seed_transcript(&tx);
+        seed_other_search(&tx, other_search);
+        tx.commit().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        drop(conn);
+        for scale in [0, 1, 10] {
+            // An unrelated commit during staging forces the start
+            // transaction to repeat the fingerprint read from planning.
+            for unrelated_commit in [false, true] {
+                run_measurement(&base, other_search, scale, unrelated_commit, 0);
+            }
+        }
+        if other_search > 0 {
+            for scored_summaries in [300, 1300] {
+                run_measurement(&base, other_search, 10, true, scored_summaries);
+            }
         }
     }
 }
 
-fn run_measurement(scale: i64, unrelated_commit: bool) {
+fn run_measurement(
+    base: &std::path::Path,
+    other_search: i64,
+    scale: i64,
+    unrelated_commit: bool,
+    scored_summaries: i64,
+) {
     let dir = tempfile::tempdir().unwrap();
     let context = dir.path().join("context.db");
-    ContextDb::create_for_tests(&context).unwrap();
+    std::fs::copy(base, &context).unwrap();
     let store = Store::open(&dir.path().join("sessions.db")).unwrap();
     let mut conn = Connection::open(&context).unwrap();
     let tx = conn.transaction().unwrap();
-    seed_transcript(&tx);
     seed_memory(&tx, scale);
+    if scored_summaries > 0 {
+        seed_scores(&tx, scored_summaries);
+    }
     tx.commit().unwrap();
     conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
         .unwrap();
@@ -153,12 +181,17 @@ fn run_measurement(scale: i64, unrelated_commit: bool) {
     };
     let start = hold("stage/ready");
     let final_hold = hold("fence");
-    eprintln!("MEMORY_SCAN scale={scale} unrelated_commit={unrelated_commit} start={start:?} final={final_hold:?} wall={wall:?}");
+    let scores = if scored_summaries > 0 {
+        hold("rekey/compartment_scores")
+    } else {
+        Duration::ZERO
+    };
+    eprintln!("MEMORY_SCAN other_search={other_search} scale={scale} unrelated_commit={unrelated_commit} scored_summaries={scored_summaries} start={start:?} final={final_hold:?} scores={scores:?} wall={wall:?}");
     for ((phase, table, sql), (calls, elapsed)) in profiled.reads {
-        eprintln!("MEMORY_SQL scale={scale} unrelated_commit={unrelated_commit} phase={phase} table={table} calls={calls} elapsed={elapsed:?} {sql}");
+        eprintln!("MEMORY_SQL other_search={other_search} scale={scale} unrelated_commit={unrelated_commit} scored_summaries={scored_summaries} phase={phase} table={table} calls={calls} elapsed={elapsed:?} {sql}");
     }
     let conn = Connection::open(context).unwrap();
-    if scale == 0 && !unrelated_commit {
+    if scale == 0 && !unrelated_commit && other_search == 0 {
         for table in profiled.bounded {
             let schema: String = conn
                 .query_row(
@@ -202,6 +235,12 @@ fn run_measurement(scale: i64, unrelated_commit: bool) {
         }
     }
     assert_population(&conn, scale);
+    let message_rows: i64 = conn
+        .query_row("SELECT count(*) FROM message_fts_rowid_map", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(message_rows, other_search + MESSAGES);
 }
 
 fn runner_request() -> MoveRequest {
@@ -219,15 +258,23 @@ fn runner_request() -> MoveRequest {
 }
 
 fn seed_transcript(tx: &Connection) {
-    for sequence in 1..=MESSAGES / 100 {
-        let last = sequence * 100;
-        let first = last - 99;
+    seed_summaries(tx, MESSAGES / 100);
+    seed_messages(tx);
+}
+
+fn seed_summaries(tx: &Connection, count: i64) {
+    for sequence in 1..=count {
+        let last = sequence * MESSAGES / count;
+        let first = (sequence - 1) * MESSAGES / count + 1;
         tx.execute(
             "INSERT INTO compartments(session_id,harness,sequence,start_message,end_message,start_message_id,end_message_id,title,content,p1,p2,created_at)
              VALUES ('moving-chat','opencode2',?1,?2,?3,?4,?5,'Summary',?6,?6,?6,1)",
             params![sequence, first, last, format!("s{first}"), format!("s{last}"), "summary body ".repeat(40)],
         ).unwrap();
     }
+}
+
+fn seed_messages(tx: &Connection) {
     let mut source = tx.prepare("INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
         VALUES ('moving-chat','opencode2',?1,?2,'digest','hash','user',1)").unwrap();
     let mut fts = tx
@@ -248,6 +295,47 @@ fn seed_transcript(tx: &Connection) {
         map.execute(params![n, tx.last_insert_rowid()]).unwrap();
     }
     tx.execute_batch("INSERT OR REPLACE INTO message_fts_rowid_map_backfill_state(id,watermark_rowid,completed) VALUES (1,0,1)").unwrap();
+}
+
+fn seed_other_search(tx: &Connection, count: i64) {
+    if count == 0 {
+        return;
+    }
+    // Keep the text short and spread the map over thousands of unrelated
+    // sessions, as opposed to a single anomalously large second chat.
+    for sql in [
+        "INSERT INTO message_history_fts(rowid,session_id,message_id,message_ordinal,role,content)
+         SELECT ?2+i,'other-index-'||((i-1)/70),'unrelated-'||i,(i-1)%70+1,'user','unrelated archived entry' FROM n",
+        "INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms)
+         SELECT 'other-index-'||((i-1)/70),(i-1)%70+1,?2+i,1 FROM n",
+    ] {
+        tx.execute(&format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) {sql}"),params![count,MESSAGES]).unwrap();
+    }
+}
+
+fn seed_scores(tx: &Connection, count: i64) {
+    if count != MESSAGES / 100 {
+        tx.execute(
+            "DELETE FROM compartments WHERE session_id='moving-chat'",
+            [],
+        )
+        .unwrap();
+        seed_summaries(tx, count);
+    }
+    tx.execute_batch(
+        "WITH variants(n) AS (VALUES (1),(2),(3))
+         INSERT INTO compartment_score_revisions(compartment_id,session_id,source_identity,old_importance,new_importance,rubric_version,prompt_hash,model,seed_ids,job_id,batch_id,attempt_id,completed_at,reason)
+         SELECT c.id,c.session_id,'score-'||n,50,60+n,1,'prompt','model','[]','job','batch','attempt-'||n,1,'fixture score'
+         FROM compartments c CROSS JOIN variants WHERE c.session_id='moving-chat';
+
+         WITH variants(n) AS (VALUES (1),(2),(3),(4))
+         INSERT INTO compartment_score_selections(session_id,compartment_id,sequence,revision_id,origin,job_id,batch_id,attempt_id)
+         SELECT c.session_id,c.id,row_number() OVER (ORDER BY c.id,n),r.id,
+                CASE WHEN n=4 THEN 'undo' ELSE 'publication' END,r.job_id,r.batch_id,r.attempt_id
+         FROM compartments c CROSS JOIN variants LEFT JOIN compartment_score_revisions r
+             ON r.compartment_id=c.id AND r.source_identity='score-'||n
+         WHERE c.session_id='moving-chat';",
+    ).unwrap();
 }
 
 fn seed_memory(tx: &Connection, scale: i64) {
