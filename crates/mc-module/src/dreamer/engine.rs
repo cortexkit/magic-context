@@ -2503,7 +2503,7 @@ impl Engine {
                                 "error": error, "deferred_memory_ids": ids,
                                 "input_tokens": input, "output_tokens": output,
                             }));
-                            end.dropped.push(format!("memories {ids:?}: the provider refused this request; retry after other batches: {error}"));
+                            end.dropped.push(super::dropped::Kind::Deferred.reason(format!("memories {ids:?}: the provider refused this request; retry after other batches: {error}")));
                             continue;
                         }
                     }

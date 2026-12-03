@@ -1,5 +1,5 @@
 use super::dreamer::schedule;
-use super::fixture_tests::{Fixture, EMPTY, FORMS, FUTURE, PROJECT, ZONE};
+use super::fixture_tests::{Fixture, EMPTY, FORMS, FUTURE, PROJECT, T, ZONE};
 use super::*;
 
 #[test]
@@ -418,12 +418,13 @@ fn one_run_shows_its_batches_dropped_proposals_and_changed_memories() {
             {"model":"openai/gpt-5-mini","runner":"thalamus-harness","child_session":"ck-dream-2.1","tokens":{"input":2400,"output":300}}
         ])
     );
-    assert_eq!(run["dropped"][0]["memory_id"], 4);
-    assert_eq!(run["dropped"][1]["memory_id"], 7);
-    assert!(run["dropped"][1]["reason"]
-        .as_str()
-        .unwrap()
-        .starts_with("memory 7: shareable=true"));
+    assert_eq!(
+        run["dropped"].to_string(),
+        concat!(
+            r#"[{"memory_id":4,"reason":"memory 4 changed after the batch read it (revision 1, now 2)"},"#,
+            r#"{"memory_id":7,"reason":"memory 7: shareable=true is not written; ck-mc has no check for sensitive memory text, so the dreamer never makes a memory shareable"}]"#,
+        )
+    );
     assert_eq!(run["changed_memory_ids"], json!([3]));
     let running = replica.read("dreamer.run", &json!({"id":3})).unwrap()["run"].clone();
     assert_eq!(
@@ -441,4 +442,172 @@ fn one_run_shows_its_batches_dropped_proposals_and_changed_memories() {
             .code,
         "run_not_found"
     );
+}
+
+pub(crate) fn assert_run_dropped_kinds(
+    conn: &Connection,
+    task: &str,
+    applied: &crate::dreamer::task::Applied,
+    kinds: &[Option<&str>],
+) {
+    use crate::dreamer::store::{finish_run, start_run, OwnerKey, RunEnd};
+
+    let id = start_run(conn, &OwnerKey::project(PROJECT), task, task, "test", T).unwrap();
+    finish_run(
+        conn,
+        id,
+        &RunEnd {
+            outcome: "applied".into(),
+            proposed: applied.proposed,
+            applied: applied.applied,
+            dropped: applied.dropped.clone(),
+            ..RunEnd::default()
+        },
+        T + 1,
+    )
+    .unwrap();
+    assert_stored_run_dropped_kinds(conn, id, kinds);
+}
+
+pub(crate) fn assert_stored_run_dropped_kinds(conn: &Connection, id: i64, kinds: &[Option<&str>]) {
+    let stored: String = conn
+        .query_row(
+            "SELECT dropped_json FROM dream_task_runs WHERE id = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let stored: Vec<Value> = serde_json::from_str(&stored).unwrap();
+    let mut replica = super::tests::replica(None);
+    replica.context = Some(
+        Connection::open_with_flags(conn.path().unwrap(), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap(),
+    );
+    let run = replica.read("dreamer.run", &json!({"id": id})).unwrap();
+    let read = run["run"]["dropped"].as_array().unwrap();
+    assert_eq!(stored.len(), kinds.len());
+    assert_eq!(read.len(), kinds.len());
+    for ((stored, read), kind) in stored.iter().zip(read).zip(kinds) {
+        if let Some(kind) = kind {
+            assert_eq!(stored["kind"], *kind);
+            assert_eq!(read["kind"], *kind);
+            assert_eq!(read["reason"], stored["text"]);
+            assert!(!read["summary"].as_str().unwrap().is_empty());
+        } else {
+            assert!(stored.is_string());
+            assert_eq!(&read["reason"], stored);
+            assert!(read.get("kind").is_none());
+            assert!(read.get("summary").is_none());
+        }
+    }
+}
+
+pub(super) fn seed_action_run(conn: &Connection) -> i64 {
+    let id = 5;
+    conn.execute(
+        "INSERT INTO dream_task_runs (id, task, kind, level, owner_id, profile, started_at, ended_at, outcome, proposed, applied)
+           VALUES (?1, 'swe:curate', 'curate', 'project', ?2, 'memory-swe', 1700020000000, 1700020001000, 'applied', 6, 6)",
+        params![id, PROJECT],
+    ).unwrap();
+    // Insert out of order: the first before and last after follow the keys,
+    // not the journal's row ids or insertion order.
+    for (decision, rows) in [
+        (
+            1,
+            json!([
+                {"memoryId":5,"before":{"status":"archived","supersededByMemoryId":7},"after":{"status":"archived","supersededByMemoryId":6}},
+                {"memoryId":9,"before":{"status":"active","content":"first draft"},"after":{"status":"active","content":"refined"}}
+            ]),
+        ),
+        (
+            0,
+            json!([
+                {"memoryId":8,"before":{"status":"active"},"after":{"status":"archived"}},
+                {"memoryId":5,"before":{"status":"active","supersededByMemoryId":null},"after":{"status":"archived","supersededByMemoryId":7}},
+                {"memoryId":6,"before":{"status":"active","content":"old"},"after":{"status":"active","content":"new"}},
+                {"memoryId":9,"before":null,"after":{"status":"active","content":"first draft"}}
+            ]),
+        ),
+    ] {
+        insert_action_decision(conn, id, decision, rows);
+    }
+    id
+}
+
+fn insert_action_decision(conn: &Connection, run: i64, decision: i64, rows: Value) {
+    conn.execute(
+        "INSERT INTO memory_journal (project_path, decision_key, operation, receipt_json, applied_at, before_json)
+           VALUES (?1, ?2, 'curate', '{}', 1700020000000, ?3)",
+        params![PROJECT, format!("dream-run:{run}:curate:{decision}"), json!({"writer":"dreamer:curate","rows":rows}).to_string()],
+    ).unwrap();
+}
+
+fn action_run() -> Value {
+    let fixture = Fixture::new();
+    let id = seed_action_run(&fixture.context());
+    fixture
+        .replica()
+        .read("dreamer.run", &json!({"id":id}))
+        .unwrap()["run"]
+        .clone()
+}
+
+#[test]
+fn dreamer_run_reports_a_merge_into_the_last_target() {
+    let run = action_run();
+    assert_eq!(
+        run["changed_memories"][0],
+        json!({"id":5,"action":"merged","into":6})
+    );
+}
+
+#[test]
+fn dreamer_run_reports_a_rewrite() {
+    let run = action_run();
+    assert_eq!(
+        run["changed_memories"][1],
+        json!({"id":6,"action":"rewritten"})
+    );
+}
+
+#[test]
+fn dreamer_run_reports_an_archive() {
+    let run = action_run();
+    assert_eq!(
+        run["changed_memories"][2],
+        json!({"id":8,"action":"archived"})
+    );
+}
+
+#[test]
+fn dreamer_run_reports_an_add_then_rewrite_as_one_add_without_changing_counts() {
+    let run = action_run();
+    let rows = run["changed_memories"].as_array().unwrap();
+    assert_eq!(
+        json!(rows.iter().map(|row| row["id"].clone()).collect::<Vec<_>>()),
+        run["changed_memory_ids"]
+    );
+    assert_eq!(run["changed_memory_ids"], json!([5, 6, 8, 9]));
+    assert_eq!(run["changes"], json!({"merged":1,"archived":1,"written":4}));
+    assert_eq!(rows[3], json!({"id":9,"action":"added"}));
+}
+
+#[test]
+fn dreamer_run_keeps_the_id_when_the_final_snapshot_cannot_name_an_action() {
+    let fixture = Fixture::new();
+    let conn = fixture.context();
+    let id = seed_action_run(&conn);
+    insert_action_decision(
+        &conn,
+        id,
+        2,
+        json!([
+            {"memoryId":6,"before":{"status":"active","content":"new"},"after":null}
+        ]),
+    );
+    let result = fixture
+        .replica()
+        .read("dreamer.run", &json!({"id":id}))
+        .unwrap();
+    assert_eq!(result["run"]["changed_memories"][1], json!({"id":6}));
 }

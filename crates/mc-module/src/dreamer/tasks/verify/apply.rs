@@ -66,6 +66,7 @@ use super::spans::{Confirmation, STORED_KEY};
 use super::{Absence, Read, VerifyBatch, CHECKED_REVISION_KEY, NOT_CODE_KEY};
 use crate::dreamer::branches::short;
 use crate::dreamer::checkout::{Checkout, RecentBranches, GIT_TIMEOUT};
+use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::task::Applied;
 use crate::dreamer::tasks::directive::directive_shaped_rule as directive;
 use crate::dreamer::tasks::map_memories::{
@@ -179,11 +180,11 @@ pub(crate) fn not_code(reason: &str) -> bool {
 pub(crate) enum Decided {
     /// Dropped because the memory changed, went, or isn't this batch's,
     /// with why; nothing is written.
-    Refused(String),
+    Refused(Dropped),
     /// Dropped by one of the verdict's own checks, with why: the memory as
     /// it is now is written as checked, as a skip is, so it waits before it
     /// is sent again.
-    Declined(MemoryRow, String),
+    Declined(MemoryRow, Dropped),
     /// A confirmation that failed its checks: written as a skip of the
     /// memory as it is now, with why.
     Skipped(MemoryRow, String),
@@ -230,7 +231,7 @@ impl VerifyBatch {
                 Decided::Declined(current, why) => {
                     let skip = Verdict {
                         decision: Decision::Skip,
-                        reason: why.clone(),
+                        reason: why.text().to_owned(),
                         ..verdict.clone()
                     };
                     self.write_one(tx, &skip, &current, None, run, now, &mut remapped)?;
@@ -248,7 +249,10 @@ impl VerifyBatch {
                         ..verdict.clone()
                     };
                     self.write_one(tx, &skip, &current, None, run, now, &mut remapped)?;
-                    Some(format!("memory {}: counted as a skip: {why}", verdict.id))
+                    Some(
+                        Kind::Unproven
+                            .reason(format!("memory {}: counted as a skip: {why}", verdict.id)),
+                    )
                 }
                 Decided::Write(current, confirmation) => self.write_one(
                     tx,
@@ -279,11 +283,13 @@ impl VerifyBatch {
         &self,
         tx: &Transaction<'_>,
         verdict: &Verdict,
-    ) -> rusqlite::Result<Result<(MemoryRow, Option<String>), String>> {
+    ) -> rusqlite::Result<Result<(MemoryRow, Option<Dropped>), Dropped>> {
         let id = verdict.id;
         let task = &self.declared.task;
         let Some(read) = self.read.iter().find(|read| read.id == id) else {
-            return Ok(Err(format!("memory {id} is not in this batch")));
+            return Ok(Err(
+                Kind::Unreadable.reason(format!("memory {id} is not in this batch"))
+            ));
         };
         let action = verdict.decision.action();
         if !self
@@ -292,52 +298,58 @@ impl VerifyBatch {
             .iter()
             .any(|declared| declared == action)
         {
-            return Ok(Err(format!(
-                "memory {id}: {task} does not declare {action}"
-            )));
+            return Ok(Err(
+                Kind::NotCovered.reason(format!("memory {id}: {task} does not declare {action}"))
+            ));
         }
         let Some(current) = get_memory(tx, id)?
             .filter(|memory| memory.is_project_owned_by(&self.project) && memory.is_mutable())
         else {
-            return Ok(Err(format!(
+            return Ok(Err(Kind::Gone.reason(format!(
                 "memory {id} is no longer a live memory of the project"
-            )));
+            ))));
         };
         if !self.declared.categories.contains(&current.category_id) {
-            return Ok(Err(format!(
+            return Ok(Err(Kind::NotCovered.reason(format!(
                 "memory {id} is filed under {}, which {task} does not cover",
                 current.category_id
-            )));
+            ))));
         }
         if current.revision != read.revision {
-            return Ok(Err(format!(
+            return Ok(Err(Kind::Changed.reason(format!(
                 "memory {id} changed after the batch read it (revision {}, now {})",
                 read.revision, current.revision
-            )));
+            ))));
         }
         let refusal = if verdict.decision == Decision::Archive && protected(tx, id)? {
-            Some(format!("memory {id} is protected (safety-critical, permanent, a policy, or the person's own) and is never archived"))
+            Some(Kind::Protected.reason(format!("memory {id} is protected (safety-critical, permanent, a policy, or the person's own) and is never archived")))
         } else {
             match verdict.decision {
                 Decision::Update => self.check_update(tx, verdict, &current)?,
                 Decision::Archive => self.check_archive(verdict, &current),
                 Decision::Verified | Decision::Skip => None,
             }
-            .or_else(|| self.check_lines(verdict, read))
+            .or_else(|| {
+                self.check_lines(verdict, read)
+                    .map(|why| Kind::Unproven.reason(why))
+            })
             .or_else(|| {
                 self.check_change_evidence(verdict, &current.category_id, &current.content)
                     .err()
+                    .map(|why| Kind::Unproven.reason(why))
             })
             .or_else(|| {
                 if verdict.decision != Decision::Archive {
                     return None;
                 }
-                self.archive_branches.refusal(
-                    &self.checkout,
-                    cites(&current.content, self.checkout.top_level()),
-                )
+                self.archive_branches
+                    .refusal(
+                        &self.checkout,
+                        cites(&current.content, self.checkout.top_level()),
+                    )
+                    .map(|why| Kind::Unproven.reason(why))
             })
-            .map(|reason| format!("memory {id}: {reason}"))
+            .map(|reason| reason.map_text(|reason| format!("memory {id}: {reason}")))
         };
         Ok(Ok((current, refusal)))
     }
@@ -398,24 +410,23 @@ impl VerifyBatch {
         tx: &Transaction<'_>,
         verdict: &Verdict,
         current: &MemoryRow,
-    ) -> rusqlite::Result<Option<String>> {
+    ) -> rusqlite::Result<Option<Dropped>> {
         let content = js_trim(&verdict.content);
         let length = content.encode_utf16().count();
         if directive(&current.category_id, &current.content) {
-            return Ok(Some(
-                "a project rule that reads as a behavioural directive is only verified or skipped"
-                    .into(),
-            ));
-        }
-        if content.is_empty() || length > MAX_CONTENT {
-            return Ok(Some(format!(
-                "the update's text is empty or longer than {MAX_CONTENT} characters"
+            return Ok(Some(Kind::NotCovered.reason(
+                "a project rule that reads as a behavioural directive is only verified or skipped",
             )));
         }
+        if content.is_empty() || length > MAX_CONTENT {
+            return Ok(Some(Kind::UnsuitableText.reason(format!(
+                "the update's text is empty or longer than {MAX_CONTENT} characters"
+            ))));
+        }
         if !verdict.consolidation && length * 2 < js_trim(&current.content).encode_utf16().count() {
-            return Ok(Some(
-                "the update drops more than half the text without consolidation=\"true\"".into(),
-            ));
+            return Ok(Some(Kind::LosesMeaning.reason(
+                "the update drops more than half the text without consolidation=\"true\"",
+            )));
         }
         let duplicate: Option<i64> = tx
             .query_row(
@@ -432,12 +443,14 @@ impl VerifyBatch {
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(duplicate.map(|other| format!("the update's text is already memory {other}")))
+        Ok(duplicate.map(|other| {
+            Kind::Duplicate.reason(format!("the update's text is already memory {other}"))
+        }))
     }
 
-    fn check_archive(&self, verdict: &Verdict, current: &MemoryRow) -> Option<String> {
+    fn check_archive(&self, verdict: &Verdict, current: &MemoryRow) -> Option<Dropped> {
         (verdict.missing.is_none() && directive(&current.category_id, &current.content)).then(|| {
-            "a project rule that reads as a behavioural directive is archived only with missing=, once everything it cites is gone".into()
+            Kind::Unproven.reason("a project rule that reads as a behavioural directive is archived only with missing=, once everything it cites is gone")
         })
     }
 
@@ -554,7 +567,7 @@ impl VerifyBatch {
         run: i64,
         now: i64,
         remapped: &mut Vec<MappingChange>,
-    ) -> rusqlite::Result<Option<String>> {
+    ) -> rusqlite::Result<Option<Dropped>> {
         let id = verdict.id;
         let commit = self.commit();
         let read_files = self
@@ -589,9 +602,9 @@ impl VerifyBatch {
             }
             Decision::Verified => {
                 let Some(confirmation) = confirmation else {
-                    return Ok(Some(format!(
+                    return Ok(Some(Kind::Unproven.reason(format!(
                         "memory {id}: a confirmation needs the cited lines it rests on"
-                    )));
+                    ))));
                 };
                 let named = self.tracked(&verdict.files);
                 // Without a tracked file named, the mapping stays as it was.
@@ -619,7 +632,7 @@ impl VerifyBatch {
             }
             Decision::Update => {
                 let Some(before) = history_snapshot(tx, id)? else {
-                    return Ok(Some(unrecordable(id)));
+                    return Ok(Some(Kind::NoUndo.reason(unrecordable(id))));
                 };
                 let content = js_trim(&verdict.content);
                 tx.execute(
@@ -667,7 +680,7 @@ impl VerifyBatch {
             }
             Decision::Archive => {
                 let Some(before) = history_snapshot(tx, id)? else {
-                    return Ok(Some(unrecordable(id)));
+                    return Ok(Some(Kind::NoUndo.reason(unrecordable(id))));
                 };
                 let reason = match (js_trim(&verdict.reason), &verdict.missing) {
                     ("", Some(missing)) => format!("{missing} is gone from the checkout"),

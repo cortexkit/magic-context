@@ -31,6 +31,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::json;
 
 use super::classify::{attribute, body, describe_shape};
+use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::task::{task_prompts, Applied, Batch, Owner, Task, TaskContext};
 use crate::memory_profile::Profile;
@@ -404,7 +405,7 @@ pub(crate) struct Placed {
     /// Each memory moved, with the model's reason.
     pub moved: Vec<(i64, String)>,
     /// Each proposed move refused, with why.
-    pub refused: Vec<(i64, String)>,
+    pub refused: Vec<(i64, Dropped)>,
 }
 
 /// A memory row as a batch finds it when it writes.
@@ -477,24 +478,24 @@ impl LiftBatch {
         id: i64,
         read_revision: i64,
         now: i64,
-    ) -> rusqlite::Result<Option<String>> {
+    ) -> rusqlite::Result<Option<Dropped>> {
         let Some(current) = current(tx, id, &self.project, now)?.filter(|current| current.live)
         else {
-            return Ok(Some(format!(
+            return Ok(Some(Kind::Gone.reason(format!(
                 "memory {id} is no longer a live memory of the project"
-            )));
+            ))));
         };
         if current.revision != read_revision {
-            return Ok(Some(format!(
+            return Ok(Some(Kind::Changed.reason(format!(
                 "memory {id} changed after the batch read it (revision {read_revision}, now {})",
                 current.revision
-            )));
+            ))));
         }
         if !self.allowed.contains(&current.category_id) {
-            return Ok(Some(format!(
+            return Ok(Some(Kind::NotCovered.reason(format!(
                 "memory {id} is filed under {}, which the profile doesn't allow at the workspace level",
                 current.category_id
-            )));
+            ))));
         }
         let duplicate: Option<i64> = tx
             .query_row(
@@ -508,7 +509,9 @@ impl LiftBatch {
             )
             .optional()?;
         Ok(duplicate.map(|other| {
-            format!("memory {id}'s text already exists at the workspace level as memory {other}")
+            Kind::Duplicate.reason(format!(
+                "memory {id}'s text already exists at the workspace level as memory {other}"
+            ))
         }))
     }
 
@@ -523,11 +526,11 @@ impl LiftBatch {
         reason: &str,
         run: i64,
         now: i64,
-    ) -> rusqlite::Result<Option<String>> {
+    ) -> rusqlite::Result<Option<Dropped>> {
         let Some(before) = history_snapshot(tx, id)? else {
-            return Ok(Some(format!(
+            return Ok(Some(Kind::NoUndo.reason(format!(
                 "memory {id} holds a row the undo history can't record"
-            )));
+            ))));
         };
         // Clause evidence is kept per revision. The text stays the same, so
         // the evidence moves to the new revision with it.

@@ -45,6 +45,7 @@ use serde_json::{json, Map, Value};
 use crate::context_db::ContextDb;
 use crate::context_migrations::{LIVE, USER_UNSORTED_CATEGORY};
 use crate::count::Counter;
+use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::task::{
     task_prompts, AfterWrite, Applied, Batch, Owner, PlanningWrite, RunPlan, RunPlanning, Task,
@@ -316,12 +317,12 @@ pub(crate) struct Refile {
 /// be read from is kept as why it is dropped, so the rest still apply.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Verdict {
-    pub promote: Vec<Result<Promotion, String>>,
-    pub update: Vec<Result<Update, String>>,
-    pub dismiss: Vec<Result<Dismissal, String>>,
-    pub refile: Vec<Result<Refile, String>>,
+    pub promote: Vec<Result<Promotion, Dropped>>,
+    pub update: Vec<Result<Update, Dropped>>,
+    pub dismiss: Vec<Result<Dismissal, Dropped>>,
+    pub refile: Vec<Result<Refile, Dropped>>,
     /// The observations the reply lists as reviewed, each once.
-    pub consume: Vec<Result<i64, String>>,
+    pub consume: Vec<Result<i64, Dropped>>,
 }
 
 impl Verdict {
@@ -419,11 +420,13 @@ pub(crate) fn parse_verdict(reply: &str) -> Result<Verdict, String> {
     let promote = list(&object, "promote")?
         .iter()
         .enumerate()
-        .map(|(index, entry)| -> Result<Promotion, String> {
-            let content = text(entry, "content")
-                .ok_or_else(|| format!("promotion {} has no text", index + 1))?;
-            let candidate_ids = candidate_ids(entry)
-                .map_err(|error| format!("promotion \"{}\": {error}", excerpt(&content)))?;
+        .map(|(index, entry)| -> Result<Promotion, Dropped> {
+            let content = text(entry, "content").ok_or_else(|| {
+                Kind::UnsuitableText.reason(format!("promotion {} has no text", index + 1))
+            })?;
+            let candidate_ids = candidate_ids(entry).map_err(|error| {
+                Kind::Unreadable.reason(format!("promotion \"{}\": {error}", excerpt(&content)))
+            })?;
             Ok(Promotion {
                 category: text(entry, "category").unwrap_or_default(),
                 content,
@@ -434,14 +437,16 @@ pub(crate) fn parse_verdict(reply: &str) -> Result<Verdict, String> {
     let update = list(&object, "update_existing")?
         .iter()
         .enumerate()
-        .map(|(index, entry)| -> Result<Update, String> {
-            let memory_id = entry["memory_id"]
-                .as_i64()
-                .ok_or_else(|| format!("update {} names no memory id", index + 1))?;
-            let content = text(entry, "content")
-                .ok_or_else(|| format!("update of #{memory_id} has no text"))?;
-            let candidate_ids =
-                candidate_ids(entry).map_err(|error| format!("update of #{memory_id}: {error}"))?;
+        .map(|(index, entry)| -> Result<Update, Dropped> {
+            let memory_id = entry["memory_id"].as_i64().ok_or_else(|| {
+                Kind::Unreadable.reason(format!("update {} names no memory id", index + 1))
+            })?;
+            let content = text(entry, "content").ok_or_else(|| {
+                Kind::UnsuitableText.reason(format!("update of #{memory_id} has no text"))
+            })?;
+            let candidate_ids = candidate_ids(entry).map_err(|error| {
+                Kind::Unreadable.reason(format!("update of #{memory_id}: {error}"))
+            })?;
             Ok(Update {
                 memory_id,
                 content,
@@ -453,10 +458,10 @@ pub(crate) fn parse_verdict(reply: &str) -> Result<Verdict, String> {
     let dismiss = list(&object, "dismiss_existing")?
         .iter()
         .enumerate()
-        .map(|(index, entry)| -> Result<Dismissal, String> {
-            let memory_id = entry["memory_id"]
-                .as_i64()
-                .ok_or_else(|| format!("dismissal {} names no memory id", index + 1))?;
+        .map(|(index, entry)| -> Result<Dismissal, Dropped> {
+            let memory_id = entry["memory_id"].as_i64().ok_or_else(|| {
+                Kind::Unreadable.reason(format!("dismissal {} names no memory id", index + 1))
+            })?;
             Ok(Dismissal {
                 memory_id,
                 reason: text(entry, "reason"),
@@ -466,10 +471,10 @@ pub(crate) fn parse_verdict(reply: &str) -> Result<Verdict, String> {
     let refile = list(&object, "refile")?
         .iter()
         .enumerate()
-        .map(|(index, entry)| -> Result<Refile, String> {
-            let memory_id = entry["memory_id"]
-                .as_i64()
-                .ok_or_else(|| format!("refile {} names no memory id", index + 1))?;
+        .map(|(index, entry)| -> Result<Refile, Dropped> {
+            let memory_id = entry["memory_id"].as_i64().ok_or_else(|| {
+                Kind::Unreadable.reason(format!("refile {} names no memory id", index + 1))
+            })?;
             Ok(Refile {
                 memory_id,
                 category: text(entry, "category").unwrap_or_default(),
@@ -481,7 +486,9 @@ pub(crate) fn parse_verdict(reply: &str) -> Result<Verdict, String> {
         .iter()
         .filter_map(|id| match id.as_i64() {
             Some(id) => listed.insert(id).then_some(Ok(id)),
-            None => Some(Err(format!("consumed candidate id {id} is not a number"))),
+            None => Some(Err(
+                Kind::Unreadable.reason(format!("consumed candidate id {id} is not a number"))
+            )),
         })
         .collect();
     Ok(Verdict {
@@ -847,7 +854,7 @@ struct Writes<'a> {
 }
 
 impl Writes<'_> {
-    fn drop(&mut self, reason: String) {
+    fn drop(&mut self, reason: Dropped) {
         self.applied.dropped.push(reason);
     }
 
@@ -971,13 +978,13 @@ impl ReviewBatch {
         }
         for id in &verdict.consume {
             match id {
-                Ok(id) if !self.candidates.contains(id) => writes.drop(format!(
-                    "candidate #{id} can't be consumed: this review was not shown it"
+                Ok(id) if !self.candidates.contains(id) => writes.drop(Kind::Unreadable.reason(
+                    format!("candidate #{id} can't be consumed: this review was not shown it"),
                 )),
                 Ok(id) if !observations.get(id).is_some_and(|found| found.pending) => {
-                    writes.drop(format!(
+                    writes.drop(Kind::NothingToDo.reason(format!(
                         "candidate #{id} can't be consumed: it was already taken out of review"
-                    ))
+                    )))
                 }
                 Ok(id) => writes.consume(*id, true),
                 Err(reason) => writes.drop(reason.clone()),
@@ -1005,7 +1012,7 @@ impl ReviewBatch {
                 .optional()?
                 .unwrap_or(false);
             if still {
-                writes.drop(format!("memory #{id} left unsorted"));
+                writes.drop(Dropped::unclassified(format!("memory #{id} left unsorted")));
             }
         }
         Ok(writes.applied)
@@ -1021,29 +1028,30 @@ impl ReviewBatch {
         about: &str,
     ) -> rusqlite::Result<Option<MemoryRow>> {
         let Some(&(_, read)) = self.memories.iter().find(|(shown, _)| *shown == id) else {
-            writes.drop(format!(
+            writes.drop(Kind::Unreadable.reason(format!(
                 "{about}: #{id} is not a live global memory this review was shown"
-            ));
+            )));
             return Ok(None);
         };
         if writes.named.get(&id).copied().unwrap_or(0) > 1 {
-            writes.drop(format!(
+            writes.drop(Kind::Unreadable.reason(format!(
                 "{about}: #{id} is named by more than one entry of the reply"
-            ));
+            )));
             return Ok(None);
         }
         let memory = get_memory(writes.tx, id)?.filter(|memory| {
             memory.level == LEVEL && memory.owner_id == OWNER && memory.is_mutable()
         });
         let Some(memory) = memory else {
-            writes.drop(format!("{about}: it is no longer a live global memory"));
+            writes
+                .drop(Kind::Gone.reason(format!("{about}: it is no longer a live global memory")));
             return Ok(None);
         };
         if memory.revision != read {
-            writes.drop(format!(
+            writes.drop(Kind::Changed.reason(format!(
                 "{about}: it changed after the review read it (revision {read}, now {})",
                 memory.revision
-            ));
+            )));
             return Ok(None);
         }
         Ok(Some(memory))
@@ -1059,40 +1067,42 @@ impl ReviewBatch {
         let about = format!("promotion \"{}\"", excerpt(&promotion.content));
         let Some(category) = resolve(&self.categories, &promotion.category) else {
             writes.drop(if promotion.category.is_empty() {
-                format!("{about} names no category")
+                Kind::Unreadable.reason(format!("{about} names no category"))
             } else {
-                format!(
+                Kind::NotCovered.reason(format!(
                     "{about}: {} is not a user category this review may file a global memory under",
                     promotion.category
-                )
+                ))
             });
             return Ok(());
         };
         for id in &promotion.candidate_ids {
             if !self.candidates.contains(id) {
-                writes.drop(format!(
+                writes.drop(Kind::Unreadable.reason(format!(
                     "{about} names candidate #{id}, which this review was not shown"
-                ));
+                )));
                 return Ok(());
             }
             if !observations.get(id).is_some_and(|found| found.pending) {
-                writes.drop(format!(
+                writes.drop(Kind::NothingToDo.reason(format!(
                     "{about} names candidate #{id}, which was already taken out of review"
-                ));
+                )));
                 return Ok(());
             }
         }
         if promotion.candidate_ids.len() < self.threshold {
-            writes.drop(format!(
+            writes.drop(Kind::Unproven.reason(format!(
                 "{about} names {} observation(s); a promotion needs {}",
                 promotion.candidate_ids.len(),
                 self.threshold
-            ));
+            )));
             return Ok(());
         }
         let hash = normalized_hash(&promotion.content);
         if let Some(existing) = live_duplicate(tx, &hash, 0)? {
-            writes.drop(format!("{about} repeats live global memory #{existing}"));
+            writes.drop(
+                Kind::Duplicate.reason(format!("{about} repeats live global memory #{existing}")),
+            );
             return Ok(());
         }
         let first = &observations[&promotion.candidate_ids[0]];
@@ -1152,9 +1162,9 @@ impl ReviewBatch {
             return Ok(());
         };
         if self.protected.contains(&id) {
-            writes.drop(format!(
+            writes.drop(Kind::Protected.reason(format!(
                 "{about}: the person wrote or edited it, so the review may not change it"
-            ));
+            )));
             return Ok(());
         }
         // A filed memory keeps its category; a line moved without one is
@@ -1163,36 +1173,38 @@ impl ReviewBatch {
             None => None,
             Some(named) => match resolve(&self.categories, named) {
                 None => {
-                    writes.drop(format!(
+                    writes.drop(Kind::NotCovered.reason(format!(
                         "{about}: {named} is not a user category this review may file a global memory under"
-                    ));
+                    )));
                     return Ok(());
                 }
                 Some(category) if memory.category_id == USER_UNSORTED_CATEGORY => Some(category),
                 Some(category) if category.id == memory.category_id => None,
                 Some(category) => {
-                    writes.drop(format!(
+                    writes.drop(Kind::NotCovered.reason(format!(
                         "{about} files it under {}, but an update keeps the category a memory is filed under ({})",
                         category.tag, memory.category
-                    ));
+                    )));
                     return Ok(());
                 }
             },
         };
         let rewritten = update.content != memory.content;
         if !rewritten && refile.is_none() {
-            writes.drop(format!("{about} changes nothing"));
+            writes.drop(Kind::NothingToDo.reason(format!("{about} changes nothing")));
             return Ok(());
         }
         let hash = normalized_hash(&update.content);
         if let Some(existing) = live_duplicate(tx, &hash, id)? {
-            writes.drop(format!("{about} repeats live global memory #{existing}"));
+            writes.drop(
+                Kind::Duplicate.reason(format!("{about} repeats live global memory #{existing}")),
+            );
             return Ok(());
         }
         let Some(before) = history_snapshot(tx, id)? else {
-            writes.drop(format!(
+            writes.drop(Kind::NoUndo.reason(format!(
                 "{about}: the memory holds a row the undo history can't record"
-            ));
+            )));
             return Ok(());
         };
         // Every change the undo history records advances the revision.
@@ -1221,9 +1233,9 @@ impl ReviewBatch {
         )?;
         for candidate in &update.candidate_ids {
             if !self.candidates.contains(candidate) {
-                writes.drop(format!(
+                writes.drop(Kind::Unreadable.reason(format!(
                     "{about} names candidate #{candidate}, which this review was not shown; it is not taken out of review"
-                ));
+                )));
             } else if observations
                 .get(candidate)
                 .is_some_and(|found| found.pending)
@@ -1242,15 +1254,15 @@ impl ReviewBatch {
             return Ok(());
         };
         if self.protected.contains(&id) {
-            writes.drop(format!(
+            writes.drop(Kind::Protected.reason(format!(
                 "{about}: the person wrote or edited it, so the review may not archive it"
-            ));
+            )));
             return Ok(());
         }
         let Some(before) = history_snapshot(tx, id)? else {
-            writes.drop(format!(
+            writes.drop(Kind::NoUndo.reason(format!(
                 "{about}: the memory holds a row the undo history can't record"
-            ));
+            )));
             return Ok(());
         };
         tx.execute(
@@ -1281,27 +1293,27 @@ impl ReviewBatch {
             return Ok(());
         };
         if memory.category_id != USER_UNSORTED_CATEGORY {
-            writes.drop(format!(
+            writes.drop(Kind::NothingToDo.reason(format!(
                 "{about}: it is not {UNSORTED}, so it keeps its category ({})",
                 memory.category
-            ));
+            )));
             return Ok(());
         }
         let Some(category) = resolve(&self.categories, &refile.category) else {
             writes.drop(if refile.category.is_empty() {
-                format!("{about} names no category")
+                Kind::Unreadable.reason(format!("{about} names no category"))
             } else {
-                format!(
+                Kind::NotCovered.reason(format!(
                     "{about}: {} is not a user category this review may file a global memory under",
                     refile.category
-                )
+                ))
             });
             return Ok(());
         };
         let Some(before) = history_snapshot(tx, id)? else {
-            writes.drop(format!(
+            writes.drop(Kind::NoUndo.reason(format!(
                 "{about}: the memory holds a row the undo history can't record"
-            ));
+            )));
             return Ok(());
         };
         tx.execute(

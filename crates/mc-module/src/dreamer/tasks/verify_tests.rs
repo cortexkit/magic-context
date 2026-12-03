@@ -959,6 +959,20 @@ async fn a_request_refusal_defers_one_memory_without_stopping_verification() {
     ], &settings).await;
     assert_eq!(ran.checked(1).1.as_deref(), Some("confirmed"));
     assert_eq!(ran.checked(2), ("active".into(), None, None));
+    ran.db.with_connection(|conn| {
+        let run = conn
+            .query_row(
+                "SELECT id FROM dream_task_runs WHERE ended_at IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        crate::app_read::dreamer_tests::assert_stored_run_dropped_kinds(
+            conn,
+            run,
+            &[Some("deferred")],
+        );
+    });
     let initial = ran.sent().len();
     assert_eq!(initial, 4);
     ran.client.ends.lock().unwrap().extend([
@@ -1500,7 +1514,7 @@ fn a_memory_decided_without_a_confirmation_waits_before_it_is_sent_again() {
         if id == 3 {
             // The refusal reads as before; the memory is marked checked.
             assert_eq!(
-                applied.dropped,
+                applied.dropped_texts(),
                 ["memory 3: the update's text is empty or longer than 20000 characters"]
             );
         }

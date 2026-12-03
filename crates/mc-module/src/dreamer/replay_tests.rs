@@ -1055,7 +1055,7 @@ impl Report<'_> {
                 Some(applied) => {
                     lines.push(format!("- Dropped proposals ({}):", applied.dropped.len()));
                     for reason in &applied.dropped {
-                        lines.push(format!("  - {}", cell(reason)));
+                        lines.push(format!("  - {}", cell(reason.text())));
                     }
                 }
                 None => {}
@@ -1195,7 +1195,12 @@ impl Report<'_> {
                     } else {
                         "not written".to_owned()
                     };
-                    for reason in applied.dropped.iter().filter(|reason| about(reason, *id)) {
+                    for reason in applied
+                        .dropped
+                        .iter()
+                        .map(|entry| entry.text())
+                        .filter(|reason| about(reason, *id))
+                    {
                         note.push_str("; dropped: ");
                         note.push_str(reason);
                     }

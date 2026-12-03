@@ -26,6 +26,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 
 use crate::context_db::ContextDb;
+use crate::dreamer::dropped::{Dropped, Kind};
 use crate::dreamer::run::{TaskInput, TaskReply};
 use crate::dreamer::task::{
     task_prompts, AfterWrite, Applied, Batch, Owner, PlanningWrite, RunPlan, RunPlanning, Task,
@@ -438,21 +439,25 @@ impl RefreshBatch {
 
     /// Why the stored answer stays for `reply`'s `answer`, or `None` when
     /// the answer is written.
-    fn refusal(&self, answer: &str, has_tool_result: bool) -> Option<String> {
+    fn refusal(&self, answer: &str, has_tool_result: bool) -> Option<Dropped> {
         if !self.allowed {
-            return Some(format!("the task's declaration does not allow {ACTION}"));
+            return Some(
+                Kind::NotCovered.reason(format!("the task's declaration does not allow {ACTION}")),
+            );
         }
         if !has_tool_result {
-            return Some("the run returned no confirmed successful tool result".into());
+            return Some(
+                Kind::Unproven.reason("the run returned no confirmed successful tool result"),
+            );
         }
         if answer.is_empty() {
-            return Some("the answer is empty".into());
+            return Some(Kind::UnsuitableText.reason("the answer is empty"));
         }
         let length = answer.encode_utf16().count();
         if length > MAX_ANSWER {
-            return Some(format!(
+            return Some(Kind::UnsuitableText.reason(format!(
                 "the answer is longer than {MAX_ANSWER} characters ({length})"
-            ));
+            )));
         }
         None
     }
@@ -471,9 +476,9 @@ impl RefreshBatch {
         };
         let label = format!("primer {}", self.primer.id);
         if let Some(reason) = self.refusal(answer, has_tool_result) {
-            applied
-                .dropped
-                .push(format!("{label}: {reason}; the stored answer stays"));
+            applied.dropped.push(
+                reason.map_text(|reason| format!("{label}: {reason}; the stored answer stays")),
+            );
             return Ok(applied);
         }
         let changed = tx.execute(
@@ -492,7 +497,7 @@ impl RefreshBatch {
         } else {
             applied
                 .dropped
-                .push(format!("{label}: it changed after the run read it"));
+                .push(Kind::Changed.reason(format!("{label}: it changed after the run read it")));
         }
         Ok(applied)
     }

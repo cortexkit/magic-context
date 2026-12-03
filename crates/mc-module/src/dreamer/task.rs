@@ -297,7 +297,17 @@ pub struct Applied {
     /// Changes written.
     pub applied: usize,
     /// Each dropped proposal, with why.
-    pub dropped: Vec<String>,
+    pub dropped: Vec<super::dropped::Dropped>,
+}
+
+#[cfg(test)]
+impl Applied {
+    pub(crate) fn dropped_texts(&self) -> Vec<String> {
+        self.dropped
+            .iter()
+            .map(|entry| entry.text().to_owned())
+            .collect()
+    }
 }
 
 /// A task's system prompt and message, rendered from `profile`:

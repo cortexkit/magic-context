@@ -31,6 +31,39 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
+    pub(super) fn seed_dropped_kinds(&self) {
+        use crate::dreamer::dropped::{Dropped, Kind};
+
+        let dropped = [
+            (Kind::Changed, "memory 4 changed after the batch read it (revision 1, now 2)"),
+            (Kind::Gone, "memory 7 is no longer a live memory of the project"),
+            (Kind::Protected, "memory 9 is protected (safety-critical, permanent, a policy, or the person's own) and is never archived"),
+            (Kind::NotCovered, "memory 10 is filed under naming, which verify does not cover"),
+            (Kind::Unproven, "memory 12: an archive or rewrite needs cites for the code's evidence"),
+            (Kind::LosesMeaning, "memory 13: the update drops more than half the text without consolidation=\"true\""),
+            (Kind::Duplicate, "memory 14: the update's text is already memory 15"),
+            (Kind::NothingToDo, "memory 16 already has a cue for its current text"),
+            (Kind::Unreadable, "memory 17 is not in this batch"),
+            (Kind::NoUndo, "memory 18 holds a row the undo history can't record"),
+            (Kind::Deferred, "memories [19, 20]: the provider refused this request; retry after other batches: provider returned 400"),
+            (Kind::UnsuitableText, "memory 21: cue refused (leaked-id), rejection 1 of 3"),
+        ];
+        let entries = dropped
+            .into_iter()
+            .map(|(kind, text)| Dropped::Classified {
+                kind,
+                text: text.into(),
+            })
+            .chain([Dropped::Text("memory #22 left unsorted".into())])
+            .collect::<Vec<_>>();
+        self.context()
+            .execute(
+                "UPDATE dream_task_runs SET dropped_json = ?1 WHERE id = 2",
+                [serde_json::to_string(&entries).unwrap()],
+            )
+            .unwrap();
+    }
+
     pub fn add_summary(&self) {
         super::tests::insert_summary(&self.context(), &head().session, 1);
     }
@@ -443,8 +476,12 @@ fn notes(conn: &Connection) {
 
 fn facts(conn: &Connection) {
     conn.execute_batch(&format!(
-        "INSERT INTO memory_publications (publication_id, project_path, source_session_id)
+         "INSERT INTO memory_publications (publication_id, project_path, source_session_id)
            VALUES ('pub-1', '{PROJECT}', 's');
+         INSERT INTO memory_stage_attempts (stage_key, project_path, publication_id, run_attempt,
+              stage, session_id, harness, carrier, state, request_json, started_at)
+           VALUES ('send-1', '{PROJECT}', 'pub-1', 1, 'turn_one', 's', 'opencode2',
+                   'ck-mc:thalamus-harness', 'published', '{{}}', 1);
          INSERT INTO memory_pending_facts (id, project_path, publication_id, fact_index, category, content, state, fact_attempts, reason)
            VALUES (1, '{PROJECT}', 'pub-1', 0, 'CONSTRAINTS', 'The runner retries a refused view once.', 'retryable', 1, 'cas_loss'),
                   (2, '{PROJECT}', 'pub-1', 1, 'NAMING', 'Views are numbered per session.', 'in_flight', 0, NULL),

@@ -598,7 +598,7 @@ pub struct RunEnd {
     pub output_tokens: u64,
     pub proposed: usize,
     pub applied: usize,
-    pub dropped: Vec<String>,
+    pub dropped: Vec<super::dropped::Dropped>,
     /// One entry per message sent: model, runner, child session and tokens.
     pub batches: Vec<Value>,
 }
@@ -620,7 +620,9 @@ pub fn finish_run(conn: &Connection, id: i64, end: &RunEnd, now: i64) -> rusqlit
             end.output_tokens as i64,
             end.proposed as i64,
             end.applied as i64,
-            (!end.dropped.is_empty()).then(|| Value::from(end.dropped.clone()).to_string()),
+            (!end.dropped.is_empty()).then(|| {
+                serde_json::to_string(&end.dropped).expect("dropped entries contain only strings")
+            }),
             (!end.batches.is_empty()).then(|| Value::from(end.batches.clone()).to_string()),
         ],
     )

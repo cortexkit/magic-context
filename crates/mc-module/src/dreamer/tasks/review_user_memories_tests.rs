@@ -126,7 +126,7 @@ impl Store {
         let mut applied = self.apply_all(batch, text, run);
         applied
             .dropped
-            .retain(|reason| reason != "memory #2 left unsorted");
+            .retain(|reason| reason.text() != "memory #2 left unsorted");
         applied
     }
 
@@ -889,6 +889,14 @@ fn a_reply_is_read_from_its_json_object() {
     .unwrap();
     assert!(verdict.promote.iter().all(Result::is_err), "{verdict:?}");
     assert!(verdict.update.iter().all(Result::is_err), "{verdict:?}");
+    assert_eq!(
+        verdict.promote[0],
+        Err(Kind::UnsuitableText.reason("promotion 1 has no text"))
+    );
+    assert_eq!(
+        verdict.update[1],
+        Err(Kind::UnsuitableText.reason("update of #4 has no text"))
+    );
     assert!(verdict.dismiss.iter().all(Result::is_err), "{verdict:?}");
     assert!(verdict.consume.iter().all(Result::is_err), "{verdict:?}");
 }
@@ -1072,28 +1080,35 @@ fn promotions(entries: &str) -> String {
 #[test]
 fn a_promotion_needs_enough_shown_pending_observations() {
     let memories = fixture().memory_ids();
-    for (entry, reason) in [
+    for (entry, reason, kind) in [
         (
             r#"{"content": "Prefers short replies", "category": "COMMUNICATION", "candidate_ids": [101, 102]}"#,
             "promotion \"Prefers short replies\" names 2 observation(s); a promotion needs 3",
+            "unproven",
         ),
         (
             // Repeating an id doesn't make another observation.
             r#"{"content": "Prefers short replies", "category": "COMMUNICATION", "candidate_ids": [101, 101, 102]}"#,
             "promotion \"Prefers short replies\" names 2 observation(s); a promotion needs 3",
+            "unproven",
         ),
         (
             r#"{"content": "Prefers short replies", "category": "COMMUNICATION", "candidate_ids": [101, 102, 999]}"#,
             "promotion \"Prefers short replies\" names candidate #999, which this review was not shown",
+            "unreadable",
         ),
         (
             r#"{"content": "Prefers short replies", "category": "COMMUNICATION", "candidate_ids": [101, 102, 105]}"#,
             "promotion \"Prefers short replies\" names candidate #105, which this review was not shown",
+            "unreadable",
         ),
     ] {
         let (applied, store) = run_reply(&promotions(entry));
         assert_eq!(applied.applied, 0, "{entry}");
-        assert_eq!(applied.dropped, [reason], "{entry}");
+        assert_eq!(applied.dropped_texts(), [reason], "{entry}");
+        store.db.with_connection(|conn| {
+            crate::app_read::dreamer_tests::assert_run_dropped_kinds(conn, KIND, &applied, &[Some(kind)]);
+        });
         assert_eq!(store.memory_ids(), memories, "{entry}");
         assert_eq!(store.pending(), [101, 102, 103, 104], "{entry}");
     }
@@ -1111,7 +1126,7 @@ fn a_promotion_needs_enough_shown_pending_observations() {
         7,
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["promotion \"Prefers short replies\" names candidate #103, which was already taken out of review"]
     );
     assert_eq!(store.memory_ids(), memories);
@@ -1139,7 +1154,7 @@ fn a_promotion_needs_a_user_category_the_review_declares_for_global_memories() {
         let (applied, store) = run_reply(&promotions(&format!(
             r#"{{"content": "Prefers short replies", {category}"candidate_ids": [101, 102, 103]}}"#
         )));
-        assert_eq!(applied.dropped, [reason]);
+        assert_eq!(applied.dropped_texts(), [reason]);
         assert_eq!(store.memory_ids(), memories);
     }
     // A tag in any case, or the category's id, names the category.
@@ -1224,7 +1239,7 @@ fn a_promotion_repeating_a_live_global_memory_is_dropped() {
     assert_eq!(applied.applied, 1);
     // The second promotion of one text repeats the first one's memory.
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "promotion \"runs the TEST suite   on a build server\" repeats live global memory #3"
                 .to_owned(),
@@ -1267,7 +1282,7 @@ fn an_update_keeps_a_filed_memorys_category_and_files_an_unsorted_one() {
         r#"{"memory_id": 1, "content": "Prefers concise answers in chat", "category": "PREFERENCES"}"#,
     ));
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["update of memory #1 files it under PREFERENCES, but an update keeps the category a memory is filed under (COMMUNICATION)"]
     );
     assert_eq!(store.stored(1).4, "Prefers concise answers");
@@ -1290,7 +1305,7 @@ fn an_update_keeps_a_filed_memorys_category_and_files_an_unsorted_one() {
         r#"{"memory_id": 2, "content": "Expects changes to be tested first", "category": "UNSORTED"}"#,
     ));
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["update of memory #2: UNSORTED is not a user category this review may file a global memory under"]
     );
     assert_eq!(store.stored(2).2, USER_UNSORTED_CATEGORY);
@@ -1317,7 +1332,7 @@ fn an_update_needs_a_live_shown_memory_unchanged_since_the_review_read_it() {
         ),
     ] {
         let (applied, store) = run_reply(&updates(entry));
-        assert_eq!(applied.dropped, [reason], "{entry}");
+        assert_eq!(applied.dropped_texts(), [reason], "{entry}");
         assert!(store.history().is_empty(), "{entry}");
     }
 
@@ -1338,12 +1353,20 @@ fn an_update_needs_a_live_shown_memory_unchanged_since_the_review_read_it() {
         7,
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "update of memory #1: it changed after the review read it (revision 1, now 2)",
             "update of memory #3: it is no longer a live global memory",
         ]
     );
+    store.db.with_connection(|conn| {
+        crate::app_read::dreamer_tests::assert_run_dropped_kinds(
+            conn,
+            KIND,
+            &applied,
+            &[Some("changed"), Some("gone")],
+        );
+    });
     assert_eq!(store.stored(1).4, "Prefers very concise answers");
 
     // One entry per memory: a memory two entries name is changed by neither.
@@ -1352,7 +1375,7 @@ fn an_update_needs_a_live_shown_memory_unchanged_since_the_review_read_it() {
             "dismiss_existing": [{"memory_id": 1, "reason": "duplicate"}]}"#,
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "update of memory #1: #1 is named by more than one entry of the reply",
             "dismissal of memory #1: #1 is named by more than one entry of the reply"
@@ -1368,7 +1391,7 @@ fn a_dismissal_archives_only_a_live_shown_memory() {
         r#"{"dismiss_existing": [{"memory_id": 5, "reason": "x"}, {"memory_id": 4}, {"memory_id": 1}]}"#,
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "dismissal of memory #5: #5 is not a live global memory this review was shown",
             "dismissal of memory #4: #4 is not a live global memory this review was shown",
@@ -1386,7 +1409,7 @@ fn a_dismissal_archives_only_a_live_shown_memory() {
 fn only_observations_this_review_was_shown_leave_review() {
     let (applied, store) = run_reply(r#"{"consume_candidate_ids": [101, 105, 999, 104]}"#);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "candidate #105 can't be consumed: this review was not shown it",
             "candidate #999 can't be consumed: this review was not shown it",
@@ -1402,7 +1425,7 @@ fn only_observations_this_review_was_shown_leave_review() {
     store.execute("UPDATE memory_observations SET consumed_at = 9 WHERE id = 102");
     let applied = store.apply(&batch, r#"{"consume_candidate_ids": [102]}"#, 7);
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         ["candidate #102 can't be consumed: it was already taken out of review"]
     );
 
@@ -1415,7 +1438,7 @@ fn only_observations_this_review_was_shown_leave_review() {
             "update_existing": [{"memory_id": 2, "content": "Expects changes to be tested", "category": "ENGINEERING_PRACTICE", "candidate_ids": [999]}]}"#,
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "promotion \"Tests first\" names 1 observation(s); a promotion needs 3",
             "update of memory #2 names candidate #999, which this review was not shown; it is not taken out of review",
@@ -1680,7 +1703,7 @@ fn a_refile_is_dropped_for_a_filed_memory_an_unusable_category_or_a_memory_named
         // Only the entry is dropped; the memory stays unsorted and says so.
         let mut expected: Vec<String> = reasons.iter().map(|reason| reason.to_string()).collect();
         expected.push("memory #2 left unsorted".into());
-        assert_eq!(applied.dropped, expected, "{reply}");
+        assert_eq!(applied.dropped_texts(), expected, "{reply}");
         assert_eq!(applied.applied, 0, "{reply}");
         assert_eq!(store.stored(1).2, "base:communication", "{reply}");
         assert_eq!(store.stored(2).2, USER_UNSORTED_CATEGORY, "{reply}");
@@ -1702,8 +1725,8 @@ fn an_unsorted_memory_the_reply_leaves_out_stays_and_is_listed() {
             proposed: 1,
             applied: 1,
             dropped: vec![
-                "memory #2 left unsorted".into(),
-                "memory #7 left unsorted".into()
+                Dropped::unclassified("memory #2 left unsorted"),
+                Dropped::unclassified("memory #7 left unsorted")
             ]
         }
     );
@@ -1722,7 +1745,7 @@ fn an_unsorted_memory_the_reply_leaves_out_stays_and_is_listed() {
         7,
     );
     assert_eq!(applied.applied, 2);
-    assert_eq!(applied.dropped, ["memory #2 left unsorted"]);
+    assert_eq!(applied.dropped_texts(), ["memory #2 left unsorted"]);
     assert_eq!(store.stored(2).4, "Expects every change to be tested");
     assert_eq!(store.stored(7).5, "archived");
 }
@@ -1763,7 +1786,7 @@ fn a_memory_the_person_wrote_or_edited_is_never_updated_or_archived() {
         7,
     );
     assert_eq!(
-        applied.dropped,
+        applied.dropped_texts(),
         [
             "update of memory #1: the person wrote or edited it, so the review may not change it",
             "dismissal of memory #6: the person wrote or edited it, so the review may not archive it",

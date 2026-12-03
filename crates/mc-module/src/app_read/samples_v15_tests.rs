@@ -79,6 +79,7 @@ async fn samples_v15() {
         // Freeze the historical envelope while still checking every member it had.
         if let Ok(value) = &mut response {
             super::without_v27_members(method, value);
+            super::without_fact_sessions_and_run_actions(method, value);
         }
         if method == "memories.stats" {
             if let Ok(value) = &mut response {

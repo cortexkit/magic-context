@@ -1,5 +1,9 @@
 use super::*;
 
+fn refusal_text(text: &str, sources: &[&str]) -> Option<String> {
+    text_refusal(text, sources).map(|reason| reason.text().to_owned())
+}
+
 // --- The list parser ---
 
 #[test]
@@ -52,10 +56,22 @@ fn the_answer_is_the_last_list_not_an_example_before_it() {
 fn a_learning_it_cannot_read_is_one_refusal_and_the_rest_still_parse() {
     let reply = "<learnings>\n<learning route=\"memory\" category=\"NAMING\" events=\"\">No events.</learning>\n<learning route=\"memory\" category=\"NAMING\" events=\"e1,x9\">Bad id.</learning>\n<learning route=\"memory\" category=\"NAMING\" events=\"e1,e2\">   </learning>\n<learning route=\"memory\" category=\"NAMING\" events=\"e1,e2\"/>\n<learning route=\"Memory\" category=\"NAMING\" events=\"e1,e2,e1\">Names   stay\n short.</learning>\n</learnings>";
     let parsed = parse_learnings(reply).unwrap();
-    assert_eq!(parsed[0], Err("the learning cites no events".into()));
-    assert_eq!(parsed[1], Err("x9 is not an event id".into()));
-    assert_eq!(parsed[2], Err("the learning has no text".into()));
-    assert_eq!(parsed[3], Err("the learning has no text".into()));
+    assert_eq!(
+        parsed[0],
+        Err(Kind::Unproven.reason("the learning cites no events"))
+    );
+    assert_eq!(
+        parsed[1],
+        Err(Kind::Unreadable.reason("x9 is not an event id"))
+    );
+    assert_eq!(
+        parsed[2],
+        Err(Kind::UnsuitableText.reason("the learning has no text"))
+    );
+    assert_eq!(
+        parsed[3],
+        Err(Kind::UnsuitableText.reason("the learning has no text"))
+    );
     assert_eq!(
         parsed[4],
         Ok(Learning {
@@ -82,7 +98,7 @@ fn each_xml_entity_is_written_out_exactly_once() {
 #[test]
 fn a_clean_rule_passes_every_text_check() {
     assert_eq!(
-        text_refusal(
+        refusal_text(
             "Run the focused test suite before declaring a fix complete.",
             &[]
         ),
@@ -99,7 +115,7 @@ fn an_apostrophe_inside_a_word_is_not_a_quotation_mark() {
         "Use `cargo fmt` before a commit.",
     ] {
         assert_eq!(quotation_mark(text), None, "{text}");
-        assert_eq!(text_refusal(text, &[]), None, "{text}");
+        assert_eq!(refusal_text(text, &[]), None, "{text}");
     }
 }
 
@@ -124,7 +140,7 @@ fn every_kind_of_quotation_mark_refuses_a_learning() {
     ] {
         assert_eq!(quotation_mark(text), Some(mark), "{text}");
         assert_eq!(
-            text_refusal(text, &[]),
+            refusal_text(text, &[]),
             Some(format!("the text holds a quotation mark ({mark})")),
             "{text}"
         );
@@ -139,13 +155,13 @@ fn a_date_refuses_a_learning_but_a_version_does_not() {
         "After Nov 14, 2026 the API changed.",
     ] {
         assert!(
-            text_refusal(text, &[])
+            refusal_text(text, &[])
                 .is_some_and(|reason| reason.starts_with("the text holds a date")),
             "{text}"
         );
     }
     assert_eq!(
-        text_refusal("Version 2.3.4 of the SDK drops streaming.", &[]),
+        refusal_text("Version 2.3.4 of the SDK drops streaming.", &[]),
         None
     );
 }
@@ -159,7 +175,7 @@ fn a_frustration_phrase_refuses_a_learning() {
         "Read the docs first!!!",
     ] {
         assert!(
-            text_refusal(text, &[])
+            refusal_text(text, &[])
                 .is_some_and(|reason| reason.starts_with("the text keeps a frustration phrase")),
             "{text}"
         );
@@ -178,14 +194,14 @@ fn a_long_shared_run_of_words_refuses_a_learning_and_a_short_one_does_not() {
         &source
     ));
     assert_eq!(
-        text_refusal(
+        refusal_text(
             "Avoid using bash to search the codebase instead of the dedicated search tool.",
             &["you keep using bash to search the codebase instead of the dedicated search tool"],
         ),
         Some("the text copies a run of words from the events it cites".into())
     );
     assert_eq!(
-        text_refusal(
+        refusal_text(
             "Prefer indexed search tools over shell scans for code lookups.",
             &["you keep using bash to search the codebase instead of the dedicated search tool"],
         ),

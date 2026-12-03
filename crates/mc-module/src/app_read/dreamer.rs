@@ -11,7 +11,7 @@
 //! are found through the journal rows its history keys name
 //! (`dream-run:<id>:…`), a range on the journal's unique key index.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::types::Value as Sql;
 use rusqlite::OptionalExtension;
@@ -107,9 +107,10 @@ struct Changes {
     merged: i64,
     archived: i64,
     ids: BTreeSet<i64>,
+    net: BTreeMap<i64, (Value, Value)>,
 }
 
-fn changes(conn: &Connection, run: i64) -> Result<Changes, Refusal> {
+fn changes(conn: &Connection, run: i64, collect_net: bool) -> Result<Changes, Refusal> {
     let decisions: Vec<Option<String>> = conn
         .prepare(
             "SELECT before_json FROM memory_journal
@@ -129,6 +130,7 @@ fn changes(conn: &Connection, run: i64) -> Result<Changes, Refusal> {
         merged: 0,
         archived: 0,
         ids: BTreeSet::new(),
+        net: BTreeMap::new(),
     };
     for decision in decisions.iter().flatten() {
         let Ok(decision) = serde_json::from_str::<Value>(decision) else {
@@ -136,10 +138,20 @@ fn changes(conn: &Connection, run: i64) -> Result<Changes, Refusal> {
         };
         for row in decision["rows"].as_array().into_iter().flatten() {
             let (before, after) = (&row["before"], &row["after"]);
+            let id = row["memoryId"].as_i64();
+            // Even a row excluded from the counts can supply the
+            // first or last snapshot of a memory another decision changed.
+            if let Some(id) = id.filter(|_| collect_net) {
+                changes
+                    .net
+                    .entry(id)
+                    .and_modify(|pair| pair.1 = after.clone())
+                    .or_insert_with(|| (before.clone(), after.clone()));
+            }
             if after.is_null() || before == after {
                 continue;
             }
-            if let Some(id) = row["memoryId"].as_i64() {
+            if let Some(id) = id {
                 changes.ids.insert(id);
             }
             if !before.is_null()
@@ -158,6 +170,30 @@ fn changes(conn: &Connection, run: i64) -> Result<Changes, Refusal> {
         }
     }
     Ok(changes)
+}
+
+fn net_change(id: i64, before: &Value, after: &Value) -> Value {
+    let mut entry = json!({"id": id});
+    if !after.is_object() || !(before.is_null() || before.is_object()) {
+        return entry;
+    }
+    let target = &after["supersededByMemoryId"];
+    let action = if before["supersededByMemoryId"].is_null() && !target.is_null() {
+        pages::put(&mut entry, "into", target.as_i64().map(Value::from));
+        "merged"
+    } else if (before.is_null() || before["status"].as_str().is_some_and(|s| s != "archived"))
+        && after["status"] == "archived"
+    {
+        "archived"
+    } else if before.is_null() {
+        "added"
+    } else if before["status"].is_string() && after["status"].is_string() {
+        "rewritten"
+    } else {
+        return entry;
+    };
+    entry["action"] = json!(action);
+    entry
 }
 
 const RUN_COLUMNS: &str = "id, task, kind, started_at, ended_at, outcome, failure_class, error,
@@ -215,8 +251,7 @@ impl Run {
     }
 
     /// The run as the run list shows it.
-    fn summary(&self, conn: &Connection) -> Result<Value, Refusal> {
-        let changes = changes(conn, self.id)?;
+    fn summary(&self, changes: &Changes) -> Value {
         let mut models: Vec<String> = Vec::new();
         for batch in self.batches() {
             if let Some(model) = batch["model"].as_str() {
@@ -251,7 +286,7 @@ impl Run {
             failure_class(self.outcome.as_deref(), self.failure_class.clone()).map(Value::from),
         );
         pages::put(&mut row, "error", self.error.clone().map(Value::from));
-        Ok(row)
+        row
     }
 }
 
@@ -482,7 +517,7 @@ impl Replica {
         let mut page = Page::new(limit);
         for run in runs {
             let key = vec![Sql::Integer(run.started_at), Sql::Integer(run.id)];
-            if !page.push(run.summary(conn)?, key)? {
+            if !page.push(run.summary(&changes(conn, run.id, false)?), key)? {
                 break;
             }
         }
@@ -505,7 +540,8 @@ impl Replica {
             .optional()
             .map_err(pages::store_error)?
             .ok_or_else(|| error("run_not_found", "No dreamer run matches the id."))?;
-        let mut row = run.summary(conn)?;
+        let changes = changes(conn, run.id, true)?;
+        let mut row = run.summary(&changes);
         row["project"] = json!(run.owner);
         row["batches"] = Value::Array(
             run.batches()
@@ -527,11 +563,14 @@ impl Replica {
         row["dropped"] = Value::Array(
             run.dropped
                 .as_deref()
-                .and_then(|json| serde_json::from_str::<Vec<String>>(json).ok())
+                .and_then(|json| {
+                    serde_json::from_str::<Vec<crate::dreamer::dropped::Dropped>>(json).ok()
+                })
                 .unwrap_or_default()
                 .into_iter()
-                .map(|reason| {
-                    // Each task words a dropped proposal as `memory <id> …`.
+                .map(|entry| {
+                    let reason = entry.text();
+                    // Keep the memory link for diagnostics that begin with a memory ID.
                     let memory = reason
                         .strip_prefix("memory ")
                         .map(|rest| {
@@ -542,11 +581,25 @@ impl Replica {
                         .and_then(|digits| digits.parse::<i64>().ok());
                     let mut out = json!({"reason": reason});
                     pages::put(&mut out, "memory_id", memory.map(Value::from));
+                    if let Some(kind) = entry.kind() {
+                        out["kind"] = json!(kind);
+                        out["summary"] = json!(kind.summary());
+                    }
                     out
                 })
                 .collect(),
         );
-        row["changed_memory_ids"] = json!(changes(conn, run.id)?.ids);
+        row["changed_memory_ids"] = json!(changes.ids);
+        row["changed_memories"] = Value::Array(
+            changes
+                .ids
+                .iter()
+                .map(|&id| {
+                    let (before, after) = &changes.net[&id];
+                    net_change(id, before, after)
+                })
+                .collect(),
+        );
         Ok(json!({"run": row}))
     }
 }
