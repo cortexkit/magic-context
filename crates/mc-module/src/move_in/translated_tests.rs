@@ -9,6 +9,8 @@ mod guarded_tests;
 mod indirect_guard_tests;
 #[path = "resume_race_tests.rs"]
 mod resume_race_tests;
+#[path = "retire_tests.rs"]
+mod retire_tests;
 #[path = "row_identity_tests.rs"]
 mod row_identity_tests;
 #[path = "search_progress_tests.rs"]

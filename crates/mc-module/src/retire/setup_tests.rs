@@ -30,7 +30,7 @@ const AGENT: &str = "agent_0000000000000004";
 /// A runner with an empty transcript whose Entorhinal answers from a script:
 /// `context.session` and `agent.resolve` per call, by method.
 #[derive(Clone, Default)]
-struct Client {
+pub(crate) struct Client {
     answers: Arc<Mutex<BTreeMap<String, Result<Value, String>>>>,
     asked: Arc<Mutex<BTreeMap<String, usize>>>,
 }
@@ -136,6 +136,47 @@ fn request(preset: &str) -> SetupRequest {
 struct Fixture {
     dir: tempfile::TempDir,
     client: Client,
+}
+
+#[tokio::test]
+async fn closed_name_wins_over_local_move_in_setup_and_app_read() {
+    let f = Fixture::new();
+    let old = route("retired-old", None);
+    let new = route("moved-destination", None);
+    let conn = Connection::open(f.dir.path().join("context.db")).unwrap();
+    let fence = json!({
+        "version": 3, "state": "moved", "source_runner_entries": true,
+        "source_harness": old.session.harness, "source_session": old.session.session,
+        "harness": new.session.harness, "session": new.session.session, "runner": new.session.runner,
+    });
+    for key in [&old.session, &new.session] {
+        conn.execute(
+            "INSERT INTO schema_migrations_meta VALUES (?1, ?2)",
+            rusqlite::params![
+                crate::move_in::fence_key(&key.harness, &key.session),
+                fence.to_string()
+            ],
+        )
+        .unwrap();
+    }
+    assert!(crate::retire::rows::begin_delete(&conn, &old.session.session, AGENT, 1).unwrap());
+    crate::retire::rows::finish_delete(&conn, &old.session.session, 2).unwrap();
+    let module = f.module();
+    let app = || module.app_request("session_data.read", json!({"session":old.session}));
+    let moved = app().await.unwrap_err();
+    assert_eq!(moved.code, "session_moved");
+    assert_eq!(moved.detail, Some(json!({"moved_to":new.session})));
+
+    assert_eq!(module.hold_closed_chats().unwrap(), 1);
+    let refused = module.setup(old.clone(), request("head")).unwrap_err();
+    let crate::module::ModuleError::Gated(refused) = refused else {
+        panic!("{refused:?}")
+    };
+    assert!(refused.retired);
+    assert_eq!(refused.detail, Some(json!({"retired":"deleted"})));
+    let hidden = app().await.unwrap_err();
+    assert_eq!(hidden.code, "session_not_found");
+    assert!(hidden.detail.is_none());
 }
 
 impl Fixture {

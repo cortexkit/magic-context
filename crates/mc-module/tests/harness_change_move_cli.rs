@@ -190,6 +190,67 @@ fn translated_move_command_respects_the_agent_data_hold_without_startup_writes()
 }
 
 #[test]
+fn name_change_cli_and_inspect_report_the_retire_before_the_journals_destination() {
+    use mc_module::agent_data::journal::{self, Journal, Released, SessionEntry};
+
+    let dir = fixture();
+    let path = dir.path().join("context.db");
+    Journal::load(journal::path(&path))
+        .change(|contents| {
+            contents.sessions.push(SessionEntry {
+                runner: "runner".into(),
+                harness: "opencode2".into(),
+                session: "oc-synthetic".into(),
+                moving: None,
+                baseline: None,
+                released: Some(Released {
+                    cut: "test-cut".into(),
+                    holder: "remote-holder".into(),
+                    holder_box: None,
+                    archive: None,
+                }),
+            });
+        })
+        .unwrap();
+    let list = include_str!("../testdata/harness-change-move/forward.json");
+    let inspect = || {
+        mc_module::move_in::inspect_runner_list(
+            &context_db::ContextDb::open_for_move(&path).unwrap(),
+            &store::Store::open_for_move(&dir.path().join("sessions.db")).unwrap(),
+            &serde_json::from_str(list).unwrap(),
+        )
+        .unwrap()
+        .details
+    };
+    assert!(refuse(dir.path(), list).contains("session_moved:"));
+    assert!(inspect()
+        .iter()
+        .any(|error| error.starts_with("session_moved:")));
+    Connection::open(&path).unwrap().execute(
+        "INSERT INTO retire_chats (session, agent_id, state, state_at) VALUES ('oc-synthetic', 'agent-test', 'deleted', 1)", [],
+    ).unwrap();
+
+    let before = images(dir.path());
+    let answer = refuse(dir.path(), list);
+    assert!(answer.contains("session_retired:"), "{answer}");
+    assert!(!answer.contains("session_moved:"), "{answer}");
+    let reports = inspect();
+    assert!(
+        reports
+            .iter()
+            .any(|error| error.starts_with("session_retired:")),
+        "{reports:?}"
+    );
+    assert!(
+        reports
+            .iter()
+            .all(|error| !error.starts_with("session_moved:")),
+        "{reports:?}"
+    );
+    unchanged(dir.path(), &before);
+}
+
+#[test]
 fn name_change_without_source_ids_still_uses_no_write_opens() {
     let dir = fixture();
     let before = images(dir.path());

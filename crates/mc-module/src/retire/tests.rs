@@ -47,6 +47,8 @@ mod lock_bound_tests;
 mod marker_tests;
 #[path = "member_tests.rs"]
 mod member_tests;
+#[path = "move_records_tests.rs"]
+mod move_records_tests;
 #[path = "mover_guard_tests.rs"]
 mod mover_guard_tests;
 #[path = "parking_tests.rs"]
@@ -72,7 +74,7 @@ mod secure_delete_tests;
 #[path = "session_file_text_tests.rs"]
 mod session_file_text_tests;
 #[path = "setup_tests.rs"]
-mod setup_tests;
+pub(crate) mod setup_tests;
 #[path = "support_tests.rs"]
 pub(crate) mod support_tests;
 #[path = "tables_tests.rs"]

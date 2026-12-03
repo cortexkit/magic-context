@@ -26,11 +26,13 @@ mod review_probe_tests;
 mod memory_scan_measurement;
 
 pub(crate) type CheckpointSample = (Duration, i64, i64, i64, i64);
+type CommitHook = (&'static str, Box<dyn FnOnce()>);
 
 thread_local! {
     static SAMPLES: RefCell<Vec<(String, Duration)>> = const { RefCell::new(Vec::new()) };
     static CRASH_AFTER: RefCell<Option<usize>> = const { RefCell::new(None) };
     static CRASH_PHASE: RefCell<Option<&'static str>> = const { RefCell::new(None) };
+    static COMMIT_HOOK: RefCell<Option<CommitHook>> = const { RefCell::new(None) };
     static VERBOSE: RefCell<Option<(String,Instant)>> = const { RefCell::new(None) };
     static CHECKPOINT_TARGET: RefCell<Option<i64>> = const { RefCell::new(None) };
     static CHECKPOINTS: RefCell<Vec<CheckpointSample>> = const { RefCell::new(Vec::new()) };
@@ -40,6 +42,11 @@ thread_local! {
 /// would, right after it is durable.
 pub(crate) fn exit_after_phase(phase: &'static str) {
     CRASH_PHASE.with_borrow_mut(|wanted| *wanted = Some(phase));
+}
+
+/// Interleave another writer after this phase releases SQLite's lock.
+pub(crate) fn at_next_commit(phase: &'static str, hook: impl FnOnce() + 'static) {
+    COMMIT_HOOK.with_borrow_mut(|current| *current = Some((phase, Box::new(hook))));
 }
 
 pub(crate) fn checkpoint_target(default: i64) -> i64 {
@@ -86,6 +93,16 @@ fn checkpoint_report(mapped: bool, target: i64, phase: &str) {
 
 pub(crate) fn after_commit(phase: &str) -> Result<(), String> {
     writer::after_commit(phase)?;
+    let hook = COMMIT_HOOK.with_borrow_mut(|hook| {
+        if hook.as_ref().is_some_and(|(wanted, _)| *wanted == phase) {
+            hook.take().map(|(_, run)| run)
+        } else {
+            None
+        }
+    });
+    if let Some(run) = hook {
+        run();
+    }
     if CRASH_PHASE.with_borrow_mut(|wanted| {
         if *wanted == Some(phase) {
             *wanted = None;
@@ -577,6 +594,35 @@ fn a_move_in_over_a_chat_a_retire_is_deleting_is_taken_back() {
         )
         .unwrap();
     assert_eq!(fences, 0);
+}
+
+#[test]
+fn plugin_move_takes_back_its_saved_state_when_retire_closes_before_final_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("context.db");
+    let state = dir.path().join("sessions.db");
+    let (db, _) = fixture(&path, 12, 2);
+    drop(db);
+    let request = request(12);
+    let key = request.session.clone();
+    runner::BEFORE_FINAL_FENCE.with_borrow_mut(|hook| {
+        *hook = Some(Box::new(move || {
+            assert!(Store::open(&state).unwrap().has_rows(&key).unwrap());
+            assert!(crate::retire::rows::begin_delete(
+                &Connection::open(path).unwrap(),
+                &key.session,
+                "agent-retired",
+                1
+            )
+            .unwrap());
+        }));
+    });
+    let error = run(dir.path(), &request).unwrap_err();
+    assert!(error.starts_with("session_retired:"), "{error}");
+    assert!(!Store::open(&dir.path().join("sessions.db"))
+        .unwrap()
+        .has_rows(&request.session)
+        .unwrap());
 }
 
 /// The retire's bookkeeping in every plan transaction (a guard check that

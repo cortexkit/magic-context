@@ -8,6 +8,48 @@ fn store(dir: &std::path::Path) -> Connection {
 }
 
 #[test]
+fn wrong_owner_and_old_move_records_are_left_and_counted_without_naming_chat_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    let id = "private-retired-id";
+    let wrong = crate::move_in::fence_key("pi", id);
+    let old = crate::move_in::fence_key("opencode", id);
+    for (key, value) in [
+        (
+            &wrong,
+            r#"{"version":3,"state":"moved","harness":"pi","session":"private-other-id"}"#,
+        ),
+        (&old, r#"{"version":2,"state":"moved"}"#),
+    ] {
+        conn.execute(
+            "INSERT INTO schema_migrations_meta VALUES (?1, ?2)",
+            rusqlite::params![key, value],
+        )
+        .unwrap();
+    }
+    let removed = crate::retire::delete::delete_session(
+        &mut conn,
+        crate::retire::tests::fixture_tests::everything("pi", id),
+    )
+    .unwrap();
+    assert_eq!(removed.rows, 0);
+    let mut findings = Vec::new();
+    super::retire_left_stored(&conn, &[], &mut findings).unwrap();
+    assert_eq!(findings.len(), 1);
+    let text = format!("{:?}", findings[0]);
+    assert!(text.contains("retire.unowned_move_records"), "{text}");
+    assert!(text.contains("mode3_move"), "{text}");
+    assert!(!text.contains("private-"), "{text}");
+    assert_eq!(
+        crate::retire::move_records::MoveRecords::read(&conn)
+            .unwrap()
+            .unowned()
+            .collect::<Vec<_>>(),
+        [("mode3_move:", 2)]
+    );
+}
+
+#[test]
 fn the_left_stored_finding_names_the_unknown_tables_of_both_stores() {
     let dir = tempfile::tempdir().unwrap();
     let conn = store(dir.path());
