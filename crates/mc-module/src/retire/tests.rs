@@ -79,6 +79,8 @@ mod secure_delete_tests;
 mod session_file_text_tests;
 #[path = "setup_tests.rs"]
 pub(crate) mod setup_tests;
+#[path = "staging_order_tests.rs"]
+mod staging_order_tests;
 #[path = "support_tests.rs"]
 pub(crate) mod support_tests;
 #[path = "tables_tests.rs"]

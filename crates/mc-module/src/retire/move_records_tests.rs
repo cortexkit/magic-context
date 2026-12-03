@@ -41,6 +41,26 @@ fn progress(target: &str) -> Value {
 }
 
 #[test]
+fn removing_finished_progress_releases_its_lingering_index_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = store(dir.path());
+    let (source, target) = ("source", "destination");
+    let plan = runner_progress_key("pi", source);
+    put(
+        &conn,
+        &fence_key("pi", source),
+        &runner_fence(source, target),
+    );
+    put(&conn, &plan, &progress(target));
+    crate::retire::rows::name_plan(&conn, &[target.to_owned()], &plan).unwrap();
+    delete_session(&mut conn, everything(HARNESS, source)).unwrap();
+    assert!(raw(&conn, &plan).is_none());
+    assert!(crate::retire::rows::unfinished_plans(&conn, target)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn a_runner_fence_at_another_chats_key_does_not_prove_ownership() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());

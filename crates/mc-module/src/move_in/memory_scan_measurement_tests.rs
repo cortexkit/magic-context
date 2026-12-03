@@ -87,6 +87,90 @@ fn profile_read(event: TraceEvent<'_>) {
 }
 
 #[test]
+#[ignore = "move lock measurements at 30,000 and 300,000 messages"]
+fn move_stage_checksum_lock_measurement() {
+    for (changes_name, scale) in [(false, 1), (false, 10), (true, 1), (true, 10)] {
+        let messages = MESSAGES * scale;
+        let other_search = UNRELATED_SEARCH_ROWS * scale;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("context.db");
+        drop(ContextDb::create_for_tests(&path).unwrap());
+        let mut conn = Connection::open(&path).unwrap();
+        let tx = conn.transaction().unwrap();
+        // A same-name move can read the harnessless search copy without
+        // treating its own harness-scoped rows as a destination collision.
+        seed_search_rows(&tx, messages, changes_name);
+        seed_other_search_after(&tx, other_search, messages);
+        seed_memory(&tx, scale);
+        tx.commit().unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        assert_population(&conn, scale);
+        let size = std::fs::metadata(&path).unwrap().len();
+        drop(conn);
+
+        let prefix = if changes_name { 'd' } else { 's' };
+        let transcript: Vec<_> = (1..=messages)
+            .map(|n| {
+                if changes_name {
+                    json!({"source_entry":n,"source_mid":format!("s{n}"),"entry":n,"mid":format!("{prefix}{n}")})
+                } else {
+                    json!({"source_entry":n,"entry":n,"mid":format!("{prefix}{n}")})
+                }
+            })
+            .collect();
+        let request: MoveRequest = serde_json::from_value(json!({
+            "session":{"runner":"timing-runner","harness": if changes_name {"claude-code"} else {"opencode2"},"session":if changes_name {"moved-chat"} else {"moving-chat"}},
+            "source_harness":"opencode2","source_session":"moving-chat","source_runner_entries":true,
+            "preset":"head","model":{"provider":"test","model":"model"},
+            "context_window":100_000,"output_reserve":1_000,"now":10,
+            "rules":{"signed_parts":"none","history_edit_cost":"suffix"},
+            "newest":{"ordinal":messages,"mid":format!("{prefix}{messages}"),"digest":"synthetic"},
+            "messages":transcript,
+        }))
+        .unwrap();
+        let db = ContextDb::open_for_move(&path).unwrap();
+        let digest_read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = digest_read.clone();
+        db.with_connection(|conn| conn.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(move |event: TraceEvent<'_>| {
+            if let TraceEvent::Profile(stmt, duration) = event {
+                if stmt.sql().starts_with("SELECT key,value FROM schema_migrations_meta WHERE key>=?1 AND key<?2 AND length(key)=length(?1) ORDER BY key") {
+                    observed.lock().unwrap().push(duration);
+                }
+            }
+        })).unwrap());
+        let store = Store::open(&dir.path().join("sessions.db")).unwrap();
+        samples();
+        let time = Instant::now();
+        move_in(
+            db,
+            &store,
+            &crate::pass::Settings::default().into(),
+            &request,
+        )
+        .unwrap();
+        let holds = samples();
+        let ready = holds
+            .iter()
+            .find(|(phase, _)| phase == "stage/ready")
+            .unwrap()
+            .1;
+        let longest = holds.iter().max_by_key(|(_, elapsed)| *elapsed).unwrap();
+        let progress = crate::move_batches::record(
+            &Connection::open(&path).unwrap(),
+            &runner::progress_key("opencode2", "moving-chat"),
+        )
+        .unwrap()
+        .unwrap();
+        let batches = progress["batches"].as_u64().unwrap();
+        assert!(batches > messages as u64 / 32);
+        let read = digest_read.lock().unwrap();
+        assert_eq!(read.len(), 1);
+        eprintln!("STAGE_PROOF changes_name={changes_name} scale={scale} messages={messages} foreign_search={other_search} memories={} bytes={size} batches={batches} stage_ready={ready:?} digest_read={:?} longest={longest:?} wall={:?}", 52_337 * scale, read[0], time.elapsed());
+    }
+}
+
+#[test]
 #[ignore = "30,000-message runner moves beside millions of unrelated search and memory rows"]
 fn runner_move_memory_scan_lock_measurement() {
     for other_search in [0, UNRELATED_SEARCH_ROWS] {
@@ -344,6 +428,10 @@ fn seed_summaries(tx: &Connection, count: i64) {
 }
 
 fn seed_messages(tx: &Connection) {
+    seed_search_rows(tx, MESSAGES, true);
+}
+
+fn seed_search_rows(tx: &Connection, messages: i64, with_source: bool) {
     let mut source = tx.prepare("INSERT INTO message_history_source(session_id,harness,message_id,message_ordinal,source_version,normalized_content_hash,role,updated_at)
         VALUES ('moving-chat','opencode2',?1,?2,'digest','hash','user',1)").unwrap();
     let mut fts = tx
@@ -356,9 +444,11 @@ fn seed_messages(tx: &Connection) {
         VALUES ('moving-chat',?1,?2,1)").unwrap();
     let normal = "ordinary words in a realistic chat message about code and tests ".repeat(8);
     let large = "a large tool output line with paths and numbers 12345 ".repeat(900);
-    for n in 1..=MESSAGES {
+    for n in 1..=messages {
         let mid = format!("s{n}");
-        source.execute(params![mid, n]).unwrap();
+        if with_source {
+            source.execute(params![mid, n]).unwrap();
+        }
         fts.execute(params![mid, n, if n % 500 == 0 { &large } else { &normal }])
             .unwrap();
         map.execute(params![n, tx.last_insert_rowid()]).unwrap();
@@ -367,6 +457,10 @@ fn seed_messages(tx: &Connection) {
 }
 
 fn seed_other_search(tx: &Connection, count: i64) {
+    seed_other_search_after(tx, count, MESSAGES);
+}
+
+fn seed_other_search_after(tx: &Connection, count: i64, after: i64) {
     if count == 0 {
         return;
     }
@@ -378,7 +472,7 @@ fn seed_other_search(tx: &Connection, count: i64) {
         "INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid,message_time_ms)
          SELECT 'other-index-'||((i-1)/70),(i-1)%70+1,?2+i,1 FROM n",
     ] {
-        tx.execute(&format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) {sql}"),params![count,MESSAGES]).unwrap();
+        tx.execute(&format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) {sql}"),params![count,after]).unwrap();
     }
 }
 

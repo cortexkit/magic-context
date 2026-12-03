@@ -266,7 +266,8 @@ fn trace(event: TraceEvent<'_>) {
                 )
                 || normalized
                     .starts_with("SELECT value FROM schema_migrations_meta WHERE key = 'retire_plan:");
-            if !allowed_progress_read && !allowed_retire_check {
+            let allowed_stage_count = statement.sql() == crate::move_batches::STAGED_BATCH_COUNT;
+            if !allowed_progress_read && !allowed_retire_check && !allowed_stage_count {
                 state.errors.push(format!(
                     "{}: read inside write transaction: {sql}",
                     tx.phase
@@ -379,7 +380,10 @@ fn every_move_write_transaction_has_bounded_work_and_releases_the_lock() {
             "stage/batch" => {
                 assert_eq!(tx.staged, 1, "clock must be checked between staged units");
                 assert_eq!(tx.statements, 1);
-                assert_eq!(tx.reads, 0);
+                assert_eq!(
+                    tx.reads, 3,
+                    "read the closed mark and the stage this batch belongs to"
+                );
             }
             "stage/start" | "stage/ready" | "finish" | "fence" => {
                 // Each plan here names one chat id. Its start also checks the
@@ -389,6 +393,7 @@ fn every_move_write_transaction_has_bounded_work_and_releases_the_lock() {
                 // off that record and counts again.
                 let (statements, reads) = match tx.phase.as_str() {
                     "stage/start" => (3, 3),
+                    "stage/ready" => (1, 4), // The stage checks plus its batch-key count.
                     "finish" => (3, 1),
                     // The commit point's two key reads of the retire's record.
                     "fence" => (2, 2),
@@ -417,6 +422,23 @@ fn every_move_write_transaction_has_bounded_work_and_releases_the_lock() {
     // Two plans each have start/ready/finish markers; the move writes one fence.
     // With the stop clock, every staged unit and every applied unit commits alone.
     assert_eq!(transactions.len(), 2 * staged + 7);
+    let conn = Connection::open(&path).unwrap();
+    let (low, high) =
+        crate::move_batches::batch_bounds(&crate::move_in::rekey_progress_key("moving"));
+    let plan: String = conn
+        .query_row(
+            &format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::move_batches::STAGED_BATCH_COUNT
+            ),
+            params![low, high],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(
+        plan.contains("USING COVERING INDEX") && plan.contains("key>? AND key<?"),
+        "{plan}"
+    );
     for phase in ["rekey/tags", "renumber/message_history_source"] {
         let units: Vec<_> = observed
             .units

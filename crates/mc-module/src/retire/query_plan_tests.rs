@@ -5,8 +5,12 @@ use std::sync::{Arc, Mutex};
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{params, Connection};
 
-use super::fixture_tests::{everything, seed_messages, store, GONE, HARNESS};
-use crate::retire::delete::delete_session;
+use super::fixture_tests::{everything, seed_messages, store, AGENT, GONE, HARNESS};
+use crate::retire::{
+    deciding::{mark, ToMark},
+    delete::delete_session,
+    Done,
+};
 
 fn plan(conn: &Connection, sql: &str) -> Vec<String> {
     let mut statement = conn
@@ -94,6 +98,20 @@ fn retire_uses_indexed_metadata_and_fts_probes_except_for_the_bounded_legacy_wal
             }),
         )
         .unwrap();
+        let decided = mark(
+            &mut conn,
+            vec![ToMark {
+                session: GONE.to_owned(),
+                agent: AGENT.to_owned(),
+                named: [AGENT.to_owned()].into_iter().collect(),
+                holders: vec![("runner".to_owned(), HARNESS.to_owned())],
+            }],
+            &[],
+            None,
+            1,
+        )
+        .unwrap();
+        assert_eq!(decided, [(GONE.to_owned(), Done::Deleted)]);
         delete_session(&mut conn, everything(HARNESS, GONE)).unwrap();
         conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
             .unwrap();
@@ -101,8 +119,15 @@ fn retire_uses_indexed_metadata_and_fts_probes_except_for_the_bounded_legacy_wal
         let mut metadata_writes_with_seek = 0;
         let mut fts_deletes = 0;
         let mut search_discovery = 0;
+        let mut looked_up_index_name = false;
+        let mut looked_up_source_progress = false;
         for (writing, sql) in &*traced.lock().unwrap() {
             if sql.contains("schema_migrations_meta") {
+                looked_up_index_name |= *writing
+                    && sql.contains(&format!("'{}{GONE}'", crate::retire::rows::PLAN_PREFIX));
+                looked_up_source_progress |= *writing
+                    && sql.contains("'$.state'")
+                    && sql.contains(&crate::move_in::runner_progress_key(HARNESS, GONE));
                 for step in plan(&conn, sql)
                     .into_iter()
                     .filter(|step| step.contains("schema_migrations_meta"))
@@ -178,5 +203,9 @@ fn retire_uses_indexed_metadata_and_fts_probes_except_for_the_bounded_legacy_wal
             }
         }
         assert!(metadata_writes_with_seek > 0 && fts_deletes > 0 && search_discovery > 0);
+        assert!(
+            looked_up_index_name && looked_up_source_progress,
+            "the decision must check both move holds in its transaction"
+        );
     }
 }

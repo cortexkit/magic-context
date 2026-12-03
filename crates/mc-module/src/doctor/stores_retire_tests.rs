@@ -8,6 +8,89 @@ fn store(dir: &std::path::Path) -> Connection {
 }
 
 #[test]
+fn doctor_names_indexed_preparations_after_an_interrupted_discard() {
+    use crate::{
+        move_batches::{discard_staging, record, Plan},
+        move_in::tests::exit_after_phase,
+    };
+    let chat = "staging-chat";
+    for boundary in ["stage/discard/takeover", "stage/discard"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = store(dir.path());
+        let plan_key = crate::move_in::runner_progress_key("pi", chat);
+        let plan = || {
+            let plan = Plan::default();
+            plan.guard(&[chat]);
+            plan.execute("INSERT INTO notes(session_id,harness,content,created_at,updated_at) VALUES (?1,'pi','prepared note',1,1)", rusqlite::params![chat]).unwrap();
+            plan
+        };
+        exit_after_phase("stage/batch");
+        assert_eq!(
+            plan()
+                .stage(&mut conn, &plan_key, serde_json::json!({}))
+                .unwrap_err(),
+            "simulated process exit after commit"
+        );
+        exit_after_phase(boundary);
+        assert_eq!(
+            discard_staging(&mut conn, &plan_key, None).unwrap_err(),
+            "simulated process exit after commit"
+        );
+        let staged = record(&conn, &plan_key).unwrap().unwrap();
+        assert_eq!(staged["state"], "staging");
+        crate::retire::rows::leave_stored(
+            &conn,
+            chat,
+            "retired-agent",
+            crate::retire::deciding::MOVE_UNFINISHED,
+            1,
+        )
+        .unwrap();
+        let mut findings = Vec::new();
+        assert!(super::retire_left_stored(&conn, &[], &mut findings)
+            .unwrap()
+            .is_empty());
+        let text = format!("{findings:?}");
+        assert!(
+            text.contains("unfinished_plan_1_code") && text.contains(&super::table_code(&plan_key)),
+            "{text}"
+        );
+
+        plan()
+            .stage(&mut conn, &plan_key, serde_json::json!({}))
+            .unwrap();
+        assert!(crate::retire::rows::unfinished_plans(&conn, chat)
+            .unwrap()
+            .is_empty());
+        let done = record(&conn, &plan_key).unwrap().unwrap();
+        assert_eq!(done["state"], "done");
+        assert!(done.get("stage_token").is_none());
+    }
+}
+
+#[test]
+fn doctor_counts_search_rows_with_no_owner_without_naming_any_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = store(dir.path());
+    conn.execute_batch(
+        "INSERT INTO message_history_fts(session_id,message_id) VALUES
+        (NULL,'one'), (NULL,'two'), (17,'number'), ('private-chat','named');",
+    )
+    .unwrap();
+    let mut findings = Vec::new();
+    super::search_rows_without_owner(&conn, &mut findings).unwrap();
+    assert_eq!(
+        findings,
+        [super::finding(
+            "retire.search_rows_without_owner",
+            super::Severity::Info,
+            "Some search rows name no chat and cannot be attributed to one; they stay stored.",
+            vec![super::count("rows", 2)],
+        )]
+    );
+}
+
+#[test]
 fn wrong_owner_and_old_move_records_are_left_and_counted_without_naming_chat_ids() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = store(dir.path());

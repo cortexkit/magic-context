@@ -28,6 +28,8 @@ type BeforeMoveStart = Box<dyn FnOnce()>;
 #[cfg(test)]
 thread_local! {
     pub(crate) static BEFORE_MOVE_START: RefCell<Option<BeforeMoveStart>> = const { RefCell::new(None) };
+    pub(crate) static AFTER_STAGE_CHECKSUM: RefCell<Option<BeforeMoveStart>> = const { RefCell::new(None) };
+    pub(crate) static BEFORE_DISCARD_TAKEOVER: RefCell<Option<BeforeMoveStart>> = const { RefCell::new(None) };
 }
 /// How long one write transaction of the mover keeps adding work; the
 /// install's lock measurement reports it beside its transactions.
@@ -153,13 +155,17 @@ fn discover_message_rows(
         while let Some(row) = page.next()? {
             advanced = true;
             cursor = row.get(0)?;
-            match row.get_ref(3)?.as_str() {
+            let owner = row.get_ref(3)?;
+            match owner.as_str() {
                 Ok(owner) if owner == session => found.push(SearchRow {
                     id: cursor,
+                    // Legacy discovery tolerates a non-text message id;
+                    // mapped discovery still requires text from the writer.
                     mid: row.get_ref(1)?.as_str().unwrap_or_default().to_owned(),
                     ordinal: row.get::<_, Option<_>>(2)?.unwrap_or_default(),
                 }),
                 Ok(_) => (),
+                Err(_) if owner == rusqlite::types::ValueRef::Null => (),
                 Err(_) => unowned.push(cursor),
             }
         }
@@ -334,7 +340,7 @@ fn retire_bookkeeping() -> bool {
 /// guarded write, so SQLite orders it against the retire's decision
 /// transaction, which refuses while an unfinished plan names the id
 /// ([`crate::retire::rows::unfinished_plans`]).
-fn guard_check(tx: &Connection, guarded: &[String]) -> Result<(), String> {
+fn check_retire_and_bump_epoch(tx: &Connection, guarded: &[String]) -> Result<(), String> {
     if !retire_bookkeeping() {
         return Ok(());
     }
@@ -345,6 +351,23 @@ fn guard_check(tx: &Connection, guarded: &[String]) -> Result<(), String> {
 fn check_retire_ids(conn: &Connection, guarded: &[String]) -> Result<(), String> {
     for session in guarded {
         check_retire_closed(conn, session)?;
+    }
+    Ok(())
+}
+
+const STAGE_REPLACED: &str = "move_plan_changed: another mover replaced this staged plan";
+
+fn check_stage(tx: &Connection, key: &str, staged: &str, ids: &[String]) -> Result<(), String> {
+    // Scratch writes and changing an already held plan to applying move no
+    // chat rows and create or release no hold. Read the closed marks under
+    // the write lock; the epoch is for hold and replay writes, not scratch.
+    check_retire_ids(tx, ids)?;
+    check_stage_record(tx, key, staged)
+}
+
+fn check_stage_record(conn: &Connection, key: &str, staged: &str) -> Result<(), String> {
+    if raw_record(conn, key)?.as_deref() != Some(staged) {
+        return Err(STAGE_REPLACED.into());
     }
     Ok(())
 }
@@ -491,46 +514,21 @@ impl Plan {
         record["state"] = "staging".into();
         record["batches"] = batches.len().into();
         record["next"] = 0.into();
-        if activate.is_some() {
-            let token: String = conn
-                .query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))
-                .map_err(|error| error.to_string())?;
-            record["stage_token"] = token.into();
-        }
-        // A corrected list may need fewer batches than an interrupted stage.
-        // Its old suffix must not survive the new plan's completion.
-        let obsolete = if crate::move_batches::record(conn, key)?
-            .is_some_and(|prior| prior["state"] == "staging")
-        {
-            let first = batch_key(key, 0);
-            let prefix = &first[..first.len() - 8];
-            let mut statement = conn.prepare("SELECT key FROM schema_migrations_meta WHERE substr(key,1,length(?1))=?1 ORDER BY key").map_err(|e| e.to_string())?;
-            let old = statement
-                .query_map([prefix], |row| row.get::<_, String>(0))
-                .map_err(|e| e.to_string())?;
-            old.collect::<Result<Vec<_>, _>>()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .filter(|key| {
-                    key[prefix.len()..]
-                        .parse::<usize>()
-                        .is_ok_and(|index| index >= total)
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
+        record["stage_token"] = stage_token(conn)?.into();
+        let stage_bytes = record.to_string();
         // An incomplete staging pass has changed no session rows and can be
         // rebuilt. Publish 'applying' only after every batch is durable.
         let mut writer = checkpoints::Writer::new(conn)?;
-        writer.transaction("stage/start", |tx| {
+        let replaced = writer.transaction("stage/start", |tx| {
             if activate.is_some() {
                 check_retire_ids(tx, &guarded)?;
                 if crate::move_batches::record(tx, key)?.is_some() {
                     return Err("move_plan_changed: another mover is using this plan key".into());
                 }
+                save(tx, key, &record)?;
+                return Ok(false);
             } else {
-                guard_check(tx, &guarded)?;
+                check_retire_and_bump_epoch(tx, &guarded)?;
                 if retire_bookkeeping() {
                     crate::retire::rows::name_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
                 }
@@ -538,28 +536,35 @@ impl Plan {
                 // previous record when the key is already in use.
                 let inserted = tx.execute(
                     "INSERT INTO schema_migrations_meta(key,value) VALUES (?1,?2) ON CONFLICT(key) DO NOTHING",
-                    params![key, record.to_string()],
+                    params![key, stage_bytes],
                 ).map_err(|error| error.to_string())?;
                 if inserted > 0 {
-                    return Ok(());
+                    return Ok(false);
                 }
-                if let Some(prior) = crate::move_batches::record(tx, key)? {
+                if let Some(prior) = crate::move_batches::record(tx, key)?.filter(|prior| prior["state"] == "staging") {
                     // A replacement may name fewer chats than the old plan.
                     // Release the names that the replacement won't carry.
                     let current = guarded_of(&record);
                     let mut removed = guarded_of(&prior);
                     removed.retain(|id| !current.contains(id));
                     release_progress_names(tx, key, &removed)?;
+                    save(tx, key, &record)?;
+                    return Ok(true);
                 }
             }
-            save(tx, key, &record)
+            Err("move_plan_changed: another mover already started this plan".into())
         })?;
-        for key in obsolete {
-            writer.transaction("stage/discard", |tx| {
-                tx.execute("DELETE FROM schema_migrations_meta WHERE key=?1", [key])
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            })?;
+        if replaced {
+            // A replacement may need fewer batches. Only trim the previous
+            // attempt's suffix while we still own the staging record.
+            let result = trim_replaced_batches(&mut writer, key, &stage_bytes, &guarded, total);
+            if let Err(error) = result {
+                drop(writer);
+                if error.starts_with("session_retired:") {
+                    discard_retired_staging(conn, key, &record)?;
+                }
+                return Err(error);
+            }
         }
         let mut source = batches.into_iter().enumerate();
         let mut pending = std::collections::VecDeque::new();
@@ -572,22 +577,11 @@ impl Plan {
                     break;
                 };
                 let body = serde_json::to_string(&batch).map_err(|e| e.to_string())?;
-                if activate.is_some() {
-                    hash_frame(&mut checksum, body.as_bytes());
-                }
+                hash_frame(&mut checksum, body.as_bytes());
                 pending.push_back((index, body));
             }
             let result = writer.grouped("stage/batch", |tx| {
-                if activate.is_some() {
-                    // This scratch can include chat text even though the
-                    // move has not started. A retire can still win here.
-                    check_retire_ids(tx, &guarded)?;
-                    if crate::move_batches::record(tx, key)?.as_ref() != Some(&record) {
-                        return Err(
-                            "move_plan_changed: another mover replaced this staged plan".into()
-                        );
-                    }
-                }
+                check_stage(tx, key, &stage_bytes, &guarded)?;
                 let started = std::time::Instant::now();
                 let mut count = 0;
                 while count < limit && (count == 0 || write_window_open(started)) {
@@ -606,7 +600,7 @@ impl Plan {
             match result {
                 Ok(count) => staged += count,
                 Err(error) => {
-                    if activate.is_some() && error.starts_with("session_retired:") {
+                    if error.starts_with("session_retired:") {
                         drop(writer);
                         discard_retired_staging(conn, key, &record)?;
                     }
@@ -622,38 +616,46 @@ impl Plan {
             .remove("stage_token");
         let expected = checksum.finalize();
         #[cfg(test)]
-        if activate.is_some() {
-            if let Some(hook) = BEFORE_MOVE_START.with_borrow_mut(Option::take) {
+        if let Some(hook) = BEFORE_MOVE_START.with_borrow_mut(Option::take) {
+            hook();
+        }
+        let content = check_staged_content(&writer, key, &stage_bytes, total, expected);
+        #[cfg(test)]
+        if content.is_ok() {
+            if let Some(hook) = AFTER_STAGE_CHECKSUM.with_borrow_mut(Option::take) {
                 hook();
             }
         }
-        let activated = writer.transaction("stage/ready", |tx| {
-            if let Some(activate) = activate {
-                guard_check(tx, &guarded)?;
-                if crate::move_batches::record(tx, key)?.as_ref() != Some(&staged_record)
-                    || staged_checksum(tx, key, total)? != expected
-                {
-                    return Err(
-                        "move_plan_changed: the staged plan does not match this request".into(),
-                    );
+        let activated = content.and_then(|()| {
+            writer.transaction("stage/ready", |tx| {
+                check_stage(tx, key, &stage_bytes, &guarded)?;
+                check_staged_batch_count(tx, key, total)?;
+                if let Some(activate) = activate {
+                    if retire_bookkeeping() {
+                        crate::retire::rows::bump_plan_epoch(tx).map_err(|e| e.to_string())?;
+                    }
+                    activate(tx)?;
+                    // Retire deletes by chat id. Name both chats in its
+                    // index as the move starts so neither can be deleted.
+                    if retire_bookkeeping() {
+                        crate::retire::rows::name_plan(tx, &guarded, key)
+                            .map_err(|e| e.to_string())?;
+                    }
                 }
-                activate(tx)?;
-                // Retire deletes by chat id. Publish both names with the
-                // moving fences so neither chat can be deleted mid-move.
-                if retire_bookkeeping() {
-                    crate::retire::rows::name_plan(tx, &guarded, key).map_err(|e| e.to_string())?;
-                }
-            }
-            save(tx, key, &record)
+                save(tx, key, &record)
+            })
         });
         if let Err(error) = activated {
             drop(writer);
-            if activate.is_some() {
-                if error.starts_with("session_retired:") {
-                    discard_retired_staging(conn, key, &staged_record)?;
-                } else {
-                    discard_staging(conn, key, Some(&staged_record))?;
-                }
+            if error.starts_with("session_retired:") {
+                discard_retired_staging(conn, key, &staged_record)?;
+            } else if error != STAGE_REPLACED
+                && (activate.is_some() || error.starts_with("move_plan_changed:"))
+            {
+                // A missing batch may be the result of a concurrent discard.
+                // Both discards check the record in every transaction, so
+                // neither can erase scratch of the next attempt.
+                discard_staging(conn, key, Some(&staged_record))?;
             }
             return Err(error);
         }
@@ -662,6 +664,38 @@ impl Plan {
         replay(conn, key, activate.is_none())?;
         Ok(())
     }
+}
+
+fn trim_replaced_batches(
+    writer: &mut Writer<'_>,
+    key: &str,
+    staged: &str,
+    guarded: &[String],
+    total: usize,
+) -> Result<(), String> {
+    let (first, end) = batch_bounds(key);
+    let obsolete = {
+        let mut statement = writer.prepare(
+            "SELECT key FROM schema_migrations_meta WHERE key >= ?1 AND key < ?2 AND length(key) = length(?3)
+             AND substr(key,-8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]' ORDER BY key",
+        ).map_err(|error| error.to_string())?;
+        let keys = statement
+            .query_map(params![batch_key(key, total), end, first], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|error| error.to_string())?;
+        keys.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?
+    };
+    for batch in obsolete {
+        writer.transaction("stage/discard", |tx| {
+            check_stage(tx, key, staged, guarded)?;
+            tx.execute("DELETE FROM schema_migrations_meta WHERE key=?1", [&batch])
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn discard_retired_staging(conn: &mut Connection, key: &str, record: &Value) -> Result<(), String> {
@@ -678,6 +712,48 @@ fn discard_retired_staging(conn: &mut Connection, key: &str, record: &Value) -> 
 }
 
 type Activate<'a> = dyn Fn(&Connection) -> Result<(), String> + 'a;
+
+fn stage_token(conn: &Connection) -> Result<String, String> {
+    conn.query_row("SELECT hex(randomblob(16))", [], |row| row.get(0))
+        .map_err(|error| error.to_string())
+}
+
+fn check_staged_content(
+    conn: &Connection,
+    key: &str,
+    staged: &str,
+    total: usize,
+    expected: sha2::digest::Output<Sha256>,
+) -> Result<(), String> {
+    // Hash the actual batch values in a read snapshot. The write phase
+    // verifies ownership again; a competing writer must change the token
+    // before it touches batches, so hashing need not hold up other writers.
+    let read = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Deferred)
+        .map_err(|error| error.to_string())?;
+    check_stage_record(&read, key, staged)?;
+    if staged_checksum(&read, key, total)? != expected {
+        return Err("move_plan_changed: the staged batches do not match this request".into());
+    }
+    read.commit().map_err(|error| error.to_string())
+}
+
+pub(crate) const STAGED_BATCH_COUNT: &str = "SELECT count(*) FROM schema_migrations_meta INDEXED BY sqlite_autoindex_schema_migrations_meta_1
+    WHERE key >= ?1 AND key < ?2 AND length(key) = length(?1)
+    AND substr(key,-8) GLOB '[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'";
+
+fn check_staged_batch_count(tx: &Connection, key: &str, total: usize) -> Result<(), String> {
+    let staged: usize = tx
+        .query_row(
+            STAGED_BATCH_COUNT,
+            params![batch_key(key, 0), batch_key(key, total)],
+            |row| crate::store::read_unsigned(row, 0),
+        )
+        .map_err(|error| error.to_string())?;
+    if staged != total {
+        return Err("move_plan_changed: the staged batch count is wrong".into());
+    }
+    Ok(())
+}
 
 fn staged_checksum(
     conn: &Connection,
@@ -730,17 +806,40 @@ pub(crate) fn discard_staging(
     key: &str,
     expected: Option<&Value>,
 ) -> Result<u64, String> {
-    let Some(prior) = record(conn, key)?.filter(|prior| prior["state"] == "staging") else {
+    let Some(prior_bytes) = raw_record(conn, key)? else {
         return Ok(0);
     };
-    if expected.is_some_and(|expected| expected != &prior) {
+    let mut prior = parse_record(key, &prior_bytes)?;
+    if prior["state"] != "staging" || expected.is_some_and(|expected| expected != &prior) {
+        return Ok(0);
+    }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_DISCARD_TAKEOVER.with_borrow_mut(Option::take) {
+        hook();
+    }
+    // Change the token before touching batches. A stager paused before any
+    // of its writes will then see that it no longer owns them.
+    prior["stage_token"] = stage_token(conn)?.into();
+    let owned = prior.to_string();
+    let claimed = transaction(conn, "stage/discard/takeover", |tx| {
+        if raw_record(tx, key)?.as_deref() != Some(&prior_bytes) {
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE schema_migrations_meta SET value=?2 WHERE key=?1",
+            params![key, owned],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(true)
+    })?;
+    if !claimed {
         return Ok(0);
     }
     let (start, end) = batch_bounds(key);
     let mut total = 0;
     loop {
         let (more, removed) = transaction(conn, "stage/discard", |tx| {
-            if record(tx, key)?.as_ref() != Some(&prior) {
+            if raw_record(tx, key)?.as_deref() != Some(&owned) {
                 return Ok((false, 0));
             }
             let deleted = tx.execute(
@@ -813,17 +912,23 @@ pub(crate) fn erase_plan_batches(tx: &Connection, key: &str) -> rusqlite::Result
 }
 
 pub(crate) fn record(conn: &Connection, key: &str) -> Result<Option<Value>, String> {
+    raw_record(conn, key)?
+        .map(|text| parse_record(key, &text))
+        .transpose()
+}
+
+fn parse_record(key: &str, text: &str) -> Result<Value, String> {
+    serde_json::from_str(text).map_err(|error| format!("move_progress_invalid: {key}: {error}"))
+}
+
+fn raw_record(conn: &Connection, key: &str) -> Result<Option<String>, String> {
     conn.query_row(
         "SELECT value FROM schema_migrations_meta WHERE key=?1",
         params![key],
         |row| row.get::<_, String>(0),
     )
     .optional()
-    .map_err(|e| e.to_string())?
-    .map(|text| {
-        serde_json::from_str(&text).map_err(|e| format!("move_progress_invalid: {key}: {e}"))
-    })
-    .transpose()
+    .map_err(|e| e.to_string())
 }
 
 fn save(conn: &Connection, key: &str, record: &Value) -> Result<(), String> {
@@ -929,7 +1034,7 @@ fn replay(
                 return Err("move_in_progress: another mover advanced the session; retry".into());
             }
             if check_retire_during_replay {
-                guard_check(tx, &guarded)?;
+                check_retire_and_bump_epoch(tx, &guarded)?;
             }
             let started = std::time::Instant::now();
             let mut count = 0;

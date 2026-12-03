@@ -290,9 +290,31 @@ fn read_context(
         // A session-store sidecar means the module may still be running, so
         // report sharing state only when neither store has signs of an active writer.
         sharing(conn, unix_ms, findings)?;
-        return retire_left_stored(conn, sessions_unknown, findings);
+        let plans = retire_left_stored(conn, sessions_unknown, findings)?;
+        search_rows_without_owner(conn, findings)?;
+        return Ok(plans);
     }
     Ok(Default::default())
+}
+
+fn search_rows_without_owner(
+    conn: &Connection,
+    findings: &mut Vec<Finding>,
+) -> rusqlite::Result<()> {
+    let rows = conn.query_row(
+        "SELECT count(*) FROM message_history_fts WHERE session_id IS NULL",
+        [],
+        |row| crate::store::read_unsigned(row, 0),
+    )?;
+    if rows > 0 {
+        findings.push(finding(
+            "retire.search_rows_without_owner",
+            Severity::Info,
+            "Some search rows name no chat and cannot be attributed to one; they stay stored.",
+            vec![count("rows", rows)],
+        ));
+    }
+    Ok(())
 }
 
 /// Chats of a retired agent Entorhinal lists that this computer left

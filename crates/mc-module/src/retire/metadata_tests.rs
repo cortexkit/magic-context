@@ -341,10 +341,43 @@ fn shared_raw_context_fixtures_use_the_guarded_opener() {
     // Product opens go through the connection builders exercised above.
     // Fixture accessors returning a context connection use the guarded
     // opener as well. One-off connections inside tests are not accessors.
-    let accessor = regex::Regex::new(
-        r"(?s)\bfn \w+\s*\(&self\)\s*->\s*(?:rusqlite::)?Connection\s*\{([^}]*)\}",
-    )
-    .unwrap();
+    let header =
+        regex::Regex::new(r"\bfn (\w+)\s*\(&self\)\s*->\s*(?:rusqlite::)?Connection\s*\{").unwrap();
+    let text = regex::Regex::new(r####"(?s)r###".*?"###|r##".*?"##|r#".*?"#|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|//[^\n]*|/\*.*?\*/"####).unwrap();
+    let scan = |source: &str| {
+        let masked = text.replace_all(source, " ");
+        let mut checked = 0;
+        let mut unguarded = Vec::new();
+        for matched in header.captures_iter(&masked) {
+            let rest = &masked[matched.get(0).unwrap().end()..];
+            let mut depth = 1;
+            let end = rest
+                .bytes()
+                .position(|byte| {
+                    match byte {
+                        b'{' => depth += 1,
+                        b'}' => depth -= 1,
+                        _ => (),
+                    }
+                    depth == 0
+                })
+                .expect("balanced fixture accessor body");
+            let body = &rest[..end];
+            if !body.contains("OpenFlags::SQLITE_OPEN_READ_ONLY") {
+                checked += 1;
+                if !body.contains("test_guard::open(") {
+                    unguarded.push(matched[1].to_owned());
+                }
+            }
+        }
+        (checked, unguarded)
+    };
+    let nested = scan("impl Fixture {
+        fn guarded(&self) -> Connection { let path = { self.path() }; test_guard::open(path).unwrap() }
+        fn unguarded(&self) -> Connection { let path = { self.path() }; Connection::open(path).unwrap() }
+    }");
+    assert_eq!(nested, (2, vec!["unguarded".to_owned()]));
+
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut pending = vec![root];
     let mut checked = 0;
@@ -355,17 +388,11 @@ fn shared_raw_context_fixtures_use_the_guarded_opener() {
             if entry.file_type().unwrap().is_dir() {
                 pending.push(path);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
-                for found in accessor.captures_iter(&source_text(&path)) {
-                    if found[1].contains("OpenFlags::SQLITE_OPEN_READ_ONLY") {
-                        continue;
-                    }
-                    assert!(
-                        found[1].contains("test_guard::open("),
-                        "{}: {}",
-                        path.display(),
-                        &found[0]
-                    );
-                    checked += 1;
+                let source = source_text(&path);
+                if source.contains("Connection") {
+                    let (count, unguarded) = scan(&source);
+                    assert!(unguarded.is_empty(), "{}: {unguarded:?}", path.display());
+                    checked += count;
                 }
             }
         }

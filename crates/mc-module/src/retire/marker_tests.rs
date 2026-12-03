@@ -31,6 +31,7 @@ async fn a_round_leaves_non_text_search_owners_and_counts_them_once() {
          INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES
              (17, 'integer-owner', 1, 'user', 'not attributed'),
              (x'2f', 'blob-owner', 1, 'user', 'not attributed'),
+             (NULL, 'missing-owner', 1, 'user', 'not attributed'),
              ('first', 42, 1, 'user', 'owned by first'),
              ('second', 'second-message', 1, 'user', 'owned by second');",
     )
@@ -58,7 +59,7 @@ async fn a_round_leaves_non_text_search_owners_and_counts_them_once() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(owners, ["integer", "blob"]);
+    assert_eq!(owners, ["integer", "blob", "null"]);
     let reported: Vec<_> = logs
         .lines()
         .filter(|line| line.contains("left search rows whose chat owner is not text"))

@@ -8,6 +8,75 @@ const AGENT: &str = "retired-agent";
 const DESTINATION: &str = "cc-synthetic";
 
 #[test]
+fn same_name_runner_stage_can_restart_without_changing_the_finished_rows_or_reply() {
+    let seed = Fixture::new();
+    seed.context().execute_batch(
+        "INSERT INTO message_history_fts(session_id,message_id,message_ordinal,role,content) VALUES ('shared','same-1',1,'user','search text');
+         INSERT INTO message_fts_rowid_map(session_id,message_ordinal,fts_rowid) VALUES ('shared',1,last_insert_rowid());",
+    ).unwrap();
+    let bytes = seed.bytes();
+    let uninterrupted = Fixture::from_bytes(&bytes);
+    let interrupted = Fixture::from_bytes(&bytes);
+    let req: MoveRequest = serde_json::from_value(json!({
+        "session":{"runner":"target-runner","harness":"opencode2","session":"shared"},
+        "source_runner_entries":true,
+        "preset":"head","model":{"provider":"test","model":"model"},
+        "rules":{"signed_parts":"none","history_edit_cost":"suffix"},
+        "context_window":100_000,"output_reserve":1_000,"now":10,
+        "newest":{"ordinal":1,"mid":"same-1","digest":"synthetic"},
+        "messages":[{"mid":"same-1","entry":1,"source_entry":1}]
+    }))
+    .unwrap();
+    let expected = uninterrupted.run(&req).unwrap();
+    let key = runner::progress_key("opencode2", "shared");
+    exit_after_phase("stage/batch");
+    assert_eq!(
+        interrupted.run(&req).unwrap_err(),
+        "simulated process exit after commit"
+    );
+    let staged = crate::move_batches::record(&interrupted.context(), &key)
+        .unwrap()
+        .unwrap();
+    let old_token = staged["stage_token"]
+        .as_str()
+        .expect("a staged attempt has a token");
+    let path = interrupted.path("context.db");
+    let abandoned = old_token.to_owned();
+    let observed = key.clone();
+    crate::move_in::tests::at_next_commit("stage/start", move || {
+        let conn = Connection::open(path).unwrap();
+        let new = crate::move_batches::record(&conn, &observed)
+            .unwrap()
+            .unwrap();
+        assert_ne!(new["stage_token"].as_str().unwrap(), abandoned);
+    });
+    let actual = interrupted.run(&req).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&actual).unwrap(),
+        serde_json::to_vec(&expected).unwrap()
+    );
+
+    let conn = interrupted.context();
+    let expected_epoch = retire_rows::plan_epoch(&uninterrupted.context()).unwrap();
+    // Both the abandoned stage's start and its later discard changed
+    // which chats were held in the retire index.
+    assert_eq!(retire_rows::plan_epoch(&conn).unwrap(), expected_epoch + 2);
+    assert_eq!(
+        crate::move_batches::record(&conn, &key).unwrap().unwrap()["state"],
+        "done"
+    );
+    let (low, high) = crate::move_batches::batch_bounds(&key);
+    let scratch: i64 = conn.query_row("SELECT count(*) FROM schema_migrations_meta WHERE (key>=?1 AND key<?2) OR instr(value,?3)>0", params![low, high, old_token], |row| row.get(0)).unwrap();
+    assert_eq!(scratch, 0);
+    conn.execute(
+        "UPDATE schema_migrations_meta SET value=CAST(?1 AS TEXT) WHERE key=?2",
+        params![expected_epoch, retire_rows::PLAN_EPOCH_KEY],
+    )
+    .unwrap();
+    assert_eq!(images(&interrupted), images(&uninterrupted));
+}
+
+#[test]
 fn a_refused_same_name_rerun_discards_the_stage_and_its_retire_hold_together() {
     let fixture = Fixture::new();
     let valid = json!({
@@ -638,7 +707,7 @@ fn both_names_wait_at_every_boundary_of_a_move_and_its_rerun_with_or_without_the
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_retire_retry_clears_real_runner_scratch_in_both_staging_orders() {
+async fn retirement_clears_the_source_after_a_real_runner_stage_is_refused_or_abandoned() {
     const MARKER: &str = "Summary tier two";
     for closes_during_stage in [false, true] {
         let fixture = Fixture::new();
