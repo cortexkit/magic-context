@@ -738,7 +738,8 @@ jobs:
   rust-dashboard:
     name: Rust (dashboard)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Two APT sources, each with three 90s index attempts and three 420s download attempts, can precede the build.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/setup-bun
