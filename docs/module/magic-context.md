@@ -39,7 +39,7 @@ Times are in the computer's time zone. Every schedule except "Write primers" is 
 
 **It shares memory between your computers.** When your computers are joined in one fleet, memories written on one appear on the others. Records travel sealed with the fleet's keys.
 
-**Who uses it.** The modules that run agent sessions ask Magic Context what each request should contain: the Model Runner for CortexKit's own agents, and the Third-Party Harnesses module for sessions in OpenCode, Pi and Claude Code. The desktop and phone apps read from it to show a session's context, your memories, notes and the dreamer's work, and send it your commands. Magic Context in turn uses the embedding module for search by meaning, the Credential Vault for API keys, and the runners for its own model calls (summaries and background tasks), with the model chosen by AI Model Routing.
+**Who uses it.** The modules that run agent sessions ask Magic Context what each request should contain: the Model Runner for CortexKit's own agents, and the Third-Party Harnesses module for sessions in OpenCode, Pi and Claude Code. The desktop and phone apps read from it to show a session's context, your memories, notes and the dreamer's work, and send it your commands. Magic Context in turn uses the Local AI Engine for search by meaning, the Credential Vault for API keys, and the runners for its own model calls (summaries and background tasks), with the model chosen by AI Model Routing.
 
 ## How to use it
 
@@ -78,7 +78,7 @@ You can tell an agent to "remember that" or "take a note"; it uses the same tool
 - *Stop a memory from being used:* archive it in the apps, or tell the agent it is wrong and it will correct or retire it.
 - *Undo a night's maintenance:* open the dreamer's runs for the project and undo the run. A memory that was changed again since the run is left as it is.
 - *Choose which projects are maintained:* set [`/dreamer/projects`](#/dreamer/projects). A project outside the list shows no dreamer tasks.
-- *Search by meaning:* this is on when the embedding module is installed. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
+- *Search by meaning:* this is on when the Local AI Engine is installed. To use a hosted embedding service instead, set [`/embedding/provider`](#/embedding/provider), the endpoint and a Credential Vault entry for its key.
 - *Let the host manage context itself:* turn [`/compaction/enabled`](#/compaction/enabled) off. Memories, notes and search stay.
 - *Summaries in your language:* set [`/language`](#/language).
 
@@ -92,7 +92,8 @@ You can tell an agent to "remember that" or "take a note"; it uses the same tool
 | Background maintenance (the dreamer) | yes | yes | yes |
 | Memory sharing between computers | yes | yes | yes |
 | `ck doctor` checks of the stores and of memory sharing | yes | yes | yes |
-| `ck doctor` check and fix of file permissions | yes | yes | no |
+| `ck doctor` check of file permissions, and `ck doctor --fix` for them | yes | yes | no |
+| Reads by the desktop app on the same computer | yes, for a development build you trusted | not yet | not yet |
 
 Some features depend on the session, not the platform:
 
@@ -119,7 +120,7 @@ Some features depend on the session, not the platform:
 | `logs/magic-context.<date>.log` | The module's log. |
 | `settings-view.json` | The settings currently applied. |
 
-The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` checks that these files are readable by you alone and offers to fix the ones that are not.
+The stores are ordinary files, not encrypted on disk. The search index contains the text of your chats. On macOS and Linux, `ck doctor` reports files that others can read, and `ck doctor --fix` tightens them after asking.
 
 **Secrets.** An API key is not a setting. The setting names a credential in the Credential Vault, and Magic Context asks the vault for the key when it needs it.
 
@@ -127,7 +128,7 @@ The stores are ordinary files, not encrypted on disk. The search index contains 
 
 - Settings saved for Magic Context are used only once approved. Until then it runs on defaults and says so in its health.
 - A project's memory pack, which decides the memory categories and maintenance tasks for the project, is used only when it is trusted. A refused pack is reported by `ck doctor`; for that project memories are not saved and nightly tasks do not run.
-- A local app can read from Magic Context only when the daemon confirms it is the trusted desktop app. Another build is refused and told to run `ck app trust`. The phone reads through its paired relay.
+- A local app can read from Magic Context only when the daemon confirms it is the CortexKit desktop app. Today that is possible only on macOS, where a development build must first be trusted with `ck app trust`. Other callers are refused. The phone reads through its paired relay.
 - Settings in a project or workspace cover only part of the keys, and cannot widen what Magic Context may do. Either can switch search reranking off for its projects, for example, but neither can change where search text is sent.
 
 **Known limits.**
@@ -357,13 +358,13 @@ Default: empty. Set by: you.
 
 ### `/embedding/provider`
 
-**Embedding provider.** Who embeds text: a Synapse module, an OpenAI-compatible endpoint, or off (search by words only).
+**Embedding provider.** Who embeds text: the Local AI Engine (`synapse`), an OpenAI-compatible endpoint, or off (search by words only).
 
 Default: `"synapse"`. Values: `synapse`, `openai-compatible`, `off`. Set by: you.
 
 ### `/embedding/module`
 
-**Embedding module.** The Synapse module embedding calls: a module id such as `synapse`, or `fed:<fingerprint>:<module id>` for a module another paired computer serves.
+**Embedding module.** The Local AI Engine module that embedding calls: a module id such as `synapse`, or `fed:<fingerprint>:<module id>` for a module another paired computer serves.
 
 Default: `"synapse"`. Set by: you.
 
@@ -455,13 +456,13 @@ Default: `20`. Set by: you.
 
 ### `/rerank_backend/provider`
 
-**Reranker provider.** Who reranks: a Synapse module, or a hosted /rerank endpoint.
+**Reranker provider.** Who reranks: the Local AI Engine (`synapse`), or a hosted /rerank endpoint.
 
 Default: `"synapse"`. Values: `synapse`, `remote`. Set by: you.
 
 ### `/rerank_backend/module`
 
-**Reranker module.** The Synapse module reranking calls: a module id such as `synapse`, or `fed:<fingerprint>:<module id>` for a module another paired computer serves.
+**Reranker module.** The Local AI Engine module that reranking calls: a module id such as `synapse`, or `fed:<fingerprint>:<module id>` for a module another paired computer serves.
 
 Default: `"synapse"`. Set by: you.
 
@@ -684,14 +685,14 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 | Magic Context could not read a store as SQLite. | A store file is damaged or is not a database. | Restore the data folder from a backup. |
 | Magic Context's stores are in use or were left open by its last run. | Magic Context is running, or it stopped without closing its stores. | Nothing to do. |
 | Magic Context cannot read its session-move journal and will refuse to serve sessions. | The record of chats moving between computers is damaged. | Restore the data folder from a backup. Do not delete the journal: it says which computer holds each moved chat. |
-| Some Magic Context files or folders are readable by group or other users. | File permissions are wider than they should be (macOS and Linux). | Accept the fix doctor offers. Where it says a change by hand is needed, remove group and other permissions yourself. |
+| Some Magic Context files or folders are readable by group or other users. | File permissions are wider than they should be (macOS and Linux). | Run `ck doctor --fix`, which asks before each change. Where it says a change by hand is needed, remove group and other permissions yourself. |
 | Magic Context's backups and specimens take up more than 2 GB. | Backups, and copies of the stores kept for diagnosis ("specimens"), have piled up in the data folder. | Delete the ones you no longer need. |
 | Magic Context could not finish checking some of its files. | A file could not be read, or the check ran out of time. | Run it again; if it repeats, check the files' permissions. |
 | A memory pack state and reason, then "memories are not saved and nightly tasks do not run for this project". | The project's memory pack was refused. | See the session's state in the apps for the reason, and trust or correct the pack. |
-| The last hub check found no hub on this computer. | Memory sharing is on, but this computer has no hub. | Run `ck upgrade` to set one up. |
+| The last hub check found no hub on this computer. | Memory sharing is on, but this computer has no hub. | Run `ck hub status`. If it shows no hub, run `ck upgrade` to set one up. |
 | Shared records skipped here because this computer's keys could not open them. | Another computer wrote records with keys this one does not have. | Nothing is lost: the records stay on the hub. |
 | Memory sharing has been held for more than an hour because a key is missing. | This computer is waiting for the fleet's current key. | Check that the other computers are reachable and the join has finished. |
-| Fleet join sequence … Entorhinal's store was probably restored to an earlier point. | This computer's record of fleet joins disagrees with the registry that Agents and Projects (Entorhinal) keeps. Memory sharing is paused. | Do not delete anything. The registry's state has to be repaired first. |
+| Fleet join sequence … Entorhinal's store was probably restored to an earlier point. | This computer's record of fleet joins disagrees with the registry that Agents and Projects keeps (the message names that module's program, Entorhinal). Memory sharing is paused. | Do not delete anything. The registry's state has to be repaired first. |
 | Magic Context has changes queued for the other computers. | Changes wait to be sent. | Nothing, unless it stays for hours while the other computers are online. |
 
 **When Magic Context is unhealthy,** `ck` and the apps show one sentence:
@@ -713,7 +714,7 @@ Magic Context adds no `ck` commands of its own. Its commands are run in a chat o
 - *An agent does not seem to know something it was told.* Search for it in the apps' memory list. If it is archived, restore it. If it was never saved, tell the agent to remember it. If no memory is saved for the project at all, run `ck doctor`: a refused memory pack stops saving.
 - *No dreamer tasks run for a project.* Background maintenance runs only for the projects in [`/dreamer/projects`](#/dreamer/projects), and only while [`/dreamer/enabled`](#/dreamer/enabled) is on.
 - *A dreamer task changed a memory wrongly.* Undo the run, or undo the one change in the memory's history.
-- *Search finds exact words but not related ones.* Search by meaning needs an embedding model: the embedding module, or a hosted endpoint in [`/embedding/provider`](#/embedding/provider). With `off`, search is by words only.
+- *Search finds exact words but not related ones.* Search by meaning needs an embedding model: the Local AI Engine, or a hosted endpoint in [`/embedding/provider`](#/embedding/provider). With `off`, search is by words only.
 - *The session was compacted and the agent lost a detail.* Ask the agent to look it up: it can search the history and expand the original messages.
 - *A request was refused as too large.* Magic Context refuses a request that is proven not to fit instead of sending it. Run `/ctx-flush`, or `/ctx-wrapup` to summarize older history, and send the message again.
 - *The cost of a session jumped once.* A rebuild rewrote the cached prompt. The session's context view in the apps says when and why.
